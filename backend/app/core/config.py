@@ -1,0 +1,114 @@
+"""Core application configuration with pluggable storage & multi-provider model routing."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(ROOT_ENV_FILE),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- App ---
+    app_name: str = "Lumen"
+    app_env: Literal["development", "dev", "test", "local", "staging", "production"] = (
+        "development"
+    )
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+
+    # --- Auth (JWT) ---
+    jwt_secret_key: str = "lumen-dev-secret-change-in-production-32bytes"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 60 * 24 * 7
+
+    # --- Infrastructure ---
+    database_url: str = "postgresql+asyncpg://lumen:lumen_dev_password@localhost:5432/lumen"
+    redis_url: str = "redis://localhost:6379/0"
+
+    # --- Pluggable Object Storage ---
+    storage_provider: Literal["local", "tos", "s3", "oss"] = "local"
+    storage_local_root: str = "./data/storage"
+    storage_public_base_url: str = "http://localhost:8000/static/storage"
+
+    # Volcengine TOS
+    tos_access_key: str = ""
+    tos_secret_key: str = ""
+    tos_endpoint: str = "tos-cn-beijing.volces.com"
+    tos_region: str = "cn-beijing"
+    tos_bucket: str = ""
+    tos_cdn_domain: str = ""
+
+    # S3 / Cloudflare R2 / MinIO
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
+    s3_endpoint_url: str = ""
+    s3_region: str = "auto"
+    s3_bucket: str = ""
+    s3_cdn_domain: str = ""
+
+    # Aliyun OSS
+    oss_access_key_id: str = ""
+    oss_access_key_secret: str = ""
+    oss_endpoint: str = ""
+    oss_bucket: str = ""
+    oss_cdn_domain: str = ""
+
+    # --- Multi-Provider Model Routing ("<provider>:<model_id>") ---
+    default_agent_model: str = "deepseek:deepseek-flash"
+    default_llm_model: str = "volcengine:doubao-seed-2-1-pro-260915"
+    default_vlm_model: str = "volcengine:doubao-seed-2-1-pro-260915"
+    default_audio_understanding_model: str = "volcengine:doubao-seed-2-1-lite-260915"
+    default_image_model: str = "volcengine:doubao-seedream-5-5-261028"
+    default_video_model: str = "volcengine:doubao-seedance-2-5-260628"
+    default_audio_model: str = "volcengine:seed-audio-1.0"
+
+    # Official DeepSeek API (Responses protocol — Agent base LLM)
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_stream_idle_timeout_sec: float = 300.0
+
+    # --- Tier A Agent Context Compaction ---
+    agent_precompact_tokens: int = 120_000
+    agent_hard_compact_tokens: int = 160_000
+    agent_keep_recent_tokens: int = 32_000
+
+    # Volcengine Ark (arkruntime)
+    volcengine_ark_api_key: str = ""
+    volcengine_ark_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
+
+    # Volcengine Doubao Voice (OpenSpeech: seed-audio-1.0 & SAUC 2.0 WebSocket ASR)
+    volcengine_speech_api_key: str = ""
+    volcengine_asr_resource_id: str = "volc.seedasr.sauc.duration"
+    volcengine_speech_app_id: str = ""
+    volcengine_speech_access_token: str = ""
+
+    # OpenAI / OpenAI-compatible external vendor
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+
+    @model_validator(mode="after")
+    def _validate_jwt_secret_in_non_dev(self) -> Settings:
+        if (
+            self.app_env not in ("development", "dev", "test", "local")
+            and self.jwt_secret_key == "lumen-dev-secret-change-in-production-32bytes"
+        ):
+            raise ValueError(
+                "jwt_secret_key must be changed from the default development secret in non-dev environments"
+            )
+        return self
+
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

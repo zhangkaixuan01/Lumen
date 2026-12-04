@@ -1,0 +1,559 @@
+import type { Edge, Node } from '@xyflow/react';
+
+export type NodeModality = 'text' | 'image' | 'video' | 'audio';
+export type SpaceType = 'personal' | 'team';
+export type AccessRole = 'owner' | 'editor' | 'viewer';
+export type GenerationAutonomy = 'manual' | 'smart' | 'auto';
+export type PinColor = 'emerald' | 'amber' | 'blue' | 'purple' | 'rose' | null;
+export type TextCardColor = 'default' | 'amber' | 'emerald' | 'sky' | 'violet' | 'rose';
+
+export type NodeStatus =
+  | 'idle'
+  | 'queued'
+  | 'planning'
+  | 'generating'
+  | 'needs_review'
+  | 'done'
+  | 'failed';
+
+export type ExecutionMode = 'manual' | 'agent';
+
+export interface NodeVersionItem {
+  version: number;
+  prompt: string;
+  created_at: string;
+  text?: string;
+  url?: string;
+  thumbnail_url?: string;
+  mime_type?: string;
+  model_id?: string;
+  is_draft?: boolean;
+  resolution?: string;
+}
+
+export interface MediaNodeData extends Record<string, unknown> {
+  modality: NodeModality;
+  title: string;
+  executionMode: ExecutionMode;
+  prompt: string;
+  model?: string;
+  params?: Record<string, unknown>;
+  pinColor?: PinColor;
+  pinColors?: Exclude<PinColor, null>[];
+  cardColor?: TextCardColor;
+  cardWidth?: number;
+  cardHeight?: number;
+  locked?: boolean;
+  agentName?: string;
+  agentColor?: string;
+  output?: {
+    text?: string;
+    reasoning?: string;
+    url?: string;
+    thumbnail_url?: string;
+    first_frame_url?: string | null;
+    last_frame_url?: string | null;
+    duration?: number;
+    mime_type?: string;
+    model_id?: string;
+    ratio?: string;
+    is_draft?: boolean;
+    resolution?: string;
+    active_version?: number;
+    versions?: NodeVersionItem[];
+    error?: string | null;
+  };
+}
+
+export interface GroupNodeData extends Record<string, unknown> {
+  title: string;
+  color?: string;
+  memberNodeIds?: string[];
+}
+
+export type LumenMediaNode = Node<MediaNodeData, 'mediaNode'>;
+export type LumenGroupNode = Node<GroupNodeData, 'groupNode'>;
+export type LumenNode = LumenMediaNode | LumenGroupNode;
+export type LumenEdge = Edge;
+
+export interface ThreadItem {
+  id: string;
+  role: 'reception_desk' | 'general';
+  title: string;
+}
+
+export interface TeamItem {
+  id: string;
+  name: string;
+  owner_id: string;
+  is_default: boolean;
+  role?: 'owner' | 'member';
+  member_count?: number;
+  invite_code?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TeamMemberItem {
+  user_id: string;
+  username: string;
+  nickname: string;
+  email?: string | null;
+  role: 'owner' | 'member';
+  joined_at?: string;
+}
+
+export interface FolderItem {
+  id: string;
+  name: string;
+  space_type: SpaceType;
+  team_id?: string | null;
+  owner_id?: string | null;
+  owner_name?: string;
+  can_edit?: boolean;
+  access_role?: AccessRole;
+  pending_request_id?: string | null;
+  canvas_count: number;
+  preview_covers: (string | null)[];
+  settings?: { memories?: CanvasMemoryItem[]; [k: string]: unknown };
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AssetItem {
+  id: string;
+  canvas_id?: string | null;
+  media_type: string;
+  url: string;
+  thumbnail_url?: string | null;
+  mime_type?: string;
+  file_size?: number;
+  title: string;
+  prompt?: string;
+  text?: string;
+  folder?: string | null;
+  space_type?: SpaceType;
+  saved?: boolean;
+  created_at?: string;
+}
+
+export interface WorkflowTemplateNodeSpec {
+  key: string;
+  node_type: NodeModality;
+  title: string;
+  dx: number;
+  dy: number;
+  prompt?: string;
+  model?: string;
+  text?: string;
+  url?: string;
+  card_color?: TextCardColor;
+  params?: Record<string, unknown>;
+}
+
+export interface WorkflowTemplateItem {
+  id: string;
+  user_id?: string | null;
+  team_id?: string | null;
+  space_type: 'public' | 'personal' | 'team';
+  name: string;
+  description: string;
+  cover_url?: string | null;
+  graph_data: {
+    nodes: WorkflowTemplateNodeSpec[];
+    edges: { source: string; target: string }[];
+    group_color?: string;
+    group_title?: string;
+  };
+  created_at: string;
+}
+
+export interface CollaboratorPresence {
+  user_id: string;
+  username: string;
+  nickname: string;
+  x: number;
+  y: number;
+  zoom: number;
+  ts: number;
+  editing_node_id?: string | null;
+  editing_node_title?: string | null;
+}
+
+export interface CharacterCardItem {
+  id: string;
+  name: string;
+  role_tag?: string;
+  description: string;
+  reference_image_urls: string[];
+  avatar_url?: string | null;
+  voice_id?: string | null;
+  negative_prompt?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type MemoryScope = 'user' | 'project' | 'canvas';
+export type MemoryCategory = 'style' | 'character' | 'workflow' | 'constraint' | 'general';
+
+export interface CanvasMemoryItem {
+  id: string;
+  text: string;
+  category?: MemoryCategory;
+  enabled?: boolean;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface CommentReplyItem {
+  id: string;
+  author: string;
+  author_id?: string;
+  text: string;
+  created_at: string;
+}
+
+export interface CanvasCommentItem {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  author: string;
+  author_id?: string;
+  created_at: string;
+  node_id?: string | null;
+  kind?: 'comment' | 'annotate';
+  resolved?: boolean;
+  replies?: CommentReplyItem[];
+}
+
+export interface CanvasSettingsData {
+  memories?: CanvasMemoryItem[];
+  comments?: CanvasCommentItem[];
+  shared_public?: boolean;
+  agent_appearance?: 'character' | 'dot';
+  agent_sound?: boolean;
+  generation_mode?: GenerationAutonomy;
+  snap_to_grid?: boolean;
+  allow_node_lock?: boolean;
+}
+
+export interface UserPreferencesData {
+  custom_instructions?: string;
+  generation_mode?: GenerationAutonomy;
+  learn_from_generations?: boolean;
+  ai_watermark?: boolean;
+  bio?: string;
+  agent_thinking_effort?: string;
+  agent_budget_cny?: number | null;
+  memories?: CanvasMemoryItem[];
+}
+
+export interface ApiNodeRecord {
+  id: string;
+  canvas_id: string;
+  node_type: NodeModality;
+  title: string;
+  status: NodeStatus;
+  execution_mode: ExecutionMode;
+  position_x: number;
+  position_y: number;
+  width?: number | null;
+  height?: number | null;
+  config: Record<string, unknown>;
+  output: Record<string, unknown>;
+  summary: string;
+  version: number;
+}
+
+export interface ApiEdgeRecord {
+  id: string;
+  canvas_id: string;
+  source_node_id: string;
+  target_node_id: string;
+  source_handle?: string | null;
+  target_handle?: string | null;
+  edge_meta?: Record<string, unknown>;
+}
+
+export interface CanvasSummary {
+  id: string;
+  title: string;
+  description?: string;
+  space_type: SpaceType;
+  team_id?: string | null;
+  folder_id: string | null;
+  owner_id?: string | null;
+  owner_name?: string;
+  can_edit?: boolean;
+  access_role?: AccessRole;
+  pending_request_id?: string | null;
+  cover_url?: string | null;
+  viewport?: Record<string, unknown>;
+  settings?: CanvasSettingsData;
+  created_at?: string;
+  updated_at?: string;
+  nodes?: ApiNodeRecord[];
+  edges?: ApiEdgeRecord[];
+  threads: ThreadItem[];
+}
+
+export type NotificationKind =
+  | 'edit_request'
+  | 'edit_request_approved'
+  | 'edit_request_rejected'
+  | 'edit_permission_revoked'
+  | 'team_invited';
+
+export interface NotificationItem {
+  id: string;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  payload: Record<string, unknown>;
+  is_read: boolean;
+  actor_user_id?: string | null;
+  created_at: string;
+}
+
+export interface CollaboratorGrantItem {
+  grant_id: string;
+  user_id: string;
+  username: string;
+  nickname: string;
+  scope: 'canvas' | 'folder';
+  inherited_from_folder: boolean;
+  granted_at: string;
+}
+
+export interface PendingEditRequestItem {
+  request_id: string;
+  user_id: string;
+  username: string;
+  nickname: string;
+  message: string;
+  resource_type: 'canvas' | 'folder';
+  created_at: string;
+}
+
+export interface SearchSourceItem {
+  title: string;
+  url: string;
+  site?: string;
+  snippet?: string;
+}
+
+export interface AgentStepItem {
+  step: number;
+  summary: string;
+  nodeIds: string[];
+  status: 'running' | 'done' | 'error';
+}
+
+export interface AgentConfirmItem {
+  runId: string;
+  threadId?: string | null;
+  requestId: string;
+  nodeIds: string[];
+  titles: string[];
+  message: string;
+  status: 'pending' | 'approved' | 'rejected';
+}
+
+export interface AgentCostBreakdown {
+  llm: number;
+  generation: number;
+  tools: number;
+}
+
+export interface AgentCostState {
+  spentCny: number;
+  budgetCny: number | null;
+  breakdown: AgentCostBreakdown;
+  hasUnpriced?: boolean;
+}
+
+export interface AgentChangesetSummary {
+  created: number;
+  updated: number;
+  deleted: number;
+  connected: number;
+  grouped: number;
+  layout: number;
+  generated: number;
+  total: number;
+}
+
+export interface CreativeSpecOption {
+  label: string;
+  description?: string;
+}
+
+export interface CreativeSpecQuestion {
+  id: string;
+  header: string;
+  question?: string;
+  multi_select?: boolean;
+  multiSelect?: boolean;
+  options: CreativeSpecOption[];
+}
+
+export interface AgentClientAction {
+  action:
+    | 'download_zip'
+    | 'open_preview'
+    | 'open_settings'
+    | 'ask_specs'
+    | 'present_deliverables'
+    | 'compare_candidates';
+  nodeIds?: string[];
+  label: string;
+  questions?: CreativeSpecQuestion[];
+  options?: string[];
+}
+
+export const DEFAULT_PRECOMPACT_TOKENS = 120_000;
+export const DEFAULT_LIMIT_TOKENS = 160_000;
+export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
+
+export interface ThreadContextUsage {
+  tokens: number;
+  limit_tokens: number;
+  precompact_tokens: number;
+  cache_hit_rate?: number | null;
+  compacted_count: number;
+  context_window?: number;
+  system_tokens?: number;
+  tools_tokens?: number;
+  message_tokens?: number;
+  summary_preview?: string;
+}
+
+export interface ViewportSuggestion {
+  nodeIds: string[];
+  label?: string;
+  highlight?: boolean;
+  createdAt: number;
+}
+
+export interface AgentCursorState {
+  x: number;
+  y: number;
+  label: string;
+  color: string;
+  updatedAt: number;
+}
+
+export interface CompactionMeta {
+  beforeTokens?: number;
+  afterTokens?: number;
+  compactedCount?: number;
+  summary?: string;
+}
+
+export interface MessageAttachmentItem {
+  id?: string;
+  name?: string;
+  url?: string;
+  thumbnail_url?: string;
+  mime_type?: string;
+  node_id?: string;
+}
+
+export interface ReceptionMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system_stopped' | 'system_compacted';
+  content: string;
+  displayText?: string;
+  streaming?: boolean;
+  isError?: boolean;
+  selectedNodeIds?: string[];
+  attachments?: MessageAttachmentItem[];
+  annotationCount?: number;
+  thinkingSeconds?: number | null;
+  reasoning?: string;
+  searchSources?: SearchSourceItem[];
+  runId?: string;
+  steps?: AgentStepItem[];
+  changesetSummary?: AgentChangesetSummary;
+  reverted?: boolean;
+  costCny?: number;
+  costBreakdown?: AgentCostBreakdown;
+  budgetCny?: number | null;
+  hasUnpriced?: boolean;
+  suggestions?: string[];
+  clientActions?: AgentClientAction[];
+  compactionMeta?: CompactionMeta;
+  errorCode?: string;
+  createdAt: string;
+}
+
+export interface TaskBoardItem {
+  id: string;
+  runId?: string;
+  title: string;
+  agentColor?: string;
+  threadId?: string;
+  targetNodeId?: string;
+  status: 'pending' | 'ready' | 'running' | 'completed' | 'failed' | 'cancelled';
+  progress: number;
+}
+
+export interface FloatingAgentReplyState {
+  runId?: string;
+  threadId: string;
+  content: string;
+  suggestions?: string[];
+  clientActions?: AgentClientAction[];
+  completedCount?: number;
+  lastNodeId?: string;
+  canRevert?: boolean;
+  reverted?: boolean;
+}
+
+export type EventType =
+  | 'canvas.patch'
+  | 'canvas.remove'
+  | 'canvas.renamed'
+  | 'node.status'
+  | 'node.output'
+  | 'reception.thinking.delta'
+  | 'reception.message.delta'
+  | 'reception.message.done'
+  | 'thread.compacted'
+  | 'agent.step'
+  | 'agent.viewport'
+  | 'agent.client_action'
+  | 'agent.confirm.request'
+  | 'agent.confirm.resolved'
+  | 'task.plan.created'
+  | 'task.item.updated'
+  | 'run.waiting_approval'
+  | 'run.waiting_generation'
+  | 'run.cost'
+  | 'run.steer.queued'
+  | 'run.steer.removed'
+  | 'run.completed'
+  | 'run.failed'
+  | 'run.stopped'
+  | 'run.reverted'
+  | 'memory.saved'
+  | 'collab.presence'
+  | 'collab.spotlight'
+  | 'canvas.permission.updated'
+  | 'canvas.access.revoked'
+  | 'canvas.character_cards.updated'
+  | 'canvas.comments.updated'
+  | 'notification.created';
+
+export type CanvasEventType = EventType;
+
+export interface CanvasEventPayload {
+  type: EventType;
+  canvas_id: string;
+  run_id?: string | null;
+  thread_id?: string | null;
+  node_id?: string | null;
+  data: Record<string, unknown>;
+  timestamp?: string;
+}

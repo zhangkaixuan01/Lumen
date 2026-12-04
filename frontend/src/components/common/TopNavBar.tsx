@@ -1,0 +1,107 @@
+import { LumenLogo } from '@/components/common/LumenLogo';
+import { NotificationBellPopover } from '@/components/common/NotificationBellPopover';
+import { UserAccountPopover } from '@/components/common/UserAccountPopover';
+import { Button } from '@/components/ui';
+import { useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
+
+interface TopNavBarProps {
+  activeTab: 'home' | 'workspace';
+}
+
+export function TopNavBar({ activeTab }: TopNavBarProps) {
+  const goHome = useCanvasStore((s) => s.goHome);
+  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
+  const enterAuth = useCanvasStore((s) => s.enterAuth);
+
+  const token = useAuthStore((s) => s.token);
+  const user = useAuthStore((s) => s.user);
+  const setAuthMode = useAuthStore((s) => s.setAuthMode);
+  const setPendingIntent = useAuthStore((s) => s.setPendingIntent);
+
+  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
+  const { t } = useI18n();
+
+  const isAuthenticated = Boolean(token && user);
+  const isDark = resolvedTheme === 'dark';
+
+  const handleClickWorkspace = () => {
+    if (!isAuthenticated) {
+      setPendingIntent({ type: 'enter_workspace' });
+      setAuthMode('login');
+      enterAuth('login');
+      return;
+    }
+    enterWorkspace();
+  };
+
+  const handleClickLogin = () => {
+    setPendingIntent(null);
+    setAuthMode('login');
+    enterAuth('login');
+  };
+
+  return (
+    <header
+      style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+      className="relative flex h-14 w-full shrink-0 items-center justify-between border-b border-line bg-shell/80 px-3.5 backdrop-blur-md sm:px-5 md:px-8 select-none"
+    >
+      {/* Left: Brand Lockup + Inline Primary Navigation */}
+      <div className="flex min-w-0 items-center gap-3 sm:gap-6">
+        <button
+          type="button"
+          onClick={goHome}
+          aria-label="Lumen"
+          className="inline-flex shrink-0 items-center text-left transition-opacity hover:opacity-85 cursor-pointer"
+        >
+          <LumenLogo size={20} tone={isDark ? 'light' : 'dark'} showWordmark animateOnBoot />
+        </button>
+
+        <nav aria-label={t.nav.mainAria} className="flex min-w-0 items-center gap-1">
+          <button
+            type="button"
+            aria-current={activeTab === 'home' ? 'page' : undefined}
+            onClick={goHome}
+            className={`inline-flex h-8 items-center rounded-[8px] px-3 text-[13px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              activeTab === 'home'
+                ? 'bg-control text-fg'
+                : 'text-fg-muted hover:bg-hover hover:text-fg'
+            }`}
+          >
+            {t.nav.home}
+          </button>
+
+          <button
+            type="button"
+            aria-current={activeTab === 'workspace' ? 'page' : undefined}
+            onClick={handleClickWorkspace}
+            className={`inline-flex h-8 items-center rounded-[8px] px-3 text-[13px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              activeTab === 'workspace'
+                ? 'bg-control text-fg'
+                : 'text-fg-muted hover:bg-hover hover:text-fg'
+            }`}
+          >
+            {t.nav.workspace}
+          </button>
+        </nav>
+      </div>
+
+      {/* Right: Guest Login CTA OR Notification Bell + Unified Account Popover */}
+      <div className="flex shrink-0 items-center gap-2">
+        {!isAuthenticated ? (
+          <Button variant="primary" size="sm" onClick={handleClickLogin}>
+            {t.nav.login}
+          </Button>
+        ) : (
+          <>
+            <NotificationBellPopover variant="topnav" />
+            <UserAccountPopover variant="bar" />
+          </>
+        )}
+      </div>
+    </header>
+  );
+}

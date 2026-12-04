@@ -1,0 +1,91 @@
+import type { UserPreferencesData } from '@/types/canvas';
+import { API_BASE, authHeaders, parseErrorMessage } from './client';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  nickname: string;
+  email?: string | null;
+  phone?: string | null;
+  avatar_url?: string | null;
+  preferences?: UserPreferencesData;
+}
+
+export interface AuthResponse {
+  access_token: string;
+  token_type: string;
+  user: AuthUser;
+}
+
+export async function registerUser(payload: {
+  nickname: string;
+  username: string;
+  password: string;
+  email?: string;
+  phone?: string;
+}): Promise<AuthResponse> {
+  const res = await fetch(`${API_BASE}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nickname: payload.nickname,
+      username: payload.username,
+      password: payload.password,
+      email: payload.email?.trim() || null,
+      phone: payload.phone?.trim() || null,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '注册失败，请检查输入信息'));
+  }
+  return res.json();
+}
+
+export async function loginUser(username: string, password: string): Promise<AuthResponse> {
+  const res = await fetch(`${API_BASE}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '登录失败，请检查用户名和密码'));
+  }
+  return res.json();
+}
+
+export async function fetchCurrentUser(): Promise<AuthUser> {
+  const res = await fetch(`${API_BASE}/auth/me`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('Unauthorized');
+  }
+  return res.json();
+}
+
+export async function updateUserPreferencesApi(
+  patch: UserPreferencesData,
+): Promise<AuthUser> {
+  const res = await fetch(`${API_BASE}/auth/preferences`, {
+    method: 'PATCH',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '保存偏好设置失败'));
+  return res.json();
+}
+
+export async function updateUserProfileApi(patch: {
+  nickname?: string;
+  email?: string;
+  phone?: string;
+  bio?: string;
+}): Promise<AuthUser> {
+  const res = await fetch(`${API_BASE}/auth/profile`, {
+    method: 'PATCH',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '保存个人资料失败'));
+  return res.json();
+}

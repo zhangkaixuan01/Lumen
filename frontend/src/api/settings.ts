@@ -1,0 +1,90 @@
+import { API_BASE, authHeaders, parseErrorMessage } from './client';
+
+export type ProviderSettingKey =
+  | 'deepseek_api_key'
+  | 'volcengine_ark_api_key'
+  | 'volcengine_speech_api_key';
+
+export interface ProviderFieldState {
+  value: string;
+  configured: boolean;
+}
+
+export interface ProviderSettingsData {
+  fields: Partial<Record<ProviderSettingKey, ProviderFieldState>>;
+  deepseek_enabled: boolean;
+  ark_enabled: boolean;
+  speech_enabled: boolean;
+}
+
+export async function fetchProviderSettingsApi(): Promise<ProviderSettingsData> {
+  const res = await fetch(`${API_BASE}/settings/providers`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载模型服务配置失败'));
+  return res.json();
+}
+
+export async function updateProviderSettingsApi(
+  patch: Partial<Record<ProviderSettingKey, string>>,
+): Promise<ProviderSettingsData> {
+  const res = await fetch(`${API_BASE}/settings/providers`, {
+    method: 'PUT',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '保存模型服务配置失败'));
+  return res.json();
+}
+
+export interface DeepSeekBalanceInfo {
+  currency: string;
+  total_balance: string;
+  granted_balance: string;
+  topped_up_balance: string;
+}
+
+export interface DeepSeekBalanceData {
+  is_available: boolean;
+  balance_infos: DeepSeekBalanceInfo[];
+}
+
+export async function fetchDeepSeekBalanceApi(draftApiKey?: string): Promise<DeepSeekBalanceData> {
+  const trimmed = draftApiKey?.trim();
+  const res = trimmed
+    ? await fetch(`${API_BASE}/settings/providers/deepseek/balance`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ api_key: trimmed }),
+      })
+    : await fetch(`${API_BASE}/settings/providers/deepseek/balance`, {
+        headers: authHeaders(),
+      });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '查询 DeepSeek 账户余额失败'));
+  return res.json();
+}
+
+export interface VolcengineModelStatusItem {
+  model_id: string;
+  label: string;
+  category: 'llm' | 'image' | 'video';
+  status: 'available' | 'not_activated' | 'not_found' | 'auth_error' | 'quota_error' | 'error';
+  detail: string;
+}
+
+export interface VolcengineModelCheckResult {
+  checked_at: string;
+  open_management_url: string;
+  models: VolcengineModelStatusItem[];
+}
+
+export async function checkVolcengineModelsApi(
+  apiKey?: string,
+): Promise<VolcengineModelCheckResult> {
+  const trimmed = apiKey?.trim();
+  const res = await fetch(`${API_BASE}/settings/providers/volcengine/check-models`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(trimmed ? { api_key: trimmed } : {}),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '检测火山模型开通状态失败'));
+  return res.json();
+}

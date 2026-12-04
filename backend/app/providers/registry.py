@@ -1,0 +1,205 @@
+"""Central ModelRegistry resolving '<provider>:<model_id>' across all modalities & vendors."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from functools import lru_cache
+from typing import Literal
+
+from app.core.config import Settings, get_settings
+from app.providers.base import (
+    AudioProvider,
+    ImageGenProvider,
+    LLMProvider,
+    VideoGenProvider,
+)
+from app.providers.deepseek import DeepSeekAudioProvider, DeepSeekLLMProvider
+from app.providers.openai_compat import OpenAICompatLLMProvider
+from app.providers.volcengine import (
+    VolcengineAudioProvider,
+    VolcengineImageProvider,
+    VolcengineLLMProvider,
+    VolcengineVideoProvider,
+)
+
+Modality = Literal["agent", "llm", "vlm", "audio_understanding", "image", "video", "audio"]
+
+ALLOWED_AGENT_SPECS: set[str] = {
+    "deepseek:deepseek-v4-pro",
+    "deepseek:deepseek-flash",
+}
+
+
+def parse_model_spec(spec: str) -> tuple[str, str]:
+    """Split '<provider>:<model_id>' into (provider, model_id)."""
+    if ":" not in spec:
+        raise ValueError(
+            f"Invalid model spec {spec!r}. Expected '<provider>:<model_id>', "
+            "e.g. 'volcengine:doubao-1-5-pro-32k'."
+        )
+    provider, model_id = spec.split(":", 1)
+    return provider.strip(), model_id.strip()
+
+
+class ModelRegistry:
+    """Configuration-driven registry supporting Volcengine first and arbitrary future vendors."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._llm: dict[str, LLMProvider] = {}
+        self._image: dict[str, ImageGenProvider] = {}
+        self._video: dict[str, VideoGenProvider] = {}
+        self._audio: dict[str, AudioProvider] = {}
+        self._register_defaults()
+
+    def _register_defaults(self) -> None:
+        # 1. Official DeepSeek Responses API + Cloud TTS/ASR
+        self.register_llm("deepseek", DeepSeekLLMProvider(self.settings))
+        self.register_audio("deepseek", DeepSeekAudioProvider(self.settings))
+
+        # 2. Volcengine (Media node generation: Text / Seedream Image / Seedance Video / Seed Audio)
+        self.register_llm("volcengine", VolcengineLLMProvider(self.settings))
+        self.register_image("volcengine", VolcengineImageProvider(self.settings))
+        self.register_video("volcengine", VolcengineVideoProvider(self.settings))
+        self.register_audio("volcengine", VolcengineAudioProvider(self.settings))
+
+        # 3. Generic OpenAI-compatible provider (extensible to OpenAI / Gemini / etc.)
+        self.register_llm(
+            "openai",
+            OpenAICompatLLMProvider(
+                provider_name="openai",
+                api_key=self.settings.openai_api_key,
+                base_url=self.settings.openai_base_url,
+            ),
+        )
+
+    def register_llm(self, name: str, provider: LLMProvider) -> None:
+        self._llm[name] = provider
+
+    def register_image(self, name: str, provider: ImageGenProvider) -> None:
+        self._image[name] = provider
+
+    def register_video(self, name: str, provider: VideoGenProvider) -> None:
+        self._video[name] = provider
+
+    def register_audio(self, name: str, provider: AudioProvider) -> None:
+        self._audio[name] = provider
+
+    def default_spec(self, modality: Modality) -> str:
+        mapping = {
+            "agent": self.settings.default_agent_model,
+            "llm": self.settings.default_llm_model,
+            "vlm": self.settings.default_vlm_model,
+            "audio_understanding": self.settings.default_audio_understanding_model,
+            "image": self.settings.default_image_model,
+            "video": self.settings.default_video_model,
+            "audio": self.settings.default_audio_model,
+        }
+        return mapping[modality]
+
+    def resolve_agent_llm(self, spec: str | None = None) -> tuple[LLMProvider, str]:
+        """Resolve the Agent base LLM (defaults to official DeepSeek `deepseek-flash`)."""
+        normalized = (spec or "").strip()
+        if normalized in ("deepseek-v4-pro", "deepseek-flash"):
+            normalized = f"deepseek:{normalized}"
+        if normalized not in ALLOWED_AGENT_SPECS:
+            normalized = self.default_spec("agent")
+        return self.resolve_llm(normalized)
+
+    def resolve_llm(self, spec: str | None = None) -> tuple[LLMProvider, str]:
+        provider_name, model_id = parse_model_spec(spec or self.default_spec("llm"))
+        provider = self._llm.get(provider_name)
+        if provider is None:
+            raise ValueError(f"Unknown LLM provider {provider_name!r}. Registered: {list(self._llm)}")
+        return provider, model_id
+
+    def resolve_image(self, spec: str | None = None) -> tuple[ImageGenProvider, str]:
+        provider_name, model_id = parse_model_spec(spec or self.default_spec("image"))
+        provider = self._image.get(provider_name)
+        if provider is None:
+            raise ValueError(
+                f"Unknown Image provider {provider_name!r}. Registered: {list(self._image)}"
+            )
+        return provider, model_id
+
+    def resolve_video(self, spec: str | None = None) -> tuple[VideoGenProvider, str]:
+        provider_name, model_id = parse_model_spec(spec or self.default_spec("video"))
+        provider = self._video.get(provider_name)
+        if provider is None:
+            raise ValueError(
+                f"Unknown Video provider {provider_name!r}. Registered: {list(self._video)}"
+            )
+        return provider, model_id
+
+    def resolve_audio(self, spec: str | None = None) -> tuple[AudioProvider, str]:
+        raw = (spec or "").strip()
+        if raw.lower().startswith("deepseek:"):
+            _, model_id = parse_model_spec(raw)
+            return self._audio["deepseek"], (model_id or "deepseek-tts")
+        if raw.lower() in ("deepseek", "deepseek-tts"):
+            return self._audio["deepseek"], "deepseek-tts"
+
+        provider_name, model_id = parse_model_spec(raw or self.default_spec("audio"))
+        has_volc_speech = bool(
+            self.settings.volcengine_speech_api_key
+            or (
+                self.settings.volcengine_speech_app_id
+                and self.settings.volcengine_speech_access_token
+            )
+        )
+        if (
+            provider_name == "volcengine"
+            and not has_volc_speech
+            and bool(self.settings.deepseek_api_key)
+        ):
+            return self._audio["deepseek"], "deepseek-tts"
+
+        provider = self._audio.get(provider_name)
+        if provider is None:
+            raise ValueError(
+                f"Unknown Audio provider {provider_name!r}. Registered: {list(self._audio)}"
+            )
+        return provider, model_id
+
+
+@lru_cache(maxsize=1)
+def get_model_registry() -> ModelRegistry:
+    """Global registry built purely from `.env` (used by health checks & tests)."""
+    return ModelRegistry(get_settings())
+
+
+_CREDENTIAL_REGISTRY_CACHE: OrderedDict[tuple[str, str, str], ModelRegistry] = OrderedDict()
+_CREDENTIAL_REGISTRY_MAX = 64
+
+
+def get_registry_for_credentials(
+    *,
+    deepseek_api_key: str = "",
+    ark_api_key: str = "",
+    speech_api_key: str = "",
+) -> ModelRegistry:
+    """Registry using one user's personal DeepSeek & Volcengine keys (global base URLs / models).
+
+    Personal keys are never mixed with the server `.env` keys: an unconfigured user
+    runs in local sandbox mode only in tests when `allow_sandbox=True`.
+    """
+    cache_key = (deepseek_api_key or "", ark_api_key or "", speech_api_key or "")
+    cached = _CREDENTIAL_REGISTRY_CACHE.get(cache_key)
+    if cached is not None:
+        _CREDENTIAL_REGISTRY_CACHE.move_to_end(cache_key)
+        return cached
+    scoped = get_settings().model_copy(
+        update={
+            "deepseek_api_key": cache_key[0],
+            "volcengine_ark_api_key": cache_key[1],
+            "volcengine_speech_api_key": cache_key[2],
+            "volcengine_speech_app_id": "",
+            "volcengine_speech_access_token": "",
+            "openai_api_key": "",
+        }
+    )
+    registry = ModelRegistry(scoped)
+    _CREDENTIAL_REGISTRY_CACHE[cache_key] = registry
+    while len(_CREDENTIAL_REGISTRY_CACHE) > _CREDENTIAL_REGISTRY_MAX:
+        _CREDENTIAL_REGISTRY_CACHE.popitem(last=False)
+    return registry

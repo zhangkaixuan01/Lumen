@@ -1,0 +1,1054 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  AtSign,
+  Check,
+  FolderOpen,
+  ImagePlus,
+  Layers,
+  Lock,
+  Pencil,
+  Plus,
+  Sparkles,
+  Star,
+  Trash2,
+  Upload,
+  UserRound,
+  Volume2,
+  X,
+} from 'lucide-react';
+import { uploadAssetFile } from '@/api';
+import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
+import {
+  Badge,
+  Button,
+  Chip,
+  EmptyState,
+  IconButton,
+  Input,
+  SegmentedControl,
+  Skeleton,
+  Textarea,
+} from '@/components/ui';
+import { AUDIO_VOICE_OPTIONS } from '@/config/models';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { usePresence } from '@/hooks/usePresence';
+import { LAYERS } from '@/lib/layers';
+import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { CharacterCardItem, LumenMediaNode, LumenNode } from '@/types/canvas';
+
+const EMPTY_NODES: LumenNode[] = [];
+
+const ROLE_TAG_PRESETS = ['主角', '配角', '场景锚点', '反派', '品牌IP'] as const;
+
+type CardScopeTab = 'project' | 'canvas';
+
+interface DraftCardForm {
+  id: string;
+  name: string;
+  role_tag: string;
+  description: string;
+  reference_image_urls: string[];
+  avatar_url: string | null;
+  voice_id: string | null;
+  negative_prompt: string;
+}
+
+function makeCharId(): string {
+  return `char_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function emptyDraftForm(): DraftCardForm {
+  return {
+    id: makeCharId(),
+    name: '',
+    role_tag: '主角',
+    description: '',
+    reference_image_urls: [],
+    avatar_url: null,
+    voice_id: null,
+    negative_prompt: '',
+  };
+}
+
+function cleanAutoNodeTitle(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim().replace(/^@+/, '');
+  if (
+    !trimmed ||
+    /^(Image|图片|图像|未命名|本地上传)(\s+\d+)?$/i.test(trimmed) ||
+    /\.(png|jpe?g|webp|gif)$/i.test(trimmed)
+  ) {
+    return '';
+  }
+  return trimmed.slice(0, 32);
+}
+
+export function CharacterCardsModal() {
+  const open = useRuntimeStore((s) => s.characterModalOpen);
+  const draftFromNodeId = useRuntimeStore((s) => s.characterModalDraftFromNodeId);
+  const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
+  const insertTextIntoComposer = useRuntimeStore((s) => s.insertTextIntoComposer);
+  const showToast = useRuntimeStore((s) => s.showToast);
+
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const activeFolderId = useCanvasStore((s) => s.activeFolderId);
+  const activeFolderName = useCanvasStore((s) => s.activeFolderName);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
+  const activeCanvasTitle = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.title || '当前画布',
+  );
+  const folderCards = useCanvasStore((s) => s.folderCharacterCards);
+  const canvasCards = useCanvasStore((s) => s.canvasCharacterCards);
+  const loadFolderCharacterCards = useCanvasStore((s) => s.loadFolderCharacterCards);
+  const saveFolderCharacterCards = useCanvasStore((s) => s.saveFolderCharacterCards);
+  const loadCanvasCharacterCards = useCanvasStore((s) => s.loadCanvasCharacterCards);
+  const saveCanvasCharacterCards = useCanvasStore((s) => s.saveCanvasCharacterCards);
+  const nodes = useCanvasStore((s) => (open ? s.nodes : EMPTY_NODES));
+
+  const presence = usePresence(open, 200);
+
+  const [scope, setScope] = useState<CardScopeTab>(() =>
+    activeFolderId ? 'project' : 'canvas',
+  );
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [uploadingRef, setUploadingRef] = useState(false);
+  const [canvasPickerOpen, setCanvasPickerOpen] = useState(false);
+  const [formError, setFormError] = useState('');
+
+  // null = closed/browsing; 'new' or card.id = editing in right pane
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [draft, setDraft] = useState<DraftCardForm>(emptyDraftForm);
+  const [pendingDeleteCard, setPendingDeleteCard] = useState<CharacterCardItem | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const backdropPointerDownRef = useRef(false);
+
+  const canEditProject = Boolean(activeFolderId) && activeFolderCanEdit;
+  const canEditCanvas = canEditActiveCanvas;
+  const canEditCurrentTab = scope === 'project' ? canEditProject : canEditCanvas;
+  const currentCards = scope === 'project' ? folderCards : canvasCards;
+
+  const canvasImageNodes = useMemo(
+    () =>
+      nodes.filter(
+        (n): n is LumenMediaNode =>
+          n.type === 'mediaNode' &&
+          !n.hidden &&
+          n.data.modality === 'image' &&
+          Boolean(n.data.output?.url || n.data.output?.thumbnail_url),
+      ),
+    [nodes],
+  );
+
+  useEscapeLayer(
+    open,
+    () => {
+      if (saving || pendingDeleteCard) return true;
+      if (canvasPickerOpen) {
+        setCanvasPickerOpen(false);
+        return true;
+      }
+      openCharacterModal(false);
+      return true;
+    },
+    LAYERS.CHARACTER_MODAL,
+  );
+
+  // Sync fresh cards & optional prefill from ImageMediaNode when modal opens
+  useEffect(() => {
+    if (!open) {
+      backdropPointerDownRef.current = false;
+      return;
+    }
+    setFormError('');
+    setCanvasPickerOpen(false);
+    setPendingDeleteCard(null);
+
+    const preferredScope: CardScopeTab = activeFolderId
+      ? activeFolderCanEdit
+        ? 'project'
+        : canEditActiveCanvas
+          ? 'canvas'
+          : 'project'
+      : 'canvas';
+    setScope(preferredScope);
+
+    if (draftFromNodeId) {
+      const srcNode = useCanvasStore
+        .getState()
+        .nodes.find(
+          (n): n is LumenMediaNode =>
+            n.id === draftFromNodeId && n.type === 'mediaNode' && n.data.modality === 'image',
+        );
+      const imgUrl = srcNode?.data.output?.url || srcNode?.data.output?.thumbnail_url || '';
+      const rawPrompt = (srcNode?.data.prompt || '').trim();
+      const cleanDesc = /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(rawPrompt)
+        ? ''
+        : rawPrompt;
+      setEditingKey('new');
+      setDraft({
+        id: makeCharId(),
+        name: cleanAutoNodeTitle(srcNode?.data.title),
+        role_tag: '主角',
+        description: cleanDesc,
+        reference_image_urls: imgUrl ? [imgUrl] : [],
+        avatar_url: imgUrl || null,
+        voice_id: null,
+        negative_prompt: '',
+      });
+    } else {
+      setEditingKey(null);
+      setDraft(emptyDraftForm());
+    }
+
+    let cancelled = false;
+    setLoading(true);
+    Promise.allSettled([
+      activeFolderId ? loadFolderCharacterCards(activeFolderId) : Promise.resolve([]),
+      activeCanvasId ? loadCanvasCharacterCards(activeCanvasId) : Promise.resolve([]),
+    ]).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    draftFromNodeId,
+    activeFolderId,
+    activeCanvasId,
+    activeFolderCanEdit,
+    canEditActiveCanvas,
+    loadFolderCharacterCards,
+    loadCanvasCharacterCards,
+  ]);
+
+  if (!presence.mounted || typeof document === 'undefined') return null;
+
+  const handleStartNew = () => {
+    if (!canEditCurrentTab) return;
+    setFormError('');
+    setCanvasPickerOpen(false);
+    setEditingKey('new');
+    setDraft(emptyDraftForm());
+  };
+
+  const handleStartEdit = (card: CharacterCardItem) => {
+    setFormError('');
+    setCanvasPickerOpen(false);
+    setEditingKey(card.id);
+    setDraft({
+      id: card.id,
+      name: card.name || '',
+      role_tag: card.role_tag || '主角',
+      description: card.description || '',
+      reference_image_urls: [...(card.reference_image_urls ?? [])],
+      avatar_url: card.avatar_url ?? card.reference_image_urls?.[0] ?? null,
+      voice_id: card.voice_id ?? null,
+      negative_prompt: card.negative_prompt || '',
+    });
+  };
+
+  const handleDeleteCard = async (card: CharacterCardItem) => {
+    if (!canEditCurrentTab || saving) return;
+    setSaving(true);
+    setFormError('');
+    try {
+      const nextList = currentCards.filter((c) => c.id !== card.id);
+      if (scope === 'project' && activeFolderId) {
+        await saveFolderCharacterCards(activeFolderId, nextList);
+      } else {
+        await saveCanvasCharacterCards(nextList, activeCanvasId);
+      }
+      if (editingKey === card.id) {
+        setEditingKey(null);
+      }
+      setPendingDeleteCard(null);
+      showToast(`已删除角色卡「@${card.name}」`, 'info');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '删除角色卡失败';
+      setFormError(msg);
+      showToast(msg, 'warning');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUploadLocalRef = async (file: File | undefined) => {
+    if (!file || !canEditCurrentTab) return;
+    const check = validateMediaUploadFile(file);
+    if (!check.ok || check.modality !== 'image') {
+      setFormError(check.error || '请上传 PNG / JPG / WEBP 图片');
+      return;
+    }
+    setUploadingRef(true);
+    setFormError('');
+    try {
+      const uploaded = await uploadAssetFile(file);
+      setDraft((prev) => {
+        const nextRefs = prev.reference_image_urls.includes(uploaded.url)
+          ? prev.reference_image_urls
+          : [...prev.reference_image_urls, uploaded.url];
+        return {
+          ...prev,
+          reference_image_urls: nextRefs,
+          avatar_url: prev.avatar_url || uploaded.url,
+        };
+      });
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : '上传参考图失败');
+    } finally {
+      setUploadingRef(false);
+    }
+  };
+
+  const handleToggleCanvasImageUrl = (url: string) => {
+    if (!url || !canEditCurrentTab) return;
+    setDraft((prev) => {
+      const exists = prev.reference_image_urls.includes(url);
+      const nextRefs = exists
+        ? prev.reference_image_urls.filter((u) => u !== url)
+        : [...prev.reference_image_urls, url];
+      const nextAvatar =
+        prev.avatar_url === url ? (nextRefs[0] ?? null) : (prev.avatar_url ?? nextRefs[0] ?? null);
+      return {
+        ...prev,
+        reference_image_urls: nextRefs,
+        avatar_url: nextAvatar,
+      };
+    });
+  };
+
+  const saveDraftInternal = async (opts?: {
+    silentToast?: boolean;
+  }): Promise<CharacterCardItem | null> => {
+    if (!canEditCurrentTab || saving) return null;
+    const cleanName = draft.name.trim().replace(/^@+/, '').replace(/\s+/g, '');
+    if (!cleanName) {
+      setFormError('请填写角色名称（例如：林夏）');
+      return null;
+    }
+    const duplicate = currentCards.some(
+      (c) => c.id !== draft.id && c.name.trim().toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (duplicate) {
+      setFormError(`当前列表已存在同名角色「@${cleanName}」`);
+      return null;
+    }
+
+    const nowIso = new Date().toISOString();
+    const existing = currentCards.find((c) => c.id === draft.id);
+    const nextItem: CharacterCardItem = {
+      id: draft.id || makeCharId(),
+      name: cleanName,
+      role_tag: draft.role_tag.trim() || '主角',
+      description: draft.description.trim(),
+      reference_image_urls: draft.reference_image_urls,
+      avatar_url: draft.avatar_url || draft.reference_image_urls[0] || null,
+      voice_id: draft.voice_id || null,
+      negative_prompt: draft.negative_prompt.trim() || undefined,
+      created_at: existing?.created_at || nowIso,
+      updated_at: nowIso,
+    };
+
+    const nextList = existing
+      ? currentCards.map((c) => (c.id === nextItem.id ? nextItem : c))
+      : [...currentCards, nextItem];
+
+    setSaving(true);
+    setFormError('');
+    try {
+      if (scope === 'project' && activeFolderId) {
+        await saveFolderCharacterCards(activeFolderId, nextList);
+      } else {
+        await saveCanvasCharacterCards(nextList, activeCanvasId);
+      }
+      setEditingKey(null);
+      if (!opts?.silentToast) {
+        showToast(
+          existing
+            ? `已更新角色资产卡「@${cleanName}」`
+            : `已创建角色资产卡「@${cleanName}」，输入 @${cleanName} 即可一键锁定一致性`,
+          'success',
+        );
+      }
+      return nextItem;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存角色资产卡失败';
+      setFormError(msg);
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveDraft = async () => {
+    await saveDraftInternal();
+  };
+
+  const persistedEditingCard =
+    editingKey && editingKey !== 'new'
+      ? (currentCards.find((c) => c.id === editingKey) ?? null)
+      : null;
+
+  const isEditingDirty = (() => {
+    if (!persistedEditingCard) return false;
+    const cleanName = draft.name.trim().replace(/^@+/, '').replace(/\s+/g, '');
+    const origRefs = persistedEditingCard.reference_image_urls ?? [];
+    const origAvatar = persistedEditingCard.avatar_url ?? origRefs[0] ?? null;
+    const draftAvatar = draft.avatar_url || draft.reference_image_urls[0] || null;
+    return (
+      cleanName !== (persistedEditingCard.name || '') ||
+      (draft.role_tag.trim() || '主角') !== (persistedEditingCard.role_tag || '主角') ||
+      draft.description.trim() !== (persistedEditingCard.description || '') ||
+      (draft.voice_id || null) !== (persistedEditingCard.voice_id ?? null) ||
+      draft.negative_prompt.trim() !== (persistedEditingCard.negative_prompt || '') ||
+      draftAvatar !== origAvatar ||
+      draft.reference_image_urls.length !== origRefs.length ||
+      draft.reference_image_urls.some((u, idx) => u !== origRefs[idx])
+    );
+  })();
+
+  const persistedOrDraftName = (
+    canEditCurrentTab && isEditingDirty
+      ? draft.name.trim() || persistedEditingCard?.name || ''
+      : persistedEditingCard?.name || draft.name.trim()
+  )
+    .replace(/^@+/, '')
+    .replace(/\s+/g, '');
+
+  const handleInsertToChat = (card: CharacterCardItem) => {
+    if (!canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    insertTextIntoComposer(`@${card.name}`);
+    openCharacterModal(false);
+    showToast(`已将 @${card.name} 插入对话输入框`, 'success');
+  };
+
+  const handleInsertEditingCardToChat = async () => {
+    if (!canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (saving || uploadingRef) return;
+    if (canEditCurrentTab && isEditingDirty) {
+      const saved = await saveDraftInternal({ silentToast: true });
+      if (!saved) return;
+      handleInsertToChat(saved);
+      return;
+    }
+    const targetName = (persistedEditingCard?.name || draft.name.trim())
+      .replace(/^@+/, '')
+      .replace(/\s+/g, '');
+    if (!targetName) return;
+    handleInsertToChat(
+      persistedEditingCard ?? {
+        id: draft.id,
+        name: targetName,
+        description: draft.description,
+        reference_image_urls: draft.reference_image_urls,
+      },
+    );
+  };
+
+  return (
+    <>
+      {createPortal(
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="角色资产卡管理"
+          style={{ zIndex: LAYERS.CHARACTER_MODAL }}
+          onPointerDown={(e) => {
+            backdropPointerDownRef.current = e.target === e.currentTarget;
+          }}
+          onPointerUp={(e) => {
+            if (e.target !== e.currentTarget) backdropPointerDownRef.current = false;
+          }}
+          onClick={(e) => {
+            const shouldClose =
+              e.target === e.currentTarget && backdropPointerDownRef.current && !saving;
+            backdropPointerDownRef.current = false;
+            if (shouldClose) openCharacterModal(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape') e.stopPropagation();
+          }}
+          className={`fixed inset-0 flex items-center justify-center p-4 transition-opacity duration-180 ${
+            presence.active ? 'bg-scrim opacity-100 backdrop-blur-[2px]' : 'pointer-events-none opacity-0'
+          }`}
+        >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`flex h-[min(660px,calc(100dvh-32px))] w-[min(960px,calc(100vw-32px))] flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-[13px] text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+          presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
+        }`}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            void handleUploadLocalRef(f);
+          }}
+        />
+
+        {/* Header */}
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-line bg-control text-accent">
+              <UserRound className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[16px] font-semibold text-fg">角色资产卡</h2>
+                <Badge tone="accent">@角色名 跨镜一致性锁定</Badge>
+              </div>
+              <p className="mt-0.5 truncate text-[12px] text-fg-muted">
+                绑定角色外观特征、多角度参考图与固定音色；在节点或对话中输入 @角色名 自动注入设定与参考锚点。
+              </p>
+            </div>
+          </div>
+
+          <IconButton
+            disabled={saving}
+            onClick={() => openCharacterModal(false)}
+            aria-label="关闭"
+          >
+            <X className="h-4 w-4" />
+          </IconButton>
+        </header>
+
+        {/* Body: Left Scope + Cards List | Right Editor / Inspector */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[356px_minmax(0,1fr)] md:overflow-hidden">
+          {/* Left Column */}
+          <div className="flex min-h-0 flex-col border-b border-line bg-panel/60 p-4 md:border-r md:border-b-0">
+            <SegmentedControl<CardScopeTab>
+              fullWidth
+              size="md"
+              value={scope}
+              onChange={(next) => {
+                setScope(next);
+                setEditingKey(null);
+                setFormError('');
+              }}
+              options={[
+                {
+                  value: 'project',
+                  icon: <FolderOpen className="h-3.5 w-3.5 shrink-0" />,
+                  label: activeFolderId
+                    ? `项目共享 (${folderCards.length})`
+                    : '项目共享',
+                },
+                {
+                  value: 'canvas',
+                  icon: <Layers className="h-3.5 w-3.5 shrink-0" />,
+                  label: `当前画布 (${canvasCards.length})`,
+                },
+              ]}
+            />
+
+            {/* Scope Subtitle & Add CTA */}
+            <div className="mt-3 mb-2.5 flex items-center justify-between gap-2 px-0.5">
+              <div className="min-w-0 truncate text-[12px] text-fg-muted">
+                {scope === 'project'
+                  ? activeFolderId
+                    ? `项目「${activeFolderName || '当前项目'}」全分集共享`
+                    : '独立画布未归属项目文件夹'
+                  : `仅「${activeCanvasTitle}」生效（同名覆盖项目卡）`}
+              </div>
+
+              {scope === 'project' && !activeFolderId ? null : canEditCurrentTab ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<Plus className="h-3.5 w-3.5" />}
+                  onClick={handleStartNew}
+                >
+                  新建角色
+                </Button>
+              ) : (
+                <Badge tone="neutral">
+                  <Lock className="h-3 w-3" />
+                  <span>只读</span>
+                </Badge>
+              )}
+            </div>
+
+            {/* Cards List */}
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
+              {scope === 'project' && !activeFolderId ? (
+                <div className="flex h-full flex-col justify-center rounded-[12px] border border-dashed border-line">
+                  <EmptyState
+                    icon={<FolderOpen className="h-5 w-5" />}
+                    title="当前为独立单张画布"
+                    description="请切换到「当前画布」创建角色；当画布归入项目后，项目共享角色卡将跨分集自动生效。"
+                    action={
+                      <Button variant="primary" size="sm" onClick={() => setScope('canvas')}>
+                        切换到当前画布角色卡
+                      </Button>
+                    }
+                    className="py-8"
+                  />
+                </div>
+              ) : loading && currentCards.length === 0 ? (
+                <div className="space-y-2">
+                  <Skeleton className="h-24 w-full rounded-[12px]" />
+                  <Skeleton className="h-24 w-full rounded-[12px]" />
+                </div>
+              ) : currentCards.length === 0 ? (
+                <div className="flex h-full flex-col justify-center rounded-[12px] border border-dashed border-line">
+                  <EmptyState
+                    icon={<UserRound className="h-5 w-5" />}
+                    title={`暂无${scope === 'project' ? '项目共享' : '当前画布'}角色卡`}
+                    description="新建角色或在任意图片节点上右键「存为角色资产卡」，即可锁定人物外观与配音。"
+                    className="py-8"
+                  />
+                </div>
+              ) : (
+                currentCards.map((card) => {
+                  const isEditingThis = editingKey === card.id;
+                  const avatar = card.avatar_url || card.reference_image_urls?.[0] || '';
+                  const voiceMeta = card.voice_id
+                    ? AUDIO_VOICE_OPTIONS.find((v) => v.id === card.voice_id)
+                    : null;
+
+                  return (
+                    <div
+                      key={card.id}
+                      onClick={() => handleStartEdit(card)}
+                      className={`group rounded-[12px] border p-3 transition-colors cursor-pointer ${
+                        isEditingThis
+                          ? 'border-accent bg-accent-soft/35 shadow-lm-sm'
+                          : 'border-line bg-panel hover:border-line-strong'
+                      }`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-[10px] border border-line bg-control">
+                          {avatar ? (
+                            <img
+                              src={avatar}
+                              alt={card.name}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <UserRound className="h-5 w-5 text-fg-faint" />
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <Badge tone="accent" className="max-w-[160px] truncate text-[12px]">
+                                @{card.name}
+                              </Badge>
+                              {card.role_tag && <Badge tone="neutral">{card.role_tag}</Badge>}
+                            </div>
+
+                            {canEditCurrentTab && (
+                              <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                                <IconButton
+                                  size="xs"
+                                  title="编辑角色卡"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleStartEdit(card);
+                                  }}
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </IconButton>
+                                <IconButton
+                                  size="xs"
+                                  tone="danger"
+                                  title="删除角色卡"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPendingDeleteCard(card);
+                                  }}
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </IconButton>
+                              </div>
+                            )}
+                          </div>
+
+                          <p className="mt-1.5 line-clamp-2 text-[12px] leading-relaxed text-fg-muted">
+                            {card.description || '暂未填写外观描述'}
+                          </p>
+
+                          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 text-[11px] text-fg-faint tabular-nums">
+                              <span>参考图 {card.reference_image_urls?.length ?? 0} 张</span>
+                              {voiceMeta && (
+                                <>
+                                  <span>·</span>
+                                  <span className="inline-flex items-center gap-0.5 text-fg-muted">
+                                    <Volume2 className="h-3 w-3" />
+                                    {voiceMeta.label}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            {canEditActiveCanvas && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleInsertToChat(card);
+                                }}
+                                className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[11px] font-medium text-fg transition-colors hover:border-accent/40 hover:bg-accent-soft hover:text-accent cursor-pointer"
+                              >
+                                <AtSign className="h-2.5 w-2.5" />
+                                <span>插入 @角色</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Right Column: Card Form / Detail View */}
+          <div className="flex min-h-0 flex-col justify-between overflow-y-auto p-6">
+            {editingKey === null ? (
+              <div className="flex h-full flex-col justify-center">
+                <EmptyState
+                  icon={<Sparkles className="h-5 w-5 text-accent" />}
+                  title="选择左侧角色卡查看编辑，或新建角色资产卡"
+                  description="创建后，在画布任意生图/生视频节点的提示词或主对话中输入 @角色名，即可自动带入参考图锚点、外貌服装特征与配音设定。"
+                  action={
+                    canEditCurrentTab && !(scope === 'project' && !activeFolderId) ? (
+                      <Button
+                        variant="primary"
+                        icon={<Plus className="h-4 w-4" />}
+                        onClick={handleStartNew}
+                      >
+                        新建角色资产卡
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              </div>
+            ) : (
+              <>
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
+                    <div className="flex items-center gap-2 text-[14px] font-semibold text-fg">
+                      <span>
+                        {editingKey === 'new'
+                          ? '新建角色资产卡'
+                          : canEditCurrentTab
+                            ? '编辑角色'
+                            : '查看角色'}
+                      </span>
+                      {draft.name.trim() && (
+                        <Badge tone="accent">@{draft.name.trim().replace(/^@+/, '')}</Badge>
+                      )}
+                    </div>
+                    {editingKey !== 'new' && canEditActiveCanvas && persistedOrDraftName && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={saving}
+                        disabled={saving || uploadingRef}
+                        icon={<AtSign className="h-3 w-3" />}
+                        onClick={() => void handleInsertEditingCardToChat()}
+                      >
+                        插入 @{persistedOrDraftName} 到对话
+                      </Button>
+                    )}
+                  </div>
+
+                  {formError && (
+                    <div className="rounded-[8px] border border-danger/30 bg-danger/10 px-3 py-2 text-[12px] text-danger">
+                      {formError}
+                    </div>
+                  )}
+
+                  {/* Name & Role Tag */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto]">
+                    <label className="block">
+                      <span className="mb-1.5 block text-[12px] font-medium text-fg">
+                        角色名称 <span className="text-danger">*</span>
+                      </span>
+                      <div className="relative">
+                        <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 font-mono text-[13px] text-accent">
+                          @
+                        </span>
+                        <Input
+                          type="text"
+                          disabled={!canEditCurrentTab}
+                          maxLength={32}
+                          value={draft.name}
+                          onChange={(e) =>
+                            setDraft((d) => ({ ...d, name: e.target.value.replace(/^@+/, '') }))
+                          }
+                          placeholder="例如：林夏、林探长、天台霓虹街景"
+                          className="pl-7"
+                        />
+                      </div>
+                    </label>
+
+                    <div>
+                      <span className="mb-1.5 block text-[12px] font-medium text-fg">
+                        定位标签
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {ROLE_TAG_PRESETS.map((tag) => (
+                          <Chip
+                            key={tag}
+                            disabled={!canEditCurrentTab}
+                            active={draft.role_tag === tag}
+                            onClick={() => setDraft((d) => ({ ...d, role_tag: tag }))}
+                            className="h-8"
+                          >
+                            {tag}
+                          </Chip>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Appearance & Outfit Description */}
+                  <label className="block">
+                    <span className="mb-1.5 block text-[12px] font-medium text-fg">
+                      外貌特征与固定服装设定
+                    </span>
+                    <Textarea
+                      rows={3}
+                      disabled={!canEditCurrentTab}
+                      value={draft.description}
+                      onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
+                      placeholder="描述发型发色、五官气质、标志性服装配饰等跨镜头保持不变的视觉锚点..."
+                      className="resize-none"
+                    />
+                  </label>
+
+                  {/* Reference Images Picker */}
+                  <div>
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-fg tabular-nums">
+                        角色参考图锚点 ({draft.reference_image_urls.length})
+                      </span>
+                      {canEditCurrentTab && (
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={uploadingRef}
+                            disabled={uploadingRef}
+                            icon={<Upload className="h-3 w-3" />}
+                            onClick={() => fileInputRef.current?.click()}
+                          >
+                            上传本地图
+                          </Button>
+
+                          {canvasImageNodes.length > 0 && (
+                            <Button
+                              variant={canvasPickerOpen ? 'primary' : 'secondary'}
+                              size="sm"
+                              icon={<ImagePlus className="h-3 w-3" />}
+                              onClick={() => setCanvasPickerOpen((v) => !v)}
+                            >
+                              从当前画布选图 ({canvasImageNodes.length})
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {draft.reference_image_urls.length === 0 ? (
+                      <div className="rounded-[10px] border border-dashed border-line bg-panel/60 px-4 py-4 text-center text-[12px] text-fg-faint">
+                        上传角色三视图/定妆照，或从画布现有图片节点中选择作为跨镜头视觉参考
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {draft.reference_image_urls.map((url, idx) => {
+                          const isAvatar =
+                            (draft.avatar_url || draft.reference_image_urls[0]) === url;
+                          return (
+                            <div
+                              key={`${url}_${idx}`}
+                              className="group/rimg relative h-16 w-16 overflow-hidden rounded-[10px] border border-line bg-control"
+                            >
+                              <img src={url} alt="" className="h-full w-full object-cover" />
+                              {canEditCurrentTab && (
+                                <>
+                                  <button
+                                    type="button"
+                                    title={isAvatar ? '当前主头像' : '设为主头像'}
+                                    onClick={() => setDraft((d) => ({ ...d, avatar_url: url }))}
+                                    className={`absolute bottom-1 left-1 flex h-5 w-5 items-center justify-center rounded-[6px] transition cursor-pointer ${
+                                      isAvatar
+                                        ? 'bg-accent text-accent-fg opacity-100'
+                                        : 'bg-elevated/85 text-fg opacity-0 group-hover/rimg:opacity-100 hover:bg-accent hover:text-accent-fg'
+                                    }`}
+                                  >
+                                    <Star className="h-2.5 w-2.5 fill-current" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="移除该参考图"
+                                    onClick={() => handleToggleCanvasImageUrl(url)}
+                                    className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-[6px] bg-elevated/85 text-fg opacity-0 transition group-hover/rimg:opacity-100 hover:bg-danger hover:text-white cursor-pointer"
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Inline Canvas Image Picker Drawer */}
+                    {canEditCurrentTab && canvasPickerOpen && canvasImageNodes.length > 0 && (
+                      <div className="mt-2.5 rounded-[10px] border border-line bg-panel p-2.5">
+                        <div className="mb-1.5 text-[11px] font-medium text-fg-muted">
+                          点击画布图片节点以加入或移除参考图：
+                        </div>
+                        <div className="grid max-h-32 grid-cols-5 gap-2 overflow-y-auto sm:grid-cols-6">
+                          {canvasImageNodes.map((nd) => {
+                            const u = nd.data.output?.url || nd.data.output?.thumbnail_url || '';
+                            const picked = draft.reference_image_urls.includes(u);
+                            return (
+                              <button
+                                key={nd.id}
+                                type="button"
+                                onClick={() => handleToggleCanvasImageUrl(u)}
+                                title={nd.data.title}
+                                className={`relative aspect-square overflow-hidden rounded-[8px] border-2 transition cursor-pointer ${
+                                  picked
+                                    ? 'border-accent'
+                                    : 'border-transparent opacity-80 hover:opacity-100'
+                                }`}
+                              >
+                                <img
+                                  src={nd.data.output?.thumbnail_url || u}
+                                  alt={nd.data.title}
+                                  className="h-full w-full object-cover"
+                                />
+                                {picked && (
+                                  <span className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-[4px] bg-accent text-accent-fg">
+                                    <Check className="h-2.5 w-2.5 stroke-[2.5]" />
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Voice Preset & Negative Prompt */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="block">
+                      <span className="mb-1.5 block text-[12px] font-medium text-fg">
+                        固定配音音色预设
+                      </span>
+                      <select
+                        disabled={!canEditCurrentTab}
+                        value={draft.voice_id ?? ''}
+                        onChange={(e) =>
+                          setDraft((d) => ({ ...d, voice_id: e.target.value || null }))
+                        }
+                        className="h-8 w-full rounded-[8px] border border-line bg-control px-3 text-[13px] text-fg outline-none transition-colors focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring disabled:opacity-50"
+                      >
+                        <option value="">不绑定特定音色</option>
+                        {AUDIO_VOICE_OPTIONS.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}（{v.desc}）
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="block">
+                      <span className="mb-1.5 block text-[12px] font-medium text-fg">
+                        禁忌约束（可选）
+                      </span>
+                      <Input
+                        type="text"
+                        disabled={!canEditCurrentTab}
+                        value={draft.negative_prompt}
+                        onChange={(e) =>
+                          setDraft((d) => ({ ...d, negative_prompt: e.target.value }))
+                        }
+                        placeholder="例如：不戴眼镜、避免古装元素..."
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* Editor Footer */}
+                {canEditCurrentTab && (
+                  <div className="mt-5 flex items-center justify-end gap-2 border-t border-line pt-4">
+                    <Button
+                      variant="secondary"
+                      disabled={saving}
+                      onClick={() => {
+                        setEditingKey(null);
+                        setFormError('');
+                      }}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      variant="primary"
+                      loading={saving}
+                      disabled={saving || uploadingRef}
+                      onClick={() => void handleSaveDraft()}
+                    >
+                      {editingKey === 'new' ? '创建角色资产卡' : '保存修改'}
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>,
+        document.body,
+      )}
+
+      <ConfirmDialogModal
+        open={Boolean(pendingDeleteCard)}
+        danger
+        loading={saving && Boolean(pendingDeleteCard)}
+        confirmLabel="确认删除"
+        title="删除角色资产卡"
+        description={
+          pendingDeleteCard
+            ? `确定要删除${scope === 'project' ? '项目共享' : '当前画布'}角色资产卡「@${pendingDeleteCard.name}」吗？删除后将无法恢复。`
+            : ''
+        }
+        onCancel={() => {
+          if (!saving) setPendingDeleteCard(null);
+        }}
+        onConfirm={() => {
+          if (pendingDeleteCard) {
+            void handleDeleteCard(pendingDeleteCard);
+          }
+        }}
+      />
+    </>
+  );
+}

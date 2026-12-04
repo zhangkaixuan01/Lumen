@@ -1,0 +1,194 @@
+"""Workflow Templates API with Multi-Team RBAC."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel, Field
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.teams import get_user_accessible_team_ids, resolve_accessible_team
+from app.core.database import get_db
+from app.core.security import get_current_user
+from app.models.library import WorkflowTemplate
+from app.models.user import User
+
+__all__ = [
+    "TemplateCreatePayload",
+    "router",
+]
+
+router = APIRouter(prefix="/library", tags=["library"])
+
+
+class TemplateCreatePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    description: str = ""
+    space_type: Literal["personal", "team"] = "personal"
+    team_id: str | None = None
+    cover_url: str | None = None
+    graph_data: dict[str, Any]
+
+
+def _serialize_template(t: WorkflowTemplate) -> dict[str, Any]:
+    gdata = dict(t.graph_data or {})
+    return {
+        "id": t.id,
+        "user_id": t.user_id,
+        "space_type": t.space_type,
+        "team_id": gdata.get("team_id"),
+        "name": t.name,
+        "description": t.description,
+        "cover_url": t.cover_url,
+        "graph_data": gdata,
+        "created_at": t.created_at.isoformat(),
+    }
+
+
+def _can_user_see_team_template(
+    tpl: WorkflowTemplate,
+    *,
+    current_user_id: str,
+    accessible_team_ids: set[str],
+    filter_team_id: str | None = None,
+) -> bool:
+    tpl_tid = str((tpl.graph_data or {}).get("team_id") or "").strip()
+    if filter_team_id:
+        if filter_team_id not in accessible_team_ids:
+            return False
+        return tpl_tid == filter_team_id
+    if tpl_tid:
+        return tpl_tid in accessible_team_ids
+    return bool(tpl.user_id and tpl.user_id == current_user_id)
+
+
+@router.get("/templates")
+async def list_templates(
+    scope: Literal["public", "mine", "team", "all"] = Query(default="all"),
+    team_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    clean_filter_tid = (team_id or "").strip() or None
+
+    if scope == "mine":
+        rows = (
+            await db.scalars(
+                select(WorkflowTemplate)
+                .where(WorkflowTemplate.user_id == current_user.id)
+                .order_by(WorkflowTemplate.created_at.desc())
+            )
+        ).all()
+        return [_serialize_template(r) for r in rows]
+
+    if scope == "public":
+        rows = (
+            await db.scalars(
+                select(WorkflowTemplate)
+                .where(WorkflowTemplate.space_type == "public")
+                .order_by(WorkflowTemplate.created_at.desc())
+            )
+        ).all()
+        return [_serialize_template(r) for r in rows]
+
+    accessible_tids = await get_user_accessible_team_ids(db, current_user.id)
+
+    if scope == "team":
+        rows = (
+            await db.scalars(
+                select(WorkflowTemplate)
+                .where(WorkflowTemplate.space_type == "team")
+                .order_by(WorkflowTemplate.created_at.desc())
+            )
+        ).all()
+        return [
+            _serialize_template(r)
+            for r in rows
+            if _can_user_see_team_template(
+                r,
+                current_user_id=current_user.id,
+                accessible_team_ids=accessible_tids,
+                filter_team_id=clean_filter_tid,
+            )
+        ]
+
+    rows = (
+        await db.scalars(
+            select(WorkflowTemplate)
+            .where(
+                or_(
+                    WorkflowTemplate.user_id == current_user.id,
+                    WorkflowTemplate.space_type.in_(("public", "team")),
+                )
+            )
+            .order_by(WorkflowTemplate.created_at.desc())
+        )
+    ).all()
+
+    visible_items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for r in rows:
+        if r.space_type == "public":
+            allowed = True
+        elif r.space_type == "personal":
+            allowed = r.user_id == current_user.id
+        elif r.space_type == "team":
+            allowed = _can_user_see_team_template(
+                r,
+                current_user_id=current_user.id,
+                accessible_team_ids=accessible_tids,
+                filter_team_id=clean_filter_tid,
+            )
+        else:
+            allowed = r.user_id == current_user.id
+
+        if allowed and r.id not in seen_ids:
+            seen_ids.add(r.id)
+            visible_items.append(_serialize_template(r))
+
+    return visible_items
+
+
+@router.post("/templates", status_code=status.HTTP_201_CREATED)
+async def create_template(
+    payload: TemplateCreatePayload,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    gdata = dict(payload.graph_data or {})
+    if payload.space_type == "team":
+        team = await resolve_accessible_team(db, current_user, payload.team_id)
+        gdata["team_id"] = team.id
+    else:
+        gdata.pop("team_id", None)
+
+    tpl = WorkflowTemplate(
+        user_id=current_user.id,
+        space_type=payload.space_type,
+        name=payload.name.strip(),
+        description=payload.description.strip(),
+        cover_url=payload.cover_url,
+        graph_data=gdata,
+    )
+    db.add(tpl)
+    await db.commit()
+    await db.refresh(tpl)
+    return _serialize_template(tpl)
+
+
+@router.delete("/templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_template(
+    template_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    tpl = await db.get(WorkflowTemplate, template_id)
+    if tpl is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if tpl.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="仅模板创建者可删除")
+    await db.delete(tpl)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -1,0 +1,105 @@
+/* ==========================================================================
+   Lumen Home Stage — Atmospheric Dual-Glow & Editorial Motion
+   Adapts seamlessly between Warm Alabaster (:root) and Cool Obsidian (.dark)
+   ========================================================================== */
+
+.lm-home-stage {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background-color: var(--lm-bg-canvas);
+  color: var(--lm-fg);
+}
+
+.lm-home-stage::before {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(620px 440px at 22% 18%, var(--lm-glow-warm), transparent 70%),
+    radial-gradient(720px 520px at 82% 88%, var(--lm-glow-cool), transparent 70%);
+  animation: lm-home-drift 24s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+@keyframes lm-home-drift {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(2%, -2%, 0);
+  }
+}
+
+@keyframes lm-caret-blink {
+  0%,
+  48% {
+    opacity: 1;
+  }
+  52%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.lm-typewriter-caret {
+  display: inline-block;
+  width: 1.5px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.14em;
+  border-radius: 1px;
+  background-color: var(--lm-accent);
+  animation: lm-caret-blink 1s infinite;
+}
+
+@keyframes lm-home-fade-up {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes lm-home-fade-in {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.lm-home-enter {
+  animation: lm-home-fade-up 280ms var(--ease-out-smooth) both;
+}
+
+.lm-home-enter-delay-1 {
+  animation: lm-home-fade-up 300ms var(--ease-out-smooth) 50ms both;
+}
+
+.lm-home-enter-delay-2 {
+  animation: lm-home-fade-up 300ms var(--ease-out-smooth) 100ms both;
+}
+
+.lm-home-recent-in {
+  animation: lm-home-fade-in 220ms var(--ease-out-smooth) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lm-home-stage::before,
+  .lm-typewriter-caret,
+  .lm-home-enter,
+  .lm-home-enter-delay-1,
+  .lm-home-enter-delay-2,
+  .lm-home-recent-in {
+    animation: none !important;
+  }
+}

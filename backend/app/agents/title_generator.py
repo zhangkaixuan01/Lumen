@@ -1,0 +1,230 @@
+"""Asynchronous first-prompt Canvas & Thread title generator (`~10` CJK chars / `~5` words)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from typing import Any
+
+from sqlalchemy import select
+
+from app.core.events import CanvasEvent
+from app.models.canvas import Canvas
+from app.models.thread import Thread
+from app.providers import ModelRegistry, TextGenerationRequest
+
+logger = logging.getLogger(__name__)
+
+UNTITLED_CANVAS_NAMES: frozenset[str] = frozenset(
+    {
+        "未命名画布",
+        "未命名畫布",
+        "未命名项目",
+        "新建画布",
+        "Untitled",
+        "Untitled Canvas",
+        "",
+    }
+)
+_NUMBERED_UNTITLED_RE = re.compile(
+    r"^(?:未命名画布|未命名畫布|未命名项目|新建画布|untitled(?:\s+canvas)?)(?:\s*[-#]?\s*\d+|\s*\(\d+\))?$",
+    re.IGNORECASE,
+)
+
+
+def is_untitled_canvas_name(title: str | None) -> bool:
+    """Return True if `title` matches default untitled canvas names or numbered variants."""
+    clean = (title or "").strip()
+    if clean in UNTITLED_CANVAS_NAMES:
+        return True
+    return bool(_NUMBERED_UNTITLED_RE.match(clean))
+
+_TITLE_SYSTEM_PROMPT = (
+    "Create a concise title for an AI creative canvas session from the supplied human messages.\n"
+    "Return only the title on one line, in plain text of natural language, with no quotes, prefix, "
+    "explanation, Markdown, XML, or control codes. No code is allowed.\n"
+    "Use the language of the messages.\n"
+    "Aim for about 5 words in non-CJK languages or 10 CJK characters.\n"
+    "If the messages give little to name, still return a short best-effort title instead of explaining."
+)
+
+_EMPHASIS_WRAPPER_RE = re.compile(r"^(?P<marker>\*{1,3})(?P<inner>\S(?:.*\S)?)(?P=marker)$")
+_SURROUNDING_QUOTES: tuple[tuple[str, str], ...] = (
+    ('"', '"'),
+    ("'", "'"),
+    ("“", "”"),
+    ("‘", "’"),
+    ("「", "」"),
+    ("『", "』"),
+    ("《", "》"),
+    ("`", "`"),
+)
+
+_BG_TITLE_TASKS: set[asyncio.Task[None]] = set()
+
+
+def clean_generated_title(raw_text: str) -> str:
+    """Extract first non-empty line, strip wrapping emphasis (`**...**`) & quotes, and bound length."""
+    line = ""
+    for candidate in (raw_text or "").splitlines():
+        stripped = candidate.strip()
+        if stripped:
+            line = stripped
+            break
+    if not line:
+        return ""
+
+    changed = True
+    while changed and len(line) >= 2:
+        changed = False
+        m = _EMPHASIS_WRAPPER_RE.match(line)
+        if m is not None:
+            marker = m.group("marker")
+            inner = m.group("inner")
+            if marker not in inner:
+                line = inner.strip()
+                changed = True
+        for left, right in _SURROUNDING_QUOTES:
+            if len(line) >= 2 and line.startswith(left) and line.endswith(right):
+                line = line[len(left) : len(line) - len(right)].strip()
+                changed = True
+
+    line = re.sub(r"^#+\s*", "", line)
+    line = re.sub(r"^(?:标题|Title)\s*[:：]\s*", "", line, flags=re.IGNORECASE)
+    line = re.sub(r"\s+", " ", line).strip()
+    return line[:40]
+
+
+async def generate_short_session_title(
+    first_message: str,
+    models: ModelRegistry,
+) -> str:
+    """Call `deepseek-flash` (`reasoning_effort="none"`) to synthesize a ~10-char CJK / ~5-word title."""
+    snippet = (first_message or "").strip()[:1500]
+    if not snippet or not bool(models.settings.deepseek_api_key):
+        return ""
+
+    framed_prompt = (
+        "Generate the session title from this JSON array of human messages:\n"
+        + json.dumps([snippet], ensure_ascii=False)
+    )
+    llm_provider, model_id = models.resolve_agent_llm("deepseek:deepseek-flash")
+    res = await llm_provider.generate_text(
+        TextGenerationRequest(
+            model_id=model_id,
+            prompt=framed_prompt,
+            system_prompt=_TITLE_SYSTEM_PROMPT,
+            thinking_enabled=False,
+            params={"reasoning_effort": "none", "max_tokens": 256},
+        )
+    )
+    return clean_generated_title(res.text)
+
+
+async def run_auto_title_task(
+    *,
+    session_factory: Any,
+    canvas_id: str,
+    thread_id: str,
+    first_message: str,
+    models: ModelRegistry,
+    update_canvas: bool,
+    update_thread: bool,
+    fallback_thread_title: str = "",
+) -> None:
+    """Background task generating title and safely applying it only if canvas/thread wasn't renamed."""
+    if not (update_canvas or update_thread):
+        return
+    if not bool(models.settings.deepseek_api_key):
+        return
+    try:
+        generated = await generate_short_session_title(first_message, models)
+        if not generated:
+            return
+
+        import app.api.v1.runs as _runs_api
+
+        async with session_factory() as db:
+            is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+            c_stmt = select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True)
+            if is_pg:
+                c_stmt = c_stmt.with_for_update()
+            fresh_canvas = await db.scalar(c_stmt)
+            if fresh_canvas is None:
+                return
+
+            fresh_thread = await db.scalar(
+                select(Thread)
+                .where(Thread.id == thread_id, Thread.canvas_id == canvas_id)
+                .execution_options(populate_existing=True)
+            )
+
+            did_change = False
+            if update_canvas and is_untitled_canvas_name(fresh_canvas.title):
+                fresh_canvas.title = generated
+                did_change = True
+
+            if update_thread and fresh_thread is not None and fresh_thread.role == "general":
+                cur_t = (fresh_thread.title or "").strip()
+                if cur_t.startswith("新对话") or (fallback_thread_title and cur_t == fallback_thread_title):
+                    fresh_thread.title = generated
+                    did_change = True
+
+            if not did_change:
+                return
+
+            await db.commit()
+            updated_canvas_title = fresh_canvas.title
+            updated_thread_title = fresh_thread.title if fresh_thread is not None else None
+
+        await _runs_api._safe_publish(
+            canvas_id,
+            CanvasEvent(
+                type="canvas.renamed",
+                canvas_id=canvas_id,
+                thread_id=thread_id,
+                data={
+                    "canvas_id": canvas_id,
+                    "title": updated_canvas_title,
+                    "thread_id": thread_id,
+                    "thread_title": updated_thread_title,
+                },
+            ),
+        )
+    except Exception as exc:
+        logger.debug("Auto title generation skipped for canvas %s: %s", canvas_id, exc)
+
+
+def schedule_auto_title_generation(
+    *,
+    session_factory: Any,
+    canvas_id: str,
+    thread_id: str,
+    first_message: str,
+    models: ModelRegistry,
+    update_canvas: bool,
+    update_thread: bool,
+    fallback_thread_title: str = "",
+) -> asyncio.Task[None] | None:
+    if not (update_canvas or update_thread) or not bool(models.settings.deepseek_api_key):
+        return None
+    try:
+        task = asyncio.create_task(
+            run_auto_title_task(
+                session_factory=session_factory,
+                canvas_id=canvas_id,
+                thread_id=thread_id,
+                first_message=first_message,
+                models=models,
+                update_canvas=update_canvas,
+                update_thread=update_thread,
+                fallback_thread_title=fallback_thread_title,
+            )
+        )
+        _BG_TITLE_TASKS.add(task)
+        task.add_done_callback(_BG_TITLE_TASKS.discard)
+        return task
+    except RuntimeError:
+        return None

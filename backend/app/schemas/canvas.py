@@ -1,0 +1,277 @@
+"""Pydantic v2 API schemas for Folders, Canvases, Nodes, Edges, and Threads."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+NodeType = Literal["text", "image", "video", "audio"]
+NodeStatus = Literal["idle", "queued", "planning", "generating", "needs_review", "done", "failed"]
+ExecutionMode = Literal["manual", "agent"]
+SpaceType = Literal["personal", "team"]
+AccessRole = Literal["owner", "editor", "viewer"]
+
+_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+class TeamCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+
+
+class TeamUpdate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+
+
+class TeamRead(BaseModel):
+    id: str
+    name: str
+    owner_id: str
+    is_default: bool
+    role: Literal["owner", "member"] = "owner"
+    member_count: int = 1
+    invite_code: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class FolderCreate(BaseModel):
+    name: str = Field(default="未命名文件夹", min_length=1, max_length=200)
+    space_type: SpaceType = "personal"
+    team_id: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("文件夹名称不能为空")
+        return cleaned
+
+
+class FolderUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    settings: dict[str, Any] | None = None
+
+
+class FolderRead(BaseModel):
+    id: str
+    name: str
+    space_type: SpaceType
+    team_id: str | None = None
+    canvas_count: int = 0
+    preview_covers: list[str | None] = Field(default_factory=list)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    owner_id: str | None = None
+    owner_name: str = ""
+    can_edit: bool = True
+    access_role: AccessRole = "owner"
+    pending_request_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class NodeCreate(BaseModel):
+    id: str | None = None
+    node_type: NodeType
+    title: str = ""
+    status: NodeStatus = "idle"
+    execution_mode: ExecutionMode = "manual"
+    position_x: float = 0.0
+    position_y: float = 0.0
+    width: float | None = None
+    height: float | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+    output: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+
+    @field_validator("id")
+    @classmethod
+    def validate_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if not _CLIENT_ID_RE.fullmatch(v):
+            raise ValueError("Invalid client node id format")
+        return v
+
+
+class NodeUpdate(BaseModel):
+    title: str | None = None
+    status: NodeStatus | None = None
+    execution_mode: ExecutionMode | None = None
+    position_x: float | None = None
+    position_y: float | None = None
+    width: float | None = None
+    height: float | None = None
+    config: dict[str, Any] | None = None
+    output: dict[str, Any] | None = None
+    summary: str | None = None
+
+
+class NodeRead(BaseModel):
+    id: str
+    canvas_id: str
+    node_type: NodeType
+    title: str
+    status: NodeStatus
+    execution_mode: ExecutionMode
+    position_x: float
+    position_y: float
+    width: float | None = None
+    height: float | None = None
+    config: dict[str, Any]
+    output: dict[str, Any]
+    summary: str
+    version: int
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class EdgeCreate(BaseModel):
+    id: str | None = None
+    source_node_id: str
+    target_node_id: str
+    source_handle: str | None = None
+    target_handle: str | None = None
+    edge_meta: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("id")
+    @classmethod
+    def validate_edge_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if not _CLIENT_ID_RE.fullmatch(v):
+            raise ValueError("Invalid client edge id format")
+        return v
+
+
+class EdgeRead(BaseModel):
+    id: str
+    canvas_id: str
+    source_node_id: str
+    target_node_id: str
+    source_handle: str | None
+    target_handle: str | None
+    edge_meta: dict[str, Any]
+
+    model_config = {"from_attributes": True}
+
+
+class ThreadCreate(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+
+
+class ThreadUpdate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+
+
+class ThreadRead(BaseModel):
+    id: str
+    canvas_id: str
+    role: str
+    title: str
+    bound_node_id: str | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class MessageRead(BaseModel):
+    id: str
+    thread_id: str
+    sender_role: str
+    content: str
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    metadata_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class CanvasCreate(BaseModel):
+    title: str = Field(default="未命名画布", min_length=1, max_length=200)
+    description: str = ""
+    space_type: SpaceType = "personal"
+    team_id: str | None = None
+    folder_id: str | None = None
+    seed_starter_node: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("画布名称不能为空")
+        return cleaned
+
+
+class CanvasUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    cover_url: str | None = None
+    space_type: SpaceType | None = None
+    team_id: str | None = None
+    folder_id: str | None = None
+    viewport: dict[str, Any] | None = None
+    settings: dict[str, Any] | None = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("画布名称不能为空")
+        return cleaned
+
+
+class CanvasBatchActionRequest(BaseModel):
+    canvas_ids: list[str] = Field(..., min_length=1)
+    action: Literal["move_to_folder", "move_to_space", "delete"]
+    target_folder_id: str | None = None
+    target_space_type: SpaceType | None = None
+    target_team_id: str | None = None
+
+
+class PresencePayload(BaseModel):
+    x: float = 0.0
+    y: float = 0.0
+    zoom: float = 1.0
+    spotlight: bool = False
+    viewport_w: float | None = None
+    viewport_h: float | None = None
+    client_id: str | None = None
+    active_node_ids: list[str] = Field(default_factory=list)
+    editing_node_id: str | None = Field(default=None, max_length=64)
+    editing_node_title: str | None = Field(default=None, max_length=120)
+
+
+class CanvasRead(BaseModel):
+    id: str
+    title: str
+    description: str
+    space_type: SpaceType = "personal"
+    team_id: str | None = None
+    folder_id: str | None = None
+    cover_url: str | None = None
+    viewport: dict[str, Any]
+    settings: dict[str, Any] = Field(default_factory=dict)
+    owner_id: str | None = None
+    owner_name: str = ""
+    can_edit: bool = True
+    access_role: AccessRole = "owner"
+    pending_request_id: str | None = None
+    nodes: list[NodeRead] = Field(default_factory=list)
+    edges: list[EdgeRead] = Field(default_factory=list)
+    threads: list[ThreadRead] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}

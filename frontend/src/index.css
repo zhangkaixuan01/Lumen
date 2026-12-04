@@ -1,0 +1,793 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+   Lumen Design System Tokens — Direction A: Warm Light on Obsidian
+   Brand gradient derives strictly from the original LumenLogo spectrum.
+   ========================================================================== */
+:root {
+  /* Motion */
+  --ease-out-smooth: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in-smooth: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring-bounce: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-press: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Radii (4-tier strict geometry) */
+  --lm-r-sm: 6px;
+  --lm-r-md: 8px;
+  --lm-r-lg: 12px;
+  --lm-r-xl: 16px;
+
+  /* Brand signature gradient (reserved strictly for Logo, Hero glow, Agent sweep & progress) */
+  --lm-brand-gradient: linear-gradient(
+    90deg,
+    #e37534 0%,
+    #d83e56 35%,
+    #c45274 46%,
+    #a0659e 66%,
+    #856eaa 80%,
+    #6474b1 100%
+  );
+
+  /* Light Theme — Warm Alabaster Paper */
+  --lm-bg-canvas: #f4f4f2;
+  --lm-bg-shell: #f8f8f6;
+  --lm-bg-panel: #ffffff;
+  --lm-bg-elevated: #ffffff;
+  --lm-bg-control: #efefec;
+  --lm-bg-hover: rgba(15, 17, 21, 0.05);
+  --lm-bg-active: rgba(15, 17, 21, 0.08);
+  --lm-line: rgba(15, 17, 21, 0.08);
+  --lm-line-strong: rgba(15, 17, 21, 0.15);
+  --lm-fg: #15171b;
+  --lm-fg-muted: #5c6069;
+  --lm-fg-faint: #6e737d;
+  --lm-cover-start: #f2eee9;
+  --lm-cover-end: #e6e4de;
+
+  /* Primary Accent — Warm Amber (AA contrast on light) */
+  --lm-accent: #b85012;
+  --lm-accent-hover: #a3440d;
+  --lm-accent-fg: #ffffff;
+  --lm-accent-soft: rgba(197, 90, 23, 0.11);
+  --lm-accent-ring: rgba(197, 90, 23, 0.26);
+
+  /* Desaturated Modality Indicators (dots, hairlines, small glyphs only) */
+  --lm-mod-text: #4a7fb8;
+  --lm-mod-image: #c46882;
+  --lm-mod-video: #826fd1;
+  --lm-mod-audio: #3d9e75;
+
+  /* Semantic Status */
+  --lm-ok: #1f7a54;
+  --lm-warn: #9a6309;
+  --lm-danger: #d64d45;
+  --lm-info: #4b7fc7;
+
+  /* Canvas & Elevations */
+  --lm-canvas-dot: rgba(15, 17, 21, 0.1);
+  --lm-canvas-edge: #b9bcc4;
+  --lm-scrim: rgba(18, 20, 24, 0.32);
+  --lm-shadow-sm: 0 1px 2px rgba(15, 17, 21, 0.05);
+  --lm-shadow-md: 0 8px 24px rgba(15, 17, 21, 0.08), 0 1px 2px rgba(15, 17, 21, 0.04);
+  --lm-shadow-lg: 0 20px 56px rgba(15, 17, 21, 0.14), 0 2px 6px rgba(15, 17, 21, 0.06);
+  --lm-hi: 0 0 0 0 transparent;
+  --lm-glow-warm: rgba(227, 117, 52, 0.11);
+  --lm-glow-cool: rgba(100, 116, 177, 0.1);
+}
+
+.dark {
+  /* Dark Theme — Cool Neutral Obsidian */
+  --lm-bg-canvas: #0b0c0f;
+  --lm-bg-shell: #101115;
+  --lm-bg-panel: #15161b;
+  --lm-bg-elevated: #1b1d23;
+  --lm-bg-control: #23252c;
+  --lm-bg-hover: rgba(255, 255, 255, 0.055);
+  --lm-bg-active: rgba(255, 255, 255, 0.09);
+  --lm-line: rgba(255, 255, 255, 0.08);
+  --lm-line-strong: rgba(255, 255, 255, 0.14);
+  --lm-fg: #edeef0;
+  --lm-fg-muted: #a3a6ae;
+  --lm-fg-faint: #8b8f99;
+  --lm-cover-start: #1b1d26;
+  --lm-cover-end: #111217;
+
+  /* Primary Accent — Warm Light on Obsidian */
+  --lm-accent: #ee8a45;
+  --lm-accent-hover: #f39858;
+  --lm-accent-fg: #1c1107;
+  --lm-accent-soft: rgba(238, 138, 69, 0.14);
+  --lm-accent-ring: rgba(238, 138, 69, 0.3);
+
+  /* Desaturated Modality Indicators */
+  --lm-mod-text: #7fa8d6;
+  --lm-mod-image: #d98aa0;
+  --lm-mod-video: #a493e8;
+  --lm-mod-audio: #5fbf95;
+
+  /* Semantic Status */
+  --lm-ok: #4cb88a;
+  --lm-warn: #e0a84b;
+  --lm-danger: #e5675f;
+  --lm-info: #6fa0e0;
+
+  /* Canvas & Elevations */
+  --lm-canvas-dot: rgba(255, 255, 255, 0.075);
+  --lm-canvas-edge: #3a3d46;
+  --lm-scrim: rgba(5, 6, 8, 0.64);
+  --lm-shadow-sm: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --lm-shadow-md: 0 12px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --lm-shadow-lg: 0 24px 72px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --lm-hi: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --lm-glow-warm: rgba(227, 117, 52, 0.14);
+  --lm-glow-cool: rgba(100, 116, 177, 0.15);
+}
+
+@theme inline {
+  --color-canvas: var(--lm-bg-canvas);
+  --color-shell: var(--lm-bg-shell);
+  --color-panel: var(--lm-bg-panel);
+  --color-elevated: var(--lm-bg-elevated);
+  --color-control: var(--lm-bg-control);
+  --color-hover: var(--lm-bg-hover);
+  --color-active: var(--lm-bg-active);
+  --color-line: var(--lm-line);
+  --color-line-strong: var(--lm-line-strong);
+  --color-fg: var(--lm-fg);
+  --color-fg-muted: var(--lm-fg-muted);
+  --color-fg-faint: var(--lm-fg-faint);
+  --color-accent: var(--lm-accent);
+  --color-accent-hover: var(--lm-accent-hover);
+  --color-accent-fg: var(--lm-accent-fg);
+  --color-accent-soft: var(--lm-accent-soft);
+  --color-accent-ring: var(--lm-accent-ring);
+  --color-mod-text: var(--lm-mod-text);
+  --color-mod-image: var(--lm-mod-image);
+  --color-mod-video: var(--lm-mod-video);
+  --color-mod-audio: var(--lm-mod-audio);
+  --color-ok: var(--lm-ok);
+  --color-warn: var(--lm-warn);
+  --color-danger: var(--lm-danger);
+  --color-info: var(--lm-info);
+  --color-scrim: var(--lm-scrim);
+  --shadow-lm-sm: var(--lm-shadow-sm);
+  --shadow-lm-md: var(--lm-shadow-md);
+  --shadow-lm-lg: var(--lm-shadow-lg);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  overflow: hidden;
+  background-color: var(--lm-bg-canvas);
+  color: var(--lm-fg);
+  font-family:
+    "Inter Variable",
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    "PingFang SC",
+    "HarmonyOS Sans SC",
+    "Microsoft YaHei UI",
+    sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  font-feature-settings: "cv11" 1, "ss01" 1;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background-color: var(--lm-accent-ring);
+  color: var(--lm-fg);
+}
+
+/* ==========================================================================
+   Accessible Focus Ring & Restrained Tactile Controls (No Toy Bounce)
+   ========================================================================== */
+:where(button, a, [role="button"], [role="tab"], [role="switch"], [role="option"], select):focus-visible {
+  outline: 2px solid var(--lm-accent);
+  outline-offset: 2px;
+}
+
+button:not(:disabled) {
+  transition:
+    background-color 120ms var(--ease-out-smooth),
+    border-color 120ms var(--ease-out-smooth),
+    color 120ms var(--ease-out-smooth),
+    box-shadow 120ms var(--ease-out-smooth),
+    opacity 120ms var(--ease-out-smooth);
+}
+
+/* Primary action tactile press (subtle 0.985 settle, zero overshoot bounce) */
+.lumen-cta-btn:not(:disabled):active,
+.lm-press:not(:disabled):active {
+  scale: 0.985;
+  transition-duration: 80ms;
+}
+
+.lm-slider:focus-visible {
+  outline: none;
+}
+
+.lm-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--lm-accent);
+  border: 2px solid var(--lm-bg-panel);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-smooth);
+}
+
+.lm-slider::-moz-range-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--lm-accent);
+  border: 2px solid var(--lm-bg-panel);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out-smooth);
+}
+
+.lm-slider:disabled,
+.lm-slider:disabled::-webkit-slider-thumb,
+.lm-slider:disabled::-moz-range-thumb {
+  cursor: not-allowed;
+}
+
+.lm-slider:hover:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.08);
+}
+
+.lm-slider:hover:not(:disabled)::-moz-range-thumb {
+  transform: scale(1.08);
+}
+
+.lm-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px var(--lm-accent-ring);
+}
+
+.lm-slider:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 3px var(--lm-accent-ring);
+}
+
+/* ==========================================================================
+   Refined Thin Scrollbars
+   ========================================================================== */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(115, 120, 130, 0.24) transparent;
+}
+
+.dark * {
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(115, 120, 130, 0.24);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(115, 120, 130, 0.42);
+}
+
+.dark *::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.dark *::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+
+/* ==========================================================================
+   Restrained Overlay, Popover & Signature Brand Light Animations
+   ========================================================================== */
+@keyframes lumen-popover-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes lumen-popover-up-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes lumen-popover-side-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(-4px, 0, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes lumen-popover-left-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(4px, 0, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes lumen-msg-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes lumen-dialog-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.lumen-anim-popover {
+  transform-origin: top center;
+  animation: lumen-popover-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-popover-tl {
+  transform-origin: top left;
+  animation: lumen-popover-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-popover-tr {
+  transform-origin: top right;
+  animation: lumen-popover-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-popover-up {
+  transform-origin: bottom center;
+  animation: lumen-popover-up-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-popover-up-left {
+  transform-origin: bottom left;
+  animation: lumen-popover-up-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-popover-up-right {
+  transform-origin: bottom right;
+  animation: lumen-popover-up-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-popover-side {
+  transform-origin: left center;
+  animation: lumen-popover-side-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-popover-left {
+  transform-origin: right center;
+  animation: lumen-popover-left-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-pill-float {
+  animation: lumen-popover-up-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-msg {
+  animation: lumen-msg-in 180ms var(--ease-out-smooth) both;
+}
+
+.lumen-anim-dialog {
+  animation: lumen-dialog-in 240ms var(--ease-out-smooth) both;
+}
+
+/* Signature Brand Sweep (ONLY used on active Agent panel header & generating progress) */
+@keyframes lumen-brand-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.lumen-run-sweep {
+  position: relative;
+  overflow: hidden;
+}
+
+.lumen-run-sweep::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: var(--lm-brand-gradient);
+  opacity: 0.92;
+  animation: lumen-brand-sweep 1.6s var(--ease-out-smooth) infinite;
+}
+
+.lumen-brand-bar {
+  background: var(--lm-brand-gradient);
+}
+
+@keyframes lumen-shimmer-pass {
+  0% {
+    background-position: 130% 0;
+  }
+  100% {
+    background-position: -130% 0;
+  }
+}
+
+.lumen-gen-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    102deg,
+    transparent 32%,
+    rgba(197, 90, 23, 0.075) 50%,
+    transparent 68%
+  );
+  background-size: 220% 100%;
+  animation: lumen-shimmer-pass 1.8s linear infinite;
+}
+
+.dark .lumen-gen-shimmer::after {
+  background: linear-gradient(
+    102deg,
+    transparent 32%,
+    rgba(255, 255, 255, 0.065) 50%,
+    transparent 68%
+  );
+  background-size: 220% 100%;
+}
+
+@keyframes lumen-agent-flash-pulse {
+  0% {
+    box-shadow:
+      0 0 0 0 var(--lm-accent-ring),
+      0 0 18px 2px var(--lm-accent-soft);
+  }
+  55% {
+    box-shadow:
+      0 0 0 4px var(--lm-accent-ring),
+      0 0 24px 3px var(--lm-accent-soft);
+  }
+  100% {
+    box-shadow:
+      0 0 0 0 transparent,
+      0 0 0 0 transparent;
+  }
+}
+
+.lumen-agent-flash {
+  border-color: var(--lm-accent) !important;
+  animation: lumen-agent-flash-pulse 1.4s var(--ease-out-smooth) both;
+}
+
+/* ==========================================================================
+   React Flow Canvas — High-Refresh GPU Layer & Selection Geometry
+   ========================================================================== */
+.react-flow__node {
+  contain: style;
+  transition: none !important;
+}
+
+.react-flow__node.dragging {
+  will-change: transform;
+}
+
+.react-flow__handle {
+  transition:
+    scale 140ms var(--ease-out-smooth),
+    background-color 140ms var(--ease-out-smooth),
+    border-color 140ms var(--ease-out-smooth);
+}
+
+.react-flow__handle:hover {
+  scale: 1.28;
+}
+
+/* Suppress hover UI across all nodes while dragging, panning, or picking references */
+.lumen-canvas-dragging .lumen-node-hover-ui,
+.lumen-ref-picking .lumen-node-hover-ui {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: none !important;
+}
+
+.lumen-canvas-dragging .lumen-node-card {
+  transition: none !important;
+}
+
+.react-flow__node.selected .lumen-node-card {
+  border-color: var(--lm-accent);
+  box-shadow:
+    0 0 0 2.5px var(--lm-accent-ring),
+    var(--lm-shadow-md);
+}
+
+/* Marquee Drag Box & Multi-Node Bounding Frame (14px/18px padding synced with MultiSelectToolbar) */
+.react-flow__selection {
+  border-radius: 12px !important;
+  background: var(--lm-accent-soft) !important;
+  border: 1px solid var(--lm-accent) !important;
+}
+
+.react-flow__nodesselection-rect {
+  box-sizing: content-box !important;
+  padding: 14px 18px !important;
+  margin-top: -14px !important;
+  margin-left: -18px !important;
+  border-radius: 12px !important;
+  background: color-mix(in srgb, var(--lm-accent) 5%, transparent) !important;
+  border: 1px dashed color-mix(in srgb, var(--lm-accent) 55%, transparent) !important;
+  cursor: grab !important;
+}
+
+.react-flow__nodesselection-rect:active {
+  cursor: grabbing !important;
+}
+
+/* When 2+ nodes are enclosed in a multi-selection box, keep inner cards clean */
+.lumen-multi-selected .react-flow__node.selected .lumen-node-card {
+  border-color: var(--lm-line-strong);
+  box-shadow: var(--lm-shadow-sm);
+}
+
+.lumen-multi-selected .lumen-node-hover-ui {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Keep group containers beneath media nodes so inner nodes stay clickable */
+.react-flow__node-groupNode {
+  z-index: -1 !important;
+  outline: none !important;
+}
+
+.react-flow__controls button {
+  background-color: var(--lm-bg-elevated);
+  border-color: var(--lm-line);
+  color: var(--lm-fg-muted);
+  fill: var(--lm-fg-muted);
+}
+
+.react-flow__controls button:hover {
+  background-color: var(--lm-bg-control);
+  color: var(--lm-fg);
+}
+
+/* Spacebar Hand-Panning Mode */
+.lumen-hand-panning,
+.lumen-hand-panning .react-flow__pane,
+.lumen-hand-panning .react-flow__node {
+  cursor: grab !important;
+}
+
+.lumen-hand-panning:active,
+.lumen-hand-panning .react-flow__pane.dragging,
+.lumen-hand-panning .react-flow__pane:active,
+.lumen-hand-panning .react-flow__node:active {
+  cursor: grabbing !important;
+}
+
+.lumen-hand-panning .react-flow__nodes,
+.lumen-hand-panning .react-flow__edges,
+.lumen-hand-panning .react-flow__nodesselection,
+.lumen-hand-panning .react-flow__node-toolbar {
+  pointer-events: none !important;
+}
+
+/* ==========================================================================
+   Rich Markdown WYSIWYG Editor Typography (Fullscreen & Canvas Inline)
+   ========================================================================== */
+.lumen-rich-editor {
+  font-size: 15px;
+  line-height: 1.75;
+  color: inherit;
+  word-break: break-word;
+}
+
+.lumen-rich-editor p,
+.lumen-rich-editor div {
+  margin: 0.35em 0;
+}
+
+.lumen-rich-editor h1 {
+  font-size: 1.8em;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  margin: 0.65em 0 0.35em;
+}
+
+.lumen-rich-editor h2 {
+  font-size: 1.38em;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  margin: 0.6em 0 0.3em;
+}
+
+.lumen-rich-editor h3 {
+  font-size: 1.14em;
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 0.5em 0 0.25em;
+}
+
+.lumen-rich-editor strong,
+.lumen-rich-editor b {
+  font-weight: 600;
+}
+
+.lumen-rich-editor em,
+.lumen-rich-editor i {
+  font-style: italic;
+}
+
+.lumen-rich-editor ul {
+  list-style-type: disc;
+  padding-left: 1.4em;
+  margin: 0.45em 0;
+}
+
+.lumen-rich-editor ol {
+  list-style-type: decimal;
+  padding-left: 1.4em;
+  margin: 0.45em 0;
+}
+
+.lumen-rich-editor li {
+  margin: 0.2em 0;
+}
+
+.lumen-rich-editor hr {
+  border: none;
+  border-top: 1px solid var(--lm-line-strong);
+  margin: 1.1em 0;
+}
+
+.lumen-rich-editor code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.88em;
+  padding: 0.1em 0.35em;
+  border-radius: 5px;
+  background: var(--lm-bg-control);
+}
+
+/* --- One-Shot Original LumenLogo Boot Entrance Choreography --- */
+@keyframes lumenBrandMarkWipe {
+  0% {
+    clip-path: inset(0 100% 0 0);
+    clip-path: inset(0 100% 0 0) fill-box;
+    opacity: 0.45;
+  }
+  22% {
+    opacity: 1;
+  }
+  100% {
+    clip-path: inset(-4% -4% -4% -4%);
+    clip-path: inset(-4% -4% -4% -4%) fill-box;
+    opacity: 1;
+  }
+}
+
+@keyframes lumenBrandMarkLockupSettle {
+  0% {
+    transform: translateX(34px) scale(0.94);
+  }
+  42% {
+    transform: translateX(28px) scale(1);
+  }
+  100% {
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes lumenBrandMarkIconSettle {
+  0% {
+    transform: scale(0.88);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes lumenBrandLetterIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(-10px, 4px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.lumen-logo-boot-wipe {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: lumenBrandMarkWipe 780ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lumen-logo-boot-lockup-shift {
+  transform-box: fill-box;
+  transform-origin: center center;
+  animation: lumenBrandMarkLockupSettle 1080ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lumen-logo-boot-icon-pop {
+  transform-box: fill-box;
+  transform-origin: center center;
+  animation: lumenBrandMarkIconSettle 760ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lumen-logo-boot-letter {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: lumenBrandLetterIn 560ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ==========================================================================
+   Global Reduced-Motion Accessibility Guard
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

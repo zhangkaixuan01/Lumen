@@ -1,0 +1,413 @@
+"""3-Tier Scoped Memory (`user` / `project` / `canvas`) persistence, deduplication & sanitization."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.core.events import CanvasEvent
+from app.core.redis import publish_canvas_event
+from app.models.base import generate_id
+from app.models.canvas import Canvas
+from app.models.folder import CanvasFolder
+from app.models.user import User
+
+MAX_USER_MEMORIES = 50
+MAX_FOLDER_MEMORIES = 60
+MAX_PROJECT_MEMORIES = 60
+
+MemoryScope = Literal["canvas", "project", "user"]
+MemoryCategory = Literal["style", "character", "workflow", "constraint", "general"]
+VALID_MEMORY_CATEGORIES = frozenset({"style", "character", "workflow", "constraint", "general"})
+
+_CJK_NEGATION_TOKENS = (
+    "不",
+    "别",
+    "禁",
+    "勿",
+    "去掉",
+    "取消",
+    "改用",
+    "换成",
+)
+_EN_NEGATION_PATTERNS = tuple(
+    re.compile(rf"\b{tok}\b", re.IGNORECASE) for tok in ("never", "no", "not", "without")
+)
+
+
+def normalize_memory_category(category: str | None) -> str:
+    raw = (category or "general").strip().lower()
+    return raw if raw in VALID_MEMORY_CATEGORIES else "general"
+
+
+def sanitize_memory_items(
+    raw_items: Any,
+    *,
+    max_items: int = MAX_PROJECT_MEMORIES,
+) -> list[dict[str, Any]]:
+    """Normalize and cap memory items to canonical `MemoryItem` shape (backward-compatible)."""
+    if not isinstance(raw_items, list):
+        return []
+    now_iso = datetime.now(UTC).isoformat()
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        cleaned_text = re.sub(r"\s+", " ", str(item.get("text") or "").strip())[:160]
+        if not cleaned_text:
+            continue
+        mem_id = str(item.get("id") or "").strip()[:64] or generate_id("mem")
+        while mem_id in seen_ids:
+            mem_id = generate_id("mem")
+        seen_ids.add(mem_id)
+        cat = normalize_memory_category(str(item.get("category") or "general"))
+        enabled = True if item.get("enabled") is None else bool(item.get("enabled"))
+        created_at = str(item.get("created_at") or "").strip()[:64] or now_iso
+        clean_entry: dict[str, Any] = {
+            "id": mem_id,
+            "text": cleaned_text,
+            "category": cat,
+            "enabled": enabled,
+            "created_at": created_at,
+        }
+        raw_updated = item.get("updated_at")
+        if raw_updated is not None and str(raw_updated).strip():
+            clean_entry["updated_at"] = str(raw_updated).strip()[:64]
+        out.append(clean_entry)
+    if len(out) > max_items:
+        out = out[-max_items:]
+    return out
+
+
+def _normalize_mem_key(text: str) -> str:
+    return re.sub(r"[\s，。！？、：；,.!?:;\"'“”‘’（）()\[\]【】]+", "", text.lower())
+
+
+def _has_negation_flip(raw_a: str, raw_b: str) -> bool:
+    low_a = raw_a.lower()
+    low_b = raw_b.lower()
+    for tok in _CJK_NEGATION_TOKENS:
+        if (tok in low_a) != (tok in low_b):
+            return True
+    for pat in _EN_NEGATION_PATTERNS:
+        if bool(pat.search(low_a)) != bool(pat.search(low_b)):
+            return True
+    return False
+
+
+def _is_near_duplicate(
+    norm_new: str,
+    norm_old: str,
+    *,
+    raw_new: str | None = None,
+    raw_old: str | None = None,
+) -> bool:
+    key_new = _normalize_mem_key(norm_new) if raw_new is None else norm_new
+    key_old = _normalize_mem_key(norm_old) if raw_old is None else norm_old
+    if key_new == key_old:
+        return True
+    src_new = raw_new if raw_new is not None else norm_new
+    src_old = raw_old if raw_old is not None else norm_old
+    if _has_negation_flip(src_new, src_old):
+        return False
+    shorter, longer = (
+        (key_new, key_old) if len(key_new) <= len(key_old) else (key_old, key_new)
+    )
+    if len(shorter) >= 6 and shorter in longer and (len(shorter) / len(longer)) >= 0.75:
+        return True
+    return False
+
+
+def _has_enabled_duplicate(
+    memories: list[dict[str, Any]],
+    norm_new: str,
+    *,
+    raw_new: str | None = None,
+) -> bool:
+    for existing in memories:
+        if not isinstance(existing, dict):
+            continue
+        if existing.get("enabled", True) is False:
+            continue
+        existing_txt = str(existing.get("text") or "").strip()
+        norm_old = _normalize_mem_key(existing_txt)
+        if norm_old and _is_near_duplicate(
+            norm_new, norm_old, raw_new=raw_new, raw_old=existing_txt
+        ):
+            return True
+    return False
+
+
+def _apply_memory_mutation(
+    raw_memories: list[dict[str, Any]],
+    *,
+    cleaned: str,
+    norm_new: str,
+    norm_cat: str,
+    clean_rep: str | None,
+    allow_reenable: bool,
+    max_items: int,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any] | None]:
+    """Apply `replaces_id`, enabled-dup skip, and pause-respecting disabled re-enable.
+    Returns `(status, updated_memories, saved_item)` where `status` is `'saved' | 'duplicate' | 'paused_duplicate'`.
+    """
+    memories = [
+        m
+        for m in raw_memories
+        if isinstance(m, dict) and (not clean_rep or str(m.get("id") or "") != clean_rep)
+    ]
+    if _has_enabled_duplicate(memories, norm_new, raw_new=cleaned):
+        return "duplicate", memories, None
+
+    disabled_indices: list[int] = []
+    for idx, existing in enumerate(memories):
+        if existing.get("enabled") is False:
+            existing_txt = str(existing.get("text") or "").strip()
+            norm_old = _normalize_mem_key(existing_txt)
+            if norm_old and _is_near_duplicate(
+                norm_new, norm_old, raw_new=cleaned, raw_old=existing_txt
+            ):
+                disabled_indices.append(idx)
+
+    now_iso = datetime.now(UTC).isoformat()
+    if disabled_indices:
+        if not allow_reenable:
+            return "paused_duplicate", memories, None
+        first_item = memories[disabled_indices[0]]
+        saved_item: dict[str, Any] = {
+            **first_item,
+            "id": str(first_item.get("id") or "").strip()[:64] or generate_id("mem"),
+            "text": cleaned,
+            "category": norm_cat,
+            "enabled": True,
+            "created_at": str(first_item.get("created_at") or "").strip()[:64] or now_iso,
+            "updated_at": now_iso,
+        }
+        drop_set = set(disabled_indices)
+        memories = [m for i, m in enumerate(memories) if i not in drop_set]
+        memories.append(saved_item)
+    else:
+        saved_item = {
+            "id": generate_id("mem"),
+            "text": cleaned,
+            "category": norm_cat,
+            "enabled": True,
+            "created_at": now_iso,
+        }
+        memories.append(saved_item)
+
+    if len(memories) > max_items:
+        memories = memories[-max_items:]
+    return "saved", memories, saved_item
+
+
+async def persist_scoped_memory(
+    db: AsyncSession,
+    canvas: Canvas | None = None,
+    *,
+    run_id: str = "",
+    thread_id: str | None = None,
+    memory_text: str | None,
+    scope: MemoryScope = "canvas",
+    category: str = "general",
+    replaces_id: str | None = None,
+    requester_user_id: str | None = None,
+    allow_reenable: bool = True,
+) -> dict[str, Any] | None:
+    """Persist a deduplicated memory into `user` / `project` (CanvasFolder) / `canvas` scope."""
+    if not memory_text:
+        return None
+    cleaned = re.sub(r"\s+", " ", memory_text.strip())[:160]
+    if len(cleaned) < 3:
+        return None
+
+    norm_new = _normalize_mem_key(cleaned)
+    if not norm_new:
+        return None
+
+    norm_cat = normalize_memory_category(category)
+    req_scope: MemoryScope = scope if scope in ("canvas", "project", "user") else "canvas"
+    clean_rep = replaces_id.strip() if replaces_id and replaces_id.strip() else None
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+
+    effective_scope: MemoryScope = req_scope
+    fallback_note = False
+    folder_id_val: str | None = canvas.folder_id if canvas is not None else None
+    saved_item: dict[str, Any] | None = None
+
+    if req_scope == "user":
+        if not requester_user_id:
+            raise ValueError("requester_user_id is required when scope='user'")
+        u_stmt = (
+            select(User)
+            .where(User.id == requester_user_id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            u_stmt = u_stmt.with_for_update()
+        user = await db.scalar(u_stmt)
+        if user is None:
+            raise ValueError(f"User {requester_user_id} not found")
+
+        u_prefs = dict(user.preferences or {})
+        mut_status, memories, saved_item = _apply_memory_mutation(
+            list(u_prefs.get("memories") or []),
+            cleaned=cleaned,
+            norm_new=norm_new,
+            norm_cat=norm_cat,
+            clean_rep=clean_rep,
+            allow_reenable=allow_reenable,
+            max_items=MAX_USER_MEMORIES,
+        )
+        if mut_status == "duplicate":
+            return None
+        if mut_status == "paused_duplicate":
+            return {"paused_duplicate": True, "scope": effective_scope, "effective_scope": effective_scope}
+
+        u_prefs["memories"] = memories
+        user.preferences = u_prefs
+        flag_modified(user, "preferences")
+        await db.commit()
+
+    elif req_scope == "project":
+        if canvas is None:
+            return None
+        if not canvas.folder_id:
+            effective_scope = "canvas"
+            fallback_note = True
+            folder_id_val = None
+        else:
+            f_stmt = (
+                select(CanvasFolder)
+                .where(CanvasFolder.id == canvas.folder_id)
+                .execution_options(populate_existing=True)
+            )
+            if is_pg:
+                f_stmt = f_stmt.with_for_update()
+            folder = await db.scalar(f_stmt)
+            if folder is None:
+                effective_scope = "canvas"
+                fallback_note = True
+                folder_id_val = None
+            else:
+                effective_scope = "project"
+                folder_id_val = folder.id
+                f_settings = dict(folder.settings or {})
+                mut_status, memories, saved_item = _apply_memory_mutation(
+                    list(f_settings.get("memories") or []),
+                    cleaned=cleaned,
+                    norm_new=norm_new,
+                    norm_cat=norm_cat,
+                    clean_rep=clean_rep,
+                    allow_reenable=allow_reenable,
+                    max_items=MAX_FOLDER_MEMORIES,
+                )
+                if mut_status == "duplicate":
+                    return None
+                if mut_status == "paused_duplicate":
+                    return {
+                        "paused_duplicate": True,
+                        "scope": effective_scope,
+                        "effective_scope": effective_scope,
+                    }
+
+                f_settings["memories"] = memories
+                folder.settings = f_settings
+                flag_modified(folder, "settings")
+                await db.commit()
+
+    if effective_scope == "canvas" and saved_item is None:
+        if canvas is None:
+            return None
+        c_stmt = (
+            select(Canvas)
+            .where(Canvas.id == canvas.id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            c_stmt = c_stmt.with_for_update()
+        fresh_canvas = (await db.scalar(c_stmt)) or canvas
+        folder_id_val = fresh_canvas.folder_id
+        c_settings = dict(fresh_canvas.settings or {})
+        mut_status, memories, saved_item = _apply_memory_mutation(
+            list(c_settings.get("memories") or []),
+            cleaned=cleaned,
+            norm_new=norm_new,
+            norm_cat=norm_cat,
+            clean_rep=clean_rep,
+            allow_reenable=allow_reenable,
+            max_items=MAX_PROJECT_MEMORIES,
+        )
+        if mut_status == "duplicate":
+            return None
+        if mut_status == "paused_duplicate":
+            return {"paused_duplicate": True, "scope": effective_scope, "effective_scope": effective_scope}
+
+        c_settings["memories"] = memories
+        fresh_canvas.settings = c_settings
+        flag_modified(fresh_canvas, "settings")
+        await db.commit()
+
+    if saved_item is None:
+        return None
+
+    if canvas is not None:
+        try:
+            await publish_canvas_event(
+                canvas.id,
+                CanvasEvent(
+                    type="memory.saved",
+                    canvas_id=canvas.id,
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    data={
+                        "memory": saved_item,
+                        "scope": effective_scope,
+                        "folder_id": folder_id_val,
+                        "user_id": requester_user_id,
+                        **({"replaced_id": clean_rep} if clean_rep else {}),
+                    },
+                ),
+            )
+        except Exception:
+            pass
+
+    return {
+        **saved_item,
+        "memory": saved_item,
+        "effective_scope": effective_scope,
+        "fallback_note": fallback_note,
+        "folder_id": folder_id_val,
+        "replaced_id": clean_rep,
+    }
+
+
+async def persist_semantic_project_memory(
+    db: AsyncSession,
+    canvas: Canvas | None,
+    *,
+    run_id: str,
+    thread_id: str | None,
+    memory_text: str | None,
+    replaces_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Deduplicate, optionally replace a conflicting rule (`replaces_id`), and save to `canvas.settings['memories']`."""
+    res = await persist_scoped_memory(
+        db,
+        canvas,
+        run_id=run_id,
+        thread_id=thread_id,
+        memory_text=memory_text,
+        scope="canvas",
+        category="general",
+        replaces_id=replaces_id,
+    )
+    if res is None or res.get("paused_duplicate"):
+        return None
+    return res["memory"]

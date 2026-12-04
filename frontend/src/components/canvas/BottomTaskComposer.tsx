@@ -1,0 +1,2023 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowUp,
+  Brain,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Compass,
+  Globe,
+  Layers,
+  Loader2,
+  Lock,
+  MapPin,
+  Mic,
+  PanelRightOpen,
+  PenTool,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Timer,
+  TimerOff,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  approveRunGenerationsApi,
+  confirmAgentActionApi,
+  downloadBatchZipApi,
+  rejectRunGenerationsApi,
+  revertReceptionRunApi,
+  stopReceptionRunApi,
+  triggerReceptionRun,
+  uploadAssetApi,
+} from '@/api';
+import {
+  FloatingDeleteConfirmationCards,
+  FloatingWaitingApprovalCard,
+} from '@/components/chat/ApprovalCards';
+import {
+  getMemoryScopeBannerLabel,
+  undoSavedMemory,
+} from '@/components/chat/CanvasMemoryPopover';
+import { MODALITY_ICONS } from '@/components/chat/chatHelpers';
+import {
+  FloatingAgentReplyCard,
+  FloatingRunProgressPill,
+} from '@/components/chat/TaskProgressPanel';
+import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
+import {
+  type AtMentionCandidate,
+  AtMentionMenu,
+  type AtMentionMatch,
+  buildAtMentionCandidates,
+  detectAtMentionAtCursor,
+  spliceAtMention,
+} from '@/components/common/AtMentionMenu';
+import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
+import {
+  applySlashDirectorCommand,
+  detectSlashCommandQuery,
+  filterSlashCommands,
+  SlashCommandMenu,
+  type SlashCommandItem,
+} from '@/components/common/SlashCommandMenu';
+import { Badge, Button, IconButton, Kbd, Tooltip } from '@/components/ui';
+import { AGENT_MODEL_OPTIONS, AGENT_THINKING_OPTIONS } from '@/config/models';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { LAYERS } from '@/lib/layers';
+import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import {
+  flushPendingNodeMutations,
+  mergeActiveCharacterCards,
+  runWithoutTemporalHistory,
+  useCanvasStore,
+} from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type {
+  AgentClientAction,
+  LumenNode,
+  NodeModality,
+} from '@/types/canvas';
+
+interface BottomTaskComposerProps {
+  onFocusNode: (nodeId: string) => void;
+  getViewportCenter: () => { x: number; y: number };
+}
+
+interface ComposerRefItem {
+  id: string;
+  title: string;
+  modality: NodeModality;
+  isGroup?: boolean;
+  thumb: string;
+  textPreview: string;
+}
+
+function RefThumbCard({
+  item,
+  sizeClass,
+  onRemove,
+}: {
+  item: ComposerRefItem;
+  sizeClass: string;
+  onRemove: (id: string) => void;
+}) {
+  const RIcon = item.isGroup ? Layers : MODALITY_ICONS[item.modality];
+  const hasVisualThumb =
+    !item.isGroup &&
+    (item.modality === 'image' || item.modality === 'video') &&
+    Boolean(item.thumb);
+
+  return (
+    <div
+      className="group/cref relative shrink-0"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div
+        className={`flex items-center justify-center overflow-hidden rounded-[8px] border border-line bg-control ${sizeClass}`}
+      >
+        {hasVisualThumb ? (
+          item.modality === 'video' && !item.thumb.match(/\.(png|jpe?g|webp|gif|svg)(\?|$)/i) ? (
+            <video
+              src={item.thumb}
+              muted
+              playsInline
+              preload="metadata"
+              className="h-full w-full object-cover select-none"
+            />
+          ) : (
+            <img
+              src={item.thumb}
+              alt={item.title}
+              draggable={false}
+              className="h-full w-full object-cover select-none"
+            />
+          )
+        ) : (
+          <RIcon className="h-3.5 w-3.5 text-fg-muted" />
+        )}
+      </div>
+
+      <button
+        type="button"
+        title="移除该参考"
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove(item.id);
+        }}
+        className="absolute -top-1.5 -right-1.5 z-20 flex h-4 w-4 items-center justify-center rounded-[5px] border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity duration-120 group-hover/cref:opacity-100 hover:bg-danger hover:text-white cursor-pointer"
+      >
+        <X className="h-2.5 w-2.5" />
+      </button>
+
+      {/* Hover Preview Popover */}
+      <div
+        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+        className="pointer-events-none absolute bottom-full left-1/2 mb-2.5 -translate-x-1/2 translate-y-1 opacity-0 transition-[opacity,transform] duration-150 ease-[var(--ease-out-smooth)] group-hover/cref:translate-y-0 group-hover/cref:opacity-100"
+      >
+        {hasVisualThumb ? (
+          <div className="relative w-[196px] overflow-hidden rounded-[10px] border border-line-strong bg-elevated shadow-lm-lg">
+            {item.modality === 'video' && !item.thumb.match(/\.(png|jpe?g|webp|gif|svg)(\?|$)/i) ? (
+              <video
+                src={item.thumb}
+                muted
+                playsInline
+                preload="metadata"
+                className="max-h-[136px] w-full object-cover"
+              />
+            ) : (
+              <img
+                src={item.thumb}
+                alt={item.title}
+                className="max-h-[136px] w-full object-cover"
+              />
+            )}
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent px-2.5 pt-5 pb-1.5 text-center">
+              <span className="block truncate text-[12px] font-medium text-white">
+                @{item.title}
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="w-[196px] rounded-[10px] border border-line-strong bg-elevated p-2.5 shadow-lm-lg">
+            <div className="mb-1 flex items-center gap-1.5 text-[12px] font-medium text-fg">
+              <RIcon className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+              <span className="truncate">@{item.title}</span>
+            </div>
+            <p className="line-clamp-4 text-[11px] leading-relaxed text-fg-muted">
+              {item.textPreview.trim() || (item.isGroup ? '画布编组' : '画布参考节点')}
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export const BottomTaskComposer = memo(function BottomTaskComposer({
+  onFocusNode,
+  getViewportCenter,
+}: BottomTaskComposerProps) {
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
+  const activeFolderId = useCanvasStore((s) => s.activeFolderId);
+  const activeFolderName = useCanvasStore((s) => s.activeFolderName);
+  const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const activeCanvasOwnerName = useCanvasStore((s) => s.activeCanvasOwnerName);
+  const activeCanvasPendingRequestId = useCanvasStore((s) => s.activeCanvasPendingRequestId);
+  const activeCanvasTitle = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.title || '当前画布',
+  );
+  const receptionOpen = useCanvasStore((s) => s.receptionOpen);
+  const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
+  const threads = useCanvasStore((s) => s.threads);
+  const updateThreadTitle = useCanvasStore((s) => s.updateThreadTitle);
+  const addNode = useCanvasStore((s) => s.addNode);
+  const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
+
+  // Primitive boolean ignoring node position: true when a single mediaNode's parameter console is open
+  const hasSingleSelectedNode = useCanvasStore(
+    (s) =>
+      s.nodes.reduce(
+        (cnt, n) => (!n.hidden && n.selected && n.type === 'mediaNode' ? cnt + 1 : cnt),
+        0,
+      ) === 1,
+  );
+
+  // Primitive signature ignores node x/y so 60-120Hz dragging causes zero re-renders
+  const nodeCatalogSig = useCanvasStore((s) => {
+    let sig = '';
+    for (const n of s.nodes) {
+      if (n.hidden) continue;
+      if (n.type === 'mediaNode') {
+        const thumb = n.data.output?.thumbnail_url || '';
+        const url = n.data.output?.url || '';
+        const txt = String(n.data.output?.text || n.data.prompt || '');
+        sig += `M:${n.id}:${n.selected ? 1 : 0}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${txt.length}:${txt.slice(0, 120)}|`;
+      } else if (n.type === 'groupNode') {
+        const members = (n.data.memberNodeIds ?? []).join(',');
+        sig += `G:${n.id}:${n.selected ? 1 : 0}:${n.data.title}:${n.data.color ?? 'slate'}:${members}|`;
+      }
+    }
+    return sig;
+  });
+
+  const agentModel = usePreferencesStore((s) => s.agentModel);
+  const setAgentModel = usePreferencesStore((s) => s.setAgentModel);
+  const agentThinkingEffort = usePreferencesStore((s) => s.agentThinkingEffort);
+  const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
+  const agentWebSearch = usePreferencesStore((s) => s.agentWebSearch);
+  const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
+
+  // Shared draft across Bottom Command Bar & Right Agent Panel (Ctrl+J)
+  const composerDraft = useRuntimeStore((s) => s.composerDraft);
+  const setComposerDraft = useRuntimeStore((s) => s.setComposerDraft);
+
+  const composerBanner = useRuntimeStore((s) => s.composerBanner);
+  const memorySavedBanner = useRuntimeStore((s) => s.memorySavedBanner);
+  const setMemorySavedBanner = useRuntimeStore((s) => s.setMemorySavedBanner);
+  const floatingAgentCard = useRuntimeStore((s) => s.floatingAgentCard);
+  const dismissFloatingAgentCard = useRuntimeStore((s) => s.dismissFloatingAgentCard);
+  const setFloatingAgentCard = useRuntimeStore((s) => s.setFloatingAgentCard);
+  const waitingApprovalMinimized = useRuntimeStore((s) => s.waitingApprovalMinimized);
+  const setWaitingApprovalMinimized = useRuntimeStore((s) => s.setWaitingApprovalMinimized);
+  const lastSubmittedPrompt = useRuntimeStore((s) => s.lastSubmittedPrompt);
+  const setLastSubmittedPrompt = useRuntimeStore((s) => s.setLastSubmittedPrompt);
+  const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
+
+  const streamingByThread = useRuntimeStore((s) => s.streamingByThread);
+  const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
+  const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
+  const taskBoard = useRuntimeStore((s) => s.taskBoard);
+  const activeRunId = useRuntimeStore((s) => s.activeRunId);
+  const activeRunStatus = useRuntimeStore((s) => s.activeRunStatus);
+  const activeRunsByThread = useRuntimeStore((s) => s.activeRunsByThread);
+  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
+  const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
+  const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
+  const clearThreadSuggestions = useRuntimeStore((s) => s.clearThreadSuggestions);
+  const markRunMessagesReverted = useRuntimeStore((s) => s.markRunMessagesReverted);
+  const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
+  const reconcileUserMessageId = useRuntimeStore((s) => s.reconcileUserMessageId);
+  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
+  const showToast = useRuntimeStore((s) => s.showToast);
+
+  const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
+  const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
+  const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
+  const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
+  const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
+  const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const pointAnchor = useRuntimeStore((s) => s.pointAnchor);
+  const setPointAnchor = useRuntimeStore((s) => s.setPointAnchor);
+  const viewportSuggestion = useRuntimeStore((s) => s.viewportSuggestion);
+  const setViewportSuggestion = useRuntimeStore((s) => s.setViewportSuggestion);
+  const pulseFlashingNodes = useRuntimeStore((s) => s.pulseFlashingNodes);
+  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+
+  const composerExpandTick = useRuntimeStore((s) => s.composerExpandTick);
+
+  const [expanded, setExpanded] = useState(false);
+  const [atMatch, setAtMatch] = useState<AtMentionMatch | null>(null);
+  const [atActiveIdx, setAtActiveIdx] = useState(0);
+  const [slashDismissedForDraft, setSlashDismissedForDraft] = useState<string | null>(null);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [thinkingPopoverOpen, setThinkingPopoverOpen] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [dragOverComposer, setDragOverComposer] = useState(false);
+  const [lastFailedText, setLastFailedText] = useState<string | null>(null);
+  const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
+  const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
+  const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
+  const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
+  const [stoppingRun, setStoppingRun] = useState(false);
+  const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
+
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
+  const canvasUploadRef = useRef<HTMLInputElement | null>(null);
+
+  const setText = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const resolved =
+        typeof next === 'function' ? next(useRuntimeStore.getState().composerDraft) : next;
+      setComposerDraft(resolved);
+    },
+    [setComposerDraft],
+  );
+
+  const { dictating, toggleDictation, stopDictation } = useVoiceAsr({
+    onTranscript: (nextVal) => setComposerDraft(nextVal),
+    getCurrentText: () => useRuntimeStore.getState().composerDraft,
+    onStarted: () => setExpanded(true),
+    unsupportedMessage: '当前浏览器不支持本地听写，请使用 Chrome / Edge 或直接输入文字',
+  });
+
+  // Auto-adjust textarea height (single row 24px by default, grows smoothly up to 120px)
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el || !expanded) return;
+    const prevScroll = el.scrollTop;
+    el.style.height = '24px';
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    el.scrollTop = prevScroll;
+  }, [composerDraft, expanded]);
+
+  useEscapeLayer(
+    Boolean(modelPopoverOpen || thinkingPopoverOpen) && !receptionOpen,
+    () => {
+      setModelPopoverOpen(false);
+      setThinkingPopoverOpen(false);
+      return true;
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEffect(() => {
+    if (receptionOpen) {
+      setExpanded(false);
+      setAtMatch(null);
+      setModelPopoverOpen(false);
+      setThinkingPopoverOpen(false);
+      return;
+    }
+    if (expanded) {
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) {
+          setAtMatch(detectAtMentionAtCursor(el.value, el.selectionStart));
+        }
+      });
+    }
+  }, [expanded, receptionOpen]);
+
+  useEscapeLayer(
+    expanded && !receptionOpen && canvasToolMode !== 'annotate',
+    () => {
+      if (useRuntimeStore.getState().refPickSession) return false;
+      setExpanded(false);
+      setAtMatch(null);
+      return true;
+    },
+    LAYERS.CANVAS_FLOATING,
+  );
+
+  // Outside click handling for inline menus and expanded command bar
+  useEffect(() => {
+    if (!expanded && !atMatch && !modelPopoverOpen && !thinkingPopoverOpen) {
+      return;
+    }
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (modelPopoverOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
+        setModelPopoverOpen(false);
+      }
+      if (
+        thinkingPopoverOpen &&
+        thinkingMenuRef.current &&
+        !thinkingMenuRef.current.contains(target)
+      ) {
+        setThinkingPopoverOpen(false);
+      }
+      if (composerRootRef.current && !composerRootRef.current.contains(target)) {
+        setAtMatch(null);
+        setModelPopoverOpen(false);
+        setThinkingPopoverOpen(false);
+        if (!dictating && !useRuntimeStore.getState().refPickSession) {
+          setExpanded(false);
+        }
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [expanded, atMatch, modelPopoverOpen, thinkingPopoverOpen, dictating]);
+
+  const { nodesById, nodesByTitle, allMentionableNodes, refItems } = useMemo(() => {
+    void nodeCatalogSig;
+    const allNodes = useCanvasStore.getState().nodes;
+    const byId = new Map<string, LumenNode>();
+    const byTitle = new Map<string, LumenNode>();
+    const mentionable: LumenNode[] = [];
+    const selectedIds: string[] = [];
+
+    for (const n of allNodes) {
+      if (n.hidden) continue;
+      if (n.type === 'mediaNode' || n.type === 'groupNode') {
+        byId.set(n.id, n);
+        if (n.data.title) byTitle.set(n.data.title, n);
+        mentionable.push(n);
+        if (n.selected) selectedIds.push(n.id);
+      }
+    }
+
+    const orderedIds = Array.from(new Set([...composerRefNodeIds, ...selectedIds]));
+    const items: ComposerRefItem[] = [];
+    for (const nid of orderedIds) {
+      const nd = byId.get(nid);
+      if (!nd) continue;
+      if (nd.type === 'groupNode') {
+        items.push({
+          id: nd.id,
+          title: nd.data.title || '新建组',
+          modality: 'text',
+          isGroup: true,
+          thumb: '',
+          textPreview: `包含 ${(nd.data.memberNodeIds ?? []).length} 个节点`,
+        });
+      } else {
+        items.push({
+          id: nd.id,
+          title: nd.data.title || nd.data.modality,
+          modality: nd.data.modality,
+          thumb: nd.data.output?.thumbnail_url || nd.data.output?.url || '',
+          textPreview: String(nd.data.output?.text || nd.data.prompt || ''),
+        });
+      }
+    }
+
+    return {
+      nodesById: byId,
+      nodesByTitle: byTitle,
+      allMentionableNodes: mentionable,
+      refItems: items,
+    };
+  }, [nodeCatalogSig, composerRefNodeIds]);
+
+  const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
+  const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
+  const mergedCharacterCards = useMemo(
+    () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
+    [folderCharacterCards, canvasCharacterCards],
+  );
+  const pendingComposerInsertText = useRuntimeStore((s) => s.pendingComposerInsertText);
+  const consumePendingComposerInsert = useRuntimeStore((s) => s.consumePendingComposerInsert);
+
+  useEffect(() => {
+    if (!pendingComposerInsertText || receptionOpen || !canEditActiveCanvas) return;
+    const snippet = consumePendingComposerInsert();
+    if (!snippet) return;
+    setExpanded(true);
+    setText((prev) => {
+      const cleanPrev = prev.replace(/\s+$/, '');
+      return cleanPrev ? `${cleanPrev} ${snippet.trim()} ` : `${snippet.trim()} `;
+    });
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  }, [
+    canEditActiveCanvas,
+    consumePendingComposerInsert,
+    pendingComposerInsertText,
+    receptionOpen,
+    setText,
+  ]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!atMatch) return [];
+    return buildAtMentionCandidates(allMentionableNodes, atMatch.query, {
+      characterCards: mergedCharacterCards,
+    });
+  }, [allMentionableNodes, atMatch, mergedCharacterCards]);
+
+  // React to '/' hotkey expand (only when Right Agent Panel is closed)
+  useEffect(() => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) return;
+    if (composerExpandTick > 0 && !useCanvasStore.getState().receptionOpen) {
+      setExpanded(true);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [composerExpandTick]);
+
+  useEffect(() => {
+    if (!canEditActiveCanvas) {
+      if (dictating) stopDictation({ discardPending: true });
+      setExpanded(false);
+      setModelPopoverOpen(false);
+      setThinkingPopoverOpen(false);
+      setAtMatch(null);
+    }
+  }, [canEditActiveCanvas, dictating, stopDictation]);
+
+  const [dismissedLiveKeys, setDismissedLiveKeys] = useState<Record<string, boolean>>({});
+  const activeThreadId = useCanvasStore((s) => s.activeThreadId);
+  const setActiveThreadId = useCanvasStore((s) => s.setActiveThreadId);
+
+  const receptionThread = useMemo(
+    () => threads.find((th) => th.role === 'reception_desk') ?? threads[0],
+    [threads],
+  );
+
+  // Resolve whichever thread actually owns the active stream / active run
+  const effectiveRunThreadId = useMemo(() => {
+    if (
+      activeThreadId &&
+      (activeRunsByThread[activeThreadId] || streamingByThread[activeThreadId])
+    ) {
+      return activeThreadId;
+    }
+    if (
+      receptionThread &&
+      (activeRunsByThread[receptionThread.id] || streamingByThread[receptionThread.id])
+    ) {
+      return receptionThread.id;
+    }
+    const activeEntries = Object.entries(activeRunsByThread);
+    if (activeEntries.length > 0) {
+      return activeEntries[activeEntries.length - 1][0];
+    }
+    const streamEntries = Object.entries(streamingByThread);
+    if (streamEntries.length > 0) {
+      return streamEntries[streamEntries.length - 1][0];
+    }
+    return receptionThread?.id ?? '';
+  }, [activeRunsByThread, activeThreadId, receptionThread, streamingByThread]);
+
+  const activeStream = effectiveRunThreadId ? streamingByThread[effectiveRunThreadId] : undefined;
+  const receptionRunInfo = effectiveRunThreadId
+    ? activeRunsByThread[effectiveRunThreadId]
+    : undefined;
+  const effectiveRunId = receptionRunInfo?.runId || activeRunId || activeStream?.runId || null;
+  const effectiveRunStatus =
+    receptionRunInfo?.status || activeRunStatus || (activeStream ? 'running' : null);
+
+  const liveDismissKey = effectiveRunId || effectiveRunThreadId || '__live__';
+  const isLiveRunBusy =
+    !dismissedLiveKeys[liveDismissKey] &&
+    Boolean(
+      activeStream ||
+        (effectiveRunId &&
+          (effectiveRunStatus === 'running' ||
+            effectiveRunStatus === 'planning' ||
+            effectiveRunStatus === 'waiting_generation')),
+    );
+
+  const pendingDeleteConfirms = useMemo(
+    () => pendingConfirmations.filter((c) => c.status === 'pending'),
+    [pendingConfirmations],
+  );
+
+  const approvalRunId =
+    effectiveRunStatus === 'waiting_approval' && effectiveRunId
+      ? effectiveRunId
+      : composerBanner?.kind === 'waiting_approval'
+        ? composerBanner.runId
+        : null;
+
+  const approvalTitles = useMemo(() => {
+    if (composerBanner?.kind === 'waiting_approval' && composerBanner.titles.length > 0) {
+      return composerBanner.titles;
+    }
+    return taskBoard.filter((t) => t.status === 'pending').map((t) => t.title);
+  }, [composerBanner, taskBoard]);
+
+  const liveProgressText = useMemo(() => {
+    if (!isLiveRunBusy) return '';
+    if (effectiveRunStatus === 'waiting_generation' || activeStream?.waitingGeneration) {
+      const titles =
+        activeStream?.waitingGeneration?.titles ??
+        (composerBanner?.kind === 'waiting_generation' ? composerBanner.titles : []);
+      return titles.length > 0
+        ? `等待节点生成完成后继续审片（${titles.slice(0, 2).join('、')}${titles.length > 2 ? ` 等 ${titles.length} 项` : ''}）`
+        : '等待节点生成完成后继续审片…';
+    }
+    if (activeStream && activeStream.steps.length > 0) {
+      const runningStep = [...activeStream.steps].reverse().find((s) => s.status === 'running');
+      const latestStep = runningStep ?? activeStream.steps[activeStream.steps.length - 1];
+      if (latestStep?.summary) {
+        return latestStep.summary;
+      }
+    }
+    if (activeStream?.text?.trim()) {
+      const cleanLines = activeStream.text
+        .trim()
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const lastLine = cleanLines[cleanLines.length - 1] ?? activeStream.text.trim();
+      return lastLine.length > 58 ? `${lastLine.slice(0, 58)}…` : lastLine;
+    }
+    if (activeStream?.thinking?.trim()) {
+      const lines = activeStream.thinking
+        .trim()
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const snippet = lines[lines.length - 1] ?? activeStream.thinking.trim();
+      return `思考中：${snippet.length > 52 ? `${snippet.slice(0, 52)}…` : snippet}`;
+    }
+    if (composerBanner?.kind === 'delivered') {
+      return composerBanner.agentText;
+    }
+    return '正在理解需求并规划画布步骤…';
+  }, [activeStream, composerBanner, effectiveRunStatus, isLiveRunBusy]);
+
+  const handleRemoveRef = useCallback(
+    (nodeId: string) => {
+      removeComposerRefNode(nodeId);
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          nodes: s.nodes.map((n) =>
+            n.id === nodeId && n.selected ? { ...n, selected: false } : n,
+          ),
+        }));
+      });
+    },
+    [removeComposerRefNode],
+  );
+
+  const handleSelectMentionNode = useCallback(
+    (item: AtMentionCandidate) => {
+      if (!atMatch) return;
+      if (item.kind === 'character') {
+        const { nextText, nextCaret } = spliceAtMention(
+          composerDraft,
+          atMatch,
+          item.card.name || '角色',
+        );
+        setText(nextText);
+        setAtMatch(null);
+        setAtActiveIdx(0);
+        requestAnimationFrame(() => {
+          const el = inputRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+        return;
+      }
+      const nd = item.node;
+      const { nextText, nextCaret } = spliceAtMention(
+        composerDraft,
+        atMatch,
+        nd.data.title || '节点',
+      );
+      setText(nextText);
+      if (!composerRefNodeIds.includes(nd.id)) {
+        setComposerRefNodes([...composerRefNodeIds, nd.id]);
+      }
+      setAtMatch(null);
+      setAtActiveIdx(0);
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    },
+    [atMatch, composerDraft, composerRefNodeIds, setComposerRefNodes, setText],
+  );
+
+  useEffect(() => {
+    if (slashDismissedForDraft !== null && slashDismissedForDraft !== composerDraft) {
+      setSlashDismissedForDraft(null);
+    }
+  }, [composerDraft, slashDismissedForDraft]);
+
+  const isSlashDismissed =
+    slashDismissedForDraft !== null && slashDismissedForDraft === composerDraft;
+
+  const slashQuery = useMemo(() => {
+    if (receptionOpen || !canEditActiveCanvas || atMatch || isSlashDismissed) return null;
+    return detectSlashCommandQuery(composerDraft);
+  }, [atMatch, canEditActiveCanvas, composerDraft, isSlashDismissed, receptionOpen]);
+
+  const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
+
+  const handleSelectSlashCommand = useCallback(
+    (item: SlashCommandItem) => {
+      setSlashDismissedForDraft(null);
+      setSlashActiveIdx(0);
+      setAtMatch(null);
+      applySlashDirectorCommand(item, {
+        setText: (nextVal) => setComposerDraft(nextVal),
+        focusInput: () => {
+          const el = inputRef.current;
+          if (el) {
+            el.focus();
+            const len = el.value.length;
+            el.setSelectionRange(len, len);
+          }
+        },
+        onCloseComposerIfTool: () => {
+          setExpanded(false);
+        },
+      });
+    },
+    [setComposerDraft],
+  );
+
+  const handleStartCircleToAgent = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      setAtMatch(null);
+      setExpanded(false);
+      setCanvasToolMode('annotate');
+    },
+    [setCanvasToolMode, showToast],
+  );
+
+  const submitTaskToReception = async (
+    rawMessage: string,
+    opts?: {
+      bypassByok?: boolean;
+      explicitNodeIds?: string[];
+      explicitAnchor?: { x: number; y: number } | null;
+    },
+  ) => {
+    if (dictating) stopDictation({ discardPending: true });
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    const clean = rawMessage.trim();
+    if (!clean || !activeCanvasId) return;
+
+    if (clean === '停下' || clean === '停止' || clean.toLowerCase() === 'stop') {
+      if (effectiveRunId && effectiveRunId !== 'pending') {
+        await stopReceptionRunApi(activeCanvasId, effectiveRunId).catch(() => {});
+      }
+      setText('');
+      return;
+    }
+
+    const selIds = opts?.explicitNodeIds ?? refItems.map((r) => r.id);
+    const anchor = opts?.explicitAnchor !== undefined ? opts.explicitAnchor : pointAnchor;
+
+    const curProvider = useRuntimeStore.getState().providerStatus;
+    if (!opts?.bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
+      setPendingByokAction(() =>
+        submitTaskToReception(clean, {
+          bypassByok: true,
+          explicitNodeIds: selIds,
+          explicitAnchor: anchor,
+        }),
+      );
+      showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
+
+    const receptionThreadId = receptionThread?.id ?? '';
+    const targetThreadId = effectiveRunThreadId || receptionThreadId;
+    const tempMsgId = `msg_u_${Date.now()}`;
+    if (targetThreadId) {
+      clearThreadSuggestions(targetThreadId);
+      appendThreadMessage(targetThreadId, {
+        id: tempMsgId,
+        role: 'user',
+        content: clean,
+        selectedNodeIds: selIds,
+        createdAt: new Date().toISOString(),
+      });
+      if (!isLiveRunBusy) {
+        startThreadStreaming(targetThreadId, 'pending');
+      }
+    }
+
+    setLastSubmittedPrompt({
+      text: clean,
+      selectedNodeIds: selIds,
+      pointAnchor: anchor,
+    });
+    dismissFloatingAgentCard();
+    clearComposerRefNodes();
+
+    setText('');
+    setAtMatch(null);
+    setPointAnchor(null);
+    setLastFailedText(null);
+    setExpanded(false);
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: 'Agent 已收到你的指令，正在规划处理…',
+    });
+
+    try {
+      if (selIds.length > 0) {
+        await flushPendingNodeMutations(selIds);
+      }
+      const res = await triggerReceptionRun(activeCanvasId, clean, {
+        threadId: targetThreadId || undefined,
+        selectedNodeIds: selIds,
+        pointAnchor: anchor,
+      });
+      const resolvedTid = res.thread_id || targetThreadId;
+      if (res.thread_title && res.thread_id) {
+        updateThreadTitle(res.thread_id, res.thread_title);
+      }
+      if (res.message_id && resolvedTid) {
+        reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+      }
+      if (res.status === 'queued') {
+        showToast('已排队，将在下一步处理你的插话', 'info');
+        setComposerBanner({
+          kind: 'delivered',
+          agentText: '已排队，将在下一步处理你的插话',
+        });
+      } else {
+        if (resolvedTid && res.run_id) {
+          startThreadStreaming(resolvedTid, res.run_id);
+        }
+        setActiveRun(res.run_id, res.status, resolvedTid || undefined);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
+      if (targetThreadId && !isLiveRunBusy) {
+        clearThreadStreaming(targetThreadId);
+      }
+      setLastFailedText(clean);
+      setComposerBanner({
+        kind: 'error',
+        text: errMsg,
+      });
+      if (targetThreadId) {
+        appendThreadMessage(targetThreadId, {
+          id: `msg_u_err_${Date.now()}`,
+          role: 'assistant',
+          isError: true,
+          content: errMsg,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+  };
+
+  const handleToggleDictation = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    toggleDictation();
+  };
+
+  const uploadFilesAndBindRefs = useCallback(
+    async (files: File[], attachToComposer = true) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      if (files.length === 0) return;
+      const validItems: { file: File; modality: NodeModality }[] = [];
+      for (const file of files) {
+        const check = validateMediaUploadFile(file);
+        if (!check.ok) {
+          setComposerBanner({ kind: 'error', text: check.error || '文件校验未通过' });
+          continue;
+        }
+        validItems.push({ file, modality: check.modality });
+      }
+      if (validItems.length === 0) return;
+
+      setUploadingCount((c) => c + validItems.length);
+      const createdIds: string[] = [];
+      const baseCenter = getViewportCenter();
+
+      for (let i = 0; i < validItems.length; i += 1) {
+        const { file, modality } = validItems[i];
+        try {
+          const uploaded = await uploadAssetApi(file, { spaceType: activeSpaceType });
+          const curNodes = useCanvasStore.getState().nodes;
+          const pos = findNonOverlappingPosition(baseCenter, curNodes, i);
+          const cleanName = file.name.replace(/\.[^.]+$/, '').slice(0, 28) || '上传素材';
+          const nid = addNode(modality, pos, {
+            title: cleanName,
+            executionMode: 'manual',
+            params: { is_uploaded: true },
+            output: {
+              url: uploaded.url,
+              thumbnail_url: uploaded.thumbnail_url || uploaded.url,
+              mime_type: file.type,
+              active_version: 1,
+              versions: [
+                {
+                  version: 1,
+                  prompt: `上传素材: ${file.name}`,
+                  created_at: new Date().toISOString(),
+                  url: uploaded.url,
+                  thumbnail_url: uploaded.thumbnail_url || uploaded.url,
+                  mime_type: file.type,
+                },
+              ],
+            },
+          });
+          if (!nid) continue;
+          setNodeRuntime(nid, { status: 'done', progress: 100 });
+          createdIds.push(nid);
+        } catch (err) {
+          setComposerBanner({
+            kind: 'error',
+            text: err instanceof Error ? err.message : '上传素材失败',
+          });
+        } finally {
+          setUploadingCount((c) => Math.max(0, c - 1));
+        }
+      }
+
+      if (attachToComposer && createdIds.length > 0) {
+        const latestRefs = useRuntimeStore.getState().composerRefNodeIds;
+        setComposerRefNodes(Array.from(new Set([...latestRefs, ...createdIds])));
+        setExpanded(true);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      }
+    },
+    [
+      activeSpaceType,
+      addNode,
+      getViewportCenter,
+      setComposerBanner,
+      setComposerRefNodes,
+      setNodeRuntime,
+      showToast,
+    ],
+  );
+
+  const handlePasteMedia = useCallback(
+    (e: React.ClipboardEvent) => {
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const mediaFiles: File[] = [];
+      for (const it of items) {
+        if (
+          it.kind === 'file' &&
+          (it.type.startsWith('image/') ||
+            it.type.startsWith('video/') ||
+            it.type.startsWith('audio/'))
+        ) {
+          const f = it.getAsFile();
+          if (f) mediaFiles.push(f);
+        }
+      }
+      if (mediaFiles.length > 0) {
+        e.preventDefault();
+        void uploadFilesAndBindRefs(mediaFiles, true);
+      }
+    },
+    [uploadFilesAndBindRefs],
+  );
+
+  const handleDropMedia = useCallback(
+    (e: React.DragEvent) => {
+      setDragOverComposer(false);
+      const files = Array.from(e.dataTransfer?.files ?? []).filter(
+        (f) =>
+          f.type.startsWith('image/') ||
+          f.type.startsWith('video/') ||
+          f.type.startsWith('audio/'),
+      );
+      if (files.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        void uploadFilesAndBindRefs(files, true);
+      }
+    },
+    [uploadFilesAndBindRefs],
+  );
+
+  const handleStopRun = async () => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    const targetTid = effectiveRunThreadId || receptionThread?.id || undefined;
+    const targetRid = effectiveRunId && effectiveRunId !== 'pending' ? effectiveRunId : null;
+    setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }));
+    if (targetTid) {
+      clearThreadStreaming(targetTid);
+      if (targetRid) {
+        appendThreadMessage(targetTid, {
+          id: `msg_stop_${targetRid}`,
+          role: 'system_stopped',
+          content: '你已停止本次回复',
+          runId: targetRid,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    } else {
+      clearThreadStreaming();
+    }
+    if (targetRid) {
+      for (const [tid, st] of Object.entries(useRuntimeStore.getState().streamingByThread)) {
+        if (st.runId === targetRid) {
+          clearThreadStreaming(tid);
+        }
+      }
+    }
+    setActiveRun(targetRid, 'cancelled', targetTid);
+    if (!activeCanvasId || !targetRid || stoppingRun) return;
+    setStoppingRun(true);
+    try {
+      await stopReceptionRunApi(activeCanvasId, targetRid);
+    } catch {
+      // ignore if already finished
+    } finally {
+      setStoppingRun(false);
+    }
+  };
+
+  const handleApproveWaitingRun = async (runId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
+    setApprovingRunId(runId);
+    try {
+      await approveRunGenerationsApi(activeCanvasId, runId);
+      setWaitingApprovalMinimized(false);
+      setActiveRun(runId, 'waiting_generation', receptionThread?.id);
+      setComposerBanner({ kind: 'delivered', agentText: '已确认，正在启动全部生成…' });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
+    } finally {
+      setApprovingRunId((cur) => (cur === runId ? null : cur));
+    }
+  };
+
+  const handleRejectWaitingRun = async (runId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
+    setRejectingRunId(runId);
+    try {
+      await rejectRunGenerationsApi(activeCanvasId, runId);
+      setWaitingApprovalMinimized(false);
+      setActiveRun(null, 'completed', receptionThread?.id);
+      setComposerBanner(null);
+      showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
+    } finally {
+      setRejectingRunId((cur) => (cur === runId ? null : cur));
+    }
+  };
+
+  const handleConfirmDeleteAction = async (
+    runId: string,
+    requestId: string,
+    approve: boolean,
+  ) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || confirmingRequestId) return;
+    setConfirmingRequestId(requestId);
+    try {
+      const res = await confirmAgentActionApi(activeCanvasId, runId, requestId, approve);
+      resolvePendingConfirmation(requestId, res.approved);
+      if (res.approved) {
+        const cnt = res.deleted_node_ids?.length ?? 0;
+        showToast(cnt > 0 ? `已删除 ${cnt} 个节点（支持撤销）` : '已确认删除节点', 'success');
+      } else {
+        showToast('已取消该删除请求', 'info');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '处理确认失败', 'warning');
+    } finally {
+      setConfirmingRequestId(null);
+    }
+  };
+
+  const handleRevertFloatingRun = async (runId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || revertingRunId) return;
+    setRevertingRunId(runId);
+    try {
+      const res = await revertReceptionRunApi(activeCanvasId, runId);
+      markRunMessagesReverted(runId);
+      showToast(`已撤销 ${res.reverted} 项画布变更`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
+    } finally {
+      setRevertingRunId(null);
+    }
+  };
+
+  const handleClientAction = async (act: AgentClientAction, key: string) => {
+    if (act.action === 'open_settings') {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      const sec = act.label.includes('预算') ? 'preferences' : 'providers';
+      openSettingsModal(true, sec);
+      return;
+    }
+    if (act.action === 'open_preview') {
+      const targetId = act.nodeIds?.[0];
+      if (targetId) {
+        onFocusNode(targetId);
+        const nd = nodesById.get(targetId);
+        if (nd && nd.type === 'mediaNode') {
+          openFullscreenNode(targetId);
+        }
+      }
+      return;
+    }
+    if (act.action === 'download_zip') {
+      if (downloadingActionKey) return;
+      setDownloadingActionKey(key);
+      try {
+        await downloadBatchZipApi({ node_ids: act.nodeIds ?? [] });
+        showToast('已开始打包下载素材', 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '打包下载失败', 'warning');
+      } finally {
+        setDownloadingActionKey(null);
+      }
+    }
+  };
+
+  const hasRefs = refItems.length > 0 || Boolean(pointAnchor);
+  const canSend = composerDraft.trim().length > 0;
+
+  // Smoothly auto-yield when a single mediaNode's parameter console is open and command bar is idle
+  const shouldAutoYieldToNodeConsole =
+    canEditActiveCanvas &&
+    hasSingleSelectedNode &&
+    !expanded &&
+    !dictating &&
+    !composerDraft.trim() &&
+    uploadingCount === 0 &&
+    composerRefNodeIds.length === 0 &&
+    !pointAnchor &&
+    !approvalRunId &&
+    !isLiveRunBusy &&
+    !floatingAgentCard &&
+    pendingDeleteConfirms.length === 0;
+
+  const activeModelOpt =
+    AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
+  const activeThinkingOpt =
+    AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+
+  const canRetryLastPrompt = Boolean(
+    canEditActiveCanvas && (lastFailedText || lastSubmittedPrompt),
+  );
+
+  const errorBannerMeta = useMemo(() => {
+    if (composerBanner?.kind !== 'error') return null;
+    const code = (composerBanner.errorCode ?? '').toLowerCase();
+    const msg = composerBanner.text || '';
+    const isBudget = code === 'budget_exceeded' || msg.includes('预算');
+    const isKey =
+      !isBudget &&
+      (code === 'missing_api_key' ||
+        code === 'invalid_api_key' ||
+        code === '401' ||
+        code === 'deepseek_401' ||
+        code === 'missing_ark_key' ||
+        code === 'missing_speech_key' ||
+        msg.includes('API Key') ||
+        msg.includes('模型服务配置') ||
+        msg.includes('火山') ||
+        msg.includes('DeepSeek'));
+    const retryInfo = !canRetryLastPrompt
+      ? null
+      : lastFailedText
+        ? { text: lastFailedText, selectedNodeIds: undefined, pointAnchor: undefined }
+        : lastSubmittedPrompt;
+    return { isBudget, isKey, retryInfo };
+  }, [canRetryLastPrompt, composerBanner, lastFailedText, lastSubmittedPrompt]);
+
+  const showStandaloneBanner = Boolean(
+    composerBanner &&
+      (composerBanner.kind === 'error' ||
+        (composerBanner.kind === 'completed' && (receptionOpen || !floatingAgentCard)) ||
+        (receptionOpen &&
+          (composerBanner.kind === 'delivered' || composerBanner.kind === 'waiting_generation'))),
+  );
+
+  return (
+    <div
+      ref={composerRootRef}
+      style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+      className="pointer-events-none absolute inset-x-0 bottom-5 @max-[1180px]/stage:bottom-14 flex max-h-[calc(100dvh-68px)] @max-[1180px]/stage:max-h-[calc(100dvh-104px)] flex-col items-center justify-end gap-2 px-4"
+    >
+      <input
+        ref={canvasUploadRef}
+        type="file"
+        multiple
+        accept="image/*,video/*,audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length > 0) {
+            void uploadFilesAndBindRefs(picked, true);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* 0. Non-intrusive Viewport Suggestion Pill (stacked cleanly above floating cards & composer) */}
+      {viewportSuggestion && canvasToolMode !== 'annotate' && (
+        <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 py-1.5 pr-2 pl-3 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
+          <Compass className="h-3.5 w-3.5 shrink-0 text-accent" />
+          <span className="max-w-[240px] truncate font-medium">
+            {viewportSuggestion.label || `Agent 更新了 ${viewportSuggestion.nodeIds.length} 个对象`}
+          </span>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => {
+              const ids = viewportSuggestion.nodeIds;
+              const doHighlight = viewportSuggestion.highlight !== false;
+              setViewportSuggestion(null);
+              if (doHighlight) pulseFlashingNodes(ids);
+              requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now() });
+            }}
+            className="!h-6 !px-2.5 !text-[11px]"
+          >
+            跳转查看
+          </Button>
+          <IconButton
+            size="xs"
+            title="忽略"
+            aria-label="忽略跳转提示"
+            onClick={() => setViewportSuggestion(null)}
+          >
+            <X className="h-3.5 w-3.5" />
+          </IconButton>
+        </div>
+      )}
+
+      {/* 1. Floating Agent Cards & Progress Stack (when Right Agent Panel is closed) */}
+      {!receptionOpen && canvasToolMode !== 'annotate' && (
+        <div className="flex min-h-0 w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col items-center gap-2">
+          <FloatingDeleteConfirmationCards
+            confirmations={pendingDeleteConfirms}
+            confirmingRequestId={confirmingRequestId}
+            readOnly={!canEditActiveCanvas}
+            onFocusNode={onFocusNode}
+            onConfirmDelete={(runId, requestId, approve) =>
+              void handleConfirmDeleteAction(runId, requestId, approve)
+            }
+          />
+
+          {approvalRunId && (
+            <FloatingWaitingApprovalCard
+              approvalRunId={approvalRunId}
+              approvalTitles={approvalTitles}
+              minimized={waitingApprovalMinimized}
+              setMinimized={setWaitingApprovalMinimized}
+              approvingRunId={approvingRunId}
+              rejectingRunId={rejectingRunId}
+              readOnly={!canEditActiveCanvas}
+              onOpenDrawer={() => setReceptionOpen(true)}
+              onApprove={(rid) => void handleApproveWaitingRun(rid)}
+              onReject={(rid) => void handleRejectWaitingRun(rid)}
+            />
+          )}
+
+          {isLiveRunBusy && !approvalRunId && (
+            <FloatingRunProgressPill
+              stepCount={activeStream?.steps.length ?? 0}
+              liveProgressText={liveProgressText}
+              stoppingRun={stoppingRun}
+              readOnly={!canEditActiveCanvas}
+              onOpenDrawer={() => {
+                if (effectiveRunThreadId) setActiveThreadId(effectiveRunThreadId);
+                setReceptionOpen(true);
+              }}
+              onStopRun={() => void handleStopRun()}
+              onDismiss={() =>
+                setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }))
+              }
+            />
+          )}
+
+          {(!isLiveRunBusy || effectiveRunStatus === 'waiting_generation') &&
+            !approvalRunId &&
+            floatingAgentCard && (
+              <FloatingAgentReplyCard
+                card={floatingAgentCard}
+                revertingRunId={revertingRunId}
+                downloadingActionKey={downloadingActionKey}
+                nodesById={nodesById}
+                nodesByTitle={nodesByTitle}
+                isRunBusy={isLiveRunBusy}
+                readOnly={!canEditActiveCanvas}
+                onFocusNode={onFocusNode}
+                onPreviewNode={(nodeId) => {
+                  onFocusNode(nodeId);
+                  const nd = nodesById.get(nodeId);
+                  if (nd && nd.type === 'mediaNode') {
+                    openFullscreenNode(nodeId);
+                  }
+                }}
+                onSendPrompt={(promptText, explicitNodeIds) => {
+                  if (!useCanvasStore.getState().canEditActiveCanvas) {
+                    showToast('当前画布为只读浏览模式', 'warning');
+                    return;
+                  }
+                  setFloatingAgentCard((prev) =>
+                    prev ? { ...prev, suggestions: undefined } : null,
+                  );
+                  void submitTaskToReception(
+                    promptText,
+                    explicitNodeIds ? { explicitNodeIds } : undefined,
+                  );
+                }}
+                onRevertRun={(rid) => void handleRevertFloatingRun(rid)}
+                onOpenDrawer={() => setReceptionOpen(true)}
+                onDismiss={dismissFloatingAgentCard}
+                onClientAction={(act, key) => void handleClientAction(act, key)}
+                onSelectSuggestion={(sug) => {
+                  if (!useCanvasStore.getState().canEditActiveCanvas) {
+                    showToast('当前画布为只读浏览模式', 'warning');
+                    return;
+                  }
+                  setFloatingAgentCard((prev) =>
+                    prev ? { ...prev, suggestions: undefined } : null,
+                  );
+                  void submitTaskToReception(sug);
+                }}
+              />
+            )}
+        </div>
+      )}
+
+      {/* 2a. Memory Saved / Undo Banner */}
+      {!receptionOpen && memorySavedBanner && (
+        <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(600px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 items-center gap-2.5 rounded-[10px] border border-accent/30 bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
+          <Brain className="h-3.5 w-3.5 shrink-0 text-accent" />
+          <span className="max-w-[340px] truncate">
+            <strong className="font-medium text-fg">
+              {getMemoryScopeBannerLabel(memorySavedBanner.scope)}：
+            </strong>
+            <span className="text-fg-muted">{memorySavedBanner.memory.text}</span>
+          </span>
+          {(memorySavedBanner.scope === 'user' ||
+            (canEditActiveCanvas &&
+              (memorySavedBanner.scope !== 'project' || activeFolderCanEdit))) && (
+            <button
+              type="button"
+              onClick={() => void undoSavedMemory(memorySavedBanner)}
+              className="shrink-0 font-medium text-accent hover:underline cursor-pointer"
+            >
+              撤销
+            </button>
+          )}
+          <IconButton
+            size="xs"
+            title="关闭"
+            aria-label="关闭记忆提示"
+            onClick={() => setMemorySavedBanner(null)}
+          >
+            <X className="h-3 w-3" />
+          </IconButton>
+        </div>
+      )}
+
+      {/* 2b. Standalone Error / Completion / Delivered Banner (remains active when receptionOpen === true) */}
+      {showStandaloneBanner && composerBanner && (
+        <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(600px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 flex-wrap items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
+          {composerBanner.kind === 'delivered' && (
+            <>
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
+              <span className="truncate">{composerBanner.agentText}</span>
+            </>
+          )}
+
+          {composerBanner.kind === 'waiting_generation' && (
+            <>
+              <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-accent" />
+              <span className="truncate font-medium">
+                等待生成完成后继续审片
+                {composerBanner.titles.length > 0
+                  ? `（${composerBanner.titles.length} 项进行中）`
+                  : ''}
+              </span>
+            </>
+          )}
+
+          {composerBanner.kind === 'completed' && (
+            <>
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
+              <button
+                type="button"
+                onClick={() => {
+                  if (composerBanner.nodeId) onFocusNode(composerBanner.nodeId);
+                }}
+                className="font-medium text-ok hover:underline cursor-pointer"
+              >
+                已完成 {composerBanner.count} 项 · 点击定位 →
+              </button>
+            </>
+          )}
+
+          {composerBanner.kind === 'error' && (
+            <>
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
+              <span className="max-w-[300px] truncate text-danger">
+                {composerBanner.text}
+              </span>
+              {canEditActiveCanvas && errorBannerMeta?.isKey && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => openSettingsModal(true, 'providers')}
+                  className="!h-6 !px-2.5 !text-[11px]"
+                >
+                  去配置 API Key
+                </Button>
+              )}
+              {canEditActiveCanvas && errorBannerMeta?.isBudget && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => openSettingsModal(true, 'preferences')}
+                  className="!h-6 !px-2.5 !text-[11px]"
+                >
+                  调整预算
+                </Button>
+              )}
+              {canRetryLastPrompt && errorBannerMeta?.retryInfo && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void submitTaskToReception(errorBannerMeta.retryInfo!.text, {
+                      explicitNodeIds: errorBannerMeta.retryInfo!.selectedNodeIds,
+                      explicitAnchor: errorBannerMeta.retryInfo!.pointAnchor,
+                    })
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:text-accent cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>重发</span>
+                </button>
+              )}
+            </>
+          )}
+
+          <IconButton
+            size="xs"
+            aria-label="关闭提示横幅"
+            onClick={() => setComposerBanner(null)}
+          >
+            <X className="h-3 w-3" />
+          </IconButton>
+        </div>
+      )}
+
+      {/* 3. Sleek Lumen Bottom Command Bar (when Right Agent Panel is closed) */}
+      {!receptionOpen &&
+        canvasToolMode !== 'annotate' &&
+        (!canEditActiveCanvas ? (
+          <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(660px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 flex-wrap items-center justify-center gap-2.5 rounded-[12px] border border-warn/30 bg-elevated/95 px-3.5 py-2 text-[12px] text-fg-muted shadow-lm-md backdrop-blur-md">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-warn" />
+            <span className="font-medium text-fg">
+              只读浏览模式：可查看历史会话与画布节点详情
+            </span>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setReceptionOpen(true)}
+            >
+              打开面板
+            </Button>
+            {activeCanvasPendingRequestId ? (
+              <Badge tone="warn">等待作者审批中…</Badge>
+            ) : (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  if (!activeCanvasId) return;
+                  openRequestEditModal({
+                    resourceType: 'canvas',
+                    resourceId: activeCanvasId,
+                    resourceTitle: activeCanvasTitle,
+                    folderId: activeFolderId,
+                    folderName: activeFolderName,
+                    ownerName: activeCanvasOwnerName,
+                  });
+                }}
+              >
+                申请编辑权限
+              </Button>
+            )}
+          </div>
+        ) : (
+          <div
+            className={`flex shrink-0 items-end justify-center transition-[opacity,transform] duration-180 ease-[var(--ease-out-smooth)] ${
+              shouldAutoYieldToNodeConsole
+                ? 'pointer-events-none translate-y-2 opacity-0'
+                : 'pointer-events-auto translate-y-0 opacity-100'
+            }`}
+          >
+            {!expanded ? (
+              <div
+                onClick={() => {
+                  setExpanded(true);
+                  requestAnimationFrame(() => inputRef.current?.focus());
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverComposer(true);
+                }}
+                onDragLeave={() => setDragOverComposer(false)}
+                onDrop={handleDropMedia}
+                className={`flex h-11 w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] items-center gap-2.5 rounded-[12px] border bg-elevated/95 px-3 shadow-lm-md backdrop-blur-md cursor-text ${
+                  dragOverComposer
+                    ? 'border-accent ring-2 ring-accent-ring'
+                    : 'border-line-strong hover:border-fg-faint/40'
+                }`}
+              >
+                {hasRefs ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {refItems.slice(0, 3).map((item) => (
+                      <RefThumbCard
+                        key={item.id}
+                        item={item}
+                        sizeClass="h-7 w-7"
+                        onRemove={handleRemoveRef}
+                      />
+                    ))}
+                    {refItems.length > 3 && (
+                      <Badge tone="neutral">+{refItems.length - 3}</Badge>
+                    )}
+                    {pointAnchor && (
+                      <Badge tone="accent" className="gap-1">
+                        <MapPin className="h-3 w-3" />
+                        <span>定位点</span>
+                      </Badge>
+                    )}
+                  </div>
+                ) : (
+                  <Sparkles className="h-4 w-4 shrink-0 text-accent" />
+                )}
+
+                <span
+                  className={`min-w-0 flex-1 truncate text-[13px] select-none ${
+                    composerDraft.trim() ? 'text-fg' : 'text-fg-faint'
+                  }`}
+                >
+                  {uploadingCount > 0
+                    ? `正在上传 ${uploadingCount} 个素材…`
+                    : composerDraft.trim() || '输入创作指令，按 / 调用导演技能…'}
+                </span>
+
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex shrink-0 items-center gap-1"
+                >
+                  <Tooltip label="框选批注" shortcut="A">
+                    <IconButton
+                      size="sm"
+                      aria-label="框选批注"
+                      onClick={handleStartCircleToAgent}
+                    >
+                      <PenTool className="h-3.5 w-3.5" />
+                    </IconButton>
+                  </Tooltip>
+
+                  <span className="mx-0.5 h-4 w-px bg-line" />
+
+                  <Tooltip label="展开 Agent 面板" shortcut="Ctrl+J">
+                    <button
+                      type="button"
+                      onClick={() => setReceptionOpen(true)}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+                    >
+                      <PanelRightOpen className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">展开面板</span>
+                      <Kbd>Ctrl+J</Kbd>
+                    </button>
+                  </Tooltip>
+                </div>
+              </div>
+            ) : (
+              <div
+                onClick={() => inputRef.current?.focus()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverComposer(true);
+                }}
+                onDragLeave={() => setDragOverComposer(false)}
+                onDrop={handleDropMedia}
+                className={`relative flex w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col gap-2 rounded-[12px] border bg-elevated/95 px-3.5 pt-3 pb-2.5 shadow-lm-md backdrop-blur-md cursor-text ${
+                  dragOverComposer
+                    ? 'border-accent ring-2 ring-accent-ring'
+                    : 'border-line-strong focus-within:border-accent/60'
+                }`}
+              >
+                {atMatch && mentionCandidates.length > 0 ? (
+                  <AtMentionMenu
+                    candidates={mentionCandidates}
+                    activeIndex={atActiveIdx}
+                    onSelect={handleSelectMentionNode}
+                    onHoverIndex={setAtActiveIdx}
+                    onDismiss={() => setAtMatch(null)}
+                    className="absolute bottom-full left-2 mb-2 max-w-[calc(100%-16px)]"
+                  />
+                ) : slashCandidates.length > 0 ? (
+                  <SlashCommandMenu
+                    commands={slashCandidates}
+                    activeIndex={slashActiveIdx}
+                    onSelect={handleSelectSlashCommand}
+                    onHoverIndex={setSlashActiveIdx}
+                    onDismiss={() => setSlashDismissedForDraft(composerDraft)}
+                    className="absolute bottom-full left-2 mb-2 max-w-[calc(100%-16px)]"
+                  />
+                ) : null}
+
+                {(hasRefs || uploadingCount > 0) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {refItems.map((item) => (
+                      <RefThumbCard
+                        key={item.id}
+                        item={item}
+                        sizeClass="h-9 w-9"
+                        onRemove={handleRemoveRef}
+                      />
+                    ))}
+                    {uploadingCount > 0 && (
+                      <span className="inline-flex h-9 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg-muted">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                        <span>上传中 ({uploadingCount})</span>
+                      </span>
+                    )}
+                    {pointAnchor && (
+                      <span
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-accent/30 bg-accent-soft px-2 text-[12px] text-accent"
+                      >
+                        <MapPin className="h-3 w-3" />
+                        <span>定位点</span>
+                        <button
+                          type="button"
+                          onClick={() => setPointAnchor(null)}
+                          className="ml-0.5 opacity-75 hover:opacity-100 cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <textarea
+                  ref={inputRef}
+                  value={composerDraft}
+                  onPaste={handlePasteMedia}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setText(v);
+                    setSlashDismissedForDraft(null);
+                    setSlashActiveIdx(0);
+                    const m = detectAtMentionAtCursor(v, e.target.selectionStart);
+                    setAtMatch(m);
+                    setAtActiveIdx(0);
+                  }}
+                  onKeyUp={(e) => {
+                    if (
+                      e.key === 'ArrowLeft' ||
+                      e.key === 'ArrowRight' ||
+                      e.key === 'Home' ||
+                      e.key === 'End'
+                    ) {
+                      const m = detectAtMentionAtCursor(
+                        e.currentTarget.value,
+                        e.currentTarget.selectionStart,
+                      );
+                      setAtMatch(m);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+                    if (atMatch && mentionCandidates.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setAtActiveIdx((i) => (i + 1) % mentionCandidates.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setAtActiveIdx(
+                          (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
+                        );
+                        return;
+                      }
+                      if (e.key === 'Enter' || e.key === 'Tab') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const chosen =
+                          mentionCandidates[
+                            Math.min(Math.max(0, atActiveIdx), mentionCandidates.length - 1)
+                          ];
+                        if (chosen) handleSelectMentionNode(chosen);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setAtMatch(null);
+                        return;
+                      }
+                    }
+
+                    if (!atMatch && slashCandidates.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSlashActiveIdx((i) => (i + 1) % slashCandidates.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSlashActiveIdx(
+                          (i) => (i - 1 + slashCandidates.length) % slashCandidates.length,
+                        );
+                        return;
+                      }
+                      if (e.key === 'Enter' || e.key === 'Tab') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const chosen =
+                          slashCandidates[
+                            Math.min(Math.max(0, slashActiveIdx), slashCandidates.length - 1)
+                          ];
+                        if (chosen) handleSelectSlashCommand(chosen);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSlashDismissedForDraft(composerDraft);
+                        return;
+                      }
+                    }
+
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void submitTaskToReception(composerDraft);
+                    }
+                  }}
+                  rows={1}
+                  placeholder="输入 / 调用导演指令，@ 关联画布节点，或粘贴/拖入参考媒体…"
+                  className="max-h-[120px] min-h-[24px] w-full resize-none bg-transparent py-0 text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none"
+                />
+
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    {/* Model Selector */}
+                    <div ref={modelMenuRef} className="relative">
+                      {modelPopoverOpen && (
+                        <div
+                          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-52 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                        >
+                          {AGENT_MODEL_OPTIONS.map((opt) => {
+                            const selected = opt.id === agentModel;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => {
+                                  setAgentModel(opt.id);
+                                  setModelPopoverOpen(false);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left cursor-pointer ${
+                                  selected ? 'bg-active text-fg' : 'text-fg-muted hover:bg-hover hover:text-fg'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-medium text-fg">
+                                    {opt.shortLabel} · {opt.label}
+                                  </div>
+                                  <div className="mt-0.5 truncate text-[11px] text-fg-faint">
+                                    {opt.desc}
+                                  </div>
+                                </div>
+                                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModelPopoverOpen((v) => !v);
+                          setThinkingPopoverOpen(false);
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
+                      >
+                        <span>{activeModelOpt.shortLabel}</span>
+                        <ChevronDown className="h-3 w-3 opacity-70" />
+                      </button>
+                    </div>
+
+                    {/* Thinking Effort Selector */}
+                    <div ref={thinkingMenuRef} className="relative">
+                      {thinkingPopoverOpen && (
+                        <div
+                          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-44 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                        >
+                          {AGENT_THINKING_OPTIONS.map((opt) => {
+                            const selected = opt.id === agentThinkingEffort;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => {
+                                  setAgentThinkingEffort(opt.id);
+                                  setThinkingPopoverOpen(false);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left cursor-pointer ${
+                                  selected
+                                    ? 'bg-active font-medium text-fg'
+                                    : 'text-fg-muted hover:bg-hover hover:text-fg'
+                                }`}
+                              >
+                                <span className="inline-flex items-center gap-1.5">
+                                  {opt.id === 'auto' ? (
+                                    <Sparkles className="h-3.5 w-3.5 text-accent" />
+                                  ) : opt.id === 'none' ? (
+                                    <TimerOff className="h-3.5 w-3.5 text-fg-faint" />
+                                  ) : (
+                                    <Timer className="h-3.5 w-3.5 text-fg-faint" />
+                                  )}
+                                  <span>{opt.label}</span>
+                                </span>
+                                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setThinkingPopoverOpen((v) => !v);
+                          setModelPopoverOpen(false);
+                        }}
+                        title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
+                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
+                      >
+                        {activeThinkingOpt.id === 'auto' ? (
+                          <Sparkles className="h-3 w-3 text-accent" />
+                        ) : activeThinkingOpt.id === 'none' ? (
+                          <TimerOff className="h-3 w-3 opacity-75" />
+                        ) : (
+                          <Timer className="h-3 w-3 opacity-75" />
+                        )}
+                        <span>思考:{activeThinkingOpt.shortLabel}</span>
+                        <ChevronDown className="h-3 w-3 opacity-70" />
+                      </button>
+                    </div>
+
+                    {/* Web Search Toggle */}
+                    <button
+                      type="button"
+                      aria-pressed={agentWebSearch}
+                      onClick={() => setAgentWebSearch(!agentWebSearch)}
+                      title="开启后支持实时联网检索"
+                      className={`inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-[12px] font-medium cursor-pointer ${
+                        agentWebSearch
+                          ? 'border-accent/40 bg-accent-soft text-accent'
+                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                      }`}
+                    >
+                      <Globe className="h-3 w-3" />
+                      <span>联网</span>
+                    </button>
+
+                    {/* Upload Reference Attachment */}
+                    <Tooltip label="上传参考素材">
+                      <IconButton
+                        size="sm"
+                        aria-label="上传参考素材"
+                        onClick={() => canvasUploadRef.current?.click()}
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </Tooltip>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Tooltip label="框选批注" shortcut="A">
+                      <IconButton
+                        size="sm"
+                        aria-label="框选批注"
+                        onClick={handleStartCircleToAgent}
+                      >
+                        <PenTool className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </Tooltip>
+
+                    <Tooltip label="语音输入">
+                      <IconButton
+                        size="sm"
+                        aria-label="语音输入"
+                        active={dictating}
+                        onClick={handleToggleDictation}
+                        className={dictating ? '!bg-danger !text-white animate-pulse' : ''}
+                      >
+                        <Mic className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </Tooltip>
+
+                    <Tooltip label="展开 Agent 面板" shortcut="Ctrl+J">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExpanded(false);
+                          setReceptionOpen(true);
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
+                      >
+                        <PanelRightOpen className="h-3.5 w-3.5" />
+                        <span>展开面板</span>
+                        <Kbd className="hidden sm:inline-flex">Ctrl+J</Kbd>
+                      </button>
+                    </Tooltip>
+
+                    {isLiveRunBusy && effectiveRunId && effectiveRunId !== 'pending' && !canSend ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={stoppingRun}
+                        icon={<Square className="h-3 w-3 fill-current" />}
+                        onClick={() => void handleStopRun()}
+                      >
+                        停止
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={!canSend}
+                        icon={<ArrowUp className="h-3.5 w-3.5 stroke-[2.2]" />}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void submitTaskToReception(composerDraft);
+                        }}
+                      >
+                        发送
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+    </div>
+  );
+});

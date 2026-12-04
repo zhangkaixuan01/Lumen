@@ -1,0 +1,297 @@
+"""Official DeepSeek CNY peak/off-peak pricing & Volcengine generation cost estimator.
+
+DeepSeek V4 official CNY rates per 1M tokens (flat across full 1M context):
+- Peak UTC windows: Mon-Fri 01:00-04:00 & 06:00-10:00 UTC (off-peak otherwise = 50% off).
+- `deepseek-flash`: cache_hit 0.02 / 0.04, cache_miss 1.00 / 2.00, output 4.00 / 8.00
+- `deepseek-v4-pro`: cache_hit 0.15 / 0.30, cache_miss 4.50 / 9.00, output 13.50 / 27.00
+- DeepSeek Search / Fetch APIs: ¥0.005 per successful non-empty request.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+# --- DeepSeek V4.1 Official Vision Token Grid Constants ---
+PATCH_SIZE = 14
+DOWNSAMPLE_RATIO = 3
+CELL_SIZE = PATCH_SIZE * DOWNSAMPLE_RATIO
+MAX_IMAGE_TOKENS = 1024
+MIN_PIXELS = 544 * 544
+REQUEST_IMAGE_MAX_DIMENSION = 4096
+
+DEEPSEEK_CNY_PER_MILLION: dict[str, dict[str, tuple[float, float]]] = {
+    "deepseek-flash": {
+        "cache_hit": (0.02, 0.04),
+        "cache_miss": (1.00, 2.00),
+        "output": (4.00, 8.00),
+    },
+    "deepseek-v4-pro": {
+        "cache_hit": (0.15, 0.30),
+        "cache_miss": (4.50, 9.00),
+        "output": (13.50, 27.00),
+    },
+}
+
+DEEPSEEK_TOOL_REQUEST_CNY = 0.005
+
+GENERATION_ESTIMATE_CNY: dict[str, float] = {
+    "text": 0.02,
+    "image": 0.25,
+    "image:4k": 0.35,
+    "video:draft": 1.00,
+    "video:5s": 2.50,
+    "video:10s": 4.80,
+    "audio": 0.08,
+}
+
+
+def is_deepseek_peak_utc(now: datetime | None = None) -> bool:
+    if now is None:
+        dt = datetime.now(UTC)
+    elif now.tzinfo is None:
+        dt = now.replace(tzinfo=UTC)
+    else:
+        dt = now.astimezone(UTC)
+    if dt.weekday() >= 5:
+        return False
+    return (1 <= dt.hour < 4) or (6 <= dt.hour < 10)
+
+
+def normalize_deepseek_model_name(model_id: str | None) -> str:
+    raw = (model_id or "deepseek-flash").strip().lower()
+    if ":" in raw:
+        raw = raw.split(":", 1)[1]
+    if "pro" in raw:
+        return "deepseek-v4-pro"
+    return "deepseek-flash"
+
+
+def calculate_deepseek_cost_cny(
+    model_id: str | None,
+    *,
+    input_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    output_tokens: int = 0,
+    now: datetime | None = None,
+) -> float:
+    key = normalize_deepseek_model_name(model_id)
+    rates = DEEPSEEK_CNY_PER_MILLION.get(key)
+    if not rates:
+        return 0.0
+    idx = 1 if is_deepseek_peak_utc(now) else 0
+    cached = max(0, min(cache_read_tokens, input_tokens))
+    uncached = max(0, input_tokens - cached)
+    out_tok = max(0, output_tokens)
+    cost = (
+        (cached / 1_000_000.0) * rates["cache_hit"][idx]
+        + (uncached / 1_000_000.0) * rates["cache_miss"][idx]
+        + (out_tok / 1_000_000.0) * rates["output"][idx]
+    )
+    return round(cost, 6)
+
+
+def _coerce_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _coerce_duration_sec(val: Any, default: int = 5) -> int:
+    if isinstance(val, (int, float)):
+        return max(1, int(val))
+    if isinstance(val, str):
+        m = re.search(r"\d+", val)
+        if m:
+            return max(1, int(m.group(0)))
+    return default
+
+
+def estimate_generation_cost_cny(
+    modality: str,
+    model_spec: str | None = None,
+    params: dict[str, Any] | None = None,
+) -> tuple[float, bool]:
+    p = dict(params) if isinstance(params, dict) else {}
+    mod = (modality or "").strip().lower()
+    mspec = (model_spec or "").strip().lower()
+    if mod == "text":
+        return GENERATION_ESTIMATE_CNY["text"], False
+    if mod == "image":
+        size = str(p.get("size") or p.get("resolution") or "2K").upper()
+        if "flash" in mspec:
+            unit = 0.16
+        elif "4K" in size:
+            unit = GENERATION_ESTIMATE_CNY["image:4k"]
+        elif "1K" in size:
+            unit = 0.18
+        else:
+            unit = GENERATION_ESTIMATE_CNY["image"]
+        seq_opt = p.get("sequential_image_generation_options") or p.get("sequential_count")
+        mult = 1
+        if isinstance(seq_opt, dict) and seq_opt.get("max_images"):
+            mult = max(1, min(10, int(seq_opt["max_images"])))
+        elif isinstance(seq_opt, int):
+            mult = max(1, min(10, seq_opt))
+        return round(unit * mult, 4), False
+    if mod == "video":
+        res_str = str(p.get("resolution") or "720p").strip().lower()
+        if _coerce_bool(p.get("is_draft")) or res_str == "480p":
+            return GENERATION_ESTIMATE_CNY["video:draft"], False
+        dur = _coerce_duration_sec(p.get("duration"), default=5)
+        base = GENERATION_ESTIMATE_CNY["video:10s"] if dur >= 8 else GENERATION_ESTIMATE_CNY["video:5s"]
+        if res_str == "1080p":
+            base *= 1.25
+        if "generate_audio" in p and not _coerce_bool(p.get("generate_audio")):
+            base *= 0.85
+        return round(base, 4), False
+    if mod == "audio":
+        return GENERATION_ESTIMATE_CNY["audio"], False
+    return 0.0, True
+
+
+def estimate_tokens_from_text(text: str) -> int:
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return max(1, int(cjk * 0.72 + other * 0.30))
+
+
+@dataclass(frozen=True)
+class _GridResize:
+    grid_height: int
+    grid_width: int
+    best_height: int
+    best_width: int
+    num_tokens: int
+
+
+def _int_div(value: int, divisor: int) -> int:
+    return value // divisor
+
+
+def _ceil_div(value: int, divisor: int) -> int:
+    return (value + divisor - 1) // divisor
+
+
+def _js_round(val: float) -> int:
+    return math.floor(val + 0.5)
+
+
+def _grid_tokens(grid_height: int, grid_width: int) -> int:
+    return grid_height * (grid_width + 1) + 2
+
+
+def _grid_cells(padded_length: int) -> int:
+    return _ceil_div(_int_div(padded_length, PATCH_SIZE), DOWNSAMPLE_RATIO)
+
+
+def _long_edge_dimensions(width: int, height: int, long_edge: int) -> tuple[int, int]:
+    if long_edge >= max(width, height):
+        return width, height
+    if width >= height:
+        return long_edge, max(1, _js_round(long_edge * height / width))
+    return max(1, _js_round(long_edge * width / height)), long_edge
+
+
+def _solve_resize_ratio(height: int, width: int, budget: int) -> _GridResize:
+    aspect = height / width
+    ideal_grid_width = math.sqrt((budget - 2) / aspect + 0.25) - 0.5
+    ideal_grid_height = ideal_grid_width * aspect
+    if ideal_grid_width < 1:
+        solved_gw = 1
+        solved_gh = _int_div(budget - 2, solved_gw + 1)
+        best_width = solved_gw * CELL_SIZE
+        best_height = solved_gh * CELL_SIZE
+    elif ideal_grid_height < 1:
+        solved_gh = 1
+        solved_gw = _int_div(budget - 2, solved_gh) - 1
+        best_width = solved_gw * CELL_SIZE
+        best_height = solved_gh * CELL_SIZE
+    else:
+        solved_gw = math.trunc(ideal_grid_width)
+        solved_gh = math.trunc(ideal_grid_height)
+        scale = min(solved_gw * CELL_SIZE / width, solved_gh * CELL_SIZE / height)
+        best_width = math.trunc(width * scale / PATCH_SIZE) * PATCH_SIZE
+        best_height = math.trunc(height * scale / PATCH_SIZE) * PATCH_SIZE
+    gh = _grid_cells(best_height)
+    gw = _grid_cells(best_width)
+    return _GridResize(
+        grid_height=gh,
+        grid_width=gw,
+        best_height=best_height,
+        best_width=best_width,
+        num_tokens=_grid_tokens(gh, gw),
+    )
+
+
+def _safe_resize(height: int, width: int, padded_height: int, padded_width: int) -> _GridResize:
+    gh = _grid_cells(padded_height)
+    gw = _grid_cells(padded_width)
+    nt = _grid_tokens(gh, gw)
+    if nt <= MAX_IMAGE_TOKENS:
+        return _GridResize(
+            grid_height=gh,
+            grid_width=gw,
+            best_height=padded_height,
+            best_width=padded_width,
+            num_tokens=nt,
+        )
+    solved = _solve_resize_ratio(height, width, MAX_IMAGE_TOKENS)
+    if solved.num_tokens > MAX_IMAGE_TOKENS:
+        raise ValueError(f"deepseek image tokens: no grid fits token budget for {width}x{height}")
+    return solved
+
+
+def _resize_once(width: int, height: int) -> _GridResize:
+    scaled_w = width
+    scaled_h = height
+    pixels = scaled_w * scaled_h
+    if 0 < pixels < MIN_PIXELS:
+        scale = math.sqrt(MIN_PIXELS / pixels)
+        scaled_w = math.trunc(scaled_w * scale)
+        scaled_h = math.trunc(scaled_h * scale)
+    padded_w = _ceil_div(scaled_w, PATCH_SIZE) * PATCH_SIZE
+    padded_h = _ceil_div(scaled_h, PATCH_SIZE) * PATCH_SIZE
+    return _safe_resize(scaled_h, scaled_w, padded_h, padded_w)
+
+
+def deepseek_request_image_dimensions(width: int, height: int) -> tuple[int, int]:
+    """Compute aspect-preserving request image dimensions for DeepSeek V4.1 (`<= 4096` edge & `<= 1024` tokens).
+    Small images are never enlarged.
+    """
+    w = max(1, int(width))
+    h = max(1, int(height))
+    if max(w, h) > REQUEST_IMAGE_MAX_DIMENSION:
+        w, h = _long_edge_dimensions(w, h, REQUEST_IMAGE_MAX_DIMENSION)
+    padded_w = _ceil_div(w, PATCH_SIZE) * PATCH_SIZE
+    padded_h = _ceil_div(h, PATCH_SIZE) * PATCH_SIZE
+    if _grid_tokens(_grid_cells(padded_h), _grid_cells(padded_w)) <= MAX_IMAGE_TOKENS:
+        return w, h
+    solved = _solve_resize_ratio(h, w, MAX_IMAGE_TOKENS)
+    target_long = min(
+        REQUEST_IMAGE_MAX_DIMENSION,
+        solved.best_width if w >= h else solved.best_height,
+    )
+    return _long_edge_dimensions(w, h, target_long)
+
+
+def deepseek_image_tokens(width: int, height: int) -> int:
+    """Exact vision token count DeepSeek V4.1 charges for a request image of `(width, height)` (`<= 1024`)."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    result = _resize_once(w, h)
+    for _ in range(1, 10):
+        nxt = _resize_once(result.best_width, result.best_height)
+        if nxt == result:
+            return result.num_tokens
+        result = nxt
+    return result.num_tokens

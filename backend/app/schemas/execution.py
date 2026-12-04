@@ -1,0 +1,134 @@
+"""Schemas for Main Conversation orchestration runs and Node direct execution."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+from app.services.audio_clip import NodeAudioClipRequest
+from app.services.video_clip import NodeVideoClipRequest, VideoClipSegmentSpec
+
+__all__ = [
+    "NodeAudioClipRequest",
+    "NodeDirectExecuteRequest",
+    "NodeExecuteResponse",
+    "NodePolishPromptRequest",
+    "NodePolishPromptResponse",
+    "NodeVideoClipRequest",
+    "ReceptionPromptRequest",
+    "ReceptionRunResponse",
+    "RunConfirmRequest",
+    "RunRevertResponse",
+    "RunRevertSkippedItem",
+    "ThreadCompactResponse",
+    "VideoClipSegmentSpec",
+]
+
+
+class ReceptionPromptRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=50000)
+    thread_id: str | None = Field(default=None, max_length=64)
+    selected_node_ids: list[str] = Field(default_factory=list, max_length=200)
+    attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    model: str | None = Field(default=None, max_length=64)
+    thinking_effort: Literal["auto", "none", "low", "high", "max", "off", "fast", "expert"] | None = None
+    web_search: bool | None = None
+    generation_mode: Literal["manual", "smart", "auto"] | None = None
+    point_anchor: dict[str, float] | None = Field(
+        default=None,
+        description="Optional empty-canvas target coordinates when pointing while talking.",
+    )
+    annotations: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Optional canvas pins / markup annotations sent with the task.",
+    )
+    client_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Tab-scoped client ID (from sessionStorage) for targeted viewport suggestions.",
+    )
+
+    @field_validator("point_anchor")
+    @classmethod
+    def validate_point_anchor(cls, v: dict[str, float] | None) -> dict[str, float] | None:
+        if v is None:
+            return None
+        for k, num in v.items():
+            if not math.isfinite(float(num)):
+                raise ValueError(f"Invalid non-finite coordinate {k}")
+        return v
+
+
+class RunConfirmRequest(BaseModel):
+    request_id: str = Field(..., min_length=1, max_length=128)
+    approve: bool = True
+
+
+class RunRevertSkippedItem(BaseModel):
+    node_id: str
+    title: str
+    reason: str
+
+
+class RunRevertResponse(BaseModel):
+    run_id: str
+    reverted: int
+    skipped: list[RunRevertSkippedItem] = Field(default_factory=list)
+
+
+class ThreadCompactResponse(BaseModel):
+    thread_id: str
+    before_tokens: int
+    after_tokens: int
+    compacted: bool
+    system_tokens: int = 0
+    tools_tokens: int = 0
+    message_tokens: int = 0
+    context_window: int = 1_048_576
+    limit_tokens: int = 160_000
+    precompact_tokens: int = 120_000
+    compacted_count: int = 0
+    summary_preview: str = ""
+    summary: str = ""
+    message_id: str | None = None
+
+
+class ReceptionRunResponse(BaseModel):
+    run_id: str
+    canvas_id: str
+    thread_id: str
+    thread_title: str | None = None
+    message_id: str | None = None
+    status: str
+
+
+class NodeDirectExecuteRequest(BaseModel):
+    prompt: str = Field(default="", max_length=50000)
+    model: str | None = Field(
+        default=None,
+        max_length=128,
+        description='Optional model spec "<provider>:<model_id>"; falls back to modality default.',
+    )
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class NodeExecuteResponse(BaseModel):
+    node_id: str
+    job_id: str
+    mode: Literal["manual"]
+    status: str
+
+
+class NodePolishPromptRequest(BaseModel):
+    prompt: str = Field(default="", max_length=5000)
+    modality: str | None = Field(default=None, max_length=32)
+    params: dict[str, Any] | None = None
+
+
+class NodePolishPromptResponse(BaseModel):
+    polished_prompt: str
+    provider: str
+    model_id: str

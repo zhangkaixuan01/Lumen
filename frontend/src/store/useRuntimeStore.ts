@@ -1,0 +1,2476 @@
+import { create } from 'zustand';
+import type { RuntimeActiveRunSnapshot, RuntimeSnapshotResponse } from '@/lib/api';
+import {
+  type AgentChangesetSummary,
+  type AgentClientAction,
+  type AgentConfirmItem,
+  type AgentCostBreakdown,
+  type AgentCostState,
+  type AgentCursorState,
+  type AgentStepItem,
+  type CanvasMemoryItem,
+  type CollaboratorPresence,
+  type CompactionMeta,
+  type CreativeSpecOption,
+  type CreativeSpecQuestion,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_LIMIT_TOKENS,
+  DEFAULT_PRECOMPACT_TOKENS,
+  type FloatingAgentReplyState,
+  type MemoryScope,
+  type MessageAttachmentItem,
+  type NodeModality,
+  type NodeStatus,
+  type ReceptionMessage,
+  type TaskBoardItem,
+  type ThreadContextUsage,
+  type ViewportSuggestion,
+} from '@/types/canvas';
+
+export interface RefPickSession {
+  targetNodeId: string;
+  targetTitle: string;
+  allowedModalities: NodeModality[];
+  selectedSourceIds: string[];
+  frameSlot?: 'first' | 'last';
+  maxSelect?: number;
+  slotLabel?: string;
+  onConfirmIds?: (selectedIds: string[]) => void;
+}
+
+export interface NodeRuntimeInfo {
+  status: NodeStatus;
+  progress: number;
+  message?: string;
+  lockedByAgent?: boolean;
+}
+
+export interface StreamingThreadState {
+  runId: string;
+  thinking: string;
+  text: string;
+  steps: AgentStepItem[];
+  startedAt: number;
+  suggestions?: string[];
+  clientActions?: AgentClientAction[];
+  waitingGeneration?: { pendingTaskIds: string[]; titles: string[] } | null;
+}
+
+export interface QueuedSteerItem {
+  id: string;
+  content: string;
+  threadId?: string | null;
+  runId?: string | null;
+}
+
+function isLiveRunStatus(status: string | null | undefined): boolean {
+  return Boolean(
+    status &&
+      status !== 'completed' &&
+      status !== 'failed' &&
+      status !== 'cancelled' &&
+      status !== 'stopped',
+  );
+}
+
+export interface ToastMessage {
+  id: string;
+  text: string;
+  kind?: 'info' | 'success' | 'warning';
+}
+
+export interface ViewportFocusRequest {
+  nodeIds: string[];
+  highlight?: boolean;
+  ts: number;
+}
+
+export type ComposerBanner =
+  | { kind: 'delivered'; agentText: string }
+  | { kind: 'waiting_approval'; runId: string; titles: string[] }
+  | { kind: 'waiting_generation'; titles: string[] }
+  | { kind: 'completed'; count: number; nodeId?: string }
+  | { kind: 'error'; text: string; errorCode?: string };
+
+export type ComposerBannerState = ComposerBanner;
+
+export interface MemorySavedBannerState {
+  memory: CanvasMemoryItem;
+  scope: MemoryScope;
+  replacedMemory?: CanvasMemoryItem | null;
+  folderId?: string | null;
+  canvasId?: string | null;
+}
+
+interface LastSubmittedPromptInfo {
+  text: string;
+  selectedNodeIds?: string[];
+  pointAnchor?: { x: number; y: number } | null;
+}
+
+interface ProviderRuntimeStatus {
+  loaded: boolean;
+  deepseekEnabled: boolean;
+  arkEnabled: boolean;
+  speechEnabled: boolean;
+}
+
+export type LibraryTab = 'assets' | 'templates' | 'history';
+export type ImageStudioTool =
+  | 'crop'
+  | 'split'
+  | 'cutout'
+  | 'relight'
+  | 'inpaint'
+  | 'erase'
+  | 'annotate'
+  | 'angle'
+  | 'resize';
+export type VideoStudioTool = 'trim' | 'retake' | 'replace' | 'erase';
+export type AudioStudioTool = 'trim' | 'subtitles';
+export type SettingsSection = 'profile' | 'preferences' | 'memory' | 'providers';
+
+/* ==========================================================================
+   Null-safe payload parsers (shared by hydrateFromSnapshot & useCanvasStream)
+   ========================================================================== */
+
+export function parseChangesetSummary(raw: unknown): AgentChangesetSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const created = Number(r.created ?? 0) || 0;
+  const updated = Number(r.updated ?? 0) || 0;
+  const deleted = Number(r.deleted ?? 0) || 0;
+  const connected = Number(r.connected ?? 0) || 0;
+  const grouped = Number(r.grouped ?? 0) || 0;
+  const layout = Number(r.layout ?? 0) || 0;
+  const generated = Number(r.generated ?? 0) || 0;
+  const computedTotal = created + updated + deleted + connected + grouped + layout + generated;
+  const total = typeof r.total === 'number' ? r.total : computedTotal;
+  return {
+    created,
+    updated,
+    deleted,
+    connected,
+    grouped,
+    layout,
+    generated,
+    total,
+  };
+}
+
+export function parseAgentStep(raw: unknown, fallbackStep = 1): AgentStepItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const rawNodeIds = Array.isArray(r.node_ids)
+    ? r.node_ids
+    : Array.isArray(r.nodeIds)
+      ? r.nodeIds
+      : [];
+  const rawStatus = r.status;
+  const status: AgentStepItem['status'] =
+    rawStatus === 'running' || rawStatus === 'done' || rawStatus === 'error'
+      ? rawStatus
+      : 'done';
+  return {
+    step: typeof r.step === 'number' ? r.step : fallbackStep,
+    summary: String(r.summary ?? r.tool ?? '执行操作'),
+    nodeIds: rawNodeIds.map(String),
+    status,
+  };
+}
+
+export function parseConfirmItem(
+  raw: unknown,
+  defaultRunId = '',
+  defaultThreadId: string | null = null,
+): AgentConfirmItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const requestId = String(r.request_id ?? r.requestId ?? '');
+  if (!requestId) return null;
+  const rawNodeIds = Array.isArray(r.node_ids)
+    ? r.node_ids
+    : Array.isArray(r.nodeIds)
+      ? r.nodeIds
+      : [];
+  const rawTitles = Array.isArray(r.titles) ? r.titles : [];
+  const titles = rawTitles.map(String);
+  const st = r.status;
+  const status: AgentConfirmItem['status'] =
+    st === 'approved' || st === 'rejected' || st === 'pending' ? st : 'pending';
+  const rawTid = r.thread_id ?? r.threadId ?? defaultThreadId;
+  const threadId = typeof rawTid === 'string' && rawTid ? rawTid : null;
+  const fallbackMsg =
+    titles.length > 0
+      ? `确认删除以下节点：${titles.join('、')}？`
+      : '确认执行该删除操作？';
+  return {
+    runId: String(r.run_id ?? r.runId ?? defaultRunId),
+    threadId,
+    requestId,
+    nodeIds: rawNodeIds.map(String),
+    titles,
+    message: typeof r.message === 'string' && r.message.trim() ? r.message : fallbackMsg,
+    status,
+  };
+}
+
+export function parseCostBreakdown(raw: unknown): AgentCostBreakdown {
+  if (!raw || typeof raw !== 'object') {
+    return { llm: 0, generation: 0, tools: 0 };
+  }
+  const r = raw as Record<string, unknown>;
+  return {
+    llm: Number(r.llm ?? 0) || 0,
+    generation: Number(r.generation ?? 0) || 0,
+    tools: Number(r.tools ?? 0) || 0,
+  };
+}
+
+export function parseCostState(raw: unknown): AgentCostState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const spent = Number(r.spent_cny ?? r.spentCny ?? 0) || 0;
+  const budgetRaw = r.budget_cny ?? r.budgetCny;
+  const budget = typeof budgetRaw === 'number' ? budgetRaw : null;
+  return {
+    spentCny: spent,
+    budgetCny: budget,
+    breakdown: parseCostBreakdown(r.breakdown),
+    hasUnpriced: Boolean(r.has_unpriced ?? r.hasUnpriced),
+  };
+}
+
+function parseCreativeSpecQuestions(raw: unknown): CreativeSpecQuestion[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const parsed: CreativeSpecQuestion[] = [];
+  raw.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const q = item as Record<string, unknown>;
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    const options: CreativeSpecOption[] = [];
+    for (const opt of rawOpts) {
+      if (typeof opt === 'string' && opt.trim()) {
+        options.push({ label: opt.trim() });
+      } else if (opt && typeof opt === 'object') {
+        const o = opt as Record<string, unknown>;
+        const label = typeof o.label === 'string' ? o.label.trim() : '';
+        if (label) {
+          options.push({
+            label,
+            description:
+              typeof o.description === 'string' && o.description.trim()
+                ? o.description.trim()
+                : undefined,
+          });
+        }
+      }
+    }
+    if (options.length === 0) return;
+    const multiSelect =
+      typeof q.multiSelect === 'boolean'
+        ? q.multiSelect
+        : typeof q.multi_select === 'boolean'
+          ? q.multi_select
+          : undefined;
+    parsed.push({
+      id: String(q.id ?? `spec_q_${idx + 1}`),
+      header: String(q.header ?? q.title ?? `规格 ${idx + 1}`),
+      question:
+        typeof q.question === 'string' && q.question.trim() ? q.question.trim() : undefined,
+      multi_select: typeof q.multi_select === 'boolean' ? q.multi_select : multiSelect,
+      multiSelect,
+      options,
+    });
+  });
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+export function parseClientAction(raw: unknown): AgentClientAction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const action = r.action;
+  if (
+    action !== 'download_zip' &&
+    action !== 'open_preview' &&
+    action !== 'open_settings' &&
+    action !== 'ask_specs' &&
+    action !== 'present_deliverables' &&
+    action !== 'compare_candidates'
+  ) {
+    return null;
+  }
+  const rawNodeIds = Array.isArray(r.node_ids)
+    ? r.node_ids
+    : Array.isArray(r.nodeIds)
+      ? r.nodeIds
+      : undefined;
+  const questions = parseCreativeSpecQuestions(r.questions);
+  if (action === 'ask_specs' && (!questions || questions.length === 0)) {
+    return null;
+  }
+  const rawOptions = Array.isArray(r.options)
+    ? r.options.map((item) => (typeof item === 'string' ? item.trim() : String(item ?? '').trim()))
+    : undefined;
+  const options = rawOptions && rawOptions.some(Boolean) ? rawOptions : undefined;
+  const fallbackLabel =
+    action === 'download_zip'
+      ? '打包下载素材'
+      : action === 'open_settings'
+        ? '打开个人设置'
+        : action === 'ask_specs'
+          ? '确认创作规格'
+          : action === 'present_deliverables'
+            ? '本轮成片交付'
+            : action === 'compare_candidates'
+              ? '方案比稿选片'
+              : '查看节点预览';
+  return {
+    action,
+    nodeIds: rawNodeIds ? rawNodeIds.map(String) : undefined,
+    label: typeof r.label === 'string' && r.label.trim() ? r.label : fallbackLabel,
+    ...(questions ? { questions } : {}),
+    ...(options ? { options } : {}),
+  };
+}
+
+export function isSingletonClientAction(action: AgentClientAction['action']): boolean {
+  return (
+    action === 'ask_specs' ||
+    action === 'present_deliverables' ||
+    action === 'compare_candidates'
+  );
+}
+
+export function upsertClientActionList(
+  existing: AgentClientAction[],
+  incoming: AgentClientAction,
+): AgentClientAction[] {
+  if (isSingletonClientAction(incoming.action)) {
+    const idx = existing.findIndex((c) => c.action === incoming.action);
+    if (idx >= 0) {
+      return existing.map((c, i) => (i === idx ? incoming : c));
+    }
+    return [...existing, incoming];
+  }
+  const dupIdx = existing.findIndex(
+    (c) => c.action === incoming.action && c.label === incoming.label,
+  );
+  if (dupIdx >= 0) {
+    return existing.map((c, i) => (i === dupIdx ? incoming : c));
+  }
+  return [...existing, incoming];
+}
+
+export function dedupeClientActions(actions: AgentClientAction[]): AgentClientAction[] {
+  let result: AgentClientAction[] = [];
+  for (const act of actions) {
+    result = upsertClientActionList(result, act);
+  }
+  return result;
+}
+
+function parseMessageAttachments(raw: unknown): MessageAttachmentItem[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const items: MessageAttachmentItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const r = entry as Record<string, unknown>;
+    const id = typeof r.id === 'string' && r.id ? r.id : undefined;
+    const name = typeof r.name === 'string' && r.name.trim() ? r.name.trim() : undefined;
+    const url = typeof r.url === 'string' && r.url ? r.url : undefined;
+    const thumbnail_url =
+      typeof r.thumbnail_url === 'string' && r.thumbnail_url ? r.thumbnail_url : undefined;
+    const mime_type = typeof r.mime_type === 'string' && r.mime_type ? r.mime_type : undefined;
+    const node_id = typeof r.node_id === 'string' && r.node_id ? r.node_id : undefined;
+    if (id || name || url || thumbnail_url || node_id) {
+      items.push({ id, name, url, thumbnail_url, mime_type, node_id });
+    }
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+export function parseThreadContextUsage(
+  raw: unknown,
+  prev?: ThreadContextUsage,
+  fallbackMeta?: Record<string, unknown>,
+): ThreadContextUsage {
+  const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const tokens =
+    typeof r.tokens === 'number'
+      ? r.tokens
+      : typeof r.context_tokens === 'number'
+        ? r.context_tokens
+        : (prev?.tokens ?? 0);
+  const limitTokens =
+    Number(r.limit_tokens ?? prev?.limit_tokens ?? DEFAULT_LIMIT_TOKENS) || DEFAULT_LIMIT_TOKENS;
+  const precompactTokens =
+    Number(r.precompact_tokens ?? prev?.precompact_tokens ?? DEFAULT_PRECOMPACT_TOKENS) ||
+    DEFAULT_PRECOMPACT_TOKENS;
+  const contextWindow =
+    Number(r.context_window ?? prev?.context_window ?? DEFAULT_CONTEXT_WINDOW) ||
+    DEFAULT_CONTEXT_WINDOW;
+  const cacheHitRate =
+    typeof r.cache_hit_rate === 'number'
+      ? r.cache_hit_rate
+      : r.cache_hit_rate === null
+        ? null
+        : typeof fallbackMeta?.cache_hit_rate === 'number'
+          ? fallbackMeta.cache_hit_rate
+          : (prev?.cache_hit_rate ?? null);
+  const compactedCount =
+    typeof r.compacted_count === 'number'
+      ? r.compacted_count
+      : typeof fallbackMeta?.compacted_count === 'number'
+        ? fallbackMeta.compacted_count
+        : (prev?.compacted_count ?? 0);
+  const systemTokens =
+    typeof r.system_tokens === 'number' ? r.system_tokens : prev?.system_tokens;
+  const toolsTokens =
+    typeof r.tools_tokens === 'number' ? r.tools_tokens : prev?.tools_tokens;
+  const messageTokens =
+    typeof r.message_tokens === 'number' ? r.message_tokens : prev?.message_tokens;
+  const summaryPreview =
+    typeof r.summary_preview === 'string' && r.summary_preview.trim()
+      ? r.summary_preview.trim()
+      : prev?.summary_preview;
+
+  return {
+    tokens,
+    limit_tokens: limitTokens,
+    precompact_tokens: precompactTokens,
+    cache_hit_rate: cacheHitRate,
+    compacted_count: compactedCount,
+    context_window: contextWindow,
+    ...(systemTokens !== undefined ? { system_tokens: systemTokens } : {}),
+    ...(toolsTokens !== undefined ? { tools_tokens: toolsTokens } : {}),
+    ...(messageTokens !== undefined ? { message_tokens: messageTokens } : {}),
+    ...(summaryPreview ? { summary_preview: summaryPreview } : {}),
+  };
+}
+
+interface RuntimeStoreState {
+  nodeRuntime: Record<string, NodeRuntimeInfo>;
+  messagesByThread: Record<string, ReceptionMessage[]>;
+  taskBoard: TaskBoardItem[];
+  activeRunId: string | null;
+  activeRunStatus: string | null;
+  activeRunsByThread: Record<string, { runId: string; status: string }>;
+  composerBanner: ComposerBanner | null;
+  memorySavedBanner: MemorySavedBannerState | null;
+  floatingAgentCard: FloatingAgentReplyState | null;
+  waitingApprovalMinimized: boolean;
+  lastSubmittedPrompt: LastSubmittedPromptInfo | null;
+  providerStatus: ProviderRuntimeStatus;
+  pendingByokAction: (() => void | Promise<void>) | null;
+
+  // AI-Native Agent runtime state
+  latestStreamId: string | null;
+  streamingByThread: Record<string, StreamingThreadState>;
+  pendingConfirmations: AgentConfirmItem[];
+  runCostByRunId: Record<string, AgentCostState>;
+  queuedSteers: QueuedSteerItem[];
+  threadContextUsage: Record<string, ThreadContextUsage>;
+  flashingNodeIds: Record<string, number>;
+  agentCursor: AgentCursorState | null;
+  viewportSuggestion: ViewportSuggestion | null;
+  viewportFocusRequest: ViewportFocusRequest | null;
+  lastCanvasInteractionAt: number;
+  toastMessage: ToastMessage | null;
+
+  // Canvas interaction & Point-and-Mark state
+  spacePanning: boolean;
+  canvasInteractiveLocked: boolean;
+  pointAnchor: { x: number; y: number } | null;
+  canvasToolMode: 'select' | 'annotate' | 'comment';
+
+  // Canvas UI overlays & Classic Studio Modals
+  sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  receptionWidth: number;
+  minimapVisible: boolean;
+  fullscreenNodeId: string | null;
+  fullscreenStartEdit: boolean;
+  assetDrawerOpen: boolean;
+  libraryTab: LibraryTab;
+  settingsModalOpen: boolean;
+  settingsSection: SettingsSection;
+  settingsMemoryScope: MemoryScope | null;
+  shareModalOpen: boolean;
+  shortcutsModalOpen: boolean;
+  searchModalOpen: boolean;
+
+  imageStudioNodeId: string | null;
+  imageStudioTool: ImageStudioTool;
+  videoStudioNodeId: string | null;
+  videoStudioTool: VideoStudioTool;
+  audioStudioNodeId: string | null;
+  audioStudioTool: AudioStudioTool;
+  commentsModalOpen: boolean;
+  commentsTargetNodeId: string | null;
+  storyboardOpen: boolean;
+  storyboardInitialNodeIds: string[];
+  characterModalOpen: boolean;
+  characterModalDraftFromNodeId: string | null;
+  saveTemplateModalNodeIds: string[] | null;
+  saveTemplateDefaultName: string;
+  localEditingNodeId: string | null;
+  pendingComposerInsertText: { text: string; tick: number } | null;
+  highlightedNodeId: string | null;
+
+  // Real-time collaborator presence & viewport following
+  collaborators: CollaboratorPresence[];
+  followingUserId: string | null;
+  spotlightInvite: CollaboratorPresence | null;
+
+  // Shared draft & explicit node refs across Bottom Command Bar and Right Agent Panel
+  composerDraft: string;
+  composerRefNodeIds: string[];
+
+  // Interactive canvas reference-picking mode (multi-select eligible upstream nodes on canvas)
+  refPickSession: RefPickSession | null;
+
+  composerExpandTick: number;
+  addMenuTick: number;
+  uploadTriggerTick: number;
+
+  setNodeRuntime: (nodeId: string, patch: Partial<NodeRuntimeInfo>) => void;
+  appendThreadMessage: (threadId: string, msg: ReceptionMessage) => void;
+  patchThreadMessage: (
+    threadId: string,
+    messageId: string,
+    patch: Partial<ReceptionMessage>,
+  ) => void;
+  reconcileUserMessageId: (threadId: string, tempId: string, serverId: string) => void;
+  removeThreadMessages: (threadId: string) => void;
+  upsertTaskBoardItems: (items: TaskBoardItem[]) => void;
+  updateTaskBoardItem: (taskId: string, patch: Partial<TaskBoardItem>) => void;
+  setActiveRun: (
+    runId: string | null,
+    status: string | null,
+    threadId?: string | null,
+  ) => void;
+  setComposerBanner: (banner: ComposerBanner | null) => void;
+  setMemorySavedBanner: (banner: MemorySavedBannerState | null) => void;
+  setFloatingAgentCard: (
+    card:
+      | FloatingAgentReplyState
+      | null
+      | ((prev: FloatingAgentReplyState | null) => FloatingAgentReplyState | null),
+  ) => void;
+  dismissFloatingAgentCard: () => void;
+  setWaitingApprovalMinimized: (minimized: boolean) => void;
+  setLastSubmittedPrompt: (prompt: LastSubmittedPromptInfo | null) => void;
+  setProviderStatus: (patch: Partial<ProviderRuntimeStatus>) => void;
+  setPendingByokAction: (fn: (() => void | Promise<void>) | null) => void;
+  consumePendingByokAction: () => (() => void | Promise<void>) | null;
+
+  // AI-Native Agent actions
+  startThreadStreaming: (threadId: string, runId: string) => void;
+  appendStreamingThinking: (threadId: string, runId: string, delta: string) => void;
+  appendStreamingText: (
+    threadId: string,
+    runId: string,
+    delta: string,
+    newSegment?: boolean,
+  ) => void;
+  upsertStreamingStep: (threadId: string, runId: string, step: AgentStepItem) => void;
+  setStreamingWaitingGeneration: (
+    threadId: string,
+    runId: string,
+    info: { pendingTaskIds: string[]; titles: string[] } | null,
+  ) => void;
+  attachSuggestionsToThread: (threadId: string, options: string[]) => void;
+  attachClientActionToThread: (threadId: string, action: AgentClientAction) => void;
+  clearThreadSuggestions: (threadId: string) => void;
+  finalizeThreadStreamMessage: (threadId: string, msg: ReceptionMessage) => void;
+  clearThreadStreaming: (threadId?: string) => void;
+  markRunMessagesReverted: (runId: string) => void;
+  upsertPendingConfirmation: (item: AgentConfirmItem) => void;
+  resolvePendingConfirmation: (requestId: string, approved: boolean) => void;
+  setRunCost: (runId: string, cost: AgentCostState) => void;
+  addQueuedSteer: (steer: QueuedSteerItem) => void;
+  removeQueuedSteer: (
+    messageId: string,
+    opts?: { threadId?: string | null; content?: string; keepMessageBubble?: boolean },
+  ) => void;
+  clearQueuedSteers: (threadId?: string | null) => void;
+  setThreadContextUsage: (threadId: string, usage: ThreadContextUsage) => void;
+  pruneDeletedNodes: (nodeIds: string[]) => void;
+  pulseFlashingNodes: (nodeIds: string[]) => void;
+  setAgentCursor: (cursor: AgentCursorState | null) => void;
+  setViewportSuggestion: (suggestion: ViewportSuggestion | null) => void;
+  requestViewportFocus: (req: ViewportFocusRequest | null) => void;
+  markCanvasInteraction: () => void;
+  showToast: (text: string, kind?: 'info' | 'success' | 'warning') => void;
+  clearToast: () => void;
+
+  setSpacePanning: (panning: boolean) => void;
+  setCanvasInteractiveLocked: (locked: boolean | ((prev: boolean) => boolean)) => void;
+  setPointAnchor: (anchor: { x: number; y: number } | null) => void;
+  setCanvasToolMode: (mode: 'select' | 'annotate' | 'comment' | 'circle') => void;
+
+  setSidebarCollapsed: (collapsed: boolean | ((prev: boolean) => boolean)) => void;
+  setSidebarWidth: (width: number) => void;
+  setReceptionWidth: (width: number) => void;
+  setMinimapVisible: (visible: boolean | ((prev: boolean) => boolean)) => void;
+  openFullscreenNode: (nodeId: string | null, startEdit?: boolean) => void;
+  setAssetDrawerOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+  openLibraryDrawer: (open: boolean, tab?: LibraryTab) => void;
+  openSettingsModal: (
+    open: boolean,
+    section?: SettingsSection,
+    memoryScope?: MemoryScope | null,
+  ) => void;
+  setShareModalOpen: (open: boolean) => void;
+  setShortcutsModalOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+  setSearchModalOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+
+  openImageStudio: (nodeId: string | null, tool?: ImageStudioTool) => void;
+  openVideoStudio: (nodeId: string | null, tool?: VideoStudioTool) => void;
+  openAudioStudio: (nodeId: string | null, tool?: AudioStudioTool) => void;
+  openCommentsModal: (open: boolean, targetNodeId?: string | null) => void;
+  openStoryboardPlayer: (nodeIds?: string[] | null) => void;
+  closeStoryboardPlayer: () => void;
+  openCharacterModal: (open: boolean, fromNodeId?: string | null) => void;
+  openSaveTemplateModal: (nodeIds: string[] | null, defaultName?: string) => void;
+  setLocalEditingNodeId: (id: string | null) => void;
+  insertTextIntoComposer: (snippet: string) => void;
+  consumePendingComposerInsert: () => string | null;
+  pulseHighlightNode: (nodeId: string) => void;
+
+  setCollaborators: (items: CollaboratorPresence[]) => void;
+  upsertCollaborator: (item: CollaboratorPresence) => void;
+  setFollowingUserId: (userId: string | null) => void;
+  setSpotlightInvite: (invite: CollaboratorPresence | null) => void;
+
+  setComposerDraft: (draft: string) => void;
+  addComposerRefNodes: (nodeIds: string[]) => void;
+  setComposerRefNodes: (nodeIds: string[]) => void;
+  removeComposerRefNode: (nodeId: string) => void;
+  clearComposerRefNodes: () => void;
+
+  startRefPickSession: (session: {
+    targetNodeId: string;
+    targetTitle: string;
+    allowedModalities: NodeModality[];
+    initialSelectedIds: string[];
+    frameSlot?: 'first' | 'last';
+    maxSelect?: number;
+    slotLabel?: string;
+    onConfirmIds?: (selectedIds: string[]) => void;
+  }) => void;
+  toggleRefPickSource: (sourceNodeId: string) => void;
+  cancelRefPickSession: () => void;
+
+  triggerComposerExpand: () => void;
+  triggerAddMenu: () => void;
+  triggerCanvasUpload: () => void;
+
+  hydrateFromSnapshot: (
+    snapshot: RuntimeSnapshotResponse,
+    initialNodeStatuses?: Record<string, NodeStatus>,
+  ) => void;
+  resetRuntime: () => void;
+  resetRuntimeSession: () => void;
+}
+
+const PANEL_WIDTHS_KEY = 'lumen_panel_widths_v1';
+
+export const SIDEBAR_MIN_WIDTH = 200;
+export const SIDEBAR_MAX_WIDTH = 360;
+export const SIDEBAR_COLLAPSE_AT = 176;
+
+export const RECEPTION_MIN_WIDTH = 310;
+export const RECEPTION_MAX_WIDTH = 620;
+export const RECEPTION_COLLAPSE_AT = 284;
+
+export function getDefaultSidebarWidth(): number {
+  if (typeof window === 'undefined') return 220;
+  return Math.round(Math.min(248, Math.max(208, window.innerWidth * 0.13)));
+}
+
+export function getDefaultReceptionWidth(): number {
+  if (typeof window === 'undefined') return 380;
+  return Math.round(Math.min(420, Math.max(340, window.innerWidth * 0.214)));
+}
+
+export function clampPanelWidthsToViewport(
+  sidebarWidth: number,
+  receptionWidth: number,
+  viewportWidth?: number,
+): { sidebarWidth: number; receptionWidth: number } {
+  let sw = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(sidebarWidth)));
+  let rw = Math.min(RECEPTION_MAX_WIDTH, Math.max(RECEPTION_MIN_WIDTH, Math.round(receptionWidth)));
+  const vw =
+    viewportWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1440);
+  const maxCombined = Math.max(SIDEBAR_MIN_WIDTH + RECEPTION_MIN_WIDTH, vw - 440);
+  if (sw + rw > maxCombined) {
+    const excess = sw + rw - maxCombined;
+    const reduceRw = Math.min(excess, rw - RECEPTION_MIN_WIDTH);
+    rw -= reduceRw;
+    const rem = excess - reduceRw;
+    if (rem > 0) {
+      sw = Math.max(SIDEBAR_MIN_WIDTH, sw - rem);
+    }
+  }
+  return { sidebarWidth: sw, receptionWidth: rw };
+}
+
+function readInitialPanelWidths(): { sidebarWidth: number; receptionWidth: number } {
+  const fallback = clampPanelWidthsToViewport(
+    getDefaultSidebarWidth(),
+    getDefaultReceptionWidth(),
+  );
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(PANEL_WIDTHS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as { sidebarWidth?: number; receptionWidth?: number };
+    return clampPanelWidthsToViewport(
+      typeof parsed.sidebarWidth === 'number' ? parsed.sidebarWidth : fallback.sidebarWidth,
+      typeof parsed.receptionWidth === 'number' ? parsed.receptionWidth : fallback.receptionWidth,
+    );
+  } catch {
+    return fallback;
+  }
+}
+
+function persistPanelWidths(sidebarWidth: number, receptionWidth: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      PANEL_WIDTHS_KEY,
+      JSON.stringify({ sidebarWidth, receptionWidth }),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const initialPanelWidths = readInitialPanelWidths();
+
+let cursorFadeTimer: number | null = null;
+let toastClearTimer: number | null = null;
+let memoryBannerTimer: number | null = null;
+
+const terminatedRunIds = new Set<string>();
+
+export function markRunTerminated(runId: string | null | undefined): void {
+  if (!runId || runId === 'pending') return;
+  terminatedRunIds.add(runId);
+  if (terminatedRunIds.size > 300) {
+    const oldest = terminatedRunIds.values().next().value;
+    if (oldest) terminatedRunIds.delete(oldest);
+  }
+}
+
+export function isRunTerminated(runId: string | null | undefined): boolean {
+  if (!runId || runId === 'pending') return false;
+  return terminatedRunIds.has(runId);
+}
+
+export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
+  nodeRuntime: {},
+  messagesByThread: {},
+  taskBoard: [],
+  activeRunId: null,
+  activeRunStatus: null,
+  activeRunsByThread: {},
+  composerBanner: null,
+  memorySavedBanner: null,
+  floatingAgentCard: null,
+  waitingApprovalMinimized: false,
+  lastSubmittedPrompt: null,
+  providerStatus: {
+    loaded: false,
+    deepseekEnabled: true,
+    arkEnabled: false,
+    speechEnabled: false,
+  },
+  pendingByokAction: null,
+
+  latestStreamId: null,
+  streamingByThread: {},
+  pendingConfirmations: [],
+  runCostByRunId: {},
+  queuedSteers: [],
+  threadContextUsage: {},
+  flashingNodeIds: {},
+  agentCursor: null,
+  viewportSuggestion: null,
+  viewportFocusRequest: null,
+  lastCanvasInteractionAt: 0,
+  toastMessage: null,
+
+  spacePanning: false,
+  canvasInteractiveLocked: false,
+  pointAnchor: null,
+  canvasToolMode: 'select',
+
+  sidebarCollapsed: false,
+  sidebarWidth: initialPanelWidths.sidebarWidth,
+  receptionWidth: initialPanelWidths.receptionWidth,
+  minimapVisible: false,
+  fullscreenNodeId: null,
+  fullscreenStartEdit: false,
+  assetDrawerOpen: false,
+  libraryTab: 'assets',
+  settingsModalOpen: false,
+  settingsSection: 'profile',
+  settingsMemoryScope: null,
+  shareModalOpen: false,
+  shortcutsModalOpen: false,
+  searchModalOpen: false,
+
+  imageStudioNodeId: null,
+  imageStudioTool: 'crop',
+  videoStudioNodeId: null,
+  videoStudioTool: 'trim',
+  audioStudioNodeId: null,
+  audioStudioTool: 'trim',
+  commentsModalOpen: false,
+  commentsTargetNodeId: null,
+  storyboardOpen: false,
+  storyboardInitialNodeIds: [],
+  characterModalOpen: false,
+  characterModalDraftFromNodeId: null,
+  saveTemplateModalNodeIds: null,
+  saveTemplateDefaultName: '',
+  localEditingNodeId: null,
+  pendingComposerInsertText: null,
+  highlightedNodeId: null,
+
+  collaborators: [],
+  followingUserId: null,
+  spotlightInvite: null,
+  composerDraft: '',
+  composerRefNodeIds: [],
+  refPickSession: null,
+
+  composerExpandTick: 0,
+  addMenuTick: 0,
+  uploadTriggerTick: 0,
+
+  setNodeRuntime: (nodeId, patch) =>
+    set((state) => {
+      const prev: NodeRuntimeInfo = state.nodeRuntime[nodeId] ?? {
+        status: 'idle',
+        progress: 0,
+      };
+      return {
+        nodeRuntime: {
+          ...state.nodeRuntime,
+          [nodeId]: { ...prev, ...patch },
+        },
+      };
+    }),
+
+  appendThreadMessage: (threadId, msg) =>
+    set((state) => {
+      const existing = state.messagesByThread[threadId] ?? [];
+      if (existing.some((m) => m.id === msg.id)) return state;
+      return {
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: [...existing, msg],
+        },
+      };
+    }),
+
+  patchThreadMessage: (threadId, messageId, patch) =>
+    set((state) => {
+      const existing = state.messagesByThread[threadId];
+      if (!existing || existing.length === 0) return state;
+      const idx = existing.findIndex((m) => m.id === messageId);
+      if (idx < 0) return state;
+      const nextList = existing.map((m, i) => (i === idx ? { ...m, ...patch } : m));
+      return {
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: nextList,
+        },
+      };
+    }),
+
+  reconcileUserMessageId: (threadId, tempId, serverId) =>
+    set((state) => {
+      if (!threadId || !tempId || !serverId || tempId === serverId) return state;
+      const existing = state.messagesByThread[threadId];
+      if (!existing || existing.length === 0) return state;
+      if (existing.some((m) => m.id === serverId)) {
+        // Server ID already reconciled (e.g. via SSE), drop duplicate temp message if still around
+        const filtered = existing.filter((m) => m.id !== tempId);
+        if (filtered.length === existing.length) return state;
+        return {
+          messagesByThread: {
+            ...state.messagesByThread,
+            [threadId]: filtered,
+          },
+        };
+      }
+      const idx = existing.findIndex((m) => m.id === tempId);
+      if (idx < 0) return state;
+      const nextList = existing.map((m, i) => (i === idx ? { ...m, id: serverId } : m));
+      return {
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: nextList,
+        },
+      };
+    }),
+
+  removeThreadMessages: (threadId) =>
+    set((state) => {
+      const next = { ...state.messagesByThread };
+      delete next[threadId];
+      const nextStream = { ...state.streamingByThread };
+      delete nextStream[threadId];
+      const nextUsage = { ...state.threadContextUsage };
+      delete nextUsage[threadId];
+      const removedActive = state.activeRunsByThread[threadId];
+      const nextActiveByThread = { ...state.activeRunsByThread };
+      delete nextActiveByThread[threadId];
+      const nextSteers = state.queuedSteers.filter((s) => s.threadId !== threadId);
+      const nextConfs = state.pendingConfirmations.filter((c) => c.threadId !== threadId);
+
+      let nextActiveRunId = state.activeRunId;
+      let nextActiveRunStatus = state.activeRunStatus;
+      if (removedActive && removedActive.runId === state.activeRunId) {
+        const remaining = Object.values(nextActiveByThread);
+        if (remaining.length > 0) {
+          const fallback = remaining[remaining.length - 1];
+          nextActiveRunId = fallback.runId;
+          nextActiveRunStatus = fallback.status;
+        } else {
+          nextActiveRunId = null;
+          nextActiveRunStatus = null;
+        }
+      }
+
+      return {
+        messagesByThread: next,
+        streamingByThread: nextStream,
+        threadContextUsage: nextUsage,
+        activeRunsByThread: nextActiveByThread,
+        queuedSteers: nextSteers,
+        pendingConfirmations: nextConfs,
+        activeRunId: nextActiveRunId,
+        activeRunStatus: nextActiveRunStatus,
+      };
+    }),
+
+  upsertTaskBoardItems: (items) =>
+    set((state) => {
+      if (!items || items.length === 0) return state;
+      const incomingById = new Map<string, TaskBoardItem>();
+      for (const it of items) {
+        if (it?.id) incomingById.set(it.id, it);
+      }
+      const next: TaskBoardItem[] = state.taskBoard.map((existing) => {
+        const updated = incomingById.get(existing.id);
+        if (updated) {
+          incomingById.delete(existing.id);
+          return { ...existing, ...updated };
+        }
+        return existing;
+      });
+      for (const newItem of incomingById.values()) {
+        next.push(newItem);
+      }
+      return { taskBoard: next };
+    }),
+
+  updateTaskBoardItem: (taskId, patch) =>
+    set((state) => ({
+      taskBoard: state.taskBoard.map((item) =>
+        item.id === taskId ? { ...item, ...patch } : item,
+      ),
+    })),
+
+  setActiveRun: (runId, status, threadId) =>
+    set((state) => {
+      const nextByThread = { ...state.activeRunsByThread };
+      if (runId && isLiveRunStatus(status)) {
+        if (isRunTerminated(runId)) {
+          return state;
+        }
+        if (threadId) {
+          nextByThread[threadId] = { runId, status: status! };
+        } else {
+          for (const [tid, info] of Object.entries(nextByThread)) {
+            if (info.runId === runId) {
+              nextByThread[tid] = { runId, status: status! };
+            }
+          }
+        }
+        return {
+          activeRunsByThread: nextByThread,
+          activeRunId: runId,
+          activeRunStatus: status,
+        };
+      }
+
+      if (runId) {
+        markRunTerminated(runId);
+      }
+      if (threadId && nextByThread[threadId]?.runId) {
+        markRunTerminated(nextByThread[threadId].runId);
+      }
+      if (!threadId && state.activeRunId) {
+        markRunTerminated(state.activeRunId);
+      }
+
+      if (threadId) {
+        delete nextByThread[threadId];
+      }
+      const targetRunId = runId || (!threadId ? state.activeRunId : null);
+      if (targetRunId) {
+        for (const [tid, info] of Object.entries(nextByThread)) {
+          if (info.runId === targetRunId) {
+            delete nextByThread[tid];
+          }
+        }
+      }
+      const remaining = Object.values(nextByThread);
+      if (remaining.length > 0) {
+        const fallback = remaining[remaining.length - 1];
+        return {
+          activeRunsByThread: nextByThread,
+          activeRunId: fallback.runId,
+          activeRunStatus: fallback.status,
+        };
+      }
+      return {
+        activeRunsByThread: nextByThread,
+        activeRunId: null,
+        activeRunStatus: status,
+      };
+    }),
+
+  setComposerBanner: (banner) => set({ composerBanner: banner }),
+  setMemorySavedBanner: (banner) => {
+    if (memoryBannerTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(memoryBannerTimer);
+      memoryBannerTimer = null;
+    }
+    set({ memorySavedBanner: banner });
+    if (banner && typeof window !== 'undefined') {
+      const savedId = banner.memory.id;
+      memoryBannerTimer = window.setTimeout(() => {
+        memoryBannerTimer = null;
+        set((state) =>
+          state.memorySavedBanner?.memory.id === savedId
+            ? { memorySavedBanner: null }
+            : state,
+        );
+      }, 5500);
+    }
+  },
+  setFloatingAgentCard: (card) =>
+    set((state) => ({
+      floatingAgentCard: typeof card === 'function' ? card(state.floatingAgentCard) : card,
+    })),
+  dismissFloatingAgentCard: () => set({ floatingAgentCard: null }),
+  setWaitingApprovalMinimized: (waitingApprovalMinimized) => set({ waitingApprovalMinimized }),
+  setLastSubmittedPrompt: (lastSubmittedPrompt) => set({ lastSubmittedPrompt }),
+  setProviderStatus: (patch) =>
+    set((state) => ({
+      providerStatus: { ...state.providerStatus, ...patch },
+    })),
+  setPendingByokAction: (pendingByokAction) => set({ pendingByokAction }),
+  consumePendingByokAction: () => {
+    const fn = get().pendingByokAction;
+    if (fn) {
+      set({ pendingByokAction: null });
+    }
+    return fn;
+  },
+
+  startThreadStreaming: (threadId, runId) =>
+    set((state) => {
+      if (isRunTerminated(runId)) return state;
+      const prev = state.streamingByThread[threadId];
+      const nextConfs = state.pendingConfirmations.filter(
+        (c) => c.status === 'pending' || c.threadId !== threadId,
+      );
+      if (prev && (prev.runId === runId || (prev.runId === 'pending' && runId !== 'pending'))) {
+        if (prev.runId === 'pending' && runId && runId !== 'pending') {
+          return {
+            ...(nextConfs.length !== state.pendingConfirmations.length
+              ? { pendingConfirmations: nextConfs }
+              : {}),
+            streamingByThread: {
+              ...state.streamingByThread,
+              [threadId]: { ...prev, runId },
+            },
+          };
+        }
+        return nextConfs.length !== state.pendingConfirmations.length
+          ? { pendingConfirmations: nextConfs }
+          : state;
+      }
+      return {
+        ...(nextConfs.length !== state.pendingConfirmations.length
+          ? { pendingConfirmations: nextConfs }
+          : {}),
+        streamingByThread: {
+          ...state.streamingByThread,
+          [threadId]: {
+            runId,
+            thinking: '',
+            text: '',
+            steps: [],
+            startedAt: Date.now(),
+            waitingGeneration: null,
+          },
+        },
+      };
+    }),
+
+  appendStreamingThinking: (threadId, runId, delta) =>
+    set((state) => {
+      if (isRunTerminated(runId)) return state;
+      const prev = state.streamingByThread[threadId];
+      const base: StreamingThreadState =
+        prev && (!runId || prev.runId === runId || prev.runId === 'pending')
+          ? prev
+          : {
+              runId: runId || prev?.runId || '',
+              thinking: '',
+              text: '',
+              steps: [],
+              startedAt: Date.now(),
+              waitingGeneration: null,
+            };
+      return {
+        streamingByThread: {
+          ...state.streamingByThread,
+          [threadId]: {
+            ...base,
+            runId: runId && runId !== 'pending' ? runId : base.runId,
+            thinking: base.thinking + delta,
+            waitingGeneration: null,
+          },
+        },
+      };
+    }),
+
+  appendStreamingText: (threadId, runId, delta, newSegment = false) =>
+    set((state) => {
+      if (isRunTerminated(runId)) return state;
+      const prev = state.streamingByThread[threadId];
+      const base: StreamingThreadState =
+        prev && (!runId || prev.runId === runId || prev.runId === 'pending')
+          ? prev
+          : {
+              runId: runId || prev?.runId || '',
+              thinking: '',
+              text: '',
+              steps: [],
+              startedAt: Date.now(),
+              waitingGeneration: null,
+            };
+      const sep = newSegment && base.text.length > 0 && !base.text.endsWith('\n\n') ? '\n\n' : '';
+      return {
+        streamingByThread: {
+          ...state.streamingByThread,
+          [threadId]: {
+            ...base,
+            runId: runId && runId !== 'pending' ? runId : base.runId,
+            text: base.text + sep + delta,
+            waitingGeneration: null,
+          },
+        },
+      };
+    }),
+
+  upsertStreamingStep: (threadId, runId, stepItem) =>
+    set((state) => {
+      if (isRunTerminated(runId)) return state;
+      const prev = state.streamingByThread[threadId];
+      const base: StreamingThreadState =
+        prev && (!runId || prev.runId === runId || prev.runId === 'pending')
+          ? prev
+          : {
+              runId: runId || prev?.runId || '',
+              thinking: '',
+              text: '',
+              steps: [],
+              startedAt: Date.now(),
+              waitingGeneration: null,
+            };
+      // Upsert in place by step integer; otherwise finalize earlier running steps and append
+      const idx = base.steps.findIndex((s) => s.step === stepItem.step);
+      let nextSteps: AgentStepItem[];
+      if (idx >= 0) {
+        nextSteps = base.steps.map((s, i) =>
+          i === idx
+            ? {
+                ...s,
+                ...stepItem,
+                nodeIds: stepItem.nodeIds.length > 0 ? stepItem.nodeIds : s.nodeIds,
+              }
+            : s,
+        );
+      } else {
+        const finalizedPrev = base.steps.map((s) =>
+          s.status === 'running' && s.step < stepItem.step
+            ? { ...s, status: 'done' as const }
+            : s,
+        );
+        nextSteps = [...finalizedPrev, stepItem];
+      }
+      return {
+        streamingByThread: {
+          ...state.streamingByThread,
+          [threadId]: {
+            ...base,
+            runId: runId && runId !== 'pending' ? runId : base.runId,
+            steps: nextSteps,
+            waitingGeneration: null,
+          },
+        },
+      };
+    }),
+
+  setStreamingWaitingGeneration: (threadId, runId, info) =>
+    set((state) => {
+      if (isRunTerminated(runId)) return state;
+      const prev = state.streamingByThread[threadId];
+      const base: StreamingThreadState = prev ?? {
+        runId,
+        thinking: '',
+        text: '',
+        steps: [],
+        startedAt: Date.now(),
+      };
+      return {
+        streamingByThread: {
+          ...state.streamingByThread,
+          [threadId]: {
+            ...base,
+            runId: runId || base.runId,
+            waitingGeneration: info,
+          },
+        },
+      };
+    }),
+
+  attachSuggestionsToThread: (threadId, options) =>
+    set((state) => {
+      const clean = options.map((o) => o.trim()).filter(Boolean).slice(0, 4);
+      if (clean.length === 0) return state;
+      const curStream = state.streamingByThread[threadId];
+      if (curStream) {
+        return {
+          streamingByThread: {
+            ...state.streamingByThread,
+            [threadId]: {
+              ...curStream,
+              suggestions: clean,
+            },
+          },
+        };
+      }
+      const list = state.messagesByThread[threadId];
+      if (!list || list.length === 0) return state;
+      const lastIdx = list.length - 1;
+      if (list[lastIdx].role !== 'assistant') return state;
+      const nextList = [...list];
+      nextList[lastIdx] = { ...nextList[lastIdx], suggestions: clean };
+      return {
+        ...(state.floatingAgentCard && state.floatingAgentCard.threadId === threadId
+          ? { floatingAgentCard: { ...state.floatingAgentCard, suggestions: clean } }
+          : {}),
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: nextList,
+        },
+      };
+    }),
+
+  attachClientActionToThread: (threadId, action) =>
+    set((state) => {
+      const curStream = state.streamingByThread[threadId];
+      if (curStream) {
+        const existing = curStream.clientActions ?? [];
+        return {
+          streamingByThread: {
+            ...state.streamingByThread,
+            [threadId]: {
+              ...curStream,
+              clientActions: upsertClientActionList(existing, action),
+            },
+          },
+        };
+      }
+      const list = state.messagesByThread[threadId];
+      if (!list || list.length === 0) return state;
+      const lastIdx = list.length - 1;
+      if (list[lastIdx].role !== 'assistant') return state;
+      const nextList = [...list];
+      const existing = nextList[lastIdx].clientActions ?? [];
+      nextList[lastIdx] = {
+        ...nextList[lastIdx],
+        clientActions: upsertClientActionList(existing, action),
+      };
+      return {
+        ...(state.floatingAgentCard && state.floatingAgentCard.threadId === threadId
+          ? {
+              floatingAgentCard: {
+                ...state.floatingAgentCard,
+                clientActions: upsertClientActionList(
+                  state.floatingAgentCard.clientActions ?? [],
+                  action,
+                ),
+              },
+            }
+          : {}),
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: nextList,
+        },
+      };
+    }),
+
+  clearThreadSuggestions: (threadId) =>
+    set((state) => {
+      const list = state.messagesByThread[threadId];
+      if (!list || list.length === 0) return state;
+      let changed = false;
+      const nextList = list.map((m) => {
+        if (m.suggestions && m.suggestions.length > 0) {
+          changed = true;
+          return { ...m, suggestions: undefined };
+        }
+        return m;
+      });
+      if (!changed) return state;
+      return {
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: nextList,
+        },
+      };
+    }),
+
+  finalizeThreadStreamMessage: (threadId, msg) =>
+    set((state) => {
+      const stream = state.streamingByThread[threadId];
+      const nextStreaming = { ...state.streamingByThread };
+      delete nextStreaming[threadId];
+
+      const runId = msg.runId || stream?.runId || undefined;
+      const costFromRun = runId ? state.runCostByRunId[runId] : undefined;
+
+      const resolvedSteps: AgentStepItem[] | undefined =
+        msg.steps && msg.steps.length > 0
+          ? msg.steps
+          : stream && stream.steps.length > 0
+            ? stream.steps.map((s) =>
+                s.status === 'running' ? { ...s, status: 'done' as const } : s,
+              )
+            : undefined;
+
+      const elapsedSec =
+        msg.thinkingSeconds !== undefined
+          ? msg.thinkingSeconds
+          : stream
+            ? Math.max(1, Math.round((Date.now() - stream.startedAt) / 1000))
+            : undefined;
+
+      const mergedMsg: ReceptionMessage = {
+        ...msg,
+        runId,
+        thinkingSeconds: elapsedSec,
+        reasoning: msg.reasoning || (stream?.thinking ? stream.thinking : undefined),
+        steps: resolvedSteps,
+        suggestions:
+          msg.suggestions && msg.suggestions.length > 0
+            ? msg.suggestions
+            : stream?.suggestions && stream.suggestions.length > 0
+              ? stream.suggestions
+              : undefined,
+        clientActions:
+          msg.clientActions && msg.clientActions.length > 0
+            ? msg.clientActions
+            : stream?.clientActions && stream.clientActions.length > 0
+              ? stream.clientActions
+              : undefined,
+        costCny: msg.costCny ?? costFromRun?.spentCny,
+        costBreakdown: msg.costBreakdown ?? costFromRun?.breakdown,
+        budgetCny: msg.budgetCny !== undefined ? msg.budgetCny : costFromRun?.budgetCny,
+        hasUnpriced: msg.hasUnpriced ?? costFromRun?.hasUnpriced,
+      };
+
+      const existing = state.messagesByThread[threadId] ?? [];
+      const dupIdx = existing.findIndex((m) => m.id === mergedMsg.id);
+      const nextList =
+        dupIdx >= 0
+          ? existing.map((m, i) => (i === dupIdx ? mergedMsg : m))
+          : [...existing, mergedMsg];
+
+      return {
+        streamingByThread: nextStreaming,
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: nextList,
+        },
+      };
+    }),
+
+  clearThreadStreaming: (threadId) =>
+    set((state) => {
+      if (!threadId) {
+        if (Object.keys(state.streamingByThread).length === 0) return state;
+        return { streamingByThread: {} };
+      }
+      if (!(threadId in state.streamingByThread)) return state;
+      const next = { ...state.streamingByThread };
+      delete next[threadId];
+      return { streamingByThread: next };
+    }),
+
+  markRunMessagesReverted: (runId) =>
+    set((state) => {
+      if (!runId) return state;
+      let anyChanged = false;
+      const nextByThread: Record<string, ReceptionMessage[]> = {};
+      for (const [tid, list] of Object.entries(state.messagesByThread)) {
+        let listChanged = false;
+        const nextList = list.map((m) => {
+          if (m.runId === runId && !m.reverted) {
+            listChanged = true;
+            anyChanged = true;
+            return { ...m, reverted: true };
+          }
+          return m;
+        });
+        nextByThread[tid] = listChanged ? nextList : list;
+      }
+      const cardMatch =
+        state.floatingAgentCard?.runId === runId && !state.floatingAgentCard.reverted;
+      if (!anyChanged && !cardMatch) return state;
+      return {
+        ...(anyChanged ? { messagesByThread: nextByThread } : {}),
+        ...(cardMatch && state.floatingAgentCard
+          ? { floatingAgentCard: { ...state.floatingAgentCard, reverted: true } }
+          : {}),
+      };
+    }),
+
+  upsertPendingConfirmation: (item) =>
+    set((state) => {
+      const idx = state.pendingConfirmations.findIndex((c) => c.requestId === item.requestId);
+      if (idx >= 0) {
+        const next = [...state.pendingConfirmations];
+        next[idx] = { ...next[idx], ...item };
+        return { pendingConfirmations: next };
+      }
+      return { pendingConfirmations: [...state.pendingConfirmations, item] };
+    }),
+
+  resolvePendingConfirmation: (requestId, approved) =>
+    set((state) => ({
+      pendingConfirmations: state.pendingConfirmations.map((c) =>
+        c.requestId === requestId
+          ? { ...c, status: approved ? 'approved' : 'rejected' }
+          : c,
+      ),
+    })),
+
+  setRunCost: (runId, cost) =>
+    set((state) => ({
+      runCostByRunId: {
+        ...state.runCostByRunId,
+        [runId]: cost,
+      },
+    })),
+
+  addQueuedSteer: (steer) =>
+    set((state) => {
+      const nextSteers = state.queuedSteers.some((s) => s.id === steer.id)
+        ? state.queuedSteers
+        : [...state.queuedSteers, steer];
+
+      // Reconcile optimistic client user bubble ID (`msg_...`) to server steer message_id
+      let nextMessagesByThread = state.messagesByThread;
+      if (steer.threadId && steer.id && !steer.id.startsWith('steer_')) {
+        const list = state.messagesByThread[steer.threadId];
+        if (list && list.length > 0 && !list.some((m) => m.id === steer.id)) {
+          const cleanContent = steer.content.trim();
+          let matchIdx = -1;
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            const candidate = list[i];
+            if (
+              candidate.role === 'user' &&
+              candidate.id.startsWith('msg_') &&
+              candidate.content.trim() === cleanContent
+            ) {
+              matchIdx = i;
+              break;
+            }
+          }
+          if (matchIdx >= 0) {
+            nextMessagesByThread = {
+              ...state.messagesByThread,
+              [steer.threadId]: list.map((m, idx) =>
+                idx === matchIdx ? { ...m, id: steer.id } : m,
+              ),
+            };
+          }
+        }
+      }
+
+      if (nextSteers === state.queuedSteers && nextMessagesByThread === state.messagesByThread) {
+        return state;
+      }
+      return {
+        queuedSteers: nextSteers,
+        ...(nextMessagesByThread !== state.messagesByThread
+          ? { messagesByThread: nextMessagesByThread }
+          : {}),
+      };
+    }),
+
+  removeQueuedSteer: (messageId, opts) =>
+    set((state) => {
+      if (!messageId) return state;
+      const matchedSteer = state.queuedSteers.find((s) => s.id === messageId);
+      const nextSteers = state.queuedSteers.filter((s) => s.id !== messageId);
+      if (opts?.keepMessageBubble) {
+        return nextSteers.length === state.queuedSteers.length
+          ? state
+          : { queuedSteers: nextSteers };
+      }
+      const targetTid = opts?.threadId ?? matchedSteer?.threadId ?? null;
+      const fallbackContent = (opts?.content ?? matchedSteer?.content ?? '').trim();
+
+      let messagesChanged = false;
+      const nextMessagesByThread: Record<string, ReceptionMessage[]> = {
+        ...state.messagesByThread,
+      };
+
+      const removeFromList = (tid: string) => {
+        const list = nextMessagesByThread[tid];
+        if (!list || list.length === 0) return;
+        const exactIdx = list.findIndex((m) => m.id === messageId);
+        if (exactIdx >= 0) {
+          nextMessagesByThread[tid] = list.filter((_, i) => i !== exactIdx);
+          messagesChanged = true;
+          return;
+        }
+        if (fallbackContent) {
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            const candidate = list[i];
+            if (
+              candidate.role === 'user' &&
+              candidate.id.startsWith('msg_') &&
+              candidate.content.trim() === fallbackContent
+            ) {
+              nextMessagesByThread[tid] = list.filter((_, idx) => idx !== i);
+              messagesChanged = true;
+              return;
+            }
+          }
+        }
+      };
+
+      if (targetTid && targetTid in nextMessagesByThread) {
+        removeFromList(targetTid);
+      } else {
+        for (const tid of Object.keys(nextMessagesByThread)) {
+          removeFromList(tid);
+          if (messagesChanged) break;
+        }
+      }
+
+      if (nextSteers.length === state.queuedSteers.length && !messagesChanged) {
+        return state;
+      }
+      return {
+        queuedSteers: nextSteers,
+        ...(messagesChanged ? { messagesByThread: nextMessagesByThread } : {}),
+      };
+    }),
+
+  clearQueuedSteers: (threadId) =>
+    set((state) => {
+      if (state.queuedSteers.length === 0) return state;
+      if (!threadId) return { queuedSteers: [] };
+      const next = state.queuedSteers.filter(
+        (s) => Boolean(s.threadId) && s.threadId !== threadId,
+      );
+      return next.length !== state.queuedSteers.length ? { queuedSteers: next } : state;
+    }),
+
+  setThreadContextUsage: (threadId, usage) =>
+    set((state) => ({
+      threadContextUsage: {
+        ...state.threadContextUsage,
+        [threadId]: usage,
+      },
+    })),
+
+  pruneDeletedNodes: (nodeIds) =>
+    set((state) => {
+      if (!nodeIds || nodeIds.length === 0) return state;
+      const delSet = new Set(nodeIds);
+      const nextRefs = state.composerRefNodeIds.filter((id) => !delSet.has(id));
+      const nextFullscreen =
+        state.fullscreenNodeId && delSet.has(state.fullscreenNodeId)
+          ? null
+          : state.fullscreenNodeId;
+      const nextImageStudio =
+        state.imageStudioNodeId && delSet.has(state.imageStudioNodeId)
+          ? null
+          : state.imageStudioNodeId;
+      const nextVideoStudio =
+        state.videoStudioNodeId && delSet.has(state.videoStudioNodeId)
+          ? null
+          : state.videoStudioNodeId;
+      const nextAudioStudio =
+        state.audioStudioNodeId && delSet.has(state.audioStudioNodeId)
+          ? null
+          : state.audioStudioNodeId;
+      const nextCommentsTarget =
+        state.commentsTargetNodeId && delSet.has(state.commentsTargetNodeId)
+          ? null
+          : state.commentsTargetNodeId;
+      const nextHighlighted =
+        state.highlightedNodeId && delSet.has(state.highlightedNodeId)
+          ? null
+          : state.highlightedNodeId;
+      const nextNodeRuntime = { ...state.nodeRuntime };
+      let runtimeChanged = false;
+      for (const nid of delSet) {
+        if (nid in nextNodeRuntime) {
+          delete nextNodeRuntime[nid];
+          runtimeChanged = true;
+        }
+      }
+      const nextRefPick = state.refPickSession
+        ? delSet.has(state.refPickSession.targetNodeId)
+          ? null
+          : state.refPickSession.selectedSourceIds.some((id) => delSet.has(id))
+            ? {
+                ...state.refPickSession,
+                selectedSourceIds: state.refPickSession.selectedSourceIds.filter(
+                  (id) => !delSet.has(id),
+                ),
+              }
+            : state.refPickSession
+        : null;
+
+      return {
+        composerRefNodeIds: nextRefs,
+        fullscreenNodeId: nextFullscreen,
+        ...(nextFullscreen === null ? { fullscreenStartEdit: false } : {}),
+        imageStudioNodeId: nextImageStudio,
+        videoStudioNodeId: nextVideoStudio,
+        audioStudioNodeId: nextAudioStudio,
+        commentsTargetNodeId: nextCommentsTarget,
+        highlightedNodeId: nextHighlighted,
+        ...(runtimeChanged ? { nodeRuntime: nextNodeRuntime } : {}),
+        refPickSession: nextRefPick,
+      };
+    }),
+
+  pulseFlashingNodes: (nodeIds) => {
+    const unique = Array.from(new Set(nodeIds.filter(Boolean)));
+    if (unique.length === 0) return;
+    const now = Date.now();
+    set((state) => {
+      const next = { ...state.flashingNodeIds };
+      for (const nid of unique) {
+        next[nid] = now;
+      }
+      return { flashingNodeIds: next };
+    });
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        set((state) => {
+          let changed = false;
+          const next = { ...state.flashingNodeIds };
+          for (const nid of unique) {
+            if (next[nid] !== undefined && next[nid] <= now) {
+              delete next[nid];
+              changed = true;
+            }
+          }
+          return changed ? { flashingNodeIds: next } : state;
+        });
+      }, 1550);
+    }
+  },
+
+  setAgentCursor: (cursor) => {
+    if (cursorFadeTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(cursorFadeTimer);
+      cursorFadeTimer = null;
+    }
+    set({ agentCursor: cursor });
+    if (cursor && typeof window !== 'undefined') {
+      const stampedAt = cursor.updatedAt;
+      cursorFadeTimer = window.setTimeout(() => {
+        cursorFadeTimer = null;
+        set((state) =>
+          state.agentCursor && state.agentCursor.updatedAt === stampedAt
+            ? { agentCursor: null }
+            : state,
+        );
+      }, 4200);
+    }
+  },
+
+  setViewportSuggestion: (viewportSuggestion) => set({ viewportSuggestion }),
+  requestViewportFocus: (viewportFocusRequest) => set({ viewportFocusRequest }),
+
+  markCanvasInteraction: () => set({ lastCanvasInteractionAt: Date.now() }),
+
+  showToast: (text, kind = 'info') => {
+    if (toastClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(toastClearTimer);
+      toastClearTimer = null;
+    }
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    set({ toastMessage: { id, text, kind } });
+    if (typeof window !== 'undefined') {
+      toastClearTimer = window.setTimeout(() => {
+        toastClearTimer = null;
+        set((state) => (state.toastMessage?.id === id ? { toastMessage: null } : state));
+      }, 4200);
+    }
+  },
+
+  clearToast: () => {
+    if (toastClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(toastClearTimer);
+      toastClearTimer = null;
+    }
+    set({ toastMessage: null });
+  },
+
+  setSpacePanning: (panning) => set({ spacePanning: panning }),
+  setCanvasInteractiveLocked: (locked) =>
+    set((s) => ({
+      canvasInteractiveLocked:
+        typeof locked === 'function' ? locked(s.canvasInteractiveLocked) : locked,
+    })),
+  setPointAnchor: (anchor) => set({ pointAnchor: anchor }),
+  setCanvasToolMode: (mode) =>
+    set({ canvasToolMode: mode === 'circle' ? 'annotate' : mode }),
+
+  setSidebarCollapsed: (collapsed) =>
+    set((s) => ({
+      sidebarCollapsed: typeof collapsed === 'function' ? collapsed(s.sidebarCollapsed) : collapsed,
+    })),
+
+  setSidebarWidth: (width) => {
+    const clamped = Math.round(
+      Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width)),
+    );
+    set({ sidebarWidth: clamped });
+    persistPanelWidths(clamped, get().receptionWidth);
+  },
+
+  setReceptionWidth: (width) => {
+    const clamped = Math.round(
+      Math.min(RECEPTION_MAX_WIDTH, Math.max(RECEPTION_MIN_WIDTH, width)),
+    );
+    set({ receptionWidth: clamped });
+    persistPanelWidths(get().sidebarWidth, clamped);
+  },
+
+  setMinimapVisible: (visible) =>
+    set((s) => ({
+      minimapVisible: typeof visible === 'function' ? visible(s.minimapVisible) : visible,
+    })),
+
+  openFullscreenNode: (nodeId, startEdit = false) =>
+    set({ fullscreenNodeId: nodeId, fullscreenStartEdit: startEdit }),
+
+  setAssetDrawerOpen: (open) =>
+    set((s) => ({
+      assetDrawerOpen: typeof open === 'function' ? open(s.assetDrawerOpen) : open,
+    })),
+
+  openLibraryDrawer: (open, tab = 'assets') =>
+    set({ assetDrawerOpen: open, libraryTab: tab }),
+
+  openSettingsModal: (open, section, memoryScope) =>
+    set((s) => ({
+      settingsModalOpen: open,
+      settingsSection: section ?? s.settingsSection,
+      settingsMemoryScope:
+        !open ? null : memoryScope !== undefined ? memoryScope : null,
+    })),
+
+  setShareModalOpen: (open) => set({ shareModalOpen: open }),
+
+  setShortcutsModalOpen: (open) =>
+    set((s) => ({
+      shortcutsModalOpen: typeof open === 'function' ? open(s.shortcutsModalOpen) : open,
+    })),
+
+  setSearchModalOpen: (open) =>
+    set((s) => ({
+      searchModalOpen: typeof open === 'function' ? open(s.searchModalOpen) : open,
+    })),
+
+  openImageStudio: (nodeId, tool = 'crop') =>
+    set({ imageStudioNodeId: nodeId, imageStudioTool: tool }),
+
+  openVideoStudio: (nodeId, tool = 'trim') =>
+    set({ videoStudioNodeId: nodeId, videoStudioTool: tool }),
+
+  openAudioStudio: (nodeId, tool = 'trim') =>
+    set({ audioStudioNodeId: nodeId, audioStudioTool: tool }),
+
+  openCommentsModal: (open, targetNodeId) =>
+    set({
+      commentsModalOpen: open,
+      commentsTargetNodeId: open ? (targetNodeId ?? null) : null,
+    }),
+
+  openStoryboardPlayer: (nodeIds) =>
+    set({
+      storyboardOpen: true,
+      storyboardInitialNodeIds: Array.isArray(nodeIds) ? [...nodeIds] : [],
+    }),
+
+  closeStoryboardPlayer: () =>
+    set({
+      storyboardOpen: false,
+      storyboardInitialNodeIds: [],
+    }),
+
+  openCharacterModal: (open, fromNodeId) =>
+    set({
+      characterModalOpen: open,
+      characterModalDraftFromNodeId: open ? (fromNodeId ?? null) : null,
+    }),
+
+  openSaveTemplateModal: (nodeIds, defaultName = '') =>
+    set({
+      saveTemplateModalNodeIds: nodeIds && nodeIds.length > 0 ? [...nodeIds] : null,
+      saveTemplateDefaultName: nodeIds && nodeIds.length > 0 ? defaultName : '',
+    }),
+
+  setLocalEditingNodeId: (id) => set({ localEditingNodeId: id }),
+
+  insertTextIntoComposer: (snippet) =>
+    set((s) => ({
+      pendingComposerInsertText: {
+        text: snippet,
+        tick: (s.pendingComposerInsertText?.tick ?? 0) + 1,
+      },
+    })),
+
+  consumePendingComposerInsert: () => {
+    const cur = get().pendingComposerInsertText;
+    if (!cur) return null;
+    set({ pendingComposerInsertText: null });
+    return cur.text;
+  },
+
+  pulseHighlightNode: (nodeId) => {
+    set({ highlightedNodeId: nodeId });
+    window.setTimeout(() => {
+      set((s) => (s.highlightedNodeId === nodeId ? { highlightedNodeId: null } : {}));
+    }, 2000);
+  },
+
+  setCollaborators: (items) => set({ collaborators: items }),
+  upsertCollaborator: (item) =>
+    set((s) => {
+      const rest = s.collaborators.filter((c) => c.user_id !== item.user_id);
+      return { collaborators: [...rest, item] };
+    }),
+  setFollowingUserId: (followingUserId) => set({ followingUserId }),
+  setSpotlightInvite: (spotlightInvite) => set({ spotlightInvite }),
+
+  setComposerDraft: (composerDraft) => set({ composerDraft }),
+  addComposerRefNodes: (nodeIds) =>
+    set((s) => ({
+      composerRefNodeIds: Array.from(new Set([...s.composerRefNodeIds, ...nodeIds])),
+      composerExpandTick: s.composerExpandTick + 1,
+    })),
+  setComposerRefNodes: (nodeIds) =>
+    set({
+      composerRefNodeIds: Array.from(new Set(nodeIds)),
+    }),
+  removeComposerRefNode: (nodeId) =>
+    set((s) => ({
+      composerRefNodeIds: s.composerRefNodeIds.filter((id) => id !== nodeId),
+    })),
+  clearComposerRefNodes: () => set({ composerRefNodeIds: [] }),
+
+  startRefPickSession: ({
+    targetNodeId,
+    targetTitle,
+    allowedModalities,
+    initialSelectedIds,
+    frameSlot,
+    maxSelect,
+    slotLabel,
+    onConfirmIds,
+  }) =>
+    set({
+      canvasToolMode: 'select',
+      spacePanning: false,
+      refPickSession: {
+        targetNodeId,
+        targetTitle,
+        allowedModalities,
+        selectedSourceIds: Array.from(new Set(initialSelectedIds)),
+        frameSlot,
+        maxSelect,
+        slotLabel,
+        onConfirmIds,
+      },
+    }),
+
+  toggleRefPickSource: (sourceNodeId) =>
+    set((s) => {
+      if (!s.refPickSession) return s;
+      const exists = s.refPickSession.selectedSourceIds.includes(sourceNodeId);
+      if (s.refPickSession.maxSelect === 1) {
+        return {
+          refPickSession: {
+            ...s.refPickSession,
+            selectedSourceIds: exists ? [] : [sourceNodeId],
+          },
+        };
+      }
+      return {
+        refPickSession: {
+          ...s.refPickSession,
+          selectedSourceIds: exists
+            ? s.refPickSession.selectedSourceIds.filter((x) => x !== sourceNodeId)
+            : [...s.refPickSession.selectedSourceIds, sourceNodeId],
+        },
+      };
+    }),
+
+  cancelRefPickSession: () => set({ refPickSession: null }),
+
+  triggerComposerExpand: () => set((s) => ({ composerExpandTick: s.composerExpandTick + 1 })),
+  triggerAddMenu: () => set((s) => ({ addMenuTick: s.addMenuTick + 1 })),
+  triggerCanvasUpload: () => set((s) => ({ uploadTriggerTick: s.uploadTriggerTick + 1 })),
+
+  hydrateFromSnapshot: (snapshot, initialNodeStatuses) =>
+    set(() => {
+      const revertedRunIds = new Set<string>();
+      if (snapshot.latest_run?.reverted && snapshot.latest_run.id) {
+        revertedRunIds.add(snapshot.latest_run.id);
+      }
+      const runIdToThreadId = new Map<string, string>();
+      if (snapshot.latest_run?.id && snapshot.latest_run.thread_id) {
+        runIdToThreadId.set(snapshot.latest_run.id, snapshot.latest_run.thread_id);
+      }
+
+      // First pass: collect reverted run IDs and runId -> threadId mapping across threads
+      const latestMetaByThread = new Map<string, Record<string, unknown>>();
+      const latestCompactionByThread = new Map<
+        string,
+        { count: number; summary?: string }
+      >();
+      for (const [tid, list] of Object.entries(snapshot.messages_by_thread || {})) {
+        let seenCompactions = 0;
+        let lastSummary: string | undefined;
+        for (const m of list ?? []) {
+          const meta = (m.metadata_json && typeof m.metadata_json === 'object'
+            ? m.metadata_json
+            : {}) as Record<string, unknown>;
+          if (typeof meta.run_id === 'string' && meta.run_id) {
+            runIdToThreadId.set(meta.run_id, m.thread_id || tid);
+            if (meta.reverted) {
+              revertedRunIds.add(meta.run_id);
+            }
+          }
+          if (m.sender_role === 'system_compacted') {
+            seenCompactions += 1;
+            const sum =
+              typeof meta.summary === 'string' && meta.summary.trim()
+                ? meta.summary.trim()
+                : typeof meta.summary_preview === 'string' && meta.summary_preview.trim()
+                  ? meta.summary_preview.trim()
+                  : undefined;
+            if (sum) lastSummary = sum;
+            const metaCount =
+              typeof meta.compacted_count === 'number' ? meta.compacted_count : seenCompactions;
+            latestCompactionByThread.set(tid, {
+              count: Math.max(seenCompactions, metaCount),
+              summary: lastSummary,
+            });
+          } else if (m.sender_role !== 'user' && m.sender_role !== 'system_stopped') {
+            latestMetaByThread.set(tid, meta);
+          }
+        }
+      }
+
+      const fallbackThread =
+        (snapshot.threads ?? []).find((th) => th.role === 'reception_desk') ??
+        (snapshot.threads ?? [])[0];
+      const fallbackThreadId = fallbackThread?.id ?? '';
+
+      const taskBoard: TaskBoardItem[] = (snapshot.tasks || []).map((t) => {
+        if (t.run_id && t.thread_id && !runIdToThreadId.has(t.run_id)) {
+          runIdToThreadId.set(t.run_id, t.thread_id);
+        }
+        return {
+          id: t.id,
+          runId: t.run_id,
+          title: t.title,
+          agentColor: t.agent_color,
+          threadId: t.thread_id,
+          targetNodeId: t.target_node_id,
+          status: t.status as TaskBoardItem['status'],
+          progress: t.progress,
+        };
+      });
+
+      const activeRunsMap = new Map<string, RuntimeActiveRunSnapshot>();
+      if (Array.isArray(snapshot.active_runs)) {
+        for (const ar of snapshot.active_runs) {
+          if (ar && ar.id) activeRunsMap.set(ar.id, ar);
+        }
+      }
+      if (snapshot.active_run?.id && !activeRunsMap.has(snapshot.active_run.id)) {
+        activeRunsMap.set(snapshot.active_run.id, snapshot.active_run);
+      }
+      const activeRunsList = Array.from(activeRunsMap.values());
+
+      const nextActiveRuns: Record<string, { runId: string; status: string }> = {};
+      const runCostByRunId: Record<string, AgentCostState> = {};
+      const queuedSteers: QueuedSteerItem[] = [];
+      const seenSteerIds = new Set<string>();
+      const streamingByThread: Record<string, StreamingThreadState> = {};
+
+      for (const ar of activeRunsList) {
+        const targetTid = ar.thread_id || runIdToThreadId.get(ar.id) || fallbackThreadId;
+        if (targetTid) {
+          runIdToThreadId.set(ar.id, targetTid);
+        }
+        if (ar.id && ar.cost) {
+          const parsedCost = parseCostState(ar.cost);
+          if (parsedCost) {
+            runCostByRunId[ar.id] = parsedCost;
+          }
+        }
+        if (Array.isArray(ar.queued_steers)) {
+          ar.queued_steers.forEach((s, idx) => {
+            if (!s || typeof s.content !== 'string' || !s.content.trim()) return;
+            const sid = String(s.id ?? s.message_id ?? `steer_${ar.id}_${idx}`);
+            if (seenSteerIds.has(sid)) return;
+            seenSteerIds.add(sid);
+            queuedSteers.push({
+              id: sid,
+              content: s.content,
+              threadId: s.thread_id ?? (targetTid || null),
+              runId: ar.id,
+            });
+          });
+        }
+
+        if (isLiveRunStatus(ar.status) && targetTid) {
+          nextActiveRuns[targetTid] = { runId: ar.id, status: ar.status };
+          const steps = Array.isArray(ar.steps)
+            ? ar.steps
+                .map((s, idx) => parseAgentStep(s, idx + 1))
+                .filter((x): x is AgentStepItem => Boolean(x))
+            : [];
+          const rawWaitTitles = ar.pending_titles ?? ar.waiting_titles ?? [];
+          const waitTitles = Array.isArray(rawWaitTitles) ? rawWaitTitles.map(String) : [];
+          const waitTaskIds = Array.isArray(ar.pending_task_ids)
+            ? ar.pending_task_ids.map(String)
+            : [];
+          streamingByThread[targetTid] = {
+            runId: ar.id,
+            thinking: typeof ar.partial_thinking === 'string' ? ar.partial_thinking : '',
+            text: typeof ar.partial_text === 'string' ? ar.partial_text : '',
+            steps,
+            startedAt: Date.now(),
+            waitingGeneration:
+              ar.status === 'waiting_generation'
+                ? {
+                    pendingTaskIds: waitTaskIds,
+                    titles: waitTitles,
+                  }
+                : null,
+          };
+        }
+      }
+
+      const activeRunsByThread = nextActiveRuns;
+
+      const messagesByThread: Record<string, ReceptionMessage[]> = {};
+      for (const [tid, list] of Object.entries(snapshot.messages_by_thread || {})) {
+        const hasLiveRunForThread = Boolean(nextActiveRuns[tid]);
+        messagesByThread[tid] = (list ?? []).map((m) => {
+          const meta = (m.metadata_json && typeof m.metadata_json === 'object'
+            ? m.metadata_json
+            : {}) as Record<string, unknown>;
+          const rawSelIds = Array.isArray(meta.selected_node_ids)
+            ? (meta.selected_node_ids as string[]).map(String).filter(Boolean)
+            : undefined;
+          const parsedAttachments = parseMessageAttachments(
+            Array.isArray(m.attachments) && m.attachments.length > 0
+              ? m.attachments
+              : meta.attachments,
+          );
+          const attachmentNodeIds = (parsedAttachments ?? [])
+            .map((a) => a.node_id)
+            .filter((x): x is string => Boolean(x));
+          const mergedSelIds =
+            rawSelIds && rawSelIds.length > 0
+              ? attachmentNodeIds.length > 0
+                ? Array.from(new Set([...rawSelIds, ...attachmentNodeIds]))
+                : rawSelIds
+              : attachmentNodeIds.length > 0
+                ? Array.from(new Set(attachmentNodeIds))
+                : undefined;
+          const rawAnns = Array.isArray(meta.annotations) ? meta.annotations.length : 0;
+          const errorCode =
+            typeof meta.error_code === 'string' && meta.error_code ? meta.error_code : undefined;
+          const isNonFatalStopCode =
+            errorCode === 'step_limit_reached' || errorCode === 'loop_breaker';
+          const isErr =
+            typeof meta.is_error === 'boolean'
+              ? meta.is_error
+              : Boolean(meta.error || (errorCode && !isNonFatalStopCode));
+          let thinkingSeconds: number | null | undefined;
+          if (
+            m.sender_role !== 'user' &&
+            m.sender_role !== 'system_stopped' &&
+            m.sender_role !== 'system_compacted' &&
+            !isErr
+          ) {
+            if ('thinking_seconds' in meta) {
+              thinkingSeconds =
+                meta.thinking_seconds === null
+                  ? null
+                  : typeof meta.thinking_seconds === 'number'
+                    ? meta.thinking_seconds
+                    : 1;
+            } else {
+              thinkingSeconds = 1;
+            }
+          }
+          const compactionMeta: CompactionMeta | undefined =
+            m.sender_role === 'system_compacted'
+              ? {
+                  beforeTokens:
+                    typeof meta.before_tokens === 'number'
+                      ? meta.before_tokens
+                      : typeof meta.beforeTokens === 'number'
+                        ? meta.beforeTokens
+                        : undefined,
+                  afterTokens:
+                    typeof meta.after_tokens === 'number'
+                      ? meta.after_tokens
+                      : typeof meta.afterTokens === 'number'
+                        ? meta.afterTokens
+                        : undefined,
+                  compactedCount:
+                    typeof meta.compacted_count === 'number'
+                      ? meta.compacted_count
+                      : typeof meta.compactedCount === 'number'
+                        ? meta.compactedCount
+                        : undefined,
+                  summary:
+                    typeof meta.summary === 'string' && meta.summary.trim()
+                      ? meta.summary.trim()
+                      : typeof meta.summary_preview === 'string' && meta.summary_preview.trim()
+                        ? meta.summary_preview.trim()
+                        : undefined,
+                }
+              : undefined;
+          const reasoning =
+            typeof meta.reasoning === 'string' && meta.reasoning ? meta.reasoning : undefined;
+          const rawSources = Array.isArray(meta.search_sources)
+            ? (meta.search_sources as ReceptionMessage['searchSources'])
+            : undefined;
+          const rawSteps = Array.isArray(meta.steps)
+            ? meta.steps
+                .map((s, idx) => parseAgentStep(s, idx + 1))
+                .filter((x): x is AgentStepItem => Boolean(x))
+            : undefined;
+          const changesetSummary = parseChangesetSummary(meta.changeset_summary);
+          const rawSuggestions = Array.isArray(meta.suggestions)
+            ? meta.suggestions.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : undefined;
+          const rawActions = Array.isArray(meta.client_actions)
+            ? dedupeClientActions(
+                meta.client_actions
+                  .map((a) => parseClientAction(a))
+                  .filter((x): x is AgentClientAction => Boolean(x)),
+              )
+            : undefined;
+          const costBreakdown =
+            meta.cost_breakdown && typeof meta.cost_breakdown === 'object'
+              ? parseCostBreakdown(meta.cost_breakdown)
+              : undefined;
+          const msgRunId =
+            typeof meta.run_id === 'string' && meta.run_id ? meta.run_id : undefined;
+          const isReverted =
+            Boolean(meta.reverted) || Boolean(msgRunId && revertedRunIds.has(msgRunId));
+          const isStreaming = hasLiveRunForThread && Boolean(meta.streaming);
+
+          return {
+            id: m.id,
+            role:
+              m.sender_role === 'user'
+                ? 'user'
+                : m.sender_role === 'system_stopped'
+                  ? 'system_stopped'
+                  : m.sender_role === 'system_compacted'
+                    ? 'system_compacted'
+                    : 'assistant',
+            content: m.content,
+            ...(isStreaming ? { streaming: true } : meta.streaming ? { streaming: false } : {}),
+            isError: isErr || undefined,
+            selectedNodeIds: mergedSelIds,
+            attachments: parsedAttachments,
+            annotationCount: rawAnns > 0 ? rawAnns : undefined,
+            thinkingSeconds,
+            reasoning,
+            searchSources: rawSources && rawSources.length > 0 ? rawSources : undefined,
+            runId: msgRunId,
+            steps: rawSteps && rawSteps.length > 0 ? rawSteps : undefined,
+            changesetSummary,
+            reverted: isReverted || undefined,
+            costCny: typeof meta.cost_cny === 'number' ? meta.cost_cny : undefined,
+            costBreakdown,
+            budgetCny:
+              typeof meta.budget_cny === 'number'
+                ? meta.budget_cny
+                : meta.budget_cny === null
+                  ? null
+                  : undefined,
+            hasUnpriced: Boolean(meta.has_unpriced) || undefined,
+            suggestions: rawSuggestions && rawSuggestions.length > 0 ? rawSuggestions : undefined,
+            clientActions: rawActions && rawActions.length > 0 ? rawActions : undefined,
+            ...(compactionMeta ? { compactionMeta } : {}),
+            errorCode,
+            createdAt: m.created_at,
+          };
+        });
+      }
+
+      const nodeRuntime: Record<string, NodeRuntimeInfo> = {};
+      if (initialNodeStatuses) {
+        for (const [nid, st] of Object.entries(initialNodeStatuses)) {
+          nodeRuntime[nid] = {
+            status: st,
+            progress: st === 'done' ? 100 : st === 'idle' || st === 'failed' ? 0 : 15,
+            lockedByAgent: st === 'generating' || st === 'planning' || st === 'queued',
+          };
+        }
+      }
+
+      const primaryActiveRun =
+        (snapshot.active_run && isLiveRunStatus(snapshot.active_run.status)
+          ? snapshot.active_run
+          : null) ??
+        activeRunsList.find((r) => isLiveRunStatus(r.status)) ??
+        null;
+      const effectiveRunId = primaryActiveRun?.id ?? null;
+      const effectiveRunStatus = primaryActiveRun?.status ?? snapshot.latest_run?.status ?? null;
+
+      let composerBanner: ComposerBanner | null = null;
+      const approvalRun = activeRunsList.find((r) => r.status === 'waiting_approval');
+      const waitGenRun = activeRunsList.find((r) => r.status === 'waiting_generation');
+      if (approvalRun) {
+        const waitingTasks = taskBoard.filter((t) => t.status === 'pending');
+        const rawTitles = approvalRun.pending_titles ?? approvalRun.waiting_titles;
+        const titles =
+          Array.isArray(rawTitles) && rawTitles.length > 0
+            ? rawTitles.map(String)
+            : waitingTasks.map((w) => w.title);
+        composerBanner = {
+          kind: 'waiting_approval',
+          runId: approvalRun.id,
+          titles,
+        };
+      } else if (waitGenRun) {
+        const rawTitles = waitGenRun.pending_titles ?? waitGenRun.waiting_titles;
+        const pendingTitles =
+          Array.isArray(rawTitles) && rawTitles.length > 0
+            ? rawTitles.map(String)
+            : taskBoard
+                .filter(
+                  (t) => t.status === 'running' || t.status === 'pending' || t.status === 'ready',
+                )
+                .map((t) => t.title);
+        composerBanner = {
+          kind: 'waiting_generation',
+          titles: pendingTitles,
+        };
+      }
+
+      const confirmById = new Map<string, AgentConfirmItem>();
+      if (Array.isArray(snapshot.pending_confirmations)) {
+        for (const rawConf of snapshot.pending_confirmations) {
+          const rid = rawConf?.run_id ? String(rawConf.run_id) : '';
+          const fallbackTid =
+            rawConf?.thread_id ?? (rid ? runIdToThreadId.get(rid) : null) ?? (fallbackThreadId || null);
+          const parsed = parseConfirmItem(rawConf, rid, fallbackTid);
+          if (parsed) {
+            confirmById.set(parsed.requestId, parsed);
+          }
+        }
+      }
+      for (const ar of activeRunsList) {
+        if (!Array.isArray(ar.pending_confirmations)) continue;
+        const arTid = ar.thread_id || runIdToThreadId.get(ar.id) || fallbackThreadId || null;
+        for (const rawConf of ar.pending_confirmations) {
+          const parsed = parseConfirmItem(rawConf, ar.id, arTid);
+          if (parsed && !confirmById.has(parsed.requestId)) {
+            confirmById.set(parsed.requestId, parsed);
+          }
+        }
+      }
+      const pendingConfirmations = Array.from(confirmById.values());
+
+      const threadContextUsage: Record<string, ThreadContextUsage> = {};
+      if (snapshot.thread_context_usage && typeof snapshot.thread_context_usage === 'object') {
+        for (const [tid, usage] of Object.entries(snapshot.thread_context_usage)) {
+          if (usage && typeof usage === 'object') {
+            const lastMeta = latestMetaByThread.get(tid);
+            const compactionFallback = latestCompactionByThread.get(tid);
+            const parsedUsage = parseThreadContextUsage(usage, undefined, lastMeta);
+            if (compactionFallback) {
+              if (!parsedUsage.compacted_count && compactionFallback.count > 0) {
+                parsedUsage.compacted_count = compactionFallback.count;
+              }
+              if (!parsedUsage.summary_preview && compactionFallback.summary) {
+                parsedUsage.summary_preview = compactionFallback.summary;
+              }
+            }
+            threadContextUsage[tid] = parsedUsage;
+          }
+        }
+      }
+
+      if (memoryBannerTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(memoryBannerTimer);
+        memoryBannerTimer = null;
+      }
+
+      return {
+        messagesByThread,
+        taskBoard,
+        nodeRuntime,
+        activeRunId: effectiveRunId,
+        activeRunStatus: effectiveRunStatus,
+        activeRunsByThread,
+        composerBanner,
+        memorySavedBanner: null,
+        floatingAgentCard: null,
+        waitingApprovalMinimized: false,
+        latestStreamId:
+          typeof snapshot.latest_stream_id === 'string' && snapshot.latest_stream_id
+            ? snapshot.latest_stream_id
+            : null,
+        streamingByThread,
+        pendingConfirmations,
+        runCostByRunId,
+        queuedSteers,
+        threadContextUsage,
+        flashingNodeIds: {},
+        agentCursor: null,
+        viewportSuggestion: null,
+        viewportFocusRequest: null,
+      };
+    }),
+
+  resetRuntime: () => {
+    if (memoryBannerTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(memoryBannerTimer);
+      memoryBannerTimer = null;
+    }
+    set({
+      nodeRuntime: {},
+      messagesByThread: {},
+      taskBoard: [],
+      activeRunId: null,
+      activeRunStatus: null,
+      activeRunsByThread: {},
+      composerBanner: null,
+      memorySavedBanner: null,
+      floatingAgentCard: null,
+      waitingApprovalMinimized: false,
+      lastSubmittedPrompt: null,
+      latestStreamId: null,
+      streamingByThread: {},
+      pendingConfirmations: [],
+      runCostByRunId: {},
+      queuedSteers: [],
+      threadContextUsage: {},
+      flashingNodeIds: {},
+      agentCursor: null,
+      viewportSuggestion: null,
+      viewportFocusRequest: null,
+      toastMessage: null,
+      pointAnchor: null,
+      spacePanning: false,
+      canvasInteractiveLocked: false,
+      collaborators: [],
+      followingUserId: null,
+      spotlightInvite: null,
+      composerDraft: '',
+      composerRefNodeIds: [],
+      refPickSession: null,
+      storyboardOpen: false,
+      storyboardInitialNodeIds: [],
+      commentsModalOpen: false,
+      commentsTargetNodeId: null,
+      audioStudioNodeId: null,
+      characterModalOpen: false,
+      characterModalDraftFromNodeId: null,
+      saveTemplateModalNodeIds: null,
+      saveTemplateDefaultName: '',
+      localEditingNodeId: null,
+      pendingComposerInsertText: null,
+    });
+  },
+
+  resetRuntimeSession: () => {
+    terminatedRunIds.clear();
+    get().resetRuntime();
+    set({
+      providerStatus: {
+        loaded: false,
+        deepseekEnabled: true,
+        arkEnabled: false,
+        speechEnabled: false,
+      },
+      pendingByokAction: null,
+      canvasToolMode: 'select',
+      fullscreenNodeId: null,
+      fullscreenStartEdit: false,
+      assetDrawerOpen: false,
+      settingsModalOpen: false,
+      shareModalOpen: false,
+      shortcutsModalOpen: false,
+      searchModalOpen: false,
+      imageStudioNodeId: null,
+      videoStudioNodeId: null,
+      audioStudioNodeId: null,
+      commentsModalOpen: false,
+      commentsTargetNodeId: null,
+      storyboardOpen: false,
+      storyboardInitialNodeIds: [],
+      characterModalOpen: false,
+      characterModalDraftFromNodeId: null,
+      saveTemplateModalNodeIds: null,
+      saveTemplateDefaultName: '',
+      localEditingNodeId: null,
+      pendingComposerInsertText: null,
+      highlightedNodeId: null,
+    });
+  },
+}));

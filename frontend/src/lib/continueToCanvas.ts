@@ -1,0 +1,213 @@
+import { triggerReceptionRun, uploadAssetApi } from '@/lib/api';
+import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import {
+  type AgentModelSpec,
+  type DeepSeekThinkingEffort,
+  usePreferencesStore,
+} from '@/store/usePreferencesStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { NodeModality } from '@/types/canvas';
+
+interface PromptContinuationPayload {
+  prompt: string;
+  attachedName?: string | null;
+  uploadedFiles?: File[];
+  modelId?: string;
+  modelLabel?: string;
+  thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
+  webSearch?: boolean;
+}
+
+function inferModalityFromFile(file: File): NodeModality {
+  const mime = (file.type || '').toLowerCase();
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('audio/')) return 'audio';
+  return 'image';
+}
+
+/**
+ * Create a clean Canvas (without fake duplicate nodes), enter the Agent Canvas Workspace,
+ * and dispatch the prompt to the Reception Desk orchestrator over SSE.
+ */
+export async function continuePromptIntoCanvas(payload: PromptContinuationPayload): Promise<void> {
+  const { createAndOpenCanvas } = useCanvasStore.getState();
+  const {
+    appendThreadMessage,
+    setComposerBanner,
+    startThreadStreaming,
+    setLastSubmittedPrompt,
+    setNodeRuntime,
+  } = useRuntimeStore.getState();
+
+  const trimmed = payload.prompt.trim();
+  const firstFileName = payload.uploadedFiles?.[0]?.name || payload.attachedName || null;
+  const finalPrompt =
+    trimmed ||
+    (firstFileName
+      ? `基于参考素材「${firstFileName}」进行智能画布拆解与多模态生成`
+      : '');
+
+  const created = await createAndOpenCanvas({
+    title: '未命名画布',
+    spaceType: 'personal',
+    folderId: null,
+    seedStarterNode: false,
+  });
+
+  // Upload any pasted/dropped files onto the newly created canvas and bind them as selected refs
+  const uploadedNodeIds: string[] = [];
+  let lastUploadError = '';
+  if (payload.uploadedFiles && payload.uploadedFiles.length > 0) {
+    for (let i = 0; i < payload.uploadedFiles.length; i += 1) {
+      const file = payload.uploadedFiles[i];
+      try {
+        const asset = await uploadAssetApi(file, { spaceType: created.space_type });
+        const modality = inferModalityFromFile(file);
+        const curNodes = useCanvasStore.getState().nodes;
+        const pos = findNonOverlappingPosition({ x: 220, y: 180 }, curNodes, i);
+        const cleanTitle = file.name.replace(/\.[^.]+$/, '') || '参考素材';
+        const newId = useCanvasStore.getState().addNode(modality, pos, {
+          title: cleanTitle,
+          executionMode: 'manual',
+          params: { is_uploaded: true },
+          output: {
+            url: asset.url,
+            thumbnail_url: asset.thumbnail_url || asset.url,
+            mime_type: file.type,
+            active_version: 1,
+            versions: [
+              {
+                version: 1,
+                prompt: cleanTitle,
+                created_at: new Date().toISOString(),
+                url: asset.url,
+                thumbnail_url: asset.thumbnail_url || asset.url,
+                mime_type: file.type,
+              },
+            ],
+          },
+        });
+        if (newId) {
+          setNodeRuntime(newId, { status: 'done', progress: 100 });
+          uploadedNodeIds.push(newId);
+        }
+      } catch (err) {
+        lastUploadError = err instanceof Error ? err.message : '参考素材上传失败，请重新上传后再试';
+      }
+    }
+  }
+
+  // Preserve the user's explicit Home composer choice for this newly started conversation
+  const prefs = usePreferencesStore.getState();
+  if (
+    payload.modelId === 'deepseek:deepseek-flash' ||
+    payload.modelId === 'deepseek:deepseek-v4-pro'
+  ) {
+    prefs.setAgentModel(payload.modelId as AgentModelSpec);
+  }
+  if (
+    payload.thinkingEffort === 'auto' ||
+    payload.thinkingEffort === 'none' ||
+    payload.thinkingEffort === 'low' ||
+    payload.thinkingEffort === 'high' ||
+    payload.thinkingEffort === 'max'
+  ) {
+    prefs.setAgentThinkingEffort(payload.thinkingEffort);
+  }
+  if (typeof payload.webSearch === 'boolean') {
+    prefs.setAgentWebSearch(payload.webSearch);
+  }
+
+  if (payload.uploadedFiles?.length && uploadedNodeIds.length === 0 && !trimmed) {
+    const warnMsg = lastUploadError || '参考素材上传失败，请重新上传后再试';
+    useRuntimeStore.getState().showToast(warnMsg, 'warning');
+    setComposerBanner({
+      kind: 'error',
+      text: warnMsg,
+    });
+    return;
+  }
+
+  if (finalPrompt) {
+    if (typeof window !== 'undefined') {
+      const dockPref = window.localStorage.getItem('lumen_agent_dock_pref');
+      if (dockPref === 'open' || (dockPref !== 'closed' && window.innerWidth >= 1280)) {
+        useCanvasStore.getState().setReceptionOpen(true, { persist: false });
+      }
+    }
+    const receptionThreadId = created.threads[0]?.id ?? '';
+    const tempMsgId = `msg_user_${Date.now()}`;
+    if (receptionThreadId) {
+      appendThreadMessage(receptionThreadId, {
+        id: tempMsgId,
+        role: 'user',
+        content: finalPrompt,
+        selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
+        createdAt: new Date().toISOString(),
+      });
+      startThreadStreaming(receptionThreadId, 'pending');
+    }
+
+    setLastSubmittedPrompt({
+      text: finalPrompt,
+      selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
+    });
+
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: payload.modelLabel
+        ? `Agent (${payload.modelLabel}) 已接收需求，正在规划画布任务...`
+        : 'Agent 已接收需求，正在规划画布任务...',
+    });
+
+    try {
+      if (uploadedNodeIds.length > 0) {
+        await flushPendingNodeMutations(uploadedNodeIds);
+      }
+      const res = await triggerReceptionRun(created.id, finalPrompt, {
+        model: payload.modelId,
+        thinkingEffort: payload.thinkingEffort,
+        webSearch: payload.webSearch,
+        selectedNodeIds: uploadedNodeIds,
+        attachments:
+          payload.attachedName && uploadedNodeIds.length === 0
+            ? [{ name: payload.attachedName }]
+            : [],
+      });
+      const targetTid = res.thread_id || receptionThreadId;
+      if (res.thread_title && targetTid) {
+        useCanvasStore.getState().updateThreadTitle(targetTid, res.thread_title);
+      }
+      if (res.message_id && targetTid) {
+        useRuntimeStore.getState().reconcileUserMessageId(targetTid, tempMsgId, res.message_id);
+      }
+      if (res.status !== 'queued') {
+        if (targetTid && res.run_id) {
+          startThreadStreaming(targetTid, res.run_id);
+        }
+        useRuntimeStore
+          .getState()
+          .setActiveRun(res.run_id, res.status, targetTid || undefined);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
+      if (receptionThreadId) {
+        useRuntimeStore.getState().clearThreadStreaming(receptionThreadId);
+      }
+      setComposerBanner({
+        kind: 'error',
+        text: errMsg,
+      });
+      if (receptionThreadId) {
+        appendThreadMessage(receptionThreadId, {
+          id: `msg_init_err_${Date.now()}`,
+          role: 'assistant',
+          isError: true,
+          content: errMsg,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+  }
+}

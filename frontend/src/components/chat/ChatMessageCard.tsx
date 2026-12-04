@@ -1,0 +1,839 @@
+import { memo, useState } from 'react';
+import {
+  AlertCircle,
+  Archive,
+  ArrowRight,
+  Brain,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Coins,
+  Copy,
+  ExternalLink,
+  FileText,
+  Globe,
+  Layers,
+  Loader2,
+  MoreHorizontal,
+  RotateCcw,
+  Settings,
+  SmilePlus,
+  SquareDashedMousePointer,
+  Undo2,
+} from 'lucide-react';
+import {
+  buildChangesetSummaryParts,
+  formatCostCny,
+  formatHm,
+  MODALITY_DOT_COLORS,
+  MODALITY_ICONS,
+  QUICK_REACTIONS,
+  stripAnnotationBreakdown,
+} from '@/components/chat/chatHelpers';
+import { cleanCompactedSummaryText } from '@/components/chat/ContextMeter';
+import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCard';
+import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
+import { DeliverablesShowcaseCard } from '@/components/chat/DeliverablesShowcaseCard';
+import { ClientActionButtons } from '@/components/chat/TaskProgressPanel';
+import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
+import { LumenLogo } from '@/components/common/LumenLogo';
+import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import { LAYERS } from '@/lib/layers';
+import type { SettingsSection } from '@/store/useRuntimeStore';
+import type { AgentClientAction, LumenNode, ReceptionMessage } from '@/types/canvas';
+
+export interface ChatMessageCardProps {
+  message: ReceptionMessage;
+  prevMessage: ReceptionMessage | null;
+  nextMessage?: ReceptionMessage | null;
+  isLastMessage: boolean;
+  showLiveStreamCard: boolean;
+  readOnly?: boolean;
+  nodesById: Map<string, LumenNode>;
+  nodesByTitle: Map<string, LumenNode>;
+  copiedId: string | null;
+  summaryOpen: boolean;
+  reactions: string[];
+  reactionPickerOpen: boolean;
+  moreMenuOpen: boolean;
+  isRunBusy: boolean;
+  activeRunId: string | null;
+  revertingRunId: string | null;
+  downloadingActionKey: string | null;
+  onToggleSummary: (msgId: string) => void;
+  onFocusNode: (nodeId: string) => void;
+  onPreviewNode: (nodeId: string) => void;
+  onCopyText: (id: string, textToCopy: string) => void;
+  onToggleReaction: (msgId: string, emoji: string) => void;
+  onToggleReactionPicker: (msgId: string) => void;
+  onToggleMoreMenu: (msgId: string) => void;
+  onCloseMoreMenu: () => void;
+  onSaveAsTextNode: (content: string) => void;
+  onSendPrompt: (text: string, explicitNodeIds?: string[]) => void;
+  onRevertRun: (runId: string) => void;
+  onOpenSettings: (section: SettingsSection) => void;
+  onClientAction: (act: AgentClientAction, key: string) => void;
+}
+
+export const ChatMessageCard = memo(function ChatMessageCard({
+  message: m,
+  prevMessage,
+  nextMessage,
+  isLastMessage,
+  showLiveStreamCard,
+  readOnly = false,
+  nodesById,
+  nodesByTitle,
+  copiedId,
+  summaryOpen,
+  reactions,
+  reactionPickerOpen,
+  moreMenuOpen,
+  isRunBusy,
+  activeRunId,
+  revertingRunId,
+  downloadingActionKey,
+  onToggleSummary,
+  onFocusNode,
+  onPreviewNode,
+  onCopyText,
+  onToggleReaction,
+  onToggleReactionPicker,
+  onToggleMoreMenu,
+  onCloseMoreMenu,
+  onSaveAsTextNode,
+  onSendPrompt,
+  onRevertRun,
+  onOpenSettings,
+  onClientAction,
+}: ChatMessageCardProps) {
+  const [compactionOpen, setCompactionOpen] = useState(false);
+
+  const showTimeSep =
+    !prevMessage ||
+    Math.abs(new Date(m.createdAt).getTime() - new Date(prevMessage.createdAt).getTime()) >
+      5 * 60 * 1000;
+  const hm = formatHm(m.createdAt);
+
+  if (m.role === 'system_stopped') {
+    return (
+      <div className="flex items-center gap-3 py-1 select-none">
+        <div className="h-px flex-1 bg-line" />
+        <span className="text-[12px] text-fg-faint">{m.content}</span>
+        <div className="h-px flex-1 bg-line" />
+      </div>
+    );
+  }
+
+  if (m.role === 'system_compacted') {
+    const rawSummary = m.compactionMeta?.summary ?? '';
+    const cleanedSummary = rawSummary ? cleanCompactedSummaryText(rawSummary) : '';
+    const hasSummary = cleanedSummary.length > 0;
+
+    return (
+      <div className="lumen-anim-msg py-1">
+        <div className="flex items-center gap-2.5">
+          <div className="h-px flex-1 bg-line" />
+          <button
+            type="button"
+            disabled={!hasSummary}
+            onClick={() => {
+              if (hasSummary) setCompactionOpen((v) => !v);
+            }}
+            className={`group/cmp inline-flex max-w-[90%] items-center gap-1.5 rounded-[6px] border border-line bg-control px-2.5 py-1 text-[12px] text-fg-muted transition-colors ${
+              hasSummary
+                ? 'hover:border-line-strong hover:text-fg cursor-pointer'
+                : 'cursor-default'
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+            <span className="truncate">{m.content}</span>
+            {hasSummary &&
+              (compactionOpen ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
+              ) : (
+                <ChevronRight
+                  className="h-3.5 w-3.5 shrink-0 opacity-70 transition-transform group-hover/cmp:translate-x-0.5"
+                  strokeWidth={1.75}
+                />
+              ))}
+          </button>
+          <div className="h-px flex-1 bg-line" />
+        </div>
+
+        {hasSummary && compactionOpen && (
+          <div className="mt-2 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
+            <div className="mb-1.5 flex items-center justify-between font-mono text-[11px] text-fg-faint tabular-nums">
+              <span>&lt;compacted-summary&gt;</span>
+              {m.compactionMeta?.compactedCount ? (
+                <span>第 {m.compactionMeta.compactedCount} 次归档</span>
+              ) : null}
+            </div>
+            <div className="max-h-60 overflow-y-auto pr-1 text-[12px] leading-relaxed whitespace-pre-wrap text-fg-muted">
+              <AssistantReplyBody
+                text={cleanedSummary}
+                nodesByTitle={nodesByTitle}
+                onFocusNode={onFocusNode}
+                compact
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (m.role === 'user') {
+    const { cleanText, inferredMarks } = stripAnnotationBreakdown(m);
+    const refNodes = (m.selectedNodeIds ?? [])
+      .map((nid) => nodesById.get(nid))
+      .filter((x): x is LumenNode => Boolean(x));
+    const renderedRefIds = new Set(refNodes.map((n) => n.id));
+    const fallbackAttachments = (m.attachments ?? []).filter(
+      (att) => !att.node_id || !renderedRefIds.has(att.node_id),
+    );
+
+    return (
+      <div className="lumen-anim-msg space-y-1.5">
+        {showTimeSep && hm && (
+          <div className="pb-1 text-center text-[12px] text-fg-faint select-none tabular-nums">
+            {hm}
+          </div>
+        )}
+
+        <div className="group/umsg flex flex-col items-end">
+          <div className="flex max-w-[86%] flex-col items-start gap-2 rounded-[12px] rounded-br-[4px] border border-line bg-control px-3 py-2 text-fg">
+            {(refNodes.length > 0 || fallbackAttachments.length > 0) && (
+              <div className="flex flex-wrap gap-1.5">
+                {refNodes.map((rn) => {
+                  if (rn.type === 'groupNode') {
+                    return (
+                      <button
+                        key={rn.id}
+                        type="button"
+                        title={`定位到分组：${rn.data.title}`}
+                        onClick={() => onFocusNode(rn.id)}
+                        className="flex h-14 w-14 flex-col items-center justify-center gap-1 overflow-hidden rounded-[8px] border border-line bg-panel px-1 text-[11px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                      >
+                        <Layers className="h-4 w-4 text-fg-muted" strokeWidth={1.75} />
+                        <span className="max-w-full truncate">{rn.data.title}</span>
+                      </button>
+                    );
+                  }
+                  const thumb = rn.data.output?.thumbnail_url || rn.data.output?.url || '';
+                  const RIcon = MODALITY_ICONS[rn.data.modality];
+                  const dotColor = MODALITY_DOT_COLORS[rn.data.modality];
+                  const hasImg =
+                    (rn.data.modality === 'image' || rn.data.modality === 'video') &&
+                    Boolean(thumb);
+                  return (
+                    <button
+                      key={rn.id}
+                      type="button"
+                      title={`定位到节点：${rn.data.title}`}
+                      onClick={() => onFocusNode(rn.id)}
+                      className="relative flex h-14 w-14 items-center justify-center overflow-hidden rounded-[8px] border border-line bg-panel transition-colors hover:border-line-strong cursor-pointer"
+                    >
+                      {hasImg ? (
+                        <MediaThumbPreview
+                          url={thumb}
+                          alt={rn.data.title}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <RIcon className="h-4 w-4 text-fg-muted" strokeWidth={1.75} />
+                      )}
+                      <span
+                        className="pointer-events-none absolute bottom-1 left-1 h-1.5 w-1.5 rounded-full ring-1 ring-black/25"
+                        style={{ backgroundColor: dotColor }}
+                      />
+                    </button>
+                  );
+                })}
+                {fallbackAttachments.map((att, aIdx) => {
+                  const thumb = att.thumbnail_url || att.url || '';
+                  const mime = (att.mime_type || '').toLowerCase();
+                  const isVisual =
+                    Boolean(thumb) &&
+                    (mime.startsWith('image/') ||
+                      mime.startsWith('video/') ||
+                      (!mime && Boolean(thumb)));
+                  const AttIcon = mime.startsWith('video/')
+                    ? MODALITY_ICONS.video
+                    : mime.startsWith('audio/')
+                      ? MODALITY_ICONS.audio
+                      : mime.startsWith('image/')
+                        ? MODALITY_ICONS.image
+                        : FileText;
+                  return (
+                    <div
+                      key={att.id || `${att.name ?? 'att'}_${aIdx}`}
+                      title={att.name || '已上传附件'}
+                      className="flex h-14 w-14 flex-col items-center justify-center gap-1 overflow-hidden rounded-[8px] border border-line bg-panel px-1 text-[11px] text-fg-muted"
+                    >
+                      {isVisual ? (
+                        <MediaThumbPreview
+                          url={thumb}
+                          alt={att.name || '附件'}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <>
+                          <AttIcon className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                          {att.name && (
+                            <span className="max-w-full truncate">{att.name}</span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="text-[13px] leading-relaxed whitespace-pre-wrap break-words text-fg">
+              {cleanText}
+            </div>
+
+            {inferredMarks > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-fg-muted tabular-nums">
+                <SquareDashedMousePointer className="h-3 w-3 text-accent" strokeWidth={1.75} />
+                <span>{inferredMarks} 处标记</span>
+              </span>
+            )}
+          </div>
+
+          <div className="mt-1 flex items-center pr-0.5 opacity-0 transition-opacity duration-150 group-hover/umsg:opacity-100">
+            <button
+              type="button"
+              onClick={() => onCopyText(m.id, cleanText)}
+              title="复制"
+              className="rounded-[6px] p-1 text-fg-faint hover:bg-control hover:text-fg cursor-pointer"
+            >
+              {copiedId === m.id ? (
+                <Check className="h-3.5 w-3.5 text-ok" strokeWidth={2} />
+              ) : (
+                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (m.isError) {
+    const errCode = (m.errorCode ?? '').toLowerCase();
+    const isBudgetErr = errCode === 'budget_exceeded' || m.content.includes('预算上限');
+    const isBalanceErr =
+      !isBudgetErr &&
+      (errCode === '402' ||
+        errCode === 'insufficient_balance' ||
+        errCode === 'deepseek_402' ||
+        m.content.includes('余额不足'));
+    const needsKeyConfig =
+      !isBalanceErr &&
+      !isBudgetErr &&
+      (errCode === '401' ||
+        errCode === 'invalid_api_key' ||
+        errCode === 'missing_api_key' ||
+        errCode === 'missing_ark_key' ||
+        errCode === 'missing_speech_key' ||
+        errCode === 'deepseek_401' ||
+        m.content.includes('模型服务配置') ||
+        m.content.includes('火山引擎配置') ||
+        m.content.includes('火山方舟') ||
+        m.content.includes('豆包语音') ||
+        m.content.includes('DeepSeek') ||
+        m.content.includes('API Key'));
+    const prevUserMsg = prevMessage?.role === 'user' ? prevMessage : null;
+    const displayErrText =
+      m.content ||
+      (isBudgetErr ? '已达到单次任务预算上限，任务已暂停。' : '任务执行异常，请重试。');
+
+    return (
+      <div className="lumen-anim-msg">
+        <div className="flex flex-col gap-2.5 rounded-[12px] border border-danger/25 bg-danger/8 px-3.5 py-3">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" strokeWidth={1.75} />
+            <span className="min-w-0 flex-1 text-[13px] leading-relaxed text-fg">
+              {displayErrText}
+            </span>
+          </div>
+          {!readOnly && (needsKeyConfig || isBalanceErr || isBudgetErr || prevUserMsg) && (
+            <div className="flex flex-wrap items-center gap-2 pl-6">
+              {isBalanceErr && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSettings('providers')}
+                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover cursor-pointer"
+                >
+                  <Coins className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>去充值 / 查看余额</span>
+                </button>
+              )}
+              {isBudgetErr && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSettings('preferences')}
+                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover cursor-pointer"
+                >
+                  <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>调整预算</span>
+                </button>
+              )}
+              {needsKeyConfig && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSettings('providers')}
+                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover cursor-pointer"
+                >
+                  <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>去设置</span>
+                </button>
+              )}
+              {prevUserMsg && (
+                <button
+                  type="button"
+                  onClick={() => onSendPrompt(prevUserMsg.content, prevUserMsg.selectedNodeIds)}
+                  className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-danger/30 bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-danger/50 hover:bg-hover cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                  <span>重试</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const stepCount = m.steps?.length ?? 0;
+  const changesetParts = buildChangesetSummaryParts(m.changesetSummary);
+  const hasChangeset = Boolean(m.changesetSummary && m.changesetSummary.total > 0);
+  const hasCost = typeof m.costCny === 'number' && m.costCny > 0;
+  const isCostWarning = Boolean(
+    hasCost &&
+      typeof m.budgetCny === 'number' &&
+      m.budgetCny > 0 &&
+      m.costCny! / m.budgetCny >= 0.8,
+  );
+  const hasFactualSummaryBar = stepCount > 0 || hasChangeset || hasCost;
+  const canRevert = Boolean(hasChangeset && m.runId);
+  const isRevertingThis = Boolean(m.runId && revertingRunId === m.runId);
+
+  const factualSegments: string[] = [];
+  if (stepCount > 0) factualSegments.push(`已完成 ${stepCount} 步`);
+  factualSegments.push(...changesetParts);
+
+  const showAgentHeader = !prevMessage || prevMessage.role !== 'assistant' || showTimeSep;
+
+  return (
+    <div className="lumen-anim-msg space-y-2">
+      {showTimeSep && hm && (
+        <div className="pb-1 text-center text-[12px] text-fg-faint select-none tabular-nums">
+          {hm}
+        </div>
+      )}
+
+      {showAgentHeader && (
+        <div className="flex items-center gap-2">
+          <LumenLogo size={14} />
+          <span className="text-[12px] font-medium text-fg-muted">Lumen Agent</span>
+        </div>
+      )}
+
+      {(hasFactualSummaryBar || m.thinkingSeconds !== null) && (
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onToggleSummary(m.id)}
+                className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] py-0.5 text-left text-[12px] text-fg-muted transition-colors hover:text-fg cursor-pointer tabular-nums"
+              >
+                {hasFactualSummaryBar ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
+                ) : (
+                  <Brain className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                )}
+                <span className="truncate">
+                  {hasFactualSummaryBar
+                    ? factualSegments.length > 0
+                      ? factualSegments.join(' · ')
+                      : `已思考 ${m.thinkingSeconds ?? 1}s`
+                    : `已思考 ${m.thinkingSeconds ?? 1}s`}
+                </span>
+                {hasCost && (
+                  <span
+                    title={
+                      m.hasUnpriced
+                        ? '部分未知模型费用未计入估算'
+                        : m.budgetCny
+                          ? `单次预算上限 ¥${formatCostCny(m.budgetCny)}`
+                          : '本次任务预估花费'
+                    }
+                    className={`shrink-0 font-mono text-[11px] tabular-nums ${
+                      isCostWarning
+                        ? 'rounded-[6px] bg-warn/12 px-1.5 py-0.5 font-medium text-warn'
+                        : 'text-fg-faint'
+                    }`}
+                  >
+                    · 约 ¥{formatCostCny(m.costCny!)}
+                    {m.hasUnpriced ? '*' : ''}
+                  </span>
+                )}
+                {summaryOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                )}
+              </button>
+
+              {!readOnly && isCostWarning && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSettings('preferences')}
+                  className="rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium text-warn hover:bg-warn/10 cursor-pointer"
+                >
+                  调整预算
+                </button>
+              )}
+            </div>
+
+            {canRevert &&
+              (m.reverted ? (
+                <span className="shrink-0 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-faint">
+                  已撤销
+                </span>
+              ) : !readOnly ? (
+                <button
+                  type="button"
+                  disabled={isRevertingThis}
+                  onClick={() => onRevertRun(m.runId!)}
+                  title={
+                    isRunBusy && activeRunId === m.runId
+                      ? '运行中无法撤销，请先停止'
+                      : '撤销本次任务对画布的所有更改'
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:opacity-50 cursor-pointer"
+                >
+                  {isRevertingThis ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Undo2 className="h-3 w-3" strokeWidth={1.75} />
+                  )}
+                  <span>撤销</span>
+                </button>
+              ) : null)}
+          </div>
+
+          <div
+            className={`grid transition-[grid-template-rows,opacity,margin] duration-180 ease-out ${
+              summaryOpen ? 'mt-2 grid-rows-[1fr] opacity-100' : 'mt-0 grid-rows-[0fr] opacity-0'
+            }`}
+          >
+            <div className="overflow-hidden">
+              <div className="space-y-2.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
+                {m.steps && m.steps.length > 0 && (
+                  <div className="space-y-1.5">
+                    {m.steps.map((st, sIdx) => (
+                      <div
+                        key={`${m.id}_st_${st.step}_${sIdx}`}
+                        className="flex items-start justify-between gap-2 text-[12px]"
+                      >
+                        <div className="flex min-w-0 items-start gap-2">
+                          {st.status === 'error' ? (
+                            <AlertCircle
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
+                              strokeWidth={1.75}
+                            />
+                          ) : (
+                            <Check
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
+                              strokeWidth={2}
+                            />
+                          )}
+                          <span className="min-w-0 leading-relaxed text-fg-muted">
+                            {st.summary}
+                          </span>
+                        </div>
+                        {st.nodeIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => onFocusNode(st.nodeIds[0])}
+                            className="shrink-0 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
+                          >
+                            定位
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {m.reasoning && (
+                  <div className="max-h-52 overflow-y-auto border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed whitespace-pre-wrap text-fg-muted">
+                    {m.reasoning}
+                  </div>
+                )}
+
+                {!m.reasoning && (!m.steps || m.steps.length === 0) && (
+                  <div className="border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed text-fg-muted">
+                    已结合当前画布上下文、选中节点与项目偏好完成分析。
+                  </div>
+                )}
+
+                {hasCost && m.costBreakdown && (
+                  <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2 font-mono text-[11px] text-fg-faint tabular-nums">
+                    <span>模型 ¥{formatCostCny(m.costBreakdown.llm)}</span>
+                    <span>·</span>
+                    <span>生成 ¥{formatCostCny(m.costBreakdown.generation)}</span>
+                    <span>·</span>
+                    <span>工具 ¥{formatCostCny(m.costBreakdown.tools)}</span>
+                    {m.hasUnpriced && (
+                      <span className="font-sans text-warn">（部分费用未计入）</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {m.content && (
+        <AssistantReplyBody
+          text={m.content}
+          nodesByTitle={nodesByTitle}
+          onFocusNode={onFocusNode}
+        />
+      )}
+
+      {m.searchSources && m.searchSources.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          <span className="inline-flex items-center gap-1 text-[11px] text-fg-faint tabular-nums">
+            <Globe className="h-3 w-3" strokeWidth={1.75} />
+            <span>已参考 {m.searchSources.length} 个网页：</span>
+          </span>
+          {m.searchSources.map((src, sIdx) => (
+            <a
+              key={`${src.url}_${sIdx}`}
+              href={src.url}
+              target="_blank"
+              rel="noreferrer"
+              title={src.snippet || src.title}
+              className="inline-flex max-w-[190px] items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg"
+            >
+              <span className="truncate">{src.title || src.site || '来源'}</span>
+              <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-65" strokeWidth={1.75} />
+            </a>
+          ))}
+        </div>
+      )}
+
+      {m.clientActions &&
+        m.clientActions.length > 0 &&
+        (() => {
+          const isRichAction = (act: string) =>
+            act === 'ask_specs' ||
+            act === 'present_deliverables' ||
+            act === 'compare_candidates';
+          const richActions = m.clientActions.filter((a) => isRichAction(a.action));
+          const hasSimpleActions = m.clientActions.some((a) => !isRichAction(a.action));
+          return (
+            <>
+              {richActions.map((act, rIdx) =>
+                act.action === 'ask_specs' ? (
+                  <CreativeSpecsCard
+                    key={`${m.id}_specs_${rIdx}`}
+                    action={act}
+                    isLastMessage={isLastMessage}
+                    isRunBusy={isRunBusy}
+                    readOnly={readOnly}
+                    nextMessageContent={
+                      nextMessage?.role === 'user' ? nextMessage.content : null
+                    }
+                    onSendPrompt={onSendPrompt}
+                  />
+                ) : act.action === 'compare_candidates' ? (
+                  <CandidateComparisonCard
+                    key={`${m.id}_cmp_${rIdx}`}
+                    action={act}
+                    nodesById={nodesById}
+                    isRunBusy={isRunBusy}
+                    readOnly={readOnly}
+                    nextMessageContent={
+                      nextMessage?.role === 'user' ? nextMessage.content : null
+                    }
+                    onFocusNode={onFocusNode}
+                    onPreviewNode={onPreviewNode}
+                    onSendPrompt={onSendPrompt}
+                  />
+                ) : (
+                  <DeliverablesShowcaseCard
+                    key={`${m.id}_deliv_${rIdx}`}
+                    action={act}
+                    nodesById={nodesById}
+                    onFocusNode={onFocusNode}
+                    onPreviewNode={onPreviewNode}
+                  />
+                ),
+              )}
+              {hasSimpleActions && (
+                <ClientActionButtons
+                  actions={m.clientActions ?? []}
+                  keyPrefix={m.id}
+                  downloadingActionKey={downloadingActionKey}
+                  onClientAction={onClientAction}
+                  readOnly={readOnly}
+                />
+              )}
+            </>
+          );
+        })()}
+
+      {!readOnly &&
+        !m.isError &&
+        (m.errorCode === 'step_limit_reached' || m.errorCode === 'loop_breaker') && (
+          <div className="pt-1">
+            <button
+              type="button"
+              disabled={isRunBusy}
+              onClick={() => onSendPrompt('继续推进剩余步骤')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-warn/30 bg-warn/10 px-3 text-[12px] font-medium text-warn transition-colors hover:border-warn/50 hover:bg-warn/15 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <span>继续推进剩余步骤</span>
+              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
+
+      {!readOnly &&
+        isLastMessage &&
+        !showLiveStreamCard &&
+        m.suggestions &&
+        m.suggestions.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {m.suggestions.map((opt, oIdx) => (
+              <button
+                key={`${m.id}_sug_${oIdx}`}
+                type="button"
+                onClick={() => onSendPrompt(opt)}
+                className="rounded-[6px] border border-line bg-control px-2.5 py-1 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+              >
+                {opt}
+              </button>
+            ))}
+          </div>
+        )}
+
+      {reactions.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 pt-0.5">
+          {reactions.map((em) => (
+            <button
+              key={em}
+              type="button"
+              onClick={() => onToggleReaction(m.id, em)}
+              className="inline-flex items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[12px] tabular-nums cursor-pointer hover:border-line-strong"
+            >
+              <span>{em}</span>
+              <span className="text-[11px] text-fg-muted">1</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="flex items-center gap-1 pt-0.5 text-fg-faint">
+        <div data-msg-react="true" className="relative">
+          <button
+            type="button"
+            onClick={() => onToggleReactionPicker(m.id)}
+            title="添加回应"
+            className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors hover:bg-control hover:text-fg cursor-pointer"
+          >
+            <SmilePlus className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
+
+          {reactionPickerOpen && (
+            <div
+              style={{ zIndex: LAYERS.INLINE_POPOVER }}
+              className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 flex items-center gap-1 rounded-[8px] border border-line-strong bg-elevated px-1.5 py-1 shadow-lm-md"
+            >
+              {QUICK_REACTIONS.map((em) => (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => onToggleReaction(m.id, em)}
+                  className="flex h-7 w-7 items-center justify-center rounded-[6px] text-[14px] transition-colors hover:bg-control cursor-pointer"
+                >
+                  {em}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onCopyText(m.id, m.content)}
+          title="复制内容"
+          className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors hover:bg-control hover:text-fg cursor-pointer"
+        >
+          {copiedId === m.id ? (
+            <Check className="h-3.5 w-3.5 text-ok" strokeWidth={2} />
+          ) : (
+            <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+          )}
+        </button>
+
+        {!readOnly && (
+          <div data-msg-more="true" className="relative">
+            <button
+              type="button"
+              onClick={() => onToggleMoreMenu(m.id)}
+              title="更多操作"
+              className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors hover:bg-control hover:text-fg cursor-pointer"
+            >
+              <MoreHorizontal className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+
+            {moreMenuOpen && (
+              <div
+                style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-44 rounded-[8px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-md"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCloseMoreMenu();
+                    onSaveAsTextNode(m.content);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left transition-colors hover:bg-control cursor-pointer"
+                >
+                  <FileText className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
+                  <span>存为画布文本节点</span>
+                </button>
+                {prevMessage?.role === 'user' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCloseMoreMenu();
+                      onSendPrompt(prevMessage.content, prevMessage.selectedNodeIds);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left transition-colors hover:bg-control cursor-pointer"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
+                    <span>重新生成回复</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});

@@ -1,0 +1,143 @@
+"""Dependency injection & per-run mutable state container for the Unified Canvas Agent."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.aliases import AliasRegistry
+from app.providers import ModelRegistry
+from app.storage import StorageProvider
+
+
+@dataclass
+class RunCostTracker:
+    budget_cny: float | None = None
+    llm_cny: float = 0.0
+    generation_cny: float = 0.0
+    tools_cny: float = 0.0
+    reserved_cny: float = 0.0
+    has_unpriced: bool = False
+
+    @property
+    def spent_cny(self) -> float:
+        return round(self.llm_cny + self.generation_cny + self.tools_cny, 6)
+
+    @property
+    def committed_cny(self) -> float:
+        return round(self.spent_cny + self.reserved_cny, 6)
+
+    @property
+    def remaining_cny(self) -> float | None:
+        if self.budget_cny is None:
+            return None
+        return round(max(0.0, self.budget_cny - self.committed_cny), 6)
+
+    def can_spend(self, amount_cny: float) -> bool:
+        if self.budget_cny is None:
+            return True
+        return (self.committed_cny + max(0.0, amount_cny)) <= (self.budget_cny + 1e-6)
+
+    def is_exhausted(self) -> bool:
+        if self.budget_cny is None:
+            return False
+        return self.committed_cny >= (self.budget_cny - 1e-6)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "spent_cny": round(self.spent_cny, 6),
+            "reserved_cny": round(self.reserved_cny, 6),
+            "budget_cny": self.budget_cny,
+            "breakdown": {
+                "llm": round(self.llm_cny, 6),
+                "generation": round(self.generation_cny, 6),
+                "tools": round(self.tools_cny, 6),
+            },
+            "has_unpriced": self.has_unpriced,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None, fallback_budget: float | None = None) -> RunCostTracker:
+        d = dict(data or {})
+        bd = dict(d.get("breakdown") or {})
+        budget = d.get("budget_cny") if "budget_cny" in d else fallback_budget
+        raw_llm = bd.get("llm") if bd.get("llm") is not None else d.get("llm_cny")
+        raw_gen = (
+            bd.get("generation") if bd.get("generation") is not None else d.get("generation_cny")
+        )
+        raw_tools = bd.get("tools") if bd.get("tools") is not None else d.get("tools_cny")
+        return cls(
+            budget_cny=float(budget) if budget is not None else None,
+            llm_cny=float(raw_llm or 0.0),
+            generation_cny=float(raw_gen or 0.0),
+            tools_cny=float(raw_tools or 0.0),
+            reserved_cny=float(d.get("reserved_cny") or 0.0),
+            has_unpriced=bool(d.get("has_unpriced", False)),
+        )
+
+
+@dataclass
+class AgentDeps:
+    canvas_id: str
+    db: AsyncSession
+    models: ModelRegistry
+    storage: StorageProvider
+
+    # Run identity & requester isolation
+    run_id: str = ""
+    thread_id: str | None = None
+    requester_user_id: str | None = None
+    client_id: str | None = None
+    agent_model: str = "deepseek-flash"
+    thinking_effort: str = "auto"
+    web_search_enabled: bool = False
+    generation_mode: str = "auto"  # manual | smart | auto
+    allow_sandbox: bool = False
+    learn_from_generations: bool = True
+    latest_user_text: str = ""
+    goal: str = ""
+
+    # Live context inputs
+    selected_node_ids: list[str] = field(default_factory=list)
+    point_anchor: dict[str, float] | None = None
+    spatial_annotations: list[dict[str, Any]] = field(default_factory=list)
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    viewport_rect: dict[str, float] | None = None
+    active_node_ids: set[str] = field(default_factory=set)
+
+    # Mutable state persisted across steps / suspend-resume
+    aliases: AliasRegistry = field(default_factory=AliasRegistry)
+    changeset: list[dict[str, Any]] = field(default_factory=list)
+    executed_tool_calls: dict[str, str] = field(default_factory=dict)  # tool_call_id -> result (idempotency)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    pending_confirmations: list[dict[str, Any]] = field(default_factory=list)
+    search_sources: list[dict[str, str]] = field(default_factory=list)
+    suggestions: list[str] = field(default_factory=list)
+    client_actions: list[dict[str, Any]] = field(default_factory=list)
+    cost: RunCostTracker = field(default_factory=RunCostTracker)
+
+    # Generation batch tracking inside this Run
+    dispatched_generation_batches: int = 0
+    active_generation_task_ids: list[str] = field(default_factory=list)
+    waiting_approval_task_ids: list[str] = field(default_factory=list)
+    node_retry_counts: dict[str, int] = field(default_factory=dict)
+
+    # Control signals set by tools and read by agent_runner after CallToolsNode
+    suspend_reason: str | None = None  # "waiting_generation" | "waiting_approval" | "budget_exhausted" | "cancelled"
+    step_counter: int = 0
+    active_tool_step_ids: dict[str, int] = field(default_factory=dict)
+    recent_op_signatures: list[str] = field(default_factory=list)
+    repeat_tool_key: str = ""
+    repeat_tool_count: int = 0
+    loop_breaker_triggered: bool = False
+
+    # Ensures parallel `generate` waits for `canvas_ops` in the same model turn to resolve `ref`
+    op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    canvas_ops_in_flight: int = 0
+    canvas_ops_idle_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def __post_init__(self) -> None:
+        self.canvas_ops_idle_event.set()

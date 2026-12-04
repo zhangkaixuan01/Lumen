@@ -1,0 +1,906 @@
+"""Asynchronous multimodal generation dispatch, suspend/await, and cancellation tools."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from pydantic_ai import RunContext, ToolReturn
+from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.agents.aliases import is_group_node
+from app.agents.canvas_ops import (
+    MODALITY_BADGES,
+    _as_str_list,
+    serialize_edge_for_sse,
+    serialize_node_for_sse,
+)
+from app.agents.deps import AgentDeps
+from app.agents.perception import perceive_media_nodes_for_agent
+from app.agents.prompt import MAX_NODE_AUTO_RETRIES
+from app.agents.tools.common import (
+    _check_loop_breaker,
+    _drain_steers_suffix,
+    _emit_cost,
+    _has_dag_cycle,
+    _safe_publish,
+    emit_step,
+    reset_loop_breaker,
+)
+from app.core.events import CanvasEvent
+from app.core.pricing import estimate_generation_cost_cny
+from app.core.redis import get_arq_pool
+from app.core.user_credentials import assert_registry_can_generate
+from app.models.base import generate_id
+from app.models.canvas import CanvasEdge, CanvasNode
+from app.models.task import TaskItem
+
+
+def _reset_cancelled_node_status(nd: CanvasNode) -> str:
+    out = dict(nd.output or {})
+    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+
+
+def _compute_bbox_pct_from_annotation(ann: dict[str, Any]) -> dict[str, int] | None:
+    raw_bbox = ann.get("mask_bbox_pct")
+    if isinstance(raw_bbox, dict) and ("x0" in raw_bbox or "x1" in raw_bbox):
+        x0 = max(0, min(100, round(float(raw_bbox.get("x0", 0) or 0))))
+        y0 = max(0, min(100, round(float(raw_bbox.get("y0", 0) or 0))))
+        x1 = max(x0, min(100, round(float(raw_bbox.get("x1", 100) or 100))))
+        y1 = max(y0, min(100, round(float(raw_bbox.get("y1", 100) or 100))))
+        return {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
+    reg = ann.get("region_norm")
+    if isinstance(reg, dict):
+        rx = float(reg.get("x", 0.0) or 0.0)
+        ry = float(reg.get("y", 0.0) or 0.0)
+        rw = float(reg.get("w", 0.0) or 0.0)
+        rh = float(reg.get("h", 0.0) or 0.0)
+        x0 = max(0, min(100, round(rx * 100.0)))
+        y0 = max(0, min(100, round(ry * 100.0)))
+        x1 = max(x0, min(100, round((rx + rw) * 100.0)))
+        y1 = max(y0, min(100, round((ry + rh) * 100.0)))
+        return {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
+    return None
+
+
+def _maybe_inherit_spatial_annotation_mask(
+    *,
+    nd: CanvasNode,
+    raw_item: dict[str, Any],
+    merged_params: dict[str, Any],
+    deps: AgentDeps,
+    upstream_by_target: dict[str, set[str]],
+) -> None:
+    """Auto-inject `mask_url` + `mask_bbox_pct` onto an `image` node from Circle-to-Agent `spatial_annotations`."""
+    if nd.node_type != "image" or not deps.spatial_annotations:
+        return
+    if merged_params.get("mask_url") or merged_params.get("mask_bbox_pct"):
+        return
+
+    candidate_ids: set[str] = {nd.id, *upstream_by_target.get(nd.id, set())}
+    for dep_tok in _as_str_list(raw_item.get("depends_on")):
+        dep_nid = deps.aliases.resolve(dep_tok)
+        if dep_nid:
+            candidate_ids.add(dep_nid)
+
+    for ann in reversed(deps.spatial_annotations):
+        if not isinstance(ann, dict) or not isinstance(ann.get("region_norm"), dict):
+            continue
+        ann_targets: set[str] = set()
+        for single_key in ("target_node_id", "node_id"):
+            raw_tid = str(ann.get(single_key) or "").strip()
+            if raw_tid:
+                ann_targets.add(deps.aliases.resolve(raw_tid) or raw_tid)
+        for multi_tid in list(ann.get("target_node_ids") or []):
+            s_tid = str(multi_tid or "").strip()
+            if s_tid:
+                ann_targets.add(deps.aliases.resolve(s_tid) or s_tid)
+        if not (ann_targets & candidate_ids):
+            continue
+
+        mask_u = str(ann.get("mask_url") or "").strip()
+        if mask_u:
+            merged_params["mask_url"] = mask_u
+        bbox_pct = _compute_bbox_pct_from_annotation(ann)
+        if bbox_pct is not None:
+            merged_params["mask_bbox_pct"] = bbox_pct
+        return
+
+
+async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> str:
+    """异步派发多模态模型生成（图像/修图、视频、音频/配音，或指定外部文本模型）。
+        每项格式：{target: 别名或ref, prompt?: 提示词(节点已填提示词且直接执行时可省略 prompt/model/params \
+原样沿用节点配置), model?: 模型名, params?: {...}, depends_on?: [前置目标别名或ref]}。
+        - 手动模式：只写入提示词与参数，不执行生成；
+        - 智能模式：本 Run 第 1 批直接执行，第 2 批及以后挂起等待用户审批；
+        - 自动模式：校验密钥与预算后立即异步执行。
+        """
+    import app.agents.canvas_agent as _ca
+
+    deps = ctx.deps
+    tc_id = getattr(ctx, "tool_call_id", None)
+    # Yield one tick so any parallel `canvas_ops` in the same model turn registers first!
+    await asyncio.sleep(0)
+    if deps.canvas_ops_in_flight > 0:
+        await deps.canvas_ops_idle_event.wait()
+    async with deps.op_lock:
+        if tc_id and tc_id in deps.executed_tool_calls:
+            return f"TOOL_ALREADY_EXECUTED: {deps.executed_tool_calls[tc_id]}（幂等重放，请勿重复调用）"
+        breaker = _check_loop_breaker(deps, "generate", items)
+        if breaker:
+            return breaker
+
+        db = deps.db
+        resolved_items: list[tuple[dict[str, Any], CanvasNode]] = []
+        seen_target_ids: set[str] = set()
+        errors: list[str] = []
+
+        for raw in (items or [])[:12]:
+            if not isinstance(raw, dict):
+                continue
+            tok = str(raw.get("target") or "").strip()
+            nid = deps.aliases.resolve(tok)
+            nd = (
+                await db.scalar(
+                    select(CanvasNode)
+                    .where(CanvasNode.id == nid, CanvasNode.canvas_id == deps.canvas_id)
+                    .execution_options(populate_existing=True)
+                )
+                if nid
+                else None
+            )
+            if nd is None or is_group_node(nd):
+                errors.append(f"目标 {tok} 不存在")
+                continue
+            if nd.id in seen_target_ids:
+                errors.append(f"节点「{nd.title}」在同一批次中重复指定，已去重跳过")
+                continue
+            if dict(nd.config or {}).get("locked"):
+                errors.append(f"节点「{nd.title}」已锁定，不可生成")
+                continue
+            if nd.id in deps.active_node_ids:
+                errors.append(f"节点「{nd.title}」正由用户编辑中，暂不可生成")
+                continue
+            if nd.status in ("generating", "queued") or await _ca.is_node_locked(nd.id):
+                errors.append(f"节点「{nd.title}」已在生成队列中")
+                continue
+            if deps.node_retry_counts.get(nd.id, 0) >= MAX_NODE_AUTO_RETRIES:
+                errors.append(
+                    f"节点「{nd.title}」在本轮已失败 {MAX_NODE_AUTO_RETRIES} 次，"
+                    "达到单节点自动重试上限，禁止重复重试"
+                )
+                continue
+            seen_target_ids.add(nd.id)
+            resolved_items.append((raw, nd))
+
+        if not resolved_items:
+            return "无法派发生成：" + "；".join(errors or ["参数列表为空"])
+
+        upstream_by_target: dict[str, set[str]] = {}
+        if deps.spatial_annotations:
+            cvs_edges_for_mask = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id)
+                    )
+                ).all()
+            )
+            for ce in cvs_edges_for_mask:
+                upstream_by_target.setdefault(ce.target_node_id, set()).add(ce.source_node_id)
+
+        if deps.generation_mode == "manual":
+            updated_nodes: list[CanvasNode] = []
+            for raw, nd in resolved_items:
+                cfg = dict(nd.config or {})
+                if raw.get("prompt"):
+                    cfg["prompt"] = str(raw["prompt"])
+                if raw.get("model"):
+                    cfg["model"] = str(raw["model"])
+                merged_manual_p = {
+                    **dict(cfg.get("params") or {}),
+                    **(dict(raw["params"]) if isinstance(raw.get("params"), dict) else {}),
+                }
+                _maybe_inherit_spatial_annotation_mask(
+                    nd=nd,
+                    raw_item=raw,
+                    merged_params=merged_manual_p,
+                    deps=deps,
+                    upstream_by_target=upstream_by_target,
+                )
+                cfg["params"] = merged_manual_p
+                nd.config = cfg
+                nd.status = _reset_cancelled_node_status(nd)
+                nd.execution_mode = "manual"
+                flag_modified(nd, "config")
+                updated_nodes.append(nd)
+            await db.commit()
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="canvas.patch",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data={
+                        "actor": "agent",
+                        "run_id": deps.run_id,
+                        "nodes": [serialize_node_for_sse(n) for n in updated_nodes],
+                        "edges": [],
+                    },
+                ),
+            )
+            await emit_step(
+                deps,
+                tool="generate",
+                summary=f"手动模式：已为 {len(updated_nodes)} 个节点写好提示词",
+                node_ids=[n.id for n in updated_nodes],
+                tool_call_id=tc_id,
+            )
+            manual_out = (
+                f"当前为「手动」模式：已为 {len(updated_nodes)} 个节点写入提示词与参数，"
+                "请提示用户点击节点上的「生成」按钮开始。"
+            )
+            if tc_id:
+                deps.executed_tool_calls[tc_id] = manual_out
+            if deps.run_id:
+                from app.orchestration.lease import _persist_run_state
+
+                await _persist_run_state(deps.run_id, deps)
+            return manual_out
+
+        if not deps.allow_sandbox:
+            missing_msgs: list[str] = []
+            for raw, nd in resolved_items:
+                eff_m = str(raw.get("model") or (nd.config or {}).get("model") or "") or None
+                try:
+                    assert_registry_can_generate(
+                        deps.models, modality=nd.node_type, requires_agent=False, model_spec=eff_m
+                    )
+                except RuntimeError as exc:
+                    if str(exc) not in missing_msgs:
+                        missing_msgs.append(str(exc))
+            if missing_msgs:
+                await emit_step(
+                    deps,
+                    tool="generate",
+                    summary="缺少对应模态 API Key，已保留节点与提示词",
+                    node_ids=[nd.id for _, nd in resolved_items],
+                    status="error",
+                    tool_call_id=tc_id,
+                )
+                if not any(a.get("action") == "open_settings" for a in deps.client_actions):
+                    deps.client_actions.append(
+                        {
+                            "action": "open_settings",
+                            "node_ids": [],
+                            "label": "去个人设置配置 API Key",
+                        }
+                    )
+                    await _safe_publish(
+                        deps.canvas_id,
+                        CanvasEvent(
+                            type="agent.client_action",
+                            canvas_id=deps.canvas_id,
+                            run_id=deps.run_id or None,
+                            thread_id=deps.thread_id,
+                            data={
+                                "run_id": deps.run_id,
+                                "action": "open_settings",
+                                "label": "去个人设置配置 API Key",
+                            },
+                        ),
+                    )
+                return (
+                    "无法派发生成（缺少密钥）："
+                    + "；".join(missing_msgs)
+                    + "。画布节点与提示词均已保留，请提示用户前往个人设置配置对应 Key 后点击节点生成。"
+                )
+
+        # Pre-validate depends_on targets & merge node params BEFORE estimating cost!
+        existing_active_by_node: dict[str, str] = {}
+        completed_nodes_in_run: set[str] = set()
+        if deps.active_generation_task_ids:
+            act_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(TaskItem.id.in_(deps.active_generation_task_ids))
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            for ar in act_rows:
+                if ar.target_node_id:
+                    if ar.status in ("pending", "ready", "running"):
+                        existing_active_by_node[ar.target_node_id] = ar.id
+                    elif ar.status == "completed":
+                        completed_nodes_in_run.add(ar.target_node_id)
+
+        batch_node_ids = {nd.id for _, nd in resolved_items}
+        for raw, nd in resolved_items:
+            for dep_tok in _as_str_list(raw.get("depends_on")):
+                dep_nid = deps.aliases.resolve(dep_tok)
+                if not dep_nid:
+                    return (
+                        f"无法派发生成：节点「{nd.title}」的 depends_on 引用 `{dep_tok}` "
+                        "无法解析，请检查别名或 ref。"
+                    )
+                if (
+                    dep_nid not in batch_node_ids
+                    and dep_nid not in existing_active_by_node
+                    and dep_nid not in completed_nodes_in_run
+                ):
+                    dep_nd = await db.get(CanvasNode, dep_nid)
+                    if dep_nd is None or dep_nd.status != "done":
+                        return (
+                            f"无法派发生成：节点「{nd.title}」依赖的前置节点 `{dep_tok}` "
+                            "尚未生成且不在本批任务中。"
+                        )
+
+        batch_est = 0.0
+        per_item_est: list[float] = []
+        merged_params_list: list[dict[str, Any]] = []
+        for raw, nd in resolved_items:
+            cfg = dict(nd.config or {})
+            raw_p = raw.get("params")
+            merged_p = {
+                **dict(cfg.get("params") or {}),
+                **(dict(raw_p) if isinstance(raw_p, dict) else {}),
+            }
+            _maybe_inherit_spatial_annotation_mask(
+                nd=nd,
+                raw_item=raw,
+                merged_params=merged_p,
+                deps=deps,
+                upstream_by_target=upstream_by_target,
+            )
+            merged_params_list.append(merged_p)
+            model_cand = str(raw.get("model") or cfg.get("model") or "") or None
+            est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, merged_p)
+            if unpriced:
+                deps.cost.has_unpriced = True
+            per_item_est.append(est)
+            batch_est += est
+
+        if not deps.cost.can_spend(batch_est):
+            rem = deps.cost.remaining_cny or 0.0
+            return (
+                f"预算不足，已拒绝派发本批生成（本批预估约 ¥{batch_est:.2f}，当前剩余预算约 ¥{rem:.2f}，"
+                f"单次上限 ¥{deps.cost.budget_cny:.2f}）。请告知用户可调高预算上限或缩减生成数量。"
+            )
+
+        needs_approval = deps.generation_mode == "smart" and deps.dispatched_generation_batches >= 1
+
+        node_to_task: dict[str, TaskItem] = {}
+        created_tasks: list[TaskItem] = []
+        updated_nodes_sse: list[CanvasNode] = []
+        auto_created_edges: list[CanvasEdge] = []
+        new_gen_changesets: list[dict[str, Any]] = []
+
+        try:
+            existing_edges_all = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id)
+                    )
+                ).all()
+            )
+            edge_pairs: set[tuple[str, str]] = {
+                (e.source_node_id, e.target_node_id) for e in existing_edges_all
+            }
+
+            for (raw, nd), est, params_val in zip(
+                resolved_items, per_item_est, merged_params_list, strict=False
+            ):
+                cfg = dict(nd.config or {})
+                raw_prompt = str(raw.get("prompt") or "").strip()
+                existing_prompt = str(cfg.get("prompt") or "").strip()
+                # Preserve the node's full existing prompt when `prompt` is omitted OR when the Agent
+                # accidentally echoes a truncated blackboard preview (`...` / `…` prefix of `existing_prompt`)
+                if not raw_prompt:
+                    prompt_val = existing_prompt or str(nd.title or "").strip()
+                elif (
+                    existing_prompt
+                    and len(existing_prompt) > len(raw_prompt)
+                    and raw_prompt.endswith(("...", "…"))
+                    and existing_prompt.replace("\n", " ").startswith(
+                        raw_prompt.rstrip(".…").strip()
+                    )
+                ):
+                    prompt_val = existing_prompt
+                else:
+                    prompt_val = raw_prompt
+                model_val = str(raw.get("model") or cfg.get("model") or "") or None
+                cfg["prompt"] = prompt_val
+                cfg["params"] = params_val
+                if model_val:
+                    cfg["model"] = model_val
+                badge = MODALITY_BADGES.get(nd.node_type, MODALITY_BADGES["image"])
+                cfg.setdefault("agent_name", badge["name"])
+                cfg.setdefault("agent_color", badge["color"])
+                cfg.setdefault("agent_role", badge["role_label"])
+                nd.config = cfg
+                nd.status = "needs_review" if needs_approval else "queued"
+                nd.execution_mode = "agent"
+                flag_modified(nd, "config")
+                updated_nodes_sse.append(nd)
+
+                has_vers = bool(
+                    (nd.output or {}).get("versions")
+                    or (nd.output or {}).get("url")
+                    or str((nd.output or {}).get("text") or "").strip()
+                )
+                task = TaskItem(
+                    id=generate_id("tsk"),
+                    run_id=deps.run_id,
+                    canvas_id=deps.canvas_id,
+                    target_node_id=nd.id,
+                    title=nd.title or nd.node_type,
+                    instruction=prompt_val,
+                    assigned_agent=f"{nd.node_type}_agent",
+                    depends_on=[],
+                    status="pending",
+                    progress=0,
+                    result_payload={
+                        "agent_name": badge["name"],
+                        "agent_color": badge["color"],
+                        "agent_role": badge["role_label"],
+                        "model_spec": model_val,
+                        "params": params_val,
+                        "estimated_cny": est,
+                        "requester_user_id": deps.requester_user_id,
+                        "allow_sandbox": deps.allow_sandbox,
+                        "awaiting_approval": needs_approval,
+                    },
+                )
+                db.add(task)
+                await db.flush()
+                node_to_task[nd.id] = task
+                created_tasks.append(task)
+                new_gen_changesets.append(
+                    {
+                        "kind": "generate",
+                        "task_id": task.id,
+                        "node_id": nd.id,
+                        "title": nd.title,
+                        "before_version": int(nd.version or 0) if has_vers else 0,
+                        "before_status": "done" if has_vers else "idle",
+                    }
+                )
+
+            for (raw, nd), task in zip(resolved_items, created_tasks, strict=False):
+                dep_ids: list[str] = []
+                # 1) Explicit `depends_on` -> also auto-connect missing `CanvasEdge`!
+                for dep_tok in _as_str_list(raw.get("depends_on")):
+                    dep_nid = deps.aliases.resolve(dep_tok)
+                    if not dep_nid:
+                        continue
+                    if dep_nid == nd.id:
+                        await db.rollback()
+                        return f"无法派发生成：节点「{nd.title}」禁止依赖自身。"
+                    if dep_nid in node_to_task:
+                        dep_ids.append(node_to_task[dep_nid].id)
+                    elif dep_nid in existing_active_by_node:
+                        dep_ids.append(existing_active_by_node[dep_nid])
+                    if (dep_nid, nd.id) not in edge_pairs:
+                        dep_node_obj = await db.get(CanvasNode, dep_nid)
+                        if (
+                            dep_node_obj is not None
+                            and dep_node_obj.canvas_id == deps.canvas_id
+                            and not is_group_node(dep_node_obj)
+                        ):
+                            auto_ed = CanvasEdge(
+                                id=generate_id("edg"),
+                                canvas_id=deps.canvas_id,
+                                source_node_id=dep_nid,
+                                target_node_id=nd.id,
+                            )
+                            db.add(auto_ed)
+                            await db.flush()
+                            edge_pairs.add((dep_nid, nd.id))
+                            auto_created_edges.append(auto_ed)
+                            new_gen_changesets.append({"kind": "create_edge", "edge_id": auto_ed.id})
+
+                # 2) Implicit `CanvasEdge` -> auto-populate `depends_on`!
+                for src_nid, tgt_nid in list(edge_pairs):
+                    if tgt_nid != nd.id or src_nid == nd.id:
+                        continue
+                    if src_nid in node_to_task:
+                        cand_tid = node_to_task[src_nid].id
+                        if cand_tid not in dep_ids:
+                            dep_ids.append(cand_tid)
+                    elif src_nid in existing_active_by_node:
+                        cand_tid = existing_active_by_node[src_nid]
+                        if cand_tid not in dep_ids:
+                            dep_ids.append(cand_tid)
+
+                if dep_ids:
+                    task.depends_on = list(dict.fromkeys(dep_ids))
+                    flag_modified(task, "depends_on")
+
+            if _has_dag_cycle(created_tasks):
+                await db.rollback()
+                return "无法派发生成：检测到 depends_on 循环依赖，请调整节点间的先后依赖关系。"
+
+            # Re-check cross-batch dependencies right before commit!
+            if existing_active_by_node:
+                fresh_act = list(
+                    (
+                        await db.scalars(
+                            select(TaskItem)
+                            .where(TaskItem.id.in_(list(existing_active_by_node.values())))
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                done_act_ids = {fa.id for fa in fresh_act if fa.status == "completed"}
+                if done_act_ids:
+                    for task in created_tasks:
+                        if task.depends_on:
+                            task.depends_on = [d for d in task.depends_on if d not in done_act_ids]
+                            flag_modified(task, "depends_on")
+
+            root_tasks = [t for t in created_tasks if not t.depends_on]
+            if not needs_approval:
+                for rt in root_tasks:
+                    rt.status = "ready"
+                deps.cost.reserved_cny = round(deps.cost.reserved_cny + batch_est, 6)
+
+            deps.dispatched_generation_batches += 1
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            return f"派发生成任务异常已回滚：{exc}"
+
+        for gc in new_gen_changesets:
+            gc_nid = gc.get("node_id")
+            nd_obj = next((u for u in updated_nodes_sse if gc_nid and u.id == gc_nid), None)
+            if nd_obj is not None:
+                gc["after_updated_at"] = nd_obj.updated_at.isoformat() if nd_obj.updated_at else ""
+                gc["after_version"] = int(nd_obj.version or 1)
+        deps.changeset.extend(new_gen_changesets)
+
+        smart_out = (
+            f"智能模式已挂起等待用户审批这 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）。"
+            "用户确认后系统会以节点当前提示词自动派发。"
+        )
+        task_summary = "、".join(
+            f"{deps.aliases.alias_of(t.target_node_id or '')}「{t.title}」(task_id={t.id})"
+            for t in created_tasks
+        )
+        err_note = f"；跳过：{'; '.join(errors)}" if errors else ""
+        base_dispatched_out = (
+            f"已异步派发 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）：{task_summary}{err_note}。"
+            "如无需等待审片或下游推进，可直接回复用户结束；"
+            "如需等出图/出视频完成后看片再决定下一步，请调用 await_generations()。"
+        )
+        if needs_approval:
+            deps.waiting_approval_task_ids.extend([t.id for t in created_tasks])
+            deps.suspend_reason = "waiting_approval"
+            if tc_id:
+                deps.executed_tool_calls[tc_id] = smart_out
+        else:
+            deps.active_generation_task_ids.extend([t.id for t in created_tasks])
+            if tc_id:
+                deps.executed_tool_calls[tc_id] = base_dispatched_out
+        if deps.run_id:
+            from app.orchestration.lease import _persist_run_state
+
+            await _persist_run_state(deps.run_id, deps)
+
+        await _safe_publish(
+            deps.canvas_id,
+            CanvasEvent(
+                type="canvas.patch",
+                canvas_id=deps.canvas_id,
+                run_id=deps.run_id or None,
+                thread_id=deps.thread_id,
+                data={
+                    "actor": "agent",
+                    "run_id": deps.run_id,
+                    "nodes": [serialize_node_for_sse(n) for n in updated_nodes_sse],
+                    "edges": [serialize_edge_for_sse(e) for e in auto_created_edges],
+                },
+            ),
+        )
+        all_run_tasks = list(
+            (
+                await db.scalars(
+                    select(TaskItem)
+                    .where(TaskItem.run_id == deps.run_id)
+                    .order_by(TaskItem.created_at.asc())
+                )
+            ).all()
+        )
+        await _safe_publish(
+            deps.canvas_id,
+            CanvasEvent(
+                type="task.plan.created",
+                canvas_id=deps.canvas_id,
+                run_id=deps.run_id or None,
+                thread_id=deps.thread_id,
+                data={
+                    "tasks": [
+                        {
+                            "id": t.id,
+                            "title": t.title,
+                            "assigned_agent": t.assigned_agent,
+                            "agent_name": (t.result_payload or {}).get("agent_name", "Agent"),
+                            "agent_color": (t.result_payload or {}).get("agent_color", "#EF4444"),
+                            "agent_role": (t.result_payload or {}).get("agent_role", ""),
+                            "target_node_id": t.target_node_id,
+                            "depends_on": t.depends_on,
+                            "status": t.status,
+                            "progress": t.progress,
+                        }
+                        for t in all_run_tasks
+                    ],
+                },
+            ),
+        )
+        await _emit_cost(deps)
+
+        if needs_approval:
+            for nd in updated_nodes_sse:
+                await _safe_publish(
+                    deps.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=deps.canvas_id,
+                        run_id=deps.run_id or None,
+                        node_id=nd.id,
+                        data={
+                            "status": "needs_review",
+                            "progress": 0,
+                            "message": "等待你确认继续生成",
+                        },
+                    ),
+                )
+            await emit_step(
+                deps,
+                tool="generate",
+                summary=f"智能模式：等待确认后续 {len(created_tasks)} 项生成",
+                node_ids=[n.id for n in updated_nodes_sse],
+                tool_call_id=tc_id,
+            )
+            return smart_out
+
+        try:
+            pool = await get_arq_pool()
+            for rt in root_tasks:
+                await pool.enqueue_job("job_execute_generation_task", rt.id, _job_id=f"gen_{rt.id}")
+        except Exception as exc:
+            if not deps.allow_sandbox:
+                for t in created_tasks:
+                    t.status = "failed"
+                    t.error_message = f"任务队列入队失败: {exc}"
+                for nd in updated_nodes_sse:
+                    nd.status = "failed"
+                deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - batch_est), 6)
+                created_set = {t.id for t in created_tasks}
+                deps.active_generation_task_ids = [
+                    tid for tid in deps.active_generation_task_ids if tid not in created_set
+                ]
+                if tc_id:
+                    deps.executed_tool_calls.pop(tc_id, None)
+                await db.commit()
+                if deps.run_id:
+                    from app.orchestration.lease import _persist_run_state
+
+                    await _persist_run_state(deps.run_id, deps)
+                await _emit_cost(deps)
+                return f"派发生成任务到后台队列失败（已退回预留预算）：{exc}"
+
+        await emit_step(
+            deps,
+            tool="generate",
+            summary=f"已派发 {len(created_tasks)} 项生成（约 ¥{batch_est:.2f}）",
+            node_ids=[n.id for n in updated_nodes_sse],
+            tool_call_id=tc_id,
+        )
+        steer = await _drain_steers_suffix(deps)
+        dispatched_out = base_dispatched_out + steer
+        if tc_id:
+            deps.executed_tool_calls[tc_id] = dispatched_out
+        return dispatched_out
+
+
+async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
+    """挂起当前 Run 等待本轮已派发的异步生成任务全部完成后自动唤醒继续审片/推进下游。
+    注意：简单单步出图/配音无需调用此工具，直接向用户交付即可。
+    """
+    deps = ctx.deps
+    tc_id = getattr(ctx, "tool_call_id", None)
+    async with deps.op_lock:
+        if not deps.active_generation_task_ids:
+            reminder = _check_loop_breaker(deps, "await_generations", {}, is_mutating=False)
+            if deps.loop_breaker_triggered and reminder:
+                return reminder
+            msg = "当前没有进行中的生成任务，无需挂起。"
+            return f"{msg}\n\n{reminder}" if reminder else msg
+        reset_loop_breaker(deps)
+        rows = list(
+            (
+                await deps.db.scalars(
+                    select(TaskItem)
+                    .where(TaskItem.id.in_(deps.active_generation_task_ids))
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        pending = [r for r in rows if r.status in ("pending", "ready", "running")]
+        if not pending:
+            done_nodes: list[CanvasNode] = []
+            lines: list[str] = []
+            for r in rows:
+                al = deps.aliases.alias_of(r.target_node_id or "")
+                if r.status == "failed" and r.target_node_id:
+                    deps.node_retry_counts[r.target_node_id] = (
+                        deps.node_retry_counts.get(r.target_node_id, 0) + 1
+                    )
+                nd = (
+                    await deps.db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == r.target_node_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    if r.target_node_id
+                    else None
+                )
+                if r.status == "completed" and nd is not None:
+                    done_nodes.append(nd)
+                    lines.append(f"- [已完成 v{nd.version}] {al}「{nd.title}」({nd.node_type})")
+                else:
+                    err_suffix = f": {r.error_message}" if r.error_message else ""
+                    lines.append(f"- [{r.status}] {al}「{r.title}」{err_suffix}")
+            deps.active_generation_task_ids = []
+            perception = await perceive_media_nodes_for_agent(
+                db=deps.db,
+                nodes=done_nodes,
+                models=deps.models,
+                storage=deps.storage,
+                agent_model_spec=deps.agent_model,
+                requester_user_id=deps.requester_user_id,
+                aliases=deps.aliases,
+            )
+            txt = "所有生成任务已结束，结果如下：\n" + "\n".join(lines)
+            if perception.context_block:
+                txt += "\n\n" + perception.context_block
+            if perception.binary_images:
+                return ToolReturn(return_value=txt, content=perception.binary_images)
+            return txt
+
+        deps.suspend_reason = "waiting_generation"
+        await emit_step(
+            deps,
+            tool="await_generations",
+            summary=f"等待 {len(pending)} 项生成完成后继续审片",
+            node_ids=[r.target_node_id for r in pending if r.target_node_id],
+            tool_call_id=tc_id,
+        )
+        return f"已进入挂起状态，等待 {len(pending)} 项生成完成后自动唤醒。"
+
+
+async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | None = None) -> str:
+    """取消排队中的生成任务（用户中途改主意时使用）；若 task_ids 为空则取消本 Run 全部排队中的任务。"""
+    deps = ctx.deps
+    tc_id = getattr(ctx, "tool_call_id", None)
+    reminder = _check_loop_breaker(
+        deps, "cancel_generations", {"task_ids": task_ids}, is_mutating=False
+    )
+    if deps.loop_breaker_triggered and reminder:
+        return reminder
+
+    def _with_reminder(body: str) -> str:
+        return f"{body}\n\n{reminder}" if reminder else body
+
+    async with deps.op_lock:
+        db = deps.db
+        target_ids = _as_str_list(task_ids) or list(deps.active_generation_task_ids)
+        if not target_ids:
+            return _with_reminder("当前没有可取消的生成任务。")
+        all_run_rows = list(
+            (
+                await db.scalars(
+                    select(TaskItem)
+                    .where(
+                        TaskItem.run_id == deps.run_id,
+                        TaskItem.canvas_id == deps.canvas_id,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        cancel_set = set(target_ids)
+        changed = True
+        while changed:
+            changed = False
+            for r in all_run_rows:
+                if r.id not in cancel_set and any(
+                    d in cancel_set for d in list(r.depends_on or [])
+                ):
+                    cancel_set.add(r.id)
+                    changed = True
+
+        cancelled_n = 0
+        running_n = 0
+        refund = 0.0
+        cancelled_tids: set[str] = set()
+        for r in all_run_rows:
+            if r.id not in cancel_set:
+                continue
+            if r.status in ("pending", "ready"):
+                r.status = "cancelled"
+                cancelled_n += 1
+                cancelled_tids.add(r.id)
+                pl = dict(r.result_payload or {})
+                if not pl.get("awaiting_approval") and not pl.get("refunded"):
+                    refund += float(pl.get("estimated_cny") or 0.0)
+                    pl["refunded"] = True
+                    r.result_payload = pl
+                    flag_modified(r, "result_payload")
+                if r.target_node_id:
+                    nd = await db.get(CanvasNode, r.target_node_id)
+                    if (
+                        nd
+                        and nd.canvas_id == deps.canvas_id
+                        and nd.status in ("queued", "needs_review")
+                    ):
+                        nd.status = _reset_cancelled_node_status(nd)
+                        await _safe_publish(
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                node_id=nd.id,
+                                data={"status": nd.status, "progress": 0, "message": "已取消生成"},
+                            ),
+                        )
+                await _safe_publish(
+                    deps.canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=deps.canvas_id,
+                        run_id=deps.run_id or None,
+                        node_id=r.target_node_id,
+                        data={"task_id": r.id, "status": "cancelled", "progress": 0},
+                    ),
+                )
+            elif r.status == "running":
+                running_n += 1
+        if cancelled_tids:
+            deps.active_generation_task_ids = [
+                tid for tid in deps.active_generation_task_ids if tid not in cancelled_tids
+            ]
+            if deps.waiting_approval_task_ids:
+                deps.waiting_approval_task_ids = [
+                    tid for tid in deps.waiting_approval_task_ids if tid not in cancelled_tids
+                ]
+        if cancelled_tids and deps.changeset:
+            deps.changeset = [
+                cs
+                for cs in deps.changeset
+                if not (cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids)
+            ]
+        if refund > 0:
+            deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - refund), 6)
+            await _emit_cost(deps)
+        await db.commit()
+        if deps.run_id:
+            from app.orchestration.lease import _persist_run_state
+
+            await _persist_run_state(deps.run_id, deps)
+        await emit_step(
+            deps,
+            tool="cancel_generations",
+            summary=f"取消 {cancelled_n} 项排队生成",
+            tool_call_id=tc_id,
+        )
+        note = (
+            f"（另有 {running_n} 项已在模型推理中，将自然落盘不再触发后续步骤）"
+            if running_n
+            else ""
+        )
+        return _with_reminder(f"已取消 {cancelled_n} 项排队中的生成任务{note}。")

@@ -1,0 +1,176 @@
+import { create } from 'zustand';
+import { type AuthUser, fetchCurrentUser, TOKEN_STORAGE_KEY } from '@/lib/api';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNotificationStore } from '@/store/useNotificationStore';
+import { type DeepSeekThinkingEffort, usePreferencesStore } from '@/store/usePreferencesStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import { useTeamStore } from '@/store/useTeamStore';
+
+const USER_STORAGE_KEY = 'lumen_auth_user';
+
+export type PendingIntent =
+  | { type: 'enter_canvas'; canvasId?: string }
+  | { type: 'enter_workspace' }
+  | { type: 'open_share'; canvasId: string }
+  | {
+      type: 'submit_prompt';
+      prompt: string;
+      attachedName?: string | null;
+      uploadedFiles?: File[];
+      modelId?: string;
+      modelLabel?: string;
+      thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
+      webSearch?: boolean;
+    };
+
+function readInitialToken(): string | null {
+  try {
+    const raw = localStorage.getItem(TOKEN_STORAGE_KEY);
+    return raw && raw.trim() ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function readInitialUser(): AuthUser | null {
+  try {
+    const raw = localStorage.getItem(USER_STORAGE_KEY);
+    if (!raw) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<AuthUser>;
+    if (!parsed.id || !parsed.username || !parsed.nickname) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      localStorage.removeItem(USER_STORAGE_KEY);
+      return null;
+    }
+    return parsed as AuthUser;
+  } catch {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(USER_STORAGE_KEY);
+    return null;
+  }
+}
+
+interface AuthStoreState {
+  token: string | null;
+  user: AuthUser | null;
+  authMode: 'login' | 'register';
+  pendingIntent: PendingIntent | null;
+
+  setAuthMode: (mode: 'login' | 'register') => void;
+  setPendingIntent: (intent: PendingIntent | null) => void;
+  consumePendingIntent: () => PendingIntent | null;
+  setSession: (token: string, user: AuthUser) => void;
+  logout: () => void;
+  hydrateSession: () => Promise<void>;
+}
+
+const rawToken = readInitialToken();
+const initialUser = rawToken ? readInitialUser() : null;
+if (!rawToken) {
+  try {
+    localStorage.removeItem(USER_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export const useAuthStore = create<AuthStoreState>()((set, get) => ({
+  token: initialUser ? rawToken : null,
+  user: initialUser,
+  authMode:
+    typeof window !== 'undefined' && window.location.hash === '#register' ? 'register' : 'login',
+  pendingIntent: null,
+
+  setAuthMode: (mode) => set({ authMode: mode }),
+
+  setPendingIntent: (intent) => set({ pendingIntent: intent }),
+
+  consumePendingIntent: () => {
+    const current = get().pendingIntent;
+    set({ pendingIntent: null });
+    return current;
+  },
+
+  setSession: (token, user) => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
+    set({ token, user });
+  },
+
+  logout: () => {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(USER_STORAGE_KEY);
+    usePreferencesStore.getState().resetAgentComposerDefaults();
+    useTeamStore.getState().resetTeams();
+    useNotificationStore.getState().resetNotifications();
+    useRuntimeStore.getState().resetRuntimeSession();
+    useCanvasStore.getState().resetCanvasSession();
+    set({ token: null, user: null, pendingIntent: null });
+  },
+
+  hydrateSession: async () => {
+    const token = get().token;
+    if (!token) return;
+    try {
+      const freshUser = await fetchCurrentUser();
+      if (get().token !== token) return;
+      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(freshUser));
+      set({ user: freshUser });
+    } catch {
+      if (get().token !== token) return;
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      localStorage.removeItem(USER_STORAGE_KEY);
+      usePreferencesStore.getState().resetAgentComposerDefaults();
+      useTeamStore.getState().resetTeams();
+      useNotificationStore.getState().resetNotifications();
+      useRuntimeStore.getState().resetRuntimeSession();
+      useCanvasStore.getState().resetCanvasSession();
+
+      const hash = typeof window !== 'undefined' ? window.location.hash : '';
+      if (hash.startsWith('#share/')) {
+        const sid = hash.slice('#share/'.length).split('?')[0];
+        set({ token: null, user: null, pendingIntent: null });
+        if (sid) {
+          useCanvasStore.getState().enterSharedCanvas(sid);
+        } else {
+          useCanvasStore.getState().goHome();
+        }
+      } else if (hash.startsWith('#canvas')) {
+        const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';
+        set({
+          token: null,
+          user: null,
+          authMode: 'login',
+          pendingIntent: {
+            type: 'enter_canvas',
+            ...(rawTarget ? { canvasId: rawTarget } : {}),
+          },
+        });
+        useCanvasStore.getState().enterAuth('login');
+      } else if (hash === '#workspace') {
+        set({
+          token: null,
+          user: null,
+          authMode: 'login',
+          pendingIntent: { type: 'enter_workspace' },
+        });
+        useCanvasStore.getState().enterAuth('login');
+      } else if (hash === '#login' || hash === '#register') {
+        const mode = hash === '#register' ? 'register' : 'login';
+        set({
+          token: null,
+          user: null,
+          authMode: mode,
+          pendingIntent: get().pendingIntent,
+        });
+        useCanvasStore.getState().enterAuth(mode);
+      } else {
+        set({ token: null, user: null, pendingIntent: null });
+        useCanvasStore.getState().goHome();
+      }
+    }
+  },
+}));

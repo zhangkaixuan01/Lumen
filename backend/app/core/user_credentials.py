@@ -1,0 +1,176 @@
+"""Per-user model provider credentials (每个人只用自己的火山引擎 Key，未配置则无法生成).
+
+Only the personal API keys live per user. Base URLs, default models and any
+OpenAI-compatible vendor stay global in `.env`. A user's generation request
+NEVER falls back to `.env` keys or to the canvas owner's keys.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.core.crypto import decrypt_secret, encrypt_secret
+from app.models.user import User
+from app.providers.registry import ModelRegistry, get_registry_for_credentials
+
+USER_CREDENTIAL_KEYS: tuple[str, ...] = (
+    "deepseek_api_key",
+    "volcengine_ark_api_key",
+    "volcengine_speech_api_key",
+)
+
+MISSING_DEEPSEEK_KEY_DETAIL = (
+    "未配置 DeepSeek API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
+)
+MISSING_ARK_KEY_DETAIL = (
+    "未配置火山方舟 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
+)
+MISSING_SPEECH_KEY_DETAIL = (
+    "未配置豆包语音 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
+)
+
+
+def read_user_credentials(user: User | None) -> dict[str, str]:
+    raw: dict[str, Any] = dict((user.provider_credentials or {}) if user else {})
+    out: dict[str, str] = {}
+    for key in USER_CREDENTIAL_KEYS:
+        token = raw.get(key)
+        if isinstance(token, str) and token:
+            plain = decrypt_secret(token)
+            if plain:
+                out[key] = plain
+    return out
+
+
+def apply_user_credentials_patch(user: User, patch: dict[str, str | None]) -> None:
+    """None = unchanged, '' = remove, masked placeholder = unchanged, other = encrypt & store."""
+    stored: dict[str, Any] = dict(user.provider_credentials or {})
+    for key, value in patch.items():
+        if key not in USER_CREDENTIAL_KEYS or value is None:
+            continue
+        clean = value.strip()
+        if "••••" in clean or (clean and set(clean) == {"•"}):
+            continue
+        if clean:
+            stored[key] = encrypt_secret(clean)
+        else:
+            stored.pop(key, None)
+    user.provider_credentials = stored
+    flag_modified(user, "provider_credentials")
+
+
+def registry_for_user(user: User | None) -> ModelRegistry:
+    creds = read_user_credentials(user)
+    return get_registry_for_credentials(
+        deepseek_api_key=creds.get("deepseek_api_key", ""),
+        ark_api_key=creds.get("volcengine_ark_api_key", ""),
+        speech_api_key=creds.get("volcengine_speech_api_key", ""),
+    )
+
+
+async def resolve_user_registry(
+    db: AsyncSession,
+    user_id: str | None,
+) -> ModelRegistry:
+    """Registry bound strictly to the requesting user's own keys (never canvas owner)."""
+    user: User | None = await db.get(User, user_id) if user_id else None
+    return registry_for_user(user)
+
+
+def _extract_provider_prefix(model_spec: str | None) -> str:
+    raw = (model_spec or "").strip().lower()
+    if not raw:
+        return ""
+    if ":" in raw:
+        return raw.split(":", 1)[0].strip()
+    if raw in ("deepseek", "deepseek-tts", "deepseek-flash", "deepseek-v4-pro") or raw.startswith(
+        "deepseek-"
+    ):
+        return "deepseek"
+    if raw == "volcengine" or raw.startswith(("doubao-", "seed-", "seedream-", "seedance-")):
+        return "volcengine"
+    return ""
+
+
+def require_user_credentials_for_generation(
+    user: User | None,
+    *,
+    modality: str | None = None,
+    requires_agent: bool = False,
+    model_spec: str | None = None,
+) -> None:
+    """Raise HTTP 400 if the requesting user has not configured the required API key."""
+    creds = read_user_credentials(user)
+    prefix = _extract_provider_prefix(model_spec)
+    if requires_agent:
+        if not creds.get("deepseek_api_key"):
+            raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
+    if modality == "text":
+        if prefix == "deepseek":
+            if not creds.get("deepseek_api_key"):
+                raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
+        elif prefix == "volcengine":
+            if not creds.get("volcengine_ark_api_key"):
+                raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
+        else:
+            if not creds.get("volcengine_ark_api_key") and not creds.get("deepseek_api_key"):
+                raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
+    elif modality in ("image", "video"):
+        if not creds.get("volcengine_ark_api_key"):
+            raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
+    elif modality == "audio":
+        if prefix == "deepseek":
+            if not creds.get("deepseek_api_key"):
+                raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
+        elif not creds.get("volcengine_speech_api_key") and not creds.get("deepseek_api_key"):
+            raise HTTPException(status_code=400, detail=MISSING_SPEECH_KEY_DETAIL)
+    elif modality is None and not requires_agent and prefix == "deepseek":
+        if not creds.get("deepseek_api_key"):
+            raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
+
+
+def assert_registry_can_generate(
+    models: ModelRegistry,
+    *,
+    modality: str | None = None,
+    requires_agent: bool = False,
+    model_spec: str | None = None,
+) -> None:
+    """Worker-side guard ensuring generation never runs without the requester's own key."""
+    prefix = _extract_provider_prefix(model_spec)
+    if requires_agent:
+        if not models.settings.deepseek_api_key:
+            raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
+    if modality == "text":
+        if prefix == "deepseek":
+            if not models.settings.deepseek_api_key:
+                raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
+        elif prefix == "volcengine":
+            if not models.settings.volcengine_ark_api_key:
+                raise RuntimeError(MISSING_ARK_KEY_DETAIL)
+        else:
+            if not models.settings.volcengine_ark_api_key and not models.settings.deepseek_api_key:
+                raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
+    elif modality in ("image", "video"):
+        if not models.settings.volcengine_ark_api_key:
+            raise RuntimeError(MISSING_ARK_KEY_DETAIL)
+    elif modality == "audio":
+        has_volc_speech = bool(
+            models.settings.volcengine_speech_api_key
+            or (
+                models.settings.volcengine_speech_app_id
+                and models.settings.volcengine_speech_access_token
+            )
+        )
+        if prefix == "deepseek":
+            if not models.settings.deepseek_api_key:
+                raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
+        elif not has_volc_speech and not models.settings.deepseek_api_key:
+            raise RuntimeError(MISSING_SPEECH_KEY_DETAIL)
+    elif modality is None and not requires_agent and prefix == "deepseek":
+        if not models.settings.deepseek_api_key:
+            raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)

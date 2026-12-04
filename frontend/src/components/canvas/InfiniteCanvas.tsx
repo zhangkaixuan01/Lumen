@@ -1,0 +1,1969 @@
+import {
+  type DragEvent,
+  lazy,
+  memo,
+  type MouseEvent,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Background,
+  BackgroundVariant,
+  MiniMap,
+  Panel,
+  PanOnScrollMode,
+  ReactFlow,
+  ReactFlowProvider,
+  SelectionMode,
+  useReactFlow,
+  useStore,
+  type OnNodeDrag,
+  type SelectionDragHandler,
+} from '@xyflow/react';
+import {
+  Check,
+  ClipboardPaste,
+  Compass,
+  Eye,
+  Image as ImageIcon,
+  MessageCircle,
+  MoreHorizontal,
+  Music,
+  Pencil,
+  Radio,
+  Send,
+  Sparkles,
+  Trash2,
+  Type,
+  Upload,
+  Video,
+  X,
+} from 'lucide-react';
+import { BottomTaskComposer } from '@/components/canvas/BottomTaskComposer';
+import { CanvasBottomRightControls } from '@/components/canvas/CanvasBottomRightControls';
+import { CanvasCreationRail } from '@/components/canvas/CanvasCreationRail';
+import { CanvasTopBar } from '@/components/canvas/CanvasTopBar';
+import { CircleToAgentOverlay } from '@/components/canvas/CircleToAgentOverlay';
+import { ScissorEdge } from '@/components/canvas/edges/ScissorEdge';
+import { MultiSelectToolbar } from '@/components/canvas/MultiSelectToolbar';
+import { GroupNode } from '@/components/canvas/nodes/GroupNode';
+import { MediaNode } from '@/components/canvas/nodes/MediaNode';
+import { Avatar, Badge, Button, IconButton, Kbd } from '@/components/ui';
+import { useCanvasHotkeys } from '@/hooks/useCanvasHotkeys';
+import { useCanvasStream } from '@/hooks/useCanvasStream';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { usePresence } from '@/hooks/usePresence';
+import {
+  fetchCanvasPresenceApi,
+  reportCanvasPresenceApi,
+  triggerReceptionRun,
+  uploadAssetFile,
+} from '@/lib/api';
+import { getAvatarGradient } from '@/lib/avatar';
+import { getClientId } from '@/lib/clientId';
+import { layoutGraphWithElk } from '@/lib/elkLayout';
+import { useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { CanvasCommentItem, LumenNode, NodeModality } from '@/types/canvas';
+
+const AssetLibraryDrawer = lazy(() =>
+  import('@/components/overlays').then((m) => ({
+    default: m.AssetLibraryDrawer,
+  })),
+);
+const ShareCanvasModal = lazy(() =>
+  import('@/components/overlays').then((m) => ({
+    default: m.ShareCanvasModal,
+  })),
+);
+const NodeSearchModal = lazy(() =>
+  import('@/components/overlays').then((m) => ({
+    default: m.NodeSearchModal,
+  })),
+);
+const ShortcutsModal = lazy(() =>
+  import('@/components/overlays').then((m) => ({
+    default: m.ShortcutsModal,
+  })),
+);
+const CharacterCardsModal = lazy(() =>
+  import('@/components/overlays').then((m) => ({
+    default: m.CharacterCardsModal,
+  })),
+);
+const SaveTemplateModal = lazy(() =>
+  import('@/components/overlays').then((m) => ({
+    default: m.SaveTemplateModal,
+  })),
+);
+const CanvasCommentsModal = lazy(() =>
+  import('@/components/overlays').then((m) => ({
+    default: m.CanvasCommentsModal,
+  })),
+);
+const FullscreenMediaModal = lazy(() =>
+  import('@/components/canvas/studios/FullscreenMediaModal').then((m) => ({
+    default: m.FullscreenMediaModal,
+  })),
+);
+const ImageStudioModal = lazy(() =>
+  import('@/components/canvas/studios/ImageStudioModal').then((m) => ({
+    default: m.ImageStudioModal,
+  })),
+);
+const StoryboardPlayerModal = lazy(() =>
+  import('@/components/canvas/studios/StoryboardPlayerModal').then((m) => ({
+    default: m.StoryboardPlayerModal,
+  })),
+);
+const VideoStudioModal = lazy(() =>
+  import('@/components/canvas/studios/VideoStudioModal').then((m) => ({
+    default: m.VideoStudioModal,
+  })),
+);
+const AudioStudioModal = lazy(() =>
+  import('@/components/canvas/studios/AudioStudioModal').then((m) => ({
+    default: m.AudioStudioModal,
+  })),
+);
+
+const NODE_TYPES = {
+  mediaNode: MediaNode,
+  groupNode: GroupNode,
+};
+
+const EDGE_TYPES = {
+  scissorEdge: ScissorEdge,
+};
+
+/**
+ * Ensures Shift + Wheel always pans horizontally across all browsers/OS/mouse drivers:
+ * - On Windows/Linux, @xyflow/system swaps `deltaX = event.deltaY; deltaY = 0` when `shiftKey` is held.
+ *   If the browser/driver already converted Shift+Wheel into `deltaX !== 0, deltaY === 0`, preserve it in `deltaY`.
+ * - On macOS, @xyflow/system uses `deltaX` directly; if an external mouse emitted `deltaY !== 0, deltaX === 0`, swap it.
+ */
+export function normalizeCanvasShiftWheel(e: ReactWheelEvent<HTMLElement>) {
+  if (!e.shiftKey || e.ctrlKey || e.metaKey) return;
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+  try {
+    if (!isMac && e.deltaY === 0 && e.deltaX !== 0) {
+      Object.defineProperty(e.nativeEvent, 'deltaY', { value: e.deltaX, configurable: true });
+    } else if (isMac && e.deltaX === 0 && e.deltaY !== 0) {
+      Object.defineProperty(e.nativeEvent, 'deltaX', { value: e.deltaY, configurable: true });
+      Object.defineProperty(e.nativeEvent, 'deltaY', { value: 0, configurable: true });
+    }
+  } catch {
+    // ignore read-only synthetic events
+  }
+}
+
+interface FlowStageProps {
+  stageRef: { readonly current: HTMLElement | null };
+  canEdit: boolean;
+  snapToGrid: boolean;
+  selectionOnDrag: boolean;
+  resolvedTheme: 'light' | 'dark';
+  isDark: boolean;
+  minimapVisible: boolean;
+  onPaneClick: (e: MouseEvent) => void;
+  onPaneContextMenu: (e: MouseEvent | globalThis.MouseEvent) => void;
+  onNodeDragStart: OnNodeDrag<LumenNode>;
+  onNodeDragStop: OnNodeDrag<LumenNode>;
+  onSelectionDragStart: SelectionDragHandler<LumenNode>;
+  onSelectionDragStop: SelectionDragHandler<LumenNode>;
+  onSelectionContextMenu: (e: MouseEvent, nodes: LumenNode[]) => void;
+  onNodeEditorFocusChange?: () => void;
+}
+
+const DEFAULT_CANVAS_ZOOM = 0.82;
+const DEFAULT_FIT_VIEW_OPTIONS = {
+  padding: 0.28,
+  maxZoom: DEFAULT_CANVAS_ZOOM,
+};
+const IDLE_TRANSFORM: [number, number, number] = [0, 0, 1];
+
+function isLightCursorFill(hexColor?: string | null): boolean {
+  if (!hexColor) return true;
+  const m = hexColor.trim().match(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+  if (!m) return false;
+  let hex = m[1];
+  if (hex.length === 3) {
+    hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+  }
+  const r = parseInt(hex.slice(0, 2), 16) / 255;
+  const g = parseInt(hex.slice(2, 4), 16) / 255;
+  const b = parseInt(hex.slice(4, 6), 16) / 255;
+  const toLin = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const lum = 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+  return lum > 0.34;
+}
+
+export const ZoomVarSync = memo(function ZoomVarSync({
+  stageRef,
+}: {
+  stageRef: { readonly current: HTMLElement | null };
+}) {
+  const zoom = useStore((s) => s.transform[2]);
+  useEffect(() => {
+    const el = stageRef.current;
+    if (el && zoom > 0) {
+      el.style.setProperty('--lumen-inv-zoom', String(1 / Math.max(0.15, zoom)));
+    }
+  }, [zoom, stageRef]);
+  return null;
+});
+
+/**
+ * Subtle Agent Cursor rendered in ReactFlow flow coordinates and glided smoothly
+ * over 280ms in flow space while staying zero-lag during viewport pan/zoom.
+ */
+const AgentCursorOverlay = memo(function AgentCursorOverlay() {
+  const agentCursor = useRuntimeStore((s) => s.agentCursor);
+  const agentAppearance = useCanvasStore((s) => s.canvasSettings.agent_appearance ?? 'character');
+  const transform = useStore((s) => (agentCursor ? s.transform : IDLE_TRANSFORM));
+
+  if (!agentCursor) return null;
+
+  const [tx, ty, zoom] = transform;
+  const invZoom = 1 / Math.max(0.15, zoom);
+  const color = agentCursor.color || '#ee8a45';
+  const useDarkPillInk = !agentCursor.color || isLightCursorFill(color);
+  const isDotMode = agentAppearance === 'dot';
+
+  return (
+    <div
+      aria-hidden="true"
+      style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+      className="pointer-events-none absolute inset-0 overflow-visible"
+    >
+      <div
+        style={{
+          transform: `translate3d(${tx}px, ${ty}px, 0) scale(${zoom})`,
+          transformOrigin: '0 0',
+        }}
+      >
+        <div
+          style={{
+            transform: `translate3d(${agentCursor.x}px, ${agentCursor.y}px, 0) scale(${invZoom})`,
+            transformOrigin: '0 0',
+          }}
+          className="transition-transform duration-280 ease-[var(--ease-out-smooth)] will-change-transform"
+        >
+          {isDotMode ? (
+            <div className="relative flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center">
+              <span
+                style={{ backgroundColor: color }}
+                className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-55"
+              />
+              <span
+                style={{ backgroundColor: color }}
+                className="relative inline-flex h-3 w-3 rounded-full ring-2 ring-white shadow-lm-sm"
+              />
+            </div>
+          ) : (
+            <div className="relative flex items-start">
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 20 20"
+                fill="none"
+                className="-translate-x-0.5 -translate-y-0.5 drop-shadow-[0_2px_6px_rgba(0,0,0,0.35)]"
+              >
+                <path
+                  d="M3.2 2.6L16.8 9.2L10.6 11.1L8.4 17.2L3.2 2.6Z"
+                  fill={color}
+                  stroke="white"
+                  strokeWidth="1.5"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <div
+                style={{ backgroundColor: color }}
+                className={`ml-1 mt-2 flex max-w-[196px] items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11px] font-medium shadow-lm-md ${
+                  useDarkPillInk
+                    ? 'text-[#1c1107] ring-1 ring-black/15'
+                    : 'text-white ring-1 ring-white/25'
+                }`}
+              >
+                <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                <span className="truncate">{agentCursor.label}</span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+// Isolated ReactFlow stage: ONLY this component subscribes to high-frequency node position updates!
+const FlowStage = memo(function FlowStage({
+  stageRef,
+  canEdit,
+  snapToGrid,
+  selectionOnDrag,
+  resolvedTheme,
+  isDark,
+  minimapVisible,
+  onPaneClick,
+  onPaneContextMenu,
+  onNodeDragStart,
+  onNodeDragStop,
+  onSelectionDragStart,
+  onSelectionDragStop,
+  onSelectionContextMenu,
+  onNodeEditorFocusChange,
+}: FlowStageProps) {
+  const nodes = useCanvasStore((s) => s.nodes);
+  const edges = useCanvasStore((s) => s.edges);
+  const onNodesChange = useCanvasStore((s) => s.onNodesChange);
+  const onEdgesChange = useCanvasStore((s) => s.onEdgesChange);
+  const onConnect = useCanvasStore((s) => s.onConnect);
+  const isInteractive = useStore(
+    (s) => s.nodesDraggable || s.nodesConnectable || s.elementsSelectable,
+  );
+  const canvasInteractiveLocked = useRuntimeStore((s) => s.canvasInteractiveLocked);
+  const spacePanning = useRuntimeStore((s) => s.spacePanning);
+  const isRefPicking = useRuntimeStore((s) => Boolean(s.refPickSession));
+  const markCanvasInteraction = useRuntimeStore((s) => s.markCanvasInteraction);
+  const effectiveSelectionOnDrag =
+    selectionOnDrag && !canvasInteractiveLocked && isInteractive && !isRefPicking;
+  const minimapPresence = usePresence(minimapVisible, 180);
+
+  return (
+    <div
+      onPointerDownCapture={(e) => {
+        if ((e.target as HTMLElement | null)?.closest('.react-flow')) {
+          markCanvasInteraction();
+        }
+      }}
+      onKeyDownCapture={(e) => {
+        if ((e.target as HTMLElement | null)?.closest('.react-flow')) {
+          markCanvasInteraction();
+        }
+      }}
+      onFocusCapture={(e) => {
+        const tgt = e.target as HTMLElement | null;
+        if (
+          tgt &&
+          (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable) &&
+          tgt.closest('.react-flow__node[data-id]')
+        ) {
+          markCanvasInteraction();
+          onNodeEditorFocusChange?.();
+        }
+      }}
+      onBlurCapture={(e) => {
+        const tgt = e.target as HTMLElement | null;
+        if (
+          tgt &&
+          (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable) &&
+          tgt.closest('.react-flow__node[data-id]')
+        ) {
+          onNodeEditorFocusChange?.();
+        }
+      }}
+      onWheelCapture={(e) => {
+        normalizeCanvasShiftWheel(e);
+        if ((e.target as HTMLElement | null)?.closest('.react-flow')) {
+          markCanvasInteraction();
+        }
+      }}
+      className={`h-full w-full ${spacePanning ? 'lumen-hand-panning' : ''} ${
+        isRefPicking ? 'lumen-ref-picking' : ''
+      }`}
+    >
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={NODE_TYPES}
+        edgeTypes={EDGE_TYPES}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        onConnect={onConnect}
+        onPaneClick={onPaneClick}
+        onPaneContextMenu={onPaneContextMenu}
+        onMoveStart={(e) => {
+          // Only record genuine user pan/zoom gestures, never programmatic fitView/setViewport
+          if (e) markCanvasInteraction();
+        }}
+        onNodeDragStart={onNodeDragStart}
+        onNodeDragStop={onNodeDragStop}
+        onSelectionDragStart={onSelectionDragStart}
+        onSelectionDragStop={onSelectionDragStop}
+        onSelectionContextMenu={onSelectionContextMenu}
+        snapToGrid={snapToGrid}
+        snapGrid={[20, 20]}
+        deleteKeyCode={null}
+        panActivationKeyCode={null}
+        panOnDrag={spacePanning || isRefPicking || !effectiveSelectionOnDrag ? true : [1]}
+        panOnScroll
+        panOnScrollMode={PanOnScrollMode.Free}
+        panOnScrollSpeed={0.8}
+        zoomOnScroll={false}
+        zoomOnPinch
+        zoomActivationKeyCode={['Control', 'Meta']}
+        zoomOnDoubleClick={false}
+        nodesDraggable={canEdit && !canvasInteractiveLocked && !spacePanning && !isRefPicking}
+        nodesConnectable={canEdit && !canvasInteractiveLocked && !isRefPicking}
+        elementsSelectable={!canvasInteractiveLocked && !isRefPicking}
+        selectionOnDrag={!spacePanning && effectiveSelectionOnDrag}
+        selectionMode={SelectionMode.Partial}
+        colorMode={resolvedTheme}
+        onlyRenderVisibleElements={nodes.length > 80}
+        defaultViewport={{ x: 0, y: 0, zoom: DEFAULT_CANVAS_ZOOM }}
+        fitView
+        fitViewOptions={DEFAULT_FIT_VIEW_OPTIONS}
+        minZoom={0.15}
+        maxZoom={2.2}
+        proOptions={{ hideAttribution: true }}
+      >
+        <ZoomVarSync stageRef={stageRef} />
+        <AgentCursorOverlay />
+        <Background
+          variant={BackgroundVariant.Dots}
+          gap={20}
+          size={1}
+          color="var(--lm-canvas-dot)"
+        />
+        {minimapPresence.mounted && (
+          <Panel
+            position="bottom-right"
+            style={{ zIndex: LAYERS.CANVAS_CHROME }}
+            className="!m-0 !mr-3 !mb-15"
+          >
+            <div
+              className={`origin-bottom-right flex w-[224px] flex-col gap-1.5 rounded-[10px] border border-line bg-elevated/95 p-2 shadow-lm-md backdrop-blur-md transition-[opacity,transform] duration-180 ease-[var(--ease-out-smooth)] ${
+                minimapPresence.active
+                  ? 'translate-y-0 scale-100 opacity-100'
+                  : 'pointer-events-none translate-y-1.5 scale-98 opacity-0'
+              }`}
+            >
+              <MiniMap
+                pannable
+                zoomable
+                bgColor={isDark ? '#15161b' : '#f4f4f2'}
+                maskColor={isDark ? 'rgba(11,12,15,0.58)' : 'rgba(15,17,21,0.08)'}
+                maskStrokeColor="var(--lm-accent)"
+                maskStrokeWidth={1.5}
+                style={{ width: 206, height: 120 }}
+                className="!relative !inset-auto !m-0 !overflow-hidden !rounded-[7px] !border !border-line"
+              />
+            </div>
+          </Panel>
+        )}
+      </ReactFlow>
+    </div>
+  );
+});
+
+function CanvasInner() {
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const clipboardCount = useCanvasStore((s) => s.clipboardNodes.length);
+  const canvasSettings = useCanvasStore((s) => s.canvasSettings);
+  const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
+  const persistNodePosition = useCanvasStore((s) => s.persistNodePosition);
+  const addNode = useCanvasStore((s) => s.addNode);
+  const pasteClipboardNodes = useCanvasStore((s) => s.pasteClipboardNodes);
+  const setGraph = useCanvasStore((s) => s.setGraph);
+  const isCanvasEmpty = useCanvasStore((s) => s.nodes.length === 0);
+  const nodesSelectionActive = useStore((s) => s.nodesSelectionActive);
+  const hasMultiSelect = useCanvasStore((s) => {
+    let count = 0;
+    for (const n of s.nodes) {
+      if (n.selected && !n.hidden && n.type === 'mediaNode') {
+        count += 1;
+        if (count >= 2) return true;
+      }
+    }
+    return count === 1 && nodesSelectionActive;
+  });
+  const [isDragging, setIsDragging] = useState(false);
+
+  const minimapVisible = useRuntimeStore((s) => s.minimapVisible);
+  const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
+  const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
+  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
+  const triggerCanvasUpload = useRuntimeStore((s) => s.triggerCanvasUpload);
+  const collaborators = useRuntimeStore((s) => s.collaborators);
+  const setCollaborators = useRuntimeStore((s) => s.setCollaborators);
+  const followingUserId = useRuntimeStore((s) => s.followingUserId);
+  const setFollowingUserId = useRuntimeStore((s) => s.setFollowingUserId);
+  const spotlightInvite = useRuntimeStore((s) => s.spotlightInvite);
+  const setSpotlightInvite = useRuntimeStore((s) => s.setSpotlightInvite);
+  const localEditingNodeId = useRuntimeStore((s) => s.localEditingNodeId);
+  const imageStudioNodeId = useRuntimeStore((s) => s.imageStudioNodeId);
+  const videoStudioNodeId = useRuntimeStore((s) => s.videoStudioNodeId);
+  const fullscreenNodeId = useRuntimeStore((s) => s.fullscreenNodeId);
+  const fullscreenStartEdit = useRuntimeStore((s) => s.fullscreenStartEdit);
+  const refPickSession = useRuntimeStore((s) => s.refPickSession);
+  const cancelRefPickSession = useRuntimeStore((s) => s.cancelRefPickSession);
+  const viewportFocusRequest = useRuntimeStore((s) => s.viewportFocusRequest);
+  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+  const viewportSuggestion = useRuntimeStore((s) => s.viewportSuggestion);
+  const setViewportSuggestion = useRuntimeStore((s) => s.setViewportSuggestion);
+  const pulseFlashingNodes = useRuntimeStore((s) => s.pulseFlashingNodes);
+  const markCanvasInteraction = useRuntimeStore((s) => s.markCanvasInteraction);
+  const onConnectEdge = useCanvasStore((s) => s.onConnect);
+  const removeEdgeById = useCanvasStore((s) => s.removeEdge);
+  const draggingNodeIdsRef = useRef<string[]>([]);
+  const stageRef = useRef<HTMLElement | null>(null);
+
+  const user = useAuthStore((s) => s.user);
+  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
+  const { t } = useI18n();
+  const isDark = resolvedTheme === 'dark';
+
+  useCanvasStream(activeCanvasId);
+
+  const { fitView, screenToFlowPosition, setCenter, getViewport, setViewport } = useReactFlow();
+
+  // Blank-canvas Right-Click Quick Menu
+  const [paneMenu, setPaneMenu] = useState<{
+    screenX: number;
+    screenY: number;
+    flowX: number;
+    flowY: number;
+  } | null>(null);
+
+  // Comment / Annotation draft pin & active discussion popover
+  const [draftPin, setDraftPin] = useState<{
+    flowX: number;
+    flowY: number;
+    screenX: number;
+    screenY: number;
+    kind: 'comment' | 'annotate';
+  } | null>(null);
+  const [draftPinText, setDraftPinText] = useState('');
+  const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
+  const [editingCommentText, setEditingCommentText] = useState('');
+
+  useEffect(() => {
+    if (!canEditActiveCanvas) {
+      setPaneMenu(null);
+      setDraftPin(null);
+      setDraftPinText('');
+      setEditingCommentId(null);
+      setEditingCommentText('');
+      setReplyText('');
+    }
+  }, [canEditActiveCanvas]);
+
+  const restoreTargetSelection = useCallback((targetNodeId: string) => {
+    const curNodes = useCanvasStore.getState().nodes;
+    useCanvasStore.getState().onNodesChange(
+      curNodes.map((n) => ({
+        id: n.id,
+        type: 'select' as const,
+        selected: n.id === targetNodeId,
+      })),
+    );
+  }, []);
+
+  const handleConfirmRefPick = useCallback(() => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      cancelRefPickSession();
+      return;
+    }
+    const sess = useRuntimeStore.getState().refPickSession;
+    if (!sess) return;
+
+    if (sess.onConfirmIds) {
+      sess.onConfirmIds(sess.selectedSourceIds);
+      cancelRefPickSession();
+      if (!sess.targetNodeId.startsWith('__')) {
+        restoreTargetSelection(sess.targetNodeId);
+      }
+      return;
+    }
+
+    const { nodes: curNodes, edges: curEdges } = useCanvasStore.getState();
+    const allowedSet = new Set(sess.allowedModalities);
+    const chosenSet = new Set(sess.selectedSourceIds);
+    const nodeModalityById = new Map<string, string>();
+    for (const nd of curNodes) {
+      if (nd.type === 'mediaNode') {
+        nodeModalityById.set(nd.id, nd.data.modality);
+      }
+    }
+
+    const existingSources = new Set<string>();
+    for (const ed of curEdges) {
+      if (ed.target !== sess.targetNodeId) continue;
+      const srcMod = nodeModalityById.get(ed.source);
+      if (srcMod && allowedSet.has(srcMod as 'text' | 'image' | 'video' | 'audio')) {
+        if (!chosenSet.has(ed.source)) {
+          removeEdgeById(ed.id);
+        } else {
+          existingSources.add(ed.source);
+        }
+      }
+    }
+
+    for (const srcId of sess.selectedSourceIds) {
+      if (!existingSources.has(srcId)) {
+        onConnectEdge({
+          source: srcId,
+          target: sess.targetNodeId,
+          sourceHandle: null,
+          targetHandle: null,
+        });
+      }
+    }
+
+    cancelRefPickSession();
+    if (!sess.targetNodeId.startsWith('__')) {
+      restoreTargetSelection(sess.targetNodeId);
+    }
+  }, [cancelRefPickSession, onConnectEdge, removeEdgeById, restoreTargetSelection]);
+
+  const handleCancelRefPick = useCallback(() => {
+    const sess = useRuntimeStore.getState().refPickSession;
+    cancelRefPickSession();
+    if (sess && !sess.targetNodeId.startsWith('__')) {
+      restoreTargetSelection(sess.targetNodeId);
+    }
+  }, [cancelRefPickSession, restoreTargetSelection]);
+
+  useEscapeLayer(
+    Boolean(refPickSession),
+    () => {
+      handleCancelRefPick();
+      return true;
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEffect(() => {
+    if (!refPickSession) return;
+    setPaneMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.shiftKey ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      if (
+        e.target instanceof HTMLElement &&
+        (e.target.tagName === 'INPUT' ||
+          e.target.tagName === 'TEXTAREA' ||
+          e.target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleConfirmRefPick();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [refPickSession, handleConfirmRefPick]);
+
+  useEscapeLayer(
+    Boolean(paneMenu || draftPin),
+    () => {
+      setPaneMenu(null);
+      setDraftPin(null);
+      return true;
+    },
+    LAYERS.CONTEXT_PORTAL,
+  );
+
+  useEscapeLayer(
+    Boolean(activeCommentId),
+    () => {
+      setActiveCommentId(null);
+      return true;
+    },
+    LAYERS.CANVAS_FLOATING,
+  );
+
+  // Close blank-canvas context menu / draft pin / active comment popover when clicking anywhere outside
+  useEffect(() => {
+    if (!paneMenu && !draftPin && !activeCommentId) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[data-canvas-popover="true"]')) {
+        setPaneMenu(null);
+        setDraftPin(null);
+        setActiveCommentId(null);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [paneMenu, draftPin, activeCommentId]);
+
+  const getViewportCenter = useCallback(() => {
+    const rect =
+      stageRef.current?.getBoundingClientRect() ??
+      document.querySelector('.react-flow')?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      return screenToFlowPosition({
+        x: rect.left + rect.width * 0.5,
+        y: rect.top + rect.height * 0.46,
+      });
+    }
+    return screenToFlowPosition({
+      x: window.innerWidth * 0.5,
+      y: window.innerHeight * 0.46,
+    });
+  }, [screenToFlowPosition]);
+
+  const focusNodeSmooth = useCallback(
+    (nodeId: string) => {
+      const target = useCanvasStore.getState().nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+      const w =
+        target.measured?.width ??
+        (target.type === 'groupNode'
+          ? Number(target.style?.width ?? 560)
+          : (target.data.cardWidth ?? 260));
+      const h =
+        target.measured?.height ??
+        (target.type === 'groupNode'
+          ? Number(target.style?.height ?? 340)
+          : (target.data.cardHeight ?? 240));
+      useRuntimeStore.getState().pulseHighlightNode(nodeId);
+      void setCenter(target.position.x + w / 2, target.position.y + h / 2, {
+        zoom: DEFAULT_CANVAS_ZOOM,
+        duration: 340,
+      });
+    },
+    [setCenter],
+  );
+
+  const handleEmptyQuickCreate = useCallback(
+    (modality: NodeModality) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) return;
+      const curNodes = useCanvasStore.getState().nodes;
+      const pos = findNonOverlappingPosition(getViewportCenter(), curNodes, 0);
+      const nid = addNode(modality, pos);
+      if (nid) {
+        focusNodeSmooth(nid);
+      }
+    },
+    [addNode, focusNodeSmooth, getViewportCenter],
+  );
+
+  // Ensure every newly entered / switched canvas starts at a comfortable, non-exaggerated zoom
+  useEffect(() => {
+    if (!activeCanvasId) return;
+    setPaneMenu(null);
+    setDraftPin(null);
+    setActiveCommentId(null);
+
+    const raf = window.requestAnimationFrame(() => {
+      const curNodes = useCanvasStore.getState().nodes;
+      if (curNodes.length > 0) {
+        void fitView({ padding: 0.28, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 0 });
+      } else {
+        void setViewport({ x: 0, y: 0, zoom: DEFAULT_CANVAS_ZOOM }, { duration: 0 });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeCanvasId, fitView, setViewport]);
+
+  // Collect viewport dimensions and actively dragged / edited node IDs for backend soft-locks & placement
+  const audioStudioNodeId = useRuntimeStore((s) => s.audioStudioNodeId);
+  const effectiveEditingNodeId =
+    imageStudioNodeId ||
+    videoStudioNodeId ||
+    audioStudioNodeId ||
+    (fullscreenNodeId && fullscreenStartEdit ? fullscreenNodeId : null) ||
+    localEditingNodeId ||
+    null;
+
+  const buildPresencePayload = useCallback(
+    (extra?: { spotlight?: boolean; activeNodeIdsOverride?: string[] }) => {
+      const vp = getViewport();
+      const rfRect =
+        stageRef.current?.getBoundingClientRect() ??
+        document.querySelector('.react-flow')?.getBoundingClientRect();
+      const activeSet = new Set<string>(
+        extra?.activeNodeIdsOverride ?? draggingNodeIdsRef.current,
+      );
+      let domFocusedNodeId: string | null = null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.isContentEditable)
+      ) {
+        const nodeEl = activeEl.closest<HTMLElement>('.react-flow__node[data-id]');
+        const nid = nodeEl?.dataset.id;
+        if (nid) {
+          activeSet.add(nid);
+          domFocusedNodeId = nid;
+        }
+      }
+      const rt = useRuntimeStore.getState();
+      const editingId =
+        rt.imageStudioNodeId ||
+        rt.videoStudioNodeId ||
+        rt.audioStudioNodeId ||
+        (rt.fullscreenNodeId && rt.fullscreenStartEdit ? rt.fullscreenNodeId : null) ||
+        rt.localEditingNodeId ||
+        domFocusedNodeId ||
+        null;
+      if (editingId) {
+        activeSet.add(editingId);
+      }
+      const editingNode = editingId
+        ? useCanvasStore.getState().nodes.find((n) => n.id === editingId)
+        : undefined;
+      const editingTitle = editingNode ? String(editingNode.data.title || '') || null : null;
+
+      return {
+        x: vp.x,
+        y: vp.y,
+        zoom: vp.zoom,
+        viewport_w: Math.round(rfRect?.width ?? window.innerWidth),
+        viewport_h: Math.round(rfRect?.height ?? window.innerHeight),
+        client_id: getClientId(),
+        active_node_ids: Array.from(activeSet),
+        editing_node_id: editingId,
+        editing_node_title: editingTitle,
+        ...(extra?.spotlight ? { spotlight: true } : {}),
+      };
+    },
+    [getViewport],
+  );
+
+  // Debounced immediate heartbeat (150ms) whenever localEditingNodeId or active studio changes
+  useEffect(() => {
+    if (!activeCanvasId) return;
+    const timer = window.setTimeout(() => {
+      void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload());
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [activeCanvasId, effectiveEditingNodeId, buildPresencePayload]);
+
+  const handleNodeEditorFocusChange = useCallback(() => {
+    if (!activeCanvasId) return;
+    window.requestAnimationFrame(() => {
+      void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload());
+    });
+  }, [activeCanvasId, buildPresencePayload]);
+
+  // Team Collaborator Presence Heartbeat & Viewport Soft-Lock Sync
+  useEffect(() => {
+    if (!activeCanvasId) return;
+    let cancelled = false;
+    const syncPresence = () => {
+      void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload());
+      void fetchCanvasPresenceApi(activeCanvasId).then((list) => {
+        if (!cancelled) {
+          setCollaborators(list);
+        }
+      });
+    };
+    syncPresence();
+    const timer = window.setInterval(syncPresence, 8000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeCanvasId, buildPresencePayload, setCollaborators]);
+
+  // Smoothly execute programmatic viewport focus requests (from agent.viewport auto-jump or panel chips)
+  useEffect(() => {
+    if (!viewportFocusRequest) return;
+    const targetIds = viewportFocusRequest.nodeIds;
+
+    const raf = window.requestAnimationFrame(() => {
+      if (targetIds && targetIds.length > 0) {
+        const curNodes = useCanvasStore.getState().nodes;
+        const existingIds = targetIds.filter((id) => curNodes.some((n) => n.id === id));
+        if (existingIds.length > 0) {
+          void fitView({
+            nodes: existingIds.map((id) => ({ id })),
+            padding: 0.28,
+            maxZoom: DEFAULT_CANVAS_ZOOM,
+            duration: 420,
+          });
+        }
+      }
+      if (useRuntimeStore.getState().viewportFocusRequest === viewportFocusRequest) {
+        requestViewportFocus(null);
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [viewportFocusRequest, requestViewportFocus, fitView]);
+
+  // Auto-dismiss ignored viewport suggestion pill after 16s
+  useEffect(() => {
+    if (!viewportSuggestion) return;
+    const stamped = viewportSuggestion.createdAt;
+    const timer = window.setTimeout(() => {
+      if (useRuntimeStore.getState().viewportSuggestion?.createdAt === stamped) {
+        setViewportSuggestion(null);
+      }
+    }, 16000);
+    return () => window.clearTimeout(timer);
+  }, [viewportSuggestion, setViewportSuggestion]);
+
+  // Follow Collaborator Viewport when active
+  useEffect(() => {
+    if (!followingUserId) return;
+    const target = collaborators.find((c) => c.user_id === followingUserId);
+    if (target) {
+      void setViewport({ x: target.x, y: target.y, zoom: target.zoom }, { duration: 300 });
+    }
+  }, [collaborators, followingUserId, setViewport]);
+
+  const handleSpotlightMe = useCallback(() => {
+    if (!activeCanvasId) return;
+    void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload({ spotlight: true }));
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: '已向在线团队成员发送「聚焦我」视角邀请',
+    });
+  }, [activeCanvasId, buildPresencePayload, setComposerBanner]);
+
+  useCanvasHotkeys({
+    getViewportCenter,
+  });
+
+  const handleAutoLayout = useCallback(async () => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) return;
+    const { nodes: curNodes, edges: curEdges } = useCanvasStore.getState();
+    const laidOut = await layoutGraphWithElk(curNodes, curEdges, 'RIGHT');
+    setGraph(laidOut, curEdges);
+    requestAnimationFrame(() =>
+      void fitView({ padding: 0.26, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 300 }),
+    );
+  }, [setGraph, fitView]);
+
+  const handlePaneClick = useCallback(
+    (e: MouseEvent) => {
+      setPaneMenu(null);
+      setActiveCommentId(null);
+      const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      const rt = useRuntimeStore.getState();
+
+      if (rt.canvasToolMode === 'comment' && useCanvasStore.getState().canEditActiveCanvas) {
+        setDraftPin({
+          flowX: flowPos.x,
+          flowY: flowPos.y,
+          screenX: e.clientX,
+          screenY: e.clientY,
+          kind: 'comment',
+        });
+        setDraftPinText('');
+      }
+    },
+    [screenToFlowPosition],
+  );
+
+  // Right-click blank canvas opens node & tool creation menu
+  const handlePaneContextMenu = useCallback(
+    (e: MouseEvent | globalThis.MouseEvent) => {
+      e.preventDefault();
+      if (
+        !useCanvasStore.getState().canEditActiveCanvas ||
+        useRuntimeStore.getState().refPickSession
+      ) {
+        return;
+      }
+      const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      setPaneMenu({
+        screenX: e.clientX,
+        screenY: e.clientY,
+        flowX: flowPos.x,
+        flowY: flowPos.y,
+      });
+    },
+    [screenToFlowPosition],
+  );
+
+  const handleNodeDragStart: OnNodeDrag<LumenNode> = useCallback(
+    (_e, draggedNode, draggedNodes) => {
+      markCanvasInteraction();
+      setIsDragging(true);
+      const ids = Array.from(
+        new Set([draggedNode.id, ...(draggedNodes ?? []).map((n) => n.id)]),
+      );
+      draggingNodeIdsRef.current = ids;
+      if (activeCanvasId) {
+        void reportCanvasPresenceApi(
+          activeCanvasId,
+          buildPresencePayload({ activeNodeIdsOverride: ids }),
+        );
+      }
+    },
+    [activeCanvasId, buildPresencePayload, markCanvasInteraction],
+  );
+
+  const handleNodeDragStop: OnNodeDrag<LumenNode> = useCallback(
+    (_e, draggedNode, draggedNodes) => {
+      markCanvasInteraction();
+      setIsDragging(false);
+      draggingNodeIdsRef.current = [];
+      if (activeCanvasId) {
+        void reportCanvasPresenceApi(
+          activeCanvasId,
+          buildPresencePayload({ activeNodeIdsOverride: [] }),
+        );
+      }
+      const curNodes = useCanvasStore.getState().nodes;
+      const effectiveDragged = curNodes.find((n) => n.id === draggedNode.id) ?? draggedNode;
+
+      if (draggedNode.type === 'groupNode') {
+        persistNodePosition(
+          effectiveDragged.id,
+          effectiveDragged.position.x,
+          effectiveDragged.position.y,
+        );
+        const memberIds = draggedNode.data.memberNodeIds ?? [];
+        for (const mid of memberIds) {
+          const mn = curNodes.find((n) => n.id === mid);
+          if (mn) persistNodePosition(mn.id, mn.position.x, mn.position.y);
+        }
+        return;
+      }
+
+      const list = draggedNodes.length > 0 ? draggedNodes : [draggedNode];
+      const persisted = new Set<string>();
+      for (const dn of list) {
+        const latest = curNodes.find((n) => n.id === dn.id) ?? dn;
+        if (!persisted.has(latest.id)) {
+          persisted.add(latest.id);
+          persistNodePosition(latest.id, latest.position.x, latest.position.y);
+        }
+        if (latest.type === 'groupNode') {
+          for (const mid of latest.data.memberNodeIds ?? []) {
+            if (!persisted.has(mid)) {
+              const mn = curNodes.find((n) => n.id === mid);
+              if (mn) {
+                persisted.add(mn.id);
+                persistNodePosition(mn.id, mn.position.x, mn.position.y);
+              }
+            }
+          }
+        }
+      }
+    },
+    [activeCanvasId, buildPresencePayload, markCanvasInteraction, persistNodePosition],
+  );
+
+  const handleSelectionDragStart: SelectionDragHandler<LumenNode> = useCallback(
+    (_e, draggedNodes) => {
+      markCanvasInteraction();
+      setIsDragging(true);
+      const ids = (draggedNodes ?? []).map((n) => n.id);
+      draggingNodeIdsRef.current = ids;
+      if (activeCanvasId) {
+        void reportCanvasPresenceApi(
+          activeCanvasId,
+          buildPresencePayload({ activeNodeIdsOverride: ids }),
+        );
+      }
+    },
+    [activeCanvasId, buildPresencePayload, markCanvasInteraction],
+  );
+
+  const handleSelectionDragStop: SelectionDragHandler<LumenNode> = useCallback(
+    (_e, draggedNodes) => {
+      markCanvasInteraction();
+      setIsDragging(false);
+      draggingNodeIdsRef.current = [];
+      if (activeCanvasId) {
+        void reportCanvasPresenceApi(
+          activeCanvasId,
+          buildPresencePayload({ activeNodeIdsOverride: [] }),
+        );
+      }
+      const curNodes = useCanvasStore.getState().nodes;
+      const persisted = new Set<string>();
+      for (const dn of draggedNodes) {
+        const latest = curNodes.find((n) => n.id === dn.id) ?? dn;
+        if (!persisted.has(latest.id)) {
+          persisted.add(latest.id);
+          persistNodePosition(latest.id, latest.position.x, latest.position.y);
+        }
+        if (latest.type === 'groupNode') {
+          for (const mid of latest.data.memberNodeIds ?? []) {
+            if (!persisted.has(mid)) {
+              const mn = curNodes.find((n) => n.id === mid);
+              if (mn) {
+                persisted.add(mn.id);
+                persistNodePosition(mn.id, mn.position.x, mn.position.y);
+              }
+            }
+          }
+        }
+      }
+    },
+    [activeCanvasId, buildPresencePayload, markCanvasInteraction, persistNodePosition],
+  );
+
+  const handleSelectionContextMenu = useCallback((e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setPaneMenu(null);
+  }, []);
+
+  // Drag local files directly onto the canvas
+  const handleDropOnCanvas = async (e: DragEvent<HTMLElement>) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) return;
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    const basePos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+
+    for (let idx = 0; idx < files.length; idx += 1) {
+      const file = files[idx];
+      const check = validateMediaUploadFile(file);
+      if (!check.ok) {
+        setComposerBanner({ kind: 'error', text: check.error || '文件校验未通过' });
+        continue;
+      }
+      try {
+        const uploaded = await uploadAssetFile(file);
+        const nid = addNode(
+          check.modality,
+          { x: basePos.x + idx * 48, y: basePos.y + idx * 48 },
+          {
+            title: file.name.slice(0, 32),
+            executionMode: 'manual',
+            params: { is_uploaded: true },
+            output: {
+              url: uploaded.url,
+              thumbnail_url: uploaded.thumbnail_url,
+              active_version: 1,
+              versions: [
+                {
+                  version: 1,
+                  prompt: `拖入上传: ${file.name}`,
+                  created_at: new Date().toISOString(),
+                  url: uploaded.url,
+                  thumbnail_url: uploaded.thumbnail_url,
+                },
+              ],
+            },
+          },
+        );
+        if (nid) {
+          setNodeRuntime(nid, { status: 'done', progress: 100 });
+        }
+      } catch (err) {
+        setComposerBanner({
+          kind: 'error',
+          text: err instanceof Error ? err.message : '上传文件失败',
+        });
+      }
+    }
+  };
+
+  const handleSubmitPin = async (sendToAgent: boolean) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      setDraftPin(null);
+      setDraftPinText('');
+      return;
+    }
+    if (!draftPin) return;
+    const clean = draftPinText.trim().slice(0, 200);
+    const pinItem: CanvasCommentItem = {
+      id: `cmt_${Date.now()}`,
+      x: draftPin.flowX,
+      y: draftPin.flowY,
+      text: clean || (draftPin.kind === 'annotate' ? '在此处生成' : '评论标记'),
+      author: user?.nickname || user?.username || '我',
+      author_id: user?.id,
+      created_at: new Date().toISOString(),
+      kind: draftPin.kind,
+      replies: [],
+    };
+
+    const existingComments = canvasSettings.comments ?? [];
+    await updateCanvasSettings({ comments: [...existingComments, pinItem] });
+
+    if (sendToAgent && activeCanvasId) {
+      const selIds = useCanvasStore
+        .getState()
+        .nodes.filter((n) => n.selected)
+        .map((n) => n.id);
+      try {
+        const res = await triggerReceptionRun(
+          activeCanvasId,
+          clean || '请按照我在画布上标注的位置生成对应内容',
+          {
+            selectedNodeIds: selIds,
+            pointAnchor: { x: draftPin.flowX, y: draftPin.flowY },
+            annotations: [pinItem as unknown as Record<string, unknown>],
+          },
+        );
+        if (res.status === 'queued') {
+          useRuntimeStore.getState().showToast('已排队，将在下一步处理你的插话', 'info');
+          setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步处理你的插话' });
+        } else {
+          setActiveRun(res.run_id, res.status, res.thread_id);
+          setComposerBanner({ kind: 'delivered', agentText: '已将标注与备注发送给 Agent 处理' });
+        }
+      } catch (err) {
+        setComposerBanner({
+          kind: 'error',
+          text: err instanceof Error ? err.message : '发送给 Agent 失败',
+        });
+      }
+    }
+
+    setDraftPin(null);
+    setDraftPinText('');
+    setCanvasToolMode('select');
+  };
+
+  const handleAddCommentReply = async (cmtId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) return;
+    const clean = replyText.trim().slice(0, 200);
+    if (!clean) return;
+    const next = (canvasSettings.comments ?? []).map((c) =>
+      c.id === cmtId
+        ? {
+            ...c,
+            replies: [
+              ...(c.replies ?? []),
+              {
+                id: `rep_${Date.now()}`,
+                author: user?.nickname || user?.username || '我',
+                author_id: user?.id,
+                text: clean,
+                created_at: new Date().toISOString(),
+              },
+            ],
+          }
+        : c,
+    );
+    setReplyText('');
+    await updateCanvasSettings({ comments: next });
+  };
+
+  const handleSaveEditedComment = async (cmtId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      setEditingCommentId(null);
+      return;
+    }
+    const clean = editingCommentText.trim().slice(0, 200);
+    setEditingCommentId(null);
+    if (!clean) return;
+    const next = (canvasSettings.comments ?? []).map((c) =>
+      c.id === cmtId ? { ...c, text: clean } : c,
+    );
+    await updateCanvasSettings({ comments: next });
+  };
+
+  const handleDeleteComment = async (cid: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) return;
+    const rest = (canvasSettings.comments ?? []).filter((c) => c.id !== cid);
+    if (activeCommentId === cid) setActiveCommentId(null);
+    await updateCanvasSettings({ comments: rest });
+  };
+
+  const clampFixedLeftToStage = (rawX: number, menuWidth: number) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    const minLeft = (rect ? rect.left : 0) + 64;
+    const maxLeft = Math.max(
+      minLeft,
+      (rect ? rect.right : window.innerWidth) - menuWidth - 12,
+    );
+    return Math.max(minLeft, Math.min(rawX, maxLeft));
+  };
+
+  const clampFixedTopToStage = (rawY: number, menuHeight: number) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    const minTop = (rect ? rect.top : 0) + 56;
+    const maxTop = Math.max(
+      minTop,
+      (rect ? rect.bottom : window.innerHeight) - menuHeight - 12,
+    );
+    return Math.max(minTop, Math.min(rawY, maxTop));
+  };
+
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const snapToGrid = Boolean(canvasSettings.snap_to_grid);
+  const savedComments = canvasSettings.comments ?? [];
+  const activeComment = savedComments.find((c) => c.id === activeCommentId) ?? null;
+  const followedMember = collaborators.find((c) => c.user_id === followingUserId);
+
+  return (
+    <main
+      ref={stageRef}
+      onDragOver={(e) => {
+        if (canEditActiveCanvas && e.dataTransfer.types.includes('Files')) e.preventDefault();
+      }}
+      onDrop={(e) => void handleDropOnCanvas(e)}
+      className={`relative h-full min-w-[380px] flex-1 overflow-hidden bg-canvas ${
+        canvasToolMode !== 'select' ? 'cursor-crosshair' : ''
+      } ${isDragging ? 'lumen-canvas-dragging' : ''} ${
+        hasMultiSelect ? 'lumen-multi-selected' : ''
+      }`}
+    >
+      {/* Top Bar */}
+      <CanvasTopBar
+        onFocusNode={focusNodeSmooth}
+        onSpotlightMe={handleSpotlightMe}
+      />
+
+      {/* Left Vertical Creation Rail */}
+      <CanvasCreationRail
+        getViewportCenter={getViewportCenter}
+        onFocusNode={focusNodeSmooth}
+      />
+
+      {/* Multi-Select Floating Toolbar */}
+      <MultiSelectToolbar isDragging={isDragging} />
+
+      {/* Team Viewport Following / Spotlight Banners */}
+      {followedMember && (
+        <div
+          style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+          className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md"
+        >
+          <span
+            style={{ backgroundImage: getAvatarGradient(String(followedMember.user_id)) }}
+            className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+          >
+            <Eye className="h-2.5 w-2.5" />
+          </span>
+          <span>正在跟随 {followedMember.nickname || followedMember.username} 的视角</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setFollowingUserId(null)}
+            className="!h-6 !px-2 !text-[11px]"
+          >
+            停止
+          </Button>
+        </div>
+      )}
+
+      {spotlightInvite && !followingUserId && (
+        <div
+          style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+          className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md"
+        >
+          <Avatar
+            name={spotlightInvite.nickname || spotlightInvite.username}
+            seed={String(spotlightInvite.user_id)}
+            size={20}
+          />
+          <Radio className="h-3.5 w-3.5 text-accent" />
+          <span>{spotlightInvite.nickname || spotlightInvite.username} 邀请你同步查看当前区域</span>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => {
+              setFollowingUserId(spotlightInvite.user_id);
+              setSpotlightInvite(null);
+            }}
+            className="!h-6 !px-2.5 !text-[11px]"
+          >
+            跟随
+          </Button>
+          <IconButton
+            size="xs"
+            aria-label="关闭邀请"
+            onClick={() => setSpotlightInvite(null)}
+          >
+            <X className="h-3.5 w-3.5" />
+          </IconButton>
+        </div>
+      )}
+
+      {/* Comment Tool Mode Indicator */}
+      {canEditActiveCanvas && canvasToolMode === 'comment' && (
+        <div
+          style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+          className="lumen-anim-popover pointer-events-auto absolute top-14 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-[8px] border border-accent/35 bg-elevated/95 px-3 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md"
+        >
+          <MessageCircle className="h-3.5 w-3.5 text-accent" />
+          <span>评论模式：点击画布任意位置添加批注（上限 200 字，Shift+Enter 换行）</span>
+          <IconButton
+            size="xs"
+            aria-label="退出评论模式"
+            onClick={() => setCanvasToolMode('select')}
+          >
+            <X className="h-3.5 w-3.5" />
+          </IconButton>
+        </div>
+      )}
+
+      {/* Empty Canvas Quick-Start Card & BYOK Prompt */}
+      {isCanvasEmpty && canvasToolMode === 'select' && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center px-6 pb-12 select-none">
+          {!canEditActiveCanvas ? (
+            <div className="pointer-events-auto rounded-[10px] border border-line bg-panel/90 px-4 py-2.5 text-[12px] text-fg-faint shadow-lm-sm backdrop-blur-sm">
+              当前画布暂无节点（只读浏览模式）
+            </div>
+          ) : (
+            <div className="pointer-events-auto flex max-w-[520px] flex-col items-center gap-3 rounded-[12px] border border-line bg-panel/90 px-5 py-4 text-center shadow-lm-md backdrop-blur-sm">
+              {providerStatus.loaded && !providerStatus.deepseekEnabled && (
+                <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-1.5 text-[12px] font-medium text-warn">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  <span>尚未配置 DeepSeek API Key</span>
+                  <button
+                    type="button"
+                    onClick={() => openSettingsModal(true, 'providers')}
+                    className="font-semibold underline underline-offset-2 hover:opacity-85 cursor-pointer"
+                  >
+                    配置 API Key →
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleEmptyQuickCreate('text')}
+                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
+                >
+                  <span
+                    style={{ backgroundColor: 'var(--lm-mod-text)' }}
+                    className="h-1.5 w-1.5 rounded-full"
+                  />
+                  <Type className="h-3.5 w-3.5 text-fg-muted" />
+                  <span>{t.canvas.nodeText}</span>
+                  <Kbd>T</Kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleEmptyQuickCreate('image')}
+                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
+                >
+                  <span
+                    style={{ backgroundColor: 'var(--lm-mod-image)' }}
+                    className="h-1.5 w-1.5 rounded-full"
+                  />
+                  <ImageIcon className="h-3.5 w-3.5 text-fg-muted" />
+                  <span>{t.canvas.nodeImage}</span>
+                  <Kbd>I</Kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleEmptyQuickCreate('video')}
+                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
+                >
+                  <span
+                    style={{ backgroundColor: 'var(--lm-mod-video)' }}
+                    className="h-1.5 w-1.5 rounded-full"
+                  />
+                  <Video className="h-3.5 w-3.5 text-fg-muted" />
+                  <span>{t.canvas.nodeVideo}</span>
+                  <Kbd>V</Kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => triggerCanvasUpload()}
+                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
+                >
+                  <Upload className="h-3.5 w-3.5 text-fg-muted" />
+                  <span>导入素材</span>
+                  <Kbd>U</Kbd>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-1.5 text-[12px] text-fg-faint">
+                <Kbd>/</Kbd>
+                <span>唤醒 Agent</span>
+                <span className="mx-0.5 text-fg-faint/50">·</span>
+                <Kbd>A</Kbd>
+                <span>框选批注</span>
+                <span className="mx-0.5 text-fg-faint/50">·</span>
+                <span>右键画布添加节点</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Isolated Infinite React Flow Canvas */}
+      <FlowStage
+        stageRef={stageRef}
+        canEdit={canEditActiveCanvas}
+        snapToGrid={snapToGrid}
+        selectionOnDrag={canvasToolMode === 'select'}
+        resolvedTheme={resolvedTheme}
+        isDark={isDark}
+        minimapVisible={minimapVisible}
+        onPaneClick={handlePaneClick}
+        onPaneContextMenu={handlePaneContextMenu}
+        onNodeDragStart={handleNodeDragStart}
+        onNodeDragStop={handleNodeDragStop}
+        onSelectionDragStart={handleSelectionDragStart}
+        onSelectionDragStop={handleSelectionDragStop}
+        onSelectionContextMenu={handleSelectionContextMenu}
+        onNodeEditorFocusChange={handleNodeEditorFocusChange}
+      />
+
+      {/* Saved Comment Pins & Threaded Discussion Popover (shifted to left-16 clearing CanvasCreationRail) */}
+      {savedComments.length > 0 && (
+        <div
+          data-canvas-popover="true"
+          style={{ zIndex: LAYERS.CANVAS_CHROME }}
+          className="pointer-events-auto absolute top-14 left-16 flex max-w-[280px] flex-col gap-1.5"
+        >
+          {savedComments.slice(-5).map((cmt) => (
+            <div
+              key={cmt.id}
+              onClick={() => {
+                void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: 280 });
+                setActiveCommentId((cur) => (cur === cmt.id ? null : cmt.id));
+              }}
+              className="group flex items-center justify-between gap-2 rounded-[8px] border border-line bg-elevated/95 px-2.5 py-1.5 text-[12px] text-fg shadow-lm-sm backdrop-blur-md hover:border-line-strong cursor-pointer"
+            >
+              <div className="min-w-0 truncate">
+                <span className="font-medium text-fg">{cmt.author}：</span>
+                <span className="text-fg-muted">{cmt.text}</span>
+                {(cmt.replies?.length ?? 0) > 0 && (
+                  <span className="ml-1 text-[11px] text-fg-faint tabular-nums">
+                    ({cmt.replies!.length} 回复)
+                  </span>
+                )}
+              </div>
+              <MoreHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+            </div>
+          ))}
+
+          {activeComment && (
+            <div className="lumen-anim-popover-tl mt-1 w-72 rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg">
+              <div className="flex items-center justify-between border-b border-line pb-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Avatar
+                    name={activeComment.author}
+                    seed={activeComment.author_id || activeComment.author}
+                    size={20}
+                  />
+                  <span className="truncate font-medium text-fg">{activeComment.author}</span>
+                </div>
+                <div className="flex items-center gap-0.5">
+                  {canEditActiveCanvas &&
+                    (!activeComment.author_id || activeComment.author_id === user?.id) && (
+                      <>
+                        <IconButton
+                          size="xs"
+                          title="编辑评论"
+                          onClick={() => {
+                            setEditingCommentId(activeComment.id);
+                            setEditingCommentText(activeComment.text);
+                          }}
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </IconButton>
+                        <IconButton
+                          size="xs"
+                          tone="danger"
+                          title="删除评论"
+                          onClick={() => void handleDeleteComment(activeComment.id)}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </IconButton>
+                      </>
+                    )}
+                  <IconButton
+                    size="xs"
+                    aria-label="关闭讨论"
+                    onClick={() => setActiveCommentId(null)}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </IconButton>
+                </div>
+              </div>
+
+              {canEditActiveCanvas && editingCommentId === activeComment.id ? (
+                <div className="mt-2 space-y-1.5">
+                  <textarea
+                    rows={2}
+                    maxLength={200}
+                    value={editingCommentText}
+                    onChange={(e) => setEditingCommentText(e.target.value)}
+                    className="w-full resize-none rounded-[8px] border border-line bg-control p-2 text-[12px] text-fg outline-none focus:border-accent focus:bg-panel"
+                  />
+                  <div className="flex justify-end gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setEditingCommentId(null)}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => void handleSaveEditedComment(activeComment.id)}
+                    >
+                      保存
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-2 whitespace-pre-wrap leading-relaxed text-fg">
+                  {activeComment.text}
+                </p>
+              )}
+
+              {(activeComment.replies?.length ?? 0) > 0 && (
+                <div className="mt-2 max-h-32 space-y-1.5 overflow-y-auto border-t border-line pt-2">
+                  {activeComment.replies!.map((rep) => (
+                    <div
+                      key={rep.id}
+                      className="rounded-[8px] bg-control px-2.5 py-1.5 text-[11px]"
+                    >
+                      <span className="font-medium text-fg">{rep.author}：</span>
+                      <span className="whitespace-pre-wrap text-fg-muted">{rep.text}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {canEditActiveCanvas && (
+                <div className="mt-2.5 flex gap-1.5">
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddCommentReply(activeComment.id);
+                      }
+                    }}
+                    placeholder="回复讨论（Enter 发送）…"
+                    className="h-7 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
+                  />
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => void handleAddCommentReply(activeComment.id)}
+                  >
+                    回复
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Blank-Canvas Right-Click Context Menu (portaled to document.body, clamped to stage bounds) */}
+      {canEditActiveCanvas &&
+        paneMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            data-canvas-popover="true"
+            style={{
+              zIndex: LAYERS.CONTEXT_PORTAL,
+              left: clampFixedLeftToStage(paneMenu.screenX, 224),
+              top: clampFixedTopToStage(paneMenu.screenY, 296),
+            }}
+            className="lumen-anim-popover-tl fixed w-[224px] rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[13px] text-fg shadow-lm-lg"
+          >
+            <div className="px-2.5 py-1 text-[11px] font-medium text-fg-faint select-none">
+              在此位置新建
+            </div>
+            {(
+              [
+                { mod: 'text', label: t.canvas.nodeText, dot: 'var(--lm-mod-text)', icon: Type, kbd: 'T' },
+                { mod: 'image', label: t.canvas.nodeImage, dot: 'var(--lm-mod-image)', icon: ImageIcon, kbd: 'I' },
+                { mod: 'video', label: t.canvas.nodeVideo, dot: 'var(--lm-mod-video)', icon: Video, kbd: 'V' },
+                { mod: 'audio', label: t.canvas.nodeAudio, dot: 'var(--lm-mod-audio)', icon: Music, kbd: undefined },
+              ] as const
+            ).map((it) => {
+              const Icon = it.icon;
+              return (
+                <button
+                  key={it.mod}
+                  type="button"
+                  onClick={() => {
+                    addNode(it.mod, { x: paneMenu.flowX, y: paneMenu.flowY });
+                    setPaneMenu(null);
+                  }}
+                  className="flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2.5 text-left text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <span
+                      style={{ backgroundColor: it.dot }}
+                      className="h-1.5 w-1.5 rounded-full"
+                    />
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span>{it.label}</span>
+                  </span>
+                  {it.kbd && <Kbd>{it.kbd}</Kbd>}
+                </button>
+              );
+            })}
+
+            <div className="my-1 h-px bg-line" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setPaneMenu(null);
+                triggerCanvasUpload();
+              }}
+              className="flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2.5 text-left text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Upload className="h-3.5 w-3.5 shrink-0" />
+                <span>上传本地文件</span>
+              </span>
+              <Kbd>U</Kbd>
+            </button>
+
+            <div className="my-1 h-px bg-line" />
+
+            <button
+              type="button"
+              disabled={clipboardCount === 0}
+              onClick={() => {
+                if (clipboardCount === 0) return;
+                pasteClipboardNodes({ x: paneMenu.flowX, y: paneMenu.flowY });
+                setPaneMenu(null);
+              }}
+              className={`flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2.5 text-left ${
+                clipboardCount > 0
+                  ? 'text-fg-muted hover:bg-hover hover:text-fg cursor-pointer'
+                  : 'text-fg-faint opacity-45 cursor-not-allowed'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <ClipboardPaste className="h-3.5 w-3.5 shrink-0" />
+                <span>{clipboardCount > 1 ? `粘贴 (${clipboardCount})` : '粘贴'}</span>
+              </span>
+              <Kbd>Ctrl+V</Kbd>
+            </button>
+          </div>,
+          document.body,
+        )}
+
+      {/* Draft Comment / Annotation Input Popover (portaled to document.body, clamped to stage bounds) */}
+      {canEditActiveCanvas &&
+        draftPin &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            data-canvas-popover="true"
+            style={{
+              zIndex: LAYERS.CONTEXT_PORTAL,
+              left: clampFixedLeftToStage(draftPin.screenX, 272),
+              top: clampFixedTopToStage(draftPin.screenY, 180),
+            }}
+            className="lumen-anim-popover-tl fixed w-[272px] rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg"
+          >
+            <div className="mb-2 flex items-center justify-between font-medium">
+              <span>{draftPin.kind === 'annotate' ? '添加画布标注' : '添加画布评论'}</span>
+              <span className="text-[11px] font-normal text-fg-faint tabular-nums">
+                {draftPinText.length}/200
+              </span>
+            </div>
+            <textarea
+              rows={2}
+              maxLength={200}
+              autoFocus
+              value={draftPinText}
+              onChange={(e) => setDraftPinText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSubmitPin(draftPin.kind === 'annotate');
+                } else if (e.key === 'Tab') {
+                  e.preventDefault();
+                  void handleSubmitPin(true);
+                }
+              }}
+              placeholder={
+                draftPin.kind === 'annotate'
+                  ? '输入修改说明（Enter 发送给 Agent）…'
+                  : '写下批注内容（Shift+Enter 换行，Enter 发布）…'
+              }
+              className="w-full resize-none rounded-[8px] border border-line bg-control p-2 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
+            />
+            <div className="mt-2.5 flex justify-end gap-1.5">
+              {draftPin.kind === 'comment' && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void handleSubmitPin(false)}
+                >
+                  发布评论
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<Send className="h-3 w-3" />}
+                onClick={() => void handleSubmitPin(true)}
+              >
+                交给 Agent
+              </Button>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Non-intrusive Viewport Suggestion Bar (annotate-mode fallback; non-annotate renders inside BottomTaskComposer stack) */}
+      {viewportSuggestion && !refPickSession && canvasToolMode === 'annotate' && (
+        <div
+          style={{ zIndex: LAYERS.DOCK_DRAWER }}
+          className="pointer-events-none absolute inset-x-0 bottom-[124px] @max-[1240px]/stage:bottom-[160px] flex justify-center px-4 transition-[bottom] duration-180 ease-[var(--ease-out-smooth)]"
+        >
+          <div className="lumen-anim-pill-float pointer-events-auto flex items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 py-1.5 pr-2 pl-3 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
+            <Compass className="h-3.5 w-3.5 shrink-0 text-accent" />
+            <span className="max-w-[240px] truncate font-medium">
+              {viewportSuggestion.label || `Agent 更新了 ${viewportSuggestion.nodeIds.length} 个对象`}
+            </span>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                const ids = viewportSuggestion.nodeIds;
+                const doHighlight = viewportSuggestion.highlight !== false;
+                setViewportSuggestion(null);
+                if (doHighlight) pulseFlashingNodes(ids);
+                const curNodes = useCanvasStore.getState().nodes;
+                const existingIds = ids.filter((id) => curNodes.some((n) => n.id === id));
+                if (existingIds.length > 0) {
+                  void fitView({
+                    nodes: existingIds.map((id) => ({ id })),
+                    padding: 0.28,
+                    maxZoom: DEFAULT_CANVAS_ZOOM,
+                    duration: 420,
+                  });
+                }
+              }}
+              className="!h-6 !px-2.5 !text-[11px]"
+            >
+              跳转查看
+            </Button>
+            <IconButton
+              size="xs"
+              title="忽略"
+              aria-label="忽略跳转提示"
+              onClick={() => setViewportSuggestion(null)}
+            >
+              <X className="h-3.5 w-3.5" />
+            </IconButton>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive Reference-Picking Bar */}
+      {refPickSession && (
+        <div
+          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+          className="pointer-events-none absolute inset-x-0 bottom-5 flex justify-center px-4"
+        >
+          <div className="lumen-anim-pill-float pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-[12px] border border-accent/40 bg-elevated/95 px-3.5 py-2 text-[12px] text-fg shadow-lm-lg backdrop-blur-md">
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium">
+                {refPickSession.slotLabel
+                  ? `点击画布图片节点为「${refPickSession.targetTitle}」选择${refPickSession.slotLabel}`
+                  : `点击画布节点为「${refPickSession.targetTitle}」接入参考素材`}
+              </span>
+              <Badge tone="neutral">
+                {refPickSession.slotLabel
+                  ? '单选 · 仅可选有图节点'
+                  : `可选：${refPickSession.allowedModalities
+                      .map((m) =>
+                        m === 'text'
+                          ? '文本'
+                          : m === 'image'
+                            ? '图片'
+                            : m === 'video'
+                              ? '视频'
+                              : '音频',
+                      )
+                      .join(' / ')}`}
+              </Badge>
+              <span className="font-medium text-accent tabular-nums">
+                已选 {refPickSession.selectedSourceIds.length} 项
+              </span>
+            </div>
+            <span className="h-4 w-px bg-line" />
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" variant="ghost" onClick={handleCancelRefPick}>
+                取消
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<Check className="h-3.5 w-3.5 stroke-[2.2]" />}
+                onClick={handleConfirmRefPick}
+              >
+                完成 ({refPickSession.selectedSourceIds.length})
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Central Command Bar */}
+      <div className={refPickSession ? 'hidden' : 'contents'}>
+        <BottomTaskComposer
+          onFocusNode={focusNodeSmooth}
+          getViewportCenter={getViewportCenter}
+        />
+      </div>
+
+      {/* Circle / Markup Annotation Overlay */}
+      <CircleToAgentOverlay getViewportCenter={getViewportCenter} />
+
+      {/* Bottom-Right View Status Bar + Modals & Studios */}
+      <CanvasBottomRightControls onAutoLayout={() => void handleAutoLayout()} />
+      <Suspense fallback={null}>
+        <AssetLibraryDrawer getViewportCenter={getViewportCenter} />
+        <ShareCanvasModal />
+        <NodeSearchModal onFocusNode={focusNodeSmooth} />
+        <ShortcutsModal />
+        <CharacterCardsModal />
+        <SaveTemplateModal />
+        <CanvasCommentsModal onFocusNode={focusNodeSmooth} />
+        <FullscreenMediaModal />
+        <ImageStudioModal />
+        <VideoStudioModal />
+        <AudioStudioModal />
+        <StoryboardPlayerModal />
+      </Suspense>
+    </main>
+  );
+}
+
+export function InfiniteCanvas() {
+  return (
+    <ReactFlowProvider>
+      <CanvasInner />
+    </ReactFlowProvider>
+  );
+}

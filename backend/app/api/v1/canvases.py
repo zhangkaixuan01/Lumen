@@ -1,0 +1,920 @@
+"""Canvas CRUD, Collaborator Presence, Runtime Snapshot, and Batch Workspace operations."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.agents.character_cards import MAX_CHARACTER_CARDS, sanitize_character_cards
+from app.agents.memory import MAX_PROJECT_MEMORIES, sanitize_memory_items
+from app.api.deps import (
+    can_access_canvas,
+    can_manage_canvas,
+    can_manage_folder,
+    cleanup_resource_permissions,
+    get_accessible_canvas,
+    get_editable_canvas,
+    has_canvas_access,
+    has_folder_access,
+    is_team_member_or_owner,
+    populate_canvases_access_metadata,
+    require_canvas_edit,
+    require_canvas_owner,
+    require_folder_edit,
+    resolve_canvas_access,
+    user_display_name,
+)
+from app.api.v1.teams import resolve_accessible_team
+from app.core.database import get_db
+from app.core.events import CanvasEvent
+from app.core.redis import (
+    get_latest_stream_id,
+    get_redis,
+    publish_canvas_event,
+)
+from app.core.security import get_current_user
+from app.models.base import generate_id
+from app.models.canvas import Canvas, CanvasNode
+from app.models.folder import CanvasFolder
+from app.models.team import Team, TeamMember
+from app.models.thread import Thread
+from app.models.user import User
+from app.schemas.canvas import (
+    CanvasBatchActionRequest,
+    CanvasCreate,
+    CanvasRead,
+    CanvasUpdate,
+    NodeRead,
+    PresencePayload,
+    SpaceType,
+    ThreadRead,
+)
+from app.services.rough_cut import RoughCutExportRequest, export_storyboard_rough_cut
+from app.services.runtime_snapshot import build_canvas_runtime_snapshot
+from app.storage import get_storage_provider
+
+__all__ = [
+    "PresencePayload",
+    "can_access_canvas",
+    "get_latest_stream_id",
+    "publish_canvas_event",
+    "router",
+]
+
+router = APIRouter(prefix="/canvases", tags=["canvases"])
+
+_LOCAL_PRESENCE_FALLBACK: dict[str, dict[str, dict[str, Any]]] = {}
+PRESENCE_TTL_SEC = 45.0
+
+
+class CanvasCharacterCardsUpdate(BaseModel):
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@router.get("", response_model=list[CanvasRead])
+async def list_canvases(
+    space_type: SpaceType | None = Query(default=None),
+    team_id: str | None = Query(default=None),
+    folder_id: str | None = Query(default=None),
+    root_only: bool = Query(default=False),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[CanvasRead]:
+    stmt = select(Canvas).options(selectinload(Canvas.nodes), selectinload(Canvas.edges))
+    if space_type == "team":
+        team = await resolve_accessible_team(db, current_user, team_id)
+        stmt = stmt.where(Canvas.space_type == "team", Canvas.team_id == team.id)
+    elif space_type == "personal":
+        stmt = stmt.where(Canvas.user_id == current_user.id, Canvas.space_type == "personal")
+    else:
+        accessible_tids = select(Team.id).where(
+            or_(
+                Team.owner_id == current_user.id,
+                Team.id.in_(
+                    select(TeamMember.team_id).where(TeamMember.user_id == current_user.id)
+                ),
+            )
+        )
+        stmt = stmt.where(
+            Canvas.user_id == current_user.id,
+            or_(
+                Canvas.space_type != "team",
+                Canvas.team_id.is_(None),
+                Canvas.team_id.in_(accessible_tids),
+            ),
+        )
+
+    if folder_id is not None:
+        stmt = stmt.where(Canvas.folder_id == folder_id)
+    elif root_only:
+        stmt = stmt.where(Canvas.folder_id.is_(None))
+
+    stmt = stmt.order_by(Canvas.updated_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+
+    canvases = (await db.scalars(stmt)).all()
+    if not canvases:
+        return []
+    cids = [c.id for c in canvases]
+    all_threads = (
+        await db.scalars(
+            select(Thread).where(Thread.canvas_id.in_(cids)).order_by(Thread.created_at.asc())
+        )
+    ).all()
+    threads_by_canvas: dict[str, list[ThreadRead]] = {cid: [] for cid in cids}
+    for t in all_threads:
+        threads_by_canvas.setdefault(t.canvas_id, []).append(ThreadRead.model_validate(t))
+
+    results: list[CanvasRead] = []
+    for c in canvases:
+        item = CanvasRead.model_validate(c)
+        item.threads = threads_by_canvas.get(c.id, [])
+        results.append(item)
+    await populate_canvases_access_metadata(db, canvases, results, current_user.id)
+    return results
+
+
+@router.post("", response_model=CanvasRead, status_code=status.HTTP_201_CREATED)
+async def create_canvas(
+    payload: CanvasCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> CanvasRead:
+    space_type = payload.space_type
+    resolved_team_id: str | None = None
+    if payload.folder_id is not None:
+        folder = await db.get(CanvasFolder, payload.folder_id)
+        if not await has_folder_access(db, folder, current_user.id):
+            raise HTTPException(status_code=404, detail="目标文件夹不存在")
+        assert folder is not None
+        if not await can_manage_folder(db, folder, current_user.id):
+            await require_folder_edit(db, folder, current_user.id)
+        space_type = folder.space_type  # type: ignore[assignment]
+        resolved_team_id = folder.team_id
+        if space_type == "team" and not resolved_team_id:
+            team = await resolve_accessible_team(db, current_user, payload.team_id)
+            resolved_team_id = team.id
+        folder.updated_at = datetime.now(UTC)
+    elif space_type == "team":
+        team = await resolve_accessible_team(db, current_user, payload.team_id)
+        resolved_team_id = team.id
+
+    canvas = Canvas(
+        user_id=current_user.id,
+        title=payload.title,
+        description=payload.description,
+        space_type=space_type,
+        team_id=resolved_team_id,
+        folder_id=payload.folder_id,
+        settings={"memories": [], "comments": []},
+    )
+    db.add(canvas)
+    await db.flush()
+
+    reception = Thread(canvas_id=canvas.id, role="reception_desk", title="主对话")
+    db.add(reception)
+
+    initial_nodes: list[NodeRead] = []
+    if payload.seed_starter_node:
+        starter_node = CanvasNode(
+            canvas_id=canvas.id,
+            node_type="image",
+            title="图片",
+            status="idle",
+            execution_mode="agent",
+            position_x=380.0,
+            position_y=190.0,
+            config={},
+        )
+        db.add(starter_node)
+        await db.commit()
+        await db.refresh(canvas)
+        await db.refresh(starter_node)
+        initial_nodes.append(NodeRead.model_validate(starter_node))
+    else:
+        await db.commit()
+        await db.refresh(canvas)
+
+    return CanvasRead(
+        id=canvas.id,
+        title=canvas.title,
+        description=canvas.description,
+        space_type=canvas.space_type,  # type: ignore[arg-type]
+        team_id=canvas.team_id,
+        folder_id=canvas.folder_id,
+        cover_url=canvas.cover_url,
+        viewport=canvas.viewport,
+        settings=canvas.settings or {},
+        owner_id=current_user.id,
+        owner_name=user_display_name(current_user),
+        can_edit=True,
+        access_role="owner",
+        pending_request_id=None,
+        nodes=initial_nodes,
+        edges=[],
+        threads=[ThreadRead.model_validate(reception)],
+        created_at=canvas.created_at,
+        updated_at=canvas.updated_at,
+    )
+
+
+@router.post("/batch")
+async def batch_canvas_action(
+    payload: CanvasBatchActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    raw_canvases = list(
+        (
+            await db.scalars(
+                select(Canvas).where(Canvas.id.in_(payload.canvas_ids))
+            )
+        ).all()
+    )
+    canvases = [
+        c for c in raw_canvases if await has_canvas_access(db, c, current_user.id)
+    ]
+    if not canvases:
+        return {"affected": 0}
+
+    if payload.action == "delete":
+        for c in canvases:
+            if not await can_manage_canvas(db, c, current_user.id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="仅画布创建者可删除画布",
+                )
+        del_cids = [c.id for c in canvases]
+        await cleanup_resource_permissions(db, canvas_ids=del_cids)
+        await db.execute(delete(Canvas).where(Canvas.id.in_(del_cids)))
+        await db.commit()
+        return {"affected": len(canvases)}
+
+    if payload.action == "move_to_folder":
+        for c in canvases:
+            if not await can_manage_canvas(db, c, current_user.id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="仅画布创建者可更改画布归属空间或文件夹",
+                )
+        target_space: str | None = None
+        target_team_id: str | None = None
+        has_target_folder = payload.target_folder_id is not None
+        if has_target_folder:
+            folder = await db.get(CanvasFolder, payload.target_folder_id)
+            if not await has_folder_access(db, folder, current_user.id):
+                raise HTTPException(status_code=404, detail="目标文件夹不存在")
+            assert folder is not None
+            if not await can_manage_folder(db, folder, current_user.id):
+                await require_folder_edit(db, folder, current_user.id)
+            target_space = folder.space_type
+            target_team_id = folder.team_id
+            if target_space == "team" and not target_team_id:
+                team = await resolve_accessible_team(db, current_user, None)
+                target_team_id = team.id
+            if target_space == "personal":
+                for c in canvases:
+                    require_canvas_owner(c, current_user.id)
+            else:
+                for c in canvases:
+                    if target_team_id != c.team_id and c.user_id != current_user.id:
+                        require_canvas_owner(c, current_user.id)
+            folder.updated_at = datetime.now(UTC)
+
+        cleanup_cids: list[str] = []
+        for c in canvases:
+            old_space = c.space_type
+            old_tid = c.team_id
+            c.folder_id = payload.target_folder_id
+            if has_target_folder and target_space is not None:
+                c.space_type = target_space
+                c.team_id = target_team_id
+            elif c.space_type == "team" and not c.team_id:
+                team = await resolve_accessible_team(db, current_user, None)
+                c.team_id = team.id
+            if (old_space == "team" and c.space_type == "personal") or (
+                old_tid is not None and old_tid != c.team_id
+            ):
+                cleanup_cids.append(c.id)
+            c.updated_at = datetime.now(UTC)
+
+        if cleanup_cids:
+            await cleanup_resource_permissions(db, canvas_ids=cleanup_cids)
+        await db.commit()
+        return {"affected": len(canvases)}
+
+    if payload.action == "move_to_space":
+        if payload.target_space_type is None:
+            raise HTTPException(status_code=400, detail="缺少 target_space_type")
+        for c in canvases:
+            if not await can_manage_canvas(db, c, current_user.id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="仅画布创建者可更改画布归属空间或文件夹",
+                )
+            if payload.target_space_type == "personal":
+                require_canvas_owner(c, current_user.id)
+
+        resolved_move_team_id: str | None = None
+        if payload.target_space_type == "team":
+            team = await resolve_accessible_team(db, current_user, payload.target_team_id)
+            resolved_move_team_id = team.id
+            for c in canvases:
+                if resolved_move_team_id != c.team_id and c.user_id != current_user.id:
+                    require_canvas_owner(c, current_user.id)
+
+        cleanup_cids = []
+        for c in canvases:
+            old_space = c.space_type
+            old_tid = c.team_id
+            c.space_type = payload.target_space_type
+            c.team_id = resolved_move_team_id
+            c.folder_id = None
+            c.updated_at = datetime.now(UTC)
+            if (old_space == "team" and c.space_type == "personal") or (
+                old_tid is not None and old_tid != c.team_id
+            ):
+                cleanup_cids.append(c.id)
+
+        if cleanup_cids:
+            await cleanup_resource_permissions(db, canvas_ids=cleanup_cids)
+        await db.commit()
+        return {"affected": len(canvases)}
+
+    raise HTTPException(status_code=400, detail="不支持的批量操作")
+
+
+@router.get("/{canvas_id}", response_model=CanvasRead)
+async def get_canvas(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> CanvasRead:
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, load_graph=True)
+
+    threads = (
+        await db.scalars(
+            select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc())
+        )
+    ).all()
+    out = CanvasRead.model_validate(canvas)
+    out.threads = [ThreadRead.model_validate(t) for t in threads]
+    await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
+    return out
+
+
+@router.post("/{canvas_id}/presence")
+async def report_canvas_presence(
+    canvas_id: str,
+    payload: PresencePayload,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Update online collaborator viewport & broadcast Follow/Spotlight events."""
+    canvas = await get_accessible_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
+    allow_spotlight = bool(payload.spotlight and can_edit)
+
+    now_ts = time.time()
+    entry = {
+        "user_id": current_user.id,
+        "username": current_user.username,
+        "nickname": current_user.nickname,
+        "x": payload.x,
+        "y": payload.y,
+        "zoom": payload.zoom,
+        "viewport_w": payload.viewport_w,
+        "viewport_h": payload.viewport_h,
+        "client_id": payload.client_id,
+        "active_node_ids": payload.active_node_ids[:16],
+        "editing_node_id": payload.editing_node_id if can_edit else None,
+        "editing_node_title": (
+            (payload.editing_node_title or "")[:80]
+            if (can_edit and payload.editing_node_id)
+            else None
+        ),
+        "ts": now_ts,
+    }
+
+    member_key = f"{current_user.id}:{(payload.client_id or 'default')[:64]}"
+    bucket = _LOCAL_PRESENCE_FALLBACK.setdefault(canvas_id, {})
+    for k, old_info in list(bucket.items()):
+        if now_ts - float(old_info.get("ts", 0)) > PRESENCE_TTL_SEC:
+            bucket.pop(k, None)
+    bucket[member_key] = entry
+    if len(_LOCAL_PRESENCE_FALLBACK) > 512:
+        oldest_cid = next(iter(_LOCAL_PRESENCE_FALLBACK))
+        if oldest_cid != canvas_id:
+            _LOCAL_PRESENCE_FALLBACK.pop(oldest_cid, None)
+
+    try:
+        redis = get_redis()
+        pkey = f"lumen:presence:{canvas_id}"
+        await redis.hset(pkey, member_key, json.dumps(entry, ensure_ascii=False))
+        await redis.expire(pkey, 60)
+        await publish_canvas_event(
+            canvas_id,
+            CanvasEvent(
+                type="collab.spotlight" if allow_spotlight else "collab.presence",
+                canvas_id=canvas_id,
+                data=entry,
+            ),
+        )
+    except Exception:
+        pass
+
+    return {"ok": True}
+
+
+@router.get("/{canvas_id}/presence")
+async def list_canvas_presence(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    await get_accessible_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+
+    now_ts = time.time()
+    members_by_user: dict[str, dict[str, Any]] = {}
+
+    bucket = _LOCAL_PRESENCE_FALLBACK.get(canvas_id, {})
+    for k, info in list(bucket.items()):
+        ts_val = float(info.get("ts", 0))
+        if now_ts - ts_val <= PRESENCE_TTL_SEC:
+            uid = str(info.get("user_id") or k.split(":", 1)[0])
+            prev = members_by_user.get(uid)
+            if prev is None or ts_val >= float(prev.get("ts", 0)):
+                members_by_user[uid] = info
+        else:
+            bucket.pop(k, None)
+
+    try:
+        redis = get_redis()
+        raw_map = await redis.hgetall(f"lumen:presence:{canvas_id}")
+        for mkey, raw_json in raw_map.items():
+            try:
+                parsed = json.loads(raw_json)
+            except Exception:
+                continue
+            ts_val = float(parsed.get("ts", 0))
+            if now_ts - ts_val <= PRESENCE_TTL_SEC:
+                uid = str(parsed.get("user_id") or mkey.split(":", 1)[0])
+                prev = members_by_user.get(uid)
+                if prev is None or ts_val >= float(prev.get("ts", 0)):
+                    members_by_user[uid] = parsed
+    except Exception:
+        pass
+
+    if current_user.id not in members_by_user:
+        members_by_user[current_user.id] = {
+            "user_id": current_user.id,
+            "username": current_user.username,
+            "nickname": current_user.nickname,
+            "x": 0.0,
+            "y": 0.0,
+            "zoom": 1.0,
+            "ts": now_ts,
+        }
+    return list(members_by_user.values())
+
+
+@router.get("/{canvas_id}/character-cards")
+async def get_canvas_character_cards(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
+    return {
+        "canvas_id": canvas.id,
+        "can_edit": can_edit,
+        "items": list((canvas.settings or {}).get("character_cards") or []),
+    }
+
+
+@router.put("/{canvas_id}/character-cards")
+async def put_canvas_character_cards(
+    canvas_id: str,
+    payload: CanvasCharacterCardsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, for_update=True)
+    sanitized = sanitize_character_cards(payload.items, max_items=MAX_CHARACTER_CARDS)
+    c_settings = dict(canvas.settings or {})
+    c_settings["character_cards"] = sanitized
+    canvas.settings = c_settings
+    flag_modified(canvas, "settings")
+    canvas.updated_at = datetime.now(UTC)
+    await db.commit()
+
+    try:
+        await publish_canvas_event(
+            canvas.id,
+            CanvasEvent(
+                type="canvas.character_cards.updated",
+                canvas_id=canvas.id,
+                data={"items": sanitized},
+            ),
+        )
+    except Exception:
+        pass
+
+    return {
+        "canvas_id": canvas.id,
+        "can_edit": True,
+        "items": sanitized,
+    }
+
+
+class CanvasCommentCreate(BaseModel):
+    text: str = Field(..., min_length=1, max_length=500)
+    node_id: str | None = None
+    x: float = 0.0
+    y: float = 0.0
+
+
+class CanvasCommentReplyCreate(BaseModel):
+    text: str = Field(..., min_length=1, max_length=400)
+
+
+class CanvasCommentResolveUpdate(BaseModel):
+    resolved: bool
+
+
+async def _publish_comments_updated(canvas_id: str, items: list[dict[str, Any]]) -> None:
+    try:
+        await publish_canvas_event(
+            canvas_id,
+            CanvasEvent(
+                type="canvas.comments.updated",
+                canvas_id=canvas_id,
+                data={"items": items},
+            ),
+        )
+    except Exception:
+        pass
+
+
+@router.get("/{canvas_id}/comments")
+async def get_canvas_comments(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
+    return {
+        "canvas_id": canvas.id,
+        "can_edit": can_edit,
+        "items": list((canvas.settings or {}).get("comments") or []),
+    }
+
+
+@router.post("/{canvas_id}/comments")
+async def create_canvas_comment(
+    canvas_id: str,
+    payload: CanvasCommentCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    clean_text = payload.text.strip()[:500]
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="批注内容不能为空")
+    if not (math.isfinite(payload.x) and math.isfinite(payload.y)):
+        raise HTTPException(status_code=400, detail="无效的批注坐标")
+
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, for_update=True)
+    node_id = payload.node_id.strip() if payload.node_id and payload.node_id.strip() else None
+    eff_x = float(payload.x)
+    eff_y = float(payload.y)
+
+    if node_id is not None:
+        node = await db.get(CanvasNode, node_id)
+        if node is None or node.canvas_id != canvas.id:
+            raise HTTPException(status_code=404, detail="关联节点不存在或不在当前画布")
+        if eff_x == 0.0 and eff_y == 0.0:
+            eff_x = float(node.position_x)
+            eff_y = float(node.position_y)
+
+    comment_obj: dict[str, Any] = {
+        "id": generate_id("cmt"),
+        "x": round(eff_x, 1),
+        "y": round(eff_y, 1),
+        "text": clean_text,
+        "node_id": node_id,
+        "resolved": False,
+        "author": user_display_name(current_user),
+        "author_id": current_user.id,
+        "replies": [],
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+
+    c_settings = dict(canvas.settings or {})
+    comments = [dict(c) for c in list(c_settings.get("comments") or []) if isinstance(c, dict)]
+    comments.append(comment_obj)
+    comments = comments[-100:]
+    c_settings["comments"] = comments
+    canvas.settings = c_settings
+    flag_modified(canvas, "settings")
+    canvas.updated_at = datetime.now(UTC)
+    await db.commit()
+
+    await _publish_comments_updated(canvas.id, comments)
+    return {"comment": comment_obj, "items": comments}
+
+
+@router.post("/{canvas_id}/comments/{comment_id}/reply")
+async def reply_canvas_comment(
+    canvas_id: str,
+    comment_id: str,
+    payload: CanvasCommentReplyCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    clean_text = payload.text.strip()[:400]
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="回复内容不能为空")
+
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, for_update=True)
+    c_settings = dict(canvas.settings or {})
+    comments = [dict(c) for c in list(c_settings.get("comments") or []) if isinstance(c, dict)]
+    target_cmt = next((c for c in comments if c.get("id") == comment_id), None)
+    if target_cmt is None:
+        raise HTTPException(status_code=404, detail="未找到该批注")
+
+    reply_obj: dict[str, Any] = {
+        "id": generate_id("rpl"),
+        "author": user_display_name(current_user),
+        "author_id": current_user.id,
+        "text": clean_text,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    replies = [dict(r) for r in list(target_cmt.get("replies") or []) if isinstance(r, dict)]
+    replies.append(reply_obj)
+    target_cmt["replies"] = replies[-30:]
+
+    c_settings["comments"] = comments
+    canvas.settings = c_settings
+    flag_modified(canvas, "settings")
+    canvas.updated_at = datetime.now(UTC)
+    await db.commit()
+
+    await _publish_comments_updated(canvas.id, comments)
+    return {"comment": target_cmt, "items": comments}
+
+
+@router.patch("/{canvas_id}/comments/{comment_id}")
+async def update_canvas_comment_resolved(
+    canvas_id: str,
+    comment_id: str,
+    payload: CanvasCommentResolveUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, for_update=True)
+    can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
+
+    c_settings = dict(canvas.settings or {})
+    comments = [dict(c) for c in list(c_settings.get("comments") or []) if isinstance(c, dict)]
+    target_cmt = next((c for c in comments if c.get("id") == comment_id), None)
+    if target_cmt is None:
+        raise HTTPException(status_code=404, detail="未找到该批注")
+
+    if not (can_edit or target_cmt.get("author_id") == current_user.id):
+        raise HTTPException(status_code=403, detail="仅画布编辑者或批注发布人可更改解决状态")
+
+    target_cmt["resolved"] = bool(payload.resolved)
+    c_settings["comments"] = comments
+    canvas.settings = c_settings
+    flag_modified(canvas, "settings")
+    canvas.updated_at = datetime.now(UTC)
+    await db.commit()
+
+    await _publish_comments_updated(canvas.id, comments)
+    return {"comment": target_cmt, "items": comments}
+
+
+@router.delete("/{canvas_id}/comments/{comment_id}")
+async def delete_canvas_comment(
+    canvas_id: str,
+    comment_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, for_update=True)
+    can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
+
+    c_settings = dict(canvas.settings or {})
+    comments = [dict(c) for c in list(c_settings.get("comments") or []) if isinstance(c, dict)]
+    target_cmt = next((c for c in comments if c.get("id") == comment_id), None)
+    if target_cmt is None:
+        raise HTTPException(status_code=404, detail="未找到该批注")
+
+    if not (can_edit or target_cmt.get("author_id") == current_user.id):
+        raise HTTPException(status_code=403, detail="仅画布编辑者或批注发布人可删除该批注")
+
+    comments = [c for c in comments if c.get("id") != comment_id]
+    c_settings["comments"] = comments
+    canvas.settings = c_settings
+    flag_modified(canvas, "settings")
+    canvas.updated_at = datetime.now(UTC)
+    await db.commit()
+
+    await _publish_comments_updated(canvas.id, comments)
+    return {"ok": True, "items": comments}
+
+
+@router.post("/{canvas_id}/rough-cut")
+async def export_canvas_rough_cut(
+    canvas_id: str,
+    payload: RoughCutExportRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if payload.save_to_canvas:
+        canvas = await get_editable_canvas(db, canvas_id, current_user.id)
+    else:
+        canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    return await export_storyboard_rough_cut(
+        db=db,
+        canvas=canvas,
+        payload=payload,
+        requester_user_id=current_user.id,
+        storage=get_storage_provider(),
+    )
+
+
+@router.get("/{canvas_id}/runtime-snapshot")
+async def get_canvas_runtime_snapshot(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Hydrate threads, messages, active/recent AgentRuns, pending confirmations & stream cursor atomically."""
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    return await build_canvas_runtime_snapshot(db, canvas, current_user_id=current_user.id)
+
+
+@router.patch("/{canvas_id}", response_model=CanvasRead)
+async def update_canvas(
+    canvas_id: str,
+    payload: CanvasUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> CanvasRead:
+    canvas = await get_accessible_canvas(
+        db, canvas_id, current_user.id, load_graph=True, for_update=True
+    )
+
+    old_space_type = canvas.space_type
+    old_team_id = canvas.team_id
+    is_manager = await can_manage_canvas(db, canvas, current_user.id)
+
+    updates = payload.model_dump(exclude_unset=True)
+    # Prevent ownership / space / folder / team hijacking by non-manager collaborators!
+    if any(k in updates for k in ("space_type", "folder_id", "team_id")):
+        if not is_manager:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="仅画布创建者可更改画布归属空间或文件夹",
+            )
+    await require_canvas_edit(db, canvas, current_user.id)
+
+    if any(k in updates for k in ("space_type", "folder_id", "team_id")):
+        if "folder_id" in updates and updates["folder_id"] is not None:
+            folder = await db.get(CanvasFolder, updates["folder_id"])
+            if not await has_folder_access(db, folder, current_user.id):
+                raise HTTPException(status_code=404, detail="目标文件夹不存在")
+            assert folder is not None
+            if not await can_manage_folder(db, folder, current_user.id):
+                await require_folder_edit(db, folder, current_user.id)
+            if folder.space_type == "personal":
+                require_canvas_owner(canvas, current_user.id)
+                updates["space_type"] = "personal"
+                updates["team_id"] = None
+            else:
+                eff_fld_tid = folder.team_id
+                if not eff_fld_tid:
+                    team = await resolve_accessible_team(db, current_user, None)
+                    eff_fld_tid = team.id
+                if eff_fld_tid != canvas.team_id and canvas.user_id != current_user.id:
+                    require_canvas_owner(canvas, current_user.id)
+                updates["space_type"] = "team"
+                updates["team_id"] = eff_fld_tid
+            folder.updated_at = datetime.now(UTC)
+        else:
+            eff_space = updates.get("space_type", canvas.space_type)
+            if eff_space == "personal":
+                require_canvas_owner(canvas, current_user.id)
+                updates["space_type"] = "personal"
+                updates["team_id"] = None
+                if old_space_type != "personal":
+                    updates["folder_id"] = None
+            else:
+                updates["space_type"] = "team"
+                if old_space_type != "team":
+                    updates["folder_id"] = None
+                req_tid = updates.get("team_id")
+                if req_tid is not None:
+                    team = await resolve_accessible_team(db, current_user, req_tid)
+                    resolved_tid = team.id
+                elif canvas.team_id and await is_team_member_or_owner(
+                    db, canvas.team_id, current_user.id
+                ):
+                    resolved_tid = canvas.team_id
+                else:
+                    team = await resolve_accessible_team(db, current_user, None)
+                    resolved_tid = team.id
+
+                if resolved_tid != canvas.team_id:
+                    if canvas.user_id != current_user.id:
+                        require_canvas_owner(canvas, current_user.id)
+                    if "folder_id" not in updates:
+                        updates["folder_id"] = None
+                updates["team_id"] = resolved_tid
+
+    if "settings" in updates and updates["settings"] is not None:
+        inc_settings = dict(updates.pop("settings"))
+        cur_settings = dict(canvas.settings or {})
+        inc_settings.pop("thread_summaries", None)
+        if not is_manager:
+            inc_settings.pop("shared_public", None)
+        if "memories" in inc_settings and inc_settings["memories"] is not None:
+            inc_settings["memories"] = sanitize_memory_items(
+                inc_settings["memories"], max_items=MAX_PROJECT_MEMORIES
+            )
+        if "character_cards" in inc_settings and inc_settings["character_cards"] is not None:
+            inc_settings["character_cards"] = sanitize_character_cards(
+                inc_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
+            )
+        merged_settings = {**cur_settings, **inc_settings}
+        canvas.settings = merged_settings
+        flag_modified(canvas, "settings")
+
+    if "viewport" in updates and updates["viewport"] is not None:
+        canvas.viewport = dict(updates.pop("viewport"))
+        flag_modified(canvas, "viewport")
+
+    for k, v in updates.items():
+        setattr(canvas, k, v)
+
+    # Guarantee invariant: team root canvases can never end up with `team_id == None`
+    if canvas.space_type == "team" and canvas.folder_id is None and canvas.team_id is None:
+        fallback_team = await resolve_accessible_team(db, current_user, None)
+        canvas.team_id = fallback_team.id
+
+    if (old_space_type == "team" and canvas.space_type == "personal") or (
+        old_team_id is not None and old_team_id != canvas.team_id
+    ):
+        await cleanup_resource_permissions(db, canvas_ids=[canvas.id])
+
+    canvas.updated_at = datetime.now(UTC)
+
+    await db.commit()
+    await db.refresh(canvas)
+
+    threads = (
+        await db.scalars(
+            select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc())
+        )
+    ).all()
+    out = CanvasRead.model_validate(canvas)
+    out.threads = [ThreadRead.model_validate(t) for t in threads]
+    await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
+    return out
+
+
+@router.delete("/{canvas_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_canvas(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    if not await can_manage_canvas(db, canvas, current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅画布创建者可删除画布",
+        )
+    await cleanup_resource_permissions(db, canvas_ids=[canvas.id])
+    await db.delete(canvas)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

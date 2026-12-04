@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="Lumen — 多模态无限画布与智能创作工作台" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>Lumen — 从一句话，到一部片子</title>
+    <script>
+      (function () {
+        try {
+          var m = localStorage.getItem('lumen_theme_mode') || 'dark';
+          var d =
+            m === 'dark' ||
+            (m === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var r = document.documentElement;
+          r.classList.toggle('dark', d);
+          r.dataset.theme = d ? 'dark' : 'light';
+          r.style.colorScheme = d ? 'dark' : 'light';
+          r.style.backgroundColor = d ? '#0b0c0f' : '#f4f4f2';
+          var loc = localStorage.getItem('lumen_locale');
+          if (loc === 'zh-CN' || loc === 'zh-TW' || loc === 'en') r.lang = loc;
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-canvas text-fg antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

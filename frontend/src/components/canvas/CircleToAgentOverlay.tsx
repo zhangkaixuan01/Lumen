@@ -1,0 +1,1682 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useReactFlow, useStore } from '@xyflow/react';
+import {
+  ArrowUp,
+  Check,
+  Eraser,
+  Mic,
+  Palette,
+  Trash2,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
+import { Badge, Button, IconButton, Kbd, SegmentedControl, Tooltip } from '@/components/ui';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { triggerReceptionRun, uploadAssetApi, uploadAssetFile } from '@/lib/api';
+import { LAYERS } from '@/lib/layers';
+import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
+import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { LumenNode, NodeModality } from '@/types/canvas';
+
+interface FlowPoint {
+  x: number;
+  y: number;
+}
+
+type MarkKind = 'point' | 'loop' | 'arrow';
+
+interface MatchedTargetItem {
+  id: string;
+  title: string;
+  isGroup?: boolean;
+  modality?: NodeModality;
+  imageUrl?: string;
+  bounds: { x: number; y: number; w: number; h: number };
+}
+
+interface RegionNorm {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface AnnotationMark {
+  id: string;
+  kind: MarkKind;
+  points: FlowPoint[];
+  color: string;
+  strokeWidth: number;
+  note: string;
+  targetNodes: MatchedTargetItem[];
+  targetNodeId?: string;
+  targetNodeTitle?: string;
+  sourceNodeId?: string;
+  sourceNodeTitle?: string;
+  sourceBounds?: { x: number; y: number; w: number; h: number };
+  regionNorm?: RegionNorm;
+  bbox?: { x: number; y: number; w: number; h: number };
+  centerAnchor: FlowPoint;
+}
+
+/**
+ * 16-color Studio Markup Palette (2×8 rectangular grid, neutral slate #94A3B8).
+ */
+const STUDIO_SWATCHES: readonly { color: string; label: string }[] = [
+  { color: '#EF4444', label: '绯红' },
+  { color: '#F97316', label: '暖橙' },
+  { color: '#FACC15', label: '明黄' },
+  { color: '#84CC16', label: '青柠绿' },
+  { color: '#34D399', label: '薄荷绿' },
+  { color: '#2DD4BF', label: '青碧' },
+  { color: '#38BDF8', label: '晴空蓝' },
+  { color: '#60A5FA', label: '矢车菊蓝' },
+  { color: '#818CF8', label: '靛蓝紫' },
+  { color: '#C084FC', label: '薰衣草紫' },
+  { color: '#F472B6', label: '樱花粉' },
+  { color: '#FCA5A5', label: '珊瑚粉' },
+  { color: '#FDBA74', label: '琥珀橙' },
+  { color: '#FFFFFF', label: '纯白' },
+  { color: '#94A3B8', label: '岩板灰' },
+  { color: '#18181B', label: '曜石黑' },
+];
+
+const QUICK_COLOR_DOTS: readonly { color: string; label: string }[] = [
+  { color: '#EF4444', label: '绯红' },
+  { color: '#F97316', label: '暖橙' },
+  { color: '#FACC15', label: '明黄' },
+  { color: '#34D399', label: '薄荷绿' },
+  { color: '#38BDF8', label: '晴空蓝' },
+  { color: '#C084FC', label: '薰衣草紫' },
+  { color: '#FFFFFF', label: '纯白' },
+];
+
+type StrokeKey = '4' | '7' | '11';
+
+const STROKE_OPTIONS: readonly { value: StrokeKey; width: number; label: string }[] = [
+  { value: '4', width: 4, label: '细' },
+  { value: '7', width: 7, label: '中' },
+  { value: '11', width: 11, label: '粗' },
+];
+
+const SUMMARY_DICTATION_KEY = '__summary__';
+const IDLE_TRANSFORM: [number, number, number] = [0, 0, 1];
+
+function dist(a: FlowPoint, b: FlowPoint): number {
+  return Math.hypot(b.x - a.x, b.y - a.y);
+}
+
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, Math.round(v * 1000) / 1000));
+}
+
+function classifyGesture(pts: FlowPoint[], zoom: number): MarkKind {
+  if (pts.length < 2) return 'point';
+  let arcLen = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    arcLen += dist(pts[i - 1], pts[i]);
+  }
+  const screenLen = arcLen * zoom;
+  if (screenLen < 10) return 'point';
+
+  const chordScreen = dist(pts[0], pts[pts.length - 1]) * zoom;
+  if (chordScreen < Math.max(52, screenLen * 0.36)) {
+    return 'loop';
+  }
+  return 'arrow';
+}
+
+function buildSmoothSvgPath(pts: FlowPoint[]): string {
+  if (pts.length === 0) return '';
+  if (pts.length === 1) {
+    const p = pts[0];
+    return `M ${p.x} ${p.y} L ${p.x + 0.01} ${p.y + 0.01}`;
+  }
+  if (pts.length === 2) {
+    return `M ${pts[0].x} ${pts[0].y} L ${pts[1].x} ${pts[1].y}`;
+  }
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const midX = (pts[i].x + pts[i + 1].x) / 2;
+    const midY = (pts[i].y + pts[i + 1].y) / 2;
+    d += ` Q ${pts[i].x.toFixed(1)} ${pts[i].y.toFixed(1)}, ${midX.toFixed(1)} ${midY.toFixed(1)}`;
+  }
+  const last = pts[pts.length - 1];
+  d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+  return d;
+}
+
+function computeArrowHeadPolygon(pts: FlowPoint[], headSize: number): string | null {
+  if (pts.length < 2) return null;
+  const tip = pts[pts.length - 1];
+  let ref = pts[0];
+  for (let i = pts.length - 2; i >= 0; i -= 1) {
+    if (dist(pts[i], tip) >= headSize * 0.7) {
+      ref = pts[i];
+      break;
+    }
+  }
+  const angle = Math.atan2(tip.y - ref.y, tip.x - ref.x);
+  const spread = Math.PI / 6.2;
+  const x1 = tip.x + Math.cos(angle) * (headSize * 0.28);
+  const y1 = tip.y + Math.sin(angle) * (headSize * 0.28);
+  const x2 = x1 - Math.cos(angle - spread) * headSize;
+  const y2 = y1 - Math.sin(angle - spread) * headSize;
+  const x3 = x1 - Math.cos(angle + spread) * headSize;
+  const y3 = y1 - Math.sin(angle + spread) * headSize;
+  return `${x1.toFixed(1)},${y1.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)} ${x3.toFixed(1)},${y3.toFixed(1)}`;
+}
+
+function getBadgeFlowPosition(mark: AnnotationMark): FlowPoint {
+  if (mark.points.length === 0) return { x: 0, y: 0 };
+  if (mark.kind === 'loop') {
+    let topPt = mark.points[0];
+    for (const p of mark.points) {
+      if (p.y < topPt.y) topPt = p;
+    }
+    return topPt;
+  }
+  return mark.points[0];
+}
+
+function getNoteAnchorFlowPosition(mark: AnnotationMark): FlowPoint {
+  if (mark.points.length === 0) return { x: 0, y: 0 };
+  if (mark.kind === 'loop') {
+    let minX = Infinity;
+    let maxY = -Infinity;
+    for (const p of mark.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { x: minX, y: maxY + 14 };
+  }
+  if (mark.kind === 'arrow') {
+    return { x: mark.points[0].x + 22, y: mark.points[0].y + 8 };
+  }
+  return { x: mark.points[0].x + 20, y: mark.points[0].y + 10 };
+}
+
+function toTargetItem(n: LumenNode): MatchedTargetItem {
+  if (n.type === 'groupNode') {
+    const w = Number(n.measured?.width ?? n.style?.width ?? 560);
+    const h = Number(n.measured?.height ?? n.style?.height ?? 340);
+    return {
+      id: n.id,
+      title: n.data.title || '新建组',
+      isGroup: true,
+      bounds: { x: n.position.x, y: n.position.y, w, h },
+    };
+  }
+  const w = n.measured?.width ?? n.width ?? n.data.cardWidth ?? 256;
+  const h = n.measured?.height ?? n.height ?? n.data.cardHeight ?? 256;
+  return {
+    id: n.id,
+    title: n.data.title || n.data.modality,
+    modality: n.data.modality,
+    imageUrl: n.data.output?.url || n.data.output?.thumbnail_url,
+    bounds: { x: n.position.x, y: n.position.y, w, h },
+  };
+}
+
+function detectTargetNodes(
+  kind: MarkKind,
+  pts: FlowPoint[],
+): {
+  targetNodes: MatchedTargetItem[];
+  sourceNode?: MatchedTargetItem;
+  regionNorm?: RegionNorm;
+  bbox?: { x: number; y: number; w: number; h: number };
+  centerAnchor: FlowPoint;
+} {
+  if (pts.length === 0) {
+    return { targetNodes: [], centerAnchor: { x: 0, y: 0 } };
+  }
+  const allVisible = useCanvasStore
+    .getState()
+    .nodes.filter((n) => !n.hidden && (n.type === 'mediaNode' || n.type === 'groupNode'));
+  const mediaItems = allVisible.filter((n) => n.type === 'mediaNode').map(toTargetItem);
+  const groupItems = allVisible.filter((n) => n.type === 'groupNode').map(toTargetItem);
+
+  const hitPoint = (pt: FlowPoint, pad: number): MatchedTargetItem | undefined => {
+    for (let i = mediaItems.length - 1; i >= 0; i -= 1) {
+      const b = mediaItems[i].bounds;
+      if (
+        pt.x >= b.x - pad &&
+        pt.x <= b.x + b.w + pad &&
+        pt.y >= b.y - pad &&
+        pt.y <= b.y + b.h + pad
+      ) {
+        return mediaItems[i];
+      }
+    }
+    for (let i = groupItems.length - 1; i >= 0; i -= 1) {
+      const b = groupItems[i].bounds;
+      if (
+        pt.x >= b.x - pad &&
+        pt.x <= b.x + b.w + pad &&
+        pt.y >= b.y - pad &&
+        pt.y <= b.y + b.h + pad
+      ) {
+        return groupItems[i];
+      }
+    }
+    return undefined;
+  };
+
+  if (kind === 'point') {
+    const p = pts[0];
+    const hit = hitPoint(p, 16);
+    return {
+      targetNodes: hit ? [hit] : [],
+      centerAnchor: { x: Math.round(p.x), y: Math.round(p.y) },
+    };
+  }
+
+  if (kind === 'arrow') {
+    const startPt = pts[0];
+    const endPt = pts[pts.length - 1];
+    const src = hitPoint(startPt, 24);
+    const tgtCandidate = hitPoint(endPt, 42);
+    const tgt = tgtCandidate && tgtCandidate.id === src?.id ? undefined : tgtCandidate;
+    return {
+      targetNodes: tgt ? [tgt] : [],
+      sourceNode: src,
+      centerAnchor: { x: Math.round(endPt.x), y: Math.round(endPt.y) },
+    };
+  }
+
+  // Loop: compute exact bbox + geometric center ((minX + maxX)/2, (minY + maxY)/2)
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const bbox = {
+    x: Math.round(minX),
+    y: Math.round(minY),
+    w: Math.max(1, Math.round(maxX - minX)),
+    h: Math.max(1, Math.round(maxY - minY)),
+  };
+  const centerAnchor = {
+    x: Math.round((minX + maxX) / 2),
+    y: Math.round((minY + maxY) / 2),
+  };
+
+  const hitMedia: MatchedTargetItem[] = [];
+  for (const it of mediaItems) {
+    const b = it.bounds;
+    const interX1 = Math.max(minX, b.x);
+    const interY1 = Math.max(minY, b.y);
+    const interX2 = Math.min(maxX, b.x + b.w);
+    const interY2 = Math.min(maxY, b.y + b.h);
+    if (interX2 > interX1 && interY2 > interY1) {
+      hitMedia.push(it);
+    }
+  }
+
+  // Sub-region crop detection when a loop lies mostly inside a single image node (< 85% of node area)
+  if (hitMedia.length === 1 && hitMedia[0].modality === 'image') {
+    const imgItem = hitMedia[0];
+    const b = imgItem.bounds;
+    const interX1 = Math.max(minX, b.x);
+    const interY1 = Math.max(minY, b.y);
+    const interX2 = Math.min(maxX, b.x + b.w);
+    const interY2 = Math.min(maxY, b.y + b.h);
+    const interW = Math.max(0, interX2 - interX1);
+    const interH = Math.max(0, interY2 - interY1);
+    const loopArea = Math.max(1, (maxX - minX) * (maxY - minY));
+    const interArea = interW * interH;
+    const nodeArea = Math.max(1, b.w * b.h);
+
+    if (interArea >= loopArea * 0.6 && loopArea < nodeArea * 0.85 && interW >= 12 && interH >= 12) {
+      const regionNorm: RegionNorm = {
+        x: clamp01((interX1 - b.x) / b.w),
+        y: clamp01((interY1 - b.y) / b.h),
+        w: clamp01(interW / b.w),
+        h: clamp01(interH / b.h),
+      };
+      return {
+        targetNodes: [imgItem],
+        regionNorm,
+        bbox,
+        centerAnchor,
+      };
+    }
+  }
+
+  const hitGroups: MatchedTargetItem[] = [];
+  for (const grp of groupItems) {
+    const b = grp.bounds;
+    const interX1 = Math.max(minX, b.x);
+    const interY1 = Math.max(minY, b.y);
+    const interX2 = Math.min(maxX, b.x + b.w);
+    const interY2 = Math.min(maxY, b.y + b.h);
+    if (interX2 > interX1 && interY2 > interY1) {
+      const interArea = (interX2 - interX1) * (interY2 - interY1);
+      const grpArea = Math.max(1, b.w * b.h);
+      if (interArea >= grpArea * 0.35 || hitMedia.length === 0) {
+        hitGroups.push(grp);
+      }
+    }
+  }
+
+  return {
+    targetNodes: [...hitMedia, ...hitGroups],
+    bbox,
+    centerAnchor,
+  };
+}
+
+/**
+ * Best-effort lightweight visual crop upload for sub-region image loops (never blocks on CORS).
+ */
+async function tryUploadImageRegionCrop(
+  imageUrl: string,
+  region: RegionNorm,
+): Promise<string | null> {
+  try {
+    const cropPromise = new Promise<string | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const sx = Math.round(region.x * img.naturalWidth);
+          const sy = Math.round(region.y * img.naturalHeight);
+          const sw = Math.max(16, Math.round(region.w * img.naturalWidth));
+          const sh = Math.max(16, Math.round(region.h * img.naturalHeight));
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1, 768 / Math.max(sw, sh));
+          canvas.width = Math.max(16, Math.round(sw * scale));
+          canvas.height = Math.max(16, Math.round(sh * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(
+            (blob) => {
+              if (!blob) {
+                resolve(null);
+                return;
+              }
+              const file = new File([blob], `region_crop_${Date.now()}.jpg`, {
+                type: 'image/jpeg',
+              });
+              uploadAssetApi(file)
+                .then((res) => resolve(res.url))
+                .catch(() => resolve(null));
+            },
+            'image/jpeg',
+            0.88,
+          );
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = imageUrl;
+    });
+
+    const timeoutPromise = new Promise<null>((resolve) => {
+      window.setTimeout(() => resolve(null), 2200);
+    });
+    return await Promise.race([cropPromise, timeoutPromise]);
+  } catch {
+    return null;
+  }
+}
+
+function formatMarkTargetLabel(mark: AnnotationMark): string {
+  if (mark.kind === 'arrow') {
+    if (mark.sourceNodeTitle && mark.targetNodeTitle) {
+      return `@${mark.sourceNodeTitle} → @${mark.targetNodeTitle}`;
+    }
+    if (mark.sourceNodeTitle) {
+      return `@${mark.sourceNodeTitle} → 画布位置`;
+    }
+    if (mark.targetNodeTitle) {
+      return `指向 @${mark.targetNodeTitle}`;
+    }
+    return '箭头指向位置';
+  }
+  if (mark.regionNorm && mark.targetNodeTitle) {
+    return `@${mark.targetNodeTitle}（局部区域）`;
+  }
+  if (mark.targetNodes.length > 1) {
+    return `已框选 ${mark.targetNodes.length} 个对象`;
+  }
+  if (mark.targetNodeTitle) {
+    return `@${mark.targetNodeTitle}`;
+  }
+  return '画布区域';
+}
+
+function MarkMiniThumb({ mark, index }: { mark: AnnotationMark; index: number }) {
+  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
+  const { pathD, arrowPoly } = useMemo(() => {
+    if (mark.points.length <= 1) {
+      return { pathD: '', arrowPoly: null as string | null };
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of mark.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const spanX = Math.max(1, maxX - minX);
+    const spanY = Math.max(1, maxY - minY);
+    const scale = 24 / Math.max(spanX, spanY);
+    const ox = (40 - spanX * scale) / 2;
+    const oy = (40 - spanY * scale) / 2;
+    const normPts = mark.points.map((p) => ({
+      x: (p.x - minX) * scale + ox,
+      y: (p.y - minY) * scale + oy,
+    }));
+    return {
+      pathD: buildSmoothSvgPath(normPts),
+      arrowPoly: mark.kind === 'arrow' ? computeArrowHeadPolygon(normPts, 5.5) : null,
+    };
+  }, [mark.kind, mark.points]);
+
+  const upperColor = mark.color.toUpperCase();
+  const strokeHex =
+    upperColor === '#18181B' && resolvedTheme === 'dark'
+      ? '#94A3B8'
+      : upperColor === '#FFFFFF' && resolvedTheme === 'light'
+        ? '#64748B'
+        : mark.color;
+
+  return (
+    <div className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-[8px] border border-line bg-control">
+      <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
+        {mark.kind === 'point' ? (
+          <circle cx="20" cy="18" r="4" fill={strokeHex} stroke="#FFFFFF" strokeWidth="1.2" />
+        ) : (
+          <>
+            <path
+              d={pathD}
+              stroke={strokeHex}
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            {arrowPoly && <polygon points={arrowPoly} fill={strokeHex} />}
+          </>
+        )}
+      </svg>
+      <span className="absolute bottom-1 left-1.5 text-[10px] font-semibold leading-none text-fg tabular-nums">
+        {index + 1}
+      </span>
+    </div>
+  );
+}
+
+export function CircleToAgentOverlay({
+  getViewportCenter: _getViewportCenter,
+}: {
+  getViewportCenter?: () => { x: number; y: number };
+}) {
+  void _getViewportCenter;
+  const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
+  const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
+  const spacePanning = useRuntimeStore((s) => s.spacePanning);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
+  const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
+  const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
+  const setLastSubmittedPrompt = useRuntimeStore((s) => s.setLastSubmittedPrompt);
+  const dismissFloatingAgentCard = useRuntimeStore((s) => s.dismissFloatingAgentCard);
+  const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
+
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const threads = useCanvasStore((s) => s.threads);
+
+  const isActive = canvasToolMode === 'annotate' && canEditActiveCanvas;
+  const { screenToFlowPosition } = useReactFlow();
+  const [tx, ty, zoom] = useStore((s) => (isActive ? s.transform : IDLE_TRANSFORM));
+
+  const [marks, setMarks] = useState<AnnotationMark[]>([]);
+  const [draftPoints, setDraftPoints] = useState<FlowPoint[] | null>(null);
+  const [activeMarkId, setActiveMarkId] = useState<string | null>(null);
+  const [noteFocused, setNoteFocused] = useState(false);
+
+  const [brushColor, setBrushColor] = useState('#F97316');
+  const [strokeWidth, setStrokeWidth] = useState<number>(7);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [summaryHoverOpen, setSummaryHoverOpen] = useState(false);
+
+  const [summaryText, setSummaryText] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [dictatingTargetId, setDictatingTargetId] = useState<string | null>(null);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const paletteWrapRef = useRef<HTMLDivElement | null>(null);
+  const dictatingTargetRef = useRef<string | null>(null);
+  const marksRef = useRef<AnnotationMark[]>(marks);
+  marksRef.current = marks;
+  const summaryTextRef = useRef(summaryText);
+  summaryTextRef.current = summaryText;
+  const summaryHoverTimerRef = useRef<number | null>(null);
+
+  const handleUpdateMarkNote = useCallback((markId: string, note: string) => {
+    setMarks((prev) => prev.map((m) => (m.id === markId ? { ...m, note } : m)));
+  }, []);
+
+  const {
+    dictating,
+    startDictation: startVoiceDictation,
+    stopDictation: stopVoiceDictation,
+  } = useVoiceAsr({
+    getCurrentText: () => {
+      const target = dictatingTargetRef.current;
+      if (target === SUMMARY_DICTATION_KEY) {
+        return summaryTextRef.current;
+      }
+      return marksRef.current.find((m) => m.id === target)?.note ?? '';
+    },
+    onTranscript: (nextNote) => {
+      const target = dictatingTargetRef.current;
+      if (!target) return;
+      if (target === SUMMARY_DICTATION_KEY) {
+        setSummaryText(nextNote);
+        return;
+      }
+      handleUpdateMarkNote(target, nextNote);
+      setNoteFocused(true);
+    },
+    unsupportedMessage: '当前浏览器不支持语音听写，请直接输入文字',
+  });
+
+  useEffect(() => {
+    if (!dictating) {
+      dictatingTargetRef.current = null;
+      setDictatingTargetId(null);
+    }
+  }, [dictating]);
+
+  // Reset state whenever entering/leaving annotate mode
+  useEffect(() => {
+    if (!isActive) {
+      setMarks([]);
+      setDraftPoints(null);
+      setActiveMarkId(null);
+      setNoteFocused(false);
+      setPaletteOpen(false);
+      setSummaryHoverOpen(false);
+      setSummaryText('');
+      stopVoiceDictation({ discardPending: true });
+      dictatingTargetRef.current = null;
+      setDictatingTargetId(null);
+    }
+  }, [isActive, stopVoiceDictation]);
+
+  useEffect(() => {
+    return () => {
+      if (summaryHoverTimerRef.current) window.clearTimeout(summaryHoverTimerRef.current);
+    };
+  }, []);
+
+  // Close 2×8 swatch popover on outside click
+  useEffect(() => {
+    if (!paletteOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target as Node | null;
+      if (tgt && paletteWrapRef.current && !paletteWrapRef.current.contains(tgt)) {
+        setPaletteOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [paletteOpen]);
+
+  const handleCloseMode = useCallback(() => {
+    setCanvasToolMode('select');
+  }, [setCanvasToolMode]);
+
+  const handleUndoLastMark = useCallback(() => {
+    setMarks((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      if (dictatingTargetRef.current === last.id) {
+        stopVoiceDictation({ discardPending: true });
+        dictatingTargetRef.current = null;
+        setDictatingTargetId(null);
+      }
+      setActiveMarkId((cur) => (cur === last.id ? null : cur));
+      return prev.slice(0, -1);
+    });
+    setNoteFocused(false);
+  }, [stopVoiceDictation]);
+
+  const handleClearAllMarks = useCallback(() => {
+    if (dictating && dictatingTargetRef.current !== SUMMARY_DICTATION_KEY) {
+      stopVoiceDictation({ discardPending: true });
+      dictatingTargetRef.current = null;
+      setDictatingTargetId(null);
+    }
+    setMarks([]);
+    setActiveMarkId(null);
+    setNoteFocused(false);
+    setSummaryHoverOpen(false);
+  }, [dictating, stopVoiceDictation]);
+
+  const handleSendAllRef = useRef<(opts?: { bypassByok?: boolean }) => Promise<void>>(
+    async () => {},
+  );
+
+  const handleSendAll = useCallback(
+    async (opts?: { bypassByok?: boolean }) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        useRuntimeStore.getState().showToast('当前画布为只读浏览模式', 'warning');
+        setCanvasToolMode('select');
+        return;
+      }
+      if (marks.length === 0 || !activeCanvasId || submitting) return;
+
+      const { providerStatus, openSettingsModal, setPendingByokAction, showToast } =
+        useRuntimeStore.getState();
+      if (!opts?.bypassByok && providerStatus.loaded && !providerStatus.deepseekEnabled) {
+        setPendingByokAction(() => handleSendAllRef.current({ bypassByok: true }));
+        showToast('请先配置 DeepSeek API Key，保存后将自动发送画布批注', 'info');
+        openSettingsModal(true, 'providers');
+        return;
+      }
+
+    if (dictating) {
+      stopVoiceDictation({ discardPending: true });
+      dictatingTargetRef.current = null;
+      setDictatingTargetId(null);
+    }
+    setSubmitting(true);
+
+    const extraSelectedIds = useCanvasStore
+      .getState()
+      .nodes.filter(
+        (n) => n.selected && !n.hidden && (n.type === 'mediaNode' || n.type === 'groupNode'),
+      )
+      .map((n) => n.id);
+
+    const markRefIds: string[] = [];
+    for (const m of marks) {
+      if (m.sourceNodeId) markRefIds.push(m.sourceNodeId);
+      for (const tn of m.targetNodes) {
+        markRefIds.push(tn.id);
+      }
+    }
+    const mergedNodeIds = Array.from(new Set([...markRefIds, ...extraSelectedIds]));
+
+    // Upload lightweight region crops + binary inpaint masks in parallel if any loop targeted a sub-region of an image node
+    const cropUrlsByMarkId = new Map<string, string>();
+    const maskUrlsByMarkId = new Map<string, string>();
+    const bboxByMarkId = new Map<
+      string,
+      { x0: number; y0: number; x1: number; y1: number }
+    >();
+    await Promise.all(
+      marks.map(async (m) => {
+        const primary = m.targetNodes[0];
+        if (m.regionNorm && primary?.imageUrl) {
+          const regionNorm = m.regionNorm;
+          const imgUrl = primary.imageUrl;
+          const b = primary.bounds;
+          const normPolygon =
+            m.kind === 'loop' && m.points.length >= 3 && b.w > 0 && b.h > 0
+              ? m.points.map((pt) => ({
+                  x: clamp01((pt.x - b.x) / b.w),
+                  y: clamp01((pt.y - b.y) / b.h),
+                }))
+              : undefined;
+
+          await Promise.all([
+            tryUploadImageRegionCrop(imgUrl, regionNorm).then((cropUrl) => {
+              if (cropUrl) cropUrlsByMarkId.set(m.id, cropUrl);
+            }),
+            (async () => {
+              try {
+                const { maskFile, bboxPct } = await exportRegionBinaryMaskFile(
+                  imgUrl,
+                  regionNorm,
+                  normPolygon,
+                  `region_mask_${m.id}.png`,
+                );
+                bboxByMarkId.set(m.id, bboxPct);
+                const uploaded = await uploadAssetFile(maskFile);
+                if (uploaded?.url) {
+                  maskUrlsByMarkId.set(m.id, uploaded.url);
+                }
+              } catch {
+                // Mask generation or upload failure never blocks annotation submission
+              }
+            })(),
+          ]);
+        }
+      }),
+    );
+
+    const kindLabel = (k: MarkKind) =>
+      k === 'loop' ? '框选区域' : k === 'arrow' ? '箭头指向' : '点击标注';
+
+    const markLines = marks.map((m, idx) => {
+      let targetStr = '（画布空白区域）';
+      if (m.kind === 'arrow') {
+        if (m.sourceNodeTitle && m.targetNodeTitle) {
+          targetStr = `（从 @${m.sourceNodeTitle} 指向 @${m.targetNodeTitle}）`;
+        } else if (m.sourceNodeTitle) {
+          targetStr = `（从 @${m.sourceNodeTitle} 指向画布位置 (${m.centerAnchor.x}, ${m.centerAnchor.y})）`;
+        } else if (m.targetNodeTitle) {
+          targetStr = `（指向目标节点: @${m.targetNodeTitle}）`;
+        }
+      } else if (m.regionNorm && m.targetNodeTitle) {
+        targetStr = `（@${m.targetNodeTitle} 局部区域 x=${m.regionNorm.x}, y=${m.regionNorm.y}, w=${m.regionNorm.w}, h=${m.regionNorm.h}）`;
+      } else if (m.targetNodes.length > 0) {
+        targetStr = `（目标对象: ${m.targetNodes.map((t) => `@${t.title}`).join('、')}）`;
+      }
+      const noteStr = m.note.trim() ? `：${m.note.trim()}` : '';
+      return `${idx + 1}. [${kindLabel(m.kind)}]${targetStr}${noteStr}`;
+    });
+
+    const overall = summaryText.trim();
+    const composedPrompt = overall
+      ? `${overall}\n\n画布批注说明：\n${markLines.join('\n')}`
+      : `请根据我在画布上的 ${marks.length} 处标注理解意图并执行对应修改或生成：\n${markLines.join('\n')}`;
+
+    const primaryMark = marks[marks.length - 1];
+    const primaryAnchor = primaryMark.centerAnchor;
+
+    const annotationsPayload = marks.map((m, idx) => ({
+      index: idx + 1,
+      kind: m.kind,
+      note: m.note.trim(),
+      target_node_id: m.targetNodeId ?? null,
+      target_node_title: m.targetNodeTitle ?? null,
+      target_node_ids: m.targetNodes.map((t) => t.id),
+      target_node_titles: m.targetNodes.map((t) => t.title),
+      source_node_id: m.sourceNodeId ?? null,
+      source_node_title: m.sourceNodeTitle ?? null,
+      region_norm: m.regionNorm ?? null,
+      crop_url: cropUrlsByMarkId.get(m.id) ?? null,
+      mask_url: maskUrlsByMarkId.get(m.id) ?? null,
+      mask_bbox_pct: bboxByMarkId.get(m.id) ?? null,
+      bbox: m.bbox ?? null,
+      point_anchor: m.centerAnchor,
+      start: m.points[0],
+      end: m.points[m.points.length - 1],
+    }));
+
+    const { receptionOpen, activeThreadId } = useCanvasStore.getState();
+    const receptionDeskThread = threads.find((th) => th.role === 'reception_desk') ?? threads[0];
+    const targetThread =
+      (receptionOpen && activeThreadId
+        ? threads.find((th) => th.id === activeThreadId)
+        : undefined) ?? receptionDeskThread;
+
+    const rtSnapshot = useRuntimeStore.getState();
+    const liveStream = targetThread ? rtSnapshot.streamingByThread[targetThread.id] : undefined;
+    const threadRun = targetThread ? rtSnapshot.activeRunsByThread[targetThread.id] : undefined;
+    const isThreadRunLive = Boolean(
+      threadRun?.status &&
+        threadRun.status !== 'completed' &&
+        threadRun.status !== 'failed' &&
+        threadRun.status !== 'cancelled' &&
+        threadRun.status !== 'stopped',
+    );
+    const hasQueuedOnThread = Boolean(
+      targetThread &&
+        rtSnapshot.queuedSteers.some((qs) =>
+          qs.threadId
+            ? qs.threadId === targetThread.id
+            : targetThread.id === receptionDeskThread?.id,
+        ),
+    );
+    const hasLiveRunOnThread =
+      Boolean(liveStream?.runId) || isThreadRunLive || hasQueuedOnThread;
+
+    const tempMsgId = `msg_ann_${Date.now()}`;
+    if (targetThread) {
+      appendThreadMessage(targetThread.id, {
+        id: tempMsgId,
+        role: 'user',
+        content: composedPrompt,
+        displayText: overall || `按 ${marks.length} 处画布批注处理`,
+        selectedNodeIds: mergedNodeIds,
+        annotationCount: marks.length,
+        createdAt: new Date().toISOString(),
+      });
+      if (!hasLiveRunOnThread) {
+        startThreadStreaming(targetThread.id, 'pending');
+      }
+    }
+
+    setLastSubmittedPrompt({
+      text: composedPrompt,
+      selectedNodeIds: mergedNodeIds,
+      pointAnchor: primaryAnchor,
+    });
+    dismissFloatingAgentCard();
+
+    setCanvasToolMode('select');
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: `已将 ${marks.length} 处批注发送给 Agent 处理…`,
+    });
+
+    try {
+      if (mergedNodeIds.length > 0) {
+        await flushPendingNodeMutations(mergedNodeIds);
+      }
+      const res = await triggerReceptionRun(activeCanvasId, composedPrompt, {
+        threadId: targetThread?.id,
+        selectedNodeIds: mergedNodeIds,
+        pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : null,
+        annotations: annotationsPayload,
+      });
+      const resolvedTid = res.thread_id || targetThread?.id;
+      if (res.message_id && resolvedTid) {
+        useRuntimeStore.getState().reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+      }
+      if (res.thread_title && resolvedTid) {
+        useCanvasStore.getState().updateThreadTitle(resolvedTid, res.thread_title);
+      }
+      if (res.status === 'queued') {
+        useRuntimeStore.getState().showToast('已排队，将在下一步处理你的插话', 'info');
+        setComposerBanner({
+          kind: 'delivered',
+          agentText: '已排队，将在下一步处理你的插话',
+        });
+      } else {
+        if (resolvedTid && res.run_id) {
+          startThreadStreaming(resolvedTid, res.run_id);
+        }
+        setActiveRun(res.run_id, res.status, resolvedTid);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '发送批注失败';
+      if (targetThread && !hasLiveRunOnThread) {
+        clearThreadStreaming(targetThread.id);
+      }
+      setComposerBanner({
+        kind: 'error',
+        text: errMsg,
+      });
+      if (targetThread) {
+        appendThreadMessage(targetThread.id, {
+          id: `msg_ann_err_${Date.now()}`,
+          role: 'assistant',
+          isError: true,
+          content: errMsg,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }, [
+    activeCanvasId,
+    appendThreadMessage,
+    clearThreadStreaming,
+    dictating,
+    dismissFloatingAgentCard,
+    marks,
+    setActiveRun,
+    setCanvasToolMode,
+    setComposerBanner,
+    setLastSubmittedPrompt,
+    startThreadStreaming,
+    stopVoiceDictation,
+    submitting,
+    summaryText,
+    threads,
+  ]);
+  handleSendAllRef.current = handleSendAll;
+
+  // Layered Escape handling via useEscapeLayer (higher modals/popovers close first without wiping marks)
+  useEscapeLayer(
+    isActive && paletteOpen,
+    () => {
+      setPaletteOpen(false);
+      return true;
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEscapeLayer(
+    isActive,
+    () => {
+      if (paletteOpen) {
+        setPaletteOpen(false);
+        return true;
+      }
+      if (activeMarkId) {
+        setActiveMarkId(null);
+        setNoteFocused(false);
+        return true;
+      }
+      handleCloseMode();
+      return true;
+    },
+    LAYERS.CANVAS_ANNOTATE,
+  );
+
+  // Enter quick-send in annotate mode (CJK IME guarded)
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (
+        e.defaultPrevented ||
+        document.querySelector('[data-notification-bell-open="true"]') ||
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        const tgt = e.target as HTMLElement | null;
+        if (tgt?.closest('button, a, [role="button"]')) {
+          return;
+        }
+        if (tgt?.getAttribute('data-mark-note-input') === 'true') {
+          return;
+        }
+        if (
+          tgt &&
+          (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable) &&
+          !tgt.closest('[data-annotate-ui="true"]')
+        ) {
+          return;
+        }
+        if (marks.length > 0) {
+          e.preventDefault();
+          void handleSendAll();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [handleSendAll, isActive, marks.length]);
+
+  // Capture left-pointer drawing on canvas without blocking wheel zoom, Space hand-panning, or canvas chrome
+  useEffect(() => {
+    if (!isActive) return;
+    const parentEl = stageRef.current?.parentElement;
+    if (!parentEl) return;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      if (useRuntimeStore.getState().spacePanning) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('[data-annotate-ui="true"]')) return;
+      if (
+        target.closest('header') ||
+        target.closest('[data-creation-rail="true"]') ||
+        target.closest('[data-canvas-popover="true"]') ||
+        target.closest('[data-topbar-popover="true"]') ||
+        target.closest('.react-flow__panel') ||
+        !target.closest('.react-flow')
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+      setPaletteOpen(false);
+      setSummaryHoverOpen(false);
+
+      const startPt = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      const collected: FlowPoint[] = [startPt];
+      setDraftPoints(collected);
+
+      const onMove = (ev: PointerEvent) => {
+        const nextPt = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
+        const prev = collected[collected.length - 1];
+        if (dist(prev, nextPt) * zoom >= 3) {
+          collected.push(nextPt);
+          setDraftPoints([...collected]);
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onUp, true);
+
+        const curZoom = zoom || 1;
+        const kind = classifyGesture(collected, curZoom);
+        const analysis = detectTargetNodes(kind, collected);
+        const newId = `mk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const finalPts = kind === 'point' ? [collected[0]] : collected;
+        const primaryTarget = analysis.targetNodes[0];
+
+        const created: AnnotationMark = {
+          id: newId,
+          kind,
+          points: finalPts,
+          color: brushColor,
+          strokeWidth,
+          note: '',
+          targetNodes: analysis.targetNodes,
+          targetNodeId: primaryTarget?.id,
+          targetNodeTitle: primaryTarget?.title,
+          sourceNodeId: analysis.sourceNode?.id,
+          sourceNodeTitle: analysis.sourceNode?.title,
+          sourceBounds: analysis.sourceNode?.bounds,
+          regionNorm: analysis.regionNorm,
+          bbox: analysis.bbox,
+          centerAnchor: analysis.centerAnchor,
+        };
+
+        setDraftPoints(null);
+        setMarks((prev) => [...prev, created]);
+        setActiveMarkId(newId);
+        setNoteFocused(false);
+      };
+
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onUp, true);
+    };
+
+    parentEl.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      parentEl.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [brushColor, isActive, screenToFlowPosition, strokeWidth, zoom]);
+
+  const handleDeleteMark = useCallback(
+    (markId: string) => {
+      if (dictatingTargetRef.current === markId) {
+        stopVoiceDictation({ discardPending: true });
+        dictatingTargetRef.current = null;
+        setDictatingTargetId(null);
+      }
+      setMarks((prev) => prev.filter((m) => m.id !== markId));
+      setActiveMarkId((cur) => (cur === markId ? null : cur));
+      setNoteFocused(false);
+    },
+    [stopVoiceDictation],
+  );
+
+  const handleToggleTargetDictation = useCallback(
+    (targetId: string) => {
+      if (dictating && dictatingTargetRef.current === targetId) {
+        stopVoiceDictation();
+        dictatingTargetRef.current = null;
+        setDictatingTargetId(null);
+        return;
+      }
+      if (dictating) {
+        stopVoiceDictation({ discardPending: true });
+      }
+      dictatingTargetRef.current = targetId;
+      setDictatingTargetId(targetId);
+      startVoiceDictation();
+    },
+    [dictating, startVoiceDictation, stopVoiceDictation],
+  );
+
+  const draftKind: MarkKind = draftPoints ? classifyGesture(draftPoints, zoom) : 'loop';
+
+  // Compute live + committed warm-amber dashed highlight rings around matched nodes & sub-regions
+  const highlightedNodeBounds = useMemo(() => {
+    if (!isActive) return [];
+    const byKey = new Map<string, { x: number; y: number; w: number; h: number }>();
+    for (const m of marks) {
+      if (m.sourceBounds && m.sourceNodeId) {
+        byKey.set(`src_${m.sourceNodeId}`, m.sourceBounds);
+      }
+      for (const tn of m.targetNodes) {
+        byKey.set(tn.id, tn.bounds);
+      }
+    }
+    if (draftPoints && draftPoints.length > 0) {
+      const liveAnalysis = detectTargetNodes(draftKind, draftPoints);
+      if (liveAnalysis.sourceNode) {
+        byKey.set(`src_${liveAnalysis.sourceNode.id}`, liveAnalysis.sourceNode.bounds);
+      }
+      for (const tn of liveAnalysis.targetNodes) {
+        byKey.set(tn.id, tn.bounds);
+      }
+    }
+    return Array.from(byKey.entries());
+  }, [draftKind, draftPoints, isActive, marks]);
+
+  if (!isActive) {
+    return <div ref={stageRef} className="hidden" />;
+  }
+
+  const stageRect = stageRef.current?.parentElement?.getBoundingClientRect();
+  const stageW = stageRect?.width || window.innerWidth;
+  const stageH = stageRect?.height || window.innerHeight;
+  const invZoom = 1 / Math.max(zoom, 0.15);
+
+  const renderStrokeSvg = (
+    pts: FlowPoint[],
+    kind: MarkKind,
+    color: string,
+    sWidth: number,
+    keyId: string,
+  ) => {
+    if (pts.length === 0 || kind === 'point') return null;
+    const d = buildSmoothSvgPath(pts);
+    const innerW = sWidth * invZoom;
+    const outerW = (sWidth + 3.5) * invZoom;
+    const haloColor = color.toUpperCase() === '#FFFFFF' ? '#27272A' : '#FFFFFF';
+    const headSize = (sWidth * 2.3 + 9) * invZoom;
+    const outerHeadPoly =
+      kind === 'arrow' ? computeArrowHeadPolygon(pts, headSize + 2.4 * invZoom) : null;
+    const innerHeadPoly = kind === 'arrow' ? computeArrowHeadPolygon(pts, headSize) : null;
+
+    return (
+      <g key={keyId}>
+        <path
+          d={d}
+          stroke={haloColor}
+          strokeWidth={outerW}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+        />
+        <path
+          d={d}
+          stroke={color}
+          strokeWidth={innerW}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+        />
+        {outerHeadPoly && (
+          <polygon
+            points={outerHeadPoly}
+            fill={haloColor}
+            stroke={haloColor}
+            strokeWidth={2.2 * invZoom}
+            strokeLinejoin="round"
+          />
+        )}
+        {innerHeadPoly && (
+          <polygon
+            points={innerHeadPoly}
+            fill={color}
+            stroke={haloColor}
+            strokeWidth={1.4 * invZoom}
+            strokeLinejoin="round"
+          />
+        )}
+      </g>
+    );
+  };
+
+  const activeColorMeta =
+    STUDIO_SWATCHES.find((sw) => sw.color.toUpperCase() === brushColor.toUpperCase()) ??
+    STUDIO_SWATCHES[1];
+  const isSummaryDictating = dictating && dictatingTargetId === SUMMARY_DICTATION_KEY;
+
+  return (
+    <div
+      ref={stageRef}
+      style={{ zIndex: LAYERS.CANVAS_ANNOTATE }}
+      className={`pointer-events-none absolute inset-0 overflow-hidden ${
+        spacePanning ? '' : 'cursor-crosshair'
+      }`}
+    >
+      {/* 1. Shared (0,0) Flow-Anchored SVG Layer (Node Highlights + Strokes) */}
+      <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
+        <g transform={`translate(${tx}, ${ty}) scale(${zoom})`}>
+          {highlightedNodeBounds.map(([key, b]) => (
+            <rect
+              key={`hl_${key}`}
+              x={b.x - 6 * invZoom}
+              y={b.y - 6 * invZoom}
+              width={b.w + 12 * invZoom}
+              height={b.h + 12 * invZoom}
+              rx={14 * invZoom}
+              fill="var(--lm-accent-soft)"
+              stroke="var(--lm-accent)"
+              strokeWidth={1.75 * invZoom}
+              strokeDasharray={`${6 * invZoom} ${4 * invZoom}`}
+            />
+          ))}
+          {marks.map((m) => renderStrokeSvg(m.points, m.kind, m.color, m.strokeWidth, m.id))}
+          {draftPoints &&
+            draftPoints.length > 1 &&
+            renderStrokeSvg(draftPoints, draftKind, brushColor, strokeWidth, 'draft')}
+        </g>
+      </svg>
+
+      {/* 2. Screen-Projected Numbered Badges & Floating Per-Mark Note Cards */}
+      {marks.map((mark, idx) => {
+        const badgeFlow = getBadgeFlowPosition(mark);
+        const bx = badgeFlow.x * zoom + tx;
+        const by = badgeFlow.y * zoom + ty;
+
+        const noteFlow = getNoteAnchorFlowPosition(mark);
+        const nx = Math.max(64, Math.min(noteFlow.x * zoom + tx, Math.max(64, stageW - 304)));
+        const ny = Math.max(56, Math.min(noteFlow.y * zoom + ty, Math.max(56, stageH - 216)));
+
+        const isEditing = activeMarkId === mark.id;
+        const isExpandedCard = isEditing && (noteFocused || mark.note.length > 0);
+        const isDictatingThis = dictating && dictatingTargetId === mark.id;
+        const targetSummaryLabel = formatMarkTargetLabel(mark);
+
+        return (
+          <div key={mark.id}>
+            {/* Numbered Badge */}
+            <button
+              type="button"
+              data-annotate-ui="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveMarkId(mark.id);
+                setNoteFocused(Boolean(mark.note));
+              }}
+              style={{ left: bx, top: by }}
+              title="点击编辑标注说明"
+              className="pointer-events-auto absolute z-10 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/80 bg-accent text-[11px] font-bold text-accent-fg shadow-lm-md tabular-nums cursor-pointer"
+            >
+              {idx + 1}
+            </button>
+
+            {/* Confirmed Note Chip next to Badge */}
+            {!isEditing && mark.note.trim() && (
+              <button
+                type="button"
+                data-annotate-ui="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActiveMarkId(mark.id);
+                  setNoteFocused(true);
+                }}
+                style={{ left: bx + 16, top: by - 12 }}
+                className="pointer-events-auto absolute z-10 max-w-[196px] truncate rounded-[6px] border border-line-strong bg-elevated px-2 py-0.5 text-[12px] font-medium text-fg shadow-lm-md hover:border-accent/50 cursor-pointer"
+              >
+                {mark.note}
+              </button>
+            )}
+
+            {/* Floating Per-Mark Note Card */}
+            {isEditing && (
+              <div
+                data-annotate-ui="true"
+                onClick={(e) => e.stopPropagation()}
+                style={{ left: nx, top: ny }}
+                className="lumen-anim-popover-tl pointer-events-auto absolute z-20 flex flex-col items-start gap-1.5"
+              >
+                {!isExpandedCard && (
+                  <Badge tone="accent" className="max-w-[264px] truncate shadow-lm-sm">
+                    {targetSummaryLabel}
+                  </Badge>
+                )}
+
+                {!isExpandedCard ? (
+                  <div
+                    onClick={() => setNoteFocused(true)}
+                    className="flex h-10 w-[264px] items-center justify-between gap-2 rounded-[10px] border border-line-strong bg-elevated px-3 shadow-lm-lg cursor-text"
+                  >
+                    <input
+                      type="text"
+                      data-mark-note-input="true"
+                      value={mark.note}
+                      onFocus={() => setNoteFocused(true)}
+                      onChange={(e) => handleUpdateMarkNote(mark.id, e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setActiveMarkId(null);
+                          setNoteFocused(false);
+                        }
+                      }}
+                      placeholder="输入修改说明，或点击语音…"
+                      className="min-w-0 flex-1 bg-transparent text-[13px] text-fg placeholder:text-fg-faint outline-none"
+                    />
+                    <IconButton
+                      size="sm"
+                      title="语音输入"
+                      active={isDictatingThis}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleTargetDictation(mark.id);
+                      }}
+                      className={isDictatingThis ? '!bg-danger !text-white animate-pulse' : ''}
+                    >
+                      <Mic className="h-3.5 w-3.5" />
+                    </IconButton>
+                  </div>
+                ) : (
+                  <div className="flex w-[288px] flex-col gap-2 rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg">
+                    <div className="truncate text-[11px] font-medium text-accent">
+                      {targetSummaryLabel}
+                    </div>
+                    <textarea
+                      autoFocus
+                      rows={2}
+                      data-mark-note-input="true"
+                      value={mark.note}
+                      onChange={(e) => handleUpdateMarkNote(mark.id, e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setActiveMarkId(null);
+                          setNoteFocused(false);
+                        }
+                      }}
+                      placeholder="补充该处修改要求…"
+                      className="w-full resize-none rounded-[8px] border border-line bg-control px-2.5 py-1.5 text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
+                    />
+                    <div className="flex items-center justify-between">
+                      <IconButton
+                        size="sm"
+                        tone="danger"
+                        title="删除此标注"
+                        onClick={() => handleDeleteMark(mark.id)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </IconButton>
+
+                      <div className="flex items-center gap-1.5">
+                        <IconButton
+                          size="sm"
+                          title="语音输入"
+                          active={isDictatingThis}
+                          onClick={() => handleToggleTargetDictation(mark.id)}
+                          className={isDictatingThis ? '!bg-danger !text-white animate-pulse' : ''}
+                        >
+                          <Mic className="h-3.5 w-3.5" />
+                        </IconButton>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<Check className="h-3.5 w-3.5 stroke-[2.2]" />}
+                          onClick={() => {
+                            setActiveMarkId(null);
+                            setNoteFocused(false);
+                          }}
+                        >
+                          确认
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {/* 3. Horizontal Markup Bar at Bottom-Center (2×8 Rectangular Swatch Popover, Zero Polar Fan) */}
+      <div
+        data-annotate-ui="true"
+        className="pointer-events-none absolute inset-x-0 bottom-5 @max-[1240px]/stage:bottom-14 z-30 flex flex-col items-center gap-2 px-3"
+      >
+        <div className="lumen-anim-pill-float pointer-events-auto relative flex w-[min(660px,calc(var(--lumen-stage-w,100vw)-24px))] max-w-[calc(var(--lumen-stage-w,100vw)-24px)] flex-col gap-2 rounded-[12px] border border-line-strong bg-elevated/95 px-3 py-2 shadow-lm-lg backdrop-blur-md">
+          {/* Marks Summary Popover */}
+          {summaryHoverOpen && marks.length > 0 && !paletteOpen && (
+            <div
+              onMouseEnter={() => {
+                if (summaryHoverTimerRef.current) window.clearTimeout(summaryHoverTimerRef.current);
+                setSummaryHoverOpen(true);
+              }}
+              onMouseLeave={() => {
+                summaryHoverTimerRef.current = window.setTimeout(
+                  () => setSummaryHoverOpen(false),
+                  140,
+                );
+              }}
+              style={{ zIndex: LAYERS.INLINE_POPOVER }}
+              className="lumen-anim-popover-up absolute bottom-full left-3 mb-2.5 w-[308px] rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg"
+            >
+              <div className="mb-2 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-medium text-fg">已添加批注</span>
+                  <Badge tone="accent">{marks.length}</Badge>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearAllMarks}
+                  className="text-[12px] font-medium text-fg-muted hover:text-danger cursor-pointer"
+                >
+                  全部清空
+                </button>
+              </div>
+
+              <div className="max-h-[200px] space-y-1.5 overflow-y-auto pr-1">
+                {marks.map((m, idx) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveMarkId(m.id);
+                      setNoteFocused(true);
+                      setSummaryHoverOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[8px] p-1 text-left hover:bg-hover cursor-pointer"
+                  >
+                    <MarkMiniThumb mark={m} index={idx} />
+                    <span className="min-w-0 flex-1 truncate text-[13px] text-fg">
+                      {m.note.trim() || formatMarkTargetLabel(m)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Row 1: Active Color + 7 Quick Dots + 2×8 Palette Popover + Stroke Width [细|中|粗] + Undo + Clear + Exit */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Active Color + 7 Quick Dots + 2×8 Swatch Grid Popover */}
+              <div ref={paletteWrapRef} className="relative flex items-center gap-1.5">
+                <span
+                  title={`当前画笔颜色：${activeColorMeta.label}`}
+                  style={{ backgroundColor: brushColor }}
+                  className="h-5 w-5 shrink-0 rounded-[5px] border border-line-strong ring-2 ring-accent/45"
+                />
+
+                <div className="flex items-center gap-1">
+                  {QUICK_COLOR_DOTS.map((sw) => {
+                    const selected = brushColor.toUpperCase() === sw.color.toUpperCase();
+                    return (
+                      <button
+                        key={sw.color}
+                        type="button"
+                        data-no-bounce="true"
+                        title={sw.label}
+                        aria-label={sw.label}
+                        onClick={() => setBrushColor(sw.color)}
+                        style={{ backgroundColor: sw.color }}
+                        className={`h-4 w-4 rounded-full border transition-transform cursor-pointer ${
+                          selected
+                            ? 'scale-115 border-fg ring-2 ring-accent/50'
+                            : 'border-black/20 hover:scale-110 dark:border-white/20'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+
+                <Tooltip label="全部 16 色色板">
+                  <IconButton
+                    size="sm"
+                    active={paletteOpen}
+                    aria-label="打开色板"
+                    onClick={() => {
+                      setSummaryHoverOpen(false);
+                      setPaletteOpen((v) => !v);
+                    }}
+                  >
+                    <Palette className="h-3.5 w-3.5" />
+                  </IconButton>
+                </Tooltip>
+
+                {paletteOpen && (
+                  <div
+                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2.5 w-[244px] rounded-[10px] border border-line-strong bg-elevated p-2.5 shadow-lm-lg"
+                  >
+                    <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-fg-faint">
+                      <span>画笔色板（16 色）</span>
+                      <span className="text-fg-muted">{activeColorMeta.label}</span>
+                    </div>
+                    <div className="grid grid-cols-8 gap-1.5">
+                      {STUDIO_SWATCHES.map((sw) => {
+                        const isSel = brushColor.toUpperCase() === sw.color.toUpperCase();
+                        return (
+                          <button
+                            key={sw.color}
+                            type="button"
+                            data-no-bounce="true"
+                            title={sw.label}
+                            aria-label={sw.label}
+                            onClick={() => {
+                              setBrushColor(sw.color);
+                              setPaletteOpen(false);
+                            }}
+                            style={{ backgroundColor: sw.color }}
+                            className={`h-6 w-6 rounded-[6px] border cursor-pointer ${
+                              isSel
+                                ? 'border-fg ring-2 ring-accent'
+                                : 'border-black/15 hover:border-fg-muted dark:border-white/15'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <span className="h-4 w-px bg-line" />
+
+              {/* Inline Segmented Stroke Width [细 | 中 | 粗] */}
+              <SegmentedControl<StrokeKey>
+                size="sm"
+                options={STROKE_OPTIONS}
+                value={String(strokeWidth) as StrokeKey}
+                onChange={(val) => setStrokeWidth(Number(val))}
+              />
+
+              <span className="h-4 w-px bg-line" />
+
+              {/* Undo & Clear */}
+              <div className="flex items-center gap-0.5">
+                <Tooltip label="撤销上一笔">
+                  <IconButton
+                    size="sm"
+                    aria-label="撤销上一笔"
+                    disabled={marks.length === 0}
+                    onClick={handleUndoLastMark}
+                  >
+                    <Undo2 className="h-3.5 w-3.5" />
+                  </IconButton>
+                </Tooltip>
+
+                <Tooltip label="清空全部标注">
+                  <IconButton
+                    size="sm"
+                    tone="danger"
+                    aria-label="清空全部标注"
+                    disabled={marks.length === 0}
+                    onClick={handleClearAllMarks}
+                  >
+                    <Eraser className="h-3.5 w-3.5" />
+                  </IconButton>
+                </Tooltip>
+              </div>
+            </div>
+
+            {/* Exit Annotate Mode */}
+            <button
+              type="button"
+              onClick={handleCloseMode}
+              className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>退出</span>
+              <Kbd>Esc</Kbd>
+            </button>
+          </div>
+
+          {/* Row 2: Helper Hint / Mark Count + Prompt Input + Voice ASR + Warm-Amber Send to Agent */}
+          <div className="flex items-center gap-2 border-t border-line pt-2">
+            {marks.length > 0 ? (
+              <button
+                type="button"
+                onMouseEnter={() => {
+                  if (summaryHoverTimerRef.current) window.clearTimeout(summaryHoverTimerRef.current);
+                  if (!paletteOpen) setSummaryHoverOpen(true);
+                }}
+                onMouseLeave={() => {
+                  summaryHoverTimerRef.current = window.setTimeout(
+                    () => setSummaryHoverOpen(false),
+                    140,
+                  );
+                }}
+                onClick={() => setSummaryHoverOpen((v) => !v)}
+                className="shrink-0 cursor-pointer"
+              >
+                <Badge tone="accent">已标 {marks.length} 处</Badge>
+              </button>
+            ) : (
+              <span className="hidden shrink-0 text-[12px] text-fg-faint md:inline select-none">
+                框选画面局部、绘制指向箭头，或点击节点添加修改说明
+              </span>
+            )}
+
+            <input
+              type="text"
+              value={summaryText}
+              onChange={(e) => setSummaryText(e.target.value)}
+              placeholder={
+                marks.length === 0
+                  ? '框选画面局部、绘制指向箭头，或点击节点添加修改说明'
+                  : '补充整体修改说明（可选，按 Enter 直接发送）…'
+              }
+              className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[13px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
+            />
+
+            <Tooltip label="语音输入">
+              <IconButton
+                size="md"
+                aria-label="语音输入"
+                active={isSummaryDictating}
+                onClick={() => handleToggleTargetDictation(SUMMARY_DICTATION_KEY)}
+                className={isSummaryDictating ? '!bg-danger !text-white animate-pulse' : ''}
+              >
+                <Mic className="h-4 w-4" />
+              </IconButton>
+            </Tooltip>
+
+            <Button
+              size="md"
+              variant="primary"
+              loading={submitting}
+              disabled={marks.length === 0 || submitting}
+              icon={<ArrowUp className="h-3.5 w-3.5 stroke-[2.2]" />}
+              onClick={() => void handleSendAll()}
+            >
+              {marks.length > 0 ? `发送 (${marks.length})` : '发送给 Agent'}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,65 @@
+"""Local filesystem StorageProvider for zero-dependency development."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from app.core.config import Settings
+from app.storage.base import StorageProvider, StoredObject
+
+
+class LocalStorageProvider(StorageProvider):
+    name = "local"
+
+    def __init__(self, settings: Settings) -> None:
+        self.root = Path(settings.storage_local_root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.public_base_url = settings.storage_public_base_url.rstrip("/")
+
+    def _resolve_safe_path(self, object_key: str) -> Path:
+        if not object_key or "\\" in object_key or "\x00" in object_key:
+            raise ValueError("Invalid storage object key")
+        clean_key = object_key.lstrip("/")
+        parts = clean_key.split("/")
+        if not clean_key or ".." in parts or "." in parts:
+            raise ValueError("Invalid storage object key")
+        root_resolved = self.root.resolve()
+        target = (root_resolved / clean_key).resolve()
+        try:
+            target.relative_to(root_resolved)
+        except ValueError as exc:
+            raise ValueError("Invalid storage object key") from exc
+        if target == root_resolved:
+            raise ValueError("Invalid storage object key")
+        return target
+
+    async def put_bytes(
+        self,
+        data: bytes,
+        *,
+        object_key: str,
+        content_type: str = "application/octet-stream",
+    ) -> StoredObject:
+        target = self._resolve_safe_path(object_key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(target.write_bytes, data)
+        public_url = self.get_public_url(object_key)
+        thumb = self.get_thumbnail_url(object_key) if content_type.startswith("image/") else None
+        return StoredObject(
+            provider=self.name,
+            object_key=object_key,
+            public_url=public_url,
+            thumbnail_url=thumb,
+            content_type=content_type,
+            size=len(data),
+        )
+
+    async def delete(self, object_key: str) -> None:
+        target = self._resolve_safe_path(object_key)
+        if target.is_file():
+            await asyncio.to_thread(target.unlink)
+
+    def get_public_url(self, object_key: str) -> str:
+        clean_key = object_key.lstrip("/")
+        return f"{self.public_base_url}/{clean_key}"

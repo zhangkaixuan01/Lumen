@@ -1,0 +1,222 @@
+"""End-to-end API tests for Workspace Folders, Canvases, Folder Isolation, and Batch actions."""
+
+from __future__ import annotations
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.database import get_db
+from app.main import app
+from app.models import Base
+
+
+@pytest.mark.asyncio
+async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
+    db_file = tmp_path / "workspace_test.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _override_get_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            reg = await client.post(
+                "/api/v1/auth/register",
+                json={
+                    "nickname": "凯旋",
+                    "username": "studio01",
+                    "password": "password123",
+                },
+            )
+            assert reg.status_code == 201
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            # 1. Create two folders in personal space
+            f1 = (
+                await client.post(
+                    "/api/v1/folders",
+                    json={"name": "广告项目组", "space_type": "personal"},
+                    headers=headers,
+                )
+            ).json()
+            f2 = (
+                await client.post(
+                    "/api/v1/folders",
+                    json={"name": "漫剧分镜组", "space_type": "personal"},
+                    headers=headers,
+                )
+            ).json()
+
+            # 2. Create canvases in Folder 1, Folder 2, and Root
+            c_f1 = (
+                await client.post(
+                    "/api/v1/canvases",
+                    json={"title": "球鞋广告画布", "folder_id": f1["id"]},
+                    headers=headers,
+                )
+            ).json()
+            c_f2 = (
+                await client.post(
+                    "/api/v1/canvases",
+                    json={"title": "漫剧第一集", "folder_id": f2["id"]},
+                    headers=headers,
+                )
+            ).json()
+            c_root = (
+                await client.post(
+                    "/api/v1/canvases",
+                    json={"title": "根目录灵感画布", "space_type": "personal"},
+                    headers=headers,
+                )
+            ).json()
+
+            # 3. Verify strict folder isolation ("不同文件夹下的画布不会串台")
+            f1_list = (
+                await client.get(f"/api/v1/canvases?folder_id={f1['id']}", headers=headers)
+            ).json()
+            assert [c["id"] for c in f1_list] == [c_f1["id"]]
+
+            f2_list = (
+                await client.get(f"/api/v1/canvases?folder_id={f2['id']}", headers=headers)
+            ).json()
+            assert [c["id"] for c in f2_list] == [c_f2["id"]]
+
+            root_list = (
+                await client.get(
+                    "/api/v1/canvases?space_type=personal&root_only=true", headers=headers
+                )
+            ).json()
+            assert [c["id"] for c in root_list] == [c_root["id"]]
+
+            # 4. Batch move c_root into Folder 1
+            move_res = await client.post(
+                "/api/v1/canvases/batch",
+                json={
+                    "canvas_ids": [c_root["id"]],
+                    "action": "move_to_folder",
+                    "target_folder_id": f1["id"],
+                },
+                headers=headers,
+            )
+            assert move_res.status_code == 200
+            folders_after = (
+                await client.get("/api/v1/folders?space_type=personal", headers=headers)
+            ).json()
+            f1_after = next(x for x in folders_after if x["id"] == f1["id"])
+            assert f1_after["canvas_count"] == 2
+
+            # 5. Batch move c_f2 to Team space
+            team_res = await client.post(
+                "/api/v1/canvases/batch",
+                json={
+                    "canvas_ids": [c_f2["id"]],
+                    "action": "move_to_space",
+                    "target_space_type": "team",
+                },
+                headers=headers,
+            )
+            assert team_res.status_code == 200
+            team_list = (
+                await client.get(
+                    "/api/v1/canvases?space_type=team&root_only=true", headers=headers
+                )
+            ).json()
+            assert [c["id"] for c in team_list] == [c_f2["id"]]
+
+            # 6. Rename folder & Batch delete canvases
+            ren = await client.patch(
+                f"/api/v1/folders/{f1['id']}",
+                json={"name": "品牌商业大片"},
+                headers=headers,
+            )
+            assert ren.status_code == 200
+            assert ren.json()["name"] == "品牌商业大片"
+
+            del_res = await client.post(
+                "/api/v1/canvases/batch",
+                json={"canvas_ids": [c_f1["id"], c_root["id"]], "action": "delete"},
+                headers=headers,
+            )
+            assert del_res.status_code == 200
+            assert del_res.json()["affected"] == 2
+
+            # 7. Multi-team auto-provisioning & complete team isolation
+            teams = (await client.get("/api/v1/teams", headers=headers)).json()
+            assert len(teams) == 1
+            default_team = teams[0]
+            assert default_team["name"] == "凯旋的团队"
+            assert default_team["is_default"] is True
+
+            # Default team CANNOT be deleted
+            del_default = await client.delete(
+                f"/api/v1/teams/{default_team['id']}", headers=headers
+            )
+            assert del_default.status_code == 400
+
+            # Create a second team ("sss") and verify strict isolation from "凯旋的团队"
+            t_sss = (
+                await client.post("/api/v1/teams", json={"name": "sss"}, headers=headers)
+            ).json()
+            assert t_sss["name"] == "sss"
+            assert t_sss["is_default"] is False
+
+            tf_sss = (
+                await client.post(
+                    "/api/v1/folders",
+                    json={"name": "sss专属项目", "space_type": "team", "team_id": t_sss["id"]},
+                    headers=headers,
+                )
+            ).json()
+            tc_sss = (
+                await client.post(
+                    "/api/v1/canvases",
+                    json={"title": "sss独立画布", "space_type": "team", "team_id": t_sss["id"]},
+                    headers=headers,
+                )
+            ).json()
+
+            # Querying "sss" sees ONLY sss's folder & canvas
+            sss_folders = (
+                await client.get(
+                    f"/api/v1/folders?space_type=team&team_id={t_sss['id']}", headers=headers
+                )
+            ).json()
+            assert [f["id"] for f in sss_folders] == [tf_sss["id"]]
+
+            sss_canvases = (
+                await client.get(
+                    f"/api/v1/canvases?space_type=team&team_id={t_sss['id']}&root_only=true",
+                    headers=headers,
+                )
+            ).json()
+            assert [c["id"] for c in sss_canvases] == [tc_sss["id"]]
+
+            # Switching back to "凯旋的团队" sees ONLY c_f2 (moved in step 5), NOT sss's items!
+            def_folders = (
+                await client.get(
+                    f"/api/v1/folders?space_type=team&team_id={default_team['id']}",
+                    headers=headers,
+                )
+            ).json()
+            assert def_folders == []
+
+            def_canvases = (
+                await client.get(
+                    f"/api/v1/canvases?space_type=team&team_id={default_team['id']}&root_only=true",
+                    headers=headers,
+                )
+            ).json()
+            assert [c["id"] for c in def_canvases] == [c_f2["id"]]
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()

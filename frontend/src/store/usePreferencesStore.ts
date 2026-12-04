@@ -1,0 +1,158 @@
+import { create } from 'zustand';
+import {
+  AGENT_MODEL_OPTIONS,
+  AGENT_THINKING_OPTIONS,
+  type AgentModelSpec,
+  DEFAULT_AGENT_MODEL,
+  DEFAULT_AGENT_THINKING,
+  DEFAULT_AGENT_WEB_SEARCH,
+  type DeepSeekThinkingEffort,
+} from '@/config/models';
+
+export {
+  AGENT_MODEL_OPTIONS,
+  AGENT_THINKING_OPTIONS,
+  type AgentModelSpec,
+  DEFAULT_AGENT_MODEL,
+  DEFAULT_AGENT_THINKING,
+  DEFAULT_AGENT_WEB_SEARCH,
+  type DeepSeekThinkingEffort,
+};
+
+export type LocaleCode = 'zh-CN' | 'zh-TW' | 'en';
+export type ThemeMode = 'dark' | 'light' | 'system';
+export type ResolvedTheme = 'dark' | 'light';
+
+const LOCALE_STORAGE_KEY = 'lumen_locale';
+const THEME_STORAGE_KEY = 'lumen_theme_mode';
+
+function readInitialLocale(): LocaleCode {
+  try {
+    const raw = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (raw === 'zh-CN' || raw === 'zh-TW' || raw === 'en') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'zh-CN';
+}
+
+function readInitialThemeMode(): ThemeMode {
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'dark' || raw === 'light' || raw === 'system') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  // Default appearance: Dark
+  return 'dark';
+}
+
+function getSystemTheme(): ResolvedTheme {
+  if (typeof window === 'undefined' || !window.matchMedia) return 'dark';
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function resolveTheme(mode: ThemeMode): ResolvedTheme {
+  return mode === 'system' ? getSystemTheme() : mode;
+}
+
+function applyDomPreferences(resolved: ResolvedTheme, locale: LocaleCode) {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  root.classList.toggle('dark', resolved === 'dark');
+  root.dataset.theme = resolved;
+  root.style.colorScheme = resolved;
+  root.lang = locale;
+}
+
+const initialLocale = readInitialLocale();
+const initialThemeMode = readInitialThemeMode();
+const initialResolvedTheme = resolveTheme(initialThemeMode);
+applyDomPreferences(initialResolvedTheme, initialLocale);
+
+// Clean up any legacy persisted Agent composer keys so new conversations always start clean
+try {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem('lumen_agent_model');
+    localStorage.removeItem('lumen_agent_thinking_effort');
+    localStorage.removeItem('lumen_agent_web_search');
+  }
+} catch {
+  // ignore
+}
+
+interface PreferencesState {
+  locale: LocaleCode;
+  themeMode: ThemeMode;
+  resolvedTheme: ResolvedTheme;
+  agentModel: AgentModelSpec;
+  agentThinkingEffort: DeepSeekThinkingEffort;
+  agentWebSearch: boolean;
+  setLocale: (locale: LocaleCode) => void;
+  setThemeMode: (mode: ThemeMode) => void;
+  setAgentModel: (model: AgentModelSpec) => void;
+  setAgentThinkingEffort: (effort: DeepSeekThinkingEffort) => void;
+  setAgentWebSearch: (enabled: boolean) => void;
+  resetAgentComposerDefaults: () => void;
+}
+
+export const usePreferencesStore = create<PreferencesState>()((set, get) => ({
+  locale: initialLocale,
+  themeMode: initialThemeMode,
+  resolvedTheme: initialResolvedTheme,
+  agentModel: DEFAULT_AGENT_MODEL,
+  agentThinkingEffort: DEFAULT_AGENT_THINKING,
+  agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
+
+  setLocale: (locale) => {
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    } catch {
+      // ignore
+    }
+    applyDomPreferences(get().resolvedTheme, locale);
+    set({ locale });
+  },
+
+  setThemeMode: (themeMode) => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+    } catch {
+      // ignore
+    }
+    const resolvedTheme = resolveTheme(themeMode);
+    applyDomPreferences(resolvedTheme, get().locale);
+    set({ themeMode, resolvedTheme });
+  },
+
+  setAgentModel: (agentModel) => set({ agentModel }),
+
+  setAgentThinkingEffort: (agentThinkingEffort) => set({ agentThinkingEffort }),
+
+  setAgentWebSearch: (agentWebSearch) => set({ agentWebSearch }),
+
+  resetAgentComposerDefaults: () =>
+    set({
+      agentModel: DEFAULT_AGENT_MODEL,
+      agentThinkingEffort: DEFAULT_AGENT_THINKING,
+      agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
+    }),
+}));
+
+// Live listener for OS color scheme changes when themeMode === 'system'
+if (typeof window !== 'undefined' && window.matchMedia) {
+  const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  const handleChange = () => {
+    const state = usePreferencesStore.getState();
+    if (state.themeMode === 'system') {
+      const nextResolved: ResolvedTheme = mediaQuery.matches ? 'dark' : 'light';
+      applyDomPreferences(nextResolved, state.locale);
+      usePreferencesStore.setState({ resolvedTheme: nextResolved });
+    }
+  };
+  mediaQuery.addEventListener('change', handleChange);
+}

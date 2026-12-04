@@ -1,0 +1,63 @@
+"""AgentRun & TaskItem ORM models — the Single Source of Truth (SSOT) for the Unified Canvas Agent."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import ForeignKey, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+
+class AgentRun(TimestampMixin, Base):
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: generate_id("run")
+    )
+    canvas_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    thread_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("threads.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    goal: Mapped[str] = mapped_column(Text, nullable=False)
+    # planning | running | waiting_generation | waiting_approval | completed | failed | cancelled
+    status: Mapped[str] = mapped_column(String(32), default="planning", index=True, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    state: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+
+    tasks: Mapped[list[TaskItem]] = relationship(
+        back_populates="run", cascade="all, delete-orphan"
+    )
+
+
+class TaskItem(TimestampMixin, Base):
+    __tablename__ = "task_items"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: generate_id("tsk")
+    )
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    canvas_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    target_node_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("canvas_nodes.id", ondelete="SET NULL"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    instruction: Mapped[str] = mapped_column(Text, nullable=False)
+    # text_agent | image_agent | video_agent | audio_agent
+    assigned_agent: Mapped[str] = mapped_column(String(32), nullable=False)
+    depends_on: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
+
+    # pending | ready | running | completed | failed | cancelled
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True, nullable=False)
+    progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+
+    run: Mapped[AgentRun] = relationship(back_populates="tasks")

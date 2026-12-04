@@ -1,0 +1,40 @@
+"""Aggregate v1 API router."""
+
+from fastapi import APIRouter
+
+from app.api.v1 import (
+    asr,
+    assets,
+    auth,
+    canvas_elements,
+    canvases,
+    events,
+    folders,
+    health,
+    library,
+    nodes,
+    notifications,
+    permissions,
+    runs,
+    settings,
+    shares,
+    teams,
+)
+
+api_router = APIRouter(prefix="/api/v1")
+api_router.include_router(health.router)
+api_router.include_router(auth.router)
+api_router.include_router(settings.router)
+api_router.include_router(teams.router)
+api_router.include_router(permissions.router)
+api_router.include_router(notifications.router)
+api_router.include_router(folders.router)
+api_router.include_router(assets.router)
+api_router.include_router(library.router)
+api_router.include_router(canvases.router)
+api_router.include_router(canvas_elements.router)
+api_router.include_router(shares.router)
+api_router.include_router(events.router)
+api_router.include_router(runs.router)
+api_router.include_router(nodes.router)
+api_router.include_router(asr.router)

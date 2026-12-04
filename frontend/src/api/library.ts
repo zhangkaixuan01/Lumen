@@ -1,0 +1,205 @@
+import type { AssetItem, SpaceType, WorkflowTemplateItem } from '@/types/canvas';
+import { API_BASE, authHeaders, parseErrorMessage } from './client';
+
+export async function fetchAssetsApi(
+  opts?:
+    | string
+    | {
+        mediaType?: string;
+        spaceType?: SpaceType;
+        folder?: string | null;
+        canvasId?: string | null;
+        savedOnly?: boolean;
+        q?: string;
+      },
+): Promise<AssetItem[]> {
+  const qs = new URLSearchParams();
+  if (typeof opts === 'string') {
+    if (opts) qs.set('media_type', opts);
+  } else if (opts) {
+    if (opts.mediaType) qs.set('media_type', opts.mediaType);
+    if (opts.spaceType) qs.set('space_type', opts.spaceType);
+    if (opts.folder) qs.set('folder', opts.folder);
+    if (opts.canvasId) qs.set('canvas_id', opts.canvasId);
+    if (opts.savedOnly) qs.set('saved_only', 'true');
+    if (opts.q) qs.set('q', opts.q);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetch(`${API_BASE}/assets${suffix}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载素材库失败'));
+  return res.json();
+}
+
+export async function fetchAssetFoldersApi(spaceType: SpaceType = 'personal'): Promise<string[]> {
+  const res = await fetch(`${API_BASE}/assets/folders?space_type=${spaceType}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) return [];
+  return res.json();
+}
+
+export async function createAssetFolderApi(
+  name: string,
+  spaceType: SpaceType = 'personal',
+): Promise<string[]> {
+  const res = await fetch(`${API_BASE}/assets/folders`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ name, space_type: spaceType }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '新建素材文件夹失败'));
+  return res.json();
+}
+
+export async function deleteAssetFolderApi(
+  name: string,
+  spaceType: SpaceType = 'personal',
+): Promise<string[]> {
+  const qs = new URLSearchParams({ name, space_type: spaceType });
+  const res = await fetch(`${API_BASE}/assets/folders?${qs.toString()}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '删除素材目录失败'));
+  return res.json();
+}
+
+export async function uploadAssetFile(
+  file: File,
+  opts?: { spaceType?: SpaceType; folder?: string | null },
+): Promise<{
+  id: string;
+  media_type?: string;
+  title?: string;
+  url: string;
+  thumbnail_url: string;
+}> {
+  const form = new FormData();
+  form.append('file', file);
+  if (opts?.spaceType) form.append('space_type', opts.spaceType);
+  if (opts?.folder) form.append('folder', opts.folder);
+  const res = await fetch(`${API_BASE}/assets/upload`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: form,
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '上传文件失败'));
+  return res.json();
+}
+
+export const uploadAssetApi = uploadAssetFile;
+
+export async function saveNodeToAssetsApi(
+  nodeId: string,
+  opts?: { spaceType?: SpaceType; folder?: string | null },
+): Promise<AssetItem> {
+  const res = await fetch(`${API_BASE}/assets/from-node/${nodeId}`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      space_type: opts?.spaceType ?? 'personal',
+      folder: opts?.folder ?? null,
+    }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '保存到素材库失败'));
+  return res.json();
+}
+
+export async function updateAssetApi(
+  assetId: string,
+  patch: { title?: string; folder?: string | null; space_type?: SpaceType },
+): Promise<AssetItem> {
+  const res = await fetch(`${API_BASE}/assets/${assetId}`, {
+    method: 'PATCH',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '更新素材失败'));
+  return res.json();
+}
+
+export async function duplicateAssetApi(assetId: string): Promise<AssetItem> {
+  const res = await fetch(`${API_BASE}/assets/${assetId}/duplicate`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '创建素材副本失败'));
+  return res.json();
+}
+
+export async function deleteAssetApi(assetId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/assets/${assetId}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '删除素材失败'));
+}
+
+export async function downloadBatchZipApi(payload: {
+  node_ids?: string[];
+  asset_ids?: string[];
+  items?: { url?: string; filename: string; text?: string }[];
+  zipFilename?: string;
+}): Promise<void> {
+  const res = await fetch(`${API_BASE}/assets/batch-zip`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      node_ids: payload.node_ids ?? [],
+      asset_ids: payload.asset_ids ?? [],
+      items: payload.items ?? [],
+    }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '打包下载失败'));
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = payload.zipFilename || `lumen_batch_${Date.now()}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
+export async function fetchTemplatesApi(
+  scope: 'public' | 'mine' | 'team' | 'all' = 'all',
+  teamId?: string | null,
+): Promise<WorkflowTemplateItem[]> {
+  const qs = new URLSearchParams({ scope });
+  if (teamId) {
+    qs.set('team_id', teamId);
+  }
+  const res = await fetch(`${API_BASE}/library/templates?${qs.toString()}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载模板失败'));
+  return res.json();
+}
+
+export async function createTemplateApi(payload: {
+  name: string;
+  description?: string;
+  space_type?: SpaceType;
+  team_id?: string | null;
+  cover_url?: string | null;
+  graph_data: WorkflowTemplateItem['graph_data'];
+}): Promise<WorkflowTemplateItem> {
+  const res = await fetch(`${API_BASE}/library/templates`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '保存模板失败'));
+  return res.json();
+}
+
+export async function deleteTemplateApi(templateId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/library/templates/${templateId}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '删除模板失败'));
+}

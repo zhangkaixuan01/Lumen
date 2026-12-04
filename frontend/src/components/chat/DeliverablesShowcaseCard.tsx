@@ -1,0 +1,227 @@
+import { useState } from 'react';
+import {
+  Crosshair,
+  Download,
+  Eye,
+  Loader2,
+  Music,
+  Play,
+  Sparkles,
+} from 'lucide-react';
+import { downloadBatchZipApi } from '@/api';
+import { MODALITY_DOT_COLORS } from '@/components/chat/chatHelpers';
+import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type {
+  AgentClientAction,
+  LumenMediaNode,
+  LumenNode,
+  NodeModality,
+} from '@/types/canvas';
+
+const MODALITY_LABELS: Record<NodeModality, string> = {
+  image: '图片',
+  video: '视频',
+  audio: '音频',
+  text: '文本',
+};
+
+export interface DeliverablesShowcaseCardProps {
+  action: AgentClientAction;
+  nodesById: Map<string, LumenNode>;
+  onFocusNode: (nodeId: string) => void;
+  onPreviewNode: (nodeId: string) => void;
+}
+
+export function DeliverablesShowcaseCard({
+  action,
+  nodesById,
+  onFocusNode,
+  onPreviewNode,
+}: DeliverablesShowcaseCardProps) {
+  const [downloading, setDownloading] = useState(false);
+
+  const deliverableNodes: LumenMediaNode[] = [];
+  const seen = new Set<string>();
+  const collectNode = (nid: string) => {
+    if (!nid || seen.has(nid)) return;
+    seen.add(nid);
+    const nd = nodesById.get(nid);
+    if (!nd) return;
+    if (nd.type === 'mediaNode') {
+      deliverableNodes.push(nd);
+    } else if (nd.type === 'groupNode') {
+      for (const memberId of nd.data.memberNodeIds ?? []) {
+        collectNode(memberId);
+      }
+    }
+  };
+  for (const nid of action.nodeIds ?? []) {
+    collectNode(nid);
+  }
+
+  if (deliverableNodes.length === 0) return null;
+
+  const downloadableNodeIds = deliverableNodes
+    .filter((nd) => Boolean(nd.data.output?.url))
+    .map((nd) => nd.id);
+
+  const handleDownloadAll = async () => {
+    if (downloading || downloadableNodeIds.length === 0) return;
+    setDownloading(true);
+    const showToast = useRuntimeStore.getState().showToast;
+    try {
+      await downloadBatchZipApi({ node_ids: downloadableNodeIds });
+      showToast('已开始打包下载成片素材', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '打包下载失败', 'warning');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <div className="rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
+      {/* Header */}
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-ok/12 text-ok">
+            <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </span>
+          <span className="truncate text-[13px] font-semibold text-fg">
+            {action.label && action.label !== '查看节点预览' ? action.label : '本轮成片交付'}
+          </span>
+          <span className="shrink-0 rounded-[6px] border border-line bg-control px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium text-fg-muted tabular-nums">
+            {deliverableNodes.length} 项
+          </span>
+        </div>
+
+        {downloadableNodeIds.length > 0 && (
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => void handleDownloadAll()}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
+          >
+            {downloading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5 opacity-85" strokeWidth={1.75} />
+            )}
+            <span>一键打包下载</span>
+          </button>
+        )}
+      </div>
+
+      {/* Container-Responsive Showcase Grid */}
+      <div
+        className={`grid gap-2.5 ${
+          deliverableNodes.length === 1
+            ? 'grid-cols-1'
+            : 'grid-cols-1 @[360px]/copilot:grid-cols-2'
+        }`}
+      >
+        {deliverableNodes.slice(0, 8).map((nd) => {
+          const modality = nd.data.modality;
+          const dotColor = MODALITY_DOT_COLORS[modality];
+          const mediaUrl = nd.data.output?.url || '';
+          const thumbUrl = nd.data.output?.thumbnail_url || mediaUrl;
+          const textExcerpt = (nd.data.output?.text || nd.data.prompt || '').trim();
+
+          return (
+            <div
+              key={nd.id}
+              className="group/deliv flex flex-col overflow-hidden rounded-[8px] border border-line bg-elevated transition-colors hover:border-line-strong"
+            >
+              {/* Visual Preview Area */}
+              <div
+                onClick={() => onPreviewNode(nd.id)}
+                className={`relative overflow-hidden bg-canvas cursor-pointer ${
+                  deliverableNodes.length === 1 ? 'h-44' : 'h-28'
+                }`}
+              >
+                {(modality === 'image' || modality === 'video') && thumbUrl ? (
+                  <>
+                    <MediaThumbPreview
+                      url={modality === 'video' && mediaUrl ? mediaUrl : thumbUrl}
+                      alt={nd.data.title}
+                      className="h-full w-full object-cover transition-transform duration-200 group-hover/deliv:scale-[1.025]"
+                    />
+                    {modality === 'video' && (
+                      <span className="pointer-events-none absolute right-2 bottom-2 flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-xs">
+                        <Play className="h-3 w-3 fill-current" />
+                      </span>
+                    )}
+                  </>
+                ) : modality === 'audio' ? (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex h-full w-full flex-col items-center justify-center gap-2 px-3"
+                  >
+                    <Music className="h-5 w-5 text-mod-audio" strokeWidth={1.75} />
+                    {mediaUrl ? (
+                      <audio
+                        controls
+                        preload="metadata"
+                        src={mediaUrl}
+                        className="h-7 w-full max-w-[220px]"
+                      />
+                    ) : (
+                      <span className="text-[11px] text-fg-faint">音频节点</span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex h-full w-full items-start overflow-hidden p-3 pt-8">
+                    <p className="line-clamp-4 text-[12px] leading-relaxed text-fg-muted">
+                      {textExcerpt || '文本成片内容'}
+                    </p>
+                  </div>
+                )}
+
+                {/* Modality Badge */}
+                <span className="pointer-events-none absolute top-2 left-2 inline-flex items-center gap-1.5 rounded-[6px] border border-white/12 bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: dotColor }}
+                  />
+                  <span>{MODALITY_LABELS[modality]}</span>
+                </span>
+              </div>
+
+              {/* Footer Title + Actions */}
+              <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
+                <span
+                  title={nd.data.title}
+                  className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg"
+                >
+                  {nd.data.title}
+                </span>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    title="在画布中定位该节点"
+                    onClick={() => onFocusNode(nd.id)}
+                    className="inline-flex items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-1 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                  >
+                    <Crosshair className="h-3 w-3" strokeWidth={1.75} />
+                    <span>定位</span>
+                  </button>
+                  <button
+                    type="button"
+                    title="全屏预览该成片"
+                    onClick={() => onPreviewNode(nd.id)}
+                    className="lm-press inline-flex items-center gap-1 rounded-[6px] bg-accent px-2 py-1 text-[11px] font-medium text-accent-fg transition-colors hover:bg-accent-hover cursor-pointer"
+                  >
+                    <Eye className="h-3 w-3" strokeWidth={1.75} />
+                    <span>预览</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,337 @@
+import { useEffect, useRef, useState } from 'react';
+import { useReactFlow, useStore, useStoreApi } from '@xyflow/react';
+import {
+  HelpCircle,
+  Keyboard,
+  LayoutGrid,
+  Lock,
+  Map as MapIcon,
+  Maximize2,
+  Minus,
+  Plus,
+  Settings2,
+  SlidersHorizontal,
+  Unlock,
+} from 'lucide-react';
+import { IconButton, Kbd, SegmentedControl, Switch } from '@/components/ui';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { updateUserPreferencesApi } from '@/lib/api';
+import { useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { GenerationAutonomy } from '@/types/canvas';
+
+export interface CanvasBottomRightControlsProps {
+  onAutoLayout?: () => void;
+}
+
+export function CanvasBottomRightControls({
+  onAutoLayout,
+}: CanvasBottomRightControlsProps = {}) {
+  const minimapVisible = useRuntimeStore((s) => s.minimapVisible);
+  const setMinimapVisible = useRuntimeStore((s) => s.setMinimapVisible);
+  const canvasInteractiveLocked = useRuntimeStore((s) => s.canvasInteractiveLocked);
+  const setCanvasInteractiveLocked = useRuntimeStore((s) => s.setCanvasInteractiveLocked);
+  const setShortcutsModalOpen = useRuntimeStore((s) => s.setShortcutsModalOpen);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+
+  const canvasSettings = useCanvasStore((s) => s.canvasSettings);
+  const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const user = useAuthStore((s) => s.user);
+  const token = useAuthStore((s) => s.token);
+  const setSession = useAuthStore((s) => s.setSession);
+  const { t } = useI18n();
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
+
+  const { zoomIn, zoomOut, zoomTo, fitView } = useReactFlow();
+  const rfStore = useStoreApi();
+  const zoom = useStore((s) => s.transform[2]);
+  const isCanvasLocked = canvasInteractiveLocked;
+
+  const handleToggleCanvasLock = () => {
+    const nextLocked = !canvasInteractiveLocked;
+    const nextInteractive = !nextLocked;
+    setCanvasInteractiveLocked(nextLocked);
+    rfStore.setState({
+      nodesDraggable: nextInteractive,
+      nodesConnectable: nextInteractive,
+      elementsSelectable: nextInteractive,
+      ...(nextInteractive ? {} : { nodesSelectionActive: false }),
+    });
+  };
+
+  useEscapeLayer(
+    settingsOpen,
+    () => {
+      setSettingsOpen(false);
+      return true;
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (settingsRef.current && !settingsRef.current.contains(e.target as Node)) {
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [settingsOpen]);
+
+  const currentGenMode: GenerationAutonomy =
+    canvasSettings.generation_mode ?? user?.preferences?.generation_mode ?? 'auto';
+  const agentAppearance = canvasSettings.agent_appearance ?? 'character';
+  const agentSound = Boolean(canvasSettings.agent_sound);
+  const snapToGrid = Boolean(canvasSettings.snap_to_grid);
+  const allowNodeLock = Boolean(canvasSettings.allow_node_lock);
+
+  const handleSetGenMode = async (mode: GenerationAutonomy) => {
+    await updateCanvasSettings({ generation_mode: mode });
+    if (token) {
+      try {
+        const updatedUser = await updateUserPreferencesApi({ generation_mode: mode });
+        setSession(token, updatedUser);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const zoomPercent = Math.round((zoom || 0.82) * 100);
+
+  return (
+    <div
+      style={{ zIndex: settingsOpen ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
+      className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-line bg-elevated/92 p-1 shadow-lm-md backdrop-blur-md select-none"
+    >
+      {/* Zoom Controls */}
+      <IconButton
+        size="sm"
+        onClick={() => void zoomOut({ duration: 160 })}
+        title="缩小画布"
+        aria-label="缩小画布"
+      >
+        <Minus className="h-3.5 w-3.5" />
+      </IconButton>
+
+      <button
+        type="button"
+        onClick={() => void zoomTo(0.82, { duration: 200 })}
+        title="点击重置缩放至 82%"
+        className="inline-flex h-7 min-w-[44px] items-center justify-center rounded-[6px] px-1 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
+      >
+        {zoomPercent}%
+      </button>
+
+      <IconButton
+        size="sm"
+        onClick={() => void zoomIn({ duration: 160 })}
+        title="放大画布"
+        aria-label="放大画布"
+      >
+        <Plus className="h-3.5 w-3.5" />
+      </IconButton>
+
+      <IconButton
+        size="sm"
+        onClick={() => void fitView({ duration: 260, padding: 0.24 })}
+        title="适应画布"
+        aria-label="适应画布"
+      >
+        <Maximize2 className="h-3.5 w-3.5" />
+      </IconButton>
+
+      <span className="mx-0.5 h-4 w-px bg-line" />
+
+      {/* MiniMap Toggle (M) */}
+      <IconButton
+        size="sm"
+        active={minimapVisible}
+        onClick={() => setMinimapVisible((v) => !v)}
+        title="小地图 (M)"
+        aria-label="小地图"
+        aria-pressed={minimapVisible}
+      >
+        <MapIcon className="h-4 w-4" />
+      </IconButton>
+
+      {/* Auto Layout */}
+      {canEditActiveCanvas && (
+        <IconButton
+          size="sm"
+          onClick={() => onAutoLayout?.()}
+          title={t.canvas.autoLayout}
+          aria-label={t.canvas.autoLayout}
+        >
+          <LayoutGrid className="h-4 w-4" />
+        </IconButton>
+      )}
+
+      {/* Canvas Interactivity Lock */}
+      {canEditActiveCanvas && (
+        <IconButton
+          size="sm"
+          active={isCanvasLocked}
+          onClick={handleToggleCanvasLock}
+          title={isCanvasLocked ? '解锁画布交互' : '锁定画布交互'}
+          aria-label={isCanvasLocked ? '解锁画布交互' : '锁定画布交互'}
+          aria-pressed={isCanvasLocked}
+        >
+          {isCanvasLocked ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
+        </IconButton>
+      )}
+
+      {/* Canvas Preferences Popover */}
+      <div ref={settingsRef} className="relative flex items-center">
+        <IconButton
+          size="sm"
+          active={settingsOpen}
+          onClick={() => setSettingsOpen((v) => !v)}
+          title="画布偏好"
+          aria-label="画布偏好"
+          aria-expanded={settingsOpen}
+        >
+          <Settings2 className="h-4 w-4" />
+        </IconButton>
+
+        {settingsOpen && (
+          <div
+            style={{ zIndex: LAYERS.INLINE_POPOVER }}
+            className="lumen-anim-popover-up absolute right-0 bottom-[calc(100%+8px)] w-[300px] rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg"
+          >
+            <div className="mb-2.5 px-0.5 text-[13px] font-semibold text-fg">画布偏好</div>
+
+            {canEditActiveCanvas ? (
+              <div className="space-y-2">
+                {/* Card 1: 视图与画布辅助 */}
+                <div className="space-y-2 rounded-[10px] border border-line bg-panel p-2.5">
+                  <div className="text-[11px] font-medium text-fg-faint">视图与画布辅助</div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] text-fg">网格吸附对齐</span>
+                    <Switch
+                      size="sm"
+                      checked={snapToGrid}
+                      onChange={(next) => void updateCanvasSettings({ snap_to_grid: next })}
+                      ariaLabel="网格吸附对齐"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] text-fg">节点防误删锁定</span>
+                    <Switch
+                      size="sm"
+                      checked={allowNodeLock}
+                      onChange={(next) => void updateCanvasSettings({ allow_node_lock: next })}
+                      ariaLabel="节点防误删锁定"
+                    />
+                  </div>
+                </div>
+
+                {/* Card 2: Agent 协同策略 */}
+                <div className="space-y-2.5 rounded-[10px] border border-line bg-panel p-2.5">
+                  <div className="text-[11px] font-medium text-fg-faint">Agent 协同策略</div>
+
+                  <div className="space-y-1">
+                    <div className="text-[12px] text-fg-muted">执行确认模式</div>
+                    <SegmentedControl<GenerationAutonomy>
+                      size="sm"
+                      fullWidth
+                      value={currentGenMode}
+                      onChange={(mode) => void handleSetGenMode(mode)}
+                      options={[
+                        { value: 'manual', label: '手动' },
+                        { value: 'smart', label: '智能' },
+                        { value: 'auto', label: '自动' },
+                      ]}
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[12px] text-fg-muted">节点协作标记</div>
+                    <SegmentedControl<'character' | 'dot'>
+                      size="sm"
+                      fullWidth
+                      value={agentAppearance === 'dot' ? 'dot' : 'character'}
+                      onChange={(val) => void updateCanvasSettings({ agent_appearance: val })}
+                      options={[
+                        { value: 'character', label: '徽章' },
+                        { value: 'dot', label: '圆点' },
+                      ]}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[12px] text-fg">完成提示音</span>
+                    <Switch
+                      size="sm"
+                      checked={agentSound}
+                      onChange={(next) => void updateCanvasSettings({ agent_sound: next })}
+                      ariaLabel="完成提示音"
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-[10px] border border-line bg-panel px-3 py-2 text-[12px] text-fg-muted">
+                当前画布为只读浏览模式，画布级参数不可修改。
+              </div>
+            )}
+
+            {/* Footer Links */}
+            <div className="mt-2 space-y-0.5 border-t border-line pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  openSettingsModal(true, 'preferences');
+                }}
+                className="flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[12px] text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-fg-faint" />
+                  <span>全局偏好与记忆</span>
+                </span>
+                <Kbd>P</Kbd>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setShortcutsModalOpen(true);
+                }}
+                className="flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[12px] text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Keyboard className="h-3.5 w-3.5 text-fg-faint" />
+                  <span>快捷键列表</span>
+                </span>
+                <Kbd>?</Kbd>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Direct Shortcuts (?) Trigger */}
+      <IconButton
+        size="sm"
+        onClick={() => setShortcutsModalOpen(true)}
+        title="快捷键列表 (?)"
+        aria-label="快捷键列表"
+      >
+        <HelpCircle className="h-4 w-4" />
+      </IconButton>
+    </div>
+  );
+}

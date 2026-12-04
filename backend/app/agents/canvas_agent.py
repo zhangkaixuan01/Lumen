@@ -1,0 +1,119 @@
+"""Unified AI-Native Canvas Agent builder & step telemetry emitter."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from pydantic_ai import Agent
+
+from app.agents.deps import AgentDeps
+from app.agents.prompt import CANVAS_AGENT_SYSTEM_PROMPT, MAX_NODE_AUTO_RETRIES
+from app.agents.tools import register_canvas_agent_tools
+from app.core.database import get_session_factory
+from app.core.events import CanvasEvent
+from app.core.redis import is_node_locked, publish_canvas_event
+from app.providers import ModelRegistry
+from app.providers.deepseek import normalize_deepseek_effort
+
+__all__ = [
+    "CANVAS_AGENT_SYSTEM_PROMPT",
+    "MAX_NODE_AUTO_RETRIES",
+    "_emit_step",
+    "build_unified_canvas_agent",
+    "get_session_factory",
+    "is_node_locked",
+    "publish_canvas_event",
+]
+
+
+async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
+    try:
+        await publish_canvas_event(canvas_id, event)
+    except Exception:
+        pass
+
+
+async def _emit_step(
+    deps: AgentDeps,
+    *,
+    tool: str,
+    summary: str,
+    node_ids: list[str] | None = None,
+    status: str = "done",
+    cursor_pos: dict[str, float] | None = None,
+    step_id: int | None = None,
+    tool_call_id: str | None = None,
+) -> int:
+    if step_id is None and tool_call_id and tool_call_id in deps.active_tool_step_ids:
+        step_id = deps.active_tool_step_ids.pop(tool_call_id)
+    if step_id is None:
+        deps.step_counter += 1
+        step_id = deps.step_counter
+    item = {
+        "step": step_id,
+        "tool": tool,
+        "summary": summary,
+        "node_ids": list(node_ids or []),
+        "status": status,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+    for idx, existing in enumerate(deps.steps):
+        if int(existing.get("step") or -1) == step_id:
+            deps.steps[idx] = item
+            break
+    else:
+        deps.steps.append(item)
+    event_data = {"run_id": deps.run_id, **item, "cursor_pos": cursor_pos}
+    await _safe_publish(
+        deps.canvas_id,
+        CanvasEvent(
+            type="agent.step",
+            canvas_id=deps.canvas_id,
+            run_id=deps.run_id or None,
+            thread_id=deps.thread_id,
+            data=event_data,
+        ),
+    )
+    return step_id
+
+
+def build_unified_canvas_agent(
+    models: ModelRegistry,
+    *,
+    model_spec: str | None = None,
+    thinking_effort: str | None = None,
+    web_search: bool = False,
+    user_cache_key: str | None = None,
+    override_model: Any = None,
+) -> Agent[AgentDeps, str]:
+    """Build the unified Canvas Agent with 12 invariant tools (preserving DeepSeek KV prefix cache)."""
+    del web_search  # Communicated in Zone 4 runtime context, never mutating Zone 1 schemas!
+    effort = normalize_deepseek_effort(thinking_effort)
+    model_settings: dict[str, Any] = {}
+    if override_model is not None:
+        ai_model = override_model
+    else:
+        llm_provider, model_id = models.resolve_agent_llm(model_spec)
+        ai_model = llm_provider.build_pydantic_ai_model(model_id)
+        if llm_provider.provider_name == "deepseek":
+            model_settings["openai_reasoning_effort"] = effort
+            if user_cache_key:
+                model_settings["openai_user"] = user_cache_key[:128]
+        elif llm_provider.provider_name == "volcengine":
+            thinking_type = "disabled" if effort == "none" else "enabled"
+            extra_body: dict[str, Any] = {"thinking": {"type": thinking_type}}
+            if effort != "none" and "doubao-seed-2" in model_id:
+                extra_body["reasoning_effort"] = "high" if effort in ("high", "max") else "low"
+            model_settings["extra_body"] = extra_body
+
+    agent: Agent[AgentDeps, str] = Agent(
+        model=ai_model,
+        deps_type=AgentDeps,
+        output_type=str,
+        system_prompt=CANVAS_AGENT_SYSTEM_PROMPT,
+        model_settings=model_settings or None,  # type: ignore[arg-type]
+        retries=2,
+    )
+    register_canvas_agent_tools(agent)
+    return agent

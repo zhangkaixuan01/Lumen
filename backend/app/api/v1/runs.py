@@ -1,0 +1,908 @@
+"""Main Conversation (主对话) orchestration endpoints — start/steer, stop, approve, revert, confirm & compact."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.agents.canvas_ops import execute_confirmed_delete, revert_run_changeset
+from app.agents.context import compact_thread_history
+from app.agents.deps import RunCostTracker
+from app.agents.title_generator import (
+    is_untitled_canvas_name,
+    schedule_auto_title_generation,
+)
+from app.api.deps import can_manage_canvas, get_editable_canvas
+from app.core.database import get_db, get_session_factory
+from app.core.events import CanvasEvent
+from app.core.redis import (
+    clear_run_cancelled,
+    get_arq_pool,
+    is_node_locked,
+    is_run_lease_held,
+    publish_canvas_event,
+    set_run_cancelled,
+)
+from app.core.security import get_current_user
+from app.core.user_credentials import (
+    registry_for_user,
+    require_user_credentials_for_generation,
+)
+from app.models.canvas import CanvasNode
+from app.models.task import AgentRun, TaskItem
+from app.models.thread import Message, Thread
+from app.models.user import User
+from app.orchestration.agent_runner import (
+    TERMINAL_RUN_STATUSES,
+    _recompute_task_costs_ssot,
+    approve_run_pending_generations,
+    reject_run_pending_generations,
+)
+from app.orchestration.approvals import select_approval_scoped_tasks
+from app.schemas.execution import (
+    ReceptionPromptRequest,
+    ReceptionRunResponse,
+    RunConfirmRequest,
+    RunRevertResponse,
+    ThreadCompactResponse,
+)
+
+router = APIRouter(prefix="/canvases", tags=["runs"])
+
+MAX_ACTIVE_RUNS_PER_USER = 3
+
+
+async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
+    try:
+        await publish_canvas_event(canvas_id, event)
+    except Exception:
+        pass
+
+
+def _require_run_requester(run: AgentRun, user: User) -> None:
+    """Enforce personal API key & ownership isolation: only the Run's requester may act."""
+    req_uid = ((run.state or {}).get("run_config") or {}).get("requester_user_id")
+    if req_uid and req_uid != user.id:
+        raise HTTPException(status_code=403, detail="仅该任务的发起人可执行此操作（密钥与计费严格按个人隔离）")
+
+
+def _reset_cancelled_node_status(nd: CanvasNode) -> str:
+    out = dict(nd.output or {})
+    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+
+
+async def _check_run_lease_fail_closed(run_id: str) -> bool:
+    try:
+        return await is_run_lease_held(run_id, default_on_error=True)
+    except TypeError:
+        return await is_run_lease_held(run_id)
+
+
+async def _check_node_locked_fail_closed(node_id: str) -> bool:
+    try:
+        return await is_node_locked(node_id, default_on_error=True)
+    except TypeError:
+        return await is_node_locked(node_id)
+
+
+def _run_last_activity_utc(run: AgentRun) -> datetime | None:
+    st = dict(run.state or {})
+    candidates: list[datetime] = []
+    hb_raw = str(st.get("heartbeat_at") or "").strip()
+    if hb_raw:
+        try:
+            hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
+            candidates.append(
+                hb_dt.replace(tzinfo=UTC) if hb_dt.tzinfo is None else hb_dt.astimezone(UTC)
+            )
+        except ValueError:
+            pass
+    upd = run.updated_at or run.created_at
+    if upd is not None:
+        candidates.append(upd.replace(tzinfo=UTC) if upd.tzinfo is None else upd.astimezone(UTC))
+    return max(candidates) if candidates else None
+
+
+@router.post(
+    "/{canvas_id}/runs",
+    response_model=ReceptionRunResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+@router.post(
+    "/{canvas_id}/reception/runs",
+    response_model=ReceptionRunResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_reception_run(
+    canvas_id: str,
+    payload: ReceptionPromptRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ReceptionRunResponse:
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    require_user_credentials_for_generation(current_user, requires_agent=True)
+
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+
+    target_thread: Thread | None = None
+    if payload.thread_id:
+        t_stmt = select(Thread).where(Thread.id == payload.thread_id, Thread.canvas_id == canvas_id)
+        if is_pg:
+            t_stmt = t_stmt.with_for_update()
+        target_thread = await db.scalar(t_stmt)
+    if target_thread is None:
+        t_stmt = select(Thread).where(Thread.canvas_id == canvas_id, Thread.role == "reception_desk")
+        if is_pg:
+            t_stmt = t_stmt.with_for_update()
+        target_thread = await db.scalar(t_stmt)
+    if target_thread is None:
+        target_thread = Thread(canvas_id=canvas_id, role="reception_desk", title="主对话")
+        db.add(target_thread)
+        await db.flush()
+
+    has_prior_thread_msgs = bool(
+        await db.scalar(select(Message.id).where(Message.thread_id == target_thread.id).limit(1))
+    )
+    prior_canvas_user_msgs = int(
+        await db.scalar(
+            select(func.count(Message.id))
+            .join(Thread, Message.thread_id == Thread.id)
+            .where(Thread.canvas_id == canvas_id, Message.sender_role == "user")
+        )
+        or 0
+    )
+    need_canvas_title = is_untitled_canvas_name(canvas.title) and prior_canvas_user_msgs <= 1
+    need_thread_title = (
+        target_thread.role == "general"
+        and (target_thread.title or "").startswith("新对话")
+        and not has_prior_thread_msgs
+    )
+    fallback_thread_title = ""
+    if need_thread_title:
+        first_line = payload.message.strip().splitlines()[0].strip()
+        if first_line:
+            target_thread.title = first_line[:22]
+            fallback_thread_title = target_thread.title
+
+    # Check active run on this thread BEFORE inserting Message so we can guard cross-user collisions cleanly
+    ar_stmt = (
+        select(AgentRun)
+        .where(
+            AgentRun.canvas_id == canvas_id,
+            AgentRun.thread_id == target_thread.id,
+            AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
+        )
+        .order_by(AgentRun.created_at.desc())
+    )
+    if is_pg:
+        ar_stmt = ar_stmt.with_for_update()
+    active_run = await db.scalar(ar_stmt)
+
+    if active_run is not None:
+        active_req_uid = ((active_run.state or {}).get("run_config") or {}).get("requester_user_id")
+        if active_req_uid and active_req_uid != current_user.id:
+            raise HTTPException(
+                status_code=409,
+                detail="当前对话有其他协作者的任务正在执行中，请等待其完成或新建独立对话标签页。",
+            )
+
+    user_msg = Message(
+        thread_id=target_thread.id,
+        sender_role="user",
+        content=payload.message,
+        attachments=payload.attachments,
+        metadata_json={
+            "selected_node_ids": payload.selected_node_ids,
+            "model": payload.model,
+            "thinking_effort": payload.thinking_effort,
+            "web_search": payload.web_search,
+            "generation_mode": payload.generation_mode,
+            "point_anchor": payload.point_anchor,
+            "annotations": payload.annotations,
+            "client_id": payload.client_id,
+        },
+    )
+    db.add(user_msg)
+    await db.flush()
+
+    if active_run is not None and active_run.status == "waiting_approval":
+        # Atomic transition preventing race with concurrent `/approve`!
+        upd = await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id == active_run.id, AgentRun.status == "waiting_approval")
+            .values(status="running", goal=payload.message)
+        )
+        if (upd.rowcount or 0) == 1:
+            pending_tasks = list(
+                (
+                    await db.scalars(
+                        select(TaskItem).where(
+                            TaskItem.run_id == active_run.id,
+                            TaskItem.status.in_(("pending", "ready")),
+                        )
+                    )
+                ).all()
+            )
+            scoped_tasks = select_approval_scoped_tasks(pending_tasks)
+            cancelled_tasks_sse: list[TaskItem] = []
+            reset_nodes_sse: list[CanvasNode] = []
+            for pt in scoped_tasks:
+                pt.status = "cancelled"
+                cancelled_tasks_sse.append(pt)
+                if pt.target_node_id:
+                    nd = await db.get(CanvasNode, pt.target_node_id)
+                    if nd and nd.status in ("needs_review", "queued"):
+                        nd.status = _reset_cancelled_node_status(nd)
+                        reset_nodes_sse.append(nd)
+            await db.flush()
+
+            await db.refresh(active_run)
+            st = dict(active_run.state or {})
+            rcfg = dict(st.get("run_config") or {})
+            rcfg["requester_user_id"] = current_user.id
+            rcfg["trigger_message_id"] = user_msg.id
+            if payload.model:
+                rcfg["model"] = payload.model
+            if payload.thinking_effort:
+                rcfg["thinking_effort"] = payload.thinking_effort
+            if payload.web_search is not None:
+                rcfg["web_search"] = bool(payload.web_search)
+            if payload.generation_mode:
+                rcfg["generation_mode"] = payload.generation_mode
+            rcfg["selected_node_ids"] = payload.selected_node_ids
+            rcfg["attachments"] = payload.attachments
+            rcfg["point_anchor"] = payload.point_anchor
+            rcfg["annotations"] = payload.annotations
+            if payload.client_id:
+                rcfg["client_id"] = payload.client_id
+            st["run_config"] = rcfg
+            st["waiting_approval_task_ids"] = []
+            st["pending_wake_reason"] = "approval_replaced"
+            st.pop("resume_prompt", None)
+            cancelled_task_ids = {pt.id for pt in cancelled_tasks_sse}
+            if st.get("active_generation_task_ids") and cancelled_task_ids:
+                st["active_generation_task_ids"] = [
+                    tid
+                    for tid in list(st.get("active_generation_task_ids") or [])
+                    if tid not in cancelled_task_ids
+                ]
+            cancelled_node_ids = {pt.target_node_id for pt in cancelled_tasks_sse if pt.target_node_id}
+            if (cancelled_task_ids or cancelled_node_ids) and st.get("changeset"):
+                st["changeset"] = [
+                    cs
+                    for cs in list(st.get("changeset") or [])
+                    if not (
+                        cs.get("kind") == "generate"
+                        and (
+                            cs.get("task_id") in cancelled_task_ids
+                            if cs.get("task_id")
+                            else cs.get("node_id") in cancelled_node_ids
+                        )
+                    )
+                ]
+            gen_cny, res_cny = await _recompute_task_costs_ssot(db, active_run.id)
+            cost_obj = RunCostTracker.from_dict(st.get("cost"))
+            cost_obj.generation_cny = gen_cny
+            cost_obj.reserved_cny = res_cny
+            st["cost"] = cost_obj.to_dict()
+            active_run.state = st
+            flag_modified(active_run, "state")
+            await db.commit()
+
+            for pt in cancelled_tasks_sse:
+                await _safe_publish(
+                    canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=canvas_id,
+                        run_id=active_run.id,
+                        node_id=pt.target_node_id,
+                        data={"task_id": pt.id, "status": "cancelled", "progress": 0},
+                    ),
+                )
+            for nd in reset_nodes_sse:
+                await _safe_publish(
+                    canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=canvas_id,
+                        run_id=active_run.id,
+                        node_id=nd.id,
+                        data={"status": nd.status, "progress": 0},
+                    ),
+                )
+            try:
+                pool = await get_arq_pool()
+                await pool.enqueue_job(
+                    "job_run_reception", active_run.id, current_user.id, "approval_replaced"
+                )
+            except Exception as exc:
+                active_run.status = "failed"
+                active_run.summary = f"后台队列连接失败: {exc}"
+                await db.commit()
+                raise HTTPException(status_code=503, detail=f"后台任务队列不可用: {exc}") from exc
+            return ReceptionRunResponse(
+                run_id=active_run.id,
+                canvas_id=canvas_id,
+                thread_id=target_thread.id,
+                thread_title=target_thread.title,
+                message_id=user_msg.id,
+                status="running",
+            )
+        # Lost race to `/approve` or `/reject-approval` — re-fetch with `populate_existing=True`!
+        refetch_stmt = (
+            select(AgentRun)
+            .where(AgentRun.id == active_run.id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            refetch_stmt = refetch_stmt.with_for_update()
+        active_run = await db.scalar(refetch_stmt)
+
+    if (
+        active_run is not None
+        and active_run.status == "waiting_generation"
+        and not await _check_run_lease_fail_closed(active_run.id)
+    ):
+        st_wg = dict(active_run.state or {})
+        steers_wg = list(st_wg.get("queued_steers") or [])
+        steers_wg.append(
+            {
+                "message_id": user_msg.id,
+                "user_id": current_user.id,
+                "content": payload.message,
+                "selected_node_ids": list(payload.selected_node_ids or []),
+                "attachments": list(payload.attachments or []),
+                "annotations": list(payload.annotations or []),
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        st_wg["queued_steers"] = steers_wg
+        st_wg["pending_wake_reason"] = "user_steer"
+        upd_wg = await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id == active_run.id, AgentRun.status == "waiting_generation")
+            .values(status="running", state=st_wg)
+        )
+        if (upd_wg.rowcount or 0) == 1:
+            canvas.updated_at = datetime.now(UTC)
+            await db.commit()
+            await _safe_publish(
+                canvas_id,
+                CanvasEvent(
+                    type="run.steer.queued",
+                    canvas_id=canvas_id,
+                    run_id=active_run.id,
+                    thread_id=target_thread.id,
+                    data={
+                        "run_id": active_run.id,
+                        "thread_id": target_thread.id,
+                        "message_id": user_msg.id,
+                        "content": payload.message,
+                    },
+                ),
+            )
+            try:
+                pool = await get_arq_pool()
+                await pool.enqueue_job(
+                    "job_run_reception", active_run.id, current_user.id, "user_steer"
+                )
+            except Exception as exc:
+                await db.refresh(active_run)
+                active_run.status = "failed"
+                active_run.summary = f"后台队列连接失败: {exc}"
+                await db.commit()
+                raise HTTPException(status_code=503, detail=f"后台任务队列不可用: {exc}") from exc
+            return ReceptionRunResponse(
+                run_id=active_run.id,
+                canvas_id=canvas_id,
+                thread_id=target_thread.id,
+                thread_title=target_thread.title,
+                message_id=user_msg.id,
+                status="running",
+            )
+        # Lost race to `_try_wake_run_if_ready` -> re-fetch and fall through to `queued_steers`
+        refetch_wg = (
+            select(AgentRun)
+            .where(AgentRun.id == active_run.id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            refetch_wg = refetch_wg.with_for_update()
+        active_run = await db.scalar(refetch_wg)
+
+    if active_run is not None and active_run.status in ("planning", "running", "waiting_generation"):
+        st = dict(active_run.state or {})
+        steers = list(st.get("queued_steers") or [])
+        steers.append(
+            {
+                "message_id": user_msg.id,
+                "user_id": current_user.id,
+                "content": payload.message,
+                "selected_node_ids": list(payload.selected_node_ids or []),
+                "attachments": list(payload.attachments or []),
+                "annotations": list(payload.annotations or []),
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        st["queued_steers"] = steers
+        active_run.state = st
+        flag_modified(active_run, "state")
+        canvas.updated_at = datetime.now(UTC)
+        await db.commit()
+
+        await _safe_publish(
+            canvas_id,
+            CanvasEvent(
+                type="run.steer.queued",
+                canvas_id=canvas_id,
+                run_id=active_run.id,
+                thread_id=target_thread.id,
+                data={
+                    "run_id": active_run.id,
+                    "thread_id": target_thread.id,
+                    "message_id": user_msg.id,
+                    "content": payload.message,
+                },
+            ),
+        )
+        return ReceptionRunResponse(
+            run_id=active_run.id,
+            canvas_id=canvas_id,
+            thread_id=target_thread.id,
+            thread_title=target_thread.title,
+            message_id=user_msg.id,
+            status="queued",
+        )
+
+    # Enforce per-user active Run concurrency cap (<= 3), ignoring >180s dead unleased runs
+    user_active_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun).where(
+                    AgentRun.status.in_(("planning", "running", "waiting_generation"))
+                )
+            )
+        ).all()
+    )
+    now_utc = datetime.now(UTC)
+    dead_cutoff = now_utc - timedelta(seconds=180)
+    my_active_count = 0
+    for r in user_active_runs:
+        if ((r.state or {}).get("run_config") or {}).get("requester_user_id") != current_user.id:
+            continue
+        last_ts = _run_last_activity_utc(r)
+        if (last_ts is None or last_ts < dead_cutoff) and not await _check_run_lease_fail_closed(r.id):
+            if r.status in ("planning", "running"):
+                continue
+            if r.status == "waiting_generation":
+                r_tasks = list(
+                    (
+                        await db.scalars(
+                            select(TaskItem).where(
+                                TaskItem.run_id == r.id,
+                                TaskItem.status.in_(("pending", "ready", "running")),
+                            )
+                        )
+                    ).all()
+                )
+                has_live_task = False
+                for rt in r_tasks:
+                    rt_ts = rt.updated_at or rt.created_at
+                    if rt_ts is not None:
+                        rt_utc = (
+                            rt_ts.replace(tzinfo=UTC)
+                            if rt_ts.tzinfo is None
+                            else rt_ts.astimezone(UTC)
+                        )
+                        if rt_utc >= dead_cutoff:
+                            has_live_task = True
+                            break
+                    if (
+                        rt.status == "running"
+                        and rt.target_node_id
+                        and await _check_node_locked_fail_closed(rt.target_node_id)
+                    ):
+                        has_live_task = True
+                        break
+                if not has_live_task:
+                    continue
+        my_active_count += 1
+    if my_active_count >= MAX_ACTIVE_RUNS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail=f"你当前已有 {MAX_ACTIVE_RUNS_PER_USER} 个任务正在执行，请等待其中一个完成或先停止后再发起新任务。",
+        )
+
+    user_prefs = dict(current_user.preferences or {})
+    run = AgentRun(
+        canvas_id=canvas_id,
+        thread_id=target_thread.id,
+        goal=payload.message,
+        status="planning",
+        state={
+            "run_config": {
+                "requester_user_id": current_user.id,
+                "trigger_message_id": user_msg.id,
+                "client_id": payload.client_id,
+                "model": payload.model or user_prefs.get("agent_model") or "deepseek-flash",
+                "thinking_effort": payload.thinking_effort or user_prefs.get("agent_thinking_effort") or "auto",
+                "web_search": (
+                    bool(payload.web_search)
+                    if payload.web_search is not None
+                    else bool(user_prefs.get("agent_web_search", False))
+                ),
+                "generation_mode": payload.generation_mode
+                or (canvas.settings or {}).get("generation_mode")
+                or user_prefs.get("generation_mode")
+                or "auto",
+                "budget_cny": user_prefs.get("agent_budget_cny"),
+                "selected_node_ids": payload.selected_node_ids,
+                "point_anchor": payload.point_anchor,
+                "annotations": payload.annotations,
+                "attachments": payload.attachments,
+            }
+        },
+    )
+    db.add(run)
+    canvas.updated_at = datetime.now(UTC)
+    await db.commit()
+    await db.refresh(run)
+
+    if need_canvas_title or need_thread_title:
+        schedule_auto_title_generation(
+            session_factory=get_session_factory(),
+            canvas_id=canvas_id,
+            thread_id=target_thread.id,
+            first_message=payload.message,
+            models=registry_for_user(current_user),
+            update_canvas=need_canvas_title,
+            update_thread=need_thread_title,
+            fallback_thread_title=fallback_thread_title,
+        )
+
+    await clear_run_cancelled(run.id)
+    try:
+        pool = await get_arq_pool()
+        await pool.enqueue_job(
+            "job_run_reception", run.id, current_user.id, _job_id=f"run_{run.id}_init"
+        )
+    except Exception as exc:
+        run.status = "failed"
+        run.summary = f"后台队列连接失败: {exc}"
+        await db.commit()
+        raise HTTPException(status_code=503, detail=f"后台任务队列暂不可用: {exc}") from exc
+
+    return ReceptionRunResponse(
+        run_id=run.id,
+        canvas_id=canvas_id,
+        thread_id=target_thread.id,
+        thread_title=target_thread.title,
+        message_id=user_msg.id,
+        status=run.status,
+    )
+
+
+@router.post("/{canvas_id}/runs/{run_id}/stop")
+async def stop_reception_run(
+    canvas_id: str,
+    run_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not await can_manage_canvas(db, canvas, current_user.id):
+        _require_run_requester(run, current_user)
+
+    # Never overwrite an already completed/failed/cancelled Run!
+    if run.status in TERMINAL_RUN_STATUSES:
+        return {"status": run.status, "run_id": run_id}
+
+    try:
+        await set_run_cancelled(run_id)
+    except Exception:
+        pass
+
+    pending_tasks = list(
+        (
+            await db.scalars(
+                select(TaskItem).where(
+                    TaskItem.run_id == run_id,
+                    TaskItem.status.in_(("pending", "ready")),
+                )
+            )
+        ).all()
+    )
+    reset_nodes: list[CanvasNode] = []
+    for pt in pending_tasks:
+        pt.status = "cancelled"
+        if pt.target_node_id:
+            nd = await db.get(CanvasNode, pt.target_node_id)
+            if nd and nd.status in ("queued", "planning", "needs_review"):
+                nd.status = _reset_cancelled_node_status(nd)
+                reset_nodes.append(nd)
+
+    st = dict(run.state or {})
+    st["queued_steers"] = []
+    cost_obj = RunCostTracker.from_dict(st.get("cost"))
+    gen_cny, res_cny = await _recompute_task_costs_ssot(db, run_id)
+    cost_obj.generation_cny = gen_cny
+    cost_obj.reserved_cny = res_cny
+    st["cost"] = cost_obj.to_dict()
+    run.state = st
+    run.status = "cancelled"
+    flag_modified(run, "state")
+    await db.commit()
+
+    for pt in pending_tasks:
+        await _safe_publish(
+            canvas_id,
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=canvas_id,
+                run_id=run_id,
+                node_id=pt.target_node_id,
+                data={"task_id": pt.id, "status": "cancelled", "progress": 0},
+            ),
+        )
+    for nd in reset_nodes:
+        await _safe_publish(
+            canvas_id,
+            CanvasEvent(
+                type="node.status",
+                canvas_id=canvas_id,
+                run_id=run_id,
+                node_id=nd.id,
+                data={"status": nd.status, "progress": 0, "message": "已停止"},
+            ),
+        )
+    await _safe_publish(
+        canvas_id,
+        CanvasEvent(
+            type="run.cost",
+            canvas_id=canvas_id,
+            run_id=run_id,
+            thread_id=run.thread_id,
+            data={"run_id": run_id, **cost_obj.to_dict()},
+        ),
+    )
+    await _safe_publish(
+        canvas_id,
+        CanvasEvent(
+            type="run.stopped",
+            canvas_id=canvas_id,
+            run_id=run_id,
+            thread_id=run.thread_id,
+            data={
+                "status": "cancelled",
+                "run_id": run_id,
+                "requester_user_id": current_user.id,
+            },
+        ),
+    )
+    return {"status": "cancelled", "run_id": run_id}
+
+
+@router.post("/{canvas_id}/runs/{run_id}/approve")
+async def approve_reception_run(
+    canvas_id: str,
+    run_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    _require_run_requester(run, current_user)
+    require_user_credentials_for_generation(current_user, requires_agent=True)
+
+    pending_tasks = list(
+        (
+            await db.scalars(
+                select(TaskItem).where(TaskItem.run_id == run.id, TaskItem.status == "pending")
+            )
+        ).all()
+    )
+    for pt in pending_tasks:
+        pl = dict(pt.result_payload or {})
+        if pl.get("awaiting_approval") and pt.target_node_id:
+            nd = await db.get(CanvasNode, pt.target_node_id)
+            if nd is not None:
+                eff_m = (nd.config or {}).get("model") or pl.get("model_spec")
+                require_user_credentials_for_generation(
+                    current_user, modality=nd.node_type, model_spec=eff_m
+                )
+
+    try:
+        approved_ids = await approve_run_pending_generations(db=db, run=run)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": run.status, "run_id": run_id, "approved_task_ids": approved_ids}
+
+
+@router.post("/{canvas_id}/runs/{run_id}/reject-approval")
+@router.post("/{canvas_id}/reception/runs/{run_id}/reject-approval")
+async def reject_reception_run_approval(
+    canvas_id: str,
+    run_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    _require_run_requester(run, current_user)
+
+    rejected_ids = await reject_run_pending_generations(
+        db=db, run=run, requester_user_id=current_user.id
+    )
+    return {"status": "running", "run_id": run_id, "rejected_task_ids": rejected_ids}
+
+
+@router.post("/{canvas_id}/runs/{run_id}/revert", response_model=RunRevertResponse)
+async def revert_reception_run(
+    canvas_id: str,
+    run_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RunRevertResponse:
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not await can_manage_canvas(db, canvas, current_user.id):
+        _require_run_requester(run, current_user)
+
+    try:
+        res = await revert_run_changeset(db=db, run=run)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return RunRevertResponse.model_validate(res)
+
+
+@router.post("/{canvas_id}/runs/{run_id}/confirm")
+async def confirm_agent_request(
+    canvas_id: str,
+    run_id: str,
+    payload: RunConfirmRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not await can_manage_canvas(db, canvas, current_user.id):
+        _require_run_requester(run, current_user)
+
+    try:
+        return await execute_confirmed_delete(
+            db=db, run=run, request_id=payload.request_id, approve=payload.approve
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/{canvas_id}/runs/{run_id}/steers/{message_id}")
+@router.delete("/{canvas_id}/reception/runs/{run_id}/steers/{message_id}")
+async def delete_queued_steer(
+    canvas_id: str,
+    run_id: str,
+    message_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+    r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+    if is_pg:
+        r_stmt = r_stmt.with_for_update()
+    run = await db.scalar(r_stmt)
+    if run is None or run.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    _require_run_requester(run, current_user)
+
+    st = dict(run.state or {})
+    steers = list(st.get("queued_steers") or [])
+    matched_idx = next(
+        (i for i, item in enumerate(steers) if str(item.get("message_id") or "") == message_id),
+        None,
+    )
+    if matched_idx is None:
+        raise HTTPException(status_code=409, detail="该插话消息已被处理或不存在，无法撤回")
+
+    removed_item = steers.pop(matched_idx)
+    removed_content = str(removed_item.get("content") or "")
+    st["queued_steers"] = steers
+    if not steers and st.get("pending_wake_reason") == "user_steer":
+        st["pending_wake_reason"] = None
+    run.state = st
+    flag_modified(run, "state")
+
+    msg_row = await db.get(Message, message_id)
+    if msg_row is not None and msg_row.thread_id == run.thread_id:
+        await db.delete(msg_row)
+    await db.commit()
+
+    await _safe_publish(
+        canvas_id,
+        CanvasEvent(
+            type="run.steer.removed",
+            canvas_id=canvas_id,
+            run_id=run_id,
+            thread_id=run.thread_id,
+            data={
+                "run_id": run_id,
+                "thread_id": run.thread_id,
+                "message_id": message_id,
+            },
+        ),
+    )
+    return {"ok": True, "message_id": message_id, "content": removed_content}
+
+
+@router.post("/{canvas_id}/threads/{thread_id}/compact", response_model=ThreadCompactResponse)
+async def compact_canvas_thread(
+    canvas_id: str,
+    thread_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ThreadCompactResponse:
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    thread = await db.get(Thread, thread_id)
+    if thread is None or thread.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Thread not found")
+
+    busy_run = await db.scalar(
+        select(AgentRun).where(
+            AgentRun.canvas_id == canvas_id,
+            AgentRun.thread_id == thread_id,
+            AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
+        )
+    )
+    if busy_run is not None:
+        raise HTTPException(status_code=409, detail="当前对话正在执行任务，请等待完成后再手动压缩上下文")
+
+    models = registry_for_user(current_user)
+    user_prefs = dict(current_user.preferences or {})
+    res = await compact_thread_history(
+        db=db,
+        canvas=canvas,
+        thread_id=thread_id,
+        models=models,
+        force=True,
+        model_spec=str(user_prefs.get("agent_model") or "deepseek-flash"),
+        user_cache_key=f"lumen_{current_user.id}_{thread_id}",
+    )
+    return ThreadCompactResponse.model_validate(res)

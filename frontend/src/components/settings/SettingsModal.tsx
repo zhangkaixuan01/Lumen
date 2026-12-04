@@ -1,0 +1,1925 @@
+import {
+  type CSSProperties,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
+import {
+  AlertCircle,
+  ArrowRight,
+  Brain,
+  Check,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  Info,
+  KeyRound,
+  Layers,
+  Loader2,
+  LogOut,
+  Monitor,
+  Moon,
+  RefreshCw,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  MemoryTierListEditor,
+  useUserMemoriesUpdater,
+} from '@/components/chat/CanvasMemoryPopover';
+import { LogoutConfirmModal } from '@/components/common/LogoutConfirmModal';
+import {
+  Avatar,
+  Badge,
+  Button,
+  EmptyState,
+  IconButton,
+  Input,
+  SegmentedControl,
+  type SegmentedOption,
+  Switch,
+  Textarea,
+} from '@/components/ui';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { usePresence } from '@/hooks/usePresence';
+import {
+  checkVolcengineModelsApi,
+  type DeepSeekBalanceData,
+  fetchDeepSeekBalanceApi,
+  fetchProviderSettingsApi,
+  type ProviderSettingKey,
+  type ProviderSettingsData,
+  updateProviderSettingsApi,
+  updateUserPreferencesApi,
+  updateUserProfileApi,
+  type VolcengineModelCheckResult,
+} from '@/lib/api';
+import { LOCALE_OPTIONS, useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import {
+  AGENT_THINKING_OPTIONS,
+  type DeepSeekThinkingEffort,
+  type LocaleCode,
+  type ThemeMode,
+  usePreferencesStore,
+} from '@/store/usePreferencesStore';
+import { type SettingsSection, useRuntimeStore } from '@/store/useRuntimeStore';
+import type { CanvasMemoryItem, GenerationAutonomy, MemoryScope } from '@/types/canvas';
+
+const APP_VERSION = 'v0.1.0';
+const EMPTY_MEMORIES: CanvasMemoryItem[] = [];
+
+const SECTION_TABS: readonly SegmentedOption<SettingsSection>[] = [
+  { value: 'profile', label: '个人资料' },
+  { value: 'preferences', label: '偏好' },
+  { value: 'memory', label: '记忆' },
+  { value: 'providers', label: '模型服务' },
+];
+
+const PANEL_CLS = 'rounded-[12px] border border-line bg-panel p-5';
+
+function FieldBlock({
+  label,
+  required,
+  meta,
+  hint,
+  className = '',
+  children,
+}: {
+  label: ReactNode;
+  required?: boolean;
+  meta?: ReactNode;
+  hint?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={className}>
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="text-[12px] font-medium text-fg-muted">
+          {label}
+          {required && <span className="ml-0.5 text-danger">*</span>}
+        </div>
+        {meta && <span className="text-[11px] text-fg-faint tabular-nums">{meta}</span>}
+      </div>
+      {children}
+      {hint && <div className="mt-1.5 text-[12px] leading-relaxed text-fg-faint">{hint}</div>}
+    </div>
+  );
+}
+
+/* ==========================================================================
+   Section 1: 个人资料
+   ========================================================================== */
+function ProfileSection({
+  registerSave,
+  onDirtyChange,
+  onSubmitEnter,
+  onRequestLogout,
+}: {
+  registerSave: (fn: (() => Promise<void>) | null) => void;
+  onDirtyChange: (dirty: boolean) => void;
+  onSubmitEnter: () => void;
+  onRequestLogout: () => void;
+}) {
+  const user = useAuthStore((s) => s.user);
+  const token = useAuthStore((s) => s.token);
+  const setSession = useAuthStore((s) => s.setSession);
+
+  const [nickname, setNickname] = useState(user?.nickname ?? '');
+  const [bio, setBio] = useState(user?.preferences?.bio ?? '');
+  const [email, setEmail] = useState(user?.email ?? '');
+  const [phone, setPhone] = useState(user?.phone ?? '');
+
+  useEffect(() => {
+    setNickname(user?.nickname ?? '');
+    setBio(user?.preferences?.bio ?? '');
+    setEmail(user?.email ?? '');
+    setPhone(user?.phone ?? '');
+  }, [user]);
+
+  const isDirty = useMemo(() => {
+    const savedNickname = user?.nickname ?? '';
+    const savedBio = user?.preferences?.bio ?? '';
+    const savedEmail = user?.email ?? '';
+    const savedPhone = user?.phone ?? '';
+    return (
+      nickname !== savedNickname ||
+      bio !== savedBio ||
+      email !== savedEmail ||
+      phone !== savedPhone
+    );
+  }, [nickname, bio, email, phone, user]);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+    return () => onDirtyChange(false);
+  }, [isDirty, onDirtyChange]);
+
+  const save = useCallback(async () => {
+    const curToken = token;
+    if (!curToken) return;
+    if (!nickname.trim()) throw new Error('昵称不能为空');
+    const updated = await updateUserProfileApi({
+      nickname: nickname.trim(),
+      bio: bio.trim(),
+      email: email.trim(),
+      phone: phone.trim(),
+    });
+    if (useAuthStore.getState().token !== curToken) return;
+    setSession(curToken, updated);
+  }, [token, nickname, bio, email, phone, setSession]);
+
+  useEffect(() => {
+    registerSave(save);
+    return () => registerSave(null);
+  }, [registerSave, save]);
+
+  const displayName = nickname.trim() || user?.username || 'U';
+
+  return (
+    <div className={PANEL_CLS}>
+      {/* Identity Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3.5">
+          <Avatar name={displayName} seed={user?.id} size={46} />
+          <div className="min-w-0">
+            <div className="truncate text-[14px] font-semibold text-fg">{displayName}</div>
+            <div className="mt-0.5 truncate text-[12px] text-fg-faint">
+              @{user?.username ?? 'user'}
+              {bio.trim() ? ` · ${bio.trim()}` : ' · 头像色板根据账号自动生成'}
+            </div>
+          </div>
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={<LogOut className="h-3.5 w-3.5" />}
+          onClick={onRequestLogout}
+        >
+          退出登录
+        </Button>
+      </div>
+
+      <div className="my-4 h-px bg-line" />
+
+      {/* 2-Column Stacked Field Grid */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <FieldBlock label="昵称" required>
+          <Input
+            value={nickname}
+            maxLength={100}
+            invalid={nickname.trim().length === 0 && nickname !== (user?.nickname ?? '')}
+            onChange={(e) => setNickname(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                onSubmitEnter();
+              }
+            }}
+            placeholder="你的显示昵称"
+          />
+        </FieldBlock>
+
+        <FieldBlock label="用户名" meta="创建后不可修改">
+          <Input
+            value={user?.username ?? ''}
+            disabled
+            className="cursor-not-allowed font-mono"
+          />
+        </FieldBlock>
+
+        <FieldBlock label="邮箱">
+          <Input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                onSubmitEnter();
+              }
+            }}
+            placeholder="name@example.com"
+          />
+        </FieldBlock>
+
+        <FieldBlock label="手机号">
+          <Input
+            type="tel"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                onSubmitEnter();
+              }
+            }}
+            placeholder="选填"
+          />
+        </FieldBlock>
+
+        <FieldBlock
+          label="个人简介"
+          meta={`${bio.length} / 200`}
+          className="md:col-span-2"
+        >
+          <Textarea
+            value={bio}
+            maxLength={200}
+            rows={3}
+            onChange={(e) => setBio(e.target.value)}
+            placeholder="一句话介绍你的创作方向或协作角色"
+            className="resize-none"
+          />
+        </FieldBlock>
+      </div>
+    </div>
+  );
+}
+
+/* ==========================================================================
+   Section 2: 偏好
+   ========================================================================== */
+const GEN_MODE_OPTIONS: readonly SegmentedOption<GenerationAutonomy>[] = [
+  { value: 'manual', label: '手动确认' },
+  { value: 'smart', label: '智能' },
+  { value: 'auto', label: '全自动' },
+];
+
+const GEN_MODE_HINTS: Record<GenerationAutonomy, string> = {
+  manual: 'Agent 备好节点参数后暂停，由你逐个点击生成',
+  smart: '自动完成首波关键帧，后续衍生步骤先向你确认',
+  auto: '全流程自动拆解、生成并串联画布节点推进到底',
+};
+
+function resolveSavedThinking(val: unknown): DeepSeekThinkingEffort {
+  return val === 'auto' || val === 'none' || val === 'low' || val === 'high' || val === 'max'
+    ? val
+    : 'auto';
+}
+
+function PreferencesSection({
+  registerSave,
+  onDirtyChange,
+  onSubmitEnter,
+  onNavigateSection,
+}: {
+  registerSave: (fn: (() => Promise<void>) | null) => void;
+  onDirtyChange: (dirty: boolean) => void;
+  onSubmitEnter: () => void;
+  onNavigateSection: (
+    targetSection: SettingsSection,
+    memoryScope?: MemoryScope | null,
+  ) => Promise<void>;
+}) {
+  const user = useAuthStore((s) => s.user);
+  const token = useAuthStore((s) => s.token);
+  const setSession = useAuthStore((s) => s.setSession);
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const currentView = useCanvasStore((s) => s.currentView);
+  const canvasGenMode = useCanvasStore((s) => s.canvasSettings.generation_mode);
+  const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
+
+  const inCanvas = Boolean(activeCanvasId && currentView === 'canvas');
+
+  const themeMode = usePreferencesStore((s) => s.themeMode);
+  const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
+  const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
+  const { locale, setLocale, t } = useI18n();
+
+  const [instructions, setInstructions] = useState(user?.preferences?.custom_instructions ?? '');
+  const [genMode, setGenMode] = useState<GenerationAutonomy>(
+    (inCanvas ? canvasGenMode : undefined) ?? user?.preferences?.generation_mode ?? 'auto',
+  );
+  const [defaultThinking, setDefaultThinking] = useState<DeepSeekThinkingEffort>(() =>
+    resolveSavedThinking(user?.preferences?.agent_thinking_effort),
+  );
+  const normalizeBudgetPref = (val: unknown): string =>
+    typeof val === 'number' && Number.isFinite(val) && val > 0 ? String(val) : '';
+  const [budgetInput, setBudgetInput] = useState(() =>
+    normalizeBudgetPref(user?.preferences?.agent_budget_cny),
+  );
+  const [learnHabits, setLearnHabits] = useState(user?.preferences?.learn_from_generations ?? true);
+  const [watermark, setWatermark] = useState(Boolean(user?.preferences?.ai_watermark));
+
+  useEffect(() => {
+    setInstructions(user?.preferences?.custom_instructions ?? '');
+    setGenMode(
+      (inCanvas ? canvasGenMode : undefined) ??
+        user?.preferences?.generation_mode ??
+        'auto',
+    );
+    setDefaultThinking(resolveSavedThinking(user?.preferences?.agent_thinking_effort));
+    setBudgetInput(normalizeBudgetPref(user?.preferences?.agent_budget_cny));
+    setLearnHabits(user?.preferences?.learn_from_generations ?? true);
+    setWatermark(Boolean(user?.preferences?.ai_watermark));
+  }, [
+    inCanvas,
+    canvasGenMode,
+    user?.preferences?.agent_budget_cny,
+    user?.preferences?.agent_thinking_effort,
+    user?.preferences?.ai_watermark,
+    user?.preferences?.custom_instructions,
+    user?.preferences?.generation_mode,
+    user?.preferences?.learn_from_generations,
+  ]);
+
+  const isDirty = useMemo(() => {
+    const savedInstructions = user?.preferences?.custom_instructions ?? '';
+    const savedGenMode =
+      (inCanvas ? canvasGenMode : undefined) ??
+      user?.preferences?.generation_mode ??
+      'auto';
+    const savedThinking = resolveSavedThinking(user?.preferences?.agent_thinking_effort);
+    const savedBudget = normalizeBudgetPref(user?.preferences?.agent_budget_cny);
+    const savedLearnHabits = user?.preferences?.learn_from_generations ?? true;
+    const savedWatermark = Boolean(user?.preferences?.ai_watermark);
+    return (
+      instructions !== savedInstructions ||
+      genMode !== savedGenMode ||
+      defaultThinking !== savedThinking ||
+      budgetInput.trim() !== savedBudget ||
+      learnHabits !== savedLearnHabits ||
+      watermark !== savedWatermark
+    );
+  }, [
+    instructions,
+    genMode,
+    defaultThinking,
+    budgetInput,
+    learnHabits,
+    watermark,
+    inCanvas,
+    canvasGenMode,
+    user?.preferences?.custom_instructions,
+    user?.preferences?.generation_mode,
+    user?.preferences?.agent_thinking_effort,
+    user?.preferences?.agent_budget_cny,
+    user?.preferences?.learn_from_generations,
+    user?.preferences?.ai_watermark,
+  ]);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+    return () => onDirtyChange(false);
+  }, [isDirty, onDirtyChange]);
+
+  const save = useCallback(async () => {
+    const trimmedBudget = budgetInput.trim();
+    let parsedBudget: number | null = null;
+    if (trimmedBudget !== '') {
+      const num = Number(trimmedBudget);
+      if (!Number.isFinite(num) || num <= 0) {
+        throw new Error('单次任务预算上限需大于 0 元，或留空表示不限');
+      }
+      if (num > 100000) {
+        throw new Error('单次任务预算上限不能超过 100,000 元');
+      }
+      parsedBudget = Math.round(num * 100) / 100;
+    }
+
+    if (inCanvas) {
+      await updateCanvasSettings({ generation_mode: genMode });
+    }
+    const curToken = token;
+    if (curToken) {
+      const updated = await updateUserPreferencesApi({
+        custom_instructions: instructions,
+        generation_mode: genMode,
+        agent_thinking_effort: defaultThinking,
+        learn_from_generations: learnHabits,
+        ai_watermark: watermark,
+        agent_budget_cny: parsedBudget,
+      });
+      if (useAuthStore.getState().token !== curToken) return;
+      setSession(curToken, updated);
+      setBudgetInput(parsedBudget !== null ? String(parsedBudget) : '');
+      setAgentThinkingEffort(defaultThinking);
+    }
+  }, [
+    inCanvas,
+    defaultThinking,
+    budgetInput,
+    updateCanvasSettings,
+    genMode,
+    token,
+    instructions,
+    learnHabits,
+    watermark,
+    setSession,
+    setAgentThinkingEffort,
+  ]);
+
+  useEffect(() => {
+    registerSave(save);
+    return () => registerSave(null);
+  }, [registerSave, save]);
+
+  const localeOptions = useMemo<SegmentedOption<LocaleCode>[]>(
+    () => LOCALE_OPTIONS.map((opt) => ({ value: opt.code, label: opt.label })),
+    [],
+  );
+
+  const themeOptions = useMemo<SegmentedOption<ThemeMode>[]>(
+    () => [
+      { value: 'system', label: t.userMenu.themeSystem, icon: <Monitor className="h-3.5 w-3.5" /> },
+      { value: 'light', label: t.userMenu.themeLight, icon: <Sun className="h-3.5 w-3.5" /> },
+      { value: 'dark', label: t.userMenu.themeDark, icon: <Moon className="h-3.5 w-3.5" /> },
+    ],
+    [t.userMenu.themeSystem, t.userMenu.themeLight, t.userMenu.themeDark],
+  );
+
+  const thinkingOptions = useMemo<SegmentedOption<DeepSeekThinkingEffort>[]>(
+    () =>
+      AGENT_THINKING_OPTIONS.map((opt) => ({
+        value: opt.id,
+        label: opt.id === 'auto' ? '自适应' : opt.label,
+      })),
+    [],
+  );
+
+  const activeThinkingDesc = useMemo(
+    () => AGENT_THINKING_OPTIONS.find((opt) => opt.id === defaultThinking)?.desc ?? '',
+    [defaultThinking],
+  );
+
+  return (
+    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+      {/* Left Column: Appearance + Global Creative Instructions */}
+      <div className="flex flex-col gap-4">
+        {/* Card 1: 界面与外观 */}
+        <div className={PANEL_CLS}>
+          <div className="mb-3.5 flex items-center justify-between gap-2">
+            <span className="text-[14px] font-semibold text-fg">界面与外观</span>
+            <span className="text-[11px] text-fg-faint">立即生效</span>
+          </div>
+
+          <FieldBlock label="界面语言">
+            <SegmentedControl
+              fullWidth
+              value={locale}
+              onChange={setLocale}
+              options={localeOptions}
+            />
+          </FieldBlock>
+
+          <FieldBlock label="外观主题" className="mt-3.5">
+            <SegmentedControl
+              fullWidth
+              value={themeMode}
+              onChange={setThemeMode}
+              options={themeOptions}
+            />
+          </FieldBlock>
+        </div>
+
+        {/* Card 3: 全局创作指令 */}
+        <div className={`${PANEL_CLS} flex flex-1 flex-col`}>
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <span className="text-[14px] font-semibold text-fg">全局创作指令</span>
+            <span className="font-mono text-[11px] text-fg-faint tabular-nums">
+              {instructions.length} / 8000
+            </span>
+          </div>
+          <p className="mb-3 text-[12px] text-fg-faint">
+            所有画布默认遵循的长期工作流、默认画幅或审美规范。
+          </p>
+          <Textarea
+            value={instructions}
+            maxLength={8000}
+            rows={5}
+            onChange={(e) => setInstructions(e.target.value)}
+            placeholder="例如：先出分镜脚本，等我确认后再生成视频；商业视觉默认采用 4:5 画幅与克制留白…"
+            className="flex-1 resize-none"
+          />
+          <div className="mt-3 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => void onNavigateSection('memory', 'user')}
+              className="inline-flex items-center gap-1.5 text-[12px] font-medium text-accent hover:text-accent-hover cursor-pointer"
+            >
+              <Brain className="h-3.5 w-3.5" />
+              <span>管理结构化个人记忆 →</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Right Column: Card 2: Agent 生成与思考策略 */}
+      <div className={`${PANEL_CLS} flex flex-col justify-between`}>
+        <div>
+          <div className="mb-3.5 text-[14px] font-semibold text-fg">Agent 生成与思考策略</div>
+
+          <FieldBlock
+            label="默认生成方式"
+            meta={inCanvas ? '同步至当前画布' : undefined}
+            hint={GEN_MODE_HINTS[genMode]}
+          >
+            <SegmentedControl
+              fullWidth
+              value={genMode}
+              onChange={setGenMode}
+              options={GEN_MODE_OPTIONS}
+            />
+          </FieldBlock>
+
+          <FieldBlock
+            label="默认思考强度"
+            hint={activeThinkingDesc}
+            className="mt-4"
+          >
+            <SegmentedControl
+              size="sm"
+              fullWidth
+              value={defaultThinking}
+              onChange={setDefaultThinking}
+              options={thinkingOptions}
+            />
+          </FieldBlock>
+
+          <FieldBlock
+            label="单次任务预算上限（元）"
+            meta="留空为不限"
+            hint="单轮累计费用达到上限 80% 时会发出温和提醒"
+            className="mt-4"
+          >
+            <div className="relative">
+              <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 font-mono text-[13px] text-fg-faint">
+                ¥
+              </span>
+              <Input
+                type="number"
+                min="0.5"
+                max="100000"
+                step="0.5"
+                inputMode="decimal"
+                value={budgetInput}
+                onChange={(e) => setBudgetInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    onSubmitEnter();
+                  }
+                }}
+                placeholder="不限（0.5 ~ 100,000）"
+                className="pl-7 pr-8 font-mono tabular-nums"
+              />
+              {budgetInput.trim() !== '' && (
+                <button
+                  type="button"
+                  title="清空为不限"
+                  onClick={() => setBudgetInput('')}
+                  className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </FieldBlock>
+        </div>
+
+        <div>
+          <div className="my-4 h-px bg-line" />
+
+          <div className="space-y-3.5">
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-fg">沉淀创作习惯</div>
+                <div className="mt-0.5 text-[12px] leading-snug text-fg-faint">
+                  自动将反复确认的画风与规格归入个人记忆；关闭后仅在你说「记住…」时保存
+                </div>
+              </div>
+              <Switch
+                checked={learnHabits}
+                onChange={setLearnHabits}
+                ariaLabel="沉淀创作习惯"
+              />
+            </div>
+
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-fg">附加 AI 水印</div>
+                <div className="mt-0.5 text-[12px] leading-snug text-fg-faint">
+                  生成图像与视频节点时默认附带 AI 标识水印
+                </div>
+              </div>
+              <Switch
+                checked={watermark}
+                onChange={setWatermark}
+                ariaLabel="附加 AI 水印"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ==========================================================================
+   Section 3: 记忆 (Immediate Persistence — No Footer)
+   ========================================================================== */
+function MemorySection() {
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const currentView = useCanvasStore((s) => s.currentView);
+  const canvases = useCanvasStore((s) => s.canvases);
+  const activeFolderId = useCanvasStore((s) => s.activeFolderId);
+  const activeFolderName = useCanvasStore((s) => s.activeFolderName);
+  const workspaceFolder = useCanvasStore((s) => s.workspaceFolder);
+  const folderMemoriesById = useCanvasStore((s) => s.folderMemoriesById);
+  const loadFolderMemories = useCanvasStore((s) => s.loadFolderMemories);
+  const updateActiveFolderMemories = useCanvasStore((s) => s.updateActiveFolderMemories);
+  const canvasMemories = useCanvasStore((s) => s.canvasSettings.memories) ?? EMPTY_MEMORIES;
+  const updateCanvasMemories = useCanvasStore((s) => s.updateCanvasMemories);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
+
+  const initialScope = useRuntimeStore((s) => s.settingsMemoryScope);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const showToast = useRuntimeStore((s) => s.showToast);
+
+  const { user, userMemories, updateUserMemories } = useUserMemoriesUpdater();
+
+  const inCanvas = Boolean(activeCanvasId && currentView === 'canvas');
+  const targetFolderId = inCanvas
+    ? activeFolderId
+    : currentView === 'workspace'
+      ? (workspaceFolder?.id ?? null)
+      : null;
+  const targetFolderName = inCanvas
+    ? activeFolderName || '未命名项目'
+    : currentView === 'workspace'
+      ? workspaceFolder?.name || '未命名项目'
+      : '未命名项目';
+  const folderMemories = targetFolderId ? (folderMemoriesById[targetFolderId] ?? []) : [];
+
+  const activeCanvasTitle = useMemo(() => {
+    if (!inCanvas) return '';
+    return canvases.find((c) => c.id === activeCanvasId)?.title || '未命名画布';
+  }, [inCanvas, canvases, activeCanvasId]);
+
+  const [activeTab, setActiveTab] = useState<MemoryScope>(
+    () => initialScope ?? (inCanvas ? 'canvas' : targetFolderId ? 'project' : 'user'),
+  );
+  const [loadingFolder, setLoadingFolder] = useState(false);
+
+  useEffect(() => {
+    if (initialScope) {
+      setActiveTab(initialScope);
+    }
+  }, [initialScope]);
+
+  useEffect(() => {
+    if (!targetFolderId) return;
+    let cancelled = false;
+    setLoadingFolder(true);
+    loadFolderMemories(targetFolderId)
+      .catch((err) => {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : '加载项目记忆失败', 'warning');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingFolder(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetFolderId, loadFolderMemories, showToast]);
+
+  const scopeOptions = useMemo<SegmentedOption<MemoryScope>[]>(() => {
+    const items: { id: MemoryScope; title: string; count?: number }[] = [
+      { id: 'user', title: '个人长期记忆', count: userMemories.length },
+      {
+        id: 'project',
+        title: '项目记忆',
+        count: targetFolderId ? folderMemories.length : undefined,
+      },
+      {
+        id: 'canvas',
+        title: '当前画布记忆',
+        count: inCanvas ? canvasMemories.length : undefined,
+      },
+    ];
+    return items.map((item) => ({
+      value: item.id,
+      label: (
+        <span className="inline-flex items-center gap-1.5">
+          <span>{item.title}</span>
+          {item.count !== undefined && (
+            <span className="font-mono text-[11px] text-fg-faint tabular-nums">
+              {item.count}
+            </span>
+          )}
+        </span>
+      ),
+    }));
+  }, [userMemories.length, targetFolderId, folderMemories.length, inCanvas, canvasMemories.length]);
+
+  const customInstructions = (user?.preferences?.custom_instructions ?? '').trim();
+  const folderReadOnly = inCanvas
+    ? !canEditActiveCanvas || !activeFolderCanEdit
+    : !activeFolderCanEdit;
+
+  return (
+    <div className="space-y-4">
+      {/* Scope Switcher + Precedence Strip */}
+      <div className="flex flex-col gap-3">
+        <SegmentedControl
+          fullWidth
+          value={activeTab}
+          onChange={setActiveTab}
+          options={scopeOptions}
+        />
+
+        <div className="flex items-start gap-2.5 rounded-[12px] border border-line bg-panel px-4 py-2.5 text-[12px] leading-relaxed text-fg-muted">
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
+          <div>
+            <span className="font-medium text-fg">
+              生效优先级：当轮指令 &gt; 当前画布记忆 &gt; 项目记忆 &gt; 个人长期记忆
+            </span>
+            <span className="ml-1.5 text-fg-faint">
+              同类设定就近覆盖，增删改实时生效，也可随时暂停单条记忆。
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Scope 1: 个人长期记忆 */}
+      {activeTab === 'user' && (
+        <div className={PANEL_CLS}>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-3.5 py-2.5 text-[12px]">
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-fg">全局创作指令（长文本）</div>
+              <div className="mt-0.5 truncate text-fg-faint">
+                {customInstructions || '尚未填写全局长文本指令，可在偏好页补充工作流规范'}
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => openSettingsModal(true, 'preferences')}
+            >
+              <span>编辑指令</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+
+          <p className="mb-3.5 text-[12px] leading-relaxed text-fg-muted">
+            跨所有项目与画布长期生效的结构化条目；对话中说「以后默认…」时 Agent 也会自动归入此处。
+          </p>
+
+          <MemoryTierListEditor
+            memories={userMemories}
+            onChange={updateUserMemories}
+            placeholder="新增个人长期记忆，例如：商业海报默认使用 4:5 画幅与克制留白…"
+            emptyTitle="暂无个人长期记忆"
+            emptyHint="添加常用的画风偏好、默认规格与协作习惯，跨所有画布自动生效"
+          />
+        </div>
+      )}
+
+      {/* Scope 2: 项目记忆 */}
+      {activeTab === 'project' && (
+        <div className={PANEL_CLS}>
+          {targetFolderId ? (
+            <>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-fg">
+                  <FolderOpen className="h-4 w-4 shrink-0 text-accent" />
+                  <span className="truncate">项目「{targetFolderName}」共享记忆</span>
+                  {folderReadOnly && <Badge tone="warn">只读</Badge>}
+                </div>
+                {loadingFolder && (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-fg-faint" />
+                )}
+              </div>
+              <p className="mb-3.5 text-[12px] leading-relaxed text-fg-muted">
+                适合跨分集固定角色外观、世界观设定、品牌主视觉规范与统一禁忌约束。
+              </p>
+              <MemoryTierListEditor
+                readOnly={folderReadOnly}
+                memories={folderMemories}
+                onChange={(nextOrUpdater) =>
+                  updateActiveFolderMemories(targetFolderId, nextOrUpdater)
+                }
+                placeholder="新增项目记忆，例如：主角固定银白短发与琥珀瞳色，冷暖霓虹撞色…"
+                emptyTitle="暂无项目记忆"
+                emptyHint="添加后，该项目下的所有画布与分集都会自动遵循"
+              />
+            </>
+          ) : (
+            <EmptyState
+              icon={<FolderOpen className="h-5 w-5" />}
+              title="当前未进入项目"
+              description="在工作空间打开某个项目，或进入归属项目的画布后，可在此管理跨画布共享的角色与视觉规范记忆。"
+            />
+          )}
+        </div>
+      )}
+
+      {/* Scope 3: 当前画布记忆 */}
+      {activeTab === 'canvas' && (
+        <div className={PANEL_CLS}>
+          {inCanvas ? (
+            <>
+              <div className="mb-2 flex items-center gap-2 text-[13px] font-semibold text-fg">
+                <Layers className="h-4 w-4 shrink-0 text-info" />
+                <span className="truncate">画布「{activeCanvasTitle}」专属记忆</span>
+                {!canEditActiveCanvas && <Badge tone="warn">只读</Badge>}
+              </div>
+              <p className="mb-3.5 text-[12px] leading-relaxed text-fg-muted">
+                仅对当前画布生效，优先级高于项目记忆与个人长期记忆。也可在对话中直接说「记住这个…」。
+              </p>
+              <MemoryTierListEditor
+                readOnly={!canEditActiveCanvas}
+                memories={canvasMemories}
+                onChange={updateCanvasMemories}
+                placeholder="新增当前画布记忆，例如：本集场景固定雨夜天台，35mm 胶片颗粒质感…"
+                emptyTitle="暂无当前画布记忆"
+                emptyHint="记录本张画布专属的场景氛围、镜头语言与本集剧情决策"
+              />
+            </>
+          ) : (
+            <EmptyState
+              icon={<Brain className="h-5 w-5" />}
+              title="当前未打开画布"
+              description="进入任意画布后，可在此管理仅对该画布生效的分镜与画面记忆。"
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ==========================================================================
+   Section 4: 模型服务 (BYOK Dashboard Cards)
+   ========================================================================== */
+interface ProviderFieldMeta {
+  key: ProviderSettingKey;
+  title: string;
+  subtitle: string;
+  desc: string;
+  placeholder: string;
+  apiKeyUrl: string;
+  apiKeyLinkLabel: string;
+  secondaryUrl?: string;
+  secondaryLinkLabel?: string;
+}
+
+const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
+  {
+    key: 'deepseek_api_key',
+    title: 'DeepSeek',
+    subtitle: 'Agent 推理与规划底座',
+    desc: '驱动首页与画布主 Agent 的拆解规划、工具编排与联网检索（Responses 协议）。',
+    placeholder: '粘贴 DeepSeek API Key (sk-...)',
+    apiKeyUrl: 'https://platform.deepseek.com/api_keys',
+    apiKeyLinkLabel: '获取 Key',
+  },
+  {
+    key: 'volcengine_ark_api_key',
+    title: '火山方舟',
+    subtitle: 'Volcengine Ark · 文本 / 图像 / 视频',
+    desc: '驱动画布文本（Doubao Seed）、图像（Seedream）与视频（Seedance）节点生成；首次调用需在开通管理启用对应模型。',
+    placeholder: '粘贴火山方舟 API Key',
+    apiKeyUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
+    apiKeyLinkLabel: '获取 Key',
+    secondaryUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement',
+    secondaryLinkLabel: '开通管理',
+  },
+  {
+    key: 'volcengine_speech_api_key',
+    title: '火山语音',
+    subtitle: 'Volcengine Speech · 配音与语音识别',
+    desc: '驱动画布音频生成（Seed Audio）与语音输入识别（ASR）；未配置时若已连接 DeepSeek 将自动启用语音兜底。',
+    placeholder: '粘贴火山语音 API Key',
+    apiKeyUrl: 'https://console.volcengine.com/speech/new/setting/apikeys',
+    apiKeyLinkLabel: '获取 Key',
+  },
+];
+
+function ProvidersSection({
+  registerSave,
+  onDirtyChange,
+  onSubmitEnter,
+  closeModal,
+}: {
+  registerSave: (fn: (() => Promise<void>) | null) => void;
+  onDirtyChange: (dirty: boolean) => void;
+  onSubmitEnter: () => void;
+  closeModal: (opts?: { keepPendingByok?: boolean }) => void;
+}) {
+  const [data, setData] = useState<ProviderSettingsData | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
+  const [drafts, setDrafts] = useState<Partial<Record<ProviderSettingKey, string>>>({});
+  const [cleared, setCleared] = useState<Set<ProviderSettingKey>>(new Set());
+  const [revealed, setRevealed] = useState<Set<ProviderSettingKey>>(new Set());
+
+  const [balance, setBalance] = useState<DeepSeekBalanceData | null>(null);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceError, setBalanceError] = useState('');
+
+  const [modelCheck, setModelCheck] = useState<VolcengineModelCheckResult | null>(null);
+  const [checkLoading, setCheckLoading] = useState(false);
+  const [checkError, setCheckError] = useState('');
+
+  const pendingByokAction = useRuntimeStore((s) => s.pendingByokAction);
+
+  const isDirty = useMemo(() => {
+    if (cleared.size > 0) return true;
+    return PROVIDER_FIELDS.some((f) => Boolean((drafts[f.key] ?? '').trim()));
+  }, [drafts, cleared]);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+    return () => onDirtyChange(false);
+  }, [isDirty, onDirtyChange]);
+
+  const loadBalance = useCallback(async (draftKey?: string) => {
+    setBalanceLoading(true);
+    setBalanceError('');
+    try {
+      const res = await fetchDeepSeekBalanceApi(draftKey);
+      setBalance(res);
+    } catch (err) {
+      setBalance(null);
+      setBalanceError(err instanceof Error ? err.message : '查询余额失败');
+    } finally {
+      setBalanceLoading(false);
+    }
+  }, []);
+
+  const runVolcengineModelCheck = useCallback(async (draftKey?: string) => {
+    setCheckLoading(true);
+    setCheckError('');
+    try {
+      const res = await checkVolcengineModelsApi(draftKey);
+      setModelCheck(res);
+    } catch (err) {
+      setModelCheck(null);
+      setCheckError(err instanceof Error ? err.message : '检测模型开通状态失败');
+    } finally {
+      setCheckLoading(false);
+    }
+  }, []);
+
+  const applyLoaded = useCallback(
+    (next: ProviderSettingsData) => {
+      setData(next);
+      setDrafts({});
+      setCleared(new Set());
+      useRuntimeStore.getState().setProviderStatus({
+        loaded: true,
+        deepseekEnabled: Boolean(next.deepseek_enabled),
+        arkEnabled: Boolean(next.ark_enabled),
+        speechEnabled: Boolean(next.speech_enabled),
+      });
+      if (next.deepseek_enabled) {
+        void loadBalance();
+      } else {
+        setBalance(null);
+        setBalanceError('');
+      }
+      if (!next.ark_enabled) {
+        setModelCheck(null);
+        setCheckError('');
+      }
+      if (next.deepseek_enabled && useRuntimeStore.getState().pendingByokAction) {
+        const pending = useRuntimeStore.getState().consumePendingByokAction();
+        if (pending) {
+          closeModal({ keepPendingByok: true });
+          useRuntimeStore
+            .getState()
+            .showToast('DeepSeek 服务已就绪，正在继续执行创作指令…', 'success');
+          void pending();
+        }
+      }
+    },
+    [loadBalance, closeModal],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadError('');
+    fetchProviderSettingsApi()
+      .then((res) => {
+        if (!cancelled) applyLoaded(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : '加载模型服务配置失败');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyLoaded, reloadTick]);
+
+  const save = useCallback(async () => {
+    const patch: Partial<Record<ProviderSettingKey, string>> = {};
+    for (const f of PROVIDER_FIELDS) {
+      const draft = (drafts[f.key] ?? '').trim();
+      if (cleared.has(f.key)) patch[f.key] = '';
+      else if (draft) patch[f.key] = draft;
+    }
+    if (Object.keys(patch).length === 0) return;
+    if ('volcengine_ark_api_key' in patch) {
+      setModelCheck(null);
+      setCheckError('');
+    }
+    const next = await updateProviderSettingsApi(patch);
+    applyLoaded(next);
+  }, [drafts, cleared, applyLoaded]);
+
+  const canSave = Boolean(data) && !loadError;
+
+  useEffect(() => {
+    if (!canSave) {
+      registerSave(null);
+      return;
+    }
+    registerSave(save);
+    return () => registerSave(null);
+  }, [canSave, registerSave, save]);
+
+  if (loadError) {
+    return (
+      <div
+        className={`${PANEL_CLS} flex flex-wrap items-center justify-between gap-3 text-[13px] text-danger`}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span className="break-words">{loadError}</span>
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          icon={<RefreshCw className="h-3.5 w-3.5" />}
+          onClick={() => {
+            setData(null);
+            setLoadError('');
+            setReloadTick((n) => n + 1);
+          }}
+        >
+          重试
+        </Button>
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div className={`${PANEL_CLS} flex items-center justify-center py-16 text-fg-faint`}>
+        <Loader2 className="h-5 w-5 animate-spin" />
+      </div>
+    );
+  }
+
+  const toggleSet = (
+    setter: (fn: (prev: Set<ProviderSettingKey>) => Set<ProviderSettingKey>) => void,
+    key: ProviderSettingKey,
+    on: boolean,
+  ) =>
+    setter((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+
+  const primaryBalance = balance?.balance_infos?.[0];
+  const primarySym =
+    primaryBalance?.currency === 'CNY'
+      ? '¥'
+      : primaryBalance?.currency === 'USD'
+        ? '$'
+        : primaryBalance
+          ? `${primaryBalance.currency} `
+          : '';
+
+  const arkAvailableCount = modelCheck
+    ? modelCheck.models.filter((m) => m.status === 'available').length
+    : 0;
+
+  const deepseekMeta = PROVIDER_FIELDS[0];
+  const arkMeta = PROVIDER_FIELDS[1];
+  const speechMeta = PROVIDER_FIELDS[2];
+
+  const renderProviderCard = (f: ProviderFieldMeta) => {
+    const st = data.fields[f.key];
+    const draftVal = drafts[f.key] ?? '';
+    const isCleared = cleared.has(f.key);
+    const isRevealed = revealed.has(f.key);
+    const configured = Boolean(st?.configured) && !isCleared;
+
+    return (
+      <div key={f.key} className={`${PANEL_CLS} flex flex-col justify-between`}>
+        <div>
+          {/* Card Header */}
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-[14px] font-semibold text-fg">{f.title}</span>
+                <Badge tone={configured ? 'ok' : isCleared ? 'danger' : 'neutral'}>
+                  {configured ? '已配置' : isCleared ? '待清除' : '未配置'}
+                </Badge>
+              </div>
+              <div className="mt-0.5 text-[11px] text-fg-faint">{f.subtitle}</div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {f.secondaryUrl && f.secondaryLinkLabel && (
+                <a
+                  href={f.secondaryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg"
+                >
+                  <span>{f.secondaryLinkLabel}</span>
+                  <ExternalLink className="h-3 w-3 opacity-75" />
+                </a>
+              )}
+              <a
+                href={f.apiKeyUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg"
+              >
+                <span>{f.apiKeyLinkLabel}</span>
+                <ExternalLink className="h-3 w-3 opacity-75" />
+              </a>
+            </div>
+          </div>
+
+          <p className="mt-2 mb-3.5 text-[12px] leading-relaxed text-fg-muted">{f.desc}</p>
+
+          {/* Stacked API Key Field */}
+          <FieldBlock
+            label="API Key"
+            meta={
+              isCleared ? (
+                <button
+                  type="button"
+                  onClick={() => toggleSet(setCleared, f.key, false)}
+                  className="text-accent hover:underline cursor-pointer"
+                >
+                  撤销清除
+                </button>
+              ) : undefined
+            }
+          >
+            <div className="flex items-center gap-2">
+              <div className="relative min-w-0 flex-1">
+                <input
+                  type={
+                    !isRevealed &&
+                    draftVal &&
+                    !(
+                      typeof document !== 'undefined' &&
+                      'WebkitTextSecurity' in document.documentElement.style
+                    )
+                      ? 'password'
+                      : 'text'
+                  }
+                  name={`lumen_api_token_${f.key}`}
+                  autoComplete={
+                    !isRevealed &&
+                    draftVal &&
+                    !(
+                      typeof document !== 'undefined' &&
+                      'WebkitTextSecurity' in document.documentElement.style
+                    )
+                      ? 'new-password'
+                      : 'off'
+                  }
+                  style={
+                    !isRevealed &&
+                    draftVal &&
+                    typeof document !== 'undefined' &&
+                    'WebkitTextSecurity' in document.documentElement.style
+                      ? ({ WebkitTextSecurity: 'disc' } as CSSProperties)
+                      : undefined
+                  }
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  spellCheck={false}
+                  value={draftVal}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      onSubmitEnter();
+                    }
+                  }}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setDrafts((prev) => ({ ...prev, [f.key]: v }));
+                    if (isCleared) toggleSet(setCleared, f.key, false);
+                    if (f.key === 'deepseek_api_key' && balanceError) {
+                      setBalanceError('');
+                    }
+                    if (f.key === 'volcengine_ark_api_key' && checkError) {
+                      setCheckError('');
+                    }
+                  }}
+                  placeholder={
+                    isCleared
+                      ? '点击右下角保存后将删除你的 Key'
+                      : st?.configured
+                        ? `已配置 ${st.value}（留空保持不变）`
+                        : f.placeholder
+                  }
+                  className="h-8 w-full rounded-[8px] border border-line bg-control pr-8 pl-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                />
+                <button
+                  type="button"
+                  title={isRevealed ? '隐藏密钥' : '显示密钥'}
+                  onClick={() => toggleSet(setRevealed, f.key, !isRevealed)}
+                  className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  {isRevealed ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+
+              {f.key === 'deepseek_api_key' && (
+                <Button
+                  variant="secondary"
+                  size="md"
+                  disabled={balanceLoading}
+                  icon={
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${balanceLoading ? 'animate-spin' : ''}`}
+                    />
+                  }
+                  onClick={() => {
+                    const draftKey = (drafts.deepseek_api_key ?? '').trim();
+                    if (!draftKey && (!st?.configured || isCleared)) {
+                      setBalanceError('请先粘贴你的 DeepSeek API Key');
+                      return;
+                    }
+                    void loadBalance(draftKey || undefined);
+                  }}
+                >
+                  {balanceLoading ? '查询中' : balance ? '刷新余额' : '查询余额'}
+                </Button>
+              )}
+
+              {f.key === 'volcengine_ark_api_key' && (
+                <Button
+                  variant="secondary"
+                  size="md"
+                  disabled={checkLoading}
+                  icon={
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${checkLoading ? 'animate-spin' : ''}`}
+                    />
+                  }
+                  onClick={() => {
+                    const draftKey = (drafts.volcengine_ark_api_key ?? '').trim();
+                    if (!draftKey && (!st?.configured || isCleared)) {
+                      setCheckError('请先粘贴你的火山方舟 API Key');
+                      return;
+                    }
+                    void runVolcengineModelCheck(draftKey || undefined);
+                  }}
+                >
+                  {checkLoading ? '检测中' : modelCheck ? '重新检测' : '检测模型开通'}
+                </Button>
+              )}
+
+              {((st?.configured && !isCleared) || Boolean(draftVal)) && (
+                <IconButton
+                  tone="danger"
+                  size="md"
+                  title={st?.configured && !isCleared ? '清除已保存的 Key' : '清空输入'}
+                  onClick={() => {
+                    if (st?.configured && !isCleared) {
+                      toggleSet(setCleared, f.key, true);
+                    }
+                    setDrafts((prev) => ({ ...prev, [f.key]: '' }));
+                    if (f.key === 'deepseek_api_key') {
+                      setBalance(null);
+                      setBalanceError('');
+                    }
+                    if (f.key === 'volcengine_ark_api_key') {
+                      setModelCheck(null);
+                      setCheckError('');
+                    }
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </IconButton>
+              )}
+            </div>
+          </FieldBlock>
+
+          {/* DeepSeek Live Balance Feedback */}
+          {f.key === 'deepseek_api_key' && balanceError && (
+            <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{balanceError}</span>
+            </div>
+          )}
+
+          {f.key === 'deepseek_api_key' &&
+            !balanceError &&
+            balance &&
+            balance.balance_infos.length > 0 && (
+              <div className="mt-3 space-y-1.5">
+                {balance.balance_infos.map((info) => {
+                  const sym =
+                    info.currency === 'CNY'
+                      ? '¥'
+                      : info.currency === 'USD'
+                        ? '$'
+                        : `${info.currency} `;
+                  return (
+                    <div
+                      key={info.currency}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-line bg-control/65 px-3 py-2 text-[12px]"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: balance.is_available
+                              ? 'var(--lm-ok)'
+                              : 'var(--lm-danger)',
+                          }}
+                        />
+                        <span className="text-fg-muted">
+                          {balance.is_available ? '可用余额' : '余额不足'}
+                        </span>
+                        <span className="font-mono text-[13px] font-semibold text-fg tabular-nums">
+                          {sym}
+                          {info.total_balance}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2.5 text-[11px] text-fg-faint tabular-nums">
+                        <span>
+                          充值{' '}
+                          <strong className="font-mono font-medium text-fg-muted">
+                            {sym}
+                            {info.topped_up_balance}
+                          </strong>
+                        </span>
+                        <span className="h-3 w-px bg-line" />
+                        <span>
+                          赠送{' '}
+                          <strong className="font-mono font-medium text-fg-muted">
+                            {sym}
+                            {info.granted_balance}
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+          {/* Volcengine Ark 8-Model Activation Probe */}
+          {f.key === 'volcengine_ark_api_key' && checkError && (
+            <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{checkError}</span>
+            </div>
+          )}
+
+          {f.key === 'volcengine_ark_api_key' &&
+            !checkError &&
+            modelCheck &&
+            modelCheck.models.length > 0 && (
+              <div className="mt-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-fg-muted">
+                  <span className="tabular-nums">
+                    已开通{' '}
+                    <strong className="font-semibold text-fg">{arkAvailableCount}</strong> /{' '}
+                    {modelCheck.models.length} 个画布模型
+                  </span>
+                  {modelCheck.open_management_url && (
+                    <a
+                      href={modelCheck.open_management_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[12px] font-medium text-accent hover:underline"
+                    >
+                      <span>前往开通管理</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {modelCheck.models.map((item) => {
+                    const catLabel =
+                      item.category === 'image'
+                        ? '生图'
+                        : item.category === 'video'
+                          ? '视频'
+                          : '文本';
+                    const dotColor =
+                      item.status === 'available'
+                        ? 'var(--lm-ok)'
+                        : item.status === 'not_activated'
+                          ? 'var(--lm-warn)'
+                          : 'var(--lm-danger)';
+
+                    return (
+                      <div
+                        key={item.model_id}
+                        title={`${item.model_id}${item.detail ? ` · ${item.detail}` : ''}`}
+                        className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-control/60 px-3 py-1.5 text-[12px]"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: dotColor }}
+                          />
+                          <span className="shrink-0 rounded-[6px] border border-line bg-panel px-1.5 py-0.5 text-[11px] text-fg-faint">
+                            {catLabel}
+                          </span>
+                          <span className="truncate font-medium text-fg">{item.label}</span>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {item.status === 'available' ? (
+                            <span className="text-[11px] font-medium text-ok">已开通</span>
+                          ) : item.status === 'not_activated' ? (
+                            <a
+                              href={
+                                modelCheck.open_management_url ||
+                                f.secondaryUrl ||
+                                'https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement'
+                              }
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="rounded-[6px] bg-warn/14 px-1.5 py-0.5 text-[11px] font-medium text-warn hover:bg-warn/22"
+                            >
+                              去开通 ↗
+                            </a>
+                          ) : (
+                            <span className="max-w-[128px] truncate text-[11px] font-medium text-danger">
+                              {item.detail || '状态异常'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Pending Cold-Start BYOK Relay Banner */}
+      {Boolean(pendingByokAction) && !data.deepseek_enabled && (
+        <div className="flex items-center gap-2.5 rounded-[12px] border border-accent/35 bg-accent-soft px-4 py-2.5 text-[13px] font-medium text-fg">
+          <KeyRound className="h-4 w-4 shrink-0 text-accent" />
+          <span>已暂存你刚才提交的创作指令，填写并保存 DeepSeek API Key 后将自动继续执行。</span>
+        </div>
+      )}
+
+      {/* Crisp Connection Status Header Strip */}
+      <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 sm:grid-cols-3 sm:divide-x sm:divide-line">
+        <div className="flex items-center gap-2.5 sm:pr-3">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: data.deepseek_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+            }}
+          />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-fg">DeepSeek</div>
+            <div className="truncate text-[11px] text-fg-faint tabular-nums">
+              {data.deepseek_enabled
+                ? primaryBalance
+                  ? `已连接 · 余额 ${primarySym}${primaryBalance.total_balance}`
+                  : '已连接'
+                : '未配置 · Agent 不可用'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5 sm:px-3">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: data.ark_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+            }}
+          />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-fg">火山方舟</div>
+            <div className="truncate text-[11px] text-fg-faint tabular-nums">
+              {data.ark_enabled
+                ? modelCheck
+                  ? `${arkAvailableCount} / ${modelCheck.models.length} 个模型已开通`
+                  : '已连接 · 图文与视频生成'
+                : '未配置 · 节点生成不可用'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5 sm:pl-3">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: data.speech_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+            }}
+          />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-fg">火山语音</div>
+            <div className="truncate text-[11px] text-fg-faint">
+              {data.speech_enabled
+                ? '已连接 · 配音与语音输入'
+                : data.deepseek_enabled
+                  ? '未配置 · 已启用语音兜底'
+                  : '未配置'}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 2-Column Top Cards (DeepSeek + Volcengine Speech) */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {renderProviderCard(deepseekMeta)}
+        {renderProviderCard(speechMeta)}
+      </div>
+
+      {/* Full-Width Volcengine Ark Card (with 2-Col 8-Model Probe List) */}
+      {renderProviderCard(arkMeta)}
+
+      <div className="flex items-center gap-2 px-1 text-[12px] text-fg-faint">
+        <KeyRound className="h-3.5 w-3.5 shrink-0" />
+        <span>
+          密钥仅以脱敏形式回显，不向浏览器返回明文；团队与共享画布中也仅调用你本人的密钥。
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/* ==========================================================================
+   Settings Modal Container (Segmented Top Bar + Bento Cards + Sticky Footer)
+   ========================================================================== */
+export function SettingsModal() {
+  const open = useRuntimeStore((s) => s.settingsModalOpen);
+  const section = useRuntimeStore((s) => s.settingsSection);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const logout = useAuthStore((s) => s.logout);
+  const goHome = useCanvasStore((s) => s.goHome);
+
+  const presence = usePresence(open, 200);
+  const backdropPointerDownRef = useRef(false);
+  const keepPendingByokOnCloseRef = useRef(false);
+  const saveRef = useRef<(() => Promise<void>) | null>(null);
+  const dirtyRef = useRef(false);
+  const [openSessionTick, setOpenSessionTick] = useState(0);
+  const [saveFn, setSaveFn] = useState<(() => Promise<void>) | null>(null);
+  const [sectionDirty, setSectionDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const savedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    dirtyRef.current = sectionDirty;
+  }, [sectionDirty]);
+
+  const registerSave = useCallback((fn: (() => Promise<void>) | null) => {
+    saveRef.current = fn;
+    setSaveFn(() => fn);
+  }, []);
+
+  const handleSectionDirtyChange = useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty;
+    setSectionDirty(dirty);
+  }, []);
+
+  const handleNavigateSection = useCallback(
+    async (targetSection: SettingsSection, memoryScope?: MemoryScope | null) => {
+      if (targetSection === section && memoryScope === undefined) return;
+      if (saving) return;
+      if (
+        (section === 'profile' || section === 'preferences' || section === 'providers') &&
+        dirtyRef.current &&
+        saveRef.current
+      ) {
+        setSaving(true);
+        setSaveError('');
+        try {
+          await saveRef.current();
+          dirtyRef.current = false;
+          setSectionDirty(false);
+        } catch (err) {
+          const fallbackMsg =
+            section === 'profile'
+              ? '保存个人资料失败'
+              : section === 'providers'
+                ? '保存模型服务配置失败'
+                : '保存偏好设置失败';
+          const msg = err instanceof Error ? err.message : fallbackMsg;
+          setSaveError(msg);
+          useRuntimeStore.getState().showToast(msg, 'warning');
+          return;
+        } finally {
+          setSaving(false);
+        }
+      }
+      if (!useRuntimeStore.getState().settingsModalOpen) return;
+      openSettingsModal(true, targetSection, memoryScope);
+    },
+    [saving, section, openSettingsModal],
+  );
+
+  const closeModal = useCallback(
+    (opts?: { keepPendingByok?: boolean }) => {
+      if (opts?.keepPendingByok) {
+        keepPendingByokOnCloseRef.current = true;
+      } else {
+        keepPendingByokOnCloseRef.current = false;
+        useRuntimeStore.getState().setPendingByokAction(null);
+      }
+      openSettingsModal(false);
+    },
+    [openSettingsModal],
+  );
+
+  const handleClose = useCallback(() => {
+    if (saving) return;
+    closeModal();
+  }, [closeModal, saving]);
+
+  useEscapeLayer(
+    open && !logoutConfirmOpen,
+    () => {
+      handleClose();
+      return true;
+    },
+    LAYERS.SETTINGS,
+  );
+
+  const wasOpenRef = useRef(open);
+  useEffect(() => {
+    if (!wasOpenRef.current && open) {
+      setOpenSessionTick((t) => t + 1);
+      dirtyRef.current = false;
+      setSectionDirty(false);
+    } else if (wasOpenRef.current && !open) {
+      if (!keepPendingByokOnCloseRef.current) {
+        useRuntimeStore.getState().setPendingByokAction(null);
+      }
+      keepPendingByokOnCloseRef.current = false;
+    }
+    wasOpenRef.current = open;
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = null;
+    }
+    setSaved(false);
+    setSaveError('');
+  }, [section, open]);
+
+  const hasFooter = useMemo(() => section !== 'memory', [section]);
+
+  const handleSave = useCallback(async () => {
+    if (!saveRef.current || saving || !dirtyRef.current) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      await saveRef.current();
+      dirtyRef.current = false;
+      setSectionDirty(false);
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+      setSaved(true);
+      savedTimerRef.current = window.setTimeout(() => {
+        savedTimerRef.current = null;
+        setSaved(false);
+      }, 1600);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  }, [saving]);
+
+  const handleSubmitEnter = useCallback(() => {
+    void handleSave();
+  }, [handleSave]);
+
+  if (!presence.mounted || typeof document === 'undefined') return null;
+
+  return createPortal(
+    <>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="设置"
+        style={{ zIndex: LAYERS.SETTINGS }}
+        onPointerDown={(e) => {
+          backdropPointerDownRef.current = e.target === e.currentTarget;
+        }}
+        onPointerUp={(e) => {
+          if (e.target !== e.currentTarget) backdropPointerDownRef.current = false;
+        }}
+        onClick={(e) => {
+          const shouldClose = e.target === e.currentTarget && backdropPointerDownRef.current;
+          backdropPointerDownRef.current = false;
+          if (shouldClose) handleClose();
+        }}
+        className={`fixed inset-0 flex items-center justify-center p-4 transition-opacity duration-180 ${
+          presence.active ? 'bg-scrim opacity-100 backdrop-blur-[2px]' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') return;
+            e.stopPropagation();
+          }}
+          className={`flex h-[min(660px,calc(100dvh-32px))] w-[min(880px,calc(100vw-32px))] flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+            presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
+          }`}
+        >
+          {/* Top Bar */}
+          <header className="flex h-[58px] shrink-0 items-center justify-between gap-3 border-b border-line px-4 sm:gap-4 sm:px-6">
+            <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
+              <span className="shrink-0 text-[16px] font-semibold text-fg">设置</span>
+              <SegmentedControl
+                className="min-w-0 shrink overflow-x-auto"
+                value={section}
+                onChange={(next) => void handleNavigateSection(next)}
+                options={SECTION_TABS}
+              />
+              <span className="hidden shrink-0 font-mono text-[11px] text-fg-faint tabular-nums sm:inline">
+                {APP_VERSION}
+              </span>
+            </div>
+
+            <IconButton
+              onClick={handleClose}
+              title="关闭 (Esc)"
+              aria-label="关闭设置"
+            >
+              <X className="h-4 w-4" />
+            </IconButton>
+          </header>
+
+          {/* Scrollable Body */}
+          <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+            <div key={`${section}-${openSessionTick}`}>
+              {section === 'profile' && (
+                <ProfileSection
+                  registerSave={registerSave}
+                  onDirtyChange={handleSectionDirtyChange}
+                  onSubmitEnter={handleSubmitEnter}
+                  onRequestLogout={() => setLogoutConfirmOpen(true)}
+                />
+              )}
+              {section === 'preferences' && (
+                <PreferencesSection
+                  registerSave={registerSave}
+                  onDirtyChange={handleSectionDirtyChange}
+                  onSubmitEnter={handleSubmitEnter}
+                  onNavigateSection={handleNavigateSection}
+                />
+              )}
+              {section === 'memory' && <MemorySection />}
+              {section === 'providers' && (
+                <ProvidersSection
+                  registerSave={registerSave}
+                  onDirtyChange={handleSectionDirtyChange}
+                  onSubmitEnter={handleSubmitEnter}
+                  closeModal={closeModal}
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Sticky Footer */}
+          {hasFooter && (
+            <footer className="flex h-[58px] shrink-0 items-center justify-between gap-4 border-t border-line px-4 sm:px-6">
+              <div className="min-w-0 flex-1">
+                {saveError ? (
+                  <span className="inline-flex items-center gap-1.5 text-[12px] text-danger">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{saveError}</span>
+                  </span>
+                ) : saved ? (
+                  <span className="inline-flex items-center gap-1.5 text-[12px] text-ok">
+                    <Check className="h-3.5 w-3.5 shrink-0" />
+                    <span>已保存</span>
+                  </span>
+                ) : sectionDirty ? (
+                  <span className="inline-flex items-center gap-2 text-[12px] text-fg-muted">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                    <span>有未保存的修改</span>
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                <Button variant="ghost" disabled={saving} onClick={handleClose}>
+                  取消
+                </Button>
+                <Button
+                  variant="primary"
+                  loading={saving}
+                  disabled={!saveFn || saving || !sectionDirty}
+                  onClick={() => void handleSave()}
+                >
+                  {saved ? '已保存' : '保存'}
+                </Button>
+              </div>
+            </footer>
+          )}
+        </div>
+      </div>
+
+      <LogoutConfirmModal
+        open={logoutConfirmOpen}
+        onCancel={() => setLogoutConfirmOpen(false)}
+        onConfirm={() => {
+          setLogoutConfirmOpen(false);
+          openSettingsModal(false);
+          logout();
+          goHome();
+        }}
+      />
+    </>,
+    document.body,
+  );
+}

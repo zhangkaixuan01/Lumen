@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 94.65 94.65" fill="none">
+  <defs>
+    <linearGradient id="lumenFavGrad" x1="0.04" y1="43.31" x2="86.61" y2="43.31" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e37534" />
+      <stop offset="0.35" stop-color="#d83e56" />
+      <stop offset="0.46" stop-color="#c45274" />
+      <stop offset="0.59" stop-color="#ac6092" />
+      <stop offset="0.66" stop-color="#a0659e" />
+      <stop offset="0.8" stop-color="#856eaa" />
+      <stop offset="0.92" stop-color="#6e74af" />
+      <stop offset="1" stop-color="#6474b1" />
+    </linearGradient>
+  </defs>
+  <path
+    fill="url(#lumenFavGrad)"
+    transform="translate(-0.04 0.02)"
+    d="M69.52,86.61a7.07,7.07,0,0,1-2.39-.38,7.36,7.36,0,0,1-4.78-7V67.89L48.89,84a6.85,6.85,0,0,1-7.73,2.1,7.36,7.36,0,0,1-4.78-7V53.09L12.6,83.84c0,.09-.09.09-.09.19a6.84,6.84,0,0,1-8.69,1.72A7.5,7.5,0,0,1,.38,77L19,4.2a5.51,5.51,0,0,1,6.88-4,5.51,5.51,0,0,1,4,6.88L16,60.92,35,36.38c0-.09.09-.09.09-.19a6.86,6.86,0,0,1,7.74-2.1,7.37,7.37,0,0,1,4.77,7V67.89L61.11,51.75a6.86,6.86,0,0,1,7.74-2.1,7.37,7.37,0,0,1,4.77,7V67.89l3.06-3.63a5.63,5.63,0,0,1,8.69,7.17L74.86,84A6.86,6.86,0,0,1,69.52,86.61Z"
+  />
+</svg>

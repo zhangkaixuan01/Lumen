@@ -1,0 +1,1285 @@
+import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ArrowLeft,
+  ArrowLeftRight,
+  ArrowRight,
+  AudioLines,
+  Camera,
+  Captions,
+  Check,
+  Columns2,
+  Copy,
+  Crop,
+  Download,
+  ExternalLink,
+  Eye,
+  Grid,
+  Layers,
+  Pause,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Scissors,
+  SendHorizontal,
+  Sparkles,
+  Sun,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { FullscreenTextEditor } from '@/components/canvas/nodes/RichMarkdown';
+import {
+  Badge,
+  Button,
+  Chip,
+  IconButton,
+  Input,
+  Kbd,
+  SegmentedControl,
+  type SegmentedOption,
+} from '@/components/ui';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { executeNodeDirect, triggerReceptionRun } from '@/lib/api';
+import { LAYERS } from '@/lib/layers';
+import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { LumenMediaNode, LumenNode, NodeModality, NodeVersionItem } from '@/types/canvas';
+
+const EMPTY_NODES: LumenNode[] = [];
+
+type ImageCompareViewMode = 'slider' | 'side_by_side';
+type LoupeViewMode = 'single' | 'slider' | 'side_by_side';
+
+const MODALITY_DOT_COLOR: Record<NodeModality, string> = {
+  text: 'var(--lm-mod-text)',
+  image: 'var(--lm-mod-image)',
+  video: 'var(--lm-mod-video)',
+  audio: 'var(--lm-mod-audio)',
+};
+
+function resolveVersionUrl(ver?: NodeVersionItem | null, fallbackUrl = ''): string {
+  return ver?.url || ver?.thumbnail_url || fallbackUrl;
+}
+
+function isVideoResource(url: string, mime?: string): boolean {
+  return (
+    Boolean(url) &&
+    (Boolean(mime?.startsWith('video/')) ||
+      /^blob:/i.test(url) ||
+      /\.(mp4|mov|webm|m4v)(\?|$)/i.test(url))
+  );
+}
+
+export function FullscreenMediaModal() {
+  const fullscreenNodeId = useRuntimeStore((s) => s.fullscreenNodeId);
+  const fullscreenStartEdit = useRuntimeStore((s) => s.fullscreenStartEdit);
+  const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
+  const openImageStudio = useRuntimeStore((s) => s.openImageStudio);
+  const openVideoStudio = useRuntimeStore((s) => s.openVideoStudio);
+  const openAudioStudio = useRuntimeStore((s) => s.openAudioStudio);
+  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const showToast = useRuntimeStore((s) => s.showToast);
+
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const nodes = useCanvasStore((s) => (fullscreenNodeId ? s.nodes : EMPTY_NODES));
+  const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
+  const splitVersionToNewNode = useCanvasStore((s) => s.splitVersionToNewNode);
+  const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
+  const updateNodeData = useCanvasStore((s) => s.updateNodeData);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const sliderBoxRef = useRef<HTMLDivElement | null>(null);
+  const leftVideoRef = useRef<HTMLVideoElement | null>(null);
+  const rightVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const [editMode, setEditMode] = useState(false);
+  const [comparingPrev, setComparingPrev] = useState(false);
+  const [followUpText, setFollowUpText] = useState('');
+  const [sendingFollowUp, setSendingFollowUp] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  // Multi-version Compare Mode state
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [imageCompareMode, setImageCompareMode] = useState<ImageCompareViewMode>('slider');
+  const [leftVerNum, setLeftVerNum] = useState<number>(1);
+  const [rightVerNum, setRightVerNum] = useState<number>(2);
+  const [sliderPct, setSliderPct] = useState<number>(50);
+  const [draggingSlider, setDraggingSlider] = useState(false);
+  const [syncVideoPlaying, setSyncVideoPlaying] = useState(false);
+
+  const nodeLockedByAgent = useRuntimeStore((s) =>
+    fullscreenNodeId ? Boolean(s.nodeRuntime[fullscreenNodeId]?.lockedByAgent) : false,
+  );
+
+  const rawTargetNode = fullscreenNodeId
+    ? nodes.find((n) => n.id === fullscreenNodeId)
+    : undefined;
+  const node: LumenMediaNode | null =
+    rawTargetNode && rawTargetNode.type === 'mediaNode' ? rawTargetNode : null;
+
+  const loupeMediaNodes = nodes.filter(
+    (n): n is LumenMediaNode =>
+      n.type === 'mediaNode' &&
+      !n.hidden &&
+      n.data.modality !== 'text' &&
+      Boolean(n.data.output?.url || n.data.output?.thumbnail_url),
+  );
+
+  const currentIdx = node ? loupeMediaNodes.findIndex((n) => n.id === node.id) : -1;
+  const isMediaLoupeOpen = Boolean(node && node.data.modality !== 'text');
+
+  useEscapeLayer(
+    isMediaLoupeOpen,
+    () => {
+      if (compareOpen) {
+        setCompareOpen(false);
+        setSyncVideoPlaying(false);
+      } else {
+        openFullscreenNode(null);
+      }
+      return true;
+    },
+    LAYERS.STUDIO,
+  );
+
+  useEffect(() => {
+    setEditMode(canEditActiveCanvas && fullscreenStartEdit);
+  }, [fullscreenNodeId, fullscreenStartEdit, node?.id, canEditActiveCanvas]);
+
+  // Reset compare mode state whenever switching target node
+  useEffect(() => {
+    if (!node) {
+      setCompareOpen(false);
+      setSyncVideoPlaying(false);
+      return;
+    }
+    const vers = node.data.output?.versions ?? [];
+    const curAct = node.data.output?.active_version ?? vers.length;
+    const prevCandidate =
+      vers.find((v) => v.version === curAct - 1) ??
+      vers.find((v) => v.version !== curAct) ??
+      vers[0];
+    setCompareOpen(false);
+    setImageCompareMode('slider');
+    setSliderPct(50);
+    setDraggingSlider(false);
+    setSyncVideoPlaying(false);
+    setLeftVerNum(prevCandidate?.version ?? 1);
+    setRightVerNum(curAct || vers[vers.length - 1]?.version || 1);
+  }, [node?.id]);
+
+  useEffect(() => {
+    if (!node || !canEditActiveCanvas || node.data.modality !== 'text') return;
+    if (node.data.locked || nodeLockedByAgent) return;
+    useRuntimeStore.getState().setLocalEditingNodeId(node.id);
+    return () => {
+      if (useRuntimeStore.getState().localEditingNodeId === node.id) {
+        useRuntimeStore.getState().setLocalEditingNodeId(null);
+      }
+    };
+  }, [node, canEditActiveCanvas, nodeLockedByAgent]);
+
+  useEffect(() => {
+    if (!node || node.data.modality === 'text') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.defaultPrevented ||
+        useRuntimeStore.getState().settingsModalOpen
+      ) {
+        return;
+      }
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLMediaElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === '\\') {
+        setComparingPrev(true);
+      } else if (
+        e.key === 'ArrowLeft' &&
+        currentIdx >= 0 &&
+        loupeMediaNodes.length > 1 &&
+        !compareOpen
+      ) {
+        const prev =
+          loupeMediaNodes[(currentIdx - 1 + loupeMediaNodes.length) % loupeMediaNodes.length];
+        openFullscreenNode(prev.id, false);
+      } else if (
+        e.key === 'ArrowRight' &&
+        currentIdx >= 0 &&
+        loupeMediaNodes.length > 1 &&
+        !compareOpen
+      ) {
+        const next = loupeMediaNodes[(currentIdx + 1) % loupeMediaNodes.length];
+        openFullscreenNode(next.id, false);
+      } else if (e.key.toLowerCase() === 'e' && canEditActiveCanvas) {
+        setEditMode((v) => !v);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === '\\') setComparingPrev(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [node, loupeMediaNodes, currentIdx, openFullscreenNode, canEditActiveCanvas, compareOpen]);
+
+  if (!node) return null;
+
+  if (node.data.modality === 'text') {
+    const isNodeLocked = Boolean(
+      node.data.locked ||
+        nodeLockedByAgent ||
+        useRuntimeStore.getState().nodeRuntime[node.id]?.lockedByAgent,
+    );
+    const isTextReadOnly = !canEditActiveCanvas || isNodeLocked;
+    return (
+      <FullscreenTextEditor
+        key={node.id}
+        initialMarkdown={node.data.output?.text ?? ''}
+        readOnly={isTextReadOnly}
+        onSave={(markdown) => {
+          if (
+            isTextReadOnly ||
+            !canEditActiveCanvas ||
+            node.data.locked ||
+            useRuntimeStore.getState().nodeRuntime[node.id]?.lockedByAgent
+          ) {
+            return;
+          }
+          void updateNodeData(node.id, {
+            output: {
+              ...node.data.output,
+              text: markdown,
+              active_version: node.data.output?.active_version || 1,
+            },
+          });
+          if (markdown.trim()) {
+            setNodeRuntime(node.id, { status: 'done', progress: 100, message: '' });
+          }
+        }}
+        onClose={() => openFullscreenNode(null)}
+      />
+    );
+  }
+
+  if (typeof document === 'undefined') return null;
+
+  const versions = node.data.output?.versions ?? [];
+  const activeVerNum = node.data.output?.active_version ?? versions.length;
+  const activeVerObj =
+    versions.find((v) => v.version === activeVerNum) ?? versions[versions.length - 1];
+  const prevVer =
+    versions.length > 1
+      ? versions.find((v) => v.version === activeVerNum - 1) ??
+        versions.find((v) => v.version !== activeVerNum) ??
+        versions[0]
+      : null;
+
+  const canCompareVersions =
+    versions.length >= 2 && (node.data.modality === 'image' || node.data.modality === 'video');
+  const isComparing = compareOpen && canCompareVersions;
+
+  const leftVerObj =
+    versions.find((v) => v.version === leftVerNum) ?? prevVer ?? versions[0] ?? null;
+  const rightVerObj =
+    versions.find((v) => v.version === rightVerNum) ??
+    activeVerObj ??
+    versions[versions.length - 1] ??
+    null;
+
+  const fallbackMediaUrl = node.data.output?.url || node.data.output?.thumbnail_url || '';
+  const leftUrl = resolveVersionUrl(leftVerObj, fallbackMediaUrl);
+  const rightUrl = resolveVersionUrl(rightVerObj, fallbackMediaUrl);
+
+  const activeMeta =
+    comparingPrev && prevVer
+      ? prevVer
+      : activeVerObj
+        ? {
+            ...node.data.output,
+            ...activeVerObj,
+            mime_type: activeVerObj.mime_type ?? node.data.output?.mime_type,
+          }
+        : node.data.output;
+
+  const displayUrl =
+    (comparingPrev && prevVer
+      ? prevVer.url || prevVer.thumbnail_url
+      : node.data.output?.url || node.data.output?.thumbnail_url) || '';
+
+  const isRealVideo =
+    node.data.modality === 'video' && isVideoResource(displayUrl, activeMeta?.mime_type);
+
+  const activeLoupeViewMode: LoupeViewMode = !isComparing
+    ? 'single'
+    : node.data.modality === 'video'
+      ? 'side_by_side'
+      : imageCompareMode;
+
+  const viewModeOptions: SegmentedOption<LoupeViewMode>[] =
+    node.data.modality === 'image'
+      ? [
+          { value: 'single', label: '单画面' },
+          { value: 'slider', label: '滑块对比' },
+          { value: 'side_by_side', label: '并排对比' },
+        ]
+      : node.data.modality === 'video'
+        ? [
+            { value: 'single', label: '单画面' },
+            { value: 'side_by_side', label: '并排对比', icon: <Columns2 className="h-3.5 w-3.5" /> },
+          ]
+        : [{ value: 'single', label: '单画面' }];
+
+  const handleSelectViewMode = (mode: LoupeViewMode) => {
+    if (mode === 'single') {
+      setCompareOpen(false);
+      setSyncVideoPlaying(false);
+      return;
+    }
+    if (!canCompareVersions) {
+      showToast('当前节点仅有 1 个版本，生成新版本后可开启对比视图', 'info');
+      return;
+    }
+    if (!compareOpen) {
+      const defaultLeft =
+        prevVer?.version ??
+        versions.find((v) => v.version !== activeVerNum)?.version ??
+        versions[0].version;
+      setLeftVerNum(defaultLeft);
+      setRightVerNum(activeVerNum || versions[versions.length - 1].version);
+      setSliderPct(50);
+      setSyncVideoPlaying(false);
+      setCompareOpen(true);
+    }
+    if (node.data.modality === 'image') {
+      setImageCompareMode(mode === 'slider' ? 'slider' : 'side_by_side');
+    }
+  };
+
+  const updateSliderFromPointer = (clientX: number) => {
+    const el = sliderBoxRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const rawPct = ((clientX - rect.left) / rect.width) * 100;
+    setSliderPct(Math.max(0, Math.min(100, rawPct)));
+  };
+
+  const handleSliderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture error
+    }
+    setDraggingSlider(true);
+    updateSliderFromPointer(e.clientX);
+  };
+
+  const handleSliderPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draggingSlider) return;
+    updateSliderFromPointer(e.clientX);
+  };
+
+  const handleSliderPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draggingSlider) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    setDraggingSlider(false);
+  };
+
+  const handleToggleSyncVideoPlay = () => {
+    const lv = leftVideoRef.current;
+    const rv = rightVideoRef.current;
+    if (!lv && !rv) return;
+    const currentlyPlaying = Boolean((lv && !lv.paused) || (rv && !rv.paused));
+    if (currentlyPlaying) {
+      lv?.pause();
+      rv?.pause();
+      setSyncVideoPlaying(false);
+    } else {
+      const baseTime = lv?.currentTime ?? 0;
+      if (rv) {
+        const maxDur = Number.isFinite(rv.duration) && rv.duration > 0 ? rv.duration : Infinity;
+        try {
+          rv.currentTime = Math.min(baseTime, maxDur);
+        } catch {
+          // ignore unbuffered seek
+        }
+      }
+      void lv?.play().catch(() => {});
+      void rv?.play().catch(() => {});
+      setSyncVideoPlaying(true);
+    }
+  };
+
+  const handleRestartSyncVideos = () => {
+    const lv = leftVideoRef.current;
+    const rv = rightVideoRef.current;
+    if (lv) {
+      try {
+        lv.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      void lv.play().catch(() => {});
+    }
+    if (rv) {
+      try {
+        rv.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      void rv.play().catch(() => {});
+    }
+    setSyncVideoPlaying(true);
+  };
+
+  const handleSetMainVersion = (verNum: number) => {
+    if (!canEditActiveCanvas) return;
+    switchNodeActiveVersion(node.id, verNum);
+    showToast(`已将 v${verNum} 设为当前节点主版本`, 'success');
+  };
+
+  const handleApplyToCanvas = () => {
+    if (activeVerObj) {
+      splitVersionToNewNode(node.id, activeVerObj);
+      openFullscreenNode(null);
+      setComposerBanner({ kind: 'delivered', agentText: '已将当前版本作为独立节点应用到画布' });
+    }
+  };
+
+  const handleVideoPackage = () => {
+    const newId = branchDownstreamNode(node.id, 'video');
+    if (!newId) return;
+    const packPrompt = `${node.data.prompt || node.data.title} · [动态标题与节奏字幕包装]`;
+    setNodeRuntime(newId, { status: 'generating', progress: 20, message: 'Agent 正在包装字幕...' });
+    openFullscreenNode(null);
+    setComposerBanner({ kind: 'delivered', agentText: '正在原节点旁生成带标题字幕的包装视频' });
+    void (async () => {
+      try {
+        await updateNodeData(newId, { title: `${node.data.title} · 字幕包装`, prompt: packPrompt });
+        await flushPendingNodeMutations([newId]);
+        await executeNodeDirect(newId, packPrompt);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '生成失败';
+        setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
+        setComposerBanner({ kind: 'error', text: msg });
+      }
+    })();
+  };
+
+  const handleSendFollowUp = async () => {
+    const clean = followUpText.trim();
+    if (!clean || !activeCanvasId || sendingFollowUp) return;
+    const rt = useRuntimeStore.getState();
+    if (rt.providerStatus.loaded && !rt.providerStatus.deepseekEnabled) {
+      rt.showToast('请先配置 DeepSeek API Key 后再向智能体发送追问', 'warning');
+      rt.openSettingsModal(true, 'providers');
+      return;
+    }
+    setSendingFollowUp(true);
+    setFollowUpText('');
+    try {
+      const res = await triggerReceptionRun(activeCanvasId, clean, { selectedNodeIds: [node.id] });
+      if (res.status === 'queued') {
+        showToast('已发送追问至右侧智能体', 'info');
+        setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步处理你的插话' });
+      } else {
+        useRuntimeStore.getState().setActiveRun(res.run_id, res.status, res.thread_id);
+        showToast('已发送追问至右侧智能体', 'info');
+        setComposerBanner({ kind: 'delivered', agentText: `已向 Agent 发送修改需求：${clean}` });
+      }
+    } catch (err) {
+      setFollowUpText((prev) => (prev.trim() ? prev : clean));
+      const msg = err instanceof Error ? err.message : '发送失败';
+      showToast(msg, 'warning');
+      setComposerBanner({
+        kind: 'error',
+        text: msg,
+      });
+    } finally {
+      setSendingFollowUp(false);
+    }
+  };
+
+  const promptsDiffer =
+    Boolean(leftVerObj && rightVerObj) &&
+    (leftVerObj?.prompt || '').trim() !== (rightVerObj?.prompt || '').trim();
+
+  const isTransparentBg =
+    node.data.modality === 'image' && Boolean(node.data.params?.transparent_bg);
+  const darkStageSurfaceCls = isTransparentBg
+    ? 'bg-[#14161c] [color-scheme:dark] bg-[linear-gradient(45deg,#252832_25%,transparent_25%),linear-gradient(-45deg,#252832_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#252832_75%),linear-gradient(-45deg,transparent_75%,#252832_75%)] bg-[length:20px_20px] bg-[position:0_0,0_10px,10px_-10px,-10px_0]'
+    : 'bg-[#0b0c0f] [color-scheme:dark]';
+
+  const hasUpperDockRow = versions.length > 1 || (canEditActiveCanvas && editMode);
+  const hasLowerDockRow = Boolean(node.data.prompt) || canEditActiveCanvas;
+  const hasBottomDock = hasUpperDockRow || hasLowerDockRow;
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${node.data.title || '媒体节点'} 全屏审片视图`}
+      style={{ zIndex: LAYERS.STUDIO }}
+      className="fixed inset-0 flex flex-col bg-canvas/96 text-fg backdrop-blur-md"
+    >
+      {/* Top Bar */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line bg-shell/95 px-5">
+        {/* Left: Back + Modality Dot + Title + Version Badge */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => openFullscreenNode(null)}
+            icon={<ArrowLeft className="h-3.5 w-3.5" />}
+          >
+            <span>返回</span>
+            <Kbd>Esc</Kbd>
+          </Button>
+
+          <span
+            style={{ backgroundColor: MODALITY_DOT_COLOR[node.data.modality] }}
+            className="h-1.5 w-1.5 shrink-0 rounded-full"
+          />
+
+          <span className="max-w-[220px] truncate text-[13px] font-semibold text-fg">
+            {node.data.title}
+          </span>
+
+          {versions.length > 0 && (
+            <Badge className="tabular-nums">
+              v{comparingPrev && prevVer ? prevVer.version : activeVerNum}/{versions.length}
+            </Badge>
+          )}
+        </div>
+
+        {/* Center: View/Diff SegmentedControl + Hold-\ Hint */}
+        <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto sm:gap-2">
+          {viewModeOptions.length > 1 && (
+            <SegmentedControl
+              size="sm"
+              options={viewModeOptions}
+              value={activeLoupeViewMode}
+              onChange={handleSelectViewMode}
+            />
+          )}
+
+          {prevVer && !isComparing && (
+            <button
+              type="button"
+              onMouseDown={() => setComparingPrev(true)}
+              onMouseUp={() => setComparingPrev(false)}
+              onMouseLeave={() => setComparingPrev(false)}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-[8px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                comparingPrev
+                  ? 'border-accent/40 bg-accent-soft text-accent'
+                  : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              <Kbd>\</Kbd>
+              <span>对比上一版</span>
+            </button>
+          )}
+        </div>
+
+        {/* Right: Split Version, Studio Toggle, Download, Close */}
+        <div className="flex shrink-0 items-center gap-2">
+          {canEditActiveCanvas && activeVerObj && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleApplyToCanvas}
+              icon={<ExternalLink className="h-3.5 w-3.5" />}
+            >
+              拆分为新节点
+            </Button>
+          )}
+
+          {canEditActiveCanvas && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setEditMode((v) => !v)}
+              icon={<Wand2 className="h-3.5 w-3.5" />}
+              className={editMode ? 'border-accent/45 bg-accent-soft text-accent' : ''}
+            >
+              <span>打开工坊</span>
+              <Kbd>E</Kbd>
+            </Button>
+          )}
+
+          {displayUrl && (
+            <a
+              href={displayUrl}
+              download={`${node.data.title}_v${activeVerNum}`}
+              className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium whitespace-nowrap text-fg transition-colors hover:border-line-strong hover:bg-hover"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>下载</span>
+            </a>
+          )}
+
+          <IconButton onClick={() => openFullscreenNode(null)} aria-label="关闭全屏审片">
+            <X className="h-4 w-4" />
+          </IconButton>
+        </div>
+      </header>
+
+      {/* Center Stage */}
+      <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-4 md:px-14">
+        {currentIdx >= 0 && loupeMediaNodes.length > 1 && !isComparing && (
+          <button
+            type="button"
+            aria-label="上一个媒体节点"
+            onClick={() => {
+              const prev =
+                loupeMediaNodes[(currentIdx - 1 + loupeMediaNodes.length) % loupeMediaNodes.length];
+              openFullscreenNode(prev.id, false);
+            }}
+            className="absolute left-5 flex h-9 w-9 items-center justify-center rounded-[8px] border border-line-strong bg-elevated/90 text-fg-muted shadow-lm-md transition-colors hover:bg-control hover:text-fg cursor-pointer"
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+        )}
+
+        {isComparing ? (
+          <div className="flex w-full max-w-5xl flex-col items-center gap-3.5">
+            {/* Compare Version Selector Bar */}
+            <div className="flex flex-wrap items-center justify-center gap-2.5 rounded-[12px] border border-line-strong bg-elevated px-3.5 py-2 text-[12px] shadow-lm-md">
+              <label className="inline-flex items-center gap-1.5">
+                <span className="text-[11px] font-medium text-fg-muted">基准版 (左)</span>
+                <select
+                  value={leftVerObj?.version ?? leftVerNum}
+                  onChange={(e) => setLeftVerNum(Number(e.target.value))}
+                  className="h-7 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg tabular-nums outline-none focus:border-accent cursor-pointer"
+                >
+                  {versions.map((v) => (
+                    <option key={`l_${v.version}`} value={v.version}>
+                      v{v.version}
+                      {v.version === activeVerNum ? ' (当前主版)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <IconButton
+                size="sm"
+                title="左右互换对比版本"
+                onClick={() => {
+                  const prevL = leftVerObj?.version ?? leftVerNum;
+                  const prevR = rightVerObj?.version ?? rightVerNum;
+                  setLeftVerNum(prevR);
+                  setRightVerNum(prevL);
+                }}
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+              </IconButton>
+
+              <label className="inline-flex items-center gap-1.5">
+                <span className="text-[11px] font-medium text-fg-muted">对比版 (右)</span>
+                <select
+                  value={rightVerObj?.version ?? rightVerNum}
+                  onChange={(e) => setRightVerNum(Number(e.target.value))}
+                  className="h-7 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg tabular-nums outline-none focus:border-accent cursor-pointer"
+                >
+                  {versions.map((v) => (
+                    <option key={`r_${v.version}`} value={v.version}>
+                      v{v.version}
+                      {v.version === activeVerNum ? ' (当前主版)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {node.data.modality === 'video' && (
+                <>
+                  <span className="h-4 w-px bg-line-strong" />
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={handleToggleSyncVideoPlay}
+                      icon={
+                        syncVideoPlaying ? (
+                          <Pause className="h-3 w-3 fill-current" />
+                        ) : (
+                          <Play className="h-3 w-3 fill-current" />
+                        )
+                      }
+                    >
+                      同步播放 / 暂停
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleRestartSyncVideos}
+                      icon={<RotateCcw className="h-3 w-3" />}
+                    >
+                      重头同播
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Image Split-Slider Mode */}
+            {node.data.modality === 'image' && imageCompareMode === 'slider' && (
+              <div className="flex flex-col items-center gap-2.5">
+                <div
+                  ref={sliderBoxRef}
+                  onPointerDown={handleSliderPointerDown}
+                  onPointerMove={handleSliderPointerMove}
+                  onPointerUp={handleSliderPointerUp}
+                  onPointerCancel={handleSliderPointerUp}
+                  className={`relative inline-flex max-w-full items-center justify-center overflow-hidden rounded-[12px] border border-line shadow-lm-lg select-none touch-none cursor-ew-resize ${darkStageSurfaceCls}`}
+                >
+                  {/* Right (After) Base Layer */}
+                  <img
+                    src={rightUrl}
+                    alt={`v${rightVerObj?.version ?? rightVerNum}`}
+                    draggable={false}
+                    style={
+                      isTransparentBg ? { clipPath: `inset(0 0 0 ${sliderPct}%)` } : undefined
+                    }
+                    className="pointer-events-none block max-h-[54vh] max-w-full object-contain select-none"
+                  />
+
+                  {/* Left (Before) Clipped Overlay Layer */}
+                  <img
+                    src={leftUrl}
+                    alt={`v${leftVerObj?.version ?? leftVerNum}`}
+                    draggable={false}
+                    style={{ clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain select-none"
+                  />
+
+                  {/* Corner Version Badges */}
+                  <span className="pointer-events-none absolute top-3 left-3 rounded-[6px] border border-white/15 bg-[#0b0c0f]/80 px-2 py-1 text-[11px] font-medium text-white tabular-nums backdrop-blur-xs">
+                    基准 v{leftVerObj?.version ?? leftVerNum}
+                  </span>
+                  <span className="pointer-events-none absolute top-3 right-3 rounded-[6px] border border-white/15 bg-[#0b0c0f]/80 px-2 py-1 text-[11px] font-medium text-white tabular-nums backdrop-blur-xs">
+                    对比 v{rightVerObj?.version ?? rightVerNum}
+                  </span>
+
+                  {/* Draggable Vertical Divider Line + Central Handle */}
+                  <div
+                    style={{ left: `${sliderPct}%` }}
+                    className="pointer-events-none absolute inset-y-0 w-[2px] -translate-x-1/2 bg-accent shadow-lm-sm"
+                  >
+                    <div className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-[8px] border border-line-strong bg-elevated text-fg shadow-lm-md">
+                      <ArrowLeftRight className="h-3.5 w-3.5" />
+                    </div>
+                  </div>
+                </div>
+
+                {canEditActiveCanvas && (
+                  <div className="flex items-center gap-2">
+                    {leftVerObj && leftVerObj.version !== activeVerNum && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => handleSetMainVersion(leftVerObj.version)}
+                        className="tabular-nums"
+                      >
+                        将左图 v{leftVerObj.version} 设为主版本
+                      </Button>
+                    )}
+                    {rightVerObj && rightVerObj.version !== activeVerNum && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => handleSetMainVersion(rightVerObj.version)}
+                        className="tabular-nums"
+                      >
+                        将右图 v{rightVerObj.version} 设为主版本
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Image Side-by-Side Diff Mode */}
+            {node.data.modality === 'image' && imageCompareMode === 'side_by_side' && (
+              <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2">
+                {(
+                  [
+                    { side: '基准版 (左)', ver: leftVerObj, url: leftUrl },
+                    { side: '对比版 (右)', ver: rightVerObj, url: rightUrl },
+                  ] as const
+                ).map((item, idx) => {
+                  const vNum = item.ver?.version ?? (idx === 0 ? leftVerNum : rightVerNum);
+                  const isMain = vNum === activeVerNum;
+                  const promptStr = (item.ver?.prompt || node.data.prompt || '').trim();
+                  return (
+                    <div
+                      key={`${item.side}_${vNum}`}
+                      className="flex flex-col overflow-hidden rounded-[12px] border border-line-strong bg-panel shadow-lm-md"
+                    >
+                      <div className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
+                        <div className="flex items-center gap-2">
+                          <Badge className="tabular-nums">v{vNum}</Badge>
+                          <span className="text-[12px] font-medium text-fg">{item.side}</span>
+                          {item.ver?.resolution && (
+                            <span className="text-[11px] text-fg-faint tabular-nums">
+                              · {item.ver.resolution}
+                            </span>
+                          )}
+                        </div>
+
+                        {isMain ? (
+                          <Badge tone="ok">
+                            <Check className="h-3 w-3" />
+                            <span>当前主版本</span>
+                          </Badge>
+                        ) : canEditActiveCanvas ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleSetMainVersion(vNum)}
+                          >
+                            设为主版本
+                          </Button>
+                        ) : null}
+                      </div>
+
+                      <div
+                        className={`flex h-[40vh] items-center justify-center p-3 ${darkStageSurfaceCls}`}
+                      >
+                        <img
+                          src={item.url}
+                          alt={`v${vNum}`}
+                          className="max-h-full max-w-full rounded-[8px] object-contain"
+                        />
+                      </div>
+
+                      <div className="border-t border-line px-3.5 py-2.5">
+                        <div className="mb-1 flex items-center justify-between text-[11px] text-fg-faint">
+                          <span>版本提示词</span>
+                          {promptsDiffer && <Badge tone="warn">提示词有变更</Badge>}
+                        </div>
+                        <p className="line-clamp-2 text-[12px] leading-relaxed text-fg-muted">
+                          {promptStr || '未记录提示词'}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Video Side-by-Side Sync Player */}
+            {node.data.modality === 'video' && (
+              <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2">
+                {(
+                  [
+                    {
+                      side: '基准版 (左)',
+                      ver: leftVerObj,
+                      url: leftUrl,
+                      vRef: leftVideoRef,
+                    },
+                    {
+                      side: '对比版 (右)',
+                      ver: rightVerObj,
+                      url: rightUrl,
+                      vRef: rightVideoRef,
+                    },
+                  ] as const
+                ).map((item, idx) => {
+                  const vNum = item.ver?.version ?? (idx === 0 ? leftVerNum : rightVerNum);
+                  const isMain = vNum === activeVerNum;
+                  const promptStr = (item.ver?.prompt || node.data.prompt || '').trim();
+                  const realVid = isVideoResource(
+                    item.url,
+                    item.ver?.mime_type ?? node.data.output?.mime_type,
+                  );
+
+                  return (
+                    <div
+                      key={`vid_${item.side}_${vNum}`}
+                      className="flex flex-col overflow-hidden rounded-[12px] border border-line-strong bg-panel shadow-lm-md"
+                    >
+                      <div className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
+                        <div className="flex items-center gap-2">
+                          <Badge className="tabular-nums">v{vNum}</Badge>
+                          <span className="text-[12px] font-medium text-fg">{item.side}</span>
+                        </div>
+
+                        {isMain ? (
+                          <Badge tone="ok">
+                            <Check className="h-3 w-3" />
+                            <span>当前主版本</span>
+                          </Badge>
+                        ) : canEditActiveCanvas ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleSetMainVersion(vNum)}
+                          >
+                            设为主版本
+                          </Button>
+                        ) : null}
+                      </div>
+
+                      <div className="flex h-[40vh] items-center justify-center bg-[#0b0c0f] p-3 [color-scheme:dark]">
+                        {realVid ? (
+                          <video
+                            ref={item.vRef}
+                            src={item.url}
+                            controls
+                            loop
+                            playsInline
+                            muted={idx === 1}
+                            onPlay={() => setSyncVideoPlaying(true)}
+                            onPause={() => {
+                              const lvPaused = leftVideoRef.current?.paused ?? true;
+                              const rvPaused = rightVideoRef.current?.paused ?? true;
+                              if (lvPaused && rvPaused) setSyncVideoPlaying(false);
+                            }}
+                            className="max-h-full max-w-full rounded-[8px] object-contain"
+                          />
+                        ) : (
+                          <img
+                            src={item.url}
+                            alt={`v${vNum}`}
+                            className="max-h-full max-w-full rounded-[8px] object-contain"
+                          />
+                        )}
+                      </div>
+
+                      <div className="border-t border-line px-3.5 py-2.5">
+                        <div className="mb-1 flex items-center justify-between text-[11px] text-fg-faint">
+                          <span>版本提示词</span>
+                          {promptsDiffer && <Badge tone="warn">提示词有变更</Badge>}
+                        </div>
+                        <p className="line-clamp-2 text-[12px] leading-relaxed text-fg-muted">
+                          {promptStr || '未记录提示词'}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex max-h-full w-full max-w-4xl flex-col items-center justify-center">
+            {(node.data.modality === 'image' || node.data.modality === 'video') &&
+              displayUrl &&
+              (isRealVideo ? (
+                <div className="overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] shadow-lm-lg [color-scheme:dark]">
+                  <video
+                    src={displayUrl}
+                    controls
+                    autoPlay
+                    loop
+                    playsInline
+                    className="block max-h-[62vh] max-w-full object-contain"
+                  />
+                </div>
+              ) : (
+                <div
+                  className={`overflow-hidden rounded-[12px] border border-line shadow-lm-lg ${darkStageSurfaceCls}`}
+                >
+                  <img
+                    src={displayUrl}
+                    alt={node.data.title}
+                    className="block max-h-[62vh] max-w-full object-contain"
+                  />
+                </div>
+              ))}
+
+            {node.data.modality === 'audio' && displayUrl && (
+              <div className="flex w-[460px] max-w-full flex-col items-center gap-4 rounded-[16px] border border-line-strong bg-panel p-6 shadow-lm-lg">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-line bg-control text-[var(--lm-mod-audio)]">
+                    <AudioLines className="h-4 w-4" />
+                  </span>
+                  <span className="text-[14px] font-semibold text-fg">{node.data.title}</span>
+                </div>
+                <audio ref={audioRef} controls autoPlay src={displayUrl} className="w-full" />
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<RotateCcw className="h-3 w-3" />}
+                    onClick={() => {
+                      if (audioRef.current) {
+                        audioRef.current.currentTime = Math.max(
+                          0,
+                          audioRef.current.currentTime - 10,
+                        );
+                      }
+                    }}
+                  >
+                    快退 10s
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<RotateCw className="h-3 w-3" />}
+                    onClick={() => {
+                      if (audioRef.current) audioRef.current.currentTime += 10;
+                    }}
+                  >
+                    快进 10s
+                  </Button>
+                </div>
+                {node.data.prompt && (
+                  <p className="text-center text-[12px] leading-relaxed text-fg-muted">
+                    文稿：{node.data.prompt}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {currentIdx >= 0 && loupeMediaNodes.length > 1 && !isComparing && (
+          <button
+            type="button"
+            aria-label="下一个媒体节点"
+            onClick={() => {
+              const next = loupeMediaNodes[(currentIdx + 1) % loupeMediaNodes.length];
+              openFullscreenNode(next.id, false);
+            }}
+            className="absolute right-5 flex h-9 w-9 items-center justify-center rounded-[8px] border border-line-strong bg-elevated/90 text-fg-muted shadow-lm-md transition-colors hover:bg-control hover:text-fg cursor-pointer"
+          >
+            <ArrowRight className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Unified Cohesive Bottom Loupe Dock */}
+      {hasBottomDock && (
+        <div className="shrink-0 px-5 pt-1 pb-4">
+          <div className="mx-auto w-full max-w-3xl rounded-[12px] border border-line-strong bg-elevated/95 p-2.5 shadow-lm-lg backdrop-blur-md">
+            {/* Optional Upper Row: Version Selector Chips + Quick Studio Launch */}
+            {hasUpperDockRow && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 ${
+                  hasLowerDockRow ? 'mb-2 border-b border-line pb-2' : ''
+                }`}
+              >
+                {versions.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {versions.map((v) => (
+                      <Chip
+                        key={v.version}
+                        active={v.version === activeVerNum}
+                        onClick={() => switchNodeActiveVersion(node.id, v.version)}
+                        className="tabular-nums"
+                      >
+                        v{v.version}
+                      </Chip>
+                    ))}
+                  </div>
+                )}
+
+                {canEditActiveCanvas && editMode && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {node.data.modality === 'image' && (
+                      <>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openImageStudio(node.id, 'crop');
+                          }}
+                        >
+                          <Crop className="h-3.5 w-3.5" />
+                          <span>裁剪</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openImageStudio(node.id, 'inpaint');
+                          }}
+                        >
+                          <Wand2 className="h-3.5 w-3.5" />
+                          <span>局部重绘</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openImageStudio(node.id, 'relight');
+                          }}
+                        >
+                          <Sun className="h-3.5 w-3.5" />
+                          <span>打光</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openImageStudio(node.id, 'cutout');
+                          }}
+                        >
+                          <Layers className="h-3.5 w-3.5" />
+                          <span>抠图</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openImageStudio(node.id, 'split');
+                          }}
+                        >
+                          <Grid className="h-3.5 w-3.5" />
+                          <span>宫格切分</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openImageStudio(node.id, 'angle');
+                          }}
+                        >
+                          <Camera className="h-3.5 w-3.5" />
+                          <span>多角度</span>
+                        </Chip>
+                      </>
+                    )}
+
+                    {node.data.modality === 'video' && (
+                      <>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openVideoStudio(node.id, 'trim');
+                          }}
+                        >
+                          <Scissors className="h-3.5 w-3.5" />
+                          <span>视频修剪</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openVideoStudio(node.id, 'trim');
+                          }}
+                        >
+                          <Captions className="h-3.5 w-3.5" />
+                          <span>字幕烧录</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openVideoStudio(node.id, 'retake');
+                          }}
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>重拍延长</span>
+                        </Chip>
+                        <Chip onClick={handleVideoPackage}>
+                          <Wand2 className="h-3.5 w-3.5" />
+                          <span>字幕包装</span>
+                        </Chip>
+                      </>
+                    )}
+
+                    {node.data.modality === 'audio' && (
+                      <>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openAudioStudio(node.id, 'trim');
+                          }}
+                        >
+                          <Scissors className="h-3.5 w-3.5" />
+                          <span>音频精修</span>
+                        </Chip>
+                        <Chip
+                          onClick={() => {
+                            openFullscreenNode(null);
+                            openAudioStudio(node.id, 'subtitles');
+                          }}
+                        >
+                          <Captions className="h-3.5 w-3.5" />
+                          <span>提取字幕</span>
+                        </Chip>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Lower Row: Copy Prompt + Agent Follow-up Input + Warm-Amber Send Button */}
+            {hasLowerDockRow && (
+              <div className="flex items-center gap-2">
+                {node.data.prompt && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(node.data.prompt);
+                      setCopied(true);
+                      window.setTimeout(() => setCopied(false), 1400);
+                    }}
+                    title="点击复制提示词"
+                    className={`h-8 shrink-0 items-center gap-1.5 truncate rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer ${
+                      canEditActiveCanvas ? 'hidden max-w-[220px] sm:inline-flex' : 'inline-flex max-w-full flex-1'
+                    }`}
+                  >
+                    {copied ? (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-ok" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{copied ? '已复制提示词' : node.data.prompt}</span>
+                  </button>
+                )}
+
+                {canEditActiveCanvas && (
+                  <>
+                    <Input
+                      type="text"
+                      value={followUpText}
+                      onChange={(e) => setFollowUpText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSendFollowUp();
+                        }
+                      }}
+                      placeholder="输入修改意见，交由 Agent 继续迭代当前节点..."
+                      className="flex-1"
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={sendingFollowUp}
+                      disabled={!followUpText.trim() || sendingFollowUp}
+                      onClick={() => void handleSendFollowUp()}
+                      icon={<SendHorizontal className="h-3.5 w-3.5" />}
+                      className="h-8 px-3"
+                    >
+                      发送
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>,
+    document.body,
+  );
+}

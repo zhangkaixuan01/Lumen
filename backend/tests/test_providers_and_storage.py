@@ -1,0 +1,439 @@
+"""Tests for pluggable StorageProvider, multi-vendor ModelRegistry, and Volcengine adapters."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import struct
+
+import pytest
+
+from app.core.config import Settings
+from app.providers.base import (
+    AudioGenerationRequest,
+    ImageGenerationRequest,
+    VideoGenerationRequest,
+)
+from app.providers.registry import ModelRegistry, parse_model_spec
+from app.providers.volcengine.audio import (
+    VolcengineAudioProvider,
+    decode_sauc_response,
+    encode_sauc_audio_frame,
+    encode_sauc_full_request,
+)
+from app.providers.volcengine.image import VolcengineImageProvider
+from app.providers.volcengine.video import VolcengineVideoProvider
+from app.storage.factory import list_storage_providers
+from app.storage.local import LocalStorageProvider
+
+
+def test_parse_model_spec() -> None:
+    provider, model_id = parse_model_spec("volcengine:doubao-seed-2-1-pro-260915")
+    assert provider == "volcengine"
+    assert model_id == "doubao-seed-2-1-pro-260915"
+
+    with pytest.raises(ValueError):
+        parse_model_spec("invalid-spec-without-colon")
+
+
+def test_model_registry_defaults_match_volcengine_docs() -> None:
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+
+    from app.providers.deepseek import normalize_deepseek_effort
+
+    settings = Settings()
+    registry = ModelRegistry(settings)
+
+    # Agent LLM defaults to official DeepSeek `deepseek-flash` over Responses API
+    agent_llm, agent_id = registry.resolve_agent_llm()
+    assert agent_llm.provider_name == "deepseek"
+    assert agent_id == "deepseek-flash"
+    assert isinstance(agent_llm.build_pydantic_ai_model(agent_id), OpenAIResponsesModel)
+
+    pro_llm, pro_id = registry.resolve_agent_llm("deepseek-v4-pro")
+    assert pro_llm.provider_name == "deepseek"
+    assert pro_id == "deepseek-v4-pro"
+
+    assert normalize_deepseek_effort(None) == "high"
+    assert normalize_deepseek_effort("none") == "none"
+    assert normalize_deepseek_effort("low") == "low"
+    assert normalize_deepseek_effort("high") == "high"
+    assert normalize_deepseek_effort("max") == "max"
+    assert normalize_deepseek_effort("off") == "none"
+    assert normalize_deepseek_effort("fast") == "low"
+    assert normalize_deepseek_effort("expert") == "high"
+
+    # Unified Canvas Agent keeps identical Zone 1 system_prompt & 12 tool schemas across web_search toggles
+    # so DeepSeek KV prefix cache never invalidates mid-conversation!
+    from app.agents.canvas_agent import build_unified_canvas_agent
+    from app.core.pricing import calculate_deepseek_cost_cny
+    from app.providers.deepseek.llm import resolve_adaptive_deepseek_effort
+
+    assert resolve_adaptive_deepseek_effort("auto", goal="帮我排一下版") == "low"
+    assert resolve_adaptive_deepseek_effort("auto", goal="策划一套三幕分镜脚本与首尾帧视频方案") == "high"
+    assert resolve_adaptive_deepseek_effort("auto", goal="复杂方案", is_wrapup_step=True) == "low"
+    assert resolve_adaptive_deepseek_effort("max", goal="排个版") == "max"
+    assert resolve_adaptive_deepseek_effort("none", goal="策划全套方案") == "none"
+
+    agent_no_ws = build_unified_canvas_agent(
+        registry, model_spec="deepseek-flash", thinking_effort="high", web_search=False
+    )
+    agent_with_ws = build_unified_canvas_agent(
+        registry, model_spec="deepseek-flash", thinking_effort="low", web_search=True
+    )
+    assert "web_search" in agent_no_ws._function_toolset.tools
+    assert "web_search" in agent_with_ws._function_toolset.tools
+    assert "web_fetch" in agent_with_ws._function_toolset.tools
+    assert len(agent_no_ws._function_toolset.tools) == 12
+    assert len(agent_with_ws._function_toolset.tools) == 12
+    assert agent_no_ws._system_prompts == agent_with_ws._system_prompts
+    assert (
+        calculate_deepseek_cost_cny(
+            "deepseek-flash",
+            input_tokens=100_000,
+            cache_read_tokens=80_000,
+            output_tokens=1_000,
+        )
+        > 0
+    )
+
+    # Direct Text Node LLM defaults to Volcengine Doubao Seed
+    volc_llm, llm_id = registry.resolve_llm()
+    assert volc_llm.provider_name == "volcengine"
+    assert llm_id == "doubao-seed-2-1-pro-260915"
+
+    oai_llm, oai_id = registry.resolve_llm("openai:gpt-4o")
+    assert oai_llm.provider_name == "openai"
+    assert oai_id == "gpt-4o"
+
+    img_provider, img_id = registry.resolve_image()
+    vid_provider, vid_id = registry.resolve_video()
+    aud_provider, aud_id = registry.resolve_audio()
+    assert img_provider.provider_name == "volcengine"
+    assert img_id == "doubao-seedream-5-5-261028"
+    assert vid_provider.provider_name == "volcengine"
+    assert vid_id == "doubao-seedance-2-5-260628"
+    assert aud_provider.provider_name == "volcengine"
+    assert aud_id == "seed-audio-1.0"
+
+
+def test_seedream_5_5_transparent_rgba_enforces_png() -> None:
+    provider = VolcengineImageProvider(Settings())
+    kwargs = provider.build_request_kwargs(
+        ImageGenerationRequest(
+            model_id="doubao-seedream-5-5-261028",
+            prompt="透明亚克力贴纸",
+            output_format="jpeg",
+            background="transparent",
+        )
+    )
+    assert kwargs["output_format"] == "png"
+    assert kwargs["background"] == "transparent"
+    assert kwargs["size"] == "2K"
+
+    wide_kwargs = provider.build_request_kwargs(
+        ImageGenerationRequest(
+            model_id="doubao-seedream-5-5-261028",
+            prompt="宽银幕雨夜街景",
+            size="2K",
+            ratio="16:9",
+        )
+    )
+    assert wide_kwargs["size"] == "2560x1440"
+
+    tall_kwargs = provider.build_request_kwargs(
+        ImageGenerationRequest(
+            model_id="doubao-seedream-5-5-261028",
+            prompt="竖版手机海报",
+            size="4K",
+            ratio="9:16",
+        )
+    )
+    assert tall_kwargs["size"] == "2880x5120"
+
+
+def test_seedance_2_5_guardrails() -> None:
+    provider = VolcengineVideoProvider(Settings())
+
+    # First-frame task must enforce ratio="adaptive"
+    frame_kwargs = provider.build_create_kwargs(
+        VideoGenerationRequest(
+            model_id="doubao-seedance-2-5-260628",
+            prompt="镜头推进",
+            first_frame_url="https://example.com/frame1.png",
+            ratio="16:9",
+        )
+    )
+    assert frame_kwargs["ratio"] == "adaptive"
+
+    # Video edit task must enforce ratio="adaptive" and duration=-1
+    edit_kwargs = provider.build_create_kwargs(
+        VideoGenerationRequest(
+            model_id="doubao-seedance-2-5-260628",
+            prompt="修改 @video1 中的背景为雪景",
+            reference_video_urls=["https://example.com/v1.mp4"],
+            omni_reference_task_type="edit",
+            ratio="16:9",
+            duration_seconds=10,
+            output_format="mov",
+        )
+    )
+    assert edit_kwargs["ratio"] == "adaptive"
+    assert edit_kwargs["duration"] == -1
+    assert edit_kwargs["extra_body"]["omni_reference_task_type"] == "edit"
+    assert edit_kwargs["extra_body"]["output_format"] == "mov"
+
+
+def test_doubao_audio_payload_and_mutual_exclusion() -> None:
+    provider = VolcengineAudioProvider(Settings())
+    payload = provider.build_audio_create_payload(
+        AudioGenerationRequest(
+            model_id="seed-audio-1.0",
+            text="海浪声中，低沉男声说道：出发吧。",
+            voice_id="zh_male_demo",
+            audio_format="mp3",
+        )
+    )
+    assert payload["model"] == "seed-audio-1.0"
+    assert payload["references"] == [{"speaker": "zh_male_demo"}]
+
+    with pytest.raises(ValueError, match="does not allow mixing image reference"):
+        provider.build_audio_create_payload(
+            AudioGenerationRequest(
+                model_id="seed-audio-1.0",
+                text="test",
+                voice_id="spk_1",
+                reference_image_url="https://example.com/a.png",
+            )
+        )
+
+
+def test_sauc_v3_binary_frame_codec() -> None:
+    full_frame = encode_sauc_full_request(1, {"request": {"model_name": "bigmodel"}})
+    assert full_frame[0] == 0x11
+    assert full_frame[1] == 0x11
+
+    last_audio = encode_sauc_audio_frame(5, b"\x00\x01\x02\x03", is_last=True)
+    assert last_audio[1] == 0x23  # CLIENT_AUDIO_ONLY | NEG_WITH_SEQUENCE
+    assert struct.unpack(">i", last_audio[4:8])[0] == -5
+
+    # Construct a mock SERVER_FULL_RESPONSE with gzipped JSON & last_package flag
+    body = gzip.compress(json.dumps({"result": {"text": "你好世界"}}).encode("utf-8"))
+    mock_server_frame = (
+        bytes([0x11, 0x93, 0x11, 0x00])
+        + struct.pack(">i", 5)
+        + struct.pack(">I", len(body))
+        + body
+    )
+    decoded = decode_sauc_response(mock_server_frame)
+    assert decoded["code"] == 0
+    assert decoded["is_last_package"] is True
+    assert decoded["payload_msg"]["result"]["text"] == "你好世界"
+
+
+def test_storage_providers_registered() -> None:
+    providers = list_storage_providers()
+    assert {"local", "tos", "s3", "oss"}.issubset(set(providers))
+
+
+@pytest.mark.asyncio
+async def test_local_storage_put_and_delete(tmp_path) -> None:
+    settings = Settings(
+        storage_provider="local",
+        storage_local_root=str(tmp_path),
+        storage_public_base_url="http://localhost:8000/static/storage",
+    )
+    storage = LocalStorageProvider(settings)
+    key = storage.build_object_key(category="test", filename="sample.png", content_type="image/png")
+    stored = await storage.put_bytes(b"fake-png-bytes", object_key=key, content_type="image/png")
+
+    assert stored.provider == "local"
+    assert stored.size == len(b"fake-png-bytes")
+    assert stored.public_url.endswith(key)
+    assert (tmp_path / key).exists()
+
+    await storage.delete(key)
+    assert not (tmp_path / key).exists()
+
+
+@pytest.mark.asyncio
+async def test_multimodal_perception_bridge_and_node_cache(tmp_path) -> None:
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.agents.perception import perceive_media_nodes_for_agent
+    from app.models import Base
+    from app.models.canvas import Canvas, CanvasNode
+    from app.models.user import User
+    from app.providers.base import LLMProvider, TextGenerationRequest, TextGenerationResult
+
+    db_file = tmp_path / "perception.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    settings = Settings(
+        storage_provider="local",
+        storage_local_root=str(tmp_path / "store"),
+        storage_public_base_url="http://localhost:8000/static/storage",
+        deepseek_api_key="sk-test-ds",
+        volcengine_ark_api_key="ark-test-key",
+    )
+    storage = LocalStorageProvider(settings)
+
+    # Store real binary headers for PNG, MP4, and WAV in local storage
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 24
+
+    img_obj = await storage.put_bytes(
+        png_bytes, object_key="uploads/ref.png", content_type="image/png"
+    )
+    vid_obj = await storage.put_bytes(
+        mp4_bytes, object_key="uploads/clip.mp4", content_type="video/mp4"
+    )
+    aud_obj = await storage.put_bytes(
+        wav_bytes, object_key="uploads/voice.wav", content_type="audio/wav"
+    )
+
+    calls: list[tuple[str, str]] = []
+
+    class FakeLLM(LLMProvider):
+        def __init__(self, name: str) -> None:
+            self.provider_name = name
+
+        def build_pydantic_ai_model(self, model_id: str):
+            return model_id
+
+        async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
+            calls.append((self.provider_name, req.model_id))
+            if req.image_urls:
+                assert req.image_urls[0].startswith("data:image/png;base64,")
+                return TextGenerationResult(
+                    provider=self.provider_name,
+                    model_id=req.model_id,
+                    text="赛博朋克雨夜霓虹街景，蓝紫冷暖对比构图",
+                )
+            if req.video_urls:
+                assert req.video_urls[0].startswith("data:video/mp4;base64,")
+                return TextGenerationResult(
+                    provider=self.provider_name,
+                    model_id=req.model_id,
+                    text="镜头缓慢向前推进穿过雨幕街道，主体转身回眸",
+                )
+            if req.audio_urls:
+                assert req.audio_urls[0].startswith("data:audio/wav;base64,")
+                return TextGenerationResult(
+                    provider=self.provider_name,
+                    model_id=req.model_id,
+                    text="低沉男声旁白：这座城市从不入睡，配低频合成器氛围乐",
+                )
+            raise AssertionError("Unexpected generate_text request")
+
+    registry = ModelRegistry(settings)
+    registry.register_llm("deepseek", FakeLLM("deepseek"))
+    registry.register_llm("volcengine", FakeLLM("volcengine"))
+
+    try:
+        async with factory() as db:
+            user = User(username="u1", nickname="U1", password_hash="x")
+            db.add(user)
+            await db.flush()
+            canvas = Canvas(user_id=user.id, title="多模态测试")
+            db.add(canvas)
+            await db.flush()
+
+            img_node = CanvasNode(
+                id="nod_img",
+                canvas_id=canvas.id,
+                node_type="image",
+                title="参考海报",
+                output={"url": img_obj.public_url, "mime_type": "image/png"},
+            )
+            vid_node = CanvasNode(
+                id="nod_vid",
+                canvas_id=canvas.id,
+                node_type="video",
+                title="参考运镜",
+                output={"url": vid_obj.public_url, "mime_type": "video/mp4"},
+            )
+            aud_node = CanvasNode(
+                id="nod_aud",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="参考旁白",
+                output={"url": aud_obj.public_url, "mime_type": "audio/wav"},
+            )
+            db.add_all([img_node, vid_node, aud_node])
+            await db.commit()
+
+            # 1. `deepseek-flash` gets raw BinaryContent for Image (0 caption LLM calls!),
+            #    while Video & Audio are bridged once via Volcengine multimodal LLM and cached.
+            bundle_flash = await perceive_media_nodes_for_agent(
+                db=db,
+                nodes=[img_node, vid_node, aud_node],
+                models=registry,
+                storage=storage,
+                agent_model_spec="deepseek:deepseek-flash",
+            )
+            assert len(bundle_flash.binary_images) == 1
+            assert bundle_flash.binary_images[0].media_type == "image/png"
+            assert "镜头缓慢向前推进" in bundle_flash.context_block
+            assert "这座城市从不入睡" in bundle_flash.context_block
+            assert len(calls) == 2  # only video + audio called Volcengine!
+
+            # 2. `deepseek-v4-pro` is text-only: receives 0 binary_images, bridges Image via
+            #    `deepseek-flash` once, and reuses cached Video & Audio captions (0 repeat Volcengine calls!).
+            calls.clear()
+            bundle_pro = await perceive_media_nodes_for_agent(
+                db=db,
+                nodes=[img_node, vid_node, aud_node],
+                models=registry,
+                storage=storage,
+                agent_model_spec="deepseek:deepseek-v4-pro",
+            )
+            assert bundle_pro.binary_images == []
+            assert "赛博朋克雨夜霓虹街景" in bundle_pro.context_block
+            assert "镜头缓慢向前推进" in bundle_pro.context_block
+            assert "这座城市从不入睡" in bundle_pro.context_block
+            assert calls == [("deepseek", "deepseek-flash")]
+
+            # 3. Subsequent `deepseek-v4-pro` call hits node-level cache for ALL 3 nodes -> 0 API calls!
+            calls.clear()
+            bundle_pro_cached = await perceive_media_nodes_for_agent(
+                db=db,
+                nodes=[img_node, vid_node, aud_node],
+                models=registry,
+                storage=storage,
+                agent_model_spec="deepseek:deepseek-v4-pro",
+            )
+            assert calls == []
+            assert "赛博朋克雨夜霓虹街景" in bundle_pro_cached.context_block
+
+            # 4. Public OSS/CDN URL passes `ImageUrl` directly without downloading or base64 encoding!
+            from pydantic_ai import ImageUrl
+
+            oss_node = CanvasNode(
+                id="nod_oss_img",
+                canvas_id=canvas.id,
+                node_type="image",
+                title="OSS公网图",
+                output={"url": "https://lumen-assets.oss-cn-hangzhou.aliyuncs.com/demo.jpg"},
+            )
+            db.add(oss_node)
+            await db.commit()
+            bundle_oss = await perceive_media_nodes_for_agent(
+                db=db,
+                nodes=[oss_node],
+                models=registry,
+                storage=storage,
+                agent_model_spec="deepseek:deepseek-flash",
+            )
+            assert len(bundle_oss.binary_images) == 1
+            assert isinstance(bundle_oss.binary_images[0], ImageUrl)
+            assert (
+                bundle_oss.binary_images[0].url
+                == "https://lumen-assets.oss-cn-hangzhou.aliyuncs.com/demo.jpg"
+            )
+    finally:
+        await engine.dispose()

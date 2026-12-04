@@ -1,0 +1,1916 @@
+import { type DragEvent, memo, useEffect, useRef, useState } from 'react';
+import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
+import {
+  ArrowLeftRight,
+  Camera,
+  Captions,
+  Check,
+  ChevronDown,
+  Film,
+  ImagePlus,
+  Info,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Scissors,
+  Sparkles,
+  StepForward,
+  Upload,
+  Video,
+  Volume2,
+  VolumeX,
+  Wand2,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  executeNodeDirect,
+  polishNodePromptApi,
+  saveNodeToAssetsApi,
+  uploadAssetFile,
+} from '@/api';
+import {
+  NodeRefPickOverlay,
+  useNodeRefPickState,
+} from '@/components/canvas/nodes/NodeRefPickOverlay';
+import {
+  NodeBranchMenus,
+  NodeFlowHandles,
+  NodeSideBranchButtons,
+} from '@/components/canvas/nodes/shared/NodeBranchingHandles';
+import { NodeHeaderBar, NodeLowDetailHeader } from '@/components/canvas/nodes/shared/NodeHeaderBar';
+import {
+  MiniRatioFrame,
+  NodePinColorMenu,
+  TopBarIconBtn,
+} from '@/components/canvas/nodes/shared/NodePinColorMenu';
+import {
+  NodeCardWaitingOverlay,
+  useNodeApprovalState,
+} from '@/components/canvas/nodes/shared/NodeStatusBadges';
+import {
+  NodeComposerVoiceSendControls,
+  NodeContextMenuPortal,
+  NodeEmptyUploadPill,
+  NodeToolbarCommonActions,
+} from '@/components/canvas/nodes/shared/NodeToolbarCommonActions';
+import { NodeUpstreamRefStrip } from '@/components/canvas/nodes/shared/NodeUpstreamRefStrip';
+import {
+  DEFAULT_RIGHT_GENERATE_ITEMS,
+  fitNaturalMediaDims,
+  isLowDetailSelector,
+  resolveNodePinColors,
+  useIsSingleSelected,
+  useNodeSpeechDictation,
+  useUpstreamNodeRefs,
+  VIDEO_LEFT_CONTEXT_ITEMS,
+} from '@/components/canvas/nodes/shared/nodeConstants';
+import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
+import { AtMentionMenu } from '@/components/common/AtMentionMenu';
+import { Badge, Chip, SegmentedControl, Switch } from '@/components/ui';
+import {
+  getVideoRatioSpec,
+  VIDEO_DURATIONS,
+  VIDEO_MODELS,
+  VIDEO_RATIO_SPECS,
+  VIDEO_RESOLUTIONS,
+  type VideoMode,
+  type VideoModelMeta,
+  type VideoRatio,
+  type VideoResolution,
+} from '@/config/models';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { usePresence } from '@/hooks/usePresence';
+import { useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { captureVideoFrameToFile, validateMediaUploadFile } from '@/lib/mediaTools';
+import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { LumenMediaNode, PinColor } from '@/types/canvas';
+
+export type { VideoMode, VideoRatio, VideoResolution };
+
+const ALLOWED_VIDEO_REF_MODALITIES = VIDEO_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
+
+const VIDEO_MODE_OPTIONS = [
+  { value: 'first_last', label: '首尾帧' },
+  { value: 'reference', label: '多参考' },
+] as const;
+
+const VIDEO_RESOLUTION_OPTIONS = VIDEO_RESOLUTIONS.map((resOpt) => ({
+  value: resOpt,
+  label: resOpt,
+}));
+
+interface FrameRefItem {
+  url: string;
+  title: string;
+  sourceNodeId?: string;
+  edgeId?: string;
+}
+
+function VideoModelIcon({ accent }: { accent: VideoModelMeta['accent'] }) {
+  if (accent === 'flash') {
+    return <Zap className="h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />;
+  }
+  if (accent === 'classic') {
+    return <Sparkles className="h-3.5 w-3.5 shrink-0 text-mod-video" strokeWidth={1.75} />;
+  }
+  return <Film className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />;
+}
+
+function KeyframeSlotPill({
+  slotLabel,
+  frame,
+  onPick,
+  onClear,
+}: {
+  slotLabel: '首帧' | '尾帧';
+  frame: FrameRefItem | null;
+  onPick: () => void;
+  onClear: () => void;
+}) {
+  if (!frame) {
+    return (
+      <button
+        type="button"
+        onClick={onPick}
+        title={`从画布选择图片作为${slotLabel}`}
+        className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-dashed border-line-strong bg-panel/75 px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:border-accent/50 hover:bg-panel hover:text-fg cursor-pointer"
+      >
+        <Plus className="h-3.5 w-3.5 shrink-0 text-fg-faint" strokeWidth={1.75} />
+        <span>{slotLabel}</span>
+      </button>
+    );
+  }
+
+  return (
+    <div className="group/kslot relative inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-line bg-panel pr-1 pl-1 text-[12px]">
+      <button
+        type="button"
+        onClick={onPick}
+        title={`点击更换${slotLabel}（当前：@${frame.title}）`}
+        className="inline-flex min-w-0 items-center gap-1.5 text-left cursor-pointer"
+      >
+        <span className="h-5 w-5 shrink-0 overflow-hidden rounded-[4px] border border-line bg-control">
+          <img
+            src={frame.url}
+            alt={slotLabel}
+            draggable={false}
+            className="h-full w-full object-cover select-none"
+          />
+        </span>
+        <span className="font-medium text-fg">{slotLabel}</span>
+        {frame.title && frame.title !== slotLabel && (
+          <span className="max-w-[72px] truncate text-[11px] text-fg-muted">
+            {frame.title}
+          </span>
+        )}
+      </button>
+
+      <button
+        type="button"
+        title={`移除${slotLabel}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClear();
+        }}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-fg-faint transition-colors hover:bg-danger/15 hover:text-danger cursor-pointer"
+      >
+        <X className="h-3 w-3" strokeWidth={1.75} />
+      </button>
+
+      <div
+        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+        className="pointer-events-none absolute bottom-full left-0 mb-2 translate-y-1 opacity-0 transition-[opacity,translate] duration-150 group-hover/kslot:translate-y-0 group-hover/kslot:opacity-100"
+      >
+        <div className="relative w-[184px] overflow-hidden rounded-[10px] border border-line-strong bg-elevated shadow-lm-md">
+          <img
+            src={frame.url}
+            alt={frame.title}
+            className="max-h-[132px] w-full object-cover"
+          />
+          <div className="border-t border-line bg-elevated px-2.5 py-1.5">
+            <span className="block truncate text-[12px] font-medium text-fg">
+              {slotLabel} · @{frame.title}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function isEligibleVideoDrag(dt: DataTransfer): boolean {
+  if (!dt.types.includes('Files')) return false;
+  const item = dt.items?.[0];
+  if (!item || !item.type) return true;
+  return item.type.toLowerCase().startsWith('video/');
+}
+
+function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
+  const isLowDetail = useStore(isLowDetailSelector);
+  const isSingleSelected = useIsSingleSelected(selected);
+
+  const [leftBranchOpen, setLeftBranchOpen] = useState(false);
+  const [rightBranchOpen, setRightBranchOpen] = useState(false);
+  const videoUrl = data.output?.url || '';
+  const previewSrc = data.output?.thumbnail_url || videoUrl;
+  const hasVideo = Boolean(previewSrc);
+  const refPick = useNodeRefPickState(id, 'video', hasVideo);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+
+  const { runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent } =
+    useNodeApprovalState(id, hasVideo);
+  const canMutateNode = canEditActiveCanvas && !data.locked && !lockedByAgent;
+
+  const toolbarPresence = usePresence(
+    hasVideo &&
+      isSingleSelected &&
+      !leftBranchOpen &&
+      !rightBranchOpen &&
+      !refPick.active,
+    160,
+  );
+  const bottomComposerPresence = usePresence(
+    canEditActiveCanvas &&
+      !data.locked &&
+      !lockedByAgent &&
+      isSingleSelected &&
+      !leftBranchOpen &&
+      !rightBranchOpen &&
+      !refPick.active,
+    160,
+  );
+  const isHighlighted = useRuntimeStore((s) => s.highlightedNodeId === id);
+  const isFlashing = useRuntimeStore((s) => Boolean(s.flashingNodeIds[id]));
+  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
+  const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
+  const openVideoStudio = useRuntimeStore((s) => s.openVideoStudio);
+  const setLocalEditingNodeId = useRuntimeStore((s) => s.setLocalEditingNodeId);
+  const showToast = useRuntimeStore((s) => s.showToast);
+  const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
+  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
+
+  const updateNodeData = useCanvasStore((s) => s.updateNodeData);
+  const persistNodeSize = useCanvasStore((s) => s.persistNodeSize);
+  const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
+  const removeEdge = useCanvasStore((s) => s.removeEdge);
+
+  const { t } = useI18n();
+
+  // Composer state
+  const [localPrompt, setLocalPrompt] = useState(data.prompt ?? '');
+  const [polishing, setPolishing] = useState(false);
+  const [prePolishPrompt, setPrePolishPrompt] = useState<string | null>(null);
+  const [continuingLastFrame, setContinuingLastFrame] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (useRuntimeStore.getState().localEditingNodeId === id) {
+        useRuntimeStore.getState().setLocalEditingNodeId(null);
+      }
+    };
+  }, [id]);
+
+  const [selectedModel, setSelectedModel] = useState(
+    data.model && VIDEO_MODELS.some((m) => m.id === data.model)
+      ? data.model
+      : VIDEO_MODELS[0].id,
+  );
+  const [videoMode, setVideoMode] = useState<VideoMode>(
+    data.params?.video_mode === 'first_last' ? 'first_last' : 'reference',
+  );
+  const [ratio, setRatio] = useState<VideoRatio>(
+    getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio,
+  );
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(
+    data.cardWidth && data.cardHeight && hasVideo
+      ? { w: data.cardWidth, h: data.cardHeight }
+      : null,
+  );
+  const [resolution, setResolution] = useState<VideoResolution>(
+    (data.params?.resolution as VideoResolution | undefined) ?? '480p',
+  );
+  const [duration, setDuration] = useState<number>(
+    Math.min(12, Math.max(4, Number(data.params?.duration ?? 5))),
+  );
+  const [audioOn, setAudioOn] = useState<boolean>(
+    data.params?.generate_audio !== undefined ? Boolean(data.params.generate_audio) : true,
+  );
+  const [firstFrame, setFirstFrame] = useState<FrameRefItem | null>(
+    typeof data.params?.first_frame_url === 'string' && data.params.first_frame_url
+      ? { url: data.params.first_frame_url, title: '首帧' }
+      : null,
+  );
+  const [lastFrame, setLastFrame] = useState<FrameRefItem | null>(
+    typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url
+      ? { url: data.params.last_frame_url, title: '尾帧' }
+      : null,
+  );
+
+  // Popovers & menus
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  const [pinMenuOpen, setPinMenuOpen] = useState(false);
+  const [versionMenuOpen, setVersionMenuOpen] = useState(false);
+  const [ctxMenuPos, setCtxMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [savedFlag, setSavedFlag] = useState(false);
+  const [videoDuration, setVideoDuration] = useState<number>(0);
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  useEffect(() => {
+    setVideoDuration(0);
+  }, [videoUrl]);
+
+  const nodeRootRef = useRef<HTMLDivElement | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const {
+    atMatch,
+    setAtMatch,
+    atActiveIdx,
+    setAtActiveIdx,
+    mentionCandidates,
+    handlePromptChange,
+    handlePromptClick,
+    handlePromptKeyUp,
+    handleMentionKeyDown,
+    insertMentionCandidate,
+  } = useNodeMention({
+    nodeId: id,
+    localPrompt,
+    setLocalPrompt,
+    promptInputRef,
+    allowedModalities: ALLOWED_VIDEO_REF_MODALITIES,
+  });
+
+  const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
+    getCurrentPrompt: () => localPrompt,
+    onTranscript: setLocalPrompt,
+    focusElement: () => promptInputRef.current?.focus(),
+  });
+
+  useEffect(() => {
+    if (document.activeElement !== promptInputRef.current) {
+      setLocalPrompt(data.prompt ?? '');
+    }
+  }, [data.prompt]);
+
+  useEffect(() => {
+    if (data.model && VIDEO_MODELS.some((m) => m.id === data.model)) {
+      setSelectedModel(data.model);
+    }
+  }, [data.model]);
+
+  useEffect(() => {
+    setVideoMode(data.params?.video_mode === 'first_last' ? 'first_last' : 'reference');
+    setRatio(getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio);
+    setResolution(
+      VIDEO_RESOLUTIONS.includes(data.params?.resolution as VideoResolution)
+        ? (data.params?.resolution as VideoResolution)
+        : '480p',
+    );
+    setDuration(Math.min(12, Math.max(4, Number(data.params?.duration ?? 5))));
+    setAudioOn(
+      data.params?.generate_audio !== undefined ? Boolean(data.params.generate_audio) : true,
+    );
+    const rawFirst = data.params?.first_frame_url;
+    const firstUrl = typeof rawFirst === 'string' && rawFirst ? rawFirst : null;
+    setFirstFrame((prev) => {
+      if (firstUrl) {
+        return prev?.url === firstUrl ? prev : { url: firstUrl, title: '首帧' };
+      }
+      if (rawFirst === null || !prev?.sourceNodeId) return null;
+      return prev;
+    });
+    const rawLast = data.params?.last_frame_url;
+    const lastUrl = typeof rawLast === 'string' && rawLast ? rawLast : null;
+    setLastFrame((prev) => {
+      if (lastUrl) {
+        return prev?.url === lastUrl ? prev : { url: lastUrl, title: '尾帧' };
+      }
+      if (rawLast === null || !prev?.sourceNodeId) return null;
+      return prev;
+    });
+  }, [data.params, data.output?.ratio]);
+
+  useEffect(() => {
+    if (!isSingleSelected || data.locked || lockedByAgent) {
+      setModelMenuOpen(false);
+      setSettingsMenuOpen(false);
+      setAtMatch(null);
+      setPinMenuOpen(false);
+    }
+  }, [isSingleSelected, data.locked, lockedByAgent, setAtMatch]);
+
+  const anyMenuOpen =
+    modelMenuOpen ||
+    settingsMenuOpen ||
+    Boolean(atMatch && mentionCandidates.length > 0) ||
+    pinMenuOpen ||
+    versionMenuOpen ||
+    leftBranchOpen ||
+    rightBranchOpen ||
+    Boolean(ctxMenuPos);
+
+  useEscapeLayer(
+    anyMenuOpen,
+    () => {
+      setModelMenuOpen(false);
+      setSettingsMenuOpen(false);
+      setAtMatch(null);
+      setPinMenuOpen(false);
+      setVersionMenuOpen(false);
+      setLeftBranchOpen(false);
+      setRightBranchOpen(false);
+      setCtxMenuPos(null);
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEffect(() => {
+    if (!anyMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (ctxMenuRef.current?.contains(target)) return;
+      const insideKey =
+        target.closest?.('[data-lumen-popover]')?.getAttribute('data-lumen-popover') ?? null;
+      if (insideKey !== 'model') setModelMenuOpen(false);
+      if (insideKey !== 'settings') setSettingsMenuOpen(false);
+      if (insideKey !== 'at-ref') setAtMatch(null);
+      if (insideKey !== 'pin') setPinMenuOpen(false);
+      if (insideKey !== 'version') setVersionMenuOpen(false);
+      if (insideKey !== 'left-branch') setLeftBranchOpen(false);
+      if (insideKey !== 'right-branch') setRightBranchOpen(false);
+      setCtxMenuPos(null);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [anyMenuOpen, setAtMatch]);
+
+  const pinColors = resolveNodePinColors(data);
+  const versions = data.output?.versions ?? [];
+  const activeVersion = data.output?.active_version ?? versions.length;
+  const isRealVideo =
+    Boolean(videoUrl) &&
+    (data.output?.mime_type?.startsWith('video/') || /\.(mp4|mov|webm)(\?|$)/i.test(videoUrl));
+
+  const activeRatioSpec = getVideoRatioSpec(ratio);
+  const displayCardSize =
+    hasVideo && naturalSize
+      ? naturalSize
+      : { w: activeRatioSpec.cardW, h: activeRatioSpec.cardH };
+  const activeModelMeta =
+    VIDEO_MODELS.find((m) => m.id === selectedModel) ?? VIDEO_MODELS[0];
+  const activeModeLabel = videoMode === 'first_last' ? '首尾帧' : '多参考';
+
+  const upstreamRefs = useUpstreamNodeRefs(id, isSingleSelected || videoMode === 'first_last');
+
+  // Auto-sync connected upstream image nodes into 首帧 / 尾帧 while preserving manual swap order
+  useEffect(() => {
+    if (videoMode !== 'first_last') return;
+    const connectedImages = upstreamRefs.filter((r) => r.modality === 'image' && Boolean(r.url));
+    const connectedByNodeId = new Map(connectedImages.map((img) => [img.nodeId, img]));
+
+    let nextFirst = firstFrame;
+    let nextLast = lastFrame;
+    let changed = false;
+
+    if (nextFirst?.sourceNodeId) {
+      const live = connectedByNodeId.get(nextFirst.sourceNodeId);
+      if (!live) {
+        nextFirst = null;
+        changed = true;
+      } else if (live.url !== nextFirst.url || live.edgeId !== nextFirst.edgeId) {
+        nextFirst = {
+          url: live.url,
+          title: live.title,
+          sourceNodeId: live.nodeId,
+          edgeId: live.edgeId,
+        };
+        changed = true;
+      }
+    } else if (nextFirst) {
+      const match = connectedImages.find((img) => img.url === nextFirst!.url);
+      if (match) {
+        nextFirst = {
+          url: match.url,
+          title: match.title,
+          sourceNodeId: match.nodeId,
+          edgeId: match.edgeId,
+        };
+        changed = true;
+      }
+    }
+    if (nextLast?.sourceNodeId) {
+      const live = connectedByNodeId.get(nextLast.sourceNodeId);
+      if (!live) {
+        nextLast = null;
+        changed = true;
+      } else if (live.url !== nextLast.url || live.edgeId !== nextLast.edgeId) {
+        nextLast = {
+          url: live.url,
+          title: live.title,
+          sourceNodeId: live.nodeId,
+          edgeId: live.edgeId,
+        };
+        changed = true;
+      }
+    } else if (nextLast) {
+      const match =
+        connectedImages.find(
+          (img) => img.url === nextLast!.url && img.nodeId !== nextFirst?.sourceNodeId,
+        ) ?? connectedImages.find((img) => img.url === nextLast!.url);
+      if (match) {
+        nextLast = {
+          url: match.url,
+          title: match.title,
+          sourceNodeId: match.nodeId,
+          edgeId: match.edgeId,
+        };
+        changed = true;
+      }
+    }
+
+    const usedNodeIds = new Set<string>();
+    if (nextFirst?.sourceNodeId) usedNodeIds.add(nextFirst.sourceNodeId);
+    if (nextLast?.sourceNodeId) usedNodeIds.add(nextLast.sourceNodeId);
+    const usedUrls = new Set<string>();
+    if (nextFirst?.url) usedUrls.add(nextFirst.url);
+    if (nextLast?.url) usedUrls.add(nextLast.url);
+
+    for (const img of connectedImages) {
+      if (usedNodeIds.has(img.nodeId) || usedUrls.has(img.url)) continue;
+      if (!nextFirst) {
+        nextFirst = {
+          url: img.url,
+          title: img.title,
+          sourceNodeId: img.nodeId,
+          edgeId: img.edgeId,
+        };
+        usedNodeIds.add(img.nodeId);
+        usedUrls.add(img.url);
+        changed = true;
+      } else if (!nextLast) {
+        nextLast = {
+          url: img.url,
+          title: img.title,
+          sourceNodeId: img.nodeId,
+          edgeId: img.edgeId,
+        };
+        usedNodeIds.add(img.nodeId);
+        usedUrls.add(img.url);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      setFirstFrame(nextFirst);
+      setLastFrame(nextLast);
+    }
+
+    const nextFirstUrl = nextFirst?.url ?? null;
+    const nextLastUrl = nextLast?.url ?? null;
+    const curFirstUrl =
+      typeof data.params?.first_frame_url === 'string' && data.params.first_frame_url
+        ? data.params.first_frame_url
+        : null;
+    const curLastUrl =
+      typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url
+        ? data.params.last_frame_url
+        : null;
+    if (canEditActiveCanvas && (nextFirstUrl !== curFirstUrl || nextLastUrl !== curLastUrl)) {
+      runWithoutTemporalHistory(() => {
+        void updateNodeData(id, {
+          params: {
+            ...(data.params ?? {}),
+            first_frame_url: nextFirstUrl,
+            last_frame_url: nextLastUrl,
+          },
+        });
+      });
+    }
+  }, [
+    videoMode,
+    upstreamRefs,
+    firstFrame,
+    lastFrame,
+    canEditActiveCanvas,
+    data.params,
+    id,
+    updateNodeData,
+  ]);
+
+  const syncVideoParams = (
+    patch: Partial<{
+      video_mode: VideoMode;
+      ratio: VideoRatio;
+      resolution: VideoResolution;
+      duration: number;
+      generate_audio: boolean;
+      first_frame_url: string | null;
+      last_frame_url: string | null;
+    }>,
+  ) => {
+    const nextRes = patch.resolution ?? resolution;
+    const nextFirst =
+      patch.first_frame_url !== undefined ? patch.first_frame_url : firstFrame?.url ?? null;
+    const nextLast =
+      patch.last_frame_url !== undefined ? patch.last_frame_url : lastFrame?.url ?? null;
+    const nextParams = {
+      ...(data.params ?? {}),
+      video_mode: patch.video_mode ?? videoMode,
+      ratio: patch.ratio ?? ratio,
+      resolution: nextRes,
+      is_draft: nextRes === '480p',
+      duration: patch.duration ?? duration,
+      generate_audio: patch.generate_audio ?? audioOn,
+      first_frame_url: nextFirst,
+      last_frame_url: nextLast,
+    };
+    updateNodeData(id, { params: nextParams });
+  };
+
+  const handleSetFrame = (slot: 'first' | 'last', frame: FrameRefItem | null) => {
+    const otherFrame = slot === 'first' ? lastFrame : firstFrame;
+    const prevFrame = slot === 'first' ? firstFrame : lastFrame;
+    if (prevFrame) {
+      if (
+        prevFrame.edgeId &&
+        prevFrame.sourceNodeId !== frame?.sourceNodeId &&
+        prevFrame.sourceNodeId !== otherFrame?.sourceNodeId
+      ) {
+        removeEdge(prevFrame.edgeId);
+      } else if (!prevFrame.edgeId && prevFrame.url !== frame?.url && prevFrame.url !== otherFrame?.url) {
+        const { edges, nodes } = useCanvasStore.getState();
+        for (const edge of edges) {
+          if (edge.target !== id) continue;
+          const src = nodes.find((n) => n.id === edge.source);
+          if (!src || src.type !== 'mediaNode' || src.data.modality !== 'image') continue;
+          const srcUrl = src.data.output?.url || src.data.output?.thumbnail_url || '';
+          if (srcUrl && srcUrl === prevFrame.url && src.id !== otherFrame?.sourceNodeId) {
+            removeEdge(edge.id);
+          }
+        }
+      }
+    }
+    if (slot === 'first') {
+      setFirstFrame(frame);
+      syncVideoParams({ first_frame_url: frame?.url ?? null });
+    } else {
+      setLastFrame(frame);
+      syncVideoParams({ last_frame_url: frame?.url ?? null });
+    }
+  };
+
+  const handleStartFramePick = (slot: 'first' | 'last') => {
+    setModelMenuOpen(false);
+    setSettingsMenuOpen(false);
+    const curFrame = slot === 'first' ? firstFrame : lastFrame;
+    startRefPickSession({
+      targetNodeId: id,
+      targetTitle: data.title || 'Video',
+      allowedModalities: ['image'],
+      initialSelectedIds: curFrame?.sourceNodeId ? [curFrame.sourceNodeId] : [],
+      frameSlot: slot,
+      maxSelect: 1,
+      slotLabel: slot === 'first' ? '首帧' : '尾帧',
+      onConfirmIds: (pickedIds) => {
+        const chosenId = pickedIds[0];
+        if (!chosenId) {
+          handleSetFrame(slot, null);
+          return;
+        }
+        const state = useCanvasStore.getState();
+        const imgNode = state.nodes.find(
+          (n): n is LumenMediaNode => n.id === chosenId && n.type === 'mediaNode',
+        );
+        if (!imgNode) return;
+        const imgUrl = imgNode.data.output?.url || imgNode.data.output?.thumbnail_url || '';
+        if (!imgUrl) return;
+        const existingEdge = state.edges.find((e) => e.source === chosenId && e.target === id);
+        if (!existingEdge) {
+          state.onConnect({
+            source: chosenId,
+            target: id,
+            sourceHandle: null,
+            targetHandle: null,
+          });
+        }
+        const liveEdge = useCanvasStore
+          .getState()
+          .edges.find((e) => e.source === chosenId && e.target === id);
+        handleSetFrame(slot, {
+          url: imgUrl,
+          title: imgNode.data.title || '图片',
+          sourceNodeId: chosenId,
+          edgeId: liveEdge?.id ?? existingEdge?.id,
+        });
+      },
+    });
+  };
+
+  const handleSwapFrames = () => {
+    const prevFirst = firstFrame;
+    const prevLast = lastFrame;
+    setFirstFrame(prevLast);
+    setLastFrame(prevFirst);
+    syncVideoParams({
+      first_frame_url: prevLast?.url ?? null,
+      last_frame_url: prevFirst?.url ?? null,
+    });
+  };
+
+  const handleSelectRatio = (nextRatio: VideoRatio) => {
+    setRatio(nextRatio);
+    setNaturalSize(null);
+    const spec = getVideoRatioSpec(nextRatio);
+    syncVideoParams({ ratio: nextRatio });
+    persistNodeSize(id, spec.cardW, spec.cardH);
+  };
+
+  const handleSelectMode = (nextMode: VideoMode) => {
+    setVideoMode(nextMode);
+    syncVideoParams({ video_mode: nextMode });
+  };
+
+  const handleSelectResolution = (nextRes: VideoResolution) => {
+    setResolution(nextRes);
+    syncVideoParams({ resolution: nextRes });
+  };
+
+  const handleSelectDuration = (nextDur: number) => {
+    setDuration(nextDur);
+    syncVideoParams({ duration: nextDur });
+  };
+
+  const handleSelectAudio = (next: boolean) => {
+    setAudioOn(next);
+    syncVideoParams({ generate_audio: next });
+  };
+
+  const handleSelectModel = (modelId: string) => {
+    setSelectedModel(modelId);
+    setModelMenuOpen(false);
+    updateNodeData(id, { model: modelId });
+  };
+
+  const handleTogglePinColor = (c: Exclude<PinColor, null>) => {
+    const next = pinColors.includes(c)
+      ? pinColors.filter((x) => x !== c)
+      : [...pinColors, c];
+    updateNodeData(id, { pinColors: next });
+  };
+
+  const handleUploadVideoFile = async (file: File | undefined) => {
+    if (!file || !canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
+    const check = validateMediaUploadFile(file);
+    if (!check.ok || check.modality !== 'video') {
+      setComposerBanner({ kind: 'error', text: check.error || '请上传常见视频格式 (MP4/MOV/WEBM)' });
+      return;
+    }
+    try {
+      setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传视频中...' });
+      const uploaded = await uploadAssetFile(file);
+      const nextVer = versions.length + 1;
+      const newVerItem = {
+        version: nextVer,
+        prompt: `本地上传: ${file.name}`,
+        created_at: new Date().toISOString(),
+        url: uploaded.url,
+        thumbnail_url: uploaded.thumbnail_url,
+        mime_type: file.type || 'video/mp4',
+        ratio,
+        resolution,
+      };
+      updateNodeData(id, {
+        title:
+          data.title && data.title !== 'Video' && data.title !== '视频'
+            ? data.title
+            : file.name.slice(0, 32),
+        params: {
+          ...(data.params ?? {}),
+          is_uploaded: true,
+        },
+        output: {
+          ...data.output,
+          url: uploaded.url,
+          thumbnail_url: uploaded.thumbnail_url,
+          mime_type: file.type || 'video/mp4',
+          ratio,
+          resolution,
+          is_draft: false,
+          active_version: nextVer,
+          versions: [...versions, newVerItem],
+        },
+      });
+      setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
+    } catch (err) {
+      setNodeRuntime(id, {
+        status: 'failed',
+        progress: 0,
+        message: err instanceof Error ? err.message : '上传失败',
+      });
+    }
+  };
+
+  const handleDropFileOnNode = async (e: DragEvent<HTMLDivElement>) => {
+    setIsDragOver(false);
+    if (!canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    const check = validateMediaUploadFile(file);
+    if (check.modality !== 'video') return;
+    e.preventDefault();
+    e.stopPropagation();
+    await handleUploadVideoFile(file);
+  };
+
+  const handleSaveAsset = async () => {
+    setCtxMenuPos(null);
+    try {
+      await saveNodeToAssetsApi(id);
+      setSavedFlag(true);
+      window.setTimeout(() => setSavedFlag(false), 1800);
+      showToast('已保存到素材库', 'success');
+      setComposerBanner({ kind: 'delivered', agentText: '已保存到素材库 (按 L 可随时复用)' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存失败';
+      showToast(msg, 'warning');
+      setComposerBanner({
+        kind: 'error',
+        text: msg,
+      });
+    }
+  };
+
+  const handleDownload = () => {
+    setCtxMenuPos(null);
+    if (!previewSrc) return;
+    const a = document.createElement('a');
+    a.href = videoUrl || previewSrc;
+    a.download = `${data.title || 'video'}_v${activeVersion || 1}`;
+    a.click();
+  };
+
+  const handlePromoteDraftTo1080p = () => {
+    if (dictating) stopDictation({ discardPending: true });
+    const prompt = localPrompt.trim() || data.prompt || data.title;
+    const newId = branchDownstreamNode(id, 'video');
+    if (!newId) return;
+    const effFirst =
+      firstFrame?.url ||
+      (typeof data.params?.first_frame_url === 'string' ? data.params.first_frame_url : '');
+    const effLast =
+      lastFrame?.url ||
+      (typeof data.params?.last_frame_url === 'string' ? data.params.last_frame_url : '');
+    const hdParams: Record<string, unknown> = {
+      video_mode: videoMode,
+      ratio,
+      resolution: '1080p',
+      is_draft: false,
+      duration,
+      generate_audio: audioOn,
+      ...(videoMode === 'first_last'
+        ? {
+            ...(effFirst ? { first_frame_url: effFirst } : {}),
+            ...(effLast ? { last_frame_url: effLast } : {}),
+          }
+        : {}),
+    };
+    setNodeRuntime(newId, {
+      status: 'generating',
+      progress: 15,
+      message: '正在合成 1080P 正式片...',
+    });
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: '正在原样片右侧生成相连的 1080P 正式片视频节点',
+    });
+    void Promise.resolve(
+      updateNodeData(newId, {
+        title: `${data.title || 'Video'} · 正式片 1080P`,
+        executionMode: 'manual',
+        prompt,
+        model: selectedModel,
+        params: hdParams,
+      }),
+    )
+      .then(() => executeNodeDirect(newId, prompt, selectedModel, hdParams))
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : '生成失败';
+        setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
+        setComposerBanner({ kind: 'error', text: msg });
+      });
+  };
+
+  const handleRunGenerate = async (overrideResolution?: VideoResolution) => {
+    if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
+    if (dictating) stopDictation({ discardPending: true });
+    const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
+    if (!promptToRun || isBusy) return;
+    const effectiveRes = overrideResolution ?? resolution;
+    const cleanParams: Record<string, unknown> = {
+      video_mode: videoMode,
+      ratio,
+      resolution: effectiveRes,
+      is_draft: effectiveRes === '480p',
+      duration,
+      generate_audio: audioOn,
+      is_uploaded: false,
+      ...(videoMode === 'first_last'
+        ? {
+            ...(firstFrame?.url ? { first_frame_url: firstFrame.url } : {}),
+            ...(lastFrame?.url ? { last_frame_url: lastFrame.url } : {}),
+          }
+        : {}),
+    };
+    setNodeRuntime(id, {
+      status: 'generating',
+      progress: 15,
+      message: t.canvas.directGenerating,
+    });
+    try {
+      await updateNodeData(id, {
+        executionMode: 'manual',
+        prompt: promptToRun,
+        model: selectedModel,
+        params: cleanParams,
+      });
+      await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '生成失败';
+      setNodeRuntime(id, {
+        status: 'failed',
+        progress: 0,
+        message: msg,
+      });
+      setComposerBanner({ kind: 'error', text: msg });
+    }
+  };
+
+  const handlePolishPrompt = async () => {
+    const raw = localPrompt.trim() || (data.prompt ?? '').trim();
+    if (!raw || isBusy || polishing || !canMutateNode) return;
+    setPolishing(true);
+    try {
+      const res = await polishNodePromptApi(id, raw, 'video', {
+        ratio,
+        resolution,
+        duration,
+        video_mode: videoMode,
+      });
+      if (res.polished_prompt?.trim()) {
+        const polished = res.polished_prompt.trim();
+        setPrePolishPrompt(raw);
+        setLocalPrompt(polished);
+        void updateNodeData(id, { prompt: polished });
+        showToast('已扩写润色镜头提示词，可点击「撤回」恢复原文', 'success');
+        requestAnimationFrame(() => promptInputRef.current?.focus());
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '提示词润色失败', 'warning');
+    } finally {
+      setPolishing(false);
+    }
+  };
+
+  const handleUndoPolish = () => {
+    if (prePolishPrompt === null) return;
+    setLocalPrompt(prePolishPrompt);
+    void updateNodeData(id, { prompt: prePolishPrompt });
+    setPrePolishPrompt(null);
+    requestAnimationFrame(() => promptInputRef.current?.focus());
+  };
+
+  const handleContinueFromLastFrame = async () => {
+    if (!canEditActiveCanvas || isBusy || continuingLastFrame) return;
+    setCtxMenuPos(null);
+    setContinuingLastFrame(true);
+    try {
+      const safeFallbackImg = data.output?.thumbnail_url || (!isRealVideo ? previewSrc : '');
+      let resolvedFrameUrl = data.output?.last_frame_url || '';
+      if (!resolvedFrameUrl && isRealVideo && videoUrl) {
+        showToast('正在提取本段尾帧...', 'info');
+        try {
+          const frameFile = await captureVideoFrameToFile(
+            videoUrl,
+            'last',
+            null,
+            `${id}_last_frame.png`,
+          );
+          const uploaded = await uploadAssetFile(frameFile);
+          resolvedFrameUrl = uploaded.url;
+        } catch {
+          resolvedFrameUrl = safeFallbackImg;
+        }
+      }
+      if (!resolvedFrameUrl) {
+        resolvedFrameUrl = safeFallbackImg;
+      }
+      if (!resolvedFrameUrl) {
+        showToast('未能获取当前视频尾帧画面', 'warning');
+        return;
+      }
+
+      const newId = branchDownstreamNode(id, 'video');
+      if (!newId) return;
+      await updateNodeData(newId, {
+        title: `${data.title || '视频'} · 续镜`,
+        executionMode: 'manual',
+        model: selectedModel,
+        prompt: '',
+        params: {
+          video_mode: 'first_last',
+          first_frame_url: resolvedFrameUrl,
+          last_frame_url: null,
+          ratio,
+          resolution,
+          is_draft: resolution === '480p',
+          duration,
+          generate_audio: audioOn,
+        },
+      });
+
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          nodes: s.nodes.map((n) => ({ ...n, selected: n.id === newId })),
+        }));
+      });
+      pulseHighlightNode(newId);
+      requestViewportFocus({ nodeIds: [newId], highlight: true, ts: Date.now() });
+      const msg = '已提取本段尾帧作为新镜头首帧，输入下一镜动作即可续拍';
+      showToast(msg, 'success');
+      setComposerBanner({ kind: 'delivered', agentText: msg });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '提取尾帧续拍失败', 'warning');
+    } finally {
+      setContinuingLastFrame(false);
+    }
+  };
+
+  const ctxMenuPortal = (
+    <NodeContextMenuPortal
+      nodeId={id}
+      ctxMenuRef={ctxMenuRef}
+      ctxMenuPos={ctxMenuPos}
+      onClose={() => setCtxMenuPos(null)}
+      hasContent={hasVideo}
+      locked={data.locked}
+      lockedByAgent={lockedByAgent}
+      onSaveAsset={() => void handleSaveAsset()}
+      maxBottomReserve={hasVideo ? 500 : 240}
+      customContentActions={
+        canEditActiveCanvas ? (
+          <>
+            <button
+              type="button"
+              disabled={continuingLastFrame || isBusy}
+              onClick={() => void handleContinueFromLastFrame()}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
+            >
+              {continuingLastFrame ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-fg-muted" strokeWidth={1.75} />
+              ) : (
+                <StepForward className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+              )}
+              <span>以尾帧续拍下一镜</span>
+            </button>
+            <button
+              type="button"
+              disabled={lockedByAgent}
+              onClick={() => {
+                setCtxMenuPos(null);
+                openVideoStudio(id, 'trim');
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
+            >
+              <Scissors className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+              <span>无损修剪与提取帧</span>
+            </button>
+            <button
+              type="button"
+              disabled={lockedByAgent}
+              onClick={() => {
+                setCtxMenuPos(null);
+                openVideoStudio(id, 'trim');
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
+            >
+              <Captions className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+              <span>字幕烧录</span>
+            </button>
+            <button
+              type="button"
+              disabled={lockedByAgent}
+              onClick={() => {
+                setCtxMenuPos(null);
+                openVideoStudio(id, 'retake');
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
+            >
+              <Camera className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+              <span>重拍与前后延长</span>
+            </button>
+            <button
+              type="button"
+              disabled={lockedByAgent}
+              onClick={() => {
+                setCtxMenuPos(null);
+                openVideoStudio(id, 'replace');
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
+            >
+              <Wand2 className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+              <span>视频替换与移除</span>
+            </button>
+          </>
+        ) : undefined
+      }
+    />
+  );
+
+  // Low-zoom LOD card
+  if (
+    isLowDetail &&
+    !toolbarPresence.mounted &&
+    !bottomComposerPresence.mounted &&
+    !leftBranchOpen &&
+    !rightBranchOpen
+  ) {
+    const lodThumb = data.output?.thumbnail_url || (!isRealVideo ? previewSrc : '');
+    return (
+      <div
+        ref={nodeRootRef}
+        style={{ width: displayCardSize.w, height: displayCardSize.h }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (refPick.active) return;
+          setCtxMenuPos({ x: e.clientX, y: e.clientY });
+        }}
+        className={`lumen-node-card relative flex flex-col items-center justify-center rounded-[12px] border border-line bg-panel shadow-lm-sm ${
+          refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
+        }`}
+      >
+        <NodeFlowHandles />
+        <NodeRefPickOverlay state={refPick} />
+        <NodeLowDetailHeader
+          Icon={Video}
+          modality="video"
+          title={data.title}
+          defaultTitle="Video"
+        />
+        {lodThumb ? (
+          <img
+            src={lodThumb}
+            alt={data.title || 'Video'}
+            draggable={false}
+            className="h-full w-full rounded-[11px] object-cover select-none"
+          />
+        ) : (
+          <Video className="h-6 w-6 text-fg-faint" strokeWidth={1.75} />
+        )}
+        {ctxMenuPortal}
+      </div>
+    );
+  }
+
+  const displayDurationSec = Math.max(
+    1,
+    Math.round(Number(data.output?.duration) || videoDuration || duration),
+  );
+
+  return (
+    <div
+      ref={nodeRootRef}
+      onClick={() => {
+        if (ctxMenuPos) setCtxMenuPos(null);
+      }}
+      className="group relative flex flex-col"
+    >
+      <input
+        ref={fileUploadInputRef}
+        type="file"
+        accept="video/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          void handleUploadVideoFile(f);
+        }}
+      />
+
+      {/* Top Action Bar (only mounted when video media exists) */}
+      <NodeToolbar
+        isVisible={toolbarPresence.mounted && !dragging}
+        position={Position.Top}
+        align="center"
+        offset={34}
+        style={{ zIndex: 1020 }}
+        className="lumen-node-hover-ui nodrag nopan"
+      >
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className={`flex origin-bottom items-center gap-0.5 rounded-[10px] border border-line-strong bg-elevated/95 p-1 shadow-lm-md backdrop-blur-md transition-[opacity,translate,scale] ${
+            toolbarPresence.active
+              ? 'translate-y-0 scale-100 opacity-100 duration-180'
+              : 'pointer-events-none translate-y-1 scale-[0.98] opacity-0 duration-120'
+          }`}
+        >
+          {canEditActiveCanvas && (
+            <>
+              <TopBarIconBtn
+                label="以尾帧续拍下一镜"
+                active={continuingLastFrame}
+                onClick={() => void handleContinueFromLastFrame()}
+              >
+                {continuingLastFrame ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <StepForward className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+              </TopBarIconBtn>
+
+              {!lockedByAgent && (
+                <>
+                  <TopBarIconBtn label="无损修剪" onClick={() => openVideoStudio(id, 'trim')}>
+                    <Scissors className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+
+                  <TopBarIconBtn label="提取帧" onClick={() => openVideoStudio(id, 'trim')}>
+                    <ImagePlus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+
+                  <TopBarIconBtn label="字幕烧录" onClick={() => openVideoStudio(id, 'trim')}>
+                    <Captions className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+
+                  <TopBarIconBtn label="重拍/延长" onClick={() => openVideoStudio(id, 'retake')}>
+                    <Camera className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+
+                  <TopBarIconBtn label="视频替换与移除" onClick={() => openVideoStudio(id, 'replace')}>
+                    <Wand2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+                </>
+              )}
+
+              {canMutateNode && !isBusy && (
+                <TopBarIconBtn
+                  label="替换视频"
+                  onClick={() => fileUploadInputRef.current?.click()}
+                >
+                  <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </TopBarIconBtn>
+              )}
+
+              <span className="mx-0.5 h-4 w-px bg-line" />
+
+              {!lockedByAgent && (
+                <>
+                  <NodePinColorMenu
+                    pinColors={pinColors}
+                    pinMenuOpen={pinMenuOpen}
+                    onToggleMenu={() => setPinMenuOpen((v) => !v)}
+                    onToggleColor={handleTogglePinColor}
+                    onClearColors={() => {
+                      updateNodeData(id, { pinColors: [] });
+                      setPinMenuOpen(false);
+                    }}
+                  />
+
+                  <span className="mx-0.5 h-4 w-px bg-line" />
+                </>
+              )}
+            </>
+          )}
+
+          <NodeToolbarCommonActions
+            savedFlag={savedFlag}
+            onSaveAsset={() => void handleSaveAsset()}
+            onDownload={handleDownload}
+            downloadLabel="下载视频"
+            onFullscreen={() => openFullscreenNode(id, false)}
+            fullscreenLabel="全屏播放"
+          />
+        </div>
+      </NodeToolbar>
+
+      {/* External Header Row Above Card */}
+      <NodeHeaderBar
+        nodeId={id}
+        title={data.title}
+        defaultTitle="Video"
+        Icon={Video}
+        modality="video"
+        isSingleSelected={isSingleSelected}
+        pinColors={pinColors}
+        locked={data.locked}
+        lockedByAgent={lockedByAgent}
+        agentName={data.agentName}
+        agentColor={data.agentColor}
+        isWaitingApproval={isWaitingApproval}
+        isBusy={isBusy}
+        progress={progress}
+        status={status}
+        versions={versions}
+        activeVersion={activeVersion}
+        versionMenuOpen={versionMenuOpen}
+        setVersionMenuOpen={setVersionMenuOpen}
+        versionMenuWidthClass="w-44"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (refPick.active) return;
+          setCtxMenuPos({ x: e.clientX, y: e.clientY });
+        }}
+        extraBadge={
+          data.output?.is_draft && hasVideo ? (
+            <Badge tone="warn">样片 480P</Badge>
+          ) : null
+        }
+        renderVersionContent={(v) => (
+          <span className="truncate">
+            v{v.version} · {v.resolution || '720p'}
+          </span>
+        )}
+      />
+
+      {/* Left & Right '+' Branching Menus */}
+      <NodeBranchMenus
+        nodeId={id}
+        leftBranchOpen={leftBranchOpen}
+        setLeftBranchOpen={setLeftBranchOpen}
+        rightBranchOpen={rightBranchOpen}
+        setRightBranchOpen={setRightBranchOpen}
+        leftItems={VIDEO_LEFT_CONTEXT_ITEMS}
+        rightItems={DEFAULT_RIGHT_GENERATE_ITEMS}
+      />
+
+      {/* Main Video Card */}
+      <div className="relative">
+        <NodeFlowHandles />
+        <NodeSideBranchButtons
+          nodeId={id}
+          selected={selected}
+          isSingleSelected={isSingleSelected}
+          leftBranchOpen={leftBranchOpen}
+          setLeftBranchOpen={setLeftBranchOpen}
+          rightBranchOpen={rightBranchOpen}
+          setRightBranchOpen={setRightBranchOpen}
+        />
+
+        <div
+          style={{ width: displayCardSize.w, height: displayCardSize.h }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (refPick.active) return;
+            setCtxMenuPos({ x: e.clientX, y: e.clientY });
+          }}
+          onDragOver={(e) => {
+            if (
+              canEditActiveCanvas &&
+              !data.locked &&
+              !lockedByAgent &&
+              !isBusy &&
+              isEligibleVideoDrag(e.dataTransfer)
+            ) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (!isDragOver) setIsDragOver(true);
+            } else if (isDragOver) {
+              setIsDragOver(false);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDragOver(false);
+            }
+          }}
+          onDrop={(e) => void handleDropFileOnNode(e)}
+          onDoubleClick={(e) => {
+            if (refPick.active) return;
+            e.stopPropagation();
+            if (hasVideo) {
+              openFullscreenNode(id, false);
+            } else if (canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy) {
+              fileUploadInputRef.current?.click();
+            }
+          }}
+          className={`lumen-node-card relative flex items-center justify-center overflow-hidden rounded-[12px] border border-line bg-panel shadow-lm-sm transition-[width,height,border-color,opacity] duration-180 group-hover:border-line-strong ${
+            isBusy ? 'lumen-gen-shimmer' : ''
+          } ${isHighlighted ? '!border-accent' : ''} ${
+            isDragOver && canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy
+              ? 'ring-2 ring-accent !border-accent'
+              : lockedByAgent
+                ? 'ring-2 ring-warn/45'
+                : ''
+          } ${isFlashing ? 'lumen-agent-flash' : ''} ${
+            refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
+          }`}
+        >
+          {isBusy && (
+            <div
+              style={{ width: `${Math.max(8, progress)}%` }}
+              className="lumen-brand-bar pointer-events-none absolute top-0 left-0 z-20 h-[2px] transition-[width] duration-300"
+            />
+          )}
+
+          <NodeRefPickOverlay state={refPick} />
+          {isWaitingApproval && <NodeCardWaitingOverlay hasContent={hasVideo} />}
+
+          {hasVideo ? (
+            <>
+              {isRealVideo ? (
+                <video
+                  src={videoUrl}
+                  poster={data.output?.thumbnail_url || undefined}
+                  preload="metadata"
+                  muted
+                  loop
+                  playsInline
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setVideoDuration(dur);
+                    }
+                    const nw = e.currentTarget.videoWidth;
+                    const nh = e.currentTarget.videoHeight;
+                    if (nw > 0 && nh > 0) {
+                      const fitted = fitNaturalMediaDims(nw, nh, { w: 336, h: 189 });
+                      if (
+                        !naturalSize ||
+                        Math.abs(naturalSize.w - fitted.w) > 2 ||
+                        Math.abs(naturalSize.h - fitted.h) > 2
+                      ) {
+                        setNaturalSize(fitted);
+                      }
+                      if (
+                        !data.cardWidth ||
+                        !data.cardHeight ||
+                        Math.abs(data.cardWidth - fitted.w) > 2 ||
+                        Math.abs(data.cardHeight - fitted.h) > 2
+                      ) {
+                        persistNodeSize(id, fitted.w, fitted.h, { recordHistory: false });
+                      }
+                    }
+                  }}
+                  onMouseEnter={(e) => {
+                    if (e.buttons !== 0) return;
+                    void e.currentTarget.play().catch(() => {});
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.pause();
+                  }}
+                  className="h-full w-full object-cover select-none"
+                />
+              ) : (
+                <img
+                  src={previewSrc}
+                  alt={data.title || 'Video'}
+                  loading="lazy"
+                  decoding="async"
+                  draggable={false}
+                  onLoad={(e) => {
+                    const nw = e.currentTarget.naturalWidth;
+                    const nh = e.currentTarget.naturalHeight;
+                    if (nw > 0 && nh > 0) {
+                      const fitted = fitNaturalMediaDims(nw, nh, { w: 336, h: 189 });
+                      if (
+                        !naturalSize ||
+                        Math.abs(naturalSize.w - fitted.w) > 2 ||
+                        Math.abs(naturalSize.h - fitted.h) > 2
+                      ) {
+                        setNaturalSize(fitted);
+                      }
+                      if (
+                        !data.cardWidth ||
+                        !data.cardHeight ||
+                        Math.abs(data.cardWidth - fitted.w) > 2 ||
+                        Math.abs(data.cardHeight - fitted.h) > 2
+                      ) {
+                        persistNodeSize(id, fitted.w, fitted.h, { recordHistory: false });
+                      }
+                    }
+                  }}
+                  className="h-full w-full object-cover select-none"
+                />
+              )}
+
+              {canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy && (
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    fileUploadInputRef.current?.click();
+                  }}
+                  className="lumen-node-hover-ui nodrag pointer-events-none absolute top-2 right-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-white/15 bg-black/65 px-2 py-1 text-[11px] font-medium text-white opacity-0 backdrop-blur-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-black/80 cursor-pointer"
+                >
+                  <Upload className="h-3 w-3" strokeWidth={1.75} />
+                  <span>替换</span>
+                </button>
+              )}
+
+              <span className="pointer-events-none absolute bottom-2 left-2 z-10 rounded-[6px] border border-white/15 bg-black/65 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-sm">
+                ▶ {data.output?.resolution || resolution} · {displayDurationSec}s
+              </span>
+
+              {canEditActiveCanvas && data.output?.is_draft && !isBusy && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handlePromoteDraftTo1080p();
+                  }}
+                  className="nodrag absolute right-2 bottom-2 z-20 rounded-[6px] border border-white/20 bg-black/70 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-sm transition-colors hover:bg-black/85 cursor-pointer"
+                >
+                  升级正式片 1080P
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
+              <Video className="h-6 w-6 text-mod-video" strokeWidth={1.75} />
+              <span className="text-[12px] text-fg-faint">
+                {canEditActiveCanvas ? '拖入或点击上传视频' : '暂无视频内容'}
+              </span>
+              {canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy && (
+                <div
+                  className="nodrag mt-0.5"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <NodeEmptyUploadPill
+                    onUploadClick={() => fileUploadInputRef.current?.click()}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {isBusy && (
+            <div
+              className={`pointer-events-none absolute right-2 bottom-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] px-2 py-1 text-[11px] font-medium tabular-nums backdrop-blur-sm ${
+                hasVideo
+                  ? 'border border-white/15 bg-black/65 text-white'
+                  : 'border border-line bg-elevated/90 text-accent shadow-lm-sm'
+              }`}
+            >
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.75} />
+              <span className="truncate">生成中 {Math.max(8, progress)}%</span>
+            </div>
+          )}
+
+          {status === 'failed' && !isBusy && (
+            <div className="nodrag absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/35 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm backdrop-blur-sm">
+              <span className="truncate">{runtime?.message || data.output?.error || '生成失败'}</span>
+              {canMutateNode && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleRunGenerate();
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:text-accent cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                  <span>重试</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Parameter Console */}
+      <NodeToolbar
+        isVisible={bottomComposerPresence.mounted && !dragging}
+        position={Position.Bottom}
+        align="center"
+        offset={14}
+        style={{ zIndex: 1020 }}
+        className="lumen-node-hover-ui nodrag nopan nowheel"
+      >
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 text-fg shadow-lm-lg transition-[opacity,translate] ${
+            bottomComposerPresence.active
+              ? 'translate-y-0 opacity-100 duration-180'
+              : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
+          }`}
+        >
+          <div>
+            {videoMode === 'first_last' ? (
+              <div className="mb-2.5 flex items-center">
+                <div className="inline-flex items-center gap-1.5 rounded-[8px] border border-line bg-control/70 p-1">
+                  <KeyframeSlotPill
+                    slotLabel="首帧"
+                    frame={firstFrame}
+                    onPick={() => handleStartFramePick('first')}
+                    onClear={() => handleSetFrame('first', null)}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={handleSwapFrames}
+                    disabled={!firstFrame && !lastFrame}
+                    title="互换首帧与尾帧"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-fg-muted transition-colors hover:bg-panel hover:text-fg disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+
+                  <KeyframeSlotPill
+                    slotLabel="尾帧"
+                    frame={lastFrame}
+                    onPick={() => handleStartFramePick('last')}
+                    onClear={() => handleSetFrame('last', null)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <NodeUpstreamRefStrip
+                upstreamRefs={upstreamRefs}
+                allowVideoThumb
+                onAddRefClick={() => {
+                  setModelMenuOpen(false);
+                  setSettingsMenuOpen(false);
+                  startRefPickSession({
+                    targetNodeId: id,
+                    targetTitle: data.title || 'Video',
+                    allowedModalities: ALLOWED_VIDEO_REF_MODALITIES,
+                    initialSelectedIds: upstreamRefs
+                      .filter((u) => ALLOWED_VIDEO_REF_MODALITIES.includes(u.modality))
+                      .map((u) => u.nodeId),
+                  });
+                }}
+                addButtonTitle="在画布中多选文本/图片/视频/音频节点作为参考"
+                countLabel={upstreamRefs.length > 0 ? `参考 ${upstreamRefs.length} 项` : null}
+              />
+            )}
+
+            <div className="relative mb-2">
+              <textarea
+                ref={promptInputRef}
+                value={localPrompt}
+                onChange={handlePromptChange}
+                onClick={handlePromptClick}
+                onKeyUp={handlePromptKeyUp}
+                onFocus={() => setLocalEditingNodeId(id)}
+                onBlur={() => {
+                  if (useRuntimeStore.getState().localEditingNodeId === id) {
+                    setLocalEditingNodeId(null);
+                  }
+                  if (localPrompt !== (data.prompt ?? '')) {
+                    void updateNodeData(id, { prompt: localPrompt });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (handleMentionKeyDown(e)) return;
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleRunGenerate();
+                  }
+                }}
+                rows={3}
+                placeholder="输入运镜与动作描述，输入 @ 引用角色或节点"
+                className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
+              />
+
+              {atMatch && mentionCandidates.length > 0 && (
+                <div
+                  data-lumen-popover="at-ref"
+                  style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                  className="absolute bottom-full left-0 mb-1.5"
+                >
+                  <AtMentionMenu
+                    candidates={mentionCandidates}
+                    activeIndex={atActiveIdx}
+                    onHoverIndex={setAtActiveIdx}
+                    onSelect={insertMentionCandidate}
+                    onDismiss={() => setAtMatch(null)}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div data-lumen-popover="model" className="relative">
+                <Chip
+                  active={modelMenuOpen}
+                  onClick={() => {
+                    setModelMenuOpen((v) => !v);
+                    setSettingsMenuOpen(false);
+                  }}
+                >
+                  <VideoModelIcon accent={activeModelMeta.accent} />
+                  <span>{activeModelMeta.label}</span>
+                  <ChevronDown className="h-3 w-3 opacity-70" strokeWidth={1.75} />
+                </Chip>
+
+                {modelMenuOpen && (
+                  <div
+                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[276px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                  >
+                    {VIDEO_MODELS.map((m) => {
+                      const isSel = m.id === selectedModel;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => handleSelectModel(m.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                            isSel ? 'bg-control' : 'hover:bg-hover'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
+                              <VideoModelIcon accent={m.accent} />
+                              <span className="truncate">{m.label}</span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              {m.tags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="rounded-[5px] border border-line bg-panel px-1.5 py-0.5 text-[11px] text-fg-faint"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          {isSel && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div data-lumen-popover="settings" className="relative">
+                <Chip
+                  active={settingsMenuOpen}
+                  title="配置生成方式、比例、清晰度、时长与音频"
+                  onClick={() => {
+                    setSettingsMenuOpen((v) => !v);
+                    setModelMenuOpen(false);
+                  }}
+                >
+                  <span className="tabular-nums">
+                    {activeModeLabel} · {ratio} · {resolution} · {duration}s
+                  </span>
+                  {audioOn ? (
+                    <Volume2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
+                  )}
+                </Chip>
+
+                {settingsMenuOpen && (
+                  <div
+                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 max-h-[min(360px,calc(var(--lumen-stage-h,100vh)-180px))] w-[336px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 text-fg shadow-lm-lg"
+                  >
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
+                        <span>生成方式</span>
+                        <span
+                          title="多参考模式支持同时引用上游图片、视频、音频和文本（左侧接入视频节点即可编辑/延长）"
+                          className="inline-flex items-center gap-1 text-fg-faint"
+                        >
+                          <Info className="h-3 w-3" strokeWidth={1.75} />
+                          <span>多模态参考</span>
+                        </span>
+                      </div>
+                      <SegmentedControl
+                        size="sm"
+                        fullWidth
+                        value={videoMode}
+                        onChange={handleSelectMode}
+                        options={VIDEO_MODE_OPTIONS}
+                      />
+                    </div>
+
+                    <div>
+                      <div className="mb-1.5 text-[11px] font-medium text-fg-muted">画面比例</div>
+                      <div className="grid grid-cols-6 gap-1">
+                        {VIDEO_RATIO_SPECS.map((sp) => {
+                          const isAct = ratio === sp.ratio;
+                          return (
+                            <button
+                              key={sp.ratio}
+                              type="button"
+                              onClick={() => handleSelectRatio(sp.ratio)}
+                              className={`flex flex-col items-center justify-center gap-1 rounded-[8px] border py-1.5 transition-colors cursor-pointer ${
+                                isAct
+                                  ? 'border-accent/40 bg-accent-soft text-accent'
+                                  : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                              }`}
+                            >
+                              <MiniRatioFrame iconW={sp.iconW} iconH={sp.iconH} active={isAct} />
+                              <span className="text-[11px] font-medium tabular-nums">
+                                {sp.ratio}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1.5 text-[11px] font-medium text-fg-muted">清晰度</div>
+                      <SegmentedControl
+                        size="sm"
+                        fullWidth
+                        value={resolution}
+                        onChange={handleSelectResolution}
+                        options={VIDEO_RESOLUTION_OPTIONS}
+                      />
+                    </div>
+
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
+                        <span>生成时长</span>
+                        <span className="tabular-nums text-fg">{duration}s</span>
+                      </div>
+                      <div className="grid grid-cols-9 gap-0.5 rounded-[8px] border border-line bg-control p-0.5">
+                        {VIDEO_DURATIONS.map((sec) => {
+                          const isAct = duration === sec;
+                          return (
+                            <button
+                              key={sec}
+                              type="button"
+                              onClick={() => handleSelectDuration(sec)}
+                              className={`h-6 rounded-[6px] text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                                isAct
+                                  ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
+                                  : 'text-fg-muted hover:text-fg'
+                              }`}
+                            >
+                              {sec}s
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">
+                      <div className="min-w-0">
+                        <div className="text-[12px] font-medium text-fg">同步生成音频</div>
+                        <div className="text-[11px] text-fg-faint">
+                          自动匹配画面的环境音效与对白
+                        </div>
+                      </div>
+                      <Switch
+                        size="sm"
+                        checked={audioOn}
+                        onChange={handleSelectAudio}
+                        ariaLabel="同步生成音频"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <NodeComposerVoiceSendControls
+              dictating={dictating}
+              onToggleDictation={toggleDictation}
+              isBusy={isBusy}
+              hasPrompt={Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
+              sendTitle="生成视频 (Enter)"
+              onSend={() => void handleRunGenerate()}
+              polishing={polishing}
+              onPolish={() => void handlePolishPrompt()}
+              canUndoPolish={prePolishPrompt !== null && localPrompt !== prePolishPrompt}
+              onUndoPolish={handleUndoPolish}
+            />
+          </div>
+        </div>
+      </NodeToolbar>
+
+      {ctxMenuPortal}
+    </div>
+  );
+}
+
+export const VideoMediaNode = memo(VideoMediaNodeComponent);

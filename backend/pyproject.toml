@@ -1,0 +1,58 @@
+[project]
+name = "lumen-backend"
+version = "0.1.0"
+description = "Lumen AI-Native Intelligent Canvas Backend (FastAPI + PydanticAI + ARQ)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "granian>=2.0.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "pydantic-ai>=2.0.0,<3.0.0",
+    "openai>=1.60.0",
+    "httpx>=0.28.0",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30.0",
+    "alembic>=1.14.0",
+    "redis>=5.2.0",
+    "arq>=0.26.0",
+    "python-multipart>=0.0.20",
+    "arkruntime>=0.22.0",
+    "aiosqlite>=0.22.1",
+    "pyjwt>=2.15.1",
+    "email-validator>=2.4.0",
+    "cryptography>=43.0.0",
+    "websockets>=14.0",
+    "pillow>=11.0.0",
+    "imageio-ffmpeg>=0.8.2",
+]
+
+[project.optional-dependencies]
+volcengine = [
+    "tos>=2.8.0",
+]
+s3 = [
+    "aioboto3>=13.0.0",
+]
+oss = [
+    "oss2>=2.19.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

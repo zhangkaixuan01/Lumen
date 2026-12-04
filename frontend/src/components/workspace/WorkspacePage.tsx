@@ -1,0 +1,2880 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ArrowUpRight,
+  Brain,
+  Check,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  Image as ImageIcon,
+  KeyRound,
+  LayoutGrid,
+  Link2,
+  List,
+  Lock,
+  MoreVertical,
+  PanelLeft,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  User,
+  Users,
+  X,
+} from 'lucide-react';
+import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
+import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
+import { TeamMembersModal } from '@/components/common/TeamMembersModal';
+import { TopNavBar } from '@/components/common/TopNavBar';
+import {
+  Avatar,
+  Badge,
+  Button,
+  Checkbox,
+  Dialog,
+  EmptyState,
+  IconButton,
+  Input,
+  Skeleton,
+} from '@/components/ui';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import {
+  batchCanvasesApi,
+  createFolderApi,
+  deleteCanvasApi,
+  deleteFolderApi,
+  enableCanvasShareApi,
+  fetchCanvases,
+  fetchFolderDetailApi,
+  fetchFolders,
+  renameFolderApi,
+  updateCanvasApi,
+  uploadAssetFile,
+} from '@/lib/api';
+import { formatRelativeTime, getCanvasCoverGradient, parseUtcMs } from '@/lib/formatTime';
+import { useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import { useTeamStore } from '@/store/useTeamStore';
+import type { CanvasSummary, FolderItem } from '@/types/canvas';
+
+type FilterKind = 'all' | 'folders' | 'canvases';
+type ViewMode = 'grid' | 'list';
+type SortKey = 'updated_desc' | 'created_desc' | 'created_asc';
+
+interface RenameModalState {
+  kind: 'folder' | 'canvas';
+  id: string;
+  initialName: string;
+}
+
+interface MoveFolderModalState {
+  canvasIds: string[];
+}
+
+type OpenMenuTarget =
+  | { kind: 'folder'; folder: FolderItem }
+  | { kind: 'canvas'; canvas: CanvasSummary };
+
+interface OpenMenuState {
+  key: string;
+  right: number;
+  top?: number;
+  bottom?: number;
+  openUpward?: boolean;
+  target: OpenMenuTarget;
+}
+
+interface DragOverTarget {
+  kind: 'folder' | 'canvas' | 'rail_folder' | 'rail_root';
+  id: string;
+}
+
+export function WorkspacePage() {
+  const workspaceSpace = useCanvasStore((s) => s.workspaceSpace);
+  const workspaceFolder = useCanvasStore((s) => s.workspaceFolder);
+  const folderMemoriesById = useCanvasStore((s) => s.folderMemoriesById);
+  const loadFolderMemories = useCanvasStore((s) => s.loadFolderMemories);
+  const syncRenamedFolder = useCanvasStore((s) => s.syncRenamedFolder);
+  const cleanupDeletedFolder = useCanvasStore((s) => s.cleanupDeletedFolder);
+  const setWorkspaceSpace = useCanvasStore((s) => s.setWorkspaceSpace);
+  const setWorkspaceFolder = useCanvasStore((s) => s.setWorkspaceFolder);
+  const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
+  const createAndOpenCanvas = useCanvasStore((s) => s.createAndOpenCanvas);
+
+  const token = useAuthStore((s) => s.token);
+  const currentUser = useAuthStore((s) => s.user);
+  const isAuthenticated = Boolean(token && currentUser);
+  const activeTeamId = useTeamStore((s) => s.activeTeamId);
+  const teams = useTeamStore((s) => s.teams);
+  const loadTeams = useTeamStore((s) => s.loadTeams);
+  const setActiveTeamId = useTeamStore((s) => s.setActiveTeamId);
+
+  const composerBanner = useRuntimeStore((s) => s.composerBanner);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
+
+  const { locale, t } = useI18n();
+
+  const activeTeam =
+    teams.find((tm) => tm.id === activeTeamId) ??
+    teams.find((tm) => tm.is_default) ??
+    teams[0] ??
+    null;
+  const effectiveTeamId = activeTeam?.id || activeTeamId || null;
+  const activeTeamName = activeTeam?.name ?? t.workspace.team;
+  const isActiveTeamOwner = Boolean(
+    activeTeam &&
+      (activeTeam.role === 'owner' ||
+        (currentUser?.id && activeTeam.owner_id === currentUser.id)),
+  );
+  const activeTeamMemberCount = Math.max(1, activeTeam?.member_count ?? 1);
+
+  const [folders, setFolders] = useState<FolderItem[]>([]);
+  const [canvases, setCanvases] = useState<CanvasSummary[]>([]);
+  const [activeFolderDetail, setActiveFolderDetail] = useState<FolderItem | null>(null);
+  const [teamModalMode, setTeamModalMode] = useState<'manage' | 'join' | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [mobileRailOpen, setMobileRailOpen] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [filterKind, setFilterKind] = useState<FilterKind>('all');
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [sortBy, setSortBy] = useState<SortKey>('updated_desc');
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>('grid');
+
+  // Drag-and-drop state
+  const [draggedCanvasId, setDraggedCanvasId] = useState<string | null>(null);
+  const [dragOverTarget, setDragOverTarget] = useState<DragOverTarget | null>(null);
+
+  // Shared context menu portal state
+  const [openMenu, setOpenMenu] = useState<OpenMenuState | null>(null);
+
+  // Multi-select mode
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedCanvasIds, setSelectedCanvasIds] = useState<Set<string>>(new Set());
+
+  // Modals & Cover upload
+  const [renameModal, setRenameModal] = useState<RenameModalState | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renamingSubmitting, setRenamingSubmitting] = useState(false);
+  const [moveModal, setMoveModal] = useState<MoveFolderModalState | null>(null);
+  const [allSpaceFolders, setAllSpaceFolders] = useState<FolderItem[]>([]);
+  const [newFolderInlineName, setNewFolderInlineName] = useState('');
+  const [movingSubmitting, setMovingSubmitting] = useState(false);
+  const [creatingInlineFolder, setCreatingInlineFolder] = useState(false);
+  const [coverTargetCanvasId, setCoverTargetCanvasId] = useState<string | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<
+    | { kind: 'folder'; id: string; name: string; count: number }
+    | { kind: 'canvas'; id: string; name: string }
+    | { kind: 'batch_canvases'; canvasIds: string[]; count: number }
+    | { kind: 'move_space'; canvasIds: string[]; name?: string }
+    | null
+  >(null);
+
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
+  const creatingFolderRef = useRef(false);
+  const creatingProjectRef = useRef(false);
+
+  const showToast = useCallback(
+    (msg: string, kind: 'info' | 'success' | 'warning' = 'info') => {
+      useRuntimeStore.getState().showToast(msg, kind);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    if (useTeamStore.getState().teams.length === 0) {
+      void loadTeams().catch(() => {});
+    }
+  }, [isAuthenticated, loadTeams]);
+
+  const loadWorkspaceData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    let redirectingToRoot = false;
+    setLoading(true);
+    try {
+      const teamParam = workspaceSpace === 'team' ? effectiveTeamId : null;
+      if (workspaceFolder) {
+        const [folderDetail, initialFolderCanvases, spaceFolders] = await Promise.all([
+          fetchFolderDetailApi(workspaceFolder.id).catch(() => null),
+          fetchCanvases({
+            spaceType: workspaceSpace,
+            teamId: teamParam,
+            folderId: workspaceFolder.id,
+          }).catch(() => [] as CanvasSummary[]),
+          fetchFolders(workspaceSpace, teamParam).catch(() => [] as FolderItem[]),
+        ]);
+        if (seq !== loadSeqRef.current) return;
+        if (folderDetail === null) {
+          redirectingToRoot = true;
+          setActiveFolderDetail(null);
+          setFolders([]);
+          setCanvases([]);
+          if (workspaceSpace === 'team') {
+            void useTeamStore.getState().loadTeams().catch(() => {});
+          }
+          setWorkspaceFolder(null);
+          return;
+        }
+        let resolvedCanvases = initialFolderCanvases;
+        let resolvedFolders = spaceFolders;
+        if (
+          folderDetail.space_type === 'team' &&
+          folderDetail.team_id &&
+          folderDetail.team_id !== effectiveTeamId
+        ) {
+          useTeamStore.getState().setActiveTeamId(folderDetail.team_id);
+          const [teamCanvases, teamFolders] = await Promise.all([
+            fetchCanvases({
+              spaceType: 'team',
+              teamId: folderDetail.team_id,
+              folderId: folderDetail.id,
+            }).catch(() => initialFolderCanvases),
+            fetchFolders('team', folderDetail.team_id).catch(() => spaceFolders),
+          ]);
+          if (seq !== loadSeqRef.current) return;
+          resolvedCanvases = teamCanvases;
+          resolvedFolders = teamFolders;
+        }
+        setFolders(resolvedFolders);
+        setCanvases(resolvedCanvases);
+        setActiveFolderDetail(folderDetail);
+        useCanvasStore.setState({
+          activeFolderId: folderDetail.id,
+          activeFolderName: folderDetail.name,
+          activeFolderCanEdit: folderDetail.can_edit !== false,
+          activeFolderAccessRole:
+            folderDetail.access_role ?? (folderDetail.can_edit === false ? 'viewer' : 'owner'),
+          activeFolderPendingRequestId: folderDetail.pending_request_id ?? null,
+        });
+      } else {
+        const [fldList, cvsList] = await Promise.all([
+          fetchFolders(workspaceSpace, teamParam),
+          fetchCanvases({ spaceType: workspaceSpace, teamId: teamParam, rootOnly: true }),
+        ]);
+        if (seq !== loadSeqRef.current) return;
+        setActiveFolderDetail(null);
+        setFolders(fldList);
+        setCanvases(cvsList);
+      }
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      if (workspaceSpace === 'team') {
+        void useTeamStore.getState().loadTeams().catch(() => {});
+        if (workspaceFolder) {
+          redirectingToRoot = true;
+          setWorkspaceFolder(null);
+        }
+      } else if (workspaceFolder) {
+        redirectingToRoot = true;
+        setWorkspaceFolder(null);
+      }
+      showToast(err instanceof Error ? err.message : t.workspace.toastLoadFailed, 'warning');
+    } finally {
+      if (seq === loadSeqRef.current && !redirectingToRoot) {
+        setLoading(false);
+      }
+    }
+  }, [
+    workspaceSpace,
+    effectiveTeamId,
+    workspaceFolder,
+    setWorkspaceFolder,
+    showToast,
+    t.workspace.toastLoadFailed,
+  ]);
+
+  useEffect(() => {
+    setSelectionMode(false);
+    setSelectedCanvasIds(new Set());
+    setOpenMenu(null);
+    void loadWorkspaceData();
+  }, [loadWorkspaceData]);
+
+  useEffect(() => {
+    const onPermUpdated = () => {
+      void loadWorkspaceData();
+      void loadTeams();
+    };
+    window.addEventListener('lumen:permissions-updated', onPermUpdated);
+    return () => {
+      window.removeEventListener('lumen:permissions-updated', onPermUpdated);
+    };
+  }, [loadTeams, loadWorkspaceData]);
+
+  useEffect(() => {
+    const fid = workspaceFolder?.id;
+    if (!fid) return;
+    if (!(fid in useCanvasStore.getState().folderMemoriesById)) {
+      void loadFolderMemories(fid).catch(() => {});
+    }
+  }, [workspaceFolder?.id, loadFolderMemories]);
+
+  // Escape layer for batch selection mode
+  useEscapeLayer(
+    selectionMode,
+    () => {
+      setSelectionMode(false);
+      setSelectedCanvasIds(new Set());
+      return true;
+    },
+    LAYERS.CANVAS_FLOATING,
+  );
+
+  // Escape layer for mobile rail drawer
+  useEscapeLayer(
+    mobileRailOpen,
+    () => {
+      setMobileRailOpen(false);
+      return true;
+    },
+    LAYERS.DOCK_DRAWER,
+  );
+
+  // Escape layer & outside-click listener for menus and dropdowns
+  const hasAnyPopover = Boolean(openMenu || filterMenuOpen || sortMenuOpen);
+  useEscapeLayer(
+    hasAnyPopover,
+    () => {
+      setOpenMenu(null);
+      setFilterMenuOpen(false);
+      setSortMenuOpen(false);
+      return true;
+    },
+    LAYERS.CONTEXT_PORTAL,
+  );
+
+  // Escape in focused search input clears search query before exiting selection mode
+  useEscapeLayer(
+    Boolean(searchQuery) && searchFocused,
+    () => {
+      setSearchQuery('');
+      return true;
+    },
+    LAYERS.CONTEXT_PORTAL + 1,
+  );
+
+  useEffect(() => {
+    if (!hasAnyPopover) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[data-popover-root]')) {
+        setOpenMenu(null);
+        setFilterMenuOpen(false);
+        setSortMenuOpen(false);
+      }
+    };
+    const onResize = () => {
+      setOpenMenu(null);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [hasAnyPopover]);
+
+  /* --- Ownership & Permission Helpers --- */
+
+  const isItemOwned = useCallback(
+    (item: { access_role?: string; owner_id?: string | null }) => {
+      if (item.access_role) return item.access_role === 'owner';
+      if (workspaceSpace === 'personal') return true;
+      return !item.owner_id || item.owner_id === currentUser?.id;
+    },
+    [currentUser?.id, workspaceSpace],
+  );
+
+  const activeFolderCanEdit = workspaceFolder
+    ? activeFolderDetail?.can_edit !== false
+    : true;
+  const activeFolderPendingReqId = workspaceFolder
+    ? (activeFolderDetail?.pending_request_id ?? null)
+    : null;
+  const activeFolderOwnerName = workspaceFolder
+    ? (activeFolderDetail?.owner_name ?? '')
+    : '';
+
+  /* --- Handlers --- */
+
+  const handleCreateProject = async () => {
+    if (creatingProjectRef.current) return;
+    creatingProjectRef.current = true;
+    try {
+      if (workspaceSpace === 'team' && effectiveTeamId && activeTeamId !== effectiveTeamId) {
+        setActiveTeamId(effectiveTeamId);
+      }
+      await createAndOpenCanvas({
+        title: t.workspace.untitledCanvas,
+        spaceType: workspaceSpace,
+        folderId: workspaceFolder?.id ?? null,
+        folderName: workspaceFolder?.name ?? null,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastCreateFailed, 'warning');
+    } finally {
+      creatingProjectRef.current = false;
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    if (creatingFolderRef.current) return;
+    creatingFolderRef.current = true;
+    try {
+      const baseName = t.workspace.untitledFolder;
+      const existingNames = new Set(folders.map((f) => f.name));
+      let nextName = baseName;
+      if (existingNames.has(baseName)) {
+        let idx = 2;
+        while (existingNames.has(`${baseName} ${idx}`)) {
+          idx += 1;
+        }
+        nextName = `${baseName} ${idx}`;
+      }
+      const created = await createFolderApi(
+        nextName,
+        workspaceSpace,
+        workspaceSpace === 'team' ? effectiveTeamId : null,
+      );
+      if (workspaceFolder) {
+        setActiveFolderDetail(created);
+        setWorkspaceFolder({ id: created.id, name: created.name });
+      } else {
+        await loadWorkspaceData();
+      }
+      showToast(t.workspace.toastFolderCreated, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : t.workspace.toastFolderCreateFailed,
+        'warning',
+      );
+    } finally {
+      creatingFolderRef.current = false;
+    }
+  };
+
+  const handleOpenRenameModal = (kind: 'folder' | 'canvas', id: string, currentName: string) => {
+    setOpenMenu(null);
+    setRenameModal({ kind, id, initialName: currentName });
+    setRenameValue(currentName);
+  };
+
+  const handleConfirmRename = async () => {
+    const cleanName = renameValue.trim();
+    if (!renameModal || !cleanName || renamingSubmitting) return;
+    setRenamingSubmitting(true);
+    try {
+      if (renameModal.kind === 'folder') {
+        await renameFolderApi(renameModal.id, cleanName);
+        syncRenamedFolder(renameModal.id, cleanName);
+      } else {
+        await updateCanvasApi(renameModal.id, { title: cleanName });
+      }
+      setRenameModal(null);
+      await loadWorkspaceData();
+      showToast(t.workspace.toastRenameSuccess, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastRenameFailed, 'warning');
+    } finally {
+      setRenamingSubmitting(false);
+    }
+  };
+
+  const handleDeleteFolder = async (folderId: string) => {
+    setOpenMenu(null);
+    try {
+      await deleteFolderApi(folderId);
+      cleanupDeletedFolder(folderId);
+      await loadWorkspaceData();
+      showToast(t.workspace.toastFolderDeleted, 'info');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : t.workspace.toastFolderDeleteFailed,
+        'warning',
+      );
+    }
+  };
+
+  const handleDeleteCanvas = async (canvasId: string) => {
+    setOpenMenu(null);
+    try {
+      await deleteCanvasApi(canvasId);
+      await loadWorkspaceData();
+      showToast(t.workspace.toastCanvasDeleted, 'info');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : t.workspace.toastCanvasDeleteFailed,
+        'warning',
+      );
+    }
+  };
+
+  const handleTriggerCoverUpload = (canvasId: string) => {
+    setOpenMenu(null);
+    setCoverTargetCanvasId(canvasId);
+    coverInputRef.current?.click();
+  };
+
+  const handleCoverFileSelected = async (file: File | undefined) => {
+    if (!file || !coverTargetCanvasId) return;
+    try {
+      const uploaded = await uploadAssetFile(file);
+      await updateCanvasApi(coverTargetCanvasId, { cover_url: uploaded.url });
+      setCoverTargetCanvasId(null);
+      await loadWorkspaceData();
+      showToast(t.workspace.toastCoverUpdated, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastCoverFailed, 'warning');
+    }
+  };
+
+  const handleEnterSelectWithCanvas = (canvasId: string) => {
+    setOpenMenu(null);
+    setSelectionMode(true);
+    setSelectedCanvasIds(new Set([canvasId]));
+  };
+
+  const toggleCanvasSelection = (canvasId: string) => {
+    setSelectedCanvasIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(canvasId)) {
+        next.delete(canvasId);
+      } else {
+        next.add(canvasId);
+      }
+      return next;
+    });
+  };
+
+  const handleOpenMoveToFolderModal = async (canvasIds: string[]) => {
+    setOpenMenu(null);
+    if (canvasIds.length === 0) return;
+    try {
+      const list = await fetchFolders(
+        workspaceSpace,
+        workspaceSpace === 'team' ? effectiveTeamId : null,
+      );
+      setAllSpaceFolders(list);
+      setNewFolderInlineName('');
+      setMoveModal({ canvasIds });
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : t.workspace.toastFoldersLoadFailed,
+        'warning',
+      );
+    }
+  };
+
+  const handleConfirmMoveToFolder = async (targetFolderId: string | null) => {
+    if (!moveModal || movingSubmitting) return;
+    setMovingSubmitting(true);
+    try {
+      await batchCanvasesApi({
+        canvas_ids: moveModal.canvasIds,
+        action: 'move_to_folder',
+        target_folder_id: targetFolderId,
+      });
+      setMoveModal(null);
+      setSelectionMode(false);
+      setSelectedCanvasIds(new Set());
+      await loadWorkspaceData();
+      showToast(
+        targetFolderId ? t.workspace.toastMovedToFolder : t.workspace.toastMovedToRoot,
+        'success',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
+    } finally {
+      setMovingSubmitting(false);
+    }
+  };
+
+  const handleCreateFolderInsideMoveModal = async () => {
+    const name = newFolderInlineName.trim();
+    if (!name || creatingInlineFolder || movingSubmitting) return;
+    setCreatingInlineFolder(true);
+    try {
+      const created = await createFolderApi(
+        name,
+        workspaceSpace,
+        workspaceSpace === 'team' ? effectiveTeamId : null,
+      );
+      setAllSpaceFolders((prev) => [created, ...prev]);
+      setFolders((prev) => [created, ...prev]);
+      setNewFolderInlineName('');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : t.workspace.toastFolderCreateFailed,
+        'warning',
+      );
+    } finally {
+      setCreatingInlineFolder(false);
+    }
+  };
+
+  const handleShareCanvas = async (canvas: CanvasSummary) => {
+    setOpenMenu(null);
+    const canvasOwned = isItemOwned(canvas);
+    if (!canvasOwned && !canvas.settings?.shared_public) {
+      showToast(t.workspace.toastShareOwnerOnly, 'warning');
+      return;
+    }
+    if (canvasOwned) {
+      try {
+        await enableCanvasShareApi(canvas.id);
+        setCanvases((prev) =>
+          prev.map((c) =>
+            c.id === canvas.id
+              ? { ...c, settings: { ...c.settings, shared_public: true } }
+              : c,
+          ),
+        );
+        if (useCanvasStore.getState().activeCanvasId === canvas.id) {
+          useCanvasStore.setState((s) => ({
+            canvasSettings: { ...s.canvasSettings, shared_public: true },
+          }));
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : t.workspace.toastShareEnableFailed,
+          'warning',
+        );
+        return;
+      }
+    }
+    const shareUrl = `${window.location.origin}${window.location.pathname}#share/${canvas.id}`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      showToast(t.workspace.toastLinkCopied, 'success');
+    } catch {
+      showToast(`${t.workspace.shareLink}: ${shareUrl}`, 'info');
+    }
+  };
+
+  const handleOpenFolderRequestModal = (folder: {
+    id: string;
+    name: string;
+    owner_name?: string;
+  }) => {
+    setOpenMenu(null);
+    openRequestEditModal({
+      resourceType: 'folder',
+      resourceId: folder.id,
+      resourceTitle: folder.name,
+      ownerName: folder.owner_name,
+      onSuccess: ({ requestId, alreadyCanEdit }) => {
+        setFolders((prev) =>
+          prev.map((f) =>
+            f.id === folder.id
+              ? {
+                  ...f,
+                  can_edit: alreadyCanEdit ? true : f.can_edit,
+                  pending_request_id: alreadyCanEdit ? null : requestId,
+                }
+              : f,
+          ),
+        );
+        if (workspaceFolder?.id === folder.id) {
+          setActiveFolderDetail((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  can_edit: alreadyCanEdit ? true : prev.can_edit,
+                  pending_request_id: alreadyCanEdit ? null : requestId,
+                }
+              : prev,
+          );
+        }
+        if (alreadyCanEdit) {
+          void loadWorkspaceData();
+        }
+      },
+    });
+  };
+
+  const handleOpenCanvasRequestModal = (canvas: CanvasSummary) => {
+    setOpenMenu(null);
+    openRequestEditModal({
+      resourceType: 'canvas',
+      resourceId: canvas.id,
+      resourceTitle: canvas.title,
+      folderId: canvas.folder_id ?? workspaceFolder?.id ?? null,
+      folderName: workspaceFolder?.name ?? null,
+      ownerName: canvas.owner_name || activeFolderOwnerName,
+      onSuccess: ({ requestId, scope, alreadyCanEdit }) => {
+        if (scope === 'folder' && (canvas.folder_id || workspaceFolder?.id)) {
+          const fid = canvas.folder_id ?? workspaceFolder?.id;
+          setFolders((prev) =>
+            prev.map((f) =>
+              f.id === fid
+                ? {
+                    ...f,
+                    can_edit: alreadyCanEdit ? true : f.can_edit,
+                    pending_request_id: alreadyCanEdit ? null : requestId,
+                  }
+                : f,
+            ),
+          );
+          if (workspaceFolder?.id === fid) {
+            setActiveFolderDetail((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    can_edit: alreadyCanEdit ? true : prev.can_edit,
+                    pending_request_id: alreadyCanEdit ? null : requestId,
+                  }
+                : prev,
+            );
+          }
+        } else {
+          setCanvases((prev) =>
+            prev.map((c) =>
+              c.id === canvas.id
+                ? {
+                    ...c,
+                    can_edit: alreadyCanEdit ? true : c.can_edit,
+                    pending_request_id: alreadyCanEdit ? null : requestId,
+                  }
+                : c,
+            ),
+          );
+        }
+        if (alreadyCanEdit) {
+          void loadWorkspaceData();
+        }
+      },
+    });
+  };
+
+  /* --- Drag-and-Drop Handlers (Canvas -> Folder, Root Canvas -> Canvas Merge, Canvas -> Root) --- */
+
+  const handleDropCanvasOnFolder = async (targetFolderId: string) => {
+    setDragOverTarget(null);
+    if (!draggedCanvasId || workspaceFolder?.id === targetFolderId) return;
+    const targetFolder = folders.find((f) => f.id === targetFolderId);
+    if (targetFolder && targetFolder.can_edit === false) {
+      setDraggedCanvasId(null);
+      showToast(t.workspace.toastTargetProjectReadOnly, 'warning');
+      return;
+    }
+    const cid = draggedCanvasId;
+    setDraggedCanvasId(null);
+    try {
+      await batchCanvasesApi({
+        canvas_ids: [cid],
+        action: 'move_to_folder',
+        target_folder_id: targetFolderId,
+      });
+      await loadWorkspaceData();
+      showToast(t.workspace.toastMovedToFolder, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
+    }
+  };
+
+  const handleDropCanvasOnRoot = async () => {
+    setDragOverTarget(null);
+    if (!draggedCanvasId || !workspaceFolder) return;
+    const cid = draggedCanvasId;
+    setDraggedCanvasId(null);
+    try {
+      await batchCanvasesApi({
+        canvas_ids: [cid],
+        action: 'move_to_folder',
+        target_folder_id: null,
+      });
+      await loadWorkspaceData();
+      showToast(t.workspace.toastMovedToRoot, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
+    }
+  };
+
+  const handleDropCanvasOnCanvas = async (targetCanvasId: string) => {
+    setDragOverTarget(null);
+    if (!draggedCanvasId || draggedCanvasId === targetCanvasId || workspaceFolder) return;
+    const targetCanvas = canvases.find((c) => c.id === targetCanvasId);
+    if (!targetCanvas || !isItemOwned(targetCanvas)) {
+      setDraggedCanvasId(null);
+      return;
+    }
+    const srcId = draggedCanvasId;
+    setDraggedCanvasId(null);
+    try {
+      const baseName = t.workspace.untitledFolder;
+      const existingNames = new Set(folders.map((f) => f.name));
+      let nextName = baseName;
+      if (existingNames.has(baseName)) {
+        let idx = 2;
+        while (existingNames.has(`${baseName} ${idx}`)) {
+          idx += 1;
+        }
+        nextName = `${baseName} ${idx}`;
+      }
+      const folder = await createFolderApi(
+        nextName,
+        workspaceSpace,
+        workspaceSpace === 'team' ? effectiveTeamId : null,
+      );
+      await batchCanvasesApi({
+        canvas_ids: [srcId, targetCanvasId],
+        action: 'move_to_folder',
+        target_folder_id: folder.id,
+      });
+      await loadWorkspaceData();
+      showToast(t.workspace.toastMergedIntoProject, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
+    }
+  };
+
+  const handleMoveToOtherSpace = async (canvasIds: string[]) => {
+    setOpenMenu(null);
+    if (canvasIds.length === 0) return;
+    const targetSpace = workspaceSpace === 'personal' ? 'team' : 'personal';
+    if (targetSpace === 'team' && !effectiveTeamId) return;
+    try {
+      await batchCanvasesApi({
+        canvas_ids: canvasIds,
+        action: 'move_to_space',
+        target_space_type: targetSpace,
+        target_team_id: targetSpace === 'team' ? effectiveTeamId : null,
+      });
+      setSelectionMode(false);
+      setSelectedCanvasIds(new Set());
+      await loadWorkspaceData();
+      showToast(
+        targetSpace === 'team'
+          ? t.workspace.toastMovedToTeam
+          : t.workspace.toastMovedToPersonal,
+        'success',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
+    }
+  };
+
+  const handleBatchDelete = async (targetIds: string[]) => {
+    if (targetIds.length === 0) return;
+    try {
+      await batchCanvasesApi({ canvas_ids: targetIds, action: 'delete' });
+      setSelectionMode(false);
+      setSelectedCanvasIds(new Set());
+      await loadWorkspaceData();
+      showToast(t.workspace.toastBatchDeleted(targetIds.length), 'info');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : t.workspace.toastBatchDeleteFailed,
+        'warning',
+      );
+    }
+  };
+
+  const handleToggleItemMenu = (
+    key: string,
+    btnEl: HTMLButtonElement,
+    target: OpenMenuTarget,
+  ) => {
+    setFilterMenuOpen(false);
+    setSortMenuOpen(false);
+    if (openMenu?.key === key) {
+      setOpenMenu(null);
+      return;
+    }
+    const rect = btnEl.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const estHeight = target.kind === 'folder' ? 160 : 320;
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openUpward = spaceBelow < estHeight && spaceAbove > spaceBelow;
+    const clampedTop = Math.max(
+      12,
+      Math.min(Math.round(rect.bottom + 6), Math.max(12, vh - estHeight - 12)),
+    );
+    const clampedBottom = Math.max(12, Math.round(vh - rect.top + 6));
+    const clampedRight = Math.min(
+      Math.max(12, window.innerWidth - 204),
+      Math.max(12, Math.round(window.innerWidth - rect.right)),
+    );
+    setOpenMenu({
+      key,
+      right: clampedRight,
+      top: openUpward ? undefined : clampedTop,
+      bottom: openUpward ? clampedBottom : undefined,
+      openUpward,
+      target,
+    });
+  };
+
+  /* --- Filtered & Sorted Lists --- */
+
+  const q = searchQuery.trim().toLowerCase();
+  const visibleFolders =
+    workspaceFolder || filterKind === 'canvases'
+      ? []
+      : folders.filter((f) => !q || f.name.toLowerCase().includes(q));
+  const visibleCanvases =
+    filterKind === 'folders'
+      ? []
+      : [...canvases]
+          .filter((c) => !q || c.title.toLowerCase().includes(q))
+          .sort((a, b) => {
+            if (sortBy === 'created_asc') {
+              return parseUtcMs(a.created_at) - parseUtcMs(b.created_at);
+            }
+            if (sortBy === 'created_desc') {
+              return parseUtcMs(b.created_at) - parseUtcMs(a.created_at);
+            }
+            return parseUtcMs(b.updated_at) - parseUtcMs(a.updated_at);
+          });
+
+  const ownedVisibleCanvases = visibleCanvases.filter((c) => isItemOwned(c));
+  const scopedSelectedIds = ownedVisibleCanvases
+    .filter((c) => selectedCanvasIds.has(c.id))
+    .map((c) => c.id);
+  const canMoveToOtherSpace = workspaceSpace === 'team' || Boolean(effectiveTeamId);
+  const allOwnedSelected =
+    ownedVisibleCanvases.length > 0 &&
+    ownedVisibleCanvases.every((c) => selectedCanvasIds.has(c.id));
+
+  // Prune hidden/unowned selections when filter, search, or canvas list changes
+  useEffect(() => {
+    if (!selectionMode) return;
+    const allowedSet = new Set(
+      (filterKind === 'folders'
+        ? []
+        : canvases.filter((c) => (!q || c.title.toLowerCase().includes(q)) && isItemOwned(c))
+      ).map((c) => c.id),
+    );
+    setSelectedCanvasIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (!allowedSet.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (allowedSet.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [selectionMode, filterKind, q, canvases, isItemOwned]);
+
+  const handleToggleSelectAll = () => {
+    setSelectedCanvasIds((prev) => {
+      const next = new Set(prev);
+      if (allOwnedSelected) {
+        for (const c of ownedVisibleCanvases) {
+          next.delete(c.id);
+        }
+      } else {
+        for (const c of ownedVisibleCanvases) {
+          next.add(c.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const hasActiveSearchOrFilter = Boolean(q) || (!workspaceFolder && filterKind !== 'all');
+
+  const filterLabelMap: Record<FilterKind, string> = {
+    all: t.workspace.filterAll,
+    folders: t.workspace.filterFolders,
+    canvases: t.workspace.filterCanvases,
+  };
+
+  const sortLabelMap: Record<SortKey, string> = {
+    updated_desc: t.workspace.sortRecentUpdated,
+    created_desc: t.workspace.sortNewestCreated,
+    created_asc: t.workspace.sortOldestCreated,
+  };
+
+  const moveSpaceLabel =
+    workspaceSpace === 'personal' ? t.workspace.moveToTeam : t.workspace.moveToPersonal;
+
+  const joinTeamLabel = t.workspace.joinTeam;
+  const manageMembersLabel = t.workspace.manageMembers;
+  const mergeDropHint = t.workspace.mergeDropHint;
+
+  /* --- Shared Left Workspace Rail Content --- */
+
+  const renderWorkspaceRailContent = () => (
+    <>
+      {/* Section 1: Spaces & Teams */}
+      <div className="shrink-0 p-2.5">
+        <div className="mb-1 px-2 text-[11px] font-medium text-fg-faint">
+          {t.workspace.spacesHeader}
+        </div>
+
+        {/* Personal Space */}
+        <button
+          type="button"
+          onClick={() => {
+            setWorkspaceSpace('personal');
+            setWorkspaceFolder(null);
+            setMobileRailOpen(false);
+          }}
+          className={`flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-[13px] font-medium transition-colors cursor-pointer ${
+            workspaceSpace === 'personal'
+              ? 'bg-control text-fg'
+              : 'text-fg-muted hover:bg-hover hover:text-fg'
+          }`}
+        >
+          <User
+            className={`h-4 w-4 shrink-0 ${
+              workspaceSpace === 'personal' ? 'text-accent' : 'text-fg-faint'
+            }`}
+          />
+          <span className="truncate">{t.workspace.personal}</span>
+        </button>
+
+        {/* Team Spaces */}
+        <div className="mt-3">
+          <div className="mb-1 flex items-center justify-between px-2">
+            <span className="text-[11px] font-medium text-fg-faint">{t.workspace.team}</span>
+          </div>
+
+          <div className="max-h-36 space-y-0.5 overflow-y-auto">
+            {teams.map((tm) => {
+              const selected = workspaceSpace === 'team' && activeTeam?.id === tm.id;
+              return (
+                <button
+                  key={tm.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTeamId(tm.id);
+                    setWorkspaceSpace('team');
+                    setWorkspaceFolder(null);
+                    setMobileRailOpen(false);
+                  }}
+                  className={`flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-control text-fg'
+                      : 'text-fg-muted hover:bg-hover hover:text-fg'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Avatar name={tm.name} seed={tm.id} size={18} />
+                    <span className="truncate">{tm.name}</span>
+                  </span>
+                  {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Quick Team Actions: + Join Team & Manage Members */}
+          <div className="mt-1.5 grid grid-cols-2 gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMobileRailOpen(false);
+                setTeamModalMode('join');
+              }}
+              className="inline-flex h-7 items-center justify-center gap-1 rounded-[8px] border border-line bg-panel px-2 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg cursor-pointer"
+            >
+              <KeyRound className="h-3 w-3 shrink-0" />
+              <span className="truncate">+ {joinTeamLabel}</span>
+            </button>
+            <button
+              type="button"
+              disabled={!activeTeam}
+              onClick={() => {
+                setMobileRailOpen(false);
+                setTeamModalMode('manage');
+              }}
+              className="inline-flex h-7 items-center justify-center gap-1 rounded-[8px] border border-line bg-panel px-2 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+            >
+              <Users className="h-3 w-3 shrink-0" />
+              <span className="truncate">{manageMembersLabel}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="mx-2.5 h-px shrink-0 bg-line" />
+
+      {/* Section 2: Projects Quick-Jump List */}
+      <div className="flex min-h-0 flex-1 flex-col pt-2.5">
+        <div className="mb-1 flex shrink-0 items-center justify-between pr-1.5 pl-4.5">
+          <span className="text-[11px] font-medium text-fg-faint">
+            {t.workspace.projectsHeader}
+          </span>
+          <IconButton
+            size="xs"
+            title={t.workspace.newFolder}
+            aria-label={t.workspace.newFolder}
+            onClick={() => void handleCreateFolder()}
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+          </IconButton>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-3">
+          {/* Root All Items Row */}
+          <button
+            type="button"
+            onClick={() => {
+              setWorkspaceFolder(null);
+              setMobileRailOpen(false);
+            }}
+            onDragOver={(e) => {
+              if (!draggedCanvasId || !workspaceFolder) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+              if (dragOverTarget?.kind !== 'rail_root') {
+                setDragOverTarget({ kind: 'rail_root', id: 'root' });
+              }
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragOverTarget((prev) => (prev?.kind === 'rail_root' ? null : prev));
+              }
+            }}
+            onDrop={(e) => {
+              if (!draggedCanvasId || !workspaceFolder) return;
+              e.preventDefault();
+              void handleDropCanvasOnRoot();
+            }}
+            className={`flex h-8 w-full items-center justify-between gap-2 rounded-[8px] border px-2.5 text-left text-[13px] font-medium transition-colors cursor-pointer ${
+              dragOverTarget?.kind === 'rail_root'
+                ? 'border-accent bg-accent-soft/30 text-accent'
+                : !workspaceFolder
+                  ? 'border-transparent bg-control text-fg'
+                  : 'border-transparent text-fg-muted hover:bg-hover hover:text-fg'
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <LayoutGrid
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  !workspaceFolder ? 'text-accent' : 'text-fg-faint'
+                }`}
+              />
+              <span className="truncate">{t.workspace.filterAll}</span>
+            </span>
+          </button>
+
+          {/* Space Project Folders */}
+          {folders.map((fld) => {
+            const isCurrent = workspaceFolder?.id === fld.id;
+            const fldReadOnly = fld.can_edit === false;
+            const isRailDrop =
+              dragOverTarget?.kind === 'rail_folder' && dragOverTarget.id === fld.id;
+
+            return (
+              <button
+                key={fld.id}
+                type="button"
+                onClick={() => {
+                  setActiveFolderDetail(fld);
+                  setWorkspaceFolder({ id: fld.id, name: fld.name });
+                  setMobileRailOpen(false);
+                }}
+                onDragOver={(e) => {
+                  if (!draggedCanvasId || fldReadOnly || isCurrent) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (!isRailDrop) {
+                    setDragOverTarget({ kind: 'rail_folder', id: fld.id });
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOverTarget((prev) =>
+                      prev?.kind === 'rail_folder' && prev.id === fld.id ? null : prev,
+                    );
+                  }
+                }}
+                onDrop={(e) => {
+                  if (fldReadOnly || isCurrent) return;
+                  e.preventDefault();
+                  void handleDropCanvasOnFolder(fld.id);
+                }}
+                className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[8px] border px-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                  isRailDrop
+                    ? 'border-accent bg-accent-soft/30 font-medium text-accent'
+                    : isCurrent
+                      ? 'border-transparent bg-control font-medium text-fg'
+                      : 'border-transparent text-fg-muted hover:bg-hover hover:text-fg'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  {isCurrent ? (
+                    <FolderOpen className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  ) : (
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                  )}
+                  <span className="truncate">{fld.name}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  {fldReadOnly && <Lock className="h-3 w-3 text-fg-faint" />}
+                  <span className="text-[11px] text-fg-faint tabular-nums">
+                    {fld.canvas_count}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+
+  /* --- Shared Item Context Menu Renderer (Used by both Grid View & List View) --- */
+
+  const renderOpenMenuPortal = () => {
+    if (!openMenu || typeof document === 'undefined') return null;
+
+    const menuItemCls =
+      'flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[13px] text-fg transition-colors hover:bg-hover cursor-pointer';
+    const dangerItemCls =
+      'flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[13px] text-danger transition-colors hover:bg-danger/12 cursor-pointer';
+
+    if (openMenu.target.kind === 'folder') {
+      const folder = openMenu.target.folder;
+      const folderReadOnly = folder.can_edit === false;
+      const folderOwned = isItemOwned(folder);
+
+      return createPortal(
+        <div
+          data-popover-root
+          style={{
+            zIndex: LAYERS.CONTEXT_PORTAL,
+            right: openMenu.right,
+            top: openMenu.top,
+            bottom: openMenu.bottom,
+          }}
+          className={`${
+            openMenu.openUpward ? 'lumen-anim-popover-up-right' : 'lumen-anim-popover-tr'
+          } fixed max-h-[calc(100dvh-24px)] w-44 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 text-[13px] text-fg shadow-lm-lg select-none`}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setOpenMenu(null);
+              setActiveFolderDetail(folder);
+              setWorkspaceFolder({ id: folder.id, name: folder.name });
+            }}
+            className={menuItemCls}
+          >
+            <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+            <span>{t.workspace.open}</span>
+          </button>
+
+          {folderReadOnly ? (
+            folder.pending_request_id ? (
+              <div className="flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium text-warn">
+                <Clock className="h-3.5 w-3.5 shrink-0" />
+                <span>{t.workspace.pendingApproval}</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleOpenFolderRequestModal(folder)}
+                className={menuItemCls}
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                <span>{t.workspace.requestEditAccess}</span>
+              </button>
+            )
+          ) : (
+            folderOwned && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleOpenRenameModal('folder', folder.id, folder.name)}
+                  className={menuItemCls}
+                >
+                  <Pencil className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                  <span>{t.workspace.rename}</span>
+                </button>
+                <div className="my-1 h-px bg-line" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setDeleteConfirm({
+                      kind: 'folder',
+                      id: folder.id,
+                      name: folder.name,
+                      count: folder.canvas_count,
+                    });
+                  }}
+                  className={dangerItemCls}
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t.workspace.delete}</span>
+                </button>
+              </>
+            )
+          )}
+        </div>,
+        document.body,
+      );
+    }
+
+    const canvas = openMenu.target.canvas;
+    const canvasReadOnly = canvas.can_edit === false;
+    const canvasOwned = isItemOwned(canvas);
+    const canShareLink = canvasOwned || Boolean(canvas.settings?.shared_public);
+
+    return createPortal(
+      <div
+        data-popover-root
+        style={{
+          zIndex: LAYERS.CONTEXT_PORTAL,
+          right: openMenu.right,
+          top: openMenu.top,
+          bottom: openMenu.bottom,
+        }}
+        className={`${
+          openMenu.openUpward ? 'lumen-anim-popover-up-right' : 'lumen-anim-popover-tr'
+        } fixed max-h-[calc(100dvh-24px)] w-48 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 text-[13px] text-fg shadow-lm-lg select-none`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setOpenMenu(null);
+            void openCanvasInWorkspace(canvas.id, workspaceFolder);
+          }}
+          className={menuItemCls}
+        >
+          <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+          <span>{t.workspace.open}</span>
+        </button>
+
+        {canvasReadOnly ? (
+          <>
+            {canShareLink && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleShareCanvas(canvas)}
+                  className={menuItemCls}
+                >
+                  <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                  <span>{t.workspace.shareLink}</span>
+                </button>
+                <div className="my-1 h-px bg-line" />
+              </>
+            )}
+            {canvas.pending_request_id ? (
+              <div className="flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium text-warn">
+                <Clock className="h-3.5 w-3.5 shrink-0" />
+                <span>{t.workspace.pendingApproval}</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleOpenCanvasRequestModal(canvas)}
+                className={menuItemCls}
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                <span>{t.workspace.requestEditAccess}</span>
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => handleOpenRenameModal('canvas', canvas.id, canvas.title)}
+              className={menuItemCls}
+            >
+              <Pencil className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+              <span>{t.workspace.rename}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTriggerCoverUpload(canvas.id)}
+              className={menuItemCls}
+            >
+              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+              <span>{t.workspace.changeCover}</span>
+            </button>
+            {canvasOwned && (
+              <button
+                type="button"
+                onClick={() => handleEnterSelectWithCanvas(canvas.id)}
+                className={menuItemCls}
+              >
+                <CheckSquare className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                <span>{t.workspace.select}</span>
+              </button>
+            )}
+
+            {(canvasOwned || canShareLink) && <div className="my-1 h-px bg-line" />}
+
+            {canvasOwned && (
+              <button
+                type="button"
+                onClick={() => void handleOpenMoveToFolderModal([canvas.id])}
+                className={menuItemCls}
+              >
+                <FolderInput className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                <span>{t.workspace.moveTo}</span>
+              </button>
+            )}
+            {canShareLink && (
+              <button
+                type="button"
+                onClick={() => void handleShareCanvas(canvas)}
+                className={menuItemCls}
+              >
+                <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                <span>{t.workspace.shareLink}</span>
+              </button>
+            )}
+            {canvasOwned && (
+              <>
+                {canMoveToOtherSpace && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setDeleteConfirm({
+                        kind: 'move_space',
+                        canvasIds: [canvas.id],
+                        name: canvas.title,
+                      });
+                    }}
+                    className={menuItemCls}
+                  >
+                    <Users className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                    <span>{moveSpaceLabel}</span>
+                  </button>
+                )}
+                <div className="my-1 h-px bg-line" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setDeleteConfirm({
+                      kind: 'canvas',
+                      id: canvas.id,
+                      name: canvas.title,
+                    });
+                  }}
+                  className={dangerItemCls}
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t.workspace.delete}</span>
+                </button>
+              </>
+            )}
+          </>
+        )}
+      </div>,
+      document.body,
+    );
+  };
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-fg">
+      <TopNavBar activeTab="workspace" />
+
+      {/* Hidden Cover File Input */}
+      <input
+        ref={coverInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          void handleCoverFileSelected(e.target.files?.[0]);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Spatial Shell: Left 224px Workspace Rail + Right Flex-1 Gallery Viewport */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Desktop Docked Left Workspace Rail */}
+        <aside
+          aria-label={t.workspace.spacesHeader}
+          className="hidden w-[224px] shrink-0 flex-col border-r border-line bg-shell select-none md:flex"
+        >
+          {renderWorkspaceRailContent()}
+        </aside>
+
+        {/* Mobile Slide-Over Workspace Rail (< md:) */}
+        {mobileRailOpen && (
+          <div
+            style={{ zIndex: LAYERS.DOCK_DRAWER }}
+            className="fixed inset-0 flex md:hidden"
+          >
+            <div
+              onClick={() => setMobileRailOpen(false)}
+              className="fixed inset-0 bg-scrim backdrop-blur-[2px]"
+            />
+            <aside className="relative z-10 flex h-full w-[240px] flex-col border-r border-line-strong bg-shell shadow-lm-lg select-none">
+              <div className="flex h-12 shrink-0 items-center justify-between border-b border-line px-3.5">
+                <span className="text-[13px] font-semibold text-fg">
+                  {t.workspace.spacesHeader}
+                </span>
+                <IconButton
+                  size="xs"
+                  aria-label={t.workspace.close}
+                  onClick={() => setMobileRailOpen(false)}
+                >
+                  <X className="h-4 w-4" />
+                </IconButton>
+              </div>
+              {renderWorkspaceRailContent()}
+            </aside>
+          </div>
+        )}
+
+        {/* Right Gallery Viewport */}
+        <main
+          onScroll={() => {
+            if (openMenu) setOpenMenu(null);
+          }}
+          className="min-w-0 flex-1 overflow-y-auto bg-canvas px-5 pt-5 pb-20 md:px-7"
+        >
+          <div className="mx-auto max-w-[1440px]">
+            {/* Error Banner */}
+            {composerBanner?.kind === 'error' && (
+              <div className="mb-4 flex items-center justify-between gap-3 rounded-[10px] border border-danger/25 bg-danger/12 px-3.5 py-2 text-[12px] font-medium text-danger">
+                <span className="truncate">{composerBanner.text}</span>
+                <IconButton
+                  size="xs"
+                  tone="danger"
+                  aria-label={t.workspace.close}
+                  onClick={() => setComposerBanner(null)}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </IconButton>
+              </div>
+            )}
+
+            {/* Header & Toolbar */}
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+              {/* Left: Mobile Rail Toggle + Breadcrumb + Read-Only Badge + Project Memory */}
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <IconButton
+                  size="md"
+                  className="border border-line bg-control md:hidden"
+                  aria-label={t.workspace.spacesHeader}
+                  onClick={() => setMobileRailOpen(true)}
+                >
+                  <PanelLeft className="h-4 w-4" />
+                </IconButton>
+
+                {workspaceFolder ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceFolder(null)}
+                      className="max-w-[160px] truncate text-[14px] font-medium text-fg-muted transition-colors hover:text-fg cursor-pointer"
+                    >
+                      {workspaceSpace === 'personal' ? t.workspace.personal : activeTeamName}
+                    </button>
+                    <ChevronRight className="h-4 w-4 shrink-0 text-fg-faint" />
+                    <h1 className="max-w-[260px] truncate text-[16px] font-semibold text-fg">
+                      {workspaceFolder.name}
+                    </h1>
+                    <span className="text-[12px] text-fg-faint tabular-nums">
+                      ({canvases.length})
+                    </span>
+
+                    {!activeFolderCanEdit && (
+                      <Badge tone="warn">
+                        <Lock className="h-3 w-3 shrink-0" />
+                        <span>
+                          {t.workspace.readOnly}
+                          {activeFolderOwnerName
+                            ? ` · @${activeFolderOwnerName.replace(/^@/, '')}`
+                            : ''}
+                        </span>
+                      </Badge>
+                    )}
+
+                    {(() => {
+                      const activeMemCount = (
+                        folderMemoriesById[workspaceFolder.id] ?? []
+                      ).filter((m) => m.enabled !== false).length;
+                      return (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openSettingsModal(true, 'memory', 'project')}
+                          title={t.workspace.projectMemoryTip}
+                          icon={<Brain className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                          className={
+                            activeMemCount > 0
+                              ? 'border-accent/30 bg-accent-soft text-accent hover:bg-accent-soft'
+                              : ''
+                          }
+                        >
+                          <span>{t.workspace.projectMemory}</span>
+                          {activeMemCount > 0 && (
+                            <span className="font-mono text-[11px] tabular-nums">
+                              {activeMemCount}
+                            </span>
+                          )}
+                        </Button>
+                      );
+                    })()}
+                  </>
+                ) : (
+                  <>
+                    <h1 className="truncate text-[16px] font-semibold text-fg">
+                      {workspaceSpace === 'personal' ? t.workspace.personal : activeTeamName}
+                    </h1>
+                    {workspaceSpace === 'team' && activeTeam && (
+                      <Badge tone={isActiveTeamOwner ? 'accent' : 'neutral'}>
+                        {isActiveTeamOwner
+                          ? t.workspace.roleOwner
+                          : t.workspace.roleMemberCount(activeTeamMemberCount)}
+                      </Badge>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Right Controls: Search + Filter + Sort + Grid/List + New Project + New Canvas */}
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Search Input */}
+                <div className="relative flex w-44 items-center sm:w-52">
+                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-fg-faint" />
+                  <Input
+                    ref={searchInputRef}
+                    type="text"
+                    value={searchQuery}
+                    onFocus={() => setSearchFocused(true)}
+                    onBlur={() => setSearchFocused(false)}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && searchQuery) {
+                        e.stopPropagation();
+                        setSearchQuery('');
+                      }
+                    }}
+                    placeholder={t.workspace.searchPlaceholder}
+                    className="pr-7 pl-8"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      aria-label={t.workspace.clearSearch}
+                      title={t.workspace.clearSearch}
+                      onClick={() => {
+                        setSearchQuery('');
+                        searchInputRef.current?.focus();
+                      }}
+                      className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded-[5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Filter Dropdown (Root only) */}
+                {!workspaceFolder && (
+                  <div data-popover-root className="relative">
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      onClick={() => {
+                        setSortMenuOpen(false);
+                        setOpenMenu(null);
+                        setFilterMenuOpen((v) => !v);
+                      }}
+                    >
+                      <span>{filterLabelMap[filterKind]}</span>
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 text-fg-faint transition-transform duration-150 ${
+                          filterMenuOpen ? 'rotate-180 text-fg' : ''
+                        }`}
+                      />
+                    </Button>
+
+                    {filterMenuOpen && (
+                      <div
+                        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                        className="lumen-anim-popover-tr absolute top-full right-0 mt-1.5 min-w-[144px] rounded-[10px] border border-line-strong bg-elevated p-1 shadow-lm-md"
+                      >
+                        {(['all', 'folders', 'canvases'] as FilterKind[]).map((k) => {
+                          const selected = filterKind === k;
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => {
+                                setFilterKind(k);
+                                setFilterMenuOpen(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-3 rounded-[8px] px-2.5 py-1.5 text-[12px] transition-colors cursor-pointer ${
+                                selected
+                                  ? 'bg-control font-medium text-fg'
+                                  : 'text-fg-muted hover:bg-hover hover:text-fg'
+                              }`}
+                            >
+                              <span>{filterLabelMap[k]}</span>
+                              {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Sort Dropdown */}
+                <div data-popover-root className="relative">
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    onClick={() => {
+                      setFilterMenuOpen(false);
+                      setOpenMenu(null);
+                      setSortMenuOpen((v) => !v);
+                    }}
+                  >
+                    <span>{sortLabelMap[sortBy]}</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 text-fg-faint transition-transform duration-150 ${
+                        sortMenuOpen ? 'rotate-180 text-fg' : ''
+                      }`}
+                    />
+                  </Button>
+
+                  {sortMenuOpen && (
+                    <div
+                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                      className="lumen-anim-popover-tr absolute top-full right-0 mt-1.5 min-w-[152px] rounded-[10px] border border-line-strong bg-elevated p-1 shadow-lm-md"
+                    >
+                      {(['updated_desc', 'created_desc', 'created_asc'] as const).map((sk) => {
+                        const selected = sortBy === sk;
+                        return (
+                          <button
+                            key={sk}
+                            type="button"
+                            onClick={() => {
+                              setSortBy(sk);
+                              setSortMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-3 rounded-[8px] px-2.5 py-1.5 text-[12px] transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-control font-medium text-fg'
+                                : 'text-fg-muted hover:bg-hover hover:text-fg'
+                            }`}
+                          >
+                            <span>{sortLabelMap[sk]}</span>
+                            {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Grid / List View Switcher */}
+                <div
+                  role="tablist"
+                  className="inline-flex h-8 items-center gap-0.5 rounded-[8px] border border-line bg-control p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'grid'}
+                    aria-label={t.workspace.gridView}
+                    title={t.workspace.gridView}
+                    onClick={() => setViewMode('grid')}
+                    className={`flex h-7 w-7 items-center justify-center rounded-[6px] transition-colors cursor-pointer ${
+                      viewMode === 'grid'
+                        ? 'bg-panel text-fg shadow-lm-sm'
+                        : 'text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'list'}
+                    aria-label={t.workspace.listView}
+                    title={t.workspace.listView}
+                    onClick={() => setViewMode('list')}
+                    className={`flex h-7 w-7 items-center justify-center rounded-[6px] transition-colors cursor-pointer ${
+                      viewMode === 'list'
+                        ? 'bg-panel text-fg shadow-lm-sm'
+                        : 'text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    <List className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {/* Secondary New Project Button (Root only) */}
+                {!workspaceFolder && (
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    icon={<FolderPlus className="h-3.5 w-3.5" />}
+                    onClick={() => void handleCreateFolder()}
+                  >
+                    {t.workspace.newFolder}
+                  </Button>
+                )}
+
+                {/* Primary + New Canvas Button (or Read-Only Folder Request Action) */}
+                {workspaceFolder && !activeFolderCanEdit ? (
+                  activeFolderPendingReqId ? (
+                    <Badge tone="warn" className="h-8 px-3 text-[12px]">
+                      <Clock className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t.workspace.pendingApproval}</span>
+                    </Badge>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      size="md"
+                      icon={<Lock className="h-3.5 w-3.5" />}
+                      onClick={() =>
+                        handleOpenFolderRequestModal({
+                          id: workspaceFolder.id,
+                          name: workspaceFolder.name,
+                          owner_name: activeFolderOwnerName,
+                        })
+                      }
+                    >
+                      {t.workspace.requestProjectEditAccess}
+                    </Button>
+                  )
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="md"
+                    data-card-btn="true"
+                    icon={<Plus className="h-4 w-4" />}
+                    onClick={() => void handleCreateProject()}
+                  >
+                    {t.workspace.newProject}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* Top Slide-In Batch Selection Bar */}
+            {selectionMode && (
+              <div className="lumen-anim-popover mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-accent/30 bg-elevated px-3.5 py-2 shadow-lm-sm">
+                <div className="flex items-center gap-2.5">
+                  <Badge tone="accent" className="px-2 py-1 text-[12px]">
+                    {t.workspace.selectedCount(scopedSelectedIds.length)}
+                  </Badge>
+                  {ownedVisibleCanvases.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={<CheckSquare className="h-3.5 w-3.5" />}
+                      onClick={handleToggleSelectAll}
+                    >
+                      {allOwnedSelected ? t.workspace.deselectAll : t.workspace.selectAll}
+                    </Button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={scopedSelectedIds.length === 0}
+                    icon={<FolderInput className="h-3.5 w-3.5" />}
+                    onClick={() => void handleOpenMoveToFolderModal(scopedSelectedIds)}
+                  >
+                    {t.workspace.moveToFolderTip}
+                  </Button>
+                  {canMoveToOtherSpace && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={scopedSelectedIds.length === 0 || !canMoveToOtherSpace}
+                      icon={<Users className="h-3.5 w-3.5" />}
+                      onClick={() =>
+                        setDeleteConfirm({
+                          kind: 'move_space',
+                          canvasIds: scopedSelectedIds,
+                        })
+                      }
+                    >
+                      {moveSpaceLabel}
+                    </Button>
+                  )}
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={scopedSelectedIds.length === 0}
+                    icon={<Trash2 className="h-3.5 w-3.5" />}
+                    onClick={() =>
+                      setDeleteConfirm({
+                        kind: 'batch_canvases',
+                        canvasIds: scopedSelectedIds,
+                        count: scopedSelectedIds.length,
+                      })
+                    }
+                  >
+                    {t.workspace.deleteSelectedTip}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<X className="h-3.5 w-3.5" />}
+                    onClick={() => {
+                      setSelectionMode(false);
+                      setSelectedCanvasIds(new Set());
+                    }}
+                  >
+                    {t.workspace.exitSelect}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* Content Area: Skeleton / EmptyState / Grid View / List View */}
+            {loading ? (
+              viewMode === 'grid' ? (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+                  {Array.from({ length: 8 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-[12px] border border-line bg-panel p-3"
+                    >
+                      <Skeleton className="aspect-[16/10] w-full rounded-[8px]" />
+                      <Skeleton className="mt-3 h-3.5 w-2/3" />
+                      <Skeleton className="mt-2 h-3 w-1/3" />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="divide-y divide-line rounded-[12px] border border-line bg-panel">
+                  {Array.from({ length: 6 }).map((_, idx) => (
+                    <div key={idx} className="flex items-center justify-between px-4 py-3">
+                      <div className="flex items-center gap-3">
+                        <Skeleton className="h-8 w-12 rounded-[6px]" />
+                        <Skeleton className="h-3.5 w-40" />
+                      </div>
+                      <Skeleton className="h-3 w-24" />
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : visibleFolders.length === 0 && visibleCanvases.length === 0 ? (
+              <div className="rounded-[12px] border border-line bg-panel py-8">
+                {hasActiveSearchOrFilter ? (
+                  <EmptyState
+                    icon={<Search className="h-5 w-5" />}
+                    title={t.workspace.noMatchTitle}
+                    description={t.workspace.noMatchDesc}
+                    action={
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setFilterKind('all');
+                        }}
+                      >
+                        {t.workspace.clearFilters}
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <EmptyState
+                    icon={<Folder className="h-5 w-5" />}
+                    title={t.workspace.emptyTitle}
+                    description={t.workspace.emptyDesc}
+                    action={
+                      !workspaceFolder || activeFolderCanEdit ? (
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          {!workspaceFolder && (
+                            <Button
+                              variant="secondary"
+                              size="md"
+                              icon={<FolderPlus className="h-3.5 w-3.5" />}
+                              onClick={() => void handleCreateFolder()}
+                            >
+                              {t.workspace.newFolder}
+                            </Button>
+                          )}
+                          <Button
+                            variant="primary"
+                            size="md"
+                            icon={<Plus className="h-4 w-4" />}
+                            onClick={() => void handleCreateProject()}
+                          >
+                            {t.workspace.newProject}
+                          </Button>
+                        </div>
+                      ) : undefined
+                    }
+                  />
+                )}
+              </div>
+            ) : viewMode === 'grid' ? (
+              /* --- GRID VIEW --- */
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+                {/* 2x2 Mosaic Project Folder Cards */}
+                {visibleFolders.map((folder) => {
+                  const menuKey = `grid_folder:${folder.id}`;
+                  const isMenuOpen = openMenu?.key === menuKey;
+                  const folderReadOnly = folder.can_edit === false;
+                  const cleanFolderOwner = (folder.owner_name || '').replace(/^@/, '');
+                  const isDragOver =
+                    dragOverTarget?.kind === 'folder' && dragOverTarget.id === folder.id;
+
+                  return (
+                    <div
+                      key={folder.id}
+                      onDragOver={(e) => {
+                        if (!draggedCanvasId || folderReadOnly) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (!isDragOver) {
+                          setDragOverTarget({ kind: 'folder', id: folder.id });
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setDragOverTarget((prev) =>
+                            prev?.kind === 'folder' && prev.id === folder.id ? null : prev,
+                          );
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (folderReadOnly) return;
+                        e.preventDefault();
+                        void handleDropCanvasOnFolder(folder.id);
+                      }}
+                      onClick={() => {
+                        if (!selectionMode) {
+                          setActiveFolderDetail(folder);
+                          setWorkspaceFolder({ id: folder.id, name: folder.name });
+                        }
+                      }}
+                      className={`group relative flex flex-col rounded-[12px] border p-3 transition-colors select-none ${
+                        isDragOver
+                          ? 'border-accent bg-accent-soft/30'
+                          : 'border-line bg-panel hover:border-line-strong'
+                      } ${
+                        selectionMode
+                          ? 'pointer-events-none opacity-45'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      {/* 2x2 Cover Mosaic Grid */}
+                      <div className="relative grid aspect-[16/10] w-full grid-cols-2 grid-rows-2 gap-1 overflow-hidden rounded-[8px] bg-control p-1">
+                        {[0, 1, 2, 3].map((idx) => {
+                          const cover = folder.preview_covers?.[idx] ?? null;
+                          const hasCanvasSlot = idx < folder.canvas_count;
+                          return (
+                            <div
+                              key={idx}
+                              style={
+                                cover
+                                  ? {
+                                      backgroundImage: `url(${cover})`,
+                                      backgroundSize: 'cover',
+                                      backgroundPosition: 'center',
+                                    }
+                                  : hasCanvasSlot
+                                    ? {
+                                        background: getCanvasCoverGradient(
+                                          `${folder.id}:${idx}`,
+                                        ),
+                                      }
+                                    : undefined
+                              }
+                              className={`h-full w-full rounded-[5px] ${
+                                !cover && !hasCanvasSlot
+                                  ? 'border border-line/60 bg-panel/70'
+                                  : ''
+                              }`}
+                            />
+                          );
+                        })}
+
+                        {isDragOver && (
+                          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-canvas/70 backdrop-blur-[2px]">
+                            <Badge tone="accent" className="px-2.5 py-1 text-[12px] shadow-lm-sm">
+                              {t.workspace.dropIntoProject}
+                            </Badge>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Project Footer */}
+                      <div className="mt-2.5">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-accent" />
+                            <span className="truncate text-[13px] font-medium text-fg">
+                              {folder.name}
+                            </span>
+                            {folderReadOnly && (
+                              <Badge tone="neutral" className="shrink-0">
+                                <Lock className="h-2.5 w-2.5" />
+                                <span>
+                                  {t.workspace.readOnly}
+                                  {cleanFolderOwner ? ` · @${cleanFolderOwner}` : ''}
+                                </span>
+                              </Badge>
+                            )}
+                          </div>
+
+                          <div
+                            data-popover-root
+                            onClick={(e) => e.stopPropagation()}
+                            className="shrink-0"
+                          >
+                            <IconButton
+                              size="xs"
+                              active={isMenuOpen}
+                              aria-label={folder.name}
+                              onClick={(e) =>
+                                handleToggleItemMenu(menuKey, e.currentTarget, {
+                                  kind: 'folder',
+                                  folder,
+                                })
+                              }
+                              className={
+                                isMenuOpen
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                              }
+                            >
+                              <MoreVertical className="h-3.5 w-3.5" />
+                            </IconButton>
+                          </div>
+                        </div>
+
+                        <div className="mt-0.5 flex items-center justify-between gap-2 text-[12px] text-fg-faint tabular-nums">
+                          <span className="truncate">
+                            {t.workspace.editedPrefix}{' '}
+                            {formatRelativeTime(folder.updated_at, locale)}
+                          </span>
+                          <span className="shrink-0">
+                            {t.workspace.itemsCount(folder.canvas_count)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Canvas Cards */}
+                {visibleCanvases.map((canvas) => {
+                  const menuKey = `grid_canvas:${canvas.id}`;
+                  const isMenuOpen = openMenu?.key === menuKey;
+                  const isSelected = selectedCanvasIds.has(canvas.id);
+                  const canvasReadOnly = canvas.can_edit === false;
+                  const canvasOwned = isItemOwned(canvas);
+                  const cleanCanvasOwner = (
+                    canvas.owner_name || activeFolderOwnerName || ''
+                  ).replace(/^@/, '');
+                  const canMergeTarget =
+                    Boolean(draggedCanvasId) &&
+                    draggedCanvasId !== canvas.id &&
+                    !workspaceFolder &&
+                    canvasOwned;
+                  const isDragOverCanvas =
+                    dragOverTarget?.kind === 'canvas' && dragOverTarget.id === canvas.id;
+
+                  return (
+                    <div
+                      key={canvas.id}
+                      draggable={!selectionMode && canvasOwned}
+                      onDragStart={(e) => {
+                        if (!canvasOwned) return;
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', canvas.id);
+                        setDraggedCanvasId(canvas.id);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedCanvasId(null);
+                        setDragOverTarget(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (!canMergeTarget) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (!isDragOverCanvas) {
+                          setDragOverTarget({ kind: 'canvas', id: canvas.id });
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setDragOverTarget((prev) =>
+                            prev?.kind === 'canvas' && prev.id === canvas.id ? null : prev,
+                          );
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!canMergeTarget) return;
+                        e.preventDefault();
+                        void handleDropCanvasOnCanvas(canvas.id);
+                      }}
+                      onClick={() => {
+                        if (selectionMode) {
+                          if (canvasOwned) toggleCanvasSelection(canvas.id);
+                        } else {
+                          void openCanvasInWorkspace(canvas.id, workspaceFolder);
+                        }
+                      }}
+                      className={`group relative flex flex-col rounded-[12px] border p-3 transition-colors select-none ${
+                        isDragOverCanvas
+                          ? 'border-accent bg-accent-soft/30'
+                          : isSelected
+                            ? 'border-accent bg-accent-soft/15 ring-1 ring-accent-ring'
+                            : 'border-line bg-panel hover:border-line-strong'
+                      } ${
+                        selectionMode && !canvasOwned
+                          ? 'cursor-not-allowed opacity-50'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      {/* 16:10 Cover Thumbnail */}
+                      <div
+                        style={
+                          canvas.cover_url
+                            ? {
+                                backgroundImage: `url(${canvas.cover_url})`,
+                                backgroundSize: 'cover',
+                                backgroundPosition: 'center',
+                              }
+                            : { background: getCanvasCoverGradient(canvas.id) }
+                        }
+                        className="relative aspect-[16/10] w-full overflow-hidden rounded-[8px] bg-control"
+                      >
+                        {canvasReadOnly && !selectionMode && (
+                          <span className="pointer-events-none absolute top-2 left-2 z-10 inline-flex max-w-[calc(100%-16px)] items-center gap-1 truncate rounded-[6px] border border-white/12 bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
+                            <Lock className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">
+                              {t.workspace.readOnly}
+                              {cleanCanvasOwner ? ` · @${cleanCanvasOwner}` : ''}
+                            </span>
+                          </span>
+                        )}
+
+                        {selectionMode && canvasOwned && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute top-2 left-2 z-10 rounded-[6px] bg-panel/85 p-0.5 backdrop-blur-xs"
+                          >
+                            <Checkbox
+                              checked={isSelected}
+                              onChange={() => toggleCanvasSelection(canvas.id)}
+                            />
+                          </div>
+                        )}
+
+                        {isDragOverCanvas && (
+                          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-canvas/70 backdrop-blur-[2px]">
+                            <Badge tone="accent" className="px-2.5 py-1 text-[12px] shadow-lm-sm">
+                              {mergeDropHint}
+                            </Badge>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Canvas Footer */}
+                      <div className="mt-2.5">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-fg">
+                            {canvas.title}
+                          </span>
+
+                          {!selectionMode && (
+                            <div
+                              data-popover-root
+                              onClick={(e) => e.stopPropagation()}
+                              className="shrink-0"
+                            >
+                              <IconButton
+                                size="xs"
+                                active={isMenuOpen}
+                                aria-label={canvas.title}
+                                onClick={(e) =>
+                                  handleToggleItemMenu(menuKey, e.currentTarget, {
+                                    kind: 'canvas',
+                                    canvas,
+                                  })
+                                }
+                                className={
+                                  isMenuOpen
+                                    ? 'opacity-100'
+                                    : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                }
+                              >
+                                <MoreVertical className="h-3.5 w-3.5" />
+                              </IconButton>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="mt-0.5 truncate text-[12px] text-fg-faint tabular-nums">
+                          {t.workspace.editedPrefix}{' '}
+                          {formatRelativeTime(canvas.updated_at, locale)}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              /* --- LIST VIEW (100% Action & Drag-Drop Parity with Grid View) --- */
+              <div className="divide-y divide-line rounded-[12px] border border-line bg-panel">
+                {visibleFolders.map((folder) => {
+                  const menuKey = `list_folder:${folder.id}`;
+                  const isMenuOpen = openMenu?.key === menuKey;
+                  const folderReadOnly = folder.can_edit === false;
+                  const cleanFolderOwner = (folder.owner_name || '').replace(/^@/, '');
+                  const isDragOver =
+                    dragOverTarget?.kind === 'folder' && dragOverTarget.id === folder.id;
+
+                  return (
+                    <div
+                      key={folder.id}
+                      onDragOver={(e) => {
+                        if (!draggedCanvasId || folderReadOnly) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (!isDragOver) {
+                          setDragOverTarget({ kind: 'folder', id: folder.id });
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setDragOverTarget((prev) =>
+                            prev?.kind === 'folder' && prev.id === folder.id ? null : prev,
+                          );
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (folderReadOnly) return;
+                        e.preventDefault();
+                        void handleDropCanvasOnFolder(folder.id);
+                      }}
+                      onClick={() => {
+                        if (!selectionMode) {
+                          setActiveFolderDetail(folder);
+                          setWorkspaceFolder({ id: folder.id, name: folder.name });
+                        }
+                      }}
+                      className={`group flex items-center justify-between gap-4 px-4 py-2.5 transition-colors first:rounded-t-[12px] last:rounded-b-[12px] select-none ${
+                        isDragOver
+                          ? 'bg-accent-soft/30 ring-1 ring-inset ring-accent'
+                          : 'hover:bg-hover'
+                      } ${
+                        selectionMode
+                          ? 'pointer-events-none opacity-45'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        {/* Mini 2x2 Mosaic Thumbnail */}
+                        <div className="grid h-8 w-12 shrink-0 grid-cols-2 grid-rows-2 gap-0.5 overflow-hidden rounded-[6px] border border-line bg-control p-0.5">
+                          {[0, 1, 2, 3].map((idx) => {
+                            const cover = folder.preview_covers?.[idx] ?? null;
+                            const hasCanvasSlot = idx < folder.canvas_count;
+                            return (
+                              <div
+                                key={idx}
+                                style={
+                                  cover
+                                    ? {
+                                        backgroundImage: `url(${cover})`,
+                                        backgroundSize: 'cover',
+                                        backgroundPosition: 'center',
+                                      }
+                                    : hasCanvasSlot
+                                      ? {
+                                          background: getCanvasCoverGradient(
+                                            `${folder.id}:${idx}`,
+                                          ),
+                                        }
+                                      : undefined
+                                }
+                                className={`rounded-[2px] ${
+                                  !cover && !hasCanvasSlot ? 'bg-panel/70' : ''
+                                }`}
+                              />
+                            );
+                          })}
+                        </div>
+
+                        <Folder className="h-4 w-4 shrink-0 text-accent" />
+                        <span className="truncate text-[13px] font-medium text-fg">
+                          {folder.name}
+                        </span>
+
+                        {folderReadOnly && (
+                          <Badge tone="neutral" className="shrink-0">
+                            <Lock className="h-2.5 w-2.5" />
+                            <span>
+                              {t.workspace.readOnly}
+                              {cleanFolderOwner ? ` · @${cleanFolderOwner}` : ''}
+                            </span>
+                          </Badge>
+                        )}
+
+                        {isDragOver && (
+                          <Badge tone="accent" className="shrink-0">
+                            {t.workspace.dropIntoProject}
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3 text-[12px] text-fg-faint tabular-nums">
+                        {folderReadOnly &&
+                          (folder.pending_request_id ? (
+                            <Badge tone="warn">{t.workspace.pendingApproval}</Badge>
+                          ) : (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenFolderRequestModal(folder);
+                              }}
+                            >
+                              {t.workspace.requestEditAccess}
+                            </Button>
+                          ))}
+                        <span>{t.workspace.itemsCount(folder.canvas_count)}</span>
+                        <span className="hidden sm:inline">
+                          {t.workspace.editedPrefix}{' '}
+                          {formatRelativeTime(folder.updated_at, locale)}
+                        </span>
+
+                        <div
+                          data-popover-root
+                          onClick={(e) => e.stopPropagation()}
+                          className="shrink-0"
+                        >
+                          <IconButton
+                            size="xs"
+                            active={isMenuOpen}
+                            aria-label={folder.name}
+                            onClick={(e) =>
+                              handleToggleItemMenu(menuKey, e.currentTarget, {
+                                kind: 'folder',
+                                folder,
+                              })
+                            }
+                            className={
+                              isMenuOpen
+                                ? 'opacity-100'
+                                : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                            }
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </IconButton>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {visibleCanvases.map((canvas) => {
+                  const menuKey = `list_canvas:${canvas.id}`;
+                  const isMenuOpen = openMenu?.key === menuKey;
+                  const isSelected = selectedCanvasIds.has(canvas.id);
+                  const canvasReadOnly = canvas.can_edit === false;
+                  const canvasOwned = isItemOwned(canvas);
+                  const cleanCanvasOwner = (
+                    canvas.owner_name || activeFolderOwnerName || ''
+                  ).replace(/^@/, '');
+                  const canMergeTarget =
+                    Boolean(draggedCanvasId) &&
+                    draggedCanvasId !== canvas.id &&
+                    !workspaceFolder &&
+                    canvasOwned;
+                  const isDragOverCanvas =
+                    dragOverTarget?.kind === 'canvas' && dragOverTarget.id === canvas.id;
+
+                  return (
+                    <div
+                      key={canvas.id}
+                      draggable={!selectionMode && canvasOwned}
+                      onDragStart={(e) => {
+                        if (!canvasOwned) return;
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', canvas.id);
+                        setDraggedCanvasId(canvas.id);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedCanvasId(null);
+                        setDragOverTarget(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (!canMergeTarget) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (!isDragOverCanvas) {
+                          setDragOverTarget({ kind: 'canvas', id: canvas.id });
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setDragOverTarget((prev) =>
+                            prev?.kind === 'canvas' && prev.id === canvas.id ? null : prev,
+                          );
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!canMergeTarget) return;
+                        e.preventDefault();
+                        void handleDropCanvasOnCanvas(canvas.id);
+                      }}
+                      onClick={() => {
+                        if (selectionMode) {
+                          if (canvasOwned) toggleCanvasSelection(canvas.id);
+                        } else {
+                          void openCanvasInWorkspace(canvas.id, workspaceFolder);
+                        }
+                      }}
+                      className={`group flex items-center justify-between gap-4 px-4 py-2.5 transition-colors first:rounded-t-[12px] last:rounded-b-[12px] select-none ${
+                        isDragOverCanvas
+                          ? 'bg-accent-soft/30 ring-1 ring-inset ring-accent'
+                          : isSelected
+                            ? 'bg-accent-soft/15'
+                            : 'hover:bg-hover'
+                      } ${
+                        selectionMode && !canvasOwned
+                          ? 'cursor-not-allowed opacity-50'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        {selectionMode && canvasOwned && (
+                          <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                            <Checkbox
+                              checked={isSelected}
+                              onChange={() => toggleCanvasSelection(canvas.id)}
+                            />
+                          </div>
+                        )}
+
+                        <div
+                          style={
+                            canvas.cover_url
+                              ? {
+                                  backgroundImage: `url(${canvas.cover_url})`,
+                                  backgroundSize: 'cover',
+                                  backgroundPosition: 'center',
+                                }
+                              : { background: getCanvasCoverGradient(canvas.id) }
+                          }
+                          className="h-8 w-12 shrink-0 rounded-[6px] border border-line"
+                        />
+
+                        <span className="truncate text-[13px] font-medium text-fg">
+                          {canvas.title}
+                        </span>
+
+                        {canvasReadOnly && (
+                          <Badge tone="neutral" className="shrink-0">
+                            <Lock className="h-2.5 w-2.5" />
+                            <span>
+                              {t.workspace.readOnly}
+                              {cleanCanvasOwner ? ` · @${cleanCanvasOwner}` : ''}
+                            </span>
+                          </Badge>
+                        )}
+
+                        {isDragOverCanvas && (
+                          <Badge tone="accent" className="shrink-0">
+                            {mergeDropHint}
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3 text-[12px] text-fg-faint tabular-nums">
+                        <span>
+                          {t.workspace.editedPrefix}{' '}
+                          {formatRelativeTime(canvas.updated_at, locale)}
+                        </span>
+
+                        {!selectionMode && (
+                          <div
+                            data-popover-root
+                            onClick={(e) => e.stopPropagation()}
+                            className="shrink-0"
+                          >
+                            <IconButton
+                              size="xs"
+                              active={isMenuOpen}
+                              aria-label={canvas.title}
+                              onClick={(e) =>
+                                handleToggleItemMenu(menuKey, e.currentTarget, {
+                                  kind: 'canvas',
+                                  canvas,
+                                })
+                              }
+                              className={
+                                isMenuOpen
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                              }
+                            >
+                              <MoreVertical className="h-3.5 w-3.5" />
+                            </IconButton>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Shared Item Context Menu Portal */}
+      {renderOpenMenuPortal()}
+
+      {/* Rename Project / Canvas Dialog */}
+      <Dialog
+        open={Boolean(renameModal)}
+        onClose={() => {
+          if (!renamingSubmitting) setRenameModal(null);
+        }}
+        title={
+          renameModal?.kind === 'folder'
+            ? t.workspace.renameFolderTitle
+            : t.workspace.renameCanvasTitle
+        }
+        maxWidthClass="max-w-[400px]"
+        zIndex={LAYERS.MODAL}
+        disableClose={renamingSubmitting}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={renamingSubmitting}
+              onClick={() => setRenameModal(null)}
+            >
+              {t.workspace.cancel}
+            </Button>
+            <Button
+              variant="primary"
+              loading={renamingSubmitting}
+              disabled={!renameValue.trim() || renamingSubmitting}
+              onClick={() => void handleConfirmRename()}
+            >
+              {t.workspace.save}
+            </Button>
+          </>
+        }
+      >
+        <Input
+          type="text"
+          autoFocus
+          disabled={renamingSubmitting}
+          value={renameValue}
+          onChange={(e) => setRenameValue(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void handleConfirmRename();
+            }
+          }}
+        />
+      </Dialog>
+
+      {/* Move Canvases to Project Dialog */}
+      <Dialog
+        open={Boolean(moveModal)}
+        onClose={() => {
+          if (!movingSubmitting && !creatingInlineFolder) setMoveModal(null);
+        }}
+        title={t.workspace.moveModalTitle(moveModal?.canvasIds.length ?? 0)}
+        maxWidthClass="max-w-[440px]"
+        zIndex={LAYERS.MODAL}
+        disableClose={movingSubmitting || creatingInlineFolder}
+        bodyClassName="p-5 space-y-3.5"
+      >
+        {(() => {
+          const movingSet = new Set(moveModal?.canvasIds ?? []);
+          const movingCanvases = canvases.filter((c) => movingSet.has(c.id));
+          const showRootTarget =
+            Boolean(workspaceFolder) ||
+            movingCanvases.some((c) => Boolean(c.folder_id));
+          const candidateFolders = allSpaceFolders.filter((fld) => {
+            if (fld.can_edit === false) return false;
+            if (workspaceFolder?.id === fld.id) return false;
+            if (
+              movingCanvases.length > 0 &&
+              movingCanvases.every((c) => c.folder_id === fld.id)
+            ) {
+              return false;
+            }
+            return true;
+          });
+
+          return (
+            <div className="max-h-60 space-y-1 overflow-y-auto">
+              {showRootTarget && (
+                <button
+                  type="button"
+                  disabled={movingSubmitting || creatingInlineFolder}
+                  onClick={() => void handleConfirmMoveToFolder(null)}
+                  className="flex w-full items-center justify-between rounded-[8px] border border-transparent px-3 py-2 text-left text-[13px] font-medium text-fg transition-colors hover:bg-hover disabled:pointer-events-none disabled:opacity-50 cursor-pointer"
+                >
+                  <span className="truncate">
+                    {workspaceSpace === 'personal'
+                      ? t.workspace.personalRoot
+                      : t.workspace.teamRoot}
+                  </span>
+                  <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                </button>
+              )}
+
+              {candidateFolders.map((fld) => (
+                <button
+                  key={fld.id}
+                  type="button"
+                  disabled={movingSubmitting || creatingInlineFolder}
+                  onClick={() => void handleConfirmMoveToFolder(fld.id)}
+                  className="flex w-full items-center justify-between gap-3 rounded-[8px] border border-transparent px-3 py-2 text-left text-[13px] text-fg transition-colors hover:bg-hover disabled:pointer-events-none disabled:opacity-50 cursor-pointer"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-accent" />
+                    <span className="truncate font-medium">{fld.name}</span>
+                  </span>
+                  <span className="shrink-0 text-[12px] text-fg-faint tabular-nums">
+                    {t.workspace.itemsCount(fld.canvas_count)}
+                  </span>
+                </button>
+              ))}
+
+              {!showRootTarget && candidateFolders.length === 0 && (
+                <div className="px-3 py-4 text-center text-[12px] text-fg-faint">
+                  {t.workspace.noOtherProjectsHint}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Inline Quick-Create Project */}
+        <div className="flex items-center gap-2 border-t border-line pt-3.5">
+          <Input
+            type="text"
+            disabled={creatingInlineFolder || movingSubmitting}
+            value={newFolderInlineName}
+            onChange={(e) => setNewFolderInlineName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleCreateFolderInsideMoveModal();
+              }
+            }}
+            placeholder={t.workspace.newFolderInlinePlaceholder}
+            className="flex-1"
+          />
+          <Button
+            variant="secondary"
+            size="md"
+            loading={creatingInlineFolder}
+            disabled={!newFolderInlineName.trim() || creatingInlineFolder || movingSubmitting}
+            onClick={() => void handleCreateFolderInsideMoveModal()}
+          >
+            {t.workspace.createShort}
+          </Button>
+        </div>
+      </Dialog>
+
+      {/* Delete / Space Transfer Confirmation Dialog */}
+      <ConfirmDialogModal
+        open={Boolean(deleteConfirm)}
+        danger={deleteConfirm?.kind !== 'move_space'}
+        confirmLabel={
+          deleteConfirm?.kind === 'move_space'
+            ? t.workspace.confirmMoveSpace
+            : t.workspace.confirmDelete
+        }
+        cancelLabel={t.workspace.cancel}
+        title={
+          deleteConfirm?.kind === 'move_space'
+            ? workspaceSpace === 'personal'
+              ? deleteConfirm.canvasIds.length > 1
+                ? t.workspace.moveBatchToTeamTitle
+                : t.workspace.moveSingleToTeamTitle
+              : deleteConfirm.canvasIds.length > 1
+                ? t.workspace.moveBatchToPersonalTitle
+                : t.workspace.moveSingleToPersonalTitle
+            : deleteConfirm?.kind === 'folder'
+              ? t.workspace.deleteFolderTitle
+              : deleteConfirm?.kind === 'batch_canvases'
+                ? t.workspace.deleteBatchCanvasesTitle
+                : t.workspace.deleteCanvasTitle
+        }
+        description={
+          deleteConfirm?.kind === 'move_space'
+            ? workspaceSpace === 'personal'
+              ? deleteConfirm.canvasIds.length > 1
+                ? t.workspace.moveBatchToTeamDesc(deleteConfirm.canvasIds.length, activeTeamName)
+                : t.workspace.moveSingleToTeamDesc(deleteConfirm.name ?? '', activeTeamName)
+              : deleteConfirm.canvasIds.length > 1
+                ? t.workspace.moveBatchToPersonalDesc(deleteConfirm.canvasIds.length)
+                : t.workspace.moveSingleToPersonalDesc(deleteConfirm.name ?? '')
+            : deleteConfirm?.kind === 'folder'
+              ? deleteConfirm.count > 0
+                ? t.workspace.deleteFolderWithItemsDesc(deleteConfirm.name, deleteConfirm.count)
+                : t.workspace.deleteFolderEmptyDesc(deleteConfirm.name)
+              : deleteConfirm?.kind === 'batch_canvases'
+                ? t.workspace.deleteBatchCanvasesDesc(deleteConfirm.count)
+                : t.workspace.deleteCanvasDesc(deleteConfirm?.name ?? '')
+        }
+        onCancel={() => setDeleteConfirm(null)}
+        onConfirm={() => {
+          const target = deleteConfirm;
+          setDeleteConfirm(null);
+          if (!target) return;
+          if (target.kind === 'move_space') {
+            void handleMoveToOtherSpace(target.canvasIds);
+          } else if (target.kind === 'folder') {
+            void handleDeleteFolder(target.id);
+          } else if (target.kind === 'canvas') {
+            void handleDeleteCanvas(target.id);
+          } else {
+            void handleBatchDelete(target.canvasIds);
+          }
+        }}
+      />
+
+      {/* Team Members & Invite Code Dialog */}
+      <TeamMembersModal
+        open={teamModalMode !== null}
+        initialMode={teamModalMode ?? 'manage'}
+        team={activeTeam}
+        onClose={() => setTeamModalMode(null)}
+        onChanged={() => {
+          void loadTeams();
+          void loadWorkspaceData();
+        }}
+      />
+    </div>
+  );
+}

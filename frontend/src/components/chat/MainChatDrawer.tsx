@@ -1,0 +1,2672 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Brain,
+  Check,
+  ChevronDown,
+  Globe,
+  Loader2,
+  Lock,
+  MessageSquare,
+  Mic,
+  PanelRightClose,
+  Pencil,
+  Plus,
+  Sparkles,
+  Square,
+  SquareDashedMousePointer,
+  Timer,
+  TimerOff,
+  Trash2,
+  Upload,
+  UserRound,
+  X,
+} from 'lucide-react';
+import {
+  approveRunGenerationsApi,
+  compactThreadMemoryApi,
+  confirmAgentActionApi,
+  deleteQueuedSteerApi,
+  downloadBatchZipApi,
+  rejectRunGenerationsApi,
+  revertReceptionRunApi,
+  stopReceptionRunApi,
+  triggerReceptionRun,
+  uploadAssetApi,
+} from '@/api';
+import { DrawerDeleteConfirmationCards } from '@/components/chat/ApprovalCards';
+import { ChatMessageCard } from '@/components/chat/ChatMessageCard';
+import {
+  AgentSignalBars,
+  formatTokens,
+} from '@/components/chat/chatHelpers';
+import {
+  type AttachedComposerFile,
+  ComposerAttachmentStrip,
+  type UploadedAssetPayload,
+} from '@/components/chat/ComposerAttachmentStrip';
+import {
+  CanvasMemoryPopover,
+  getMemoryScopeBannerLabel,
+  undoSavedMemory,
+} from '@/components/chat/CanvasMemoryPopover';
+import { ContextMeter } from '@/components/chat/ContextMeter';
+import {
+  ClientActionButtons,
+  LiveStreamProgressCard,
+  TaskBoardPanel,
+} from '@/components/chat/TaskProgressPanel';
+import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
+import {
+  type AtMentionCandidate,
+  AtMentionMenu,
+  type AtMentionMatch,
+  buildAtMentionCandidates,
+  detectAtMentionAtCursor,
+  spliceAtMention,
+} from '@/components/common/AtMentionMenu';
+import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
+import { LumenLogo } from '@/components/common/LumenLogo';
+import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
+import {
+  applySlashDirectorCommand,
+  detectSlashCommandQuery,
+  filterSlashCommands,
+  SlashCommandMenu,
+  type SlashCommandItem,
+} from '@/components/common/SlashCommandMenu';
+import { Button, IconButton, Tooltip } from '@/components/ui';
+import { AGENT_MODEL_OPTIONS, AGENT_THINKING_OPTIONS } from '@/config/models';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { findNonOverlappingPosition, resolveViewportFlowCenter } from '@/lib/viewportGeometry';
+import {
+  flushPendingNodeMutations,
+  mergeActiveCharacterCards,
+  runWithoutTemporalHistory,
+  useCanvasStore,
+} from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
+import {
+  type QueuedSteerItem,
+  type SettingsSection,
+  useRuntimeStore,
+} from '@/store/useRuntimeStore';
+import {
+  type AgentClientAction,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_LIMIT_TOKENS,
+  DEFAULT_PRECOMPACT_TOKENS,
+  type LumenNode,
+  type MessageAttachmentItem,
+} from '@/types/canvas';
+
+const EMPTY_REACTIONS: string[] = [];
+
+function isDefaultReceptionTitle(title?: string | null): boolean {
+  return (
+    !title ||
+    title === '总台' ||
+    title === '總台' ||
+    title === '主对话' ||
+    title === '主對話' ||
+    title === 'Agent'
+  );
+}
+
+export function MainChatDrawer({
+  willCollapse = false,
+}: {
+  willCollapse?: boolean;
+}) {
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
+  const activeFolderId = useCanvasStore((s) => s.activeFolderId);
+  const activeFolderName = useCanvasStore((s) => s.activeFolderName);
+  const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const activeCanvasOwnerName = useCanvasStore((s) => s.activeCanvasOwnerName);
+  const activeCanvasPendingRequestId = useCanvasStore((s) => s.activeCanvasPendingRequestId);
+  const activeCanvasTitle = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.title || '当前画布',
+  );
+  const receptionOpen = useCanvasStore((s) => s.receptionOpen);
+  const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
+  const activeThreadId = useCanvasStore((s) => s.activeThreadId);
+  const setActiveThreadId = useCanvasStore((s) => s.setActiveThreadId);
+  const createNewThreadInActiveCanvas = useCanvasStore((s) => s.createNewThreadInActiveCanvas);
+  const renameThreadInActiveCanvas = useCanvasStore((s) => s.renameThreadInActiveCanvas);
+  const deleteThreadInActiveCanvas = useCanvasStore((s) => s.deleteThreadInActiveCanvas);
+  const updateThreadTitle = useCanvasStore((s) => s.updateThreadTitle);
+  const threads = useCanvasStore((s) => s.threads);
+  const addNode = useCanvasStore((s) => s.addNode);
+  const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
+
+  // Separate selected node IDs from node content catalog so canvas clicks never re-render ChatMessageCards
+  const selectedIdsSig = useCanvasStore((s) => {
+    let sig = '';
+    for (const n of s.nodes) {
+      if (!n.hidden && n.selected && (n.type === 'mediaNode' || n.type === 'groupNode')) {
+        sig += `${n.id},`;
+      }
+    }
+    return sig;
+  });
+
+  const nodeContentSig = useCanvasStore((s) => {
+    let sig = '';
+    for (const n of s.nodes) {
+      if (n.hidden) continue;
+      if (n.type === 'mediaNode') {
+        const thumb = n.data.output?.thumbnail_url || '';
+        const url = n.data.output?.url || '';
+        const txt = String(n.data.output?.text || n.data.prompt || '');
+        sig += `M:${n.id}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${txt.length}:${txt.slice(0, 120)}|`;
+      } else if (n.type === 'groupNode') {
+        const members = (n.data.memberNodeIds ?? []).join(',');
+        sig += `G:${n.id}:${n.data.title}:${n.data.color ?? 'slate'}:${members}|`;
+      }
+    }
+    return sig;
+  });
+
+  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
+  const agentModel = usePreferencesStore((s) => s.agentModel);
+  const setAgentModel = usePreferencesStore((s) => s.setAgentModel);
+  const agentThinkingEffort = usePreferencesStore((s) => s.agentThinkingEffort);
+  const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
+  const agentWebSearch = usePreferencesStore((s) => s.agentWebSearch);
+  const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
+  const isDark = resolvedTheme === 'dark';
+
+  const messagesByThread = useRuntimeStore((s) => s.messagesByThread);
+  const streamingByThread = useRuntimeStore((s) => s.streamingByThread);
+  const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
+  const runCostByRunId = useRuntimeStore((s) => s.runCostByRunId);
+  const queuedSteers = useRuntimeStore((s) => s.queuedSteers);
+  const threadContextUsage = useRuntimeStore((s) => s.threadContextUsage);
+  const receptionWidth = useRuntimeStore((s) => s.receptionWidth);
+  const taskBoard = useRuntimeStore((s) => s.taskBoard);
+  const activeRunsByThread = useRuntimeStore((s) => s.activeRunsByThread);
+  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
+  const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
+  const reconcileUserMessageId = useRuntimeStore((s) => s.reconcileUserMessageId);
+  const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
+  const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
+  const clearThreadSuggestions = useRuntimeStore((s) => s.clearThreadSuggestions);
+  const markRunMessagesReverted = useRuntimeStore((s) => s.markRunMessagesReverted);
+  const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
+  const removeQueuedSteer = useRuntimeStore((s) => s.removeQueuedSteer);
+  const setThreadContextUsage = useRuntimeStore((s) => s.setThreadContextUsage);
+  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+  const showToast = useRuntimeStore((s) => s.showToast);
+  const memorySavedBanner = useRuntimeStore((s) => s.memorySavedBanner);
+  const setMemorySavedBanner = useRuntimeStore((s) => s.setMemorySavedBanner);
+  const composerDraft = useRuntimeStore((s) => s.composerDraft);
+  const setComposerDraft = useRuntimeStore((s) => s.setComposerDraft);
+  const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
+  const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
+  const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
+  const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
+  const pointAnchor = useRuntimeStore((s) => s.pointAnchor);
+  const setPointAnchor = useRuntimeStore((s) => s.setPointAnchor);
+  const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
+  const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
+  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
+  const composerExpandTick = useRuntimeStore((s) => s.composerExpandTick);
+  const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
+  const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
+
+  const { t } = useI18n();
+
+  const input = composerDraft;
+  const setInput = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const resolved =
+        typeof next === 'function' ? next(useRuntimeStore.getState().composerDraft) : next;
+      setComposerDraft(resolved);
+    },
+    [setComposerDraft],
+  );
+
+  const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [headerRenaming, setHeaderRenaming] = useState(false);
+  const [headerRenameText, setHeaderRenameText] = useState('');
+  const [menuRenamingThreadId, setMenuRenamingThreadId] = useState<string | null>(null);
+  const [menuRenameText, setMenuRenameText] = useState('');
+  const [deleteThreadTarget, setDeleteThreadTarget] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+  const [deletingThread, setDeletingThread] = useState(false);
+
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [agentModelMenuOpen, setAgentModelMenuOpen] = useState(false);
+  const [agentThinkingMenuOpen, setAgentThinkingMenuOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
+  const [liveThinkingOpen, setLiveThinkingOpen] = useState(true);
+  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
+  const [reactionsByMsg, setReactionsByMsg] = useState<Record<string, string[]>>({});
+  const [moreMenuMsgId, setMoreMenuMsgId] = useState<string | null>(null);
+  const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
+  const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
+  const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
+  const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
+  const [compactingThread, setCompactingThread] = useState(false);
+  const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
+  const [atMatch, setAtMatch] = useState<AtMentionMatch | null>(null);
+  const [atActiveIdx, setAtActiveIdx] = useState(0);
+  const [slashDismissedForInput, setSlashDismissedForInput] = useState<string | null>(null);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [excludedSelectedIds, setExcludedSelectedIds] = useState<Set<string>>(() => new Set());
+  const [attachedFiles, setAttachedFiles] = useState<AttachedComposerFile[]>([]);
+  const [awaitingSendUploads, setAwaitingSendUploads] = useState(false);
+  const [busySteerId, setBusySteerId] = useState<string | null>(null);
+  const [dragOverInput, setDragOverInput] = useState(false);
+
+  const composerBoxRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const threadMenuRef = useRef<HTMLDivElement | null>(null);
+  const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
+  const headerRenameDoneRef = useRef(false);
+  const menuRenameInputRef = useRef<HTMLInputElement | null>(null);
+  const headerClickTimerRef = useRef<number | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const agentModelMenuRef = useRef<HTMLDivElement | null>(null);
+  const agentThinkingMenuRef = useRef<HTMLDivElement | null>(null);
+  const fileUploadRef = useRef<HTMLInputElement | null>(null);
+  const attachedFilesRef = useRef<AttachedComposerFile[]>([]);
+  attachedFilesRef.current = attachedFiles;
+  const uploadPromisesRef = useRef<Map<string, Promise<UploadedAssetPayload | null>>>(new Map());
+  const unmountedRef = useRef(false);
+
+  const { dictating, toggleDictation, stopDictation } = useVoiceAsr({
+    onTranscript: setInput,
+    getCurrentText: () => useRuntimeStore.getState().composerDraft,
+    unsupportedMessage: '当前浏览器不支持语音输入，请使用 Chrome / Edge 或直接输入文字',
+  });
+
+  useEscapeLayer(
+    receptionOpen && Boolean(menuRenamingThreadId),
+    () => {
+      setMenuRenamingThreadId(null);
+      setMenuRenameText('');
+    },
+    LAYERS.INLINE_POPOVER + 2,
+  );
+
+  useEscapeLayer(
+    receptionOpen && headerRenaming,
+    () => {
+      headerRenameDoneRef.current = true;
+      setHeaderRenaming(false);
+      setHeaderRenameText('');
+      return true;
+    },
+    LAYERS.INLINE_POPOVER + 1,
+  );
+
+  const anyInlineMenuOpen = Boolean(
+    threadMenuOpen ||
+      plusMenuOpen ||
+      agentModelMenuOpen ||
+      agentThinkingMenuOpen ||
+      reactionPickerMsgId ||
+      moreMenuMsgId,
+  );
+
+  useEscapeLayer(
+    receptionOpen && anyInlineMenuOpen,
+    () => {
+      setThreadMenuOpen(false);
+      setPlusMenuOpen(false);
+      setAgentModelMenuOpen(false);
+      setAgentThinkingMenuOpen(false);
+      setReactionPickerMsgId(null);
+      setMoreMenuMsgId(null);
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEffect(() => {
+    if (!receptionOpen) {
+      headerRenameDoneRef.current = true;
+      setThreadMenuOpen(false);
+      setPlusMenuOpen(false);
+      setAgentModelMenuOpen(false);
+      setAgentThinkingMenuOpen(false);
+      setReactionPickerMsgId(null);
+      setMoreMenuMsgId(null);
+      setHeaderRenaming(false);
+      setMenuRenamingThreadId(null);
+      setAtMatch(null);
+    }
+  }, [receptionOpen]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    const promisesMap = uploadPromisesRef.current;
+    return () => {
+      unmountedRef.current = true;
+      if (headerClickTimerRef.current) window.clearTimeout(headerClickTimerRef.current);
+      for (const item of attachedFilesRef.current) {
+        if (item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      promisesMap.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (headerRenaming && headerRenameInputRef.current) {
+      const el = headerRenameInputRef.current;
+      el.focus({ preventScroll: true });
+      el.select();
+    }
+  }, [headerRenaming]);
+
+  useEffect(() => {
+    if (menuRenamingThreadId && menuRenameInputRef.current) {
+      const el = menuRenameInputRef.current;
+      el.focus({ preventScroll: true });
+      el.select();
+    }
+  }, [menuRenamingThreadId]);
+
+  useEffect(() => {
+    if (!threadMenuOpen) {
+      setMenuRenamingThreadId(null);
+      setMenuRenameText('');
+    }
+  }, [threadMenuOpen]);
+
+  // Auto-resize input textarea smoothly while preserving scroll offset
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const prevScroll = el.scrollTop;
+    el.style.height = '40px';
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    el.scrollTop = prevScroll;
+  }, [input]);
+
+  // Close popovers on outside click
+  useEffect(() => {
+    if (!anyInlineMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target as Node | null;
+      if (threadMenuOpen && threadMenuRef.current && tgt && !threadMenuRef.current.contains(tgt)) {
+        setThreadMenuOpen(false);
+      }
+      if (plusMenuOpen && plusMenuRef.current && tgt && !plusMenuRef.current.contains(tgt)) {
+        setPlusMenuOpen(false);
+      }
+      if (
+        agentModelMenuOpen &&
+        agentModelMenuRef.current &&
+        tgt &&
+        !agentModelMenuRef.current.contains(tgt)
+      ) {
+        setAgentModelMenuOpen(false);
+      }
+      if (
+        agentThinkingMenuOpen &&
+        agentThinkingMenuRef.current &&
+        tgt &&
+        !agentThinkingMenuRef.current.contains(tgt)
+      ) {
+        setAgentThinkingMenuOpen(false);
+      }
+      if (reactionPickerMsgId && !(tgt instanceof Element && tgt.closest('[data-msg-react]'))) {
+        setReactionPickerMsgId(null);
+      }
+      if (moreMenuMsgId && !(tgt instanceof Element && tgt.closest('[data-msg-more]'))) {
+        setMoreMenuMsgId(null);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [
+    anyInlineMenuOpen,
+    threadMenuOpen,
+    plusMenuOpen,
+    agentModelMenuOpen,
+    agentThinkingMenuOpen,
+    reactionPickerMsgId,
+    moreMenuMsgId,
+  ]);
+
+  const selectedCanvasIds = useMemo(
+    () => (selectedIdsSig ? selectedIdsSig.slice(0, -1).split(',') : []),
+    [selectedIdsSig],
+  );
+
+  const { nodesById, nodesByTitle, allMentionableNodes } = useMemo(() => {
+    void nodeContentSig;
+    const byId = new Map<string, LumenNode>();
+    const byTitle = new Map<string, LumenNode>();
+    const mentionable: LumenNode[] = [];
+    for (const n of useCanvasStore.getState().nodes) {
+      if (n.hidden) continue;
+      if (n.type === 'mediaNode' || n.type === 'groupNode') {
+        byId.set(n.id, n);
+        if (n.data.title) byTitle.set(n.data.title, n);
+        mentionable.push(n);
+      }
+    }
+    return {
+      nodesById: byId,
+      nodesByTitle: byTitle,
+      allMentionableNodes: mentionable,
+    };
+  }, [nodeContentSig]);
+
+  // Prune excludedSelectedIds when nodes are deselected on canvas so re-selecting brings them back
+  useEffect(() => {
+    setExcludedSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const selSet = new Set(selectedCanvasIds);
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (selSet.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [selectedCanvasIds]);
+
+  const effectiveComposerRefIds = useMemo(() => {
+    const activeSelected = selectedCanvasIds.filter((id) => !excludedSelectedIds.has(id));
+    return Array.from(new Set([...composerRefNodeIds, ...activeSelected]));
+  }, [composerRefNodeIds, excludedSelectedIds, selectedCanvasIds]);
+
+  const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
+  const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
+  const mergedCharacterCards = useMemo(
+    () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
+    [folderCharacterCards, canvasCharacterCards],
+  );
+  const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
+  const pendingComposerInsertText = useRuntimeStore((s) => s.pendingComposerInsertText);
+  const consumePendingComposerInsert = useRuntimeStore((s) => s.consumePendingComposerInsert);
+
+  useEffect(() => {
+    if (!pendingComposerInsertText || !receptionOpen || !canEditActiveCanvas) return;
+    const snippet = consumePendingComposerInsert();
+    if (!snippet) return;
+    setInput((prev) => {
+      const cleanPrev = prev.replace(/\s+$/, '');
+      return cleanPrev ? `${cleanPrev} ${snippet.trim()} ` : `${snippet.trim()} `;
+    });
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  }, [
+    canEditActiveCanvas,
+    consumePendingComposerInsert,
+    pendingComposerInsertText,
+    receptionOpen,
+    setInput,
+  ]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!receptionOpen || !atMatch) return [];
+    return buildAtMentionCandidates(allMentionableNodes, atMatch.query, {
+      characterCards: mergedCharacterCards,
+    });
+  }, [allMentionableNodes, atMatch, mergedCharacterCards, receptionOpen]);
+
+  const handleSelectMentionNode = (item: AtMentionCandidate) => {
+    if (!atMatch) return;
+    if (item.kind === 'character') {
+      const { nextText, nextCaret } = spliceAtMention(input, atMatch, item.card.name || '角色');
+      setInput(nextText);
+      setAtMatch(null);
+      setAtActiveIdx(0);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+      return;
+    }
+    const nd = item.node;
+    const { nextText, nextCaret } = spliceAtMention(input, atMatch, nd.data.title || '节点');
+    setInput(nextText);
+    if (!composerRefNodeIds.includes(nd.id)) {
+      setComposerRefNodes([...composerRefNodeIds, nd.id]);
+    }
+    setExcludedSelectedIds((prev) => {
+      if (!prev.has(nd.id)) return prev;
+      const next = new Set(prev);
+      next.delete(nd.id);
+      return next;
+    });
+    setAtMatch(null);
+    setAtActiveIdx(0);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  useEffect(() => {
+    if (slashDismissedForInput !== null && slashDismissedForInput !== input) {
+      setSlashDismissedForInput(null);
+    }
+  }, [input, slashDismissedForInput]);
+
+  const isSlashDismissed =
+    slashDismissedForInput !== null && slashDismissedForInput === input;
+
+  const slashQuery = useMemo(() => {
+    if (!receptionOpen || !canEditActiveCanvas || atMatch || isSlashDismissed) return null;
+    return detectSlashCommandQuery(input);
+  }, [atMatch, canEditActiveCanvas, input, isSlashDismissed, receptionOpen]);
+
+  const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
+
+  // Dismiss @mention / /slash menu when clicking outside composerBoxRef
+  useEffect(() => {
+    if (!receptionOpen || (!atMatch && slashCandidates.length === 0)) return;
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target as Node | null;
+      if (composerBoxRef.current && tgt && !composerBoxRef.current.contains(tgt)) {
+        setAtMatch(null);
+        if (slashCandidates.length > 0) {
+          setSlashDismissedForInput(input);
+        }
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [receptionOpen, atMatch, slashCandidates.length, input]);
+
+  const handleSelectSlashCommand = (item: SlashCommandItem) => {
+    setSlashDismissedForInput(null);
+    setSlashActiveIdx(0);
+    setAtMatch(null);
+    applySlashDirectorCommand(item, {
+      setText: setInput,
+      focusInput: () => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      },
+      onCloseComposerIfTool: () => {
+        setPlusMenuOpen(false);
+        setAgentModelMenuOpen(false);
+        setAgentThinkingMenuOpen(false);
+      },
+    });
+  };
+
+  const handleRemoveDrawerRefChip = (rid: string) => {
+    if (composerRefNodeIds.includes(rid)) {
+      removeComposerRefNode(rid);
+    }
+    if (selectedCanvasIds.includes(rid)) {
+      setExcludedSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.add(rid);
+        return next;
+      });
+    }
+  };
+
+  const receptionThread = threads.find((th) => th.role === 'reception_desk') ?? threads[0];
+  const currentThread = threads.find((th) => th.id === activeThreadId) ?? receptionThread;
+  const messages = currentThread ? (messagesByThread[currentThread.id] ?? []) : [];
+  const activeStream = currentThread ? streamingByThread[currentThread.id] : undefined;
+  const currentContextUsage = currentThread ? threadContextUsage[currentThread.id] : undefined;
+
+  const currentThreadRun = currentThread ? activeRunsByThread[currentThread.id] : undefined;
+  const threadRunId = currentThreadRun?.runId ?? activeStream?.runId ?? null;
+  const threadRunStatus = currentThreadRun?.status ?? (activeStream ? 'running' : null);
+
+  const isRunBusy =
+    Boolean(threadRunId) &&
+    (threadRunStatus === 'running' ||
+      threadRunStatus === 'planning' ||
+      threadRunStatus === 'waiting_generation' ||
+      threadRunStatus === 'waiting_approval');
+  const isLiveRunBusy = Boolean(activeStream || isRunBusy);
+  const activeRunCost = threadRunId ? runCostByRunId[threadRunId] : undefined;
+
+  const visibleTaskBoard = useMemo(() => {
+    if (!currentThread) return [];
+    if (currentThread.role === 'reception_desk') return taskBoard;
+    const knownRunIds = new Set<string>();
+    if (threadRunId) knownRunIds.add(threadRunId);
+    for (const m of messages) {
+      if (m.runId) knownRunIds.add(m.runId);
+    }
+    return taskBoard.filter(
+      (tk) => tk.threadId === currentThread.id || Boolean(tk.runId && knownRunIds.has(tk.runId)),
+    );
+  }, [currentThread, messages, taskBoard, threadRunId]);
+
+  const showTaskBoardInCurrent = Boolean(
+    currentThread?.role === 'reception_desk'
+      ? visibleTaskBoard.length > 0
+      : currentThread?.role === 'general' && messages.length > 0 && visibleTaskBoard.length > 0,
+  );
+
+  const visibleQueuedSteers = useMemo(() => {
+    if (!currentThread) return [];
+    return queuedSteers.filter((s) =>
+      s.threadId ? s.threadId === currentThread.id : currentThread.id === receptionThread?.id,
+    );
+  }, [currentThread, queuedSteers, receptionThread?.id]);
+
+  const latestThreadRunId = useMemo(() => {
+    if (threadRunId) return threadRunId;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.runId) return messages[i].runId!;
+    }
+    return null;
+  }, [messages, threadRunId]);
+
+  const visibleConfirmations = useMemo(() => {
+    if (!currentThread) return [];
+    return pendingConfirmations.filter((conf) => {
+      const belongsToThread = conf.threadId
+        ? conf.threadId === currentThread.id
+        : currentThread.id === receptionThread?.id;
+      if (!belongsToThread) return false;
+      if (conf.status === 'pending') return true;
+      return Boolean(latestThreadRunId && conf.runId === latestThreadRunId);
+    });
+  }, [currentThread, latestThreadRunId, pendingConfirmations, receptionThread?.id]);
+
+  // Smart auto-scroll: ONLY stick to bottom when user is already within ~120px of the bottom
+  const handleFeedScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom <= 120;
+  };
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || !isNearBottomRef.current) return;
+    requestAnimationFrame(() => {
+      if (isNearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }, [
+    messages.length,
+    isRunBusy,
+    threadRunStatus,
+    activeStream?.text,
+    activeStream?.thinking,
+    activeStream?.steps.length,
+    visibleConfirmations.length,
+    visibleQueuedSteers.length,
+  ]);
+
+  useEffect(() => {
+    if (!canEditActiveCanvas) {
+      if (dictating) stopDictation({ discardPending: true });
+      headerRenameDoneRef.current = true;
+      setHeaderRenaming(false);
+      setMenuRenamingThreadId(null);
+      setDeleteThreadTarget(null);
+      setPlusMenuOpen(false);
+      setAgentModelMenuOpen(false);
+      setAgentThinkingMenuOpen(false);
+      setMoreMenuMsgId(null);
+      setAtMatch(null);
+      uploadPromisesRef.current.clear();
+      if (attachedFilesRef.current.length > 0) {
+        for (const item of attachedFilesRef.current) {
+          if (item.previewUrl) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+        attachedFilesRef.current = [];
+        setAttachedFiles([]);
+      }
+    }
+  }, [canEditActiveCanvas, dictating, stopDictation]);
+
+  useEffect(() => {
+    if (!canEditActiveCanvas) return;
+    if (receptionOpen && (composerExpandTick > 0 || activeThreadId)) {
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          setAtMatch(detectAtMentionAtCursor(el.value, el.selectionStart));
+        }
+        const activeEl = document.activeElement;
+        if (
+          activeEl instanceof HTMLInputElement ||
+          (activeEl instanceof HTMLTextAreaElement && activeEl !== el)
+        ) {
+          return;
+        }
+        el?.focus();
+      });
+    }
+  }, [canEditActiveCanvas, receptionOpen, composerExpandTick, activeThreadId]);
+
+  const currentThreadDisplayTitle =
+    currentThread?.role === 'reception_desk' && isDefaultReceptionTitle(currentThread.title)
+      ? t.canvas.reception
+      : currentThread?.title || t.canvas.reception;
+
+  const canRenameCurrentThread = Boolean(
+    canEditActiveCanvas && currentThread && currentThread.role !== 'reception_desk',
+  );
+
+  const commitHeaderThreadRename = async () => {
+    if (headerRenameDoneRef.current) return;
+    headerRenameDoneRef.current = true;
+    const targetId = currentThread?.id;
+    const clean = headerRenameText.trim();
+    setHeaderRenaming(false);
+    setHeaderRenameText('');
+    if (!targetId || !clean || !canRenameCurrentThread) return;
+    if (clean === currentThread?.title) return;
+    await useCanvasStore.getState().renameThreadInActiveCanvas(targetId, clean);
+  };
+
+  const commitMenuThreadRename = async (threadId: string) => {
+    const clean = menuRenameText.trim();
+    setMenuRenamingThreadId(null);
+    setMenuRenameText('');
+    if (!clean || !canEditActiveCanvas) return;
+    await renameThreadInActiveCanvas(threadId, clean);
+  };
+
+  const handleConfirmDeleteThread = async () => {
+    if (!deleteThreadTarget || deletingThread) return;
+    setDeletingThread(true);
+    try {
+      await deleteThreadInActiveCanvas(deleteThreadTarget.id);
+      setDeleteThreadTarget(null);
+    } finally {
+      setDeletingThread(false);
+    }
+  };
+
+  const handleClosePanel = useCallback(() => {
+    setReceptionOpen(false);
+  }, [setReceptionOpen]);
+
+  const handleFocusCanvasNode = useCallback(
+    (nodeId: string) => {
+      pulseHighlightNode(nodeId);
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          nodes: s.nodes.map((n) => ({ ...n, selected: n.id === nodeId })),
+        }));
+      });
+      requestViewportFocus({ nodeIds: [nodeId], highlight: true, ts: Date.now() });
+    },
+    [pulseHighlightNode, requestViewportFocus],
+  );
+
+  const handlePreviewCanvasNode = useCallback(
+    (nodeId: string) => {
+      handleFocusCanvasNode(nodeId);
+      const nd = useCanvasStore.getState().nodes.find((n) => n.id === nodeId);
+      if (nd && nd.type === 'mediaNode') {
+        openFullscreenNode(nodeId);
+      }
+    },
+    [handleFocusCanvasNode, openFullscreenNode],
+  );
+
+  const handleCopyText = useCallback((id: string, textToCopy: string) => {
+    void navigator.clipboard?.writeText(textToCopy);
+    setCopiedId(id);
+    window.setTimeout(() => {
+      setCopiedId((cur) => (cur === id ? null : cur));
+    }, 1400);
+  }, []);
+
+  const handleToggleReaction = useCallback((msgId: string, emoji: string) => {
+    setReactionsByMsg((prev) => {
+      const cur = prev[msgId] ?? [];
+      const next = cur.includes(emoji) ? cur.filter((e) => e !== emoji) : [...cur, emoji];
+      return { ...prev, [msgId]: next };
+    });
+    setReactionPickerMsgId(null);
+  }, []);
+
+  const handleToggleSummary = useCallback((msgId: string) => {
+    setOpenThinkingIds((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  }, []);
+
+  const handleToggleReactionPicker = useCallback((msgId: string) => {
+    setReactionPickerMsgId((cur) => (cur === msgId ? null : msgId));
+  }, []);
+
+  const handleToggleMoreMenu = useCallback((msgId: string) => {
+    setMoreMenuMsgId((cur) => (cur === msgId ? null : msgId));
+  }, []);
+
+  const handleCloseMoreMenu = useCallback(() => {
+    setMoreMenuMsgId(null);
+  }, []);
+
+  const handleSaveAsTextNode = useCallback(
+    (content: string) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      const pos = findNonOverlappingPosition(
+        resolveViewportFlowCenter(),
+        useCanvasStore.getState().nodes,
+      );
+      addNode('text', pos, {
+        title: '对话摘录',
+        executionMode: 'manual',
+        output: {
+          text: content,
+          active_version: 1,
+          versions: [
+            {
+              version: 1,
+              prompt: '从会话保存',
+              created_at: new Date().toISOString(),
+              text: content,
+            },
+          ],
+        },
+      });
+    },
+    [addNode, showToast],
+  );
+
+  const handleOpenSettings = useCallback(
+    (sec: SettingsSection) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      openSettingsModal(true, sec);
+    },
+    [openSettingsModal, showToast],
+  );
+
+  const handleRevertRun = async (runId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || revertingRunId) return;
+    if (isRunBusy && threadRunId === runId) {
+      showToast('任务正在运行中，请先停止后再撤销', 'warning');
+      return;
+    }
+    setRevertingRunId(runId);
+    try {
+      const res = await revertReceptionRunApi(activeCanvasId, runId);
+      markRunMessagesReverted(runId);
+      const skippedText =
+        res.skipped && res.skipped.length > 0
+          ? `；跳过 ${res.skipped.length} 项（${res.skipped
+              .map((s) => `${s.title || s.node_id}: ${s.reason}`)
+              .join('、')}）`
+          : '';
+      showToast(
+        `已撤销 ${res.reverted} 项画布操作${skippedText}`,
+        res.skipped && res.skipped.length > 0 ? 'warning' : 'success',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
+    } finally {
+      setRevertingRunId(null);
+    }
+  };
+
+  const handleApproveRun = async (runId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
+    setApprovingRunId(runId);
+    try {
+      await approveRunGenerationsApi(activeCanvasId, runId);
+      useRuntimeStore.getState().setWaitingApprovalMinimized(false);
+      setActiveRun(runId, 'waiting_generation', currentThread?.id);
+      useRuntimeStore
+        .getState()
+        .setComposerBanner({ kind: 'delivered', agentText: '已确认，继续生成...' });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
+    } finally {
+      setApprovingRunId((cur) => (cur === runId ? null : cur));
+    }
+  };
+
+  const handleRejectRun = async (runId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
+    setRejectingRunId(runId);
+    try {
+      await rejectRunGenerationsApi(activeCanvasId, runId);
+      useRuntimeStore.getState().setWaitingApprovalMinimized(false);
+      setActiveRun(null, 'completed', currentThread?.id);
+      useRuntimeStore.getState().setComposerBanner(null);
+      showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
+    } finally {
+      setRejectingRunId((cur) => (cur === runId ? null : cur));
+    }
+  };
+
+  const handleConfirmRequest = async (runId: string, requestId: string, approve: boolean) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !runId || confirmingRequestId) return;
+    setConfirmingRequestId(requestId);
+    try {
+      const res = await confirmAgentActionApi(activeCanvasId, runId, requestId, approve);
+      resolvePendingConfirmation(requestId, res.approved);
+      if (res.approved) {
+        const cnt = res.deleted_node_ids?.length ?? 0;
+        showToast(cnt > 0 ? `已删除 ${cnt} 个节点（支持撤销）` : '已确认执行删除', 'success');
+      } else {
+        showToast('已取消该删除请求', 'info');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '处理确认失败', 'warning');
+    } finally {
+      setConfirmingRequestId(null);
+    }
+  };
+
+  const handleCompactThread = async () => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (!activeCanvasId || !currentThread || compactingThread || isRunBusy) return;
+    const tid = currentThread.id;
+    setCompactingThread(true);
+    try {
+      const res = await compactThreadMemoryApi(activeCanvasId, tid);
+      const freshPrev = useRuntimeStore.getState().threadContextUsage[tid];
+      const nextCompactedCount =
+        typeof res.compacted_count === 'number'
+          ? res.compacted_count
+          : (freshPrev?.compacted_count ?? 0) + (res.compacted ? 1 : 0);
+      const resolvedSysTokens = res.system_tokens ?? freshPrev?.system_tokens;
+      const resolvedToolsTokens = res.tools_tokens ?? freshPrev?.tools_tokens;
+      const hasSysOrTools =
+        resolvedSysTokens !== undefined || resolvedToolsTokens !== undefined;
+      const nextMsgTokens =
+        typeof res.message_tokens === 'number' && res.message_tokens > 0
+          ? Math.max(
+              res.message_tokens,
+              hasSysOrTools
+                ? res.after_tokens - (resolvedSysTokens ?? 0) - (resolvedToolsTokens ?? 0)
+                : 0,
+            )
+          : hasSysOrTools
+            ? Math.max(
+                0,
+                res.after_tokens - (resolvedSysTokens ?? 0) - (resolvedToolsTokens ?? 0),
+              )
+            : (res.message_tokens ?? freshPrev?.message_tokens);
+      const resolvedSummary =
+        res.summary || res.summary_preview || freshPrev?.summary_preview;
+
+      setThreadContextUsage(tid, {
+        tokens: res.after_tokens,
+        limit_tokens: res.limit_tokens ?? freshPrev?.limit_tokens ?? DEFAULT_LIMIT_TOKENS,
+        precompact_tokens:
+          res.precompact_tokens ?? freshPrev?.precompact_tokens ?? DEFAULT_PRECOMPACT_TOKENS,
+        context_window: res.context_window ?? freshPrev?.context_window ?? DEFAULT_CONTEXT_WINDOW,
+        cache_hit_rate: freshPrev?.cache_hit_rate ?? null,
+        compacted_count: nextCompactedCount,
+        ...(resolvedSysTokens !== undefined ? { system_tokens: resolvedSysTokens } : {}),
+        ...(resolvedToolsTokens !== undefined ? { tools_tokens: resolvedToolsTokens } : {}),
+        ...(nextMsgTokens !== undefined ? { message_tokens: nextMsgTokens } : {}),
+        ...(resolvedSummary ? { summary_preview: resolvedSummary } : {}),
+      });
+      if (res.compacted) {
+        showToast(
+          `已压缩整理会话记忆：${formatTokens(res.before_tokens)} → ${formatTokens(res.after_tokens)}`,
+          'success',
+        );
+      } else {
+        showToast('当前会话上下文仍很精简，暂无需压缩', 'info');
+      }
+      setThreadMenuOpen(false);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '压缩整理记忆失败', 'warning');
+    } finally {
+      setCompactingThread(false);
+    }
+  };
+
+  const handleDeleteSteerInternal = async (
+    steer: QueuedSteerItem,
+    restoreToInput: boolean,
+  ) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (busySteerId) return;
+    const targetRunId =
+      steer.runId ||
+      (threadRunId && threadRunId !== 'pending' ? threadRunId : null) ||
+      latestThreadRunId;
+    const targetTid = steer.threadId ?? currentThread?.id ?? null;
+
+    setBusySteerId(steer.id);
+    try {
+      if (activeCanvasId && targetRunId && !steer.id.startsWith('steer_')) {
+        await deleteQueuedSteerApi(activeCanvasId, targetRunId, steer.id);
+      }
+      removeQueuedSteer(steer.id, { threadId: targetTid, content: steer.content });
+      if (restoreToInput) {
+        setInput((prev) =>
+          prev.trim() ? `${prev.trim()}\n${steer.content}` : steer.content,
+        );
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            const len = el.value.length;
+            el.setSelectionRange(len, len);
+          }
+        });
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '移除排队插话失败';
+      const isAlreadyConsumed =
+        errMsg.includes('409') ||
+        errMsg.includes('已被处理') ||
+        errMsg.includes('不存在') ||
+        errMsg.includes('Run not found');
+      if (isAlreadyConsumed) {
+        removeQueuedSteer(steer.id, { keepMessageBubble: true });
+        showToast('该插话已被 Agent 接收处理', 'info');
+      } else {
+        showToast(errMsg, 'warning');
+      }
+    } finally {
+      setBusySteerId((cur) => (cur === steer.id ? null : cur));
+    }
+  };
+
+  const handleRecallSteer = (steer: QueuedSteerItem) => {
+    void handleDeleteSteerInternal(steer, true);
+  };
+
+  const handleRemoveSteer = (steer: QueuedSteerItem) => {
+    void handleDeleteSteerInternal(steer, false);
+  };
+
+  const handleClientAction = async (act: AgentClientAction, key: string) => {
+    if (act.action === 'open_settings') {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      const sec = act.label.includes('预算') ? 'preferences' : 'providers';
+      openSettingsModal(true, sec);
+      return;
+    }
+    if (act.action === 'open_preview') {
+      const targetId = act.nodeIds?.[0];
+      if (targetId) {
+        handleFocusCanvasNode(targetId);
+        const nd = nodesById.get(targetId);
+        if (nd && nd.type === 'mediaNode') {
+          openFullscreenNode(targetId);
+        }
+      }
+      return;
+    }
+    if (act.action === 'download_zip') {
+      if (downloadingActionKey) return;
+      setDownloadingActionKey(key);
+      try {
+        await downloadBatchZipApi({ node_ids: act.nodeIds ?? [] });
+        showToast('已开始打包下载素材', 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '打包下载失败', 'warning');
+      } finally {
+        setDownloadingActionKey(null);
+      }
+    }
+  };
+
+  const startSingleFileUpload = useCallback(
+    (itemId: string, file: File): Promise<UploadedAssetPayload | null> => {
+      const existing = uploadPromisesRef.current.get(itemId);
+      if (existing) return existing;
+
+      setAttachedFiles((prev) =>
+        prev.map((f) =>
+          f.id === itemId ? { ...f, status: 'uploading', error: undefined } : f,
+        ),
+      );
+
+      const originCanvasId = useCanvasStore.getState().activeCanvasId;
+      const p = uploadAssetApi(file, { spaceType: activeSpaceType })
+        .then((uploaded): UploadedAssetPayload => {
+          if (
+            !unmountedRef.current &&
+            useCanvasStore.getState().activeCanvasId === originCanvasId
+          ) {
+            setAttachedFiles((prev) =>
+              prev.map((f) =>
+                f.id === itemId
+                  ? {
+                      ...f,
+                      status: 'done',
+                      uploadedAsset: uploaded,
+                      error: undefined,
+                    }
+                  : f,
+              ),
+            );
+          }
+          return uploaded;
+        })
+        .catch((err): null => {
+          const errMsg = err instanceof Error ? err.message : '上传素材失败';
+          if (
+            !unmountedRef.current &&
+            useCanvasStore.getState().activeCanvasId === originCanvasId
+          ) {
+            setAttachedFiles((prev) =>
+              prev.map((f) =>
+                f.id === itemId ? { ...f, status: 'error', error: errMsg } : f,
+              ),
+            );
+          }
+          return null;
+        })
+        .finally(() => {
+          uploadPromisesRef.current.delete(itemId);
+        });
+
+      uploadPromisesRef.current.set(itemId, p);
+      return p;
+    },
+    [activeSpaceType],
+  );
+
+  const prevCanvasIdRef = useRef(activeCanvasId);
+
+  // Revoke preview URLs and clear pending attachments whenever activeCanvasId switches;
+  // if initial mount transitions from '' -> canvasId, kick off any queued uploads.
+  useEffect(() => {
+    if (prevCanvasIdRef.current === activeCanvasId) return;
+    const hadPrevCanvas = Boolean(prevCanvasIdRef.current);
+    prevCanvasIdRef.current = activeCanvasId;
+
+    if (!hadPrevCanvas && activeCanvasId) {
+      for (const item of attachedFilesRef.current) {
+        if (
+          item.status === 'uploading' &&
+          !item.uploadedAsset &&
+          !uploadPromisesRef.current.has(item.id)
+        ) {
+          void startSingleFileUpload(item.id, item.file);
+        }
+      }
+      return;
+    }
+
+    uploadPromisesRef.current.clear();
+    if (attachedFilesRef.current.length > 0) {
+      for (const item of attachedFilesRef.current) {
+        if (item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      attachedFilesRef.current = [];
+      setAttachedFiles([]);
+    }
+  }, [activeCanvasId, startSingleFileUpload]);
+
+  const handleAddFiles = (files: File[]) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (files.length === 0) return;
+    setPlusMenuOpen(false);
+    const newItems: AttachedComposerFile[] = [];
+    for (const file of files) {
+      const check = validateMediaUploadFile(file);
+      if (!check.ok) {
+        useRuntimeStore
+          .getState()
+          .setComposerBanner({ kind: 'error', text: check.error || '文件校验未通过' });
+        continue;
+      }
+      const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const previewUrl = URL.createObjectURL(file);
+      newItems.push({
+        id,
+        file,
+        modality: check.modality,
+        previewUrl,
+        status: 'uploading',
+      });
+    }
+    if (newItems.length === 0) return;
+
+    setAttachedFiles((prev) => [...prev, ...newItems]);
+    if (activeCanvasId) {
+      for (const item of newItems) {
+        void startSingleFileUpload(item.id, item.file);
+      }
+    }
+  };
+
+  const handleRetryAttachedFile = (fileId: string) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    const target = attachedFilesRef.current.find((f) => f.id === fileId);
+    if (!target || !activeCanvasId) return;
+    void startSingleFileUpload(target.id, target.file);
+  };
+
+  const handleRemoveAttachedFile = (fileId: string) => {
+    uploadPromisesRef.current.delete(fileId);
+    setAttachedFiles((prev) => {
+      const target = prev.find((f) => f.id === fileId);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((f) => f.id !== fileId);
+    });
+  };
+
+  const sendPrompt = async (
+    rawText: string,
+    explicitNodeIds?: string[],
+    bypassByok = false,
+    fromComposer = false,
+  ) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (awaitingSendUploads) return;
+    if (dictating) stopDictation({ discardPending: true });
+
+    const pendingComposerFiles = fromComposer ? [...attachedFilesRef.current] : [];
+    if (pendingComposerFiles.some((f) => f.status === 'error')) {
+      showToast('有附件上传失败，请点击缩略图重试或移除后再发送', 'warning');
+      return;
+    }
+
+    const firstFileName = pendingComposerFiles[0]?.file.name ?? '';
+    const text =
+      rawText.trim() ||
+      (firstFileName
+        ? `基于参考素材「${firstFileName}」进行画布分析与创作`
+        : '');
+    if (!text || !activeCanvasId) return;
+
+    const baseNodeIds = explicitNodeIds ?? effectiveComposerRefIds;
+    const submittedAnchor = fromComposer ? useRuntimeStore.getState().pointAnchor : null;
+
+    const curProvider = useRuntimeStore.getState().providerStatus;
+    if (!bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
+      useRuntimeStore
+        .getState()
+        .setPendingByokAction(() => sendPrompt(rawText, explicitNodeIds, true, fromComposer));
+      showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
+
+    // Resolve uploaded assets: zero upload wait if already 'done'; await existing in-flight promises otherwise
+    const resolvedAssets: {
+      item: AttachedComposerFile;
+      asset: UploadedAssetPayload;
+    }[] = [];
+
+    if (pendingComposerFiles.length > 0) {
+      const needsWait = pendingComposerFiles.some((f) => !f.uploadedAsset);
+      if (needsWait) {
+        setAwaitingSendUploads(true);
+      }
+      try {
+        const results = await Promise.all(
+          pendingComposerFiles.map(async (item) => {
+            if (item.uploadedAsset) {
+              return { item, asset: item.uploadedAsset };
+            }
+            const uploaded = await startSingleFileUpload(item.id, item.file);
+            return uploaded ? { item, asset: uploaded } : null;
+          }),
+        );
+        if (results.some((r) => r === null)) {
+          showToast('部分素材上传失败，请点击重试后再发送', 'warning');
+          return;
+        }
+        for (const r of results) {
+          if (r) resolvedAssets.push(r);
+        }
+      } finally {
+        if (needsWait) {
+          setAwaitingSendUploads(false);
+        }
+      }
+    }
+
+    const uploadedNodeIds: string[] = [];
+    const wireAttachments: Record<string, unknown>[] = [];
+    if (resolvedAssets.length > 0) {
+      const basePos = submittedAnchor ?? resolveViewportFlowCenter();
+      resolvedAssets.forEach(({ item, asset }, idx) => {
+        const curNodes = useCanvasStore.getState().nodes;
+        const pos = findNonOverlappingPosition(basePos, curNodes, idx);
+        const cleanTitle =
+          item.file.name.replace(/\.[^.]+$/, '').slice(0, 28) || '上传素材';
+        const nid = addNode(item.modality, pos, {
+          title: cleanTitle,
+          executionMode: 'manual',
+          params: { is_uploaded: true },
+          output: {
+            url: asset.url,
+            thumbnail_url: asset.thumbnail_url || asset.url,
+            mime_type: item.file.type,
+            active_version: 1,
+            versions: [
+              {
+                version: 1,
+                prompt: `上传素材: ${item.file.name}`,
+                created_at: new Date().toISOString(),
+                url: asset.url,
+                thumbnail_url: asset.thumbnail_url || asset.url,
+                mime_type: item.file.type,
+              },
+            ],
+          },
+        });
+        if (!nid) return;
+        setNodeRuntime(nid, { status: 'done', progress: 100 });
+        uploadedNodeIds.push(nid);
+        wireAttachments.push({
+          id: asset.id,
+          name: item.file.name,
+          url: asset.url,
+          thumbnail_url: asset.thumbnail_url || asset.url,
+          mime_type: item.file.type,
+          node_id: nid,
+        });
+      });
+
+      const sentIds = new Set(resolvedAssets.map((r) => r.item.id));
+      setAttachedFiles((prev) => {
+        for (const f of prev) {
+          if (sentIds.has(f.id) && f.previewUrl) {
+            URL.revokeObjectURL(f.previewUrl);
+          }
+        }
+        return prev.filter((f) => !sentIds.has(f.id));
+      });
+    }
+
+    const boundNodeIds = Array.from(new Set([...baseNodeIds, ...uploadedNodeIds]));
+
+    if (fromComposer) {
+      setInput('');
+      setAtMatch(null);
+      setPointAnchor(null);
+      setExcludedSelectedIds(new Set());
+      clearComposerRefNodes();
+    }
+    isNearBottomRef.current = true;
+
+    const targetThreadId = currentThread?.id ?? receptionThread?.id ?? '';
+    useRuntimeStore.getState().setLastSubmittedPrompt({
+      text,
+      selectedNodeIds: boundNodeIds,
+      pointAnchor: submittedAnchor,
+    });
+    useRuntimeStore.getState().dismissFloatingAgentCard();
+
+    const tempMsgId = `msg_${Date.now()}`;
+    if (targetThreadId) {
+      clearThreadSuggestions(targetThreadId);
+      appendThreadMessage(targetThreadId, {
+        id: tempMsgId,
+        role: 'user',
+        content: text,
+        selectedNodeIds: boundNodeIds,
+        attachments:
+          wireAttachments.length > 0
+            ? (wireAttachments as unknown as MessageAttachmentItem[])
+            : undefined,
+        createdAt: new Date().toISOString(),
+      });
+      if (!isRunBusy) {
+        startThreadStreaming(targetThreadId, 'pending');
+      }
+    }
+
+    try {
+      if (boundNodeIds.length > 0) {
+        await flushPendingNodeMutations(boundNodeIds);
+      }
+      const res = await triggerReceptionRun(activeCanvasId, text, {
+        threadId: targetThreadId || undefined,
+        selectedNodeIds: boundNodeIds,
+        attachments: wireAttachments,
+        pointAnchor: submittedAnchor,
+      });
+      if (res.thread_title && res.thread_id) {
+        updateThreadTitle(res.thread_id, res.thread_title);
+      }
+      if (res.message_id && (res.thread_id || targetThreadId)) {
+        reconcileUserMessageId(res.thread_id || targetThreadId, tempMsgId, res.message_id);
+      }
+      if (res.status === 'queued') {
+        showToast('已排队，将在下一步处理你的插话', 'info');
+      } else {
+        const resolvedTid = res.thread_id || targetThreadId;
+        setActiveRun(res.run_id, res.status, resolvedTid || undefined);
+        if (resolvedTid) {
+          startThreadStreaming(resolvedTid, res.run_id);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '发送失败，请检查配置后重试';
+      if (targetThreadId && !isRunBusy) {
+        clearThreadStreaming(targetThreadId);
+      }
+      useRuntimeStore.getState().setComposerBanner({ kind: 'error', text: msg });
+      if (targetThreadId) {
+        appendThreadMessage(targetThreadId, {
+          id: `msg_err_${Date.now()}`,
+          role: 'assistant',
+          isError: true,
+          content: msg,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+  };
+
+  const handleStopActiveRun = async () => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    const targetTid = currentThread?.id;
+    const targetRid = threadRunId && threadRunId !== 'pending' ? threadRunId : null;
+    const rt = useRuntimeStore.getState();
+    if (targetTid) {
+      rt.clearThreadStreaming(targetTid);
+      rt.clearQueuedSteers(targetTid);
+      if (targetRid) {
+        rt.appendThreadMessage(targetTid, {
+          id: `msg_stop_${targetRid}`,
+          role: 'system_stopped',
+          content: '你已停止本次回复',
+          runId: targetRid,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+    rt.setAgentCursor(null);
+    setActiveRun(targetRid, 'cancelled', targetTid);
+    if (!activeCanvasId || !targetRid) return;
+    await stopReceptionRunApi(activeCanvasId, targetRid).catch(() => {});
+  };
+
+  const sendPromptRef = useRef(sendPrompt);
+  sendPromptRef.current = sendPrompt;
+
+  const handleRevertRunRef = useRef(handleRevertRun);
+  handleRevertRunRef.current = handleRevertRun;
+
+  const handleClientActionRef = useRef(handleClientAction);
+  handleClientActionRef.current = handleClientAction;
+
+  const handleCardSendPrompt = useCallback(
+    (promptText: string, explicitNodeIds?: string[]) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      void sendPromptRef.current(promptText, explicitNodeIds);
+    },
+    [showToast],
+  );
+
+  const handleCardRevertRun = useCallback(
+    (rid: string) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      void handleRevertRunRef.current(rid);
+    },
+    [showToast],
+  );
+
+  const handleCardClientAction = useCallback((act: AgentClientAction, key: string) => {
+    void handleClientActionRef.current(act, key);
+  }, []);
+
+  const showLiveStreamCard = isLiveRunBusy;
+  const liveCostWarn = Boolean(
+    activeRunCost &&
+      activeRunCost.budgetCny &&
+      activeRunCost.budgetCny > 0 &&
+      activeRunCost.spentCny / activeRunCost.budgetCny >= 0.8,
+  );
+
+  const isCompactComposer = receptionWidth < 380;
+  const activeAgentModelOpt =
+    AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
+  const activeThinkingOpt =
+    AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+
+  const canSendComposer =
+    !awaitingSendUploads &&
+    (Boolean(input.trim()) || attachedFiles.some((f) => f.status !== 'error'));
+
+  return (
+    <aside
+      className={`relative flex h-full w-full flex-col bg-shell text-fg transition-opacity duration-150 @container/copilot ${
+        !receptionOpen ? 'opacity-0' : willCollapse ? 'opacity-45' : 'opacity-100'
+      }`}
+    >
+      {/* Signature Brand Sweep when a run/stream is active on the current thread */}
+      {isLiveRunBusy && (
+        <div className="lumen-run-sweep pointer-events-none absolute inset-x-0 top-0 z-20 h-[2px]" />
+      )}
+
+      <input
+        ref={fileUploadRef}
+        type="file"
+        multiple
+        accept="image/*,video/*,audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length > 0) {
+            handleAddFiles(picked);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Header: Session Switcher + Running Dot | ContextMeter + Memory + New Session + Collapse */}
+      <header className="flex h-[48px] shrink-0 items-center justify-between gap-1.5 border-b border-line px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {/* Session Switcher Dropdown + Inline Rename */}
+          <div ref={threadMenuRef} className="relative flex min-w-0">
+            {headerRenaming ? (
+              <input
+                ref={headerRenameInputRef}
+                type="text"
+                value={headerRenameText}
+                maxLength={64}
+                onChange={(e) => setHeaderRenameText(e.target.value)}
+                onBlur={() => {
+                  if (headerRenameDoneRef.current) return;
+                  void commitHeaderThreadRename();
+                }}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitHeaderThreadRename();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    headerRenameDoneRef.current = true;
+                    setHeaderRenaming(false);
+                    setHeaderRenameText('');
+                  }
+                }}
+                className="h-7 w-36 max-w-full rounded-[8px] border border-accent bg-panel px-2 text-[13px] font-semibold text-fg outline-none ring-2 ring-accent-ring"
+              />
+            ) : (
+              <button
+                type="button"
+                title={
+                  canRenameCurrentThread
+                    ? '单击切换会话 · 双击重命名当前会话'
+                    : '切换会话'
+                }
+                onClick={() => {
+                  if (!canRenameCurrentThread) {
+                    setThreadMenuOpen((v) => !v);
+                    return;
+                  }
+                  if (headerClickTimerRef.current) {
+                    window.clearTimeout(headerClickTimerRef.current);
+                  }
+                  headerClickTimerRef.current = window.setTimeout(() => {
+                    headerClickTimerRef.current = null;
+                    setThreadMenuOpen((v) => !v);
+                  }, 170);
+                }}
+                onDoubleClick={(e) => {
+                  if (!canRenameCurrentThread || !currentThread) return;
+                  e.stopPropagation();
+                  if (headerClickTimerRef.current) {
+                    window.clearTimeout(headerClickTimerRef.current);
+                    headerClickTimerRef.current = null;
+                  }
+                  headerRenameDoneRef.current = false;
+                  setThreadMenuOpen(false);
+                  setHeaderRenameText(currentThread.title);
+                  setHeaderRenaming(true);
+                }}
+                className="inline-flex h-7 min-w-0 max-w-full items-center gap-1 rounded-[8px] px-2 text-[13px] font-semibold text-fg transition-colors hover:bg-control cursor-pointer"
+              >
+                <span className="truncate">{currentThreadDisplayTitle}</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 text-fg-faint transition-transform duration-150 ${
+                    threadMenuOpen ? 'rotate-180' : ''
+                  }`}
+                  strokeWidth={1.75}
+                />
+              </button>
+            )}
+
+            {threadMenuOpen && (
+              <div
+                style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                className="lumen-anim-popover-tl absolute top-full left-0 mt-1.5 w-[min(276px,calc(100vw-24px))] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+              >
+                <div className="max-h-60 space-y-0.5 overflow-y-auto">
+                  {threads.length === 0 ? (
+                    <div className="px-2.5 py-4 text-center text-[12px] text-fg-faint">
+                      {t.canvas.noThreads}
+                    </div>
+                  ) : (
+                    threads.map((th) => {
+                      const active = th.id === currentThread?.id;
+                      const isRenamingRow = menuRenamingThreadId === th.id;
+                      const thRun = activeRunsByThread[th.id];
+                      const thStream = streamingByThread[th.id];
+                      const isThreadSpinning =
+                        Boolean(thStream) ||
+                        thRun?.status === 'running' ||
+                        thRun?.status === 'planning' ||
+                        thRun?.status === 'waiting_generation';
+                      const hasPendingConfirmForThread = pendingConfirmations.some(
+                        (c) =>
+                          c.status === 'pending' &&
+                          (c.threadId
+                            ? c.threadId === th.id
+                            : th.id === receptionThread?.id),
+                      );
+                      const isThreadWaitingApproval =
+                        thRun?.status === 'waiting_approval' || hasPendingConfirmForThread;
+                      const rowTitle =
+                        th.role === 'reception_desk' && isDefaultReceptionTitle(th.title)
+                          ? t.canvas.reception
+                          : th.title;
+                      const canManageRow = canEditActiveCanvas && th.role !== 'reception_desk';
+
+                      if (isRenamingRow) {
+                        return (
+                          <div
+                            key={th.id}
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex items-center gap-1 rounded-[8px] border border-accent bg-panel px-2 py-1 ring-2 ring-accent-ring"
+                          >
+                            <input
+                              ref={menuRenameInputRef}
+                              type="text"
+                              value={menuRenameText}
+                              maxLength={64}
+                              onChange={(e) => setMenuRenameText(e.target.value)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  void commitMenuThreadRename(th.id);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setMenuRenamingThreadId(null);
+                                  setMenuRenameText('');
+                                }
+                              }}
+                              className="h-6 min-w-0 flex-1 bg-transparent text-[12px] font-medium text-fg outline-none"
+                            />
+                            <button
+                              type="button"
+                              title="保存"
+                              disabled={!menuRenameText.trim()}
+                              onClick={() => void commitMenuThreadRename(th.id)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-accent text-accent-fg hover:bg-accent-hover disabled:opacity-40 cursor-pointer"
+                            >
+                              <Check className="h-3 w-3" strokeWidth={2} />
+                            </button>
+                            <button
+                              type="button"
+                              title="取消"
+                              onClick={() => {
+                                setMenuRenamingThreadId(null);
+                                setMenuRenameText('');
+                              }}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-fg-muted hover:bg-control hover:text-fg cursor-pointer"
+                            >
+                              <X className="h-3 w-3" strokeWidth={1.75} />
+                            </button>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={th.id}
+                          className={`group/thitem flex items-center justify-between gap-1 rounded-[8px] px-2 py-1.5 text-[13px] transition-colors ${
+                            active
+                              ? 'bg-control font-semibold text-fg'
+                              : 'text-fg-muted hover:bg-hover hover:text-fg'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveThreadId(th.id);
+                              setThreadMenuOpen(false);
+                            }}
+                            onDoubleClick={(e) => {
+                              if (!canManageRow) return;
+                              e.stopPropagation();
+                              setMenuRenameText(th.title);
+                              setMenuRenamingThreadId(th.id);
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                          >
+                            {th.role === 'reception_desk' ? (
+                              <Sparkles
+                                className="h-3.5 w-3.5 shrink-0 text-accent"
+                                strokeWidth={1.75}
+                              />
+                            ) : (
+                              <MessageSquare
+                                className="h-3.5 w-3.5 shrink-0 text-fg-faint"
+                                strokeWidth={1.75}
+                              />
+                            )}
+                            <span className="truncate">{rowTitle}</span>
+                          </button>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {isThreadSpinning && (
+                              <Loader2
+                                className="h-3.5 w-3.5 shrink-0 animate-spin text-accent"
+                                aria-label="运行中"
+                              />
+                            )}
+                            {isThreadWaitingApproval && (
+                              <span
+                                title="有待确认操作"
+                                className="inline-flex h-4 items-center rounded-[5px] border border-warn/30 bg-warn/14 px-1.5 text-[11px] leading-none font-medium text-warn tabular-nums"
+                              >
+                                待确认
+                              </span>
+                            )}
+                            {canManageRow && (
+                              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/thitem:opacity-100 group-focus-within/thitem:opacity-100">
+                                <button
+                                  type="button"
+                                  title="重命名会话"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setMenuRenameText(th.title);
+                                    setMenuRenamingThreadId(th.id);
+                                  }}
+                                  className="flex h-6 w-6 items-center justify-center rounded-[6px] text-fg-muted hover:bg-control hover:text-fg cursor-pointer"
+                                >
+                                  <Pencil className="h-3 w-3" strokeWidth={1.75} />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="删除会话"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setThreadMenuOpen(false);
+                                    setDeleteThreadTarget({ id: th.id, title: th.title });
+                                  }}
+                                  className="flex h-6 w-6 items-center justify-center rounded-[6px] text-fg-muted hover:bg-danger/12 hover:text-danger cursor-pointer"
+                                >
+                                  <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {canEditActiveCanvas && (
+                  <div className="mt-1 border-t border-line pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThreadMenuOpen(false);
+                        void createNewThreadInActiveCanvas();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
+                      <span>{t.canvas.newChat}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Live Running Status Indicator */}
+          {isLiveRunBusy && (
+            <span
+              title="正在运行"
+              className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-fg-faint select-none"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-accent animate-pulse" />
+              <span className="hidden @[380px]/copilot:inline">运行中</span>
+            </span>
+          )}
+        </div>
+
+        {/* Right Header Controls (Uncrowded at 310px) */}
+        <div className="flex shrink-0 items-center gap-0.5">
+          {canEditActiveCanvas && currentThread && (
+            <ContextMeter
+              usage={currentContextUsage}
+              isRunBusy={isRunBusy}
+              compacting={compactingThread}
+              compact={receptionWidth < 390}
+              onCompact={() => void handleCompactThread()}
+            />
+          )}
+
+          <CanvasMemoryPopover readOnly={!canEditActiveCanvas} />
+
+          {canEditActiveCanvas && (
+            <Tooltip label={t.canvas.newChat} side="bottom">
+              <IconButton
+                size="sm"
+                aria-label={t.canvas.newChat}
+                onClick={() => void createNewThreadInActiveCanvas()}
+              >
+                <Plus className="h-4 w-4" strokeWidth={1.75} />
+              </IconButton>
+            </Tooltip>
+          )}
+
+          <Tooltip label="收起面板" shortcut="Ctrl+J" side="bottom">
+            <IconButton
+              size="sm"
+              aria-label="收起面板"
+              onClick={handleClosePanel}
+            >
+              <PanelRightClose className="h-4 w-4" strokeWidth={1.75} />
+            </IconButton>
+          </Tooltip>
+        </div>
+      </header>
+
+      {/* Conversation Feed */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleFeedScroll}
+        className="flex-1 overflow-x-hidden overflow-y-auto px-4 py-4"
+      >
+        {messages.length === 0 &&
+        !showTaskBoardInCurrent &&
+        !showLiveStreamCard &&
+        visibleConfirmations.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center px-4 text-center">
+            <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-[12px] border border-line bg-panel shadow-lm-sm">
+              <LumenLogo size={22} tone={isDark ? 'light' : 'dark'} />
+            </div>
+            <h2 className="text-[14px] font-semibold text-fg">{currentThreadDisplayTitle}</h2>
+            <p className="mt-1.5 max-w-[260px] text-[12px] leading-relaxed text-fg-faint">
+              {t.canvas.receptionEmptyDesc}
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {messages.map((m, idx) => {
+              let nextUserMessage: (typeof messages)[number] | null = null;
+              for (let j = idx + 1; j < messages.length; j += 1) {
+                const cand = messages[j];
+                if (cand.role === 'system_compacted' || cand.role === 'system_stopped') {
+                  continue;
+                }
+                if (cand.role === 'user') {
+                  nextUserMessage = cand;
+                }
+                break;
+              }
+              const isLast = idx === messages.length - 1;
+              return (
+                <ChatMessageCard
+                  key={m.id}
+                  message={m}
+                  prevMessage={idx > 0 ? messages[idx - 1] : null}
+                  nextMessage={nextUserMessage}
+                  isLastMessage={isLast}
+                  showLiveStreamCard={isLast ? showLiveStreamCard : false}
+                  readOnly={!canEditActiveCanvas}
+                  nodesById={nodesById}
+                  nodesByTitle={nodesByTitle}
+                  copiedId={copiedId === m.id ? copiedId : null}
+                  summaryOpen={Boolean(openThinkingIds[m.id])}
+                  reactions={reactionsByMsg[m.id] ?? EMPTY_REACTIONS}
+                  reactionPickerOpen={reactionPickerMsgId === m.id}
+                  moreMenuOpen={moreMenuMsgId === m.id}
+                  isRunBusy={isRunBusy}
+                  activeRunId={threadRunId}
+                  revertingRunId={revertingRunId}
+                  downloadingActionKey={m.clientActions?.length ? downloadingActionKey : null}
+                  onToggleSummary={handleToggleSummary}
+                  onFocusNode={handleFocusCanvasNode}
+                  onPreviewNode={handlePreviewCanvasNode}
+                  onCopyText={handleCopyText}
+                  onToggleReaction={handleToggleReaction}
+                  onToggleReactionPicker={handleToggleReactionPicker}
+                  onToggleMoreMenu={handleToggleMoreMenu}
+                  onCloseMoreMenu={handleCloseMoreMenu}
+                  onSaveAsTextNode={handleSaveAsTextNode}
+                  onSendPrompt={handleCardSendPrompt}
+                  onRevertRun={handleCardRevertRun}
+                  onOpenSettings={handleOpenSettings}
+                  onClientAction={handleCardClientAction}
+                />
+              );
+            })}
+
+            {showLiveStreamCard && (
+              <LiveStreamProgressCard
+                threadRunStatus={threadRunStatus}
+                threadRunId={threadRunId}
+                activeStream={activeStream}
+                activeRunCost={activeRunCost}
+                liveCostWarn={liveCostWarn}
+                liveThinkingOpen={liveThinkingOpen}
+                onToggleLiveThinking={() => setLiveThinkingOpen((v) => !v)}
+                showTaskBoardInCurrent={showTaskBoardInCurrent}
+                approvingRunId={approvingRunId}
+                rejectingRunId={rejectingRunId}
+                onApproveRun={(rid) => void handleApproveRun(rid)}
+                onRejectRun={(rid) => void handleRejectRun(rid)}
+                nodesByTitle={nodesByTitle}
+                onFocusNode={handleFocusCanvasNode}
+                onOpenSettings={handleOpenSettings}
+                visibleQueuedSteers={visibleQueuedSteers}
+                busySteerId={busySteerId}
+                onRecallSteer={handleRecallSteer}
+                onRemoveSteer={handleRemoveSteer}
+                readOnly={!canEditActiveCanvas}
+                renderLiveClientActions={() => (
+                  <ClientActionButtons
+                    actions={activeStream?.clientActions ?? []}
+                    keyPrefix="live"
+                    downloadingActionKey={downloadingActionKey}
+                    onClientAction={(act, key) => void handleClientAction(act, key)}
+                    readOnly={!canEditActiveCanvas}
+                  />
+                )}
+              />
+            )}
+
+            <DrawerDeleteConfirmationCards
+              confirmations={visibleConfirmations}
+              confirmingRequestId={confirmingRequestId}
+              readOnly={!canEditActiveCanvas}
+              onFocusNode={handleFocusCanvasNode}
+              onConfirmRequest={(runId, requestId, approve) =>
+                void handleConfirmRequest(runId, requestId, approve)
+              }
+            />
+
+            {showTaskBoardInCurrent && (
+              <TaskBoardPanel
+                title={t.canvas.taskBoardTitle}
+                tasks={visibleTaskBoard}
+                isRunBusy={isRunBusy}
+                threadRunStatus={threadRunStatus}
+                threadRunId={threadRunId}
+                approvingRunId={approvingRunId}
+                rejectingRunId={rejectingRunId}
+                readOnly={!canEditActiveCanvas}
+                onStopRun={() => void handleStopActiveRun()}
+                onSelectTask={(task) => {
+                  if (task.targetNodeId) handleFocusCanvasNode(task.targetNodeId);
+                  if (task.threadId) setActiveThreadId(task.threadId);
+                }}
+                onApproveRun={(rid) => void handleApproveRun(rid)}
+                onRejectRun={(rid) => void handleRejectRun(rid)}
+              />
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Composer Card (or Read-Only Bar) */}
+      <div className="shrink-0 px-3 pt-1.5 pb-3">
+        {receptionOpen && memorySavedBanner && (
+          <div className="lumen-anim-pill-float mb-2 flex items-center justify-between gap-2 rounded-[8px] border border-accent/25 bg-accent-soft px-3 py-1.5 text-[12px] text-fg">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Brain className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+              <span className="shrink-0 font-medium text-accent">
+                {getMemoryScopeBannerLabel(memorySavedBanner.scope)}：
+              </span>
+              <span className="truncate text-fg">{memorySavedBanner.memory.text}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {(memorySavedBanner.scope === 'user' ||
+                (canEditActiveCanvas &&
+                  (memorySavedBanner.scope !== 'project' || activeFolderCanEdit))) && (
+                <button
+                  type="button"
+                  onClick={() => void undoSavedMemory(memorySavedBanner)}
+                  className="font-medium text-fg hover:underline cursor-pointer"
+                >
+                  撤销
+                </button>
+              )}
+              <button
+                type="button"
+                title="关闭"
+                onClick={() => setMemorySavedBanner(null)}
+                className="text-fg-muted hover:text-fg cursor-pointer"
+              >
+                <X className="h-3 w-3" strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!canEditActiveCanvas ? (
+          <div className="flex flex-col gap-2.5 rounded-[12px] border border-warn/30 bg-panel px-3.5 py-3 text-[12px] text-fg shadow-lm-sm">
+            <div className="flex items-start gap-2">
+              <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />
+              <p className="leading-relaxed text-fg-muted">
+                当前为只读浏览模式，可查看完整会话记录与画布节点详情。
+              </p>
+            </div>
+            <div className="flex items-center justify-end">
+              {activeCanvasPendingRequestId ? (
+                <span className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/12 px-2.5 py-1 text-[11px] font-medium text-warn">
+                  等待作者审批中…
+                </span>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    if (!activeCanvasId) return;
+                    openRequestEditModal({
+                      resourceType: 'canvas',
+                      resourceId: activeCanvasId,
+                      resourceTitle: activeCanvasTitle,
+                      folderId: activeFolderId,
+                      folderName: activeFolderName,
+                      ownerName: activeCanvasOwnerName,
+                    });
+                  }}
+                >
+                  申请编辑权限
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div
+            ref={composerBoxRef}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverInput(true);
+            }}
+            onDragLeave={() => setDragOverInput(false)}
+            onDrop={(e) => {
+              setDragOverInput(false);
+              const dropped = Array.from(e.dataTransfer?.files ?? []).filter(
+                (f) =>
+                  f.type.startsWith('image/') ||
+                  f.type.startsWith('video/') ||
+                  f.type.startsWith('audio/'),
+              );
+              if (dropped.length > 0) {
+                e.preventDefault();
+                e.stopPropagation();
+                handleAddFiles(dropped);
+              }
+            }}
+            className={`relative flex flex-col gap-2 rounded-[12px] border bg-panel px-3 pt-2.5 pb-2 shadow-lm-sm transition-[border-color,box-shadow] duration-150 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent-ring ${
+              dragOverInput
+                ? 'border-accent bg-accent-soft/40 ring-2 ring-accent-ring'
+                : 'border-line-strong'
+            }`}
+          >
+            {receptionOpen && atMatch && mentionCandidates.length > 0 ? (
+              <AtMentionMenu
+                candidates={mentionCandidates}
+                activeIndex={atActiveIdx}
+                onSelect={handleSelectMentionNode}
+                onHoverIndex={setAtActiveIdx}
+                onDismiss={() => setAtMatch(null)}
+                className="absolute bottom-full left-0 mb-2 max-w-full"
+              />
+            ) : receptionOpen && slashCandidates.length > 0 ? (
+              <SlashCommandMenu
+                commands={slashCandidates}
+                activeIndex={slashActiveIdx}
+                onSelect={handleSelectSlashCommand}
+                onHoverIndex={setSlashActiveIdx}
+                onDismiss={() => setSlashDismissedForInput(input)}
+                className="absolute bottom-full left-0 mb-2 max-w-full"
+              />
+            ) : null}
+
+            <ComposerAttachmentStrip
+              effectiveRefIds={effectiveComposerRefIds}
+              selectedCanvasIds={selectedCanvasIds}
+              composerRefNodeIds={composerRefNodeIds}
+              nodesById={nodesById}
+              attachedFiles={attachedFiles}
+              pointAnchor={pointAnchor}
+              onFocusNode={handleFocusCanvasNode}
+              onRemoveRefChip={handleRemoveDrawerRefChip}
+              onRetryFile={handleRetryAttachedFile}
+              onRemoveFile={handleRemoveAttachedFile}
+              onClearPointAnchor={() => setPointAnchor(null)}
+            />
+
+            <textarea
+              ref={textareaRef}
+              data-reception-input="true"
+              value={input}
+              onPaste={(e) => {
+                const items = Array.from(e.clipboardData?.items ?? []);
+                const mediaFiles: File[] = [];
+                for (const it of items) {
+                  if (
+                    it.kind === 'file' &&
+                    (it.type.startsWith('image/') ||
+                      it.type.startsWith('video/') ||
+                      it.type.startsWith('audio/'))
+                  ) {
+                    const f = it.getAsFile();
+                    if (f) mediaFiles.push(f);
+                  }
+                }
+                if (mediaFiles.length > 0) {
+                  e.preventDefault();
+                  handleAddFiles(mediaFiles);
+                }
+              }}
+              onChange={(e) => {
+                const v = e.target.value;
+                setInput(v);
+                setSlashDismissedForInput(null);
+                setSlashActiveIdx(0);
+                setAtMatch(detectAtMentionAtCursor(v, e.target.selectionStart));
+                setAtActiveIdx(0);
+              }}
+              onKeyUp={(e) => {
+                if (
+                  e.key === 'ArrowLeft' ||
+                  e.key === 'ArrowRight' ||
+                  e.key === 'Home' ||
+                  e.key === 'End'
+                ) {
+                  setAtMatch(
+                    detectAtMentionAtCursor(e.currentTarget.value, e.currentTarget.selectionStart),
+                  );
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+                if (atMatch && mentionCandidates.length > 0) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setAtActiveIdx((i) => (i + 1) % mentionCandidates.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setAtActiveIdx(
+                      (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
+                    );
+                    return;
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const chosen =
+                      mentionCandidates[
+                        Math.min(Math.max(0, atActiveIdx), mentionCandidates.length - 1)
+                      ];
+                    if (chosen) handleSelectMentionNode(chosen);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setAtMatch(null);
+                    return;
+                  }
+                }
+
+                if (!atMatch && slashCandidates.length > 0) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSlashActiveIdx((i) => (i + 1) % slashCandidates.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSlashActiveIdx(
+                      (i) => (i - 1 + slashCandidates.length) % slashCandidates.length,
+                    );
+                    return;
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const chosen =
+                      slashCandidates[
+                        Math.min(Math.max(0, slashActiveIdx), slashCandidates.length - 1)
+                      ];
+                    if (chosen) handleSelectSlashCommand(chosen);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSlashDismissedForInput(input);
+                    return;
+                  }
+                }
+
+                if (e.defaultPrevented) return;
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void sendPrompt(input, undefined, false, true);
+                }
+              }}
+              rows={2}
+              placeholder={
+                isRunBusy
+                  ? '运行中，可输入插话补充指令...'
+                  : '继续描述，输入 / 调用技能，@ 引用节点'
+              }
+              className="min-h-[40px] max-h-[140px] w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
+            />
+
+            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+              <div className="flex min-w-0 flex-1 items-center gap-1">
+                {/* '+' Reference & Character Menu */}
+                <div ref={plusMenuRef} className="relative shrink-0">
+                  {plusMenuOpen && (
+                    <div
+                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-52 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          startRefPickSession({
+                            targetNodeId: '__reception__',
+                            targetTitle: currentThread?.title || '当前会话',
+                            allowedModalities: ['text', 'image', 'video', 'audio'],
+                            initialSelectedIds: composerRefNodeIds,
+                            onConfirmIds: (ids) => setComposerRefNodes(ids),
+                          });
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                      >
+                        <SquareDashedMousePointer
+                          className="h-4 w-4 shrink-0 text-fg-muted"
+                          strokeWidth={1.75}
+                        />
+                        <span>在画布选择参考节点</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => fileUploadRef.current?.click()}
+                        className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                      >
+                        <Upload className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                        <span>上传本地图片/音视频</span>
+                      </button>
+                      <div className="my-1 border-t border-line" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          openCharacterModal(true);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-2.5">
+                          <UserRound
+                            className="h-4 w-4 shrink-0 text-fg-muted"
+                            strokeWidth={1.75}
+                          />
+                          <span>角色资产卡 (@角色)</span>
+                        </span>
+                        {mergedCharacterCards.length > 0 && (
+                          <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono text-[11px] leading-none text-fg-muted tabular-nums">
+                            {mergedCharacterCards.length}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlusMenuOpen((v) => !v);
+                      setAgentModelMenuOpen(false);
+                      setAgentThinkingMenuOpen(false);
+                    }}
+                    title="添加参考或管理角色卡"
+                    className={`flex h-[26px] w-[26px] items-center justify-center rounded-[6px] border transition-colors cursor-pointer ${
+                      plusMenuOpen
+                        ? 'border-line-strong bg-control text-fg'
+                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                    }`}
+                  >
+                    <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                </div>
+
+                {/* Agent Base Model Chip */}
+                <div ref={agentModelMenuRef} className="relative min-w-0">
+                  {agentModelMenuOpen && (
+                    <div
+                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-56 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                    >
+                      {AGENT_MODEL_OPTIONS.map((opt) => {
+                        const isSelected = opt.id === agentModel;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setAgentModel(opt.id);
+                              setAgentModelMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              isSelected ? 'bg-control' : 'hover:bg-hover'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div
+                                className={`truncate text-[12px] text-fg ${
+                                  isSelected ? 'font-semibold' : 'font-medium'
+                                }`}
+                              >
+                                {opt.label}
+                              </div>
+                              <div className="mt-0.5 truncate text-[11px] text-fg-faint">
+                                {opt.desc}
+                              </div>
+                            </div>
+                            {isSelected && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAgentModelMenuOpen((v) => !v);
+                      setAgentThinkingMenuOpen(false);
+                      setPlusMenuOpen(false);
+                    }}
+                    title={`Agent 底座模型：${activeAgentModelOpt.label}`}
+                    className="inline-flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                  >
+                    <span className="truncate">
+                      {isCompactComposer ? activeAgentModelOpt.shortLabel : activeAgentModelOpt.label}
+                    </span>
+                    <ChevronDown
+                      className={`h-3 w-3 shrink-0 opacity-70 transition-transform ${
+                        agentModelMenuOpen ? 'rotate-180' : ''
+                      }`}
+                      strokeWidth={1.75}
+                    />
+                  </button>
+                </div>
+
+                {/* Official DeepSeek Thinking Intensity Chip */}
+                <div ref={agentThinkingMenuRef} className="relative shrink-0">
+                  {agentThinkingMenuOpen && (
+                    <div
+                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-40 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                    >
+                      {AGENT_THINKING_OPTIONS.map((opt) => {
+                        const isSelected = opt.id === agentThinkingEffort;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setAgentThinkingEffort(opt.id);
+                              setAgentThinkingMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-control font-semibold text-fg'
+                                : 'text-fg-muted hover:bg-hover hover:text-fg'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              {opt.id === 'auto' ? (
+                                <Sparkles className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
+                              ) : opt.id === 'none' ? (
+                                <TimerOff
+                                  className="h-3.5 w-3.5 text-fg-faint"
+                                  strokeWidth={1.75}
+                                />
+                              ) : (
+                                <Timer className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
+                              )}
+                              <span>{opt.label}</span>
+                            </span>
+                            {isSelected && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAgentThinkingMenuOpen((v) => !v);
+                      setAgentModelMenuOpen(false);
+                      setPlusMenuOpen(false);
+                    }}
+                    title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
+                    className={`inline-flex h-[26px] items-center rounded-[6px] border border-line bg-control text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer ${
+                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                    }`}
+                  >
+                    {activeThinkingOpt.id === 'auto' ? (
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+                    ) : (
+                      <AgentSignalBars bars={activeThinkingOpt.bars} />
+                    )}
+                    {!isCompactComposer && <span>思考 · {activeThinkingOpt.shortLabel}</span>}
+                  </button>
+                </div>
+
+                {/* Smart Web Search Toggle Chip */}
+                <button
+                  type="button"
+                  aria-pressed={agentWebSearch}
+                  onClick={() => setAgentWebSearch(!agentWebSearch)}
+                  title="开启后支持实时联网搜索与网页抓取（¥0.005/次）"
+                  className={`inline-flex h-[26px] shrink-0 items-center rounded-[6px] border text-[12px] font-medium transition-colors cursor-pointer ${
+                    receptionWidth < 420 ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                  } ${
+                    agentWebSearch
+                      ? 'border-accent/40 bg-accent-soft text-accent'
+                      : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  {receptionWidth >= 420 && <span>联网</span>}
+                </button>
+              </div>
+
+              {/* Bottom-Right Circle-to-Agent, Mic & Send / Stop */}
+              <div className="flex shrink-0 items-center gap-0.5">
+                <Tooltip label="圈画给 Agent" shortcut="A">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      setAgentModelMenuOpen(false);
+                      setAgentThinkingMenuOpen(false);
+                      setAtMatch(null);
+                      setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
+                    }}
+                    aria-label="圈画给 Agent"
+                    className={`flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors cursor-pointer ${
+                      canvasToolMode === 'annotate'
+                        ? 'bg-accent-soft text-accent'
+                        : 'text-fg-muted hover:bg-control hover:text-fg'
+                    }`}
+                  >
+                    <SquareDashedMousePointer className="h-4 w-4" strokeWidth={1.75} />
+                  </button>
+                </Tooltip>
+
+                <Tooltip label="语音输入">
+                  <button
+                    type="button"
+                    onClick={toggleDictation}
+                    aria-label="语音输入"
+                    className={`flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors cursor-pointer ${
+                      dictating
+                        ? 'bg-danger text-white animate-pulse'
+                        : 'text-fg-muted hover:bg-control hover:text-fg'
+                    }`}
+                  >
+                    <Mic className="h-4 w-4" strokeWidth={1.75} />
+                  </button>
+                </Tooltip>
+
+                {isRunBusy && (
+                  <Tooltip label="停止本次回复">
+                    <button
+                      type="button"
+                      onClick={() => void handleStopActiveRun()}
+                      aria-label="停止本次回复"
+                      className="flex h-7 w-7 items-center justify-center rounded-[8px] border border-line-strong bg-control text-fg transition-colors hover:bg-hover cursor-pointer"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                    </button>
+                  </Tooltip>
+                )}
+
+                {(!isRunBusy || canSendComposer) && (
+                  <button
+                    type="button"
+                    onClick={() => void sendPrompt(input, undefined, false, true)}
+                    disabled={!canSendComposer}
+                    title={isRunBusy ? '发送插话（将在下一步处理）' : '发送 (Enter)'}
+                    className={`lm-press ml-0.5 flex h-7 w-7 items-center justify-center rounded-[8px] transition cursor-pointer ${
+                      canSendComposer
+                        ? 'bg-accent text-accent-fg hover:bg-accent-hover'
+                        : 'bg-control text-fg-faint opacity-50 cursor-not-allowed'
+                    }`}
+                  >
+                    {awaitingSendUploads ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ArrowUp className="h-4 w-4" strokeWidth={2} />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Confirmed Thread Delete Dialog */}
+      <ConfirmDialogModal
+        open={Boolean(deleteThreadTarget)}
+        title="删除会话"
+        description={`确定删除会话「${deleteThreadTarget?.title || ''}」吗？会话内的历史消息将被永久移除，画布上的节点不会受影响。`}
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        danger
+        loading={deletingThread}
+        onCancel={() => {
+          if (!deletingThread) setDeleteThreadTarget(null);
+        }}
+        onConfirm={() => void handleConfirmDeleteThread()}
+      />
+    </aside>
+  );
+}

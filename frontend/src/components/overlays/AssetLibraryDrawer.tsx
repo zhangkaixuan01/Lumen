@@ -1,0 +1,1168 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Bookmark,
+  Check,
+  CheckSquare,
+  Copy,
+  Download,
+  FileText,
+  Folder,
+  FolderPlus,
+  History,
+  LayoutTemplate,
+  Music,
+  Search,
+  Trash2,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  createAssetFolderApi,
+  deleteAssetApi,
+  deleteAssetFolderApi,
+  deleteTemplateApi,
+  downloadBatchZipApi,
+  duplicateAssetApi,
+  fetchAssetFoldersApi,
+  fetchAssetsApi,
+  fetchTemplatesApi,
+  updateAssetApi,
+  uploadAssetFile,
+} from '@/api';
+import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
+import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import {
+  Badge,
+  Button,
+  Chip,
+  EmptyState,
+  IconButton,
+  SegmentedControl,
+  Skeleton,
+} from '@/components/ui';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { usePresence } from '@/hooks/usePresence';
+import { LAYERS } from '@/lib/layers';
+import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore, type LibraryTab } from '@/store/useRuntimeStore';
+import { useTeamStore } from '@/store/useTeamStore';
+import type {
+  AssetItem,
+  NodeModality,
+  SpaceType,
+  WorkflowTemplateItem,
+  WorkflowTemplateNodeSpec,
+} from '@/types/canvas';
+
+type TemplateScopeFilter = 'all' | 'mine' | 'team';
+
+const MODALITY_SHORT: Record<NodeModality, string> = {
+  image: '图',
+  video: '视频',
+  text: '文本',
+  audio: '音频',
+};
+
+const MODALITY_DOT_VAR: Record<string, string> = {
+  image: 'var(--lm-mod-image)',
+  video: 'var(--lm-mod-video)',
+  audio: 'var(--lm-mod-audio)',
+  text: 'var(--lm-mod-text)',
+};
+
+const GROUP_DOT_COLOR: Record<string, string> = {
+  blue: 'var(--lm-mod-text)',
+  emerald: 'var(--lm-mod-audio)',
+  amber: 'var(--lm-accent)',
+  rose: 'var(--lm-mod-image)',
+  violet: 'var(--lm-mod-video)',
+};
+
+function summarizeTemplateModalities(nodes?: WorkflowTemplateNodeSpec[]): string {
+  if (!nodes || nodes.length === 0) return '';
+  const counts: Record<NodeModality, number> = {
+    image: 0,
+    video: 0,
+    text: 0,
+    audio: 0,
+  };
+  for (const nd of nodes) {
+    if (nd.node_type in counts) {
+      counts[nd.node_type] += 1;
+    }
+  }
+  const order: NodeModality[] = ['image', 'video', 'text', 'audio'];
+  return order
+    .filter((m) => counts[m] > 0)
+    .map((m) => `${counts[m]} ${MODALITY_SHORT[m]}`)
+    .join(' · ');
+}
+
+export function AssetLibraryDrawer({
+  getViewportCenter,
+}: {
+  getViewportCenter: () => { x: number; y: number };
+}) {
+  const assetDrawerOpen = useRuntimeStore((s) => s.assetDrawerOpen);
+  const setAssetDrawerOpen = useRuntimeStore((s) => s.setAssetDrawerOpen);
+  const sidebarCollapsed = useRuntimeStore((s) => s.sidebarCollapsed);
+  const sidebarWidth = useRuntimeStore((s) => s.sidebarWidth);
+  const activeTab = useRuntimeStore((s) => s.libraryTab);
+  const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
+  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const showToast = useRuntimeStore((s) => s.showToast);
+
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const addNode = useCanvasStore((s) => s.addNode);
+  const applyWorkflowTemplate = useCanvasStore((s) => s.applyWorkflowTemplate);
+
+  const isAuthenticated = useAuthStore((s) => Boolean(s.token && s.user));
+  const activeTeamId = useTeamStore((s) => s.activeTeamId);
+  const teams = useTeamStore((s) => s.teams);
+  const loadTeams = useTeamStore((s) => s.loadTeams);
+  const effectiveTeamId =
+    activeTeamId || teams.find((t) => t.is_default)?.id || teams[0]?.id || '';
+
+  const [spaceScope, setSpaceScope] = useState<SpaceType>('personal');
+  const [mediaFilter, setMediaFilter] = useState<string>('');
+  const [searchKw, setSearchKw] = useState('');
+  const [folders, setFolders] = useState<string[]>([]);
+  const [activeFolder, setActiveFolder] = useState<string | null>(null);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [addingFolder, setAddingFolder] = useState(false);
+
+  // Assets & History state
+  const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [historyProjectScope, setHistoryProjectScope] = useState<'current' | 'all'>('all');
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
+
+  // Templates state
+  const [templates, setTemplates] = useState<WorkflowTemplateItem[]>([]);
+  const [templateScope, setTemplateScope] = useState<TemplateScopeFilter>('all');
+
+  const [loading, setLoading] = useState(false);
+  const [pendingLibraryAction, setPendingLibraryAction] = useState<
+    | {
+        kind: 'template' | 'asset' | 'asset_folder' | 'move_asset_team';
+        id: string;
+        name: string;
+      }
+    | null
+  >(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  const newFolderWrapRef = useRef<HTMLDivElement | null>(null);
+  const creatingFolderRef = useRef(false);
+  const cancellingFolderRef = useRef(false);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEscapeLayer(
+    assetDrawerOpen,
+    () => {
+      if (addingFolder) {
+        cancellingFolderRef.current = true;
+        setAddingFolder(false);
+        setNewFolderName('');
+        return true;
+      }
+      setAssetDrawerOpen(false);
+      return true;
+    },
+    LAYERS.DOCK_DRAWER,
+  );
+
+  useEffect(() => {
+    if (!assetDrawerOpen) {
+      setAddingFolder(false);
+      setNewFolderName('');
+      setPendingLibraryAction(null);
+      return;
+    }
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        drawerRef.current &&
+        target &&
+        !drawerRef.current.contains(target) &&
+        !target.closest('aside') &&
+        !target.closest('[data-confirm-dialog="true"]') &&
+        !target.closest('[aria-modal="true"]') &&
+        !target.closest('[role="status"]') &&
+        !target.closest('[data-creation-rail="true"]') &&
+        !target.closest('[data-library-trigger="true"]')
+      ) {
+        openLibraryDrawer(false);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [assetDrawerOpen, openLibraryDrawer]);
+
+  useEffect(() => {
+    if (!addingFolder) return;
+    const onOutsideNewFolder = (e: PointerEvent) => {
+      if (creatingFolderRef.current) return;
+      const target = e.target as Node | null;
+      if (newFolderWrapRef.current && target && !newFolderWrapRef.current.contains(target)) {
+        setAddingFolder(false);
+        setNewFolderName('');
+      }
+    };
+    window.addEventListener('pointerdown', onOutsideNewFolder, true);
+    return () => window.removeEventListener('pointerdown', onOutsideNewFolder, true);
+  }, [addingFolder]);
+
+  useEffect(() => {
+    if (!assetDrawerOpen || !isAuthenticated || teams.length > 0) return;
+    void loadTeams().catch((err) => {
+      useRuntimeStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : '加载团队列表失败', 'warning');
+    });
+  }, [assetDrawerOpen, isAuthenticated, teams.length, loadTeams]);
+
+  const reloadCurrentTab = async (overrideQuery?: string) => {
+    const effectiveKw = (overrideQuery !== undefined ? overrideQuery : searchKw).trim();
+    setLoading(true);
+    try {
+      if (activeTab === 'assets') {
+        const [flds, list] = await Promise.all([
+          fetchAssetFoldersApi(spaceScope),
+          fetchAssetsApi({
+            mediaType: mediaFilter || undefined,
+            spaceType: spaceScope,
+            folder: activeFolder,
+            savedOnly: true,
+            q: effectiveKw || undefined,
+          }),
+        ]);
+        setFolders(flds);
+        setAssets(list);
+      } else if (activeTab === 'history') {
+        const list = await fetchAssetsApi({
+          mediaType: mediaFilter || undefined,
+          canvasId: historyProjectScope === 'current' ? activeCanvasId : undefined,
+          savedOnly: false,
+          q: effectiveKw || undefined,
+        });
+        setAssets(list);
+      } else if (activeTab === 'templates') {
+        const list = await fetchTemplatesApi(templateScope, effectiveTeamId || null);
+        setTemplates(list);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!assetDrawerOpen) return;
+    void reloadCurrentTab();
+  }, [
+    assetDrawerOpen,
+    activeTab,
+    spaceScope,
+    mediaFilter,
+    activeFolder,
+    historyProjectScope,
+    templateScope,
+    effectiveTeamId,
+  ]);
+
+  const filteredTemplates = useMemo(() => {
+    const kw = searchKw.trim().toLowerCase();
+    if (!kw) return templates;
+    return templates.filter((tpl) => {
+      if (tpl.name.toLowerCase().includes(kw)) return true;
+      if ((tpl.description || '').toLowerCase().includes(kw)) return true;
+      return (tpl.graph_data?.nodes ?? []).some(
+        (n) =>
+          (n.title || '').toLowerCase().includes(kw) ||
+          (n.prompt || '').toLowerCase().includes(kw),
+      );
+    });
+  }, [searchKw, templates]);
+
+  const drawerPresence = usePresence(assetDrawerOpen, 200);
+
+  const submitNewFolder = async () => {
+    if (creatingFolderRef.current || cancellingFolderRef.current) return;
+    const trimmed = newFolderName.trim();
+    if (!trimmed) {
+      setAddingFolder(false);
+      setNewFolderName('');
+      return;
+    }
+    creatingFolderRef.current = true;
+    await createAssetFolderApi(trimmed, spaceScope)
+      .then((res) => {
+        setFolders(res);
+        setNewFolderName('');
+        setAddingFolder(false);
+      })
+      .catch((err) =>
+        useRuntimeStore
+          .getState()
+          .showToast(err instanceof Error ? err.message : '创建目录失败', 'warning'),
+      )
+      .finally(() => {
+        creatingFolderRef.current = false;
+      });
+  };
+
+  if (!drawerPresence.mounted || typeof document === 'undefined') return null;
+
+  const insertAssetOntoCanvas = (item: AssetItem, offset = { dx: 0, dy: 0 }) => {
+    if (!canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式，申请编辑权限后可添加素材到画布', 'warning');
+      return;
+    }
+    const mod: NodeModality =
+      item.media_type === 'video'
+        ? 'video'
+        : item.media_type === 'audio'
+          ? 'audio'
+          : item.media_type === 'text'
+            ? 'text'
+            : 'image';
+    const center = getViewportCenter();
+    const nid = addNode(
+      mod,
+      { x: center.x + offset.dx, y: center.y + offset.dy },
+      {
+        title: item.title || '复用素材',
+        executionMode: 'manual',
+        prompt: item.prompt || '',
+        output: {
+          text: item.text || undefined,
+          url: item.url,
+          thumbnail_url: item.thumbnail_url || item.url,
+          active_version: 1,
+          versions: [
+            {
+              version: 1,
+              prompt: item.prompt || item.title,
+              created_at: new Date().toISOString(),
+              text: item.text || undefined,
+              url: item.url,
+              thumbnail_url: item.thumbnail_url || item.url,
+            },
+          ],
+        },
+      },
+    );
+    if (!nid) return;
+    setNodeRuntime(nid, { status: 'done', progress: 100 });
+  };
+
+  const handleBatchApplyHistory = () => {
+    if (!canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式，申请编辑权限后可添加素材到画布', 'warning');
+      return;
+    }
+    const picked = assets.filter((a) => selectedAssetIds.includes(a.id));
+    if (picked.length === 0) return;
+    picked.forEach((it, idx) => {
+      insertAssetOntoCanvas(it, {
+        dx: (idx % 3) * 290,
+        dy: Math.floor(idx / 3) * 260,
+      });
+    });
+    setMultiSelectMode(false);
+    setSelectedAssetIds([]);
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: `已将 ${picked.length} 项历史内容放回当前画布`,
+    });
+  };
+
+  const handleBatchDownloadHistory = async () => {
+    if (selectedAssetIds.length === 0) return;
+    try {
+      await downloadBatchZipApi({
+        asset_ids: selectedAssetIds,
+        zipFilename: 'lumen_history_batch.zip',
+      });
+    } catch (err) {
+      setComposerBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '批量下载失败',
+      });
+    }
+  };
+
+  const handleUploadToLibrary = async (file: File | undefined) => {
+    if (!file) return;
+    const check = validateMediaUploadFile(file);
+    if (!check.ok) {
+      setComposerBanner({ kind: 'error', text: check.error || '文件格式不支持' });
+      return;
+    }
+    try {
+      await uploadAssetFile(file, { spaceType: spaceScope, folder: activeFolder });
+      await reloadCurrentTab();
+    } catch (err) {
+      setComposerBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '上传素材失败',
+      });
+    }
+  };
+
+  const leftPx = (sidebarCollapsed ? 0 : sidebarWidth) + (canEditActiveCanvas ? 64 : 12);
+
+  return createPortal(
+    <div
+      ref={drawerRef}
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape') e.stopPropagation();
+      }}
+      style={{
+        zIndex: LAYERS.DOCK_DRAWER,
+        left: leftPx,
+        transformOrigin: 'left center',
+      }}
+      className={`fixed top-13 bottom-3 flex w-[356px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-3.5 text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,left] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        drawerPresence.active
+          ? 'translate-x-0 scale-100 opacity-100'
+          : 'pointer-events-none -translate-x-2 scale-[0.98] opacity-0'
+      }`}
+    >
+      <input
+        ref={uploadInputRef}
+        type="file"
+        accept="image/*,video/*,audio/*,text/*,.txt,.md,.csv,.json"
+        className="hidden"
+        onChange={(e) => {
+          void handleUploadToLibrary(e.target.files?.[0]);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Header */}
+      <div className="flex items-center justify-between gap-2">
+        <SegmentedControl<LibraryTab>
+          fullWidth
+          size="sm"
+          value={activeTab}
+          onChange={(next) => {
+            setMultiSelectMode(false);
+            setSelectedAssetIds([]);
+            setAddingFolder(false);
+            setNewFolderName('');
+            openLibraryDrawer(true, next);
+          }}
+          options={[
+            { value: 'assets', label: '素材', icon: <Bookmark className="h-3 w-3 shrink-0" /> },
+            {
+              value: 'templates',
+              label: '模板',
+              icon: <LayoutTemplate className="h-3 w-3 shrink-0" />,
+            },
+            {
+              value: 'history',
+              label: '生成历史',
+              icon: <History className="h-3 w-3 shrink-0" />,
+            },
+          ]}
+        />
+
+        <IconButton
+          size="sm"
+          onClick={() => openLibraryDrawer(false)}
+          aria-label="关闭素材库"
+        >
+          <X className="h-4 w-4" />
+        </IconButton>
+      </div>
+
+      {/* Personal / Team Scope Bar (for Assets) */}
+      {activeTab === 'assets' && (
+        <div className="mt-2.5 flex items-center justify-between gap-2">
+          <SegmentedControl<SpaceType>
+            fullWidth
+            size="sm"
+            value={spaceScope}
+            onChange={(sp) => {
+              setSpaceScope(sp);
+              setActiveFolder(null);
+              setAddingFolder(false);
+              setNewFolderName('');
+            }}
+            options={[
+              { value: 'personal', label: '个人空间' },
+              { value: 'team', label: '团队共享' },
+            ]}
+          />
+
+          <Button
+            variant="primary"
+            size="sm"
+            icon={<Upload className="h-3.5 w-3.5" />}
+            onClick={() => uploadInputRef.current?.click()}
+          >
+            上传
+          </Button>
+        </div>
+      )}
+
+      {/* Search & Scope Filters for Templates */}
+      {activeTab === 'templates' && (
+        <div className="mt-2.5 space-y-2">
+          <div className="flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-2.5 transition-colors focus-within:border-accent focus-within:bg-panel">
+            <Search className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+            <input
+              type="text"
+              value={searchKw}
+              onChange={(e) => setSearchKw(e.target.value)}
+              placeholder="搜索工作流模板名称、说明或提示词..."
+              className="flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
+            />
+            {searchKw && (
+              <button
+                type="button"
+                onClick={() => setSearchKw('')}
+                className="text-fg-faint hover:text-fg cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: '全部' },
+                { id: 'mine', label: '我的' },
+                { id: 'team', label: '团队' },
+              ] as { id: TemplateScopeFilter; label: string }[]
+            ).map((sc) => (
+              <Chip
+                key={sc.id}
+                active={templateScope === sc.id}
+                onClick={() => setTemplateScope(sc.id)}
+              >
+                {sc.label}
+              </Chip>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Search & Filters for Assets / History */}
+      {(activeTab === 'assets' || activeTab === 'history') && (
+        <div className="mt-2.5 space-y-2">
+          <div className="flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-2.5 transition-colors focus-within:border-accent focus-within:bg-panel">
+            <Search className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+            <input
+              type="text"
+              value={searchKw}
+              onChange={(e) => setSearchKw(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Enter') void reloadCurrentTab();
+              }}
+              placeholder="搜索标题或提示词关键词..."
+              className="flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
+            />
+            {searchKw && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchKw('');
+                  void reloadCurrentTab('');
+                }}
+                className="text-fg-faint hover:text-fg cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          {activeTab === 'history' && (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: '所有项目' },
+                    { id: 'current', label: '当前画布' },
+                  ] as const
+                ).map((sc) => (
+                  <Chip
+                    key={sc.id}
+                    active={historyProjectScope === sc.id}
+                    onClick={() => setHistoryProjectScope(sc.id)}
+                  >
+                    {sc.label}
+                  </Chip>
+                ))}
+              </div>
+              <Button
+                variant={multiSelectMode ? 'secondary' : 'ghost'}
+                size="sm"
+                icon={<CheckSquare className="h-3 w-3" />}
+                onClick={() => {
+                  setMultiSelectMode((v) => !v);
+                  setSelectedAssetIds([]);
+                }}
+              >
+                {multiSelectMode ? '取消多选' : '选择多项'}
+              </Button>
+            </div>
+          )}
+
+          {activeTab === 'assets' && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Chip active={activeFolder === null} onClick={() => setActiveFolder(null)}>
+                全部目录
+              </Chip>
+
+              {folders.map((fld) => {
+                const isSelected = activeFolder === fld;
+                return (
+                  <div
+                    key={fld}
+                    className={`group/fld inline-flex h-[26px] items-center gap-1 rounded-[6px] border pr-1 pl-2 text-[12px] font-medium transition-colors ${
+                      isSelected
+                        ? 'border-accent/40 bg-accent-soft text-accent'
+                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setActiveFolder(fld)}
+                      className="inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Folder className="h-3 w-3 shrink-0" />
+                      <span className="max-w-[104px] truncate">{fld}</span>
+                    </button>
+                    <button
+                      type="button"
+                      title={`删除目录「${fld}」`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPendingLibraryAction({
+                          kind: 'asset_folder',
+                          id: fld,
+                          name: fld,
+                        });
+                      }}
+                      className={`flex h-4 w-4 items-center justify-center rounded-[4px] transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'text-accent/80 hover:bg-accent/15 hover:text-accent'
+                          : 'text-fg-faint opacity-70 group-hover/fld:opacity-100 hover:bg-danger/12 hover:text-danger'
+                      }`}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                );
+              })}
+
+              {addingFolder ? (
+                <div
+                  ref={newFolderWrapRef}
+                  className="inline-flex h-[26px] items-center gap-1 rounded-[6px] border border-accent bg-panel pr-1 pl-2"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    onBlur={() => {
+                      if (cancellingFolderRef.current) {
+                        cancellingFolderRef.current = false;
+                        return;
+                      }
+                      if (creatingFolderRef.current) return;
+                      setAddingFolder(false);
+                      setNewFolderName('');
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void submitNewFolder();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cancellingFolderRef.current = true;
+                        setAddingFolder(false);
+                        setNewFolderName('');
+                      }
+                    }}
+                    placeholder="目录名..."
+                    className="w-20 bg-transparent text-[11px] text-fg placeholder:text-fg-faint outline-none"
+                  />
+                  {newFolderName.trim() && (
+                    <button
+                      type="button"
+                      title="确认创建"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        void submitNewFolder();
+                      }}
+                      className="flex h-4 w-4 items-center justify-center rounded-[4px] text-accent hover:bg-accent-soft cursor-pointer"
+                    >
+                      <Check className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title="取消"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      cancellingFolderRef.current = true;
+                      setNewFolderName('');
+                      setAddingFolder(false);
+                    }}
+                    className="flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              ) : (
+                <Chip
+                  onClick={() => {
+                    cancellingFolderRef.current = false;
+                    setAddingFolder(true);
+                  }}
+                  className="px-2"
+                >
+                  <FolderPlus className="h-3 w-3" />
+                  <span>新目录</span>
+                </Chip>
+              )}
+            </div>
+          )}
+
+          {/* Modality Filter Chips with desaturated modality dots */}
+          <div className="flex flex-wrap items-center gap-1">
+            {[
+              { k: '', l: '全部', dot: '' },
+              { k: 'image', l: '图片', dot: 'var(--lm-mod-image)' },
+              { k: 'video', l: '视频', dot: 'var(--lm-mod-video)' },
+              { k: 'audio', l: '音频', dot: 'var(--lm-mod-audio)' },
+              { k: 'text', l: '文本', dot: 'var(--lm-mod-text)' },
+            ].map((tab) => (
+              <Chip
+                key={tab.k}
+                active={mediaFilter === tab.k}
+                onClick={() => setMediaFilter(tab.k)}
+                className="px-2 text-[11px]"
+              >
+                {tab.dot && (
+                  <span
+                    style={{ backgroundColor: tab.dot }}
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  />
+                )}
+                <span>{tab.l}</span>
+              </Chip>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Main Scrollable Content */}
+      <div className="mt-3 min-h-0 flex-1 overflow-y-auto pr-0.5">
+        {loading ? (
+          activeTab === 'templates' ? (
+            <div className="space-y-2.5">
+              <Skeleton className="h-24 w-full rounded-[10px]" />
+              <Skeleton className="h-24 w-full rounded-[10px]" />
+              <Skeleton className="h-24 w-full rounded-[10px]" />
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2.5">
+              <Skeleton className="h-32 w-full rounded-[10px]" />
+              <Skeleton className="h-32 w-full rounded-[10px]" />
+              <Skeleton className="h-32 w-full rounded-[10px]" />
+              <Skeleton className="h-32 w-full rounded-[10px]" />
+            </div>
+          )
+        ) : activeTab === 'templates' ? (
+          filteredTemplates.length === 0 ? (
+            <EmptyState
+              icon={<LayoutTemplate className="h-5 w-5" />}
+              title={searchKw.trim() ? '未找到匹配的工作流模板' : '暂无工作流模板'}
+              description={
+                searchKw.trim()
+                  ? '请尝试更换搜索关键词，或切换上方模板范围。'
+                  : '框选多个节点点击「存为模板」，或在编组工具栏保存常用工作流。'
+              }
+              className="py-10"
+            />
+          ) : (
+            <div className="space-y-2">
+              {filteredTemplates.map((tpl) => {
+                const currentUserId = useAuthStore.getState().user?.id;
+                const canDeleteTpl =
+                  tpl.space_type !== 'public' &&
+                  (!tpl.user_id || !currentUserId || tpl.user_id === currentUserId);
+                const nodeCount = tpl.graph_data?.nodes?.length ?? 0;
+                const edgeCount = tpl.graph_data?.edges?.length ?? 0;
+                const modalitySummary = summarizeTemplateModalities(tpl.graph_data?.nodes);
+                const groupColorDot =
+                  tpl.graph_data?.group_color && tpl.graph_data.group_color !== 'slate'
+                    ? (GROUP_DOT_COLOR[tpl.graph_data.group_color] ?? 'var(--lm-fg-faint)')
+                    : null;
+
+                return (
+                  <div
+                    key={tpl.id}
+                    className="rounded-[10px] border border-line bg-panel p-3 transition-colors hover:border-line-strong"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
+                          {groupColorDot && (
+                            <span
+                              style={{ backgroundColor: groupColorDot }}
+                              className="inline-block h-2 w-2 shrink-0 rounded-full"
+                            />
+                          )}
+                          <span className="truncate">{tpl.name}</span>
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          {tpl.space_type === 'team' ? (
+                            <Badge tone="info">
+                              <Users className="h-2.5 w-2.5" />
+                              <span>团队共享</span>
+                            </Badge>
+                          ) : (
+                            <Badge tone="neutral">我的模板</Badge>
+                          )}
+
+                          <Badge tone="neutral">
+                            {nodeCount} 节点{edgeCount > 0 ? ` · ${edgeCount} 连线` : ''}
+                          </Badge>
+
+                          {modalitySummary && <Badge tone="neutral">{modalitySummary}</Badge>}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {canDeleteTpl && (
+                          <IconButton
+                            size="xs"
+                            tone="danger"
+                            title="删除自定义模板"
+                            onClick={() =>
+                              setPendingLibraryAction({
+                                kind: 'template',
+                                id: tpl.id,
+                                name: tpl.name,
+                              })
+                            }
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </IconButton>
+                        )}
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={!canEditActiveCanvas}
+                          title={
+                            !canEditActiveCanvas
+                              ? '当前画布为只读浏览模式，申请编辑权限后可应用模板'
+                              : '应用此工作流模板到当前画布'
+                          }
+                          onClick={() => {
+                            if (!canEditActiveCanvas) {
+                              showToast(
+                                '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布',
+                                'warning',
+                              );
+                              return;
+                            }
+                            applyWorkflowTemplate(tpl, getViewportCenter());
+                            setComposerBanner({
+                              kind: 'delivered',
+                              agentText: `已将模板「${tpl.name}」作为节点组添加到画布`,
+                            });
+                          }}
+                        >
+                          应用
+                        </Button>
+                      </div>
+                    </div>
+                    {tpl.description && (
+                      <p className="mt-2 text-[12px] leading-relaxed text-fg-muted">
+                        {tpl.description}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : assets.length === 0 ? (
+          <EmptyState
+            icon={
+              activeTab === 'history' ? (
+                <History className="h-5 w-5" />
+              ) : (
+                <Bookmark className="h-5 w-5" />
+              )
+            }
+            title={activeTab === 'history' ? '暂无生成历史记录' : '素材库暂无内容'}
+            description={
+              activeTab === 'history'
+                ? '画布节点生成完成后，历史产物会自动归档至此。'
+                : '可在任意节点工具栏点击「保存到素材库」，或点击右上角直接上传。'
+            }
+            className="py-10"
+          />
+        ) : (
+          <div className="grid grid-cols-2 gap-2.5">
+            {assets.map((ast) => {
+              const checked = selectedAssetIds.includes(ast.id);
+              const modDot = MODALITY_DOT_VAR[ast.media_type] || 'var(--lm-mod-image)';
+              return (
+                <div
+                  key={ast.id}
+                  title={
+                    !multiSelectMode && !canEditActiveCanvas
+                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (multiSelectMode) {
+                      setSelectedAssetIds((prev) =>
+                        prev.includes(ast.id)
+                          ? prev.filter((x) => x !== ast.id)
+                          : [...prev, ast.id],
+                      );
+                    } else {
+                      insertAssetOntoCanvas(ast);
+                    }
+                  }}
+                  className={`group relative flex flex-col overflow-hidden rounded-[10px] border bg-panel text-left transition-colors cursor-pointer ${
+                    checked
+                      ? 'border-accent ring-2 ring-accent-ring'
+                      : 'border-line hover:border-line-strong'
+                  }`}
+                >
+                  {ast.media_type === 'image' || ast.media_type === 'video' ? (
+                    <MediaThumbPreview
+                      url={ast.thumbnail_url || ast.url}
+                      alt={ast.title}
+                      className="h-24 w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-24 flex-col items-center justify-center gap-1.5 bg-control/60 px-2.5 text-center text-[11px] text-fg-muted">
+                      {ast.media_type === 'audio' ? (
+                        <Music className="h-4 w-4 text-fg-faint" />
+                      ) : (
+                        <FileText className="h-4 w-4 text-fg-faint" />
+                      )}
+                      <span className="line-clamp-2">
+                        {ast.text ? ast.text.slice(0, 48) : ast.media_type.toUpperCase()}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5 px-2.5 py-2">
+                    <span
+                      style={{ backgroundColor: modDot }}
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    />
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">
+                      {ast.title}
+                    </span>
+                    {multiSelectMode && checked && (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-accent" />
+                    )}
+                  </div>
+
+                  {activeTab === 'assets' && !multiSelectMode && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute top-1.5 right-1.5 hidden items-center gap-0.5 rounded-[8px] border border-line-strong bg-elevated/92 p-0.5 text-fg shadow-lm-sm backdrop-blur-sm group-hover:flex"
+                    >
+                      <button
+                        type="button"
+                        title="创建副本"
+                        onClick={() =>
+                          void duplicateAssetApi(ast.id).then(() => reloadCurrentTab())
+                        }
+                        className="rounded-[6px] p-1 text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                      </button>
+                      {spaceScope === 'personal' && (
+                        <button
+                          type="button"
+                          disabled={!effectiveTeamId}
+                          title={
+                            !effectiveTeamId
+                              ? '加入或创建团队后可转移至团队素材库'
+                              : '转移至团队素材库'
+                          }
+                          onClick={() =>
+                            setPendingLibraryAction({
+                              kind: 'move_asset_team',
+                              id: ast.id,
+                              name: ast.title || '未命名素材',
+                            })
+                          }
+                          className="rounded-[6px] p-1 text-fg-muted hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+                        >
+                          <Users className="h-3 w-3" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        title="删除素材"
+                        onClick={() =>
+                          setPendingLibraryAction({
+                            kind: 'asset',
+                            id: ast.id,
+                            name: ast.title || '未命名素材',
+                          })
+                        }
+                        className="rounded-[6px] p-1 text-danger hover:bg-danger/12 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Multi-Select Batch Footer for History */}
+      {multiSelectMode && selectedAssetIds.length > 0 && (
+        <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-2.5">
+          <span className="text-[12px] text-fg-muted tabular-nums">
+            已选 {selectedAssetIds.length} 项
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<Download className="h-3 w-3" />}
+              onClick={() => void handleBatchDownloadHistory()}
+            >
+              下载
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!canEditActiveCanvas}
+              title={
+                !canEditActiveCanvas
+                  ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                  : undefined
+              }
+              onClick={handleBatchApplyHistory}
+            >
+              应用到画布
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialogModal
+        open={Boolean(pendingLibraryAction)}
+        danger={pendingLibraryAction?.kind !== 'move_asset_team'}
+        confirmLabel={
+          pendingLibraryAction?.kind === 'move_asset_team' ? '确认转移' : '确认删除'
+        }
+        title={
+          pendingLibraryAction?.kind === 'move_asset_team'
+            ? '转移至团队素材库'
+            : pendingLibraryAction?.kind === 'template'
+              ? '删除模板'
+              : pendingLibraryAction?.kind === 'asset_folder'
+                ? '删除目录'
+                : '删除素材'
+        }
+        description={
+          pendingLibraryAction?.kind === 'move_asset_team'
+            ? `确定要将素材「${pendingLibraryAction.name}」转移至团队素材库吗？转移后将对团队成员共享可见。`
+            : pendingLibraryAction?.kind === 'template'
+              ? `确定要删除自定义模板「${pendingLibraryAction.name}」吗？删除后将无法恢复。`
+              : pendingLibraryAction?.kind === 'asset_folder'
+                ? `确定要删除目录「${pendingLibraryAction.name}」吗？目录内的素材不会被删除，仍可在「全部目录」中查看。`
+                : `确定要从素材库中删除「${pendingLibraryAction?.name ?? ''}」吗？删除后将无法恢复。`
+        }
+        onCancel={() => setPendingLibraryAction(null)}
+        onConfirm={() => {
+          const target = pendingLibraryAction;
+          setPendingLibraryAction(null);
+          if (!target) return;
+          if (target.kind === 'move_asset_team') {
+            if (!effectiveTeamId) {
+              useRuntimeStore
+                .getState()
+                .showToast('当前尚未加入或创建团队，无法转移至团队素材库', 'warning');
+              return;
+            }
+            void updateAssetApi(target.id, { space_type: 'team' })
+              .then(() => {
+                useRuntimeStore.getState().showToast('已转移至团队素材库', 'success');
+                return reloadCurrentTab();
+              })
+              .catch((err) => {
+                useRuntimeStore
+                  .getState()
+                  .showToast(
+                    err instanceof Error ? err.message : '转移至团队素材库失败',
+                    'warning',
+                  );
+              });
+          } else if (target.kind === 'template') {
+            void deleteTemplateApi(target.id)
+              .then(() => reloadCurrentTab())
+              .catch((err) => {
+                useRuntimeStore
+                  .getState()
+                  .showToast(err instanceof Error ? err.message : '删除模板失败', 'warning');
+              });
+          } else if (target.kind === 'asset_folder') {
+            void deleteAssetFolderApi(target.id, spaceScope)
+              .then((res) => {
+                setFolders(res);
+                if (activeFolder === target.id) {
+                  setActiveFolder(null);
+                } else {
+                  void reloadCurrentTab();
+                }
+              })
+              .catch((err) => {
+                useRuntimeStore
+                  .getState()
+                  .showToast(err instanceof Error ? err.message : '删除目录失败', 'warning');
+              });
+          } else {
+            void deleteAssetApi(target.id)
+              .then(() => reloadCurrentTab())
+              .catch((err) => {
+                useRuntimeStore
+                  .getState()
+                  .showToast(err instanceof Error ? err.message : '删除素材失败', 'warning');
+              });
+          }
+        }}
+      />
+    </div>,
+    document.body,
+  );
+}

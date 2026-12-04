@@ -1,0 +1,2435 @@
+"""Unified Canvas Agent State Machine (`run_canvas_agent_session`): hydration, turn loop & finalization."""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import time
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from pydantic_ai import Agent, UsageLimits
+from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.messages import (
+    FunctionToolCallEvent,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.agents.aliases import AliasRegistry, sanitize_reply_aliases
+from app.agents.canvas_agent import _emit_step, build_unified_canvas_agent
+from app.agents.canvas_ops import summarize_changeset
+from app.agents.context import (
+    _atomic_update_thread_summary,
+    _format_folded_assistant_message,
+    _format_user_history_message,
+    _slice_after_covered,
+    _split_by_keep_recent_tokens,
+    build_canvas_blackboard_and_diff,
+    build_thread_history_messages,
+    compact_thread_history,
+    get_zone1_token_estimates,
+    project_thread_context_tokens,
+    prune_large_run_observations,
+    resolve_compact_spec,
+    schedule_background_precompact,
+)
+from app.agents.deps import AgentDeps, RunCostTracker
+from app.agents.perception import (
+    DEFAULT_GENERIC_TITLES,
+    _detect_mime_type,
+    perceive_media_nodes_for_agent,
+    select_referenced_media_nodes,
+)
+from app.agents.tools.common import reset_loop_breaker
+from app.core.events import CanvasEvent
+from app.core.pricing import calculate_deepseek_cost_cny, estimate_tokens_from_text
+from app.core.redis import get_arq_pool
+from app.core.user_credentials import assert_registry_can_generate
+from app.models.canvas import Canvas, CanvasNode
+from app.models.folder import CanvasFolder
+from app.models.task import AgentRun, TaskItem
+from app.models.thread import Message
+from app.models.user import User
+from app.orchestration.lease import (
+    MAX_WALL_CLOCK_SECONDS,
+    TERMINAL_RUN_STATUSES,
+    _build_folded_action_log,
+    _fresh_db_scope,
+    _persist_run_state,
+    _recompute_task_costs_ssot,
+    _safe_publish,
+    drain_queued_steers,
+    start_lease_heartbeat_task,
+)
+from app.orchestration.stream_throttler import (
+    DeltaStreamThrottler,
+    _extract_latest_step_tokens,
+    _friendly_tool_running_label,
+    stream_model_request_step,
+)
+from app.orchestration.task_executor import _try_wake_run_if_ready
+from app.providers import ModelRegistry
+from app.providers.deepseek.llm import resolve_adaptive_deepseek_effort
+from app.providers.deepseek.search import extract_deepseek_response_telemetry
+from app.storage import StorageProvider
+
+
+def _format_spatial_annotations(raw_annotations: Any) -> str:
+    """Format CircleToAgent spatial marks (loops, in-image regions, arrows) into Chinese context."""
+    if not raw_annotations:
+        return ""
+    if not isinstance(raw_annotations, list):
+        return f"画布圈画标注信息: {str(raw_annotations)[:600]}"
+    lines: list[str] = []
+    for idx, item in enumerate(raw_annotations[:8], start=1):
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "loop")
+        cmt = str(item.get("comment") or "").strip()
+        cmt_suffix = f" — 备注：「{cmt}」" if cmt else ""
+        t_titles = item.get("target_node_titles") or (
+            [item["target_node_title"]] if item.get("target_node_title") else []
+        )
+        reg = item.get("region_norm")
+        if kind == "arrow":
+            src_t = item.get("source_node_title") or "起点空白处"
+            end_pt = item.get("end") or {}
+            dst_t = (
+                "、".join(f"[{t}]" for t in t_titles)
+                if t_titles
+                else f"坐标 ({int(end_pt.get('x', 0))}, {int(end_pt.get('y', 0))})"
+            )
+            lines.append(f"- 标注 #{idx} (箭头指向): 从 [{src_t}] 指向 {dst_t}{cmt_suffix}")
+        elif isinstance(reg, dict) and (t_titles or item.get("target_node_id")):
+            rx = max(0, min(100, int(round(float(reg.get("x", 0)) * 100))))
+            ry = max(0, min(100, int(round(float(reg.get("y", 0)) * 100))))
+            rw = max(0, min(100 - rx, int(round(float(reg.get("w", 0)) * 100))))
+            rh = max(0, min(100 - ry, int(round(float(reg.get("h", 0)) * 100))))
+            target_lbl = f"节点 [{t_titles[0]}] " if t_titles else "目标图像节点 "
+            mask_ready_hint = (
+                "（局部重绘蒙版已就绪：新建连线至该图的下游 image 节点或直接对该节点调用 generate，"
+                "系统将自动应用该局部选区蒙版重绘）"
+            )
+            lines.append(
+                f"- 标注 #{idx} (图内局部圈选): {target_lbl}画面局部区域 "
+                f"(左起 {rx}%~{rx + rw}%, 上起 {ry}%~{ry + rh}%){cmt_suffix}{mask_ready_hint}"
+            )
+        elif t_titles:
+            joined_t = "、".join(f"[{t}]" for t in t_titles[:6])
+            lines.append(f"- 标注 #{idx} (圈选节点): 框中了 {joined_t}{cmt_suffix}")
+        else:
+            ctr = item.get("center") or item.get("start") or {}
+            cx = int(float(ctr.get("x", 0)))
+            cy = int(float(ctr.get("y", 0)))
+            lines.append(f"- 标注 #{idx} (空白处画圈): 目标落点中心约 ({cx}, {cy}){cmt_suffix}")
+    return ("【画布空间圈画/箭头标注】\n" + "\n".join(lines)) if lines else ""
+
+
+def _infer_attachment_modality(att: dict[str, Any]) -> str | None:
+    raw_t = str(att.get("node_type") or att.get("media_type") or att.get("type") or "").strip().lower()
+    if raw_t in ("image", "video", "audio"):
+        return raw_t
+    mime = str(att.get("mime_type") or "").strip().lower()
+    if mime.startswith("image/"):
+        return "image"
+    if mime.startswith("video/"):
+        return "video"
+    if mime.startswith("audio/"):
+        return "audio"
+    url = str(att.get("url") or att.get("public_url") or "").strip()
+    if url:
+        guessed = _detect_mime_type(None, hint_mime=mime, url=url)
+        if guessed.startswith("image/"):
+            return "image"
+        if guessed.startswith("video/"):
+            return "video"
+        if guessed.startswith("audio/"):
+            return "audio"
+        if not mime:
+            return "image"
+    return None
+
+
+def _prepare_attachments_for_turn(
+    attachments: list[dict[str, Any]],
+    *,
+    existing_nodes: list[CanvasNode],
+    canvas_id: str,
+    aliases: AliasRegistry,
+    start_index: int = 0,
+) -> tuple[list[str], list[CanvasNode], str]:
+    """Deduplicate canvas-backed attachments vs transient unmaterialized attachments."""
+    if not attachments:
+        return [], [], ""
+    by_id = {n.id: n for n in existing_nodes}
+    matched_ids: list[str] = []
+    transient_nodes: list[CanvasNode] = []
+    att_lines: list[str] = []
+    has_unmaterialized = False
+
+    for offset, a in enumerate(attachments[:6]):
+        if not isinstance(a, dict):
+            continue
+        i = start_index + offset
+        name = str(a.get("name") or a.get("title") or "图片")
+        mime = str(a.get("mime_type") or "")
+        att_nid = str(a.get("node_id") or "").strip()
+        nd = by_id.get(att_nid) if att_nid else None
+        if nd is not None:
+            if nd.id not in matched_ids:
+                matched_ids.append(nd.id)
+            att_lines.append(
+                f"- 附件 #{i}: {name} → 已在画布创建参考节点 "
+                f"{aliases.alias_of(nd.id)}「{nd.title}」（无需重复调用 create_node）"
+            )
+        else:
+            has_unmaterialized = True
+            att_lines.append(
+                f"- 附件 #{i}: {name} ({mime or 'image'}) → 可用 create_node(attachment_index={i}) 落到画布"
+            )
+            att_url = str(a.get("url") or a.get("public_url") or "").strip()
+            modality = _infer_attachment_modality(a) if att_url else None
+            if att_url and modality in ("image", "video", "audio"):
+                out_dict: dict[str, Any] = {"url": att_url, "mime_type": a.get("mime_type")}
+                if a.get("object_key"):
+                    out_dict["object_key"] = a.get("object_key")
+                if a.get("thumbnail_url"):
+                    out_dict["thumbnail_url"] = a.get("thumbnail_url")
+                transient_nodes.append(
+                    CanvasNode(
+                        id=att_nid or f"att_{i}",
+                        canvas_id=canvas_id,
+                        node_type=modality,
+                        title=name[:200],
+                        status="done",
+                        output=out_dict,
+                    )
+                )
+
+    if not att_lines:
+        return matched_ids, transient_nodes, ""
+    header = (
+        "【用户本轮附带上传文件（可用 create_node(attachment_index=i) 落到画布）】"
+        if has_unmaterialized
+        else "【用户本轮附带上传文件】"
+    )
+    return matched_ids, transient_nodes, header + "\n" + "\n".join(att_lines)
+
+
+def _format_queued_steers_notes(
+    steers: list[dict[str, Any]],
+    *,
+    existing_nodes: list[CanvasNode],
+    canvas_id: str,
+    deps: AgentDeps,
+) -> tuple[list[str], list[str], list[CanvasNode]]:
+    """Format queued mid-run steers, surfacing newly selected node aliases & attachment notes."""
+    by_id = {n.id: n for n in existing_nodes}
+    lines: list[str] = []
+    steer_focus_ids: list[str] = []
+    steer_transient_nodes: list[CanvasNode] = []
+
+    for s in steers:
+        txt = str(s.get("content") or "").strip()
+        sel_labels: list[str] = []
+        for raw_sid in list(s.get("selected_node_ids") or []):
+            sid_s = str(raw_sid or "").strip()
+            if not sid_s:
+                continue
+            if sid_s not in deps.selected_node_ids:
+                deps.selected_node_ids.append(sid_s)
+            if sid_s not in steer_focus_ids:
+                steer_focus_ids.append(sid_s)
+            al = deps.aliases.alias_of(sid_s)
+            nd_s = by_id.get(sid_s)
+            sel_labels.append(f"{al}「{nd_s.title}」" if nd_s is not None else al)
+
+        s_atts = [a for a in list(s.get("attachments") or [])[:6] if isinstance(a, dict)]
+        att_note_str = ""
+        if s_atts:
+            base_idx = len(deps.attachments)
+            deps.attachments.extend(s_atts)
+            matched_ids, trans_nds, att_blk = _prepare_attachments_for_turn(
+                s_atts,
+                existing_nodes=existing_nodes,
+                canvas_id=canvas_id,
+                aliases=deps.aliases,
+                start_index=base_idx,
+            )
+            for mid in matched_ids:
+                if mid not in deps.selected_node_ids:
+                    deps.selected_node_ids.append(mid)
+                if mid not in steer_focus_ids:
+                    steer_focus_ids.append(mid)
+            steer_transient_nodes.extend(trans_nds)
+            att_body_lines = [ln.lstrip("- ").strip() for ln in att_blk.splitlines()[1:] if ln.strip()]
+            if att_body_lines:
+                att_note_str = "；".join(att_body_lines)
+
+        seg_bits: list[str] = []
+        if txt:
+            seg_bits.append(txt)
+        if sel_labels:
+            seg_bits.append("新选中节点: " + "、".join(sel_labels))
+        if att_note_str:
+            seg_bits.append("附带文件: " + att_note_str)
+        if seg_bits:
+            lines.append("- " + " | ".join(seg_bits))
+
+    return lines, steer_focus_ids, steer_transient_nodes
+
+
+def _classify_llm_error(exc: Exception) -> tuple[str | None, str]:
+    msg = str(exc)
+    low = msg.lower()
+    if "401" in low or "unauthorized" in low or "invalid_api_key" in low or "authentication" in low:
+        return "invalid_api_key", "DeepSeek API Key 无效或已失效，请前往「个人设置」检查更新。"
+    if "402" in low or "insufficient" in low or "balance" in low:
+        return "insufficient_balance", "DeepSeek 账号余额不足，请充值后重试。"
+    if "failed to download image" in low:
+        return "media_download_error", "参考图片外链无法被云端模型拉取，请重新上传本地图片到画布后重试。"
+    return "agent_runtime_error", f"执行遇到异常：{msg[:300]}"
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    if any(k in low for k in ("401", "402", "unauthorized", "invalid_api_key", "insufficient")):
+        return False
+    return any(
+        k in low for k in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection")
+    )
+
+
+def _is_context_overflow_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        k in low
+        for k in (
+            "context_length_exceeded",
+            "maximum context length",
+            "context window",
+            "prompt is too long",
+        )
+    )
+
+
+def _compute_retry_delay_sec(exc: Exception, attempt: int) -> float:
+    base = 1.5 * (2 ** max(0, attempt - 1))
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        ra = headers.get("retry-after") or headers.get("Retry-After")
+        if ra is not None:
+            try:
+                base = min(60.0, max(0.2, float(str(ra).strip())))
+            except ValueError:
+                pass
+    return base * random.uniform(0.85, 1.15)
+
+
+def _build_dangling_tool_return_text(
+    tc: ToolCallPart,
+    executed_tool_calls: dict[str, str],
+    resume_reason: str | None,
+) -> str:
+    tc_id = str(tc.tool_call_id or "")
+    if tc_id and tc_id in executed_tool_calls:
+        return (
+            f"TOOL_ALREADY_EXECUTED: {executed_tool_calls[tc_id]}\n"
+            "（该操作已完成落盘，请勿重复调用！）"
+        )
+    if resume_reason in (
+        "waiting_generation",
+        "generation_done",
+        "waiting_approval",
+        "approval_rejected",
+        "approval_replaced",
+        "user_steer",
+    ):
+        return "[已挂起或中断，现恢复执行]"
+    return (
+        "[工具调用因服务中断未记录最终返回（TOOL_OUTCOME_UNKNOWN）。"
+        "若该操作为生图/生视频/改节点等有副作用或扣费操作，请先核对下方最新画布黑板状态，"
+        "严禁盲目重复派发！只读查询可按需重试。]"
+    )
+
+
+async def _finalize_thread_context_meter(
+    db: AsyncSession,
+    *,
+    canvas_id: str,
+    thread_id: str | None,
+    agent_model: str,
+    models: ModelRegistry,
+    latest_input_tokens: int,
+    latest_cache_hit_rate: float | None,
+    reply_text: str,
+    fallback_compacted_count: int,
+) -> tuple[dict[str, Any] | None, bool, int]:
+    """Record provider-anchored input/zone23 token baselines and compute `context_usage` + `should_bg`."""
+    if not canvas_id or not thread_id:
+        return None, False, fallback_compacted_count
+
+    spec = resolve_compact_spec(agent_model, settings=models.settings)
+    sys_tokens, tools_tokens = get_zone1_token_estimates()
+    all_msgs = list(
+        (
+            await db.scalars(
+                select(Message)
+                .where(Message.thread_id == thread_id)
+                .order_by(Message.created_at.asc(), Message.id.asc())
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    valid_msgs = [
+        m
+        for m in all_msgs
+        if m.sender_role in ("user", "assistant") and (m.content or "").strip()
+    ]
+    canvas_obj = await db.scalar(
+        select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True)
+    )
+    cur_entry = (
+        dict((canvas_obj.settings or {}).get("thread_summaries", {}).get(thread_id) or {})
+        if canvas_obj is not None
+        else {}
+    )
+    summary_text = str(cur_entry.get("summary") or "")
+    cov_id = str(cur_entry.get("covered_until_id") or "")
+    cov_ts = float(cur_entry.get("covered_until_ts") or 0.0)
+    active_msgs = _slice_after_covered(valid_msgs, cov_id, cov_ts)
+
+    z23_at_call = estimate_tokens_from_text(summary_text) + sum(
+        estimate_tokens_from_text(
+            _format_user_history_message(m)
+            if m.sender_role == "user"
+            else _format_folded_assistant_message(m)
+        )
+        for m in active_msgs
+    )
+    reply_toks = estimate_tokens_from_text((reply_text or "").strip())
+    z23_after = z23_at_call + reply_toks
+
+    def _upd(cur: dict[str, Any]) -> dict[str, Any]:
+        nxt = dict(cur)
+        nxt["last_tokens"] = z23_after
+        if latest_input_tokens > 0:
+            nxt["anchor_input_tokens"] = latest_input_tokens
+            nxt["anchor_zone23_tokens"] = z23_at_call
+        proj, _, _ = project_thread_context_tokens(
+            z23_after, nxt, has_messages=bool(valid_msgs or reply_toks > 0)
+        )
+        nxt["last_input_tokens"] = proj
+        if latest_cache_hit_rate is not None:
+            nxt["last_cache_hit_rate"] = latest_cache_hit_rate
+        return nxt
+
+    updated = await _atomic_update_thread_summary(db, canvas_id, thread_id, _upd)
+    summary_now = str(updated.get("summary") or summary_text)
+    compacted_cnt = int(updated.get("compacted_count") or fallback_compacted_count)
+    proj_tokens, _, _ = project_thread_context_tokens(
+        z23_after, updated, has_messages=bool(valid_msgs or reply_toks > 0)
+    )
+
+    sim_msgs = list(active_msgs)
+    if reply_toks > 0:
+        sim_msgs.append(Message(thread_id=thread_id, sender_role="assistant", content=reply_text))
+    to_compact_cand, _ = _split_by_keep_recent_tokens(sim_msgs, spec["keep_recent_tokens"])
+    pending_existing = dict(updated.get("pending_compaction") or {})
+    has_valid_pending = bool(
+        pending_existing.get("summary")
+        and float(pending_existing.get("covered_until_ts") or 0.0)
+        > float(updated.get("covered_until_ts") or 0.0)
+    )
+    should_bg = (
+        (z23_after >= spec["precompact_tokens"] or proj_tokens >= spec["precompact_tokens"])
+        and len(to_compact_cand) > 0
+        and not has_valid_pending
+    )
+    ctx_usage = {
+        "tokens": proj_tokens,
+        "limit_tokens": spec["hard_tokens"],
+        "precompact_tokens": spec["precompact_tokens"],
+        "keep_recent_tokens": spec["keep_recent_tokens"],
+        "context_window": spec["context_window"],
+        "system_tokens": sys_tokens,
+        "tools_tokens": tools_tokens,
+        "message_tokens": z23_after,
+        "summary_preview": summary_now[:1200],
+        "cache_hit_rate": updated.get("last_cache_hit_rate", latest_cache_hit_rate),
+        "compacted_count": compacted_cnt,
+    }
+    return ctx_usage, should_bg, compacted_cnt
+
+
+async def _conclude_run(
+    *,
+    db: AsyncSession,
+    run: AgentRun,
+    deps: AgentDeps,
+    reply_text: str,
+    status: str = "completed",
+    reasoning_text: str | None = None,
+    thinking_seconds: int | None = None,
+    error_code: str | None = None,
+    context_tokens: int | None = None,
+    cache_hit_rate: float | None = None,
+    compacted_count: int | None = None,
+    context_usage: dict[str, Any] | None = None,
+    should_bg_compact: bool = False,
+    user_cache_key: str | None = None,
+    lease_epoch: int | None = None,
+) -> bool:
+    """Atomically finalize an AgentRun (verifying `lease_epoch` BEFORE inserting Message or emitting SSE)."""
+    import app.orchestration.agent_runner as _ar
+
+    clean_reply = sanitize_reply_aliases(reply_text.strip(), deps.aliases)
+    changeset_summary = summarize_changeset(deps.changeset)
+    folded_log = _build_folded_action_log(deps.changeset, deps.steps)
+    is_err = (status == "failed") or bool(error_code)
+    target_run_id = str(deps.run_id or run.id)
+
+    still_owner, _ = await _persist_run_state(
+        target_run_id,
+        deps,
+        prune_messages=True,
+        lease_epoch=lease_epoch,
+        new_status=status,
+        new_summary=clean_reply[:400] or deps.goal[:200],
+    )
+    if not still_owner:
+        return False
+
+    refreshed_run = await db.scalar(
+        select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
+    )
+    if refreshed_run is not None:
+        run = refreshed_run
+
+    cur_node_ids = list(
+        (
+            await db.scalars(
+                select(CanvasNode.id)
+                .where(CanvasNode.canvas_id == run.canvas_id)
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+
+    msg_id = ""
+    cost_dict = deps.cost.to_dict()
+    if run.thread_id and clean_reply:
+        msg = Message(
+            thread_id=run.thread_id,
+            sender_role="assistant",
+            content=clean_reply,
+            metadata_json={
+                "run_id": run.id,
+                "is_error": is_err,
+                "error_code": error_code,
+                "thinking_seconds": thinking_seconds,
+                "reasoning": reasoning_text,
+                "search_sources": deps.search_sources,
+                "steps": deps.steps,
+                "changeset_summary": changeset_summary,
+                "folded_action_log": folded_log,
+                "cost_cny": cost_dict["spent_cny"],
+                "cost_breakdown": cost_dict["breakdown"],
+                "budget_cny": deps.cost.budget_cny,
+                "has_unpriced": deps.cost.has_unpriced,
+                "suggestions": deps.suggestions,
+                "client_actions": deps.client_actions,
+                "model": deps.agent_model,
+                "thinking_effort": deps.thinking_effort,
+                "web_search": deps.web_search_enabled,
+                "context_tokens": context_tokens,
+                "cache_hit_rate": cache_hit_rate,
+                "compacted_count": compacted_count,
+                "context_usage": context_usage,
+                "canvas_node_ids": cur_node_ids,
+            },
+        )
+        db.add(msg)
+        await db.commit()
+        msg_id = msg.id
+
+    if run.thread_id and clean_reply:
+        await _safe_publish(
+            run.canvas_id,
+            CanvasEvent(
+                type="reception.message.done",
+                canvas_id=run.canvas_id,
+                run_id=run.id,
+                thread_id=run.thread_id,
+                data={
+                    "id": msg_id,
+                    "run_id": run.id,
+                    "requester_user_id": deps.requester_user_id,
+                    "reply": clean_reply,
+                    "is_error": is_err,
+                    "error_code": error_code,
+                    "thinking_seconds": thinking_seconds,
+                    "reasoning": reasoning_text,
+                    "search_sources": deps.search_sources,
+                    "steps": deps.steps,
+                    "changeset_summary": changeset_summary,
+                    "cost_cny": cost_dict["spent_cny"],
+                    "cost_breakdown": cost_dict["breakdown"],
+                    "budget_cny": deps.cost.budget_cny,
+                    "has_unpriced": deps.cost.has_unpriced,
+                    "suggestions": deps.suggestions,
+                    "client_actions": deps.client_actions,
+                    "context_tokens": context_tokens,
+                    "cache_hit_rate": cache_hit_rate,
+                    "compacted_count": compacted_count,
+                    "context_usage": context_usage,
+                },
+            ),
+        )
+
+    term_event = (
+        "run.failed"
+        if status == "failed"
+        else "run.stopped"
+        if status == "cancelled"
+        else "run.completed"
+    )
+    await _safe_publish(
+        run.canvas_id,
+        CanvasEvent(
+            type=term_event,
+            canvas_id=run.canvas_id,
+            run_id=run.id,
+            thread_id=run.thread_id,
+            data={
+                "status": status,
+                "requester_user_id": deps.requester_user_id,
+                "completed_count": changeset_summary["total"],
+                "error": clean_reply if status == "failed" else None,
+                "error_code": error_code if status == "failed" else None,
+                "message_id": msg_id or None,
+            },
+        ),
+    )
+
+    if should_bg_compact and run.thread_id:
+        schedule_background_precompact(
+            session_factory=_ar.get_session_factory(),
+            canvas_id=run.canvas_id,
+            thread_id=run.thread_id,
+            models=deps.models,
+            model_spec=deps.agent_model,
+            user_cache_key=user_cache_key,
+        )
+
+    # If steers arrived right as this Run completed, drain & spawn a follow-up Run!
+    if status == "completed":
+        async with _fresh_db_scope(db) as sdb:
+            stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
+            if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":
+                stmt = stmt.with_for_update()
+            fresh_r = await sdb.scalar(stmt)
+            if fresh_r is not None:
+                st = dict(fresh_r.state or {})
+                leftover = list(st.get("queued_steers") or [])
+                if leftover:
+                    st["queued_steers"] = []
+                    fresh_r.state = st
+                    flag_modified(fresh_r, "state")
+                    combined_goal = "\n".join(
+                        str(x.get("content") or "") for x in leftover if x.get("content")
+                    ).strip()
+                    if combined_goal:
+                        cfg = dict(st.get("run_config") or {})
+                        steer_uid = leftover[-1].get("user_id") or cfg.get("requester_user_id")
+                        steer_mids = [str(x["message_id"]) for x in leftover if x.get("message_id")]
+                        leftover_sel: list[str] = []
+                        leftover_atts: list[dict[str, Any]] = []
+                        for x in leftover:
+                            for sid in list(x.get("selected_node_ids") or []):
+                                if sid and str(sid) not in leftover_sel:
+                                    leftover_sel.append(str(sid))
+                            for att_item in list(x.get("attachments") or []):
+                                if isinstance(att_item, dict):
+                                    leftover_atts.append(att_item)
+                        next_cfg = {
+                            **cfg,
+                            "requester_user_id": steer_uid,
+                            "trigger_message_id": (
+                                steer_mids[-1] if steer_mids else cfg.get("trigger_message_id")
+                            ),
+                            "steered_message_ids": steer_mids,
+                            "selected_node_ids": leftover_sel or cfg.get("selected_node_ids") or [],
+                            "attachments": leftover_atts,
+                        }
+                        follow_run = AgentRun(
+                            canvas_id=run.canvas_id,
+                            thread_id=run.thread_id,
+                            goal=combined_goal,
+                            status="planning",
+                            state={"run_config": next_cfg},
+                        )
+                        sdb.add(follow_run)
+                        await sdb.commit()
+                        try:
+                            pool = await get_arq_pool()
+                            await pool.enqueue_job(
+                                "job_run_reception",
+                                follow_run.id,
+                                steer_uid,
+                            )
+                        except Exception:
+                            pass
+                    else:
+                        await sdb.commit()
+    return True
+
+
+async def run_canvas_agent_session(
+    *,
+    db: AsyncSession,
+    run: AgentRun,
+    models: ModelRegistry,
+    storage: StorageProvider,
+    requester_user_id: str | None = None,
+    resume_reason: str | None = None,
+    allow_sandbox: bool = False,
+    override_model: Any = None,
+) -> dict[str, Any]:
+    """Drive the Unified Canvas Agent via streaming `agent.iter()` with suspend/wake, budget & lease guard."""
+    import app.orchestration.agent_runner as _ar
+
+    run_id = str(run.id)
+
+    # Fresh status check BEFORE acquiring lease so terminal runs are never resurrected!
+    fresh_entry = await db.scalar(
+        select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+    )
+    if fresh_entry is None:
+        return {"status": "not_found", "run_id": run_id}
+    if fresh_entry.status in TERMINAL_RUN_STATUSES:
+        return {"status": fresh_entry.status, "run_id": run_id}
+    run = fresh_entry
+
+    lease_owner = str(uuid.uuid4())
+    acquired = await _ar.acquire_run_lease(run_id, lease_owner, ttl_seconds=90)
+    if not acquired:
+        return {"status": "lease_busy", "run_id": run_id}
+
+    stop_hb = asyncio.Event()
+    lease_lost = asyncio.Event()
+    hb_task: asyncio.Task[None] | None = None
+    wall_t0 = time.perf_counter()
+
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+
+    try:
+        # Re-read under lease & increment monotonic `lease_epoch` inside `try/finally`!
+        async with _fresh_db_scope(db) as init_db:
+            stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+            if is_pg:
+                stmt = stmt.with_for_update()
+            locked_r = await init_db.scalar(stmt)
+            if locked_r is None or locked_r.status in TERMINAL_RUN_STATUSES:
+                return {"status": locked_r.status if locked_r else "not_found", "run_id": run_id}
+            state = dict(locked_r.state or {})
+            lease_epoch = int(state.get("lease_epoch") or 0) + 1
+            state["lease_epoch"] = lease_epoch
+            state["heartbeat_at"] = datetime.now(UTC).isoformat()
+            locked_r.state = state
+            locked_r.status = "running"
+            flag_modified(locked_r, "state")
+            await init_db.commit()
+
+        if is_pg:
+            run = (
+                await db.scalar(
+                    select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+                )
+            ) or run
+
+        run_cfg = dict(state.get("run_config") or {})
+        req_uid = requester_user_id or run_cfg.get("requester_user_id")
+        if state.get("pending_wake_reason") in (
+            "generation_done",
+            "approval_rejected",
+            "approval_replaced",
+            "user_steer",
+        ) and resume_reason in (
+            None,
+            "crash_recovery",
+        ):
+            resume_reason = str(state["pending_wake_reason"])
+        elif state.get("resume_prompt") and resume_reason is None:
+            resume_reason = "approval_rejected"
+
+        if not allow_sandbox and override_model is None:
+            try:
+                assert_registry_can_generate(models, requires_agent=True)
+            except Exception as exc:
+                await _conclude_run(
+                    db=db,
+                    run=run,
+                    deps=AgentDeps(
+                        canvas_id=run.canvas_id,
+                        db=db,
+                        models=models,
+                        storage=storage,
+                        run_id=run_id,
+                    ),
+                    reply_text=str(exc),
+                    status="failed",
+                    error_code="missing_api_key",
+                    lease_epoch=lease_epoch,
+                )
+                return {"status": "failed", "run_id": run_id, "error": str(exc)}
+
+        hb_task = start_lease_heartbeat_task(
+            run_id=run_id,
+            lease_owner=lease_owner,
+            lease_epoch=lease_epoch,
+            is_pg=is_pg,
+            stop_hb=stop_hb,
+            lease_lost=lease_lost,
+        )
+
+        canvas = await db.scalar(
+            select(Canvas).where(Canvas.id == run.canvas_id).execution_options(populate_existing=True)
+        )
+        user = (
+            await db.scalar(
+                select(User).where(User.id == req_uid).execution_options(populate_existing=True)
+            )
+            if req_uid
+            else None
+        )
+        user_prefs = dict(user.preferences or {}) if user else {}
+        canvas_settings = dict(canvas.settings or {}) if canvas else {}
+        folder: CanvasFolder | None = None
+        if canvas is not None and canvas.folder_id:
+            folder = await db.scalar(
+                select(CanvasFolder)
+                .where(CanvasFolder.id == canvas.folder_id)
+                .execution_options(populate_existing=True)
+            )
+        user_memories: list[dict[str, Any]] = list(user_prefs.get("memories") or [])
+        folder_memories: list[dict[str, Any]] = (
+            list((folder.settings or {}).get("memories") or []) if folder is not None else []
+        )
+        folder_name: str | None = folder.name if folder is not None else None
+        canvas_memories: list[dict[str, Any]] = list(canvas_settings.get("memories") or [])
+        learn_from_generations = bool(user_prefs.get("learn_from_generations", True))
+        custom_instructions = str(user_prefs.get("custom_instructions") or "")
+
+        trigger_msg_id = run_cfg.get("trigger_message_id")
+        latest_user_msg = None
+        if trigger_msg_id:
+            latest_user_msg = await db.get(Message, str(trigger_msg_id))
+        elif run.thread_id:
+            latest_user_msg = await db.scalar(
+                select(Message)
+                .where(Message.thread_id == run.thread_id, Message.sender_role == "user")
+                .order_by(Message.created_at.desc())
+            )
+        msg_meta = dict(latest_user_msg.metadata_json or {}) if latest_user_msg else {}
+
+        agent_model = str(
+            run_cfg.get("model")
+            or msg_meta.get("model")
+            or user_prefs.get("agent_model")
+            or "deepseek-flash"
+        )
+        thinking_effort = str(
+            run_cfg.get("thinking_effort")
+            or msg_meta.get("thinking_effort")
+            or user_prefs.get("agent_thinking_effort")
+            or "auto"
+        )
+        raw_ws = (
+            run_cfg.get("web_search") if "web_search" in run_cfg else msg_meta.get("web_search")
+        )
+        web_search_enabled = (
+            bool(raw_ws) if raw_ws is not None else bool(user_prefs.get("agent_web_search", False))
+        )
+        gen_mode = str(
+            run_cfg.get("generation_mode")
+            or msg_meta.get("generation_mode")
+            or canvas_settings.get("generation_mode")
+            or user_prefs.get("generation_mode")
+            or "auto"
+        )
+        raw_budget = (
+            run_cfg.get("budget_cny") if "budget_cny" in run_cfg else user_prefs.get("agent_budget_cny")
+        )
+        budget_cny = (
+            float(raw_budget) if raw_budget is not None and float(raw_budget) > 0 else None
+        )
+        client_id = run_cfg.get("client_id") or msg_meta.get("client_id")
+        selected_node_ids = list(
+            run_cfg.get("selected_node_ids") or msg_meta.get("selected_node_ids") or []
+        )
+        point_anchor = run_cfg.get("point_anchor") or msg_meta.get("point_anchor")
+        attachments = list(
+            run_cfg.get("attachments")
+            or (latest_user_msg.attachments if latest_user_msg else [])
+            or []
+        )
+
+        presence_entries = await _ar.get_canvas_presence_entries(run.canvas_id)
+        viewport_rect: dict[str, float] | None = None
+        active_node_ids: set[str] = set()
+        for pe in presence_entries:
+            for aid in list(pe.get("active_node_ids") or []):
+                if aid:
+                    active_node_ids.add(str(aid))
+            if pe.get("editing_node_id"):
+                active_node_ids.add(str(pe["editing_node_id"]))
+            if pe.get("user_id") == req_uid and (not client_id or pe.get("client_id") == client_id):
+                zoom = max(0.1, float(pe.get("zoom") or 1.0))
+                vw = float(pe.get("viewport_w") or 1280.0) / zoom
+                vh = float(pe.get("viewport_h") or 760.0) / zoom
+                vx = -float(pe.get("x") or 0.0) / zoom
+                vy = -float(pe.get("y") or 0.0) / zoom
+                viewport_rect = {
+                    "x": vx,
+                    "y": vy,
+                    "w": vw,
+                    "h": vh,
+                    "cx": vx + vw / 2,
+                    "cy": vy + vh / 2,
+                }
+
+        cost_tracker = RunCostTracker.from_dict(state.get("cost"), fallback_budget=budget_cny)
+        gen_ssot, res_ssot = await _recompute_task_costs_ssot(db, run_id)
+        cost_tracker.generation_cny = gen_ssot
+        cost_tracker.reserved_cny = res_ssot
+
+        init_user_text_parts = [
+            p.strip()
+            for p in (
+                run.goal or "",
+                (latest_user_msg.content if latest_user_msg else "") or "",
+                str(state.get("latest_user_text") or ""),
+                str(state.get("resume_prompt") or "")
+                if resume_reason == "approval_replaced"
+                else "",
+            )
+            if p and p.strip()
+        ]
+        latest_user_text = "\n".join(
+            dict.fromkeys(
+                ln.strip()
+                for part in init_user_text_parts
+                for ln in part.splitlines()
+                if ln.strip()
+            )
+        )[-4000:]
+
+        init_annotations_raw = (
+            run_cfg.get("annotations")
+            if "annotations" in run_cfg and run_cfg.get("annotations")
+            else (msg_meta.get("annotations") or state.get("spatial_annotations") or [])
+        )
+        spatial_annotations = [
+            dict(a) for a in list(init_annotations_raw)[:30] if isinstance(a, dict)
+        ]
+
+        deps = AgentDeps(
+            canvas_id=run.canvas_id,
+            db=db,
+            models=models,
+            storage=storage,
+            run_id=run_id,
+            thread_id=run.thread_id,
+            requester_user_id=req_uid,
+            client_id=client_id,
+            agent_model=agent_model,
+            thinking_effort=thinking_effort,
+            web_search_enabled=web_search_enabled,
+            generation_mode=gen_mode,
+            allow_sandbox=allow_sandbox,
+            learn_from_generations=learn_from_generations,
+            latest_user_text=latest_user_text,
+            goal=run.goal,
+            selected_node_ids=selected_node_ids,
+            point_anchor=point_anchor,
+            spatial_annotations=spatial_annotations,
+            attachments=attachments,
+            viewport_rect=viewport_rect,
+            active_node_ids=active_node_ids,
+            changeset=list(state.get("changeset") or []),
+            executed_tool_calls=dict(state.get("executed_tool_calls") or []),
+            steps=list(state.get("steps") or []),
+            pending_confirmations=list(state.get("pending_confirmations") or []),
+            search_sources=list(state.get("search_sources") or []),
+            suggestions=list(state.get("suggestions") or []),
+            client_actions=list(state.get("client_actions") or []),
+            cost=cost_tracker,
+            dispatched_generation_batches=int(state.get("dispatched_generation_batches") or 0),
+            active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
+            waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
+            node_retry_counts=dict(state.get("node_retry_counts") or []),
+            step_counter=int(state.get("step_counter") or 0),
+            repeat_tool_key=str(state.get("repeat_tool_key") or ""),
+            repeat_tool_count=int(state.get("repeat_tool_count") or 0),
+        )
+
+        cost_line = f"本次已花费约 ¥{deps.cost.spent_cny:.2f}" + (
+            f" / 预算上限 ¥{deps.cost.budget_cny:.2f}"
+            if deps.cost.budget_cny is not None
+            else "（预算不限）"
+        )
+
+        cache_user_tag = f"lumen_{req_uid or 'anon'}_{run.thread_id or run.canvas_id}"
+        compact_spec = resolve_compact_spec(agent_model, settings=models.settings)
+
+        saved_messages_json = state.get("messages_json")
+        restored_history: list[ModelMessage] = []
+        excl_msg_ids: set[str] = set()
+        usage_meta: dict[str, Any] = {
+            "tokens": 0,
+            "should_bg_compact": False,
+            "compacted_count": 0,
+        }
+
+        queued_steers_now = await drain_queued_steers(db, run_id, is_pg=is_pg)
+        if queued_steers_now:
+            steer_txts = [
+                str(qs.get("content") or "").strip()
+                for qs in queued_steers_now
+                if str(qs.get("content") or "").strip()
+            ]
+            if steer_txts:
+                deps.latest_user_text = "\n".join(
+                    dict.fromkeys(
+                        [*([deps.latest_user_text] if deps.latest_user_text else []), *steer_txts]
+                    )
+                )
+            for qs_ann in queued_steers_now:
+                for ann_item in list(qs_ann.get("annotations") or [])[:10]:
+                    if isinstance(ann_item, dict):
+                        deps.spatial_annotations.append(dict(ann_item))
+        if (
+            resume_reason in ("generation_done", "user_steer", "approval_replaced", "approval_rejected")
+            or queued_steers_now
+        ):
+            reset_loop_breaker(deps)
+
+        bb_selected_ids = list(selected_node_ids)
+        for att_pre in attachments[:6]:
+            if isinstance(att_pre, dict) and att_pre.get("node_id"):
+                nid_pre = str(att_pre["node_id"])
+                if nid_pre not in bb_selected_ids:
+                    bb_selected_ids.append(nid_pre)
+        for qs_pre in queued_steers_now:
+            for sid_pre in list(qs_pre.get("selected_node_ids") or []):
+                if sid_pre and str(sid_pre) not in bb_selected_ids:
+                    bb_selected_ids.append(str(sid_pre))
+            for s_att in list(qs_pre.get("attachments") or [])[:6]:
+                if isinstance(s_att, dict) and s_att.get("node_id"):
+                    s_nid = str(s_att["node_id"])
+                    if s_nid not in bb_selected_ids:
+                        bb_selected_ids.append(s_nid)
+
+        from app.agents.character_cards import merge_character_cards
+
+        merged_char_cards = merge_character_cards(
+            list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
+            list(canvas_settings.get("character_cards") or []),
+        )
+
+        blackboard_str, existing_nodes, aliases = await build_canvas_blackboard_and_diff(
+            db=db,
+            canvas=canvas,
+            canvas_id=run.canvas_id,
+            thread_id=run.thread_id,
+            selected_node_ids=bb_selected_ids,
+            focus_text=run.goal,
+            touched_node_ids=[str(c.get("node_id")) for c in deps.changeset if c.get("node_id")],
+            viewport_rect=viewport_rect,
+            active_node_ids=active_node_ids,
+            custom_instructions=custom_instructions,
+            memories=canvas_memories,
+            user_memories=user_memories,
+            folder_memories=folder_memories,
+            folder_name=folder_name,
+            character_cards=merged_char_cards,
+            learn_from_generations=learn_from_generations,
+            cost_summary_line=cost_line,
+            saved_refs=dict(state.get("alias_refs") or {}),
+        )
+        deps.aliases = aliases
+
+        has_media_context = False
+        user_prompt_input: Any
+        eff_canvas_id = canvas.id if canvas is not None else run.canvas_id
+        if saved_messages_json:
+            restored_history = list(ModelMessagesTypeAdapter.validate_json(saved_messages_json))
+            if restored_history and isinstance(restored_history[-1], ModelResponse):
+                dangling_calls = [
+                    p for p in restored_history[-1].parts if isinstance(p, ToolCallPart)
+                ]
+                if dangling_calls:
+                    restored_history.append(
+                        ModelRequest(
+                            parts=[
+                                ToolReturnPart(
+                                    tool_name=tc.tool_name,
+                                    content=_build_dangling_tool_return_text(
+                                        tc, deps.executed_tool_calls, resume_reason
+                                    ),
+                                    tool_call_id=tc.tool_call_id,
+                                )
+                                for tc in dangling_calls
+                            ]
+                        )
+                    )
+            wake_parts: list[str] = []
+            if resume_reason == "generation_done":
+                t_rows = list(
+                    (
+                        await db.scalars(
+                            select(TaskItem)
+                            .where(TaskItem.id.in_(deps.active_generation_task_ids or ["__none__"]))
+                            .order_by(TaskItem.created_at.asc())
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                done_nodes: list[CanvasNode] = []
+                rep_lines: list[str] = []
+                for tr in t_rows:
+                    nd = (
+                        await db.scalar(
+                            select(CanvasNode)
+                            .where(CanvasNode.id == tr.target_node_id)
+                            .execution_options(populate_existing=True)
+                        )
+                        if tr.target_node_id
+                        else None
+                    )
+                    al = deps.aliases.alias_of(tr.target_node_id or "")
+                    if tr.status == "failed":
+                        if tr.target_node_id:
+                            deps.node_retry_counts[tr.target_node_id] = (
+                                deps.node_retry_counts.get(tr.target_node_id, 0) + 1
+                            )
+                        cnt = deps.node_retry_counts.get(tr.target_node_id or "", 1)
+                        cap_note = "（已达单节点重试上限 2 次，禁止继续重试）" if cnt >= 2 else ""
+                        policy_note = (
+                            "（内容审核未通过，请勿用相同提示词重试，直接向用户说明）"
+                            if any(
+                                k in (tr.error_message or "").lower()
+                                for k in ("policy", "safety", "sensitive", "审核", "违规")
+                            )
+                            else ""
+                        )
+                        rep_lines.append(
+                            f"- [失败] {al}「{tr.title}」: "
+                            f"{tr.error_message or '未知错误'}{cap_note}{policy_note}"
+                        )
+                    elif tr.status == "completed" and nd is not None:
+                        done_nodes.append(nd)
+                        rep_lines.append(
+                            f"- [已完成 v{nd.version}] {al}「{nd.title}」({nd.node_type})"
+                        )
+                    else:
+                        rep_lines.append(f"- [{tr.status}] {al}「{tr.title}」")
+                deps.active_generation_task_ids = []
+                steer_note_lines, _, steer_trans_gd = _format_queued_steers_notes(
+                    queued_steers_now,
+                    existing_nodes=existing_nodes,
+                    canvas_id=eff_canvas_id,
+                    deps=deps,
+                )
+                perceive_gd = [
+                    *done_nodes,
+                    *[tn for tn in steer_trans_gd if all(d.id != tn.id for d in done_nodes)],
+                ]
+                perc_step_id: int | None = None
+                if done_nodes:
+                    perc_step_id = await _emit_step(
+                        deps,
+                        tool="perceive",
+                        summary=f"正在审看刚生成的 {len(done_nodes)} 项媒体结果...",
+                        node_ids=[dn.id for dn in done_nodes],
+                        status="running",
+                    )
+                perception = await perceive_media_nodes_for_agent(
+                    db=db,
+                    nodes=perceive_gd,
+                    models=models,
+                    storage=storage,
+                    agent_model_spec=agent_model,
+                    requester_user_id=req_uid,
+                    aliases=deps.aliases,
+                )
+                if perc_step_id is not None:
+                    await _emit_step(
+                        deps,
+                        tool="perceive",
+                        summary=f"已审看 {len(done_nodes)} 项生成结果",
+                        node_ids=[dn.id for dn in done_nodes],
+                        status="done",
+                        step_id=perc_step_id,
+                    )
+                has_media_context = bool(perception.binary_images or perception.context_block)
+                wake_parts.append(
+                    f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.spent_cny:.2f}），请审片或推进后续步骤】\n"
+                    + "\n".join(rep_lines)
+                )
+                if perception.context_block:
+                    wake_parts.append(perception.context_block)
+                if steer_note_lines:
+                    wake_parts.append(
+                        "【用户在等待生成期间补充了指令】\n" + "\n".join(steer_note_lines)
+                    )
+                wake_text = "\n\n".join(wake_parts)
+                user_prompt_input = (
+                    [wake_text, *perception.binary_images]
+                    if perception.binary_images
+                    else wake_text
+                )
+            elif resume_reason == "approval_rejected":
+                skip_prompt = str(
+                    state.get("resume_prompt")
+                    or "用户选择跳过本批生图/生视频，请直接基于现有画布总结交付或询问下一步需求。"
+                )
+                wake_parts.append(blackboard_str)
+                wake_parts.append(f"【用户已跳过本批待确认生成】\n{skip_prompt}")
+                steer_note_lines, _, _ = _format_queued_steers_notes(
+                    queued_steers_now,
+                    existing_nodes=existing_nodes,
+                    canvas_id=eff_canvas_id,
+                    deps=deps,
+                )
+                if steer_note_lines:
+                    wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
+                user_prompt_input = "\n\n".join(wake_parts)
+            elif resume_reason == "approval_replaced":
+                repl_prompt = str(state.get("resume_prompt") or run.goal)
+                att_matched_ids, att_transient_nodes, att_block = _prepare_attachments_for_turn(
+                    attachments,
+                    existing_nodes=existing_nodes,
+                    canvas_id=eff_canvas_id,
+                    aliases=deps.aliases,
+                )
+                eff_sel_repl = list(dict.fromkeys([*selected_node_ids, *att_matched_ids]))
+                deps.selected_node_ids = eff_sel_repl
+                ref_nodes = select_referenced_media_nodes(
+                    all_nodes=existing_nodes,
+                    selected_node_ids=eff_sel_repl,
+                    prompt_text=repl_prompt,
+                )
+                perceive_repl = [
+                    *ref_nodes,
+                    *[tn for tn in att_transient_nodes if all(r.id != tn.id for r in ref_nodes)],
+                ]
+                perc_step_id = None
+                if ref_nodes:
+                    perc_step_id = await _emit_step(
+                        deps,
+                        tool="perceive",
+                        summary=f"正在理解选中的 {len(ref_nodes)} 个参考媒体节点...",
+                        node_ids=[rn.id for rn in ref_nodes],
+                        status="running",
+                    )
+                perception = await perceive_media_nodes_for_agent(
+                    db=db,
+                    nodes=perceive_repl,
+                    models=models,
+                    storage=storage,
+                    agent_model_spec=agent_model,
+                    requester_user_id=req_uid,
+                    aliases=deps.aliases,
+                )
+                if perc_step_id is not None:
+                    await _emit_step(
+                        deps,
+                        tool="perceive",
+                        summary=f"已读取 {len(ref_nodes)} 个参考媒体内容",
+                        node_ids=[rn.id for rn in ref_nodes],
+                        status="done",
+                        step_id=perc_step_id,
+                    )
+                has_media_context = bool(perception.binary_images or perception.context_block)
+                wake_parts.append(blackboard_str)
+                if perception.context_block:
+                    wake_parts.append(perception.context_block)
+                if att_block:
+                    wake_parts.append(att_block)
+                raw_ann = (
+                    run_cfg.get("annotations")
+                    if "annotations" in run_cfg
+                    else msg_meta.get("annotations")
+                )
+                if raw_ann:
+                    formatted_ann = _format_spatial_annotations(raw_ann)
+                    if formatted_ann:
+                        wake_parts.append(formatted_ann)
+                wake_parts.append(
+                    f"【用户未批准上一批待审生成，并给出了新指令】\n{repl_prompt}\n"
+                    "（上一批待确认生成任务已全部取消，请按新指令调整方案）"
+                )
+                steer_note_lines, _, _ = _format_queued_steers_notes(
+                    queued_steers_now,
+                    existing_nodes=existing_nodes,
+                    canvas_id=eff_canvas_id,
+                    deps=deps,
+                )
+                if steer_note_lines:
+                    wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
+                wake_text = "\n\n".join(wake_parts)
+                user_prompt_input = (
+                    [wake_text, *perception.binary_images]
+                    if perception.binary_images
+                    else wake_text
+                )
+            elif resume_reason == "user_steer":
+                steer_lines, steer_focus_ids, steer_transient_nodes = _format_queued_steers_notes(
+                    queued_steers_now,
+                    existing_nodes=existing_nodes,
+                    canvas_id=eff_canvas_id,
+                    deps=deps,
+                )
+                if not steer_lines:
+                    stop_hb.set()
+                    if hb_task is not None:
+                        hb_task.cancel()
+                        try:
+                            await hb_task
+                        except asyncio.CancelledError:
+                            pass
+                        hb_task = None
+                    await _ar.release_run_lease(run_id, lease_owner)
+                    if deps.active_generation_task_ids:
+                        still_owner, _ = await _persist_run_state(
+                            run_id,
+                            deps,
+                            messages=restored_history or None,
+                            lease_epoch=lease_epoch,
+                            new_status="waiting_generation",
+                        )
+                        if not still_owner:
+                            return {"status": "lease_superseded", "run_id": run_id}
+                        run.status = "waiting_generation"
+                        await _try_wake_run_if_ready(run_id)
+                        return {"status": "waiting_generation", "run_id": run_id}
+                    await _persist_run_state(
+                        run_id,
+                        deps,
+                        messages=restored_history or None,
+                        lease_epoch=lease_epoch,
+                    )
+                    return {"status": run.status, "run_id": run_id}
+
+                wake_parts.append(blackboard_str)
+                if deps.active_generation_task_ids:
+                    t_rows_bg = list(
+                        (
+                            await db.scalars(
+                                select(TaskItem)
+                                .where(TaskItem.id.in_(deps.active_generation_task_ids))
+                                .order_by(TaskItem.created_at.asc())
+                                .execution_options(populate_existing=True)
+                            )
+                        ).all()
+                    )
+                    bg_lines: list[str] = []
+                    for tr in t_rows_bg:
+                        al = deps.aliases.alias_of(tr.target_node_id or "")
+                        if tr.status in ("pending", "ready", "running"):
+                            bg_lines.append(
+                                f"- [后台生成中 · {tr.status}] {al}「{tr.title}」(task_id={tr.id})"
+                            )
+                        elif tr.status == "completed":
+                            bg_lines.append(f"- [已完成] {al}「{tr.title}」(task_id={tr.id})")
+                        else:
+                            err_s = f": {tr.error_message}" if tr.error_message else ""
+                            bg_lines.append(
+                                f"- [{tr.status}] {al}「{tr.title}」(task_id={tr.id}){err_s}"
+                            )
+                    if bg_lines:
+                        wake_parts.append(
+                            "【后台异步生成任务实时状态（未取消的任务仍在后台继续生成）】\n"
+                            + "\n".join(bg_lines)
+                        )
+                steer_prompt_joined = "\n".join(
+                    str(s.get("content") or "") for s in queued_steers_now
+                )
+                steer_ref_nodes: list[CanvasNode] = []
+                if steer_focus_ids or "@" in steer_prompt_joined or "[" in steer_prompt_joined:
+                    cand_refs = select_referenced_media_nodes(
+                        all_nodes=existing_nodes,
+                        selected_node_ids=steer_focus_ids,
+                        prompt_text=steer_prompt_joined,
+                    )
+                    if steer_focus_ids or any(
+                        bool(
+                            n.title
+                            and (
+                                f"@{n.title}" in steer_prompt_joined
+                                or f"[{n.title}]" in steer_prompt_joined
+                                or (
+                                    len(n.title.strip()) >= 3
+                                    and n.title.strip().lower() not in DEFAULT_GENERIC_TITLES
+                                    and n.title.strip() in steer_prompt_joined
+                                )
+                            )
+                        )
+                        for n in cand_refs
+                    ):
+                        steer_ref_nodes.extend(cand_refs)
+                for tn in steer_transient_nodes:
+                    if all(x.id != tn.id for x in steer_ref_nodes):
+                        steer_ref_nodes.append(tn)
+                steer_perception = await perceive_media_nodes_for_agent(
+                    db=db,
+                    nodes=steer_ref_nodes,
+                    models=models,
+                    storage=storage,
+                    agent_model_spec=agent_model,
+                    requester_user_id=req_uid,
+                    aliases=deps.aliases,
+                )
+                if steer_perception.context_block:
+                    wake_parts.append(steer_perception.context_block)
+                has_media_context = bool(
+                    steer_perception.binary_images or steer_perception.context_block
+                )
+                wake_parts.append(
+                    "【用户在后台生成等待期间发来新指令】\n"
+                    + "\n".join(steer_lines)
+                    + "\n（请直接响应用户新指令；如需取消排队中的后台任务可调用 cancel_generations，"
+                    "如无需取消后台任务，正常回复后系统会自动继续等待剩余生成任务完成并唤醒你审片。）"
+                )
+                wake_text = "\n\n".join(wake_parts)
+                user_prompt_input = (
+                    [wake_text, *steer_perception.binary_images]
+                    if steer_perception.binary_images
+                    else wake_text
+                )
+            elif resume_reason == "crash_recovery":
+                wake_parts.append(blackboard_str)
+                wake_parts.append(
+                    "【服务重启自动续跑】请根据已有工具结果和当前画布状态继续完成用户目标，切勿重复已成功的操作。"
+                )
+                steer_note_lines, _, _ = _format_queued_steers_notes(
+                    queued_steers_now,
+                    existing_nodes=existing_nodes,
+                    canvas_id=eff_canvas_id,
+                    deps=deps,
+                )
+                if steer_note_lines:
+                    wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
+                user_prompt_input = "\n\n".join(wake_parts)
+            else:
+                wake_parts.append(blackboard_str)
+                wake_parts.append(f"【继续推进】用户最新指令：{run.goal}")
+                steer_note_lines, _, _ = _format_queued_steers_notes(
+                    queued_steers_now,
+                    existing_nodes=existing_nodes,
+                    canvas_id=eff_canvas_id,
+                    deps=deps,
+                )
+                if steer_note_lines:
+                    wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
+                user_prompt_input = "\n\n".join(wake_parts)
+        else:
+            if resume_reason == "user_steer" and not any(
+                str(s.get("content") or "").strip() or s.get("attachments")
+                for s in queued_steers_now
+            ):
+                stop_hb.set()
+                if hb_task is not None:
+                    hb_task.cancel()
+                    try:
+                        await hb_task
+                    except asyncio.CancelledError:
+                        pass
+                    hb_task = None
+                await _ar.release_run_lease(run_id, lease_owner)
+                if deps.active_generation_task_ids:
+                    still_owner, _ = await _persist_run_state(
+                        run_id,
+                        deps,
+                        messages=None,
+                        lease_epoch=lease_epoch,
+                        new_status="waiting_generation",
+                    )
+                    if not still_owner:
+                        return {"status": "lease_superseded", "run_id": run_id}
+                    run.status = "waiting_generation"
+                    await _try_wake_run_if_ready(run_id)
+                    return {"status": "waiting_generation", "run_id": run_id}
+                await _persist_run_state(run_id, deps, messages=None, lease_epoch=lease_epoch)
+                return {"status": run.status, "run_id": run_id}
+
+            if latest_user_msg:
+                excl_msg_ids.add(latest_user_msg.id)
+            for smid in list(run_cfg.get("steered_message_ids") or []):
+                if smid:
+                    excl_msg_ids.add(str(smid))
+            for qs in queued_steers_now:
+                if qs.get("message_id"):
+                    excl_msg_ids.add(str(qs["message_id"]))
+            restored_history, usage_meta = await build_thread_history_messages(
+                db=db,
+                canvas=canvas,
+                thread_id=run.thread_id,
+                exclude_message_ids=excl_msg_ids or None,
+                exclude_run_id=run_id,
+                models=models,
+                model_spec=agent_model,
+                user_cache_key=cache_user_tag,
+                precompact_tokens=compact_spec["precompact_tokens"],
+                hard_compact_tokens=compact_spec["hard_tokens"],
+                keep_recent_tokens=compact_spec["keep_recent_tokens"],
+            )
+            att_matched_ids, att_transient_nodes, att_block = _prepare_attachments_for_turn(
+                attachments,
+                existing_nodes=existing_nodes,
+                canvas_id=eff_canvas_id,
+                aliases=deps.aliases,
+            )
+            steer_note_lines, steer_focus_init, steer_trans_init = _format_queued_steers_notes(
+                queued_steers_now,
+                existing_nodes=existing_nodes,
+                canvas_id=eff_canvas_id,
+                deps=deps,
+            )
+            eff_sel_init = list(
+                dict.fromkeys([*selected_node_ids, *att_matched_ids, *steer_focus_init])
+            )
+            deps.selected_node_ids = eff_sel_init
+            ref_nodes = select_referenced_media_nodes(
+                all_nodes=existing_nodes,
+                selected_node_ids=eff_sel_init,
+                prompt_text=run.goal,
+            )
+            perceive_init = list(ref_nodes)
+            for tn in [*att_transient_nodes, *steer_trans_init]:
+                if all(r.id != tn.id for r in perceive_init):
+                    perceive_init.append(tn)
+            perc_step_id = None
+            if ref_nodes:
+                perc_step_id = await _emit_step(
+                    deps,
+                    tool="perceive",
+                    summary=f"正在理解选中的 {len(ref_nodes)} 个参考媒体节点...",
+                    node_ids=[rn.id for rn in ref_nodes],
+                    status="running",
+                )
+            perception = await perceive_media_nodes_for_agent(
+                db=db,
+                nodes=perceive_init,
+                models=models,
+                storage=storage,
+                agent_model_spec=agent_model,
+                requester_user_id=req_uid,
+                aliases=deps.aliases,
+            )
+            if perc_step_id is not None:
+                await _emit_step(
+                    deps,
+                    tool="perceive",
+                    summary=f"已读取 {len(ref_nodes)} 个参考媒体内容",
+                    node_ids=[rn.id for rn in ref_nodes],
+                    status="done",
+                    step_id=perc_step_id,
+                )
+            has_media_context = bool(perception.binary_images or perception.context_block)
+            entry_parts = [blackboard_str]
+            entry_parts.append(
+                "智能搜索开关状态: "
+                + (
+                    "已开启（需要最新资讯或抓网页时可调用 web_search / web_fetch）"
+                    if web_search_enabled
+                    else "未开启（请勿调用 web_search / web_fetch）"
+                )
+            )
+            if perception.context_block:
+                entry_parts.append(perception.context_block)
+            if att_block:
+                entry_parts.append(att_block)
+            if run_cfg.get("annotations"):
+                formatted_ann = _format_spatial_annotations(run_cfg["annotations"])
+                if formatted_ann:
+                    entry_parts.append(formatted_ann)
+            goal_block = run.goal
+            if steer_note_lines:
+                goal_block += "\n\n【用户紧接着补充的指令】\n" + "\n".join(steer_note_lines)
+            entry_parts.append(f"【用户当前消息】\n{goal_block}")
+            entry_text = "\n\n".join(entry_parts)
+            user_prompt_input = (
+                [entry_text, *perception.binary_images]
+                if perception.binary_images
+                else entry_text
+            )
+
+        resolved_effort = resolve_adaptive_deepseek_effort(
+            thinking_effort,
+            goal=run.goal,
+            resume_reason=resume_reason,
+            has_media_or_attachments=bool(attachments or has_media_context),
+        )
+        cache_user_tag = f"lumen_{req_uid or 'anon'}_{run.thread_id or run.canvas_id}"
+        agent = build_unified_canvas_agent(
+            models,
+            model_spec=agent_model,
+            thinking_effort=resolved_effort,
+            web_search=web_search_enabled,
+            user_cache_key=cache_user_tag,
+            override_model=override_model,
+        )
+
+        is_replaced_turn = resume_reason == "approval_replaced"
+        init_text = "" if is_replaced_turn else str(state.get("partial_text") or "")
+        init_thinking = "" if is_replaced_turn else str(state.get("partial_thinking") or "")
+        throttler = DeltaStreamThrottler(
+            canvas_id=run.canvas_id,
+            run_id=run_id,
+            thread_id=run.thread_id,
+            aliases=deps.aliases,
+            initial_step=int(state.get("throttler_step") or 0),
+            emitted_any_text=(
+                False if is_replaced_turn else bool(state.get("throttler_emitted", False))
+            ),
+            initial_seq=int(state.get("throttler_seq") or 0),
+            initial_text=init_text,
+            initial_thinking=init_thinking,
+        )
+        final_output_text = ""
+        wall_clock_timed_out = False
+        all_msgs: list[ModelMessage] = list(restored_history)
+        model_step_num = throttler.step_idx
+        latest_input_tokens = int(usage_meta.get("tokens") or 0)
+        latest_cache_hit_rate: float | None = usage_meta.get("cache_hit_rate")
+        compacted_count = int(usage_meta.get("compacted_count") or 0)
+        can_stream = (
+            override_model is None or getattr(override_model, "stream_function", None) is not None
+        )
+        base_llm_cny = float(deps.cost.llm_cny or 0.0)
+        prev_cum_in = 0
+        prev_cum_cache = 0
+        prev_cum_out = 0
+
+        async def _sync_usage(agent_run_obj: Any) -> None:
+            nonlocal latest_input_tokens, latest_cache_hit_rate, base_llm_cny
+            nonlocal prev_cum_in, prev_cum_cache, prev_cum_out
+            u = getattr(agent_run_obj, "usage", None)
+            if u is None:
+                return
+            msgs_so_far = list(agent_run_obj.all_messages())
+            step_in, step_cache, _ = _extract_latest_step_tokens(msgs_so_far, u)
+            if step_in > 0:
+                latest_input_tokens = step_in
+                latest_cache_hit_rate = round(min(1.0, step_cache / step_in), 3)
+            cum_in = int(getattr(u, "input_tokens", 0) or 0)
+            cum_cache = int(getattr(u, "cache_read_tokens", 0) or 0)
+            cum_out = int(getattr(u, "output_tokens", 0) or 0)
+            delta_in = max(0, cum_in - prev_cum_in)
+            delta_cache = max(0, cum_cache - prev_cum_cache)
+            delta_out = max(0, cum_out - prev_cum_out)
+            prev_cum_in, prev_cum_cache, prev_cum_out = cum_in, cum_cache, cum_out
+            if delta_in > 0 or delta_out > 0:
+                step_cost = calculate_deepseek_cost_cny(
+                    agent_model,
+                    input_tokens=delta_in,
+                    cache_read_tokens=delta_cache,
+                    output_tokens=delta_out,
+                )
+                base_llm_cny = round(base_llm_cny + step_cost, 6)
+                deps.cost.llm_cny = base_llm_cny
+            await _safe_publish(
+                run.canvas_id,
+                CanvasEvent(
+                    type="run.cost",
+                    canvas_id=run.canvas_id,
+                    run_id=run_id,
+                    thread_id=run.thread_id,
+                    data={"run_id": run_id, **deps.cost.to_dict()},
+                ),
+            )
+
+        is_auto_effort = (thinking_effort or "auto").strip().lower() == "auto"
+        wrapup_state = {"downgrade_next": False}
+
+        def _step_model_settings(_ctx: Any) -> dict[str, Any] | None:
+            if is_auto_effort and wrapup_state["downgrade_next"]:
+                return {
+                    "openai_reasoning_effort": resolve_adaptive_deepseek_effort(
+                        thinking_effort, goal=run.goal, is_wrapup_step=True
+                    )
+                }
+            return None
+
+        attempt = 0
+        overflow_retried = 0
+        empty_output_retried = False
+        while True:
+            attempt += 1
+            prev_cum_in = prev_cum_cache = prev_cum_out = 0
+            attempt_start_hist_len = len(restored_history)
+            try:
+                async with agent.iter(
+                    user_prompt_input,
+                    deps=deps,
+                    message_history=restored_history or None,
+                    model_settings=_step_model_settings,  # type: ignore[arg-type]
+                    usage_limits=UsageLimits(request_limit=_ar.MAX_AGENT_STEPS),
+                ) as agent_run:
+                    async for node in agent_run:
+                        if lease_lost.is_set():
+                            return {"status": "lease_superseded", "run_id": run_id}
+                        if await _ar.is_run_cancelled(run_id):
+                            deps.suspend_reason = "cancelled"
+                            break
+                        if (time.perf_counter() - wall_t0) > MAX_WALL_CLOCK_SECONDS:
+                            wall_clock_timed_out = True
+                            final_output_text = (
+                                "本次任务运行已达单次 10 分钟安全时长上限，已完成的操作已保留在画布上。"
+                            )
+                            break
+
+                        if Agent.is_model_request_node(node):
+                            if deps.cost.is_exhausted():
+                                deps.suspend_reason = "budget_exhausted"
+                                break
+                            try:
+                                hist_ref = agent_run.ctx.state.message_history
+                                if len(hist_ref) > 6:
+                                    hist_ref[:] = prune_large_run_observations(hist_ref)
+                            except Exception:
+                                pass
+                            model_step_num += 1
+                            throttler.begin_model_step(model_step_num)
+                            if can_stream:
+                                await stream_model_request_step(
+                                    node=node,
+                                    agent_run=agent_run,
+                                    deps=deps,
+                                    throttler=throttler,
+                                )
+                                await _sync_usage(agent_run)
+                                wrapup_state["downgrade_next"] = False
+                                all_msgs = list(agent_run.all_messages())
+                                if (
+                                    all_msgs
+                                    and isinstance(all_msgs[-1], ModelResponse)
+                                    and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
+                                ):
+                                    still_owner, _ = await _persist_run_state(
+                                        run_id,
+                                        deps,
+                                        messages=all_msgs,
+                                        lease_epoch=lease_epoch,
+                                        throttler=throttler,
+                                    )
+                                    if not still_owner:
+                                        return {"status": "lease_superseded", "run_id": run_id}
+
+                        elif Agent.is_call_tools_node(node):
+                            wrapup_state["downgrade_next"] = False
+                            if not can_stream:
+                                await _sync_usage(agent_run)
+                                all_msgs = list(agent_run.all_messages())
+                                if (
+                                    all_msgs
+                                    and isinstance(all_msgs[-1], ModelResponse)
+                                    and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
+                                ):
+                                    still_owner, _ = await _persist_run_state(
+                                        run_id,
+                                        deps,
+                                        messages=all_msgs,
+                                        lease_epoch=lease_epoch,
+                                        throttler=throttler,
+                                    )
+                                    if not still_owner:
+                                        return {"status": "lease_superseded", "run_id": run_id}
+                            called_tool_names: list[str] = []
+                            async with node.stream(agent_run.ctx) as _tool_stream:
+                                async for tev in _tool_stream:
+                                    if isinstance(tev, FunctionToolCallEvent):
+                                        tc_part = tev.part
+                                        called_tool_names.append(tc_part.tool_name)
+                                        tc_id_s = str(tc_part.tool_call_id or "")
+                                        if tc_id_s and tc_id_s not in deps.active_tool_step_ids:
+                                            sid = await _emit_step(
+                                                deps,
+                                                tool=tc_part.tool_name,
+                                                summary=_friendly_tool_running_label(
+                                                    tc_part.tool_name
+                                                ),
+                                                status="running",
+                                            )
+                                            deps.active_tool_step_ids[tc_id_s] = sid
+                            if deps.active_tool_step_ids:
+                                for leftover_sid in list(deps.active_tool_step_ids.values()):
+                                    existing_step = next(
+                                        (
+                                            st_item
+                                            for st_item in deps.steps
+                                            if int(st_item.get("step") or -1) == leftover_sid
+                                        ),
+                                        None,
+                                    )
+                                    if existing_step and existing_step.get("status") == "running":
+                                        clean_sum = str(
+                                            existing_step.get("summary") or "已完成"
+                                        ).removesuffix("...")
+                                        await _emit_step(
+                                            deps,
+                                            tool=str(existing_step.get("tool") or "tool"),
+                                            summary=clean_sum,
+                                            node_ids=list(existing_step.get("node_ids") or []),
+                                            status="done",
+                                            step_id=leftover_sid,
+                                        )
+                                deps.active_tool_step_ids.clear()
+                            all_msgs = list(agent_run.all_messages())
+                            next_req = getattr(getattr(node, "_next_node", None), "request", None)
+                            if isinstance(next_req, ModelRequest) and (
+                                not all_msgs or all_msgs[-1] is not next_req
+                            ):
+                                all_msgs.append(next_req)
+
+                            if (
+                                is_auto_effort
+                                and "generate" in called_tool_names
+                                and deps.suspend_reason is None
+                                and not deps.loop_breaker_triggered
+                            ):
+                                latest_req = (
+                                    all_msgs[-1]
+                                    if all_msgs and isinstance(all_msgs[-1], ModelRequest)
+                                    else None
+                                )
+                                step_returns = (
+                                    [p for p in latest_req.parts if isinstance(p, ToolReturnPart)]
+                                    if latest_req is not None
+                                    else []
+                                )
+                                all_ok = bool(step_returns) and all(
+                                    not str(tr.content or "").startswith(
+                                        ("无法派发生成", "画布操作失败", "预算不足", "派发生成任务")
+                                    )
+                                    for tr in step_returns
+                                )
+                                wrapup_state["downgrade_next"] = all_ok
+                            else:
+                                wrapup_state["downgrade_next"] = False
+
+                            still_owner, _ = await _persist_run_state(
+                                run_id,
+                                deps,
+                                messages=all_msgs,
+                                lease_epoch=lease_epoch,
+                                throttler=throttler,
+                            )
+                            if not still_owner:
+                                return {"status": "lease_superseded", "run_id": run_id}
+                            if deps.suspend_reason in (
+                                "waiting_generation",
+                                "waiting_approval",
+                                "cancelled",
+                            ):
+                                break
+                            if deps.loop_breaker_triggered:
+                                break
+
+                        elif Agent.is_end_node(node):
+                            if not can_stream:
+                                await _sync_usage(agent_run)
+                            final_output_text = str(node.data.output or "")
+                            all_msgs = list(agent_run.all_messages())
+
+                    if not final_output_text and agent_run.result is not None:
+                        final_output_text = str(agent_run.result.output or "")
+                        all_msgs = list(agent_run.all_messages())
+
+                # Retry once if initial model step produced completely empty text and zero tool calls
+                had_tool_calls = any(
+                    isinstance(m, ModelResponse)
+                    and any(isinstance(p, ToolCallPart) for p in m.parts)
+                    for m in all_msgs[attempt_start_hist_len:]
+                )
+                if (
+                    not empty_output_retried
+                    and not final_output_text.strip()
+                    and not throttler.accumulated_text.strip()
+                    and not had_tool_calls
+                    and deps.suspend_reason is None
+                    and not deps.loop_breaker_triggered
+                    and not wall_clock_timed_out
+                ):
+                    empty_output_retried = True
+                    throttler.reset_for_retry()
+                    await asyncio.sleep(0.4 * random.uniform(0.85, 1.15))
+                    continue
+                break
+            except UsageLimitExceeded:
+                await throttler.flush()
+                if not deps.suggestions:
+                    deps.suggestions = ["继续完成剩余步骤"]
+                step_cap_reply = throttler.accumulated_text or (
+                    f"已完成前 {_ar.MAX_AGENT_STEPS} 步画布编排与操作，已达单轮安全步数上限，"
+                    "已完成的内容均保留在画布上。点击下方「继续完成剩余步骤」即可接着推进。"
+                )
+                ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+                    db,
+                    canvas_id=run.canvas_id,
+                    thread_id=run.thread_id,
+                    agent_model=agent_model,
+                    models=models,
+                    latest_input_tokens=latest_input_tokens,
+                    latest_cache_hit_rate=latest_cache_hit_rate,
+                    reply_text=step_cap_reply,
+                    fallback_compacted_count=compacted_count,
+                )
+                await _conclude_run(
+                    db=db,
+                    run=run,
+                    deps=deps,
+                    reply_text=step_cap_reply,
+                    status="completed",
+                    error_code="step_limit_reached",
+                    thinking_seconds=throttler.real_thinking_seconds,
+                    context_tokens=int((ctx_u or {}).get("tokens") or latest_input_tokens),
+                    cache_hit_rate=latest_cache_hit_rate,
+                    compacted_count=compacted_count,
+                    context_usage=ctx_u,
+                    user_cache_key=cache_user_tag,
+                    lease_epoch=lease_epoch,
+                )
+                return {"status": "completed", "run_id": run_id, "step_limit_reached": True}
+            except Exception as exc:
+                if (
+                    _is_context_overflow_error(exc)
+                    and overflow_retried < 1
+                    and canvas is not None
+                    and run.thread_id
+                ):
+                    overflow_retried += 1
+                    base_llm_cny = deps.cost.llm_cny
+                    throttler.reset_for_retry()
+                    comp_res = await compact_thread_history(
+                        db=db,
+                        canvas=canvas,
+                        thread_id=run.thread_id,
+                        models=models,
+                        keep_recent_tokens=compact_spec["keep_recent_tokens"],
+                        force=True,
+                        exclude_message_ids=excl_msg_ids or None,
+                        exclude_run_id=run_id,
+                        model_spec=agent_model,
+                        user_cache_key=cache_user_tag,
+                    )
+                    compacted_count = int(comp_res.get("compacted_count") or compacted_count)
+                    progressed_in_turn = len(all_msgs) > attempt_start_hist_len
+                    if progressed_in_turn:
+                        intra_msgs = list(all_msgs)
+                        if intra_msgs and isinstance(intra_msgs[-1], ModelResponse):
+                            dangling_ovf = [
+                                p for p in intra_msgs[-1].parts if isinstance(p, ToolCallPart)
+                            ]
+                            if dangling_ovf:
+                                intra_msgs.append(
+                                    ModelRequest(
+                                        parts=[
+                                            ToolReturnPart(
+                                                tool_name=tc.tool_name,
+                                                content=_build_dangling_tool_return_text(
+                                                    tc, deps.executed_tool_calls, resume_reason
+                                                ),
+                                                tool_call_id=tc.tool_call_id,
+                                            )
+                                            for tc in dangling_ovf
+                                        ]
+                                    )
+                                )
+                        if not saved_messages_json:
+                            canvas = (
+                                await db.scalar(
+                                    select(Canvas)
+                                    .where(Canvas.id == run.canvas_id)
+                                    .execution_options(populate_existing=True)
+                                )
+                                or canvas
+                            )
+                            compacted_prefix, usage_meta = await build_thread_history_messages(
+                                db=db,
+                                canvas=canvas,
+                                thread_id=run.thread_id,
+                                exclude_message_ids=excl_msg_ids or None,
+                                exclude_run_id=run_id,
+                                models=models,
+                                model_spec=agent_model,
+                                user_cache_key=cache_user_tag,
+                                precompact_tokens=compact_spec["precompact_tokens"],
+                                hard_compact_tokens=compact_spec["hard_tokens"],
+                                keep_recent_tokens=compact_spec["keep_recent_tokens"],
+                            )
+                            compacted_count = int(
+                                usage_meta.get("compacted_count") or compacted_count
+                            )
+                            combined_msgs = [
+                                *compacted_prefix,
+                                *intra_msgs[attempt_start_hist_len:],
+                            ]
+                        else:
+                            combined_msgs = intra_msgs
+                        restored_history = prune_large_run_observations(
+                            combined_msgs, max_obs_tokens=16_000
+                        )
+                        all_msgs = list(restored_history)
+                        saved_messages_json = True
+                        user_prompt_input = (
+                            "（上下文已自动压缩精简，请基于上方已完成的工具结果继续推进，切勿重复已执行的操作）"
+                        )
+                    else:
+                        if saved_messages_json:
+                            restored_history = prune_large_run_observations(
+                                list(restored_history), max_obs_tokens=16_000
+                            )
+                        else:
+                            canvas = (
+                                await db.scalar(
+                                    select(Canvas)
+                                    .where(Canvas.id == run.canvas_id)
+                                    .execution_options(populate_existing=True)
+                                )
+                                or canvas
+                            )
+                            restored_history, usage_meta = await build_thread_history_messages(
+                                db=db,
+                                canvas=canvas,
+                                thread_id=run.thread_id,
+                                exclude_message_ids=excl_msg_ids or None,
+                                exclude_run_id=run_id,
+                                models=models,
+                                model_spec=agent_model,
+                                user_cache_key=cache_user_tag,
+                                precompact_tokens=compact_spec["precompact_tokens"],
+                                hard_compact_tokens=compact_spec["hard_tokens"],
+                                keep_recent_tokens=compact_spec["keep_recent_tokens"],
+                            )
+                            compacted_count = int(
+                                usage_meta.get("compacted_count") or compacted_count
+                            )
+                        all_msgs = list(restored_history)
+                    continue
+
+                if _is_retryable_llm_error(exc) and attempt < 3:
+                    base_llm_cny = deps.cost.llm_cny
+                    throttler.reset_for_retry()
+                    if len(all_msgs) > attempt_start_hist_len:
+                        intra_retry = list(all_msgs)
+                        if intra_retry and isinstance(intra_retry[-1], ModelResponse):
+                            dangling_retry = [
+                                p for p in intra_retry[-1].parts if isinstance(p, ToolCallPart)
+                            ]
+                            if dangling_retry:
+                                intra_retry.append(
+                                    ModelRequest(
+                                        parts=[
+                                            ToolReturnPart(
+                                                tool_name=tc.tool_name,
+                                                content=_build_dangling_tool_return_text(
+                                                    tc, deps.executed_tool_calls, resume_reason
+                                                ),
+                                                tool_call_id=tc.tool_call_id,
+                                            )
+                                            for tc in dangling_retry
+                                        ]
+                                    )
+                                )
+                        restored_history = intra_retry
+                        all_msgs = list(restored_history)
+                        saved_messages_json = saved_messages_json or True
+                        user_prompt_input = (
+                            "（网络瞬态波动已恢复，请基于上方已完成的工具结果继续收尾，"
+                            "切勿重复已执行的操作）"
+                        )
+                    await asyncio.sleep(_compute_retry_delay_sec(exc, attempt))
+                    continue
+                err_code, friendly = _classify_llm_error(exc)
+                await _conclude_run(
+                    db=db,
+                    run=run,
+                    deps=deps,
+                    reply_text=friendly,
+                    status="failed",
+                    error_code=err_code,
+                    context_tokens=latest_input_tokens,
+                    cache_hit_rate=latest_cache_hit_rate,
+                    compacted_count=compacted_count,
+                    user_cache_key=cache_user_tag,
+                    lease_epoch=lease_epoch,
+                )
+                return {"status": "failed", "run_id": run_id, "error": friendly}
+
+        await throttler.flush()
+
+        # Re-hydrate `run` in case any tool call executed `db.rollback()`
+        run = (
+            await db.scalar(
+                select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+            )
+        ) or run
+
+        if deps.suspend_reason == "cancelled":
+            ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+                db,
+                canvas_id=run.canvas_id,
+                thread_id=run.thread_id,
+                agent_model=agent_model,
+                models=models,
+                latest_input_tokens=latest_input_tokens,
+                latest_cache_hit_rate=latest_cache_hit_rate,
+                reply_text="已停止本次执行，已完成的部分操作仍保留在画布上，可随时点击「撤销」。",
+                fallback_compacted_count=compacted_count,
+            )
+            await _conclude_run(
+                db=db,
+                run=run,
+                deps=deps,
+                reply_text="已停止本次执行，已完成的部分操作仍保留在画布上，可随时点击「撤销」。",
+                status="cancelled",
+                context_tokens=int((ctx_u or {}).get("tokens") or latest_input_tokens),
+                cache_hit_rate=latest_cache_hit_rate,
+                compacted_count=compacted_count,
+                context_usage=ctx_u,
+                user_cache_key=cache_user_tag,
+                lease_epoch=lease_epoch,
+            )
+            return {"status": "cancelled", "run_id": run_id}
+
+        if deps.suspend_reason == "budget_exhausted":
+            deps.client_actions.append(
+                {"run_id": run_id, "action": "open_settings", "node_ids": [], "label": "调整预算"}
+            )
+            budget_msg = (
+                f"已达到单次任务预算上限（¥{deps.cost.budget_cny:.2f}），"
+                "已完成的部分操作保留在画布上，你可以在「个人设置」中调高或清空预算上限后继续。"
+            )
+            ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+                db,
+                canvas_id=run.canvas_id,
+                thread_id=run.thread_id,
+                agent_model=agent_model,
+                models=models,
+                latest_input_tokens=latest_input_tokens,
+                latest_cache_hit_rate=latest_cache_hit_rate,
+                reply_text=budget_msg,
+                fallback_compacted_count=compacted_count,
+            )
+            await _conclude_run(
+                db=db,
+                run=run,
+                deps=deps,
+                reply_text=budget_msg,
+                status="completed",
+                error_code="budget_exceeded",
+                context_tokens=int((ctx_u or {}).get("tokens") or latest_input_tokens),
+                cache_hit_rate=latest_cache_hit_rate,
+                compacted_count=compacted_count,
+                context_usage=ctx_u,
+                user_cache_key=cache_user_tag,
+                lease_epoch=lease_epoch,
+            )
+            return {"status": "completed", "run_id": run_id}
+
+        if deps.loop_breaker_triggered:
+            breaker_msg = (
+                "检测到连续重复相同调用已自动熔断停止，"
+                "已完成的部分操作保留在画布上，你可以换一种描述方式重试。"
+            )
+            ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+                db,
+                canvas_id=run.canvas_id,
+                thread_id=run.thread_id,
+                agent_model=agent_model,
+                models=models,
+                latest_input_tokens=latest_input_tokens,
+                latest_cache_hit_rate=latest_cache_hit_rate,
+                reply_text=breaker_msg,
+                fallback_compacted_count=compacted_count,
+            )
+            await _conclude_run(
+                db=db,
+                run=run,
+                deps=deps,
+                reply_text=breaker_msg,
+                status="completed",
+                error_code="loop_breaker",
+                context_tokens=int((ctx_u or {}).get("tokens") or latest_input_tokens),
+                cache_hit_rate=latest_cache_hit_rate,
+                compacted_count=compacted_count,
+                context_usage=ctx_u,
+                user_cache_key=cache_user_tag,
+                lease_epoch=lease_epoch,
+            )
+            return {"status": "completed", "run_id": run_id}
+
+        # When woken by `user_steer` from `waiting_generation`, if any tracked background tasks
+        # were NOT cancelled (even if they finished during the steer turn!), emit the interim reply,
+        # re-park in `waiting_generation`, and call `_try_wake_run_if_ready` to transition to `generation_done`!
+        if (
+            resume_reason == "user_steer"
+            and deps.suspend_reason is None
+            and deps.active_generation_task_ids
+        ):
+            bg_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(TaskItem.id.in_(deps.active_generation_task_ids))
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            if any(r.status != "cancelled" for r in bg_rows):
+                deps.suspend_reason = "waiting_generation"
+            else:
+                deps.active_generation_task_ids = []
+
+        if deps.suspend_reason == "waiting_generation":
+            if resume_reason == "user_steer" and run.thread_id:
+                raw_interim = (final_output_text or throttler.accumulated_text or "").strip()
+                clean_interim = sanitize_reply_aliases(raw_interim, deps.aliases)
+                if clean_interim:
+                    interim_msg = Message(
+                        thread_id=run.thread_id,
+                        sender_role="assistant",
+                        content=clean_interim,
+                        metadata_json={
+                            "run_id": run.id,
+                            "interim_steer_reply": True,
+                            "model": deps.agent_model,
+                            "suggestions": list(deps.suggestions),
+                            "client_actions": list(deps.client_actions),
+                        },
+                    )
+                    db.add(interim_msg)
+                    await db.commit()
+                    await _safe_publish(
+                        run.canvas_id,
+                        CanvasEvent(
+                            type="reception.message.done",
+                            canvas_id=run.canvas_id,
+                            run_id=run.id,
+                            thread_id=run.thread_id,
+                            data={
+                                "id": interim_msg.id,
+                                "run_id": run.id,
+                                "requester_user_id": deps.requester_user_id,
+                                "reply": clean_interim,
+                                "interim": True,
+                                "is_error": False,
+                                "steps": deps.steps,
+                                "suggestions": list(deps.suggestions),
+                                "client_actions": list(deps.client_actions),
+                            },
+                        ),
+                    )
+                    deps.suggestions = []
+                    throttler.accumulated_text = ""
+                    throttler.accumulated_thinking = ""
+                    throttler.emitted_any_text = False
+
+            # Release Redis lease BEFORE committing `waiting_generation` to prevent wake-up deadlock!
+            stop_hb.set()
+            if hb_task is not None:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except asyncio.CancelledError:
+                    pass
+                hb_task = None
+            await _ar.release_run_lease(run_id, lease_owner)
+
+            still_owner, _ = await _persist_run_state(
+                run_id,
+                deps,
+                messages=all_msgs,
+                lease_epoch=lease_epoch,
+                new_status="waiting_generation",
+                throttler=throttler,
+            )
+            if not still_owner:
+                return {"status": "lease_superseded", "run_id": run_id}
+            run.status = "waiting_generation"
+
+            t_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(TaskItem.id.in_(deps.active_generation_task_ids or ["__none__"]))
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            pending_rows = [t for t in t_rows if t.status in ("pending", "ready", "running")]
+            if pending_rows:
+                await _safe_publish(
+                    run.canvas_id,
+                    CanvasEvent(
+                        type="run.waiting_generation",
+                        canvas_id=run.canvas_id,
+                        run_id=run_id,
+                        thread_id=run.thread_id,
+                        data={
+                            "run_id": run_id,
+                            "thread_id": run.thread_id,
+                            "requester_user_id": req_uid,
+                            "pending_task_ids": [t.id for t in pending_rows],
+                            "titles": [t.title for t in pending_rows],
+                        },
+                    ),
+                )
+            await _try_wake_run_if_ready(run_id)
+            return {"status": "waiting_generation", "run_id": run_id}
+
+        if deps.suspend_reason == "waiting_approval":
+            # Release Redis lease BEFORE committing `waiting_approval` & emitting SSE to prevent approval/wake races!
+            stop_hb.set()
+            if hb_task is not None:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except asyncio.CancelledError:
+                    pass
+                hb_task = None
+            await _ar.release_run_lease(run_id, lease_owner)
+
+            still_owner, _ = await _persist_run_state(
+                run_id,
+                deps,
+                messages=all_msgs,
+                lease_epoch=lease_epoch,
+                new_status="waiting_approval",
+                throttler=throttler,
+            )
+            if not still_owner:
+                return {"status": "lease_superseded", "run_id": run_id}
+            run.status = "waiting_approval"
+
+            a_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(TaskItem.id.in_(deps.waiting_approval_task_ids or ["__none__"]))
+                        .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            approval_rows = [
+                t
+                for t in a_rows
+                if t.status in ("pending", "ready")
+                and bool((t.result_payload or {}).get("awaiting_approval"))
+            ] or [t for t in a_rows if t.status in ("pending", "ready")]
+            if approval_rows:
+                await _safe_publish(
+                    run.canvas_id,
+                    CanvasEvent(
+                        type="run.waiting_approval",
+                        canvas_id=run.canvas_id,
+                        run_id=run_id,
+                        thread_id=run.thread_id,
+                        data={
+                            "run_id": run_id,
+                            "thread_id": run.thread_id,
+                            "status": "waiting_approval",
+                            "requester_user_id": req_uid,
+                            "pending_task_ids": [t.id for t in approval_rows],
+                            "pending_titles": [t.title for t in approval_rows],
+                            "waiting_titles": [t.title for t in approval_rows],
+                        },
+                    ),
+                )
+            return {"status": "waiting_approval", "run_id": run_id}
+
+        thinking_sec = (
+            None
+            if resolved_effort in ("none", "off")
+            else (
+                throttler.real_thinking_seconds
+                or max(1, int(round(time.perf_counter() - wall_t0)))
+            )
+        )
+        reasoning_text = extract_deepseek_response_telemetry(all_msgs)
+
+        effective_reply = final_output_text
+        if wall_clock_timed_out:
+            timeout_notice = (
+                "本次任务运行已达单次 10 分钟安全时长上限，已完成的操作已保留在画布上。"
+            )
+            if throttler.accumulated_text:
+                effective_reply = (
+                    throttler.accumulated_text
+                    if timeout_notice in throttler.accumulated_text
+                    else f"{throttler.accumulated_text.rstrip()}\n\n（{timeout_notice}）"
+                )
+            else:
+                effective_reply = timeout_notice
+        elif (
+            throttler.accumulated_text
+            and final_output_text
+            and len(throttler.accumulated_text) > len(final_output_text) + 10
+        ):
+            effective_reply = throttler.accumulated_text
+
+        final_reply_str = effective_reply or throttler.accumulated_text or "已完成。"
+        ctx_usage, should_bg, compacted_count = await _finalize_thread_context_meter(
+            db,
+            canvas_id=run.canvas_id,
+            thread_id=run.thread_id,
+            agent_model=agent_model,
+            models=models,
+            latest_input_tokens=latest_input_tokens,
+            latest_cache_hit_rate=latest_cache_hit_rate,
+            reply_text=final_reply_str,
+            fallback_compacted_count=compacted_count,
+        )
+
+        await _conclude_run(
+            db=db,
+            run=run,
+            deps=deps,
+            reply_text=final_reply_str,
+            status="completed",
+            reasoning_text=reasoning_text,
+            thinking_seconds=thinking_sec,
+            context_tokens=int((ctx_usage or {}).get("tokens") or latest_input_tokens),
+            cache_hit_rate=latest_cache_hit_rate,
+            compacted_count=compacted_count,
+            context_usage=ctx_usage,
+            should_bg_compact=should_bg or bool(usage_meta.get("should_bg_compact")),
+            user_cache_key=cache_user_tag,
+            lease_epoch=lease_epoch,
+        )
+        return {"status": "completed", "run_id": run_id}
+
+    finally:
+        stop_hb.set()
+        if hb_task is not None:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
+        await _ar.release_run_lease(run_id, lease_owner)

@@ -1,0 +1,118 @@
+import { useEffect } from 'react';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+
+/**
+ * Synchronizes URL hash routes (`#share/<id>`, `#canvas/<id>`, `#workspace`, `#login`, `#register`, `#`),
+ * hydrates authenticated `#canvas/<id>` deep links, and enforces the protected-view auth guard.
+ */
+export function useHashRouter(isAuthenticated: boolean) {
+  const currentView = useCanvasStore((s) => s.currentView);
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const enterAuth = useCanvasStore((s) => s.enterAuth);
+  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
+  const enterSharedCanvas = useCanvasStore((s) => s.enterSharedCanvas);
+  const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
+  const applyCanvasDeepLinkParams = useCanvasStore((s) => s.applyCanvasDeepLinkParams);
+  const goHome = useCanvasStore((s) => s.goHome);
+
+  const setAuthMode = useAuthStore((s) => s.setAuthMode);
+  const setPendingIntent = useAuthStore((s) => s.setPendingIntent);
+
+  // Hydrate direct deep link `#canvas/<id>?node=<nid>&thread=<tid>` once authenticated
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const hash = window.location.hash;
+    if (hash.startsWith('#canvas/')) {
+      const rawTarget = hash.slice('#canvas/'.length);
+      const qIdx = rawTarget.indexOf('?');
+      const cleanId = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
+      const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
+      if (cleanId && cleanId !== activeCanvasId) {
+        void openCanvasInWorkspace(rawTarget);
+      } else if (cleanId && cleanId === activeCanvasId && rawQuery) {
+        applyCanvasDeepLinkParams(rawQuery);
+      }
+    }
+  }, [isAuthenticated, activeCanvasId, openCanvasInWorkspace, applyCanvasDeepLinkParams]);
+
+  // Listen to browser Back/Forward & hash changes
+  useEffect(() => {
+    const syncFromHash = () => {
+      const hash = window.location.hash;
+      if (hash.startsWith('#share/')) {
+        const sid = hash.slice('#share/'.length).split('?')[0];
+        if (sid) enterSharedCanvas(sid);
+      } else if (hash.startsWith('#canvas/')) {
+        const rawTarget = hash.slice('#canvas/'.length);
+        if (!rawTarget) return;
+        const qIdx = rawTarget.indexOf('?');
+        const cleanId = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
+        const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
+        const auth = useAuthStore.getState();
+        if (auth.token && auth.user) {
+          const cvsState = useCanvasStore.getState();
+          if (cleanId && cleanId === cvsState.activeCanvasId && cvsState.currentView === 'canvas') {
+            if (rawQuery) {
+              applyCanvasDeepLinkParams(rawQuery);
+            }
+          } else if (cleanId) {
+            void openCanvasInWorkspace(rawTarget);
+          }
+        } else {
+          setPendingIntent({
+            type: 'enter_canvas',
+            ...(rawTarget ? { canvasId: rawTarget } : {}),
+          });
+          setAuthMode('login');
+          enterAuth('login');
+        }
+      } else if (hash === '#workspace') {
+        enterWorkspace();
+      } else if (hash === '#login') {
+        setAuthMode('login');
+        enterAuth('login');
+      } else if (hash === '#register') {
+        setAuthMode('register');
+        enterAuth('register');
+      } else {
+        goHome();
+      }
+    };
+
+    window.addEventListener('popstate', syncFromHash);
+    window.addEventListener('hashchange', syncFromHash);
+    return () => {
+      window.removeEventListener('popstate', syncFromHash);
+      window.removeEventListener('hashchange', syncFromHash);
+    };
+  }, [
+    enterAuth,
+    enterWorkspace,
+    enterSharedCanvas,
+    openCanvasInWorkspace,
+    applyCanvasDeepLinkParams,
+    goHome,
+    setAuthMode,
+    setPendingIntent,
+  ]);
+
+  // Route guard for protected views ('shared' is intentionally public read-only)
+  useEffect(() => {
+    if ((currentView === 'canvas' || currentView === 'workspace') && !isAuthenticated) {
+      if (currentView === 'workspace') {
+        setPendingIntent({ type: 'enter_workspace' });
+      } else {
+        const hash = window.location.hash;
+        const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';
+        const fallbackId = rawTarget || useCanvasStore.getState().activeCanvasId || undefined;
+        setPendingIntent({
+          type: 'enter_canvas',
+          ...(fallbackId ? { canvasId: fallbackId } : {}),
+        });
+      }
+      setAuthMode('login');
+      enterAuth('login');
+    }
+  }, [currentView, isAuthenticated, enterAuth, setAuthMode, setPendingIntent]);
+}
