@@ -68,7 +68,7 @@ import { AGENT_MODEL_OPTIONS, AGENT_THINKING_OPTIONS } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { findNonOverlappingPosition, resolveViewportFlowRect } from '@/lib/viewportGeometry';
 import {
   flushPendingNodeMutations,
   mergeActiveCharacterCards,
@@ -79,9 +79,86 @@ import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
+  CharacterCardItem,
   LumenNode,
   NodeModality,
 } from '@/types/canvas';
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildMentionRightGuard(cleanName: string): string {
+  if (/[0-9]$/.test(cleanName)) return '(?![0-9])';
+  if (/[A-Za-z_]$/.test(cleanName)) return '(?![A-Za-z0-9_])';
+  return '';
+}
+
+function countMentionOccurrences(text: string, rawTitle: string): number {
+  const clean = rawTitle.replace(/^@+/, '').trim();
+  if (!clean || !text) return 0;
+  const re = new RegExp(`@${escapeRegExp(clean)}${buildMentionRightGuard(clean)}`, 'g');
+  return text.match(re)?.length ?? 0;
+}
+
+function stripSingleMentionTokenFromText(text: string, rawTitle: string): string {
+  const clean = rawTitle.replace(/^@+/, '').trim();
+  if (!clean || !text) return text;
+  const re = new RegExp(`@${escapeRegExp(clean)}${buildMentionRightGuard(clean)}(?:[ \\t])?`);
+  return text.replace(re, '').replace(/[ \t]{2,}/g, ' ');
+}
+
+function extractReferencedCharacterIds(
+  messageText: string,
+  activeCards: CharacterCardItem[],
+  trackedIds: Map<string, string>,
+): string[] {
+  if (!messageText || activeCards.length === 0) return [];
+  const cardById = new Map<string, CharacterCardItem>();
+  const validCards: CharacterCardItem[] = [];
+  for (const c of activeCards) {
+    const cleanName = (c?.name || '').trim();
+    if (!cleanName || !c.id) continue;
+    cardById.set(c.id, c);
+    validCards.push(c);
+  }
+  if (validCards.length === 0) return [];
+
+  const matchedIds = new Set<string>();
+  for (const [cid, trackedName] of trackedIds.entries()) {
+    const card = cardById.get(cid);
+    const nameToCheck = (card?.name || trackedName || '').trim();
+    if (card && nameToCheck && countMentionOccurrences(messageText, nameToCheck) > 0) {
+      matchedIds.add(card.id);
+    }
+  }
+
+  const sortedByLen = [...validCards].sort((a, b) => b.name.trim().length - a.name.trim().length);
+  const altPattern = sortedByLen
+    .map((c) => {
+      const clean = c.name.trim();
+      return `${escapeRegExp(clean)}${buildMentionRightGuard(clean)}`;
+    })
+    .join('|');
+  if (altPattern) {
+    const atRe = new RegExp(`@(${altPattern})`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = atRe.exec(messageText)) !== null) {
+      const hitName = m[1];
+      const found = sortedByLen.find((c) => c.name.trim() === hitName);
+      if (found?.id) matchedIds.add(found.id);
+    }
+  }
+
+  for (const c of sortedByLen) {
+    const clean = c.name.trim();
+    if (messageText.includes(`[${clean}]`) || messageText.includes(`「${clean}」`)) {
+      matchedIds.add(c.id);
+    }
+  }
+
+  return Array.from(matchedIds);
+}
 
 interface BottomTaskComposerProps {
   onFocusNode: (nodeId: string) => void;
@@ -327,6 +404,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
   const canvasUploadRef = useRef<HTMLInputElement | null>(null);
+  const mentionLinkedNodesRef = useRef<Map<string, string>>(new Map());
+  const mentionedCharacterIdsRef = useRef<Map<string, string>>(new Map());
 
   const setText = useCallback(
     (next: string | ((prev: string) => string)) => {
@@ -650,9 +729,61 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     return '正在理解需求并规划画布步骤…';
   }, [activeStream, composerBanner, effectiveRunStatus, isLiveRunBusy]);
 
+  // Bi-directional sync: if user deletes `@Title` from draft text, remove auto-linked ref chip
+  useEffect(() => {
+    if (mentionLinkedNodesRef.current.size > 0) {
+      const idsByTitle = new Map<string, string[]>();
+      for (const [nid, title] of mentionLinkedNodesRef.current.entries()) {
+        const clean = title.replace(/^@+/, '').trim();
+        const arr = idsByTitle.get(clean) ?? [];
+        arr.push(nid);
+        idsByTitle.set(clean, arr);
+      }
+      const curRefs = useRuntimeStore.getState().composerRefNodeIds;
+      for (const [cleanTitle, linkedIds] of idsByTitle.entries()) {
+        const remainingOccurrences = countMentionOccurrences(composerDraft, cleanTitle);
+        while (linkedIds.length > remainingOccurrences) {
+          const removedId = linkedIds.pop();
+          if (!removedId) break;
+          mentionLinkedNodesRef.current.delete(removedId);
+          if (curRefs.includes(removedId)) {
+            removeComposerRefNode(removedId);
+          }
+        }
+      }
+    }
+    if (mentionedCharacterIdsRef.current.size > 0) {
+      for (const [cid, cname] of Array.from(mentionedCharacterIdsRef.current.entries())) {
+        if (countMentionOccurrences(composerDraft, cname) === 0) {
+          mentionedCharacterIdsRef.current.delete(cid);
+        }
+      }
+    }
+  }, [composerDraft, removeComposerRefNode]);
+
+  useEffect(() => {
+    if (mentionLinkedNodesRef.current.size === 0) return;
+    const refSet = new Set(composerRefNodeIds);
+    for (const nid of Array.from(mentionLinkedNodesRef.current.keys())) {
+      if (!refSet.has(nid)) {
+        mentionLinkedNodesRef.current.delete(nid);
+      }
+    }
+  }, [composerRefNodeIds]);
+
   const handleRemoveRef = useCallback(
     (nodeId: string) => {
+      const linkedTitle =
+        mentionLinkedNodesRef.current.get(nodeId) ?? nodesById.get(nodeId)?.data.title ?? '';
+      mentionLinkedNodesRef.current.delete(nodeId);
       removeComposerRefNode(nodeId);
+      if (linkedTitle) {
+        const curDraft = useRuntimeStore.getState().composerDraft;
+        const nextDraft = stripSingleMentionTokenFromText(curDraft, linkedTitle);
+        if (nextDraft !== curDraft) {
+          setComposerDraft(nextDraft);
+        }
+      }
       runWithoutTemporalHistory(() => {
         useCanvasStore.setState((s) => ({
           nodes: s.nodes.map((n) =>
@@ -661,18 +792,18 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }));
       });
     },
-    [removeComposerRefNode],
+    [nodesById, removeComposerRefNode, setComposerDraft],
   );
 
   const handleSelectMentionNode = useCallback(
     (item: AtMentionCandidate) => {
       if (!atMatch) return;
       if (item.kind === 'character') {
-        const { nextText, nextCaret } = spliceAtMention(
-          composerDraft,
-          atMatch,
-          item.card.name || '角色',
-        );
+        const cardName = (item.card.name || '角色').replace(/^@+/, '').trim();
+        const { nextText, nextCaret } = spliceAtMention(composerDraft, atMatch, cardName);
+        if (item.card.id) {
+          mentionedCharacterIdsRef.current.set(item.card.id, cardName);
+        }
         setText(nextText);
         setAtMatch(null);
         setAtActiveIdx(0);
@@ -686,11 +817,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         return;
       }
       const nd = item.node;
-      const { nextText, nextCaret } = spliceAtMention(
-        composerDraft,
-        atMatch,
-        nd.data.title || '节点',
-      );
+      const mentionTitle = (nd.data.title || '节点').replace(/^@+/, '').trim();
+      const { nextText, nextCaret } = spliceAtMention(composerDraft, atMatch, mentionTitle);
+      mentionLinkedNodesRef.current.set(nd.id, mentionTitle);
       setText(nextText);
       if (!composerRefNodeIds.includes(nd.id)) {
         setComposerRefNodes([...composerRefNodeIds, nd.id]);
@@ -767,6 +896,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       bypassByok?: boolean;
       explicitNodeIds?: string[];
       explicitAnchor?: { x: number; y: number } | null;
+      explicitCharacterIds?: string[];
     },
   ) => {
     if (dictating) stopDictation({ discardPending: true });
@@ -787,6 +917,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
     const selIds = opts?.explicitNodeIds ?? refItems.map((r) => r.id);
     const anchor = opts?.explicitAnchor !== undefined ? opts.explicitAnchor : pointAnchor;
+    const canvasSnap = useCanvasStore.getState();
+    const latestCharacterCards = mergeActiveCharacterCards(
+      canvasSnap.folderCharacterCards,
+      canvasSnap.canvasCharacterCards,
+    );
+    const characterIds =
+      opts?.explicitCharacterIds ??
+      extractReferencedCharacterIds(clean, latestCharacterCards, mentionedCharacterIdsRef.current);
 
     const curProvider = useRuntimeStore.getState().providerStatus;
     if (!opts?.bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
@@ -795,6 +933,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           bypassByok: true,
           explicitNodeIds: selIds,
           explicitAnchor: anchor,
+          explicitCharacterIds: characterIds,
         }),
       );
       showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
@@ -825,6 +964,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       pointAnchor: anchor,
     });
     dismissFloatingAgentCard();
+    mentionLinkedNodesRef.current.clear();
+    mentionedCharacterIdsRef.current.clear();
     clearComposerRefNodes();
 
     setText('');
@@ -838,13 +979,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     });
 
     try {
-      if (selIds.length > 0) {
-        await flushPendingNodeMutations(selIds);
-      }
+      await flushPendingNodeMutations();
       const res = await triggerReceptionRun(activeCanvasId, clean, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: selIds,
         pointAnchor: anchor,
+        viewportRect: resolveViewportFlowRect(),
+        ...(characterIds.length > 0 ? { characterIds } : {}),
       });
       const resolvedTid = res.thread_id || targetThreadId;
       if (res.thread_title && res.thread_id) {
@@ -1712,7 +1853,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                     setText(v);
                     setSlashDismissedForDraft(null);
                     setSlashActiveIdx(0);
-                    const m = detectAtMentionAtCursor(v, e.target.selectionStart);
+                    const m = detectAtMentionAtCursor(v, e.target.selectionStart, {
+                      nodes: allMentionableNodes,
+                      characterCards: mergedCharacterCards,
+                    });
                     setAtMatch(m);
                     setAtActiveIdx(0);
                   }}
@@ -1726,6 +1870,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                       const m = detectAtMentionAtCursor(
                         e.currentTarget.value,
                         e.currentTarget.selectionStart,
+                        {
+                          nodes: allMentionableNodes,
+                          characterCards: mergedCharacterCards,
+                        },
                       );
                       setAtMatch(m);
                     }

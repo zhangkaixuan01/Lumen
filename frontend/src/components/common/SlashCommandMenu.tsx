@@ -10,6 +10,7 @@ import {
 import { Kbd } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 export interface SlashCommandItem {
@@ -20,6 +21,7 @@ export interface SlashCommandItem {
   Icon: LucideIcon;
   template?: string;
   mode?: 'insert' | 'circle_tool';
+  keywords?: readonly string[];
 }
 
 export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
@@ -27,11 +29,12 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     id: 'storyboard',
     command: '/storyboard',
     title: '全自动短片立项',
-    subtitle: '定妆存角色卡 → 多镜视频 → 配音 → 粗剪成片',
+    subtitle: '规格对齐 → 角色卡锁脸 → 连续分镜视频 → 粗剪成片',
     Icon: Clapperboard,
     mode: 'insert',
+    keywords: ['分镜', '短片', '立项', '故事板', '脚本'],
     template:
-      '请按全自动短片流程立项：先设计主角定妆图并存为角色资产卡锁脸，再规划 3 镜连续动态视频与旁白配音，完成后合成为粗剪 MP4 成片。短片主题：',
+      '请按短片立项流程推进：若当前画布尚未确认画幅比例与视觉风格规格，请先弹出创作规格确认卡（ask_specs）与我对齐；规格明确后设计主角定妆图存为角色资产卡锁脸，再规划连续分镜视频与旁白配音并合成粗剪成片。短片主题：',
   },
   {
     id: 'ab',
@@ -40,6 +43,7 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     subtitle: '并行生成 3 套差异化构图/色调供挑片',
     Icon: Columns3,
     mode: 'insert',
+    keywords: ['比稿', '选片', '对比', '风格'],
     template:
       '请围绕以下主题并行生成 3 版不同光影与构图风格的候选画面，完成后用比稿选片卡让我挑一版继续推进：',
   },
@@ -50,6 +54,7 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     subtitle: '检查角色一致性与节奏并挂审片批注',
     Icon: MessageSquareCode,
     mode: 'insert',
+    keywords: ['审片', '诊断', '批注', '质检'],
     template:
       '请作为导演审阅当前画布上的全部镜头与文案，检查角色一致性、光影衔接与叙事节奏，对需要优化的节点挂上审片批注（add_comment）并给出改进建议。',
   },
@@ -60,6 +65,7 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     subtitle: '串联画布分镜视频 + 配音字幕导出 MP4',
     Icon: Film,
     mode: 'insert',
+    keywords: ['粗剪', '合成', '成片', '导出'],
     template:
       '请将当前画布已生成的分镜视频按叙事顺序串联，搭配画布中的配音/配乐与字幕节点，直接合成为一条完整粗剪 MP4 成片节点并呈递预览。',
   },
@@ -70,6 +76,7 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     subtitle: '对选中图片执行精准去背输出透明底',
     Icon: Scissors,
     mode: 'insert',
+    keywords: ['抠图', '去背', '透明'],
     template:
       '请对当前选中或引用的图片执行精准主体抠图去背（transparent_bg=true），输出干净的透明底 PNG 元素节点。',
   },
@@ -80,15 +87,16 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     subtitle: '进入画布框选模式指定局部重绘区域',
     Icon: SquareDashedMousePointer,
     mode: 'circle_tool',
+    keywords: ['圈选', '框选', '局部', '精修', '重绘'],
   },
 ] as const;
 
 /**
  * Detects when prompt text begins with `/` on the first token without spaces yet.
- * Returns the lowercase query string after `/` (e.g. `""`, `"ab"`, `"story"`), or `null` when inactive.
+ * Returns the lowercase query string after `/` (e.g. `""`, `"ab"`, `"分镜"`), or `null` when inactive.
  */
 export function detectSlashCommandQuery(text: string): string | null {
-  const match = text.match(/^\s*\/([a-zA-Z0-9_-]*)$/);
+  const match = text.match(/^\s*\/([\u4e00-\u9fa5a-zA-Z0-9_-]*)$/);
   if (!match) return null;
   return (match[1] ?? '').toLowerCase();
 }
@@ -102,7 +110,8 @@ export function filterSlashCommands(query: string | null): SlashCommandItem[] {
       cmd.id.includes(q) ||
       cmd.command.toLowerCase().includes(q) ||
       cmd.title.toLowerCase().includes(q) ||
-      cmd.subtitle.toLowerCase().includes(q),
+      cmd.subtitle.toLowerCase().includes(q) ||
+      Boolean(cmd.keywords?.some((kw) => kw.toLowerCase().includes(q))),
   );
 }
 
@@ -128,7 +137,17 @@ export function applySlashDirectorCommand(
     return;
   }
 
-  const tpl = item.template ?? '';
+  let tpl = item.template ?? '';
+  if (item.id === 'storyboard') {
+    const bible = useCanvasStore.getState().canvasSettings?.production_bible;
+    const specParts = [
+      bible?.default_ratio ? `画幅 ${bible.default_ratio}` : '',
+      bible?.visual_style ? `视觉风格「${bible.visual_style}」` : '',
+    ].filter(Boolean);
+    if (specParts.length > 0) {
+      tpl = `请沿用当前画布已确认的创作规格（${specParts.join('，')}）推进短片立项流程：先设计主角定妆图存为角色资产卡锁脸，再规划连续分镜视频与旁白配音并合成粗剪成片。短片主题：`;
+    }
+  }
   opts.setText(tpl);
   requestAnimationFrame(() => {
     opts.focusInput?.();

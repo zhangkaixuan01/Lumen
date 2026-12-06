@@ -119,6 +119,9 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         for a in list(s.get("attachments") or []):
             if isinstance(a, dict) and a.get("node_id"):
                 extra_node_ids.add(str(a["node_id"]))
+        for ann in list(s.get("annotations") or []):
+            if isinstance(ann, dict) and ann.get("node_id"):
+                extra_node_ids.add(str(ann["node_id"]))
     missing_ids = [nid for nid in extra_node_ids if nid not in deps.aliases.id_to_alias]
     if missing_ids and deps.db is not None and deps.canvas_id:
         try:
@@ -139,16 +142,40 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         except Exception:
             pass
 
+    referenced_node_ids: set[str] = set()
     lines: list[str] = []
     for s in steers:
+        vp_raw = s.get("viewport_rect") or s.get("viewport")
+        if isinstance(vp_raw, dict) and vp_raw:
+            deps.viewport_rect = {
+                str(k): float(v)
+                for k, v in vp_raw.items()
+                if isinstance(v, (int, float))
+            }
+
+        for raw_cid in list(s.get("explicit_character_ids") or s.get("character_ids") or []):
+            cid_s = str(raw_cid or "").strip()
+            if (
+                cid_s
+                and hasattr(deps, "explicit_character_ids")
+                and cid_s not in deps.explicit_character_ids
+            ):
+                deps.explicit_character_ids.append(cid_s)
+
         txt = str(s.get("content") or "").strip()
         if txt:
             deps.latest_user_text = f"{deps.latest_user_text}\n{txt}".strip()[-4000:]
+            for cand_nid, cand_al in deps.aliases.id_to_alias.items():
+                cand_title = deps.aliases.id_to_title.get(cand_nid, "")
+                if cand_al in txt or cand_nid in txt or (cand_title and f"@{cand_title}" in txt):
+                    referenced_node_ids.add(cand_nid)
+
         sel_labels: list[str] = []
         for raw_sid in list(s.get("selected_node_ids") or []):
             sid_s = str(raw_sid or "").strip()
             if not sid_s:
                 continue
+            referenced_node_ids.add(sid_s)
             if sid_s not in deps.selected_node_ids:
                 deps.selected_node_ids.append(sid_s)
             al = deps.aliases.alias_of(sid_s)
@@ -164,6 +191,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             a_name = str(a.get("name") or a.get("title") or "图片")
             a_mime = str(a.get("mime_type") or "image")
             a_nid = str(a.get("node_id") or "").strip()
+            if a_nid:
+                referenced_node_ids.add(a_nid)
             if a_nid and a_nid in deps.aliases.id_to_alias:
                 if a_nid not in deps.selected_node_ids:
                     deps.selected_node_ids.append(a_nid)
@@ -178,10 +207,76 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                 )
 
         seg_bits: list[str] = []
+        raw_pa = s.get("point_anchor") or s.get("center")
+        if isinstance(raw_pa, dict) and ("x" in raw_pa or "cx" in raw_pa):
+            try:
+                px = float(raw_pa.get("x", raw_pa.get("cx", 0.0)))
+                py = float(raw_pa.get("y", raw_pa.get("cy", 0.0)))
+                if hasattr(deps, "point_anchor"):
+                    deps.point_anchor = {"x": px, "y": py}
+                seg_bits.append(f"画布指定锚点: ({int(px)}, {int(py)})")
+            except (TypeError, ValueError):
+                pass
+
         s_anns = [a for a in list(s.get("annotations") or [])[:8] if isinstance(a, dict)]
         if s_anns:
             deps.spatial_annotations.extend(s_anns)
-            seg_bits.append(f"附带空间圈选标注 {len(s_anns)} 处")
+            ann_descs: list[str] = []
+            for a_idx, ann in enumerate(s_anns, 1):
+                ann_nid = str(ann.get("node_id") or "").strip()
+                if ann_nid:
+                    referenced_node_ids.add(ann_nid)
+                    ann_al = deps.aliases.alias_of(ann_nid)
+                    ann_title = deps.aliases.id_to_title.get(ann_nid, "")
+                    target_lbl = f"{ann_al}「{ann_title}」" if ann_title else ann_al
+                else:
+                    target_lbl = "画布区域"
+
+                kind = str(ann.get("kind") or ann.get("type") or "region").strip().lower()
+                loc_str = ""
+                pnorm = ann.get("point_norm") or ann.get("point")
+                ann_pa = ann.get("point_anchor") or ann.get("center")
+                bbox_n = ann.get("bbox_norm") or ann.get("rect_norm")
+                if (kind == "point" or isinstance(pnorm, dict)) and isinstance(pnorm, dict):
+                    try:
+                        ux = float(pnorm.get("x", pnorm.get("u", 0.0)))
+                        uy = float(pnorm.get("y", pnorm.get("v", 0.0)))
+                        loc_str = f"点选({ux:.2f},{uy:.2f})"
+                    except (TypeError, ValueError):
+                        pass
+                elif isinstance(bbox_n, dict):
+                    try:
+                        bx = float(bbox_n.get("x", 0.0))
+                        by = float(bbox_n.get("y", 0.0))
+                        bw = float(bbox_n.get("w", 0.0))
+                        bh = float(bbox_n.get("h", 0.0))
+                        loc_str = f"框选(x={bx:.2f},y={by:.2f},w={bw:.2f},h={bh:.2f})"
+                    except (TypeError, ValueError):
+                        pass
+                elif all(k in ann for k in ("x", "y", "w", "h")):
+                    loc_str = f"框选({ann['x']},{ann['y']},{ann['w']}x{ann['h']})"
+
+                if not loc_str and isinstance(ann_pa, dict) and ("x" in ann_pa or "cx" in ann_pa):
+                    try:
+                        cx = int(float(ann_pa.get("x", ann_pa.get("cx", 0.0))))
+                        cy = int(float(ann_pa.get("y", ann_pa.get("cy", 0.0))))
+                        loc_str = f"中心({cx},{cy})"
+                    except (TypeError, ValueError):
+                        pass
+
+                note = str(
+                    ann.get("note") or ann.get("comment") or ann.get("label") or ann.get("text") or ""
+                ).strip()
+                crop_hint = (
+                    " [含局部高清放大图]" if str(ann.get("crop_url") or "").strip() else ""
+                )
+                head_parts = [p for p in (target_lbl, loc_str) if p]
+                ann_descs.append(
+                    f"#{a_idx} {' '.join(head_parts)}"
+                    + (f": {note[:160]}" if note else "")
+                    + crop_hint
+                )
+            seg_bits.append(f"附带空间圈选标注 {len(s_anns)} 处（" + "；".join(ann_descs) + "）")
         if txt:
             seg_bits.append(txt)
         if sel_labels:
@@ -193,6 +288,17 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
 
     if not lines:
         return ""
+    if hasattr(deps, "unapproved_spent_cny"):
+        deps.unapproved_spent_cny = 0.0
+    if hasattr(deps, "pending_spec_confirmation"):
+        deps.pending_spec_confirmation = False
+    for ref_nid in referenced_node_ids:
+        if hasattr(deps, "node_retry_counts") and isinstance(deps.node_retry_counts, dict):
+            deps.node_retry_counts.pop(ref_nid, None)
+        if hasattr(deps, "node_aesthetic_reroll_counts") and isinstance(
+            deps.node_aesthetic_reroll_counts, dict
+        ):
+            deps.node_aesthetic_reroll_counts.pop(ref_nid, None)
     reset_loop_breaker(deps)
     return "\n\n【用户中途插话（请立即优先响应并在下一步调整）】\n" + "\n".join(lines)
 
@@ -247,6 +353,42 @@ def _build_detailed_repeat_warning(tool_name: str, count: int, canonical: str) -
     )
 
 
+def _detect_ping_pong_cycle(signatures: list[str], *, min_cycles: int = 3) -> int | None:
+    """Detect 2-cycle (`A,B,A,B,A,B`) or 3-cycle (`A,B,C,A,B,C,A,B,C`) ping-pong loops."""
+    for period in (2, 3):
+        needed = period * min_cycles
+        if len(signatures) < needed:
+            continue
+        tail = signatures[-needed:]
+        unit = tail[:period]
+        if len(set(unit)) < 2:
+            continue
+        if all(tail[idx * period : (idx + 1) * period] == unit for idx in range(1, min_cycles)):
+            return period
+    return None
+
+
+def record_op_signature(
+    deps: AgentDeps,
+    tool_name: str,
+    args_payload: Any = None,
+    *,
+    precomputed_canonical: str | None = None,
+) -> int | None:
+    """Append canonical tool signature to `deps.recent_op_signatures` and return cycle length if `>= 3` cycles."""
+    canonical = (
+        precomputed_canonical
+        if precomputed_canonical is not None
+        else canonicalize_tool_args(args_payload)
+    )
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    sig = f"{tool_name}:{digest}"
+    deps.recent_op_signatures.append(sig)
+    if len(deps.recent_op_signatures) > 18:
+        deps.recent_op_signatures = deps.recent_op_signatures[-18:]
+    return _detect_ping_pong_cycle(deps.recent_op_signatures, min_cycles=3)
+
+
 def _check_loop_breaker(
     deps: AgentDeps,
     tool_name: str,
@@ -254,20 +396,26 @@ def _check_loop_breaker(
     *,
     is_mutating: bool = True,
 ) -> str | None:
-    """`[3, 5, 8]` escalating repeat-tool guard ported from `deepseek-harness`:
+    """`[3, 5, 8]` escalating repeat-tool guard + 2/3-cycle ping-pong circuit breaker:
     - `ui_action` & `save_memory` are transparent (neither increment nor reset the chain).
     - Counts 3 and 5 NEVER set `deps.loop_breaker_triggered` so the model gets turns to self-correct.
-    - Count `>= 8` sets `deps.loop_breaker_triggered = True` to conclude the run safely.
+    - Count `>= 8` or `>= 3` consecutive 2-cycle / 3-cycle ping-pong sets `deps.loop_breaker_triggered = True`.
     """
     if tool_name in TRANSPARENT_LOOP_TOOLS:
         return None
 
     canonical = canonicalize_tool_args(args_payload)
-    digest = hashlib.sha256(canonical.encode()).hexdigest()
-    sig = f"{tool_name}:{digest}"
-    deps.recent_op_signatures.append(sig)
-    if len(deps.recent_op_signatures) > 10:
-        deps.recent_op_signatures = deps.recent_op_signatures[-10:]
+    cycle_len = record_op_signature(
+        deps, tool_name, precomputed_canonical=canonical
+    )
+    if cycle_len is not None:
+        deps.loop_breaker_triggered = True
+        recent_tools = [s.split(":", 1)[0] for s in deps.recent_op_signatures[-cycle_len:]]
+        return (
+            f"检测到连续 3 轮周期性往复调用（{cycle_len} 步乒乓循环: {' -> '.join(recent_tools)}），"
+            "已自动触发确定性熔断停止。\n"
+            "请停止在相同工具与参数组合之间来回切换，直接基于当前画布最新状态向用户总结交付或说明阻塞原因。"
+        )
 
     chain_key = json.dumps([tool_name, canonical], ensure_ascii=False)
     if deps.repeat_tool_key == chain_key:

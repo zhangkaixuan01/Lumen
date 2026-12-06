@@ -96,6 +96,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
     completed_node_update: tuple[str, str, int] | None = None,
     extra_node_updates: list[tuple[str, str, int]] | None = None,
     extra_changeset_entries: list[dict[str, Any]] | None = None,
+    prune_cancelled_changeset: bool = False,
 ) -> None:
     """Cascade-cancel any downstream `depends_on` tasks and recompute `AgentRun.state['cost']`."""
     all_tasks = list(
@@ -140,6 +141,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
                             ),
                         )
 
+    await db.flush()
     stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
     if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
         stmt = stmt.with_for_update()
@@ -153,6 +155,12 @@ async def _cascade_cancel_dependents_and_sync_cost(
         cost_obj.generation_cny = gen_cny
         cost_obj.reserved_cny = res_cny
         st["cost"] = cost_obj.to_dict()
+        if prune_cancelled_changeset and bad_ids and st.get("changeset"):
+            st["changeset"] = [
+                cs
+                for cs in list(st.get("changeset") or [])
+                if not (cs.get("kind") == "generate" and cs.get("task_id") in bad_ids)
+            ]
         node_updates: list[tuple[str, str, int]] = []
         if completed_node_update is not None:
             node_updates.append(completed_node_update)
@@ -264,7 +272,51 @@ async def execute_generation_task(
                 canvas_id=task.canvas_id,
                 failed_or_cancelled_ids={task.id},
                 reason_prefix="任务已手动停止",
+                prune_cancelled_changeset=True,
             )
+            return {"status": "cancelled", "task_id": task_id}
+
+        await db.refresh(node)
+        if bool((node.config or {}).get("locked")):
+            lock_msg = "节点在排队期间被用户锁定，已自动跳过生成"
+            task.status = "cancelled"
+            task.error_message = lock_msg
+            if node.status in ("queued", "needs_review"):
+                node.status = _reset_cancelled_node_status(node)
+                await _safe_publish(
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=node.id,
+                        data={"status": node.status, "progress": 0, "message": lock_msg},
+                    ),
+                )
+            await _cascade_cancel_dependents_and_sync_cost(
+                db,
+                run_id=run_id,
+                canvas_id=task.canvas_id,
+                failed_or_cancelled_ids={task.id},
+                reason_prefix=f"前置节点「{node.title or task.title}」已上锁跳过",
+                prune_cancelled_changeset=True,
+            )
+            await _safe_publish(
+                task.canvas_id,
+                CanvasEvent(
+                    type="task.item.updated",
+                    canvas_id=task.canvas_id,
+                    run_id=run_id,
+                    node_id=task.target_node_id,
+                    data={
+                        "task_id": task.id,
+                        "status": "cancelled",
+                        "progress": 0,
+                        "error": lock_msg,
+                    },
+                ),
+            )
+            await _try_wake_run_if_ready(run_id)
             return {"status": "cancelled", "task_id": task_id}
 
         limit = USER_CONCURRENCY_LIMITS.get(node.node_type, 4)
@@ -295,6 +347,48 @@ async def execute_generation_task(
             return {"status": "skipped", "task_id": task_id}
         await db.refresh(task)
         await db.refresh(node)
+        if bool((node.config or {}).get("locked")):
+            lock_msg = "节点在排队期间被用户锁定，已自动跳过生成"
+            task.status = "cancelled"
+            task.progress = 0
+            task.error_message = lock_msg
+            if node.status in ("queued", "needs_review", "generating"):
+                node.status = _reset_cancelled_node_status(node)
+                await _safe_publish(
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=node.id,
+                        data={"status": node.status, "progress": 0, "message": lock_msg},
+                    ),
+                )
+            await _cascade_cancel_dependents_and_sync_cost(
+                db,
+                run_id=run_id,
+                canvas_id=task.canvas_id,
+                failed_or_cancelled_ids={task.id},
+                reason_prefix=f"前置节点「{node.title or task.title}」已上锁跳过",
+                prune_cancelled_changeset=True,
+            )
+            await _safe_publish(
+                task.canvas_id,
+                CanvasEvent(
+                    type="task.item.updated",
+                    canvas_id=task.canvas_id,
+                    run_id=run_id,
+                    node_id=task.target_node_id,
+                    data={
+                        "task_id": task.id,
+                        "status": "cancelled",
+                        "progress": 0,
+                        "error": lock_msg,
+                    },
+                ),
+            )
+            await _try_wake_run_if_ready(run_id)
+            return {"status": "cancelled", "task_id": task_id}
 
         reg = models or await resolve_user_registry(db, req_uid)
         await _safe_publish(
@@ -318,6 +412,11 @@ async def execute_generation_task(
         prompt_to_run = str(node_cfg.get("prompt") or task.instruction or node.title or "").strip()
         params_to_run = {**dict(payload.get("params") or {}), **dict(node_cfg.get("params") or {})}
         model_spec = node_cfg.get("model") or payload.get("model_spec")
+        ephemeral_inpaint = (
+            dict(payload["ephemeral_inpaint"])
+            if isinstance(payload.get("ephemeral_inpaint"), dict)
+            else None
+        )
 
         succeeded = False
         completed_upd: tuple[str, str, int] | None = None
@@ -335,7 +434,8 @@ async def execute_generation_task(
                 execution_mode="agent",
                 requester_user_id=req_uid,
                 allow_sandbox=allow_sandbox,
-                inject_upstream_text=False,
+                inject_upstream_text=True,
+                ephemeral_inpaint=ephemeral_inpaint,
             )
             task = (
                 await db.scalar(
@@ -395,6 +495,21 @@ async def execute_generation_task(
                             int(grp_nd.version or 1),
                         )
                     )
+            if isinstance(output, dict) and output.get("spawned_layer_node_ids"):
+                for l_nid in list(output.get("spawned_layer_node_ids") or []):
+                    l_nd = await db.get(CanvasNode, str(l_nid))
+                    l_ts = l_nd.updated_at.isoformat() if l_nd and l_nd.updated_at else ""
+                    extra_sub_cs.append(
+                        {
+                            "kind": "create_node",
+                            "node_id": str(l_nid),
+                            "title": l_nd.title if l_nd else "派生分镜",
+                            "after_updated_at": l_ts,
+                            "after_version": int(l_nd.version or 1) if l_nd else 1,
+                        }
+                    )
+                for l_eid in list(output.get("spawned_layer_edge_ids") or []):
+                    extra_sub_cs.append({"kind": "create_edge", "edge_id": str(l_eid)})
         except asyncio.CancelledError:
             await db.rollback()
             task_c = await db.scalar(

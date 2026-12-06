@@ -23,6 +23,62 @@ MODALITY_BADGES: dict[str, dict[str, str]] = {
 
 VALID_MODALITIES = ("text", "image", "video", "audio")
 VALID_GROUP_COLORS = ("slate", "blue", "emerald", "amber", "violet", "rose")
+VALID_PIN_COLORS = ("emerald", "amber", "blue", "purple", "rose")
+PIN_COLOR_SYNONYMS: dict[str, str] = {
+    "green": "emerald",
+    "yellow": "amber",
+    "orange": "amber",
+    "cyan": "blue",
+    "sky": "blue",
+    "violet": "purple",
+    "magenta": "purple",
+    "red": "rose",
+    "pink": "rose",
+}
+VALID_EDGE_SLOTS = ("first_frame", "last_frame", "reference", "audio_drive", "video_ref")
+EDGE_SLOT_SYNONYMS: dict[str, str] = {
+    "start_frame": "first_frame",
+    "end_frame": "last_frame",
+    "ref": "reference",
+    "reference_image": "reference",
+    "audio": "audio_drive",
+    "reference_audio": "audio_drive",
+    "video": "video_ref",
+    "reference_video": "video_ref",
+}
+
+
+def normalize_pin_colors(raw_colors: Any) -> tuple[list[str], list[str]]:
+    """Normalize pin colors (mapping common synonyms) and return `(valid_colors, invalid_tokens)`."""
+    tokens = _as_str_list(raw_colors)
+    valid: list[str] = []
+    invalid: list[str] = []
+    for tok in tokens:
+        low = tok.strip().lower()
+        if not low:
+            continue
+        mapped = PIN_COLOR_SYNONYMS.get(low, low)
+        if mapped in VALID_PIN_COLORS:
+            if mapped not in valid:
+                valid.append(mapped)
+        else:
+            invalid.append(tok)
+    return valid, invalid
+
+
+def normalize_edge_slot(raw_slot: Any) -> tuple[str | None, str | None]:
+    """Normalize an edge slot value, returning `(canonical_slot, error_msg)`."""
+    if raw_slot is None:
+        return None, None
+    s = str(raw_slot).strip().lower()
+    if not s or s == "none":
+        return None, None
+    mapped = EDGE_SLOT_SYNONYMS.get(s, s)
+    if mapped in VALID_EDGE_SLOTS:
+        return mapped, None
+    return None, (
+        f"不支持的连线槽位 '{raw_slot}'，可选值为: {', '.join(VALID_EDGE_SLOTS)}"
+    )
 
 
 def _as_str_list(val: Any) -> list[str]:
@@ -116,6 +172,7 @@ def serialize_edge_for_sse(e: CanvasEdge) -> dict[str, Any]:
         "target_node_id": e.target_node_id,
         "source_handle": e.source_handle,
         "target_handle": e.target_handle,
+        "edge_meta": dict(e.edge_meta or {}),
     }
 
 

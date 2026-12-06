@@ -19,6 +19,7 @@ __all__ = [
     "NodeVideoClipRequest",
     "ReceptionPromptRequest",
     "ReceptionRunResponse",
+    "RunBatchApproveRequest",
     "RunConfirmRequest",
     "RunRevertResponse",
     "RunRevertSkippedItem",
@@ -45,21 +46,35 @@ class ReceptionPromptRequest(BaseModel):
         max_length=50,
         description="Optional canvas pins / markup annotations sent with the task.",
     )
+    viewport_rect: dict[str, float] | None = Field(
+        default=None,
+        description="Optional live visible canvas flow bounds {x, y, w, h, zoom}.",
+    )
+    character_ids: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Optional explicit character card IDs referenced via @Character.",
+    )
     client_id: str | None = Field(
         default=None,
         max_length=128,
         description="Tab-scoped client ID (from sessionStorage) for targeted viewport suggestions.",
     )
 
-    @field_validator("point_anchor")
+    @field_validator("point_anchor", "viewport_rect")
     @classmethod
-    def validate_point_anchor(cls, v: dict[str, float] | None) -> dict[str, float] | None:
+    def validate_finite_coords(cls, v: dict[str, float] | None) -> dict[str, float] | None:
         if v is None:
             return None
         for k, num in v.items():
             if not math.isfinite(float(num)):
                 raise ValueError(f"Invalid non-finite coordinate {k}")
         return v
+
+
+class RunBatchApproveRequest(BaseModel):
+    approved_task_ids: list[str] | None = Field(default=None, max_length=200)
+    skipped_task_ids: list[str] | None = Field(default=None, max_length=200)
 
 
 class RunConfirmRequest(BaseModel):

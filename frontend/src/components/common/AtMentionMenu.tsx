@@ -2,6 +2,7 @@ import { FileText, Image as ImageIcon, Layers, Music, UserRound, Video } from 'l
 import { Badge, Kbd } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
+import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import type { CharacterCardItem, LumenNode, NodeModality } from '@/types/canvas';
 
 export interface AtMentionMatch {
@@ -35,19 +36,84 @@ const MODALITY_DOT_VAR: Record<NodeModality, string> = {
   audio: 'var(--lm-mod-audio)',
 };
 
+export interface DetectAtMentionOptions {
+  nodes?: LumenNode[];
+  characterCards?: CharacterCardItem[];
+  candidates?: AtMentionCandidate[];
+}
+
+function spaceAwareMatchScore(rawTitle: string, normRaw: string): number {
+  const candNorm = rawTitle.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!candNorm || !/\s/.test(candNorm)) return 0;
+  if (candNorm === normRaw) return 100;
+  if (candNorm.startsWith(normRaw)) return 85;
+  if (candNorm.includes(normRaw)) return 65;
+  return 0;
+}
+
+function hasSpaceCandidatePrefixOrMatch(
+  rawQuery: string,
+  opts?: AtMentionCandidate[] | DetectAtMentionOptions,
+): boolean {
+  const normRaw = rawQuery.replace(/\s+/g, ' ').toLowerCase();
+  if (!normRaw.trim()) return false;
+
+  if (Array.isArray(opts)) {
+    return opts.some((c) => {
+      const title = c.kind === 'character' ? c.card.name || '' : c.node.data.title || '';
+      return spaceAwareMatchScore(title, normRaw) > 0;
+    });
+  }
+
+  if (opts?.candidates) {
+    return opts.candidates.some((c) => {
+      const title = c.kind === 'character' ? c.card.name || '' : c.node.data.title || '';
+      return spaceAwareMatchScore(title, normRaw) > 0;
+    });
+  }
+
+  const storeState = useCanvasStore.getState();
+  const cards =
+    opts?.characterCards ??
+    mergeActiveCharacterCards(storeState.folderCharacterCards, storeState.canvasCharacterCards);
+  for (const card of cards) {
+    if (spaceAwareMatchScore(card?.name || '', normRaw) > 0) {
+      return true;
+    }
+  }
+
+  const nodes = opts?.nodes ?? storeState.nodes;
+  for (const n of nodes) {
+    if (n.hidden || (n.type !== 'mediaNode' && n.type !== 'groupNode')) continue;
+    if (spaceAwareMatchScore(String(n.data.title || ''), normRaw) > 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Detect `@query` immediately preceding the textarea caret position.
+ * Supports space-containing node/character titles (e.g. `@方案 A · 胶片暖调`) while
+ * cleanly closing when typing normal prose after `@分镜1 请修改...`.
  */
 export function detectAtMentionAtCursor(
   text: string,
   selectionStart: number | null | undefined,
+  candidatesOrOpts?: AtMentionCandidate[] | DetectAtMentionOptions,
 ): AtMentionMatch | null {
   const caret = typeof selectionStart === 'number' ? selectionStart : text.length;
   const before = text.slice(0, caret);
-  const match = before.match(/@([^\s@]*)$/);
+  const match = before.match(/@([^\n@]{0,28})$/);
   if (!match || match.index === undefined) return null;
+  const rawQuery = match[1] ?? '';
+  if (/^\s/.test(rawQuery) || /\s{2,}/.test(rawQuery)) return null;
+  if (/\s/.test(rawQuery) && !hasSpaceCandidatePrefixOrMatch(rawQuery, candidatesOrOpts)) {
+    return null;
+  }
   return {
-    query: match[1] ?? '',
+    query: rawQuery,
     startIndex: match.index,
     endIndex: caret,
   };
@@ -74,6 +140,8 @@ export function filterMentionCandidates(
   query: string,
   opts?: { excludeNodeId?: string; includeGroups?: boolean },
 ): LumenNode[] {
+  const hasSpace = /\s/.test(query);
+  const normSpaceQuery = query.replace(/\s+/g, ' ').toLowerCase();
   const q = query.trim().toLowerCase();
   const includeGroups = opts?.includeGroups ?? true;
   const eligible = nodes.filter((n) => {
@@ -83,11 +151,15 @@ export function filterMentionCandidates(
     if (includeGroups && n.type === 'groupNode') return true;
     return false;
   });
-  if (!q) return eligible;
+  if (!q) return hasSpace ? [] : eligible;
 
   return eligible
     .map((n) => {
-      const title = String(n.data.title || '').toLowerCase();
+      const rawTitle = String(n.data.title || '');
+      if (hasSpace) {
+        return { node: n, score: spaceAwareMatchScore(rawTitle, normSpaceQuery) };
+      }
+      const title = rawTitle.toLowerCase();
       const typeLabel =
         n.type === 'groupNode'
           ? '分组 group'
@@ -111,6 +183,8 @@ export function buildAtMentionCandidates(
     characterCards?: CharacterCardItem[];
   },
 ): AtMentionCandidate[] {
+  const hasSpace = /\s/.test(query);
+  const normSpaceQuery = query.replace(/\s+/g, ' ').toLowerCase();
   const q = query.trim().toLowerCase();
   const cards = (opts?.characterCards ?? []).filter((c) => Boolean(c?.name?.trim()));
   const includeGroups = opts?.includeGroups ?? true;
@@ -124,6 +198,7 @@ export function buildAtMentionCandidates(
   });
 
   if (!q) {
+    if (hasSpace) return [];
     return [
       ...cards.map(
         (card): AtMentionCandidate => ({
@@ -145,9 +220,14 @@ export function buildAtMentionCandidates(
   const scored: { candidate: AtMentionCandidate; score: number }[] = [];
 
   for (const card of cards) {
-    const cleanName = card.name.trim().toLowerCase();
-    const hint = `角色 角色卡 character ${(card.role_tag || '').toLowerCase()} ${(card.description || '').toLowerCase()}`;
-    const base = fuzzyMatchScore(cleanName, hint, q);
+    const rawName = card.name.trim();
+    const base = hasSpace
+      ? spaceAwareMatchScore(rawName, normSpaceQuery)
+      : fuzzyMatchScore(
+          rawName.toLowerCase(),
+          `角色 角色卡 character ${(card.role_tag || '').toLowerCase()} ${(card.description || '').toLowerCase()}`,
+          q,
+        );
     if (base > 0) {
       scored.push({
         candidate: { kind: 'character', id: `char:${card.id || card.name}`, card },
@@ -157,12 +237,14 @@ export function buildAtMentionCandidates(
   }
 
   for (const n of eligibleNodes) {
-    const title = String(n.data.title || '').toLowerCase();
+    const rawTitle = String(n.data.title || '');
     const typeLabel =
       n.type === 'groupNode'
         ? '分组 group'
         : `${MODALITY_BADGE_LABELS[n.data.modality]} ${n.data.modality}`;
-    const score = fuzzyMatchScore(title, typeLabel.toLowerCase(), q);
+    const score = hasSpace
+      ? spaceAwareMatchScore(rawTitle, normSpaceQuery)
+      : fuzzyMatchScore(rawTitle.toLowerCase(), typeLabel.toLowerCase(), q);
     if (score > 0) {
       scored.push({
         candidate: { kind: 'node', id: n.id, node: n },
@@ -219,6 +301,16 @@ export function AtMentionMenu({
   const clampedIndex = Math.min(Math.max(0, activeIndex), candidates.length - 1);
   const hasCharacters = candidates.some((c) => c.kind === 'character');
 
+  const nodeTitleCounts = new Map<string, number>();
+  for (const c of candidates) {
+    if (c.kind === 'node') {
+      const nd = c.node;
+      const badgeLabel = nd.type === 'groupNode' ? '分组' : MODALITY_BADGE_LABELS[nd.data.modality];
+      const normTitle = (nd.data.title || badgeLabel).trim();
+      nodeTitleCounts.set(normTitle, (nodeTitleCounts.get(normTitle) ?? 0) + 1);
+    }
+  }
+
   return (
     <div
       style={{ zIndex: LAYERS.INLINE_POPOVER }}
@@ -228,7 +320,7 @@ export function AtMentionMenu({
         e.stopPropagation();
       }}
       onClick={(e) => e.stopPropagation()}
-      className={`lumen-anim-popover-up-left max-h-60 w-72 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1.5 text-fg shadow-lm-lg ${className}`}
+      className={`lumen-anim-popover-up-left max-h-60 w-80 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1.5 text-fg shadow-lm-lg ${className}`}
     >
       <div className="flex items-center justify-between px-2 py-1 text-[11px] text-fg-faint select-none">
         <span>{hasCharacters ? '引用角色卡或画布节点 (@)' : '引用画布节点 (@)'}</span>
@@ -290,6 +382,20 @@ export function AtMentionMenu({
           const MIcon = !isGroup ? MODALITY_ICONS[nd.data.modality] : Layers;
           const badgeLabel = isGroup ? '分组' : MODALITY_BADGE_LABELS[nd.data.modality];
           const modDot = !isGroup ? MODALITY_DOT_VAR[nd.data.modality] : '';
+          const displayTitle = (nd.data.title || badgeLabel).trim();
+          const isDuplicateTitle = (nodeTitleCounts.get(displayTitle) ?? 0) > 1;
+          let disambigHint = '';
+          if (isDuplicateTitle) {
+            const posLabel = `${Math.round(nd.position.x)},${Math.round(nd.position.y)}`;
+            if (isGroup) {
+              disambigHint = `${(nd.data.memberNodeIds ?? []).length}项 · ${posLabel}`;
+            } else {
+              const ver =
+                nd.data.output?.active_version ?? nd.data.output?.versions?.length ?? 0;
+              const stateTag = nd.selected ? '已选' : ver > 0 ? `v${ver}` : '草稿';
+              disambigHint = `${stateTag} · ${posLabel}`;
+            }
+          }
 
           return (
             <button
@@ -341,9 +447,15 @@ export function AtMentionMenu({
                   />
                 )}
                 <span className="truncate font-medium text-fg">
-                  {nd.data.title || badgeLabel}
+                  {displayTitle}
                 </span>
               </span>
+
+              {disambigHint && (
+                <span className="shrink-0 rounded-[4px] border border-line bg-control px-1 py-0.5 font-mono text-[10px] text-fg-faint tabular-nums">
+                  {disambigHint}
+                </span>
+              )}
 
               <Badge tone="neutral">{badgeLabel}</Badge>
             </button>

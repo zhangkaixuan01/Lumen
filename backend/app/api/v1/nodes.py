@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
@@ -9,7 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
-from app.agents.character_cards import match_character_cards_in_prompt, merge_character_cards
+from app.agents.character_cards import (
+    match_character_cards_in_prompt,
+    merge_character_cards,
+    sanitize_production_bible,
+)
 from app.api.deps import get_accessible_node, get_editable_node
 from app.core.database import get_db
 from app.core.redis import get_arq_pool
@@ -21,7 +26,12 @@ from app.core.user_credentials import (
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.user import User
-from app.orchestration.direct_runner import collect_upstream_context
+from app.orchestration.direct_runner import (
+    _encode_url_for_cloud_provider,
+    _has_valid_media_caption,
+    collect_upstream_context,
+    fetch_upstream_nodes,
+)
 from app.providers import TextGenerationRequest
 from app.schemas.execution import (
     NodeAudioClipRequest,
@@ -94,6 +104,36 @@ async def _get_executable_node(db: AsyncSession, node_id: str, user_id: str) -> 
     return node
 
 
+def _extract_enabled_memory_lines(
+    *,
+    user_memories: list[Any],
+    folder_memories: list[Any],
+    canvas_memories: list[Any],
+) -> list[str]:
+    lines: list[str] = []
+    seen: set[str] = set()
+    for tier_label, items in (
+        ("画布记忆", canvas_memories),
+        ("项目记忆", folder_memories),
+        ("个人偏好", user_memories),
+    ):
+        count_in_tier = 0
+        for raw_m in items:
+            if not isinstance(raw_m, dict) or raw_m.get("enabled", True) is False:
+                continue
+            txt = str(raw_m.get("content") or raw_m.get("text") or "").strip()
+            if not txt or txt in seen:
+                continue
+            seen.add(txt)
+            lines.append(f"- [{tier_label}] {txt[:180]}")
+            count_in_tier += 1
+            if count_in_tier >= 5 or len(lines) >= 12:
+                break
+        if len(lines) >= 12:
+            break
+    return lines
+
+
 @router.post(
     "/{node_id}/polish-prompt",
     response_model=NodePolishPromptResponse,
@@ -127,6 +167,7 @@ async def polish_node_prompt_endpoint(
             detail="请先在「个人设置 → 模型服务」配置 DeepSeek 或火山方舟 API Key",
         )
 
+    storage = get_storage_provider()
     upstream_text, _, _, _ = await collect_upstream_context(
         db,
         node.canvas_id,
@@ -134,6 +175,57 @@ async def polish_node_prompt_endpoint(
         storage=None,
         requester_user_id=current_user.id,
     )
+
+    # Supplement any upstream connected image nodes that lack a valid `media_caption`
+    src_nodes = await fetch_upstream_nodes(db, node.canvas_id, node.id)
+    uncaptioned_img_notes: list[str] = []
+    for sn in src_nodes:
+        if sn.node_type != "image":
+            continue
+        sn_out = dict(sn.output or {})
+        sn_url = str(sn_out.get("url") or "").strip()
+        if not sn_url or _has_valid_media_caption(sn_out):
+            continue
+        quick_caption = ""
+        try:
+            enc_u = await _encode_url_for_cloud_provider(
+                sn_url,
+                db=db,
+                node=sn,
+                storage=storage,
+                requester_user_id=current_user.id,
+            )
+            if enc_u:
+                cap_res = await asyncio.wait_for(
+                    llm_prov.generate_text(
+                        TextGenerationRequest(
+                            model_id=llm_mid,
+                            prompt="请用80字以内客观简述这张参考画面的主体形象、构图景别与光影色调。",
+                            image_urls=[enc_u],
+                            thinking_enabled=False,
+                            params=extra_p,
+                        )
+                    ),
+                    timeout=8.0,
+                )
+                quick_caption = (cap_res.text or "").strip()[:240]
+        except Exception:
+            quick_caption = ""
+        if quick_caption:
+            uncaptioned_img_notes.append(f"[{sn.title or '参考图'} 画面摘要]: {quick_caption}")
+        else:
+            fallback_hint = (
+                str((sn.config or {}).get("prompt") or "").strip()
+                or str(sn.summary or "").strip()
+                or "已连接的参考图像节点"
+            )
+            uncaptioned_img_notes.append(f"[{sn.title or '参考图'}]: {fallback_hint[:200]}")
+
+    if uncaptioned_img_notes:
+        upstream_text = "\n".join(
+            [p for p in (upstream_text, *uncaptioned_img_notes) if p and p.strip()]
+        )
+
     canvas = await db.get(Canvas, node.canvas_id)
     folder = (
         await db.get(CanvasFolder, canvas.folder_id)
@@ -143,6 +235,20 @@ async def polish_node_prompt_endpoint(
     all_cards = merge_character_cards(
         list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
         list((canvas.settings or {}).get("character_cards") or []) if canvas is not None else [],
+    )
+    production_bible = (
+        sanitize_production_bible((canvas.settings or {}).get("production_bible"))
+        if canvas is not None
+        else None
+    )
+    memory_lines = _extract_enabled_memory_lines(
+        user_memories=list((current_user.preferences or {}).get("memories") or []),
+        folder_memories=(
+            list((folder.settings or {}).get("memories") or []) if folder is not None else []
+        ),
+        canvas_memories=(
+            list((canvas.settings or {}).get("memories") or []) if canvas is not None else []
+        ),
     )
 
     eff_params = dict((node.config or {}).get("params") or {})
@@ -156,20 +262,67 @@ async def polish_node_prompt_endpoint(
     )
 
     eff_modality = (payload.modality or node.node_type or "image").strip().lower()
+    purpose = str(eff_params.get("purpose") or "music").strip().lower()
     sys_prompt = _build_polish_system_prompt(eff_modality, eff_params)
 
     prompt_parts: list[str] = [f"用户原始草稿：\n{clean_prompt}"]
-    if upstream_text and eff_modality != "audio":
-        prompt_parts.append(f"上游连接节点参考信息（供保持剧情/视觉衔接）：\n{upstream_text[:800]}")
-    if matched_cards and eff_modality in ("image", "video", "text"):
-        card_lines = [
-            f"- @{c['name']}（{c.get('role_tag') or '角色'}）：{str(c.get('description') or '')[:240]}"
-            for c in matched_cards
-        ]
+    if production_bible:
+        bible_bits: list[str] = []
+        if production_bible.get("default_ratio"):
+            bible_bits.append(f"- 默认画幅：{production_bible['default_ratio']}")
+        if production_bible.get("visual_style") and eff_modality in ("image", "video", "text"):
+            bible_bits.append(f"- 全片视觉风格：{production_bible['visual_style']}")
+        if production_bible.get("negative_constraints"):
+            bible_bits.append(
+                f"- 全片严禁元素（润色中绝不可引入）：{production_bible['negative_constraints']}"
+            )
+        if production_bible.get("audio_pacing") and eff_modality in ("audio", "video"):
+            bible_bits.append(f"- 声音与节奏规范：{production_bible['audio_pacing']}")
+        if bible_bits:
+            prompt_parts.append("画布全片创作圣经（必须严格对齐）：\n" + "\n".join(bible_bits))
+
+    if memory_lines:
         prompt_parts.append(
-            "匹配到的角色资产卡设定（润色后务必原样保留 `@角色名` 标记，并自然融入角色视觉连续性细节）：\n"
-            + "\n".join(card_lines)
+            "用户/项目/画布长期创作记忆（润色风格与用词须一致遵守）：\n" + "\n".join(memory_lines)
         )
+
+    if upstream_text:
+        if eff_modality == "audio" and purpose == "voice":
+            prompt_parts.append(
+                f"上游连接剧本/画面语境（仅供把握台词人物情绪与上下文，严禁将画面说明拼入最终朗读台词）：\n{upstream_text[:800]}"
+            )
+        elif eff_modality == "audio":
+            prompt_parts.append(
+                f"上游连接画面/剧情参考（请紧扣画面氛围与情节节奏扩写配乐/音效提示词）：\n{upstream_text[:800]}"
+            )
+        else:
+            prompt_parts.append(
+                f"上游连接节点参考信息（供保持剧情/视觉衔接）：\n{upstream_text[:800]}"
+            )
+
+    if matched_cards and eff_modality in ("image", "video", "text", "audio"):
+        card_lines: list[str] = []
+        for c in matched_cards:
+            v_hint = (
+                f" · 绑定音色:{c['voice_id']}"
+                if c.get("voice_id") and str(c["voice_id"]).lower() != "auto"
+                else ""
+            )
+            neg_hint = f" · 禁忌:{str(c['negative_prompt'])[:100]}" if c.get("negative_prompt") else ""
+            card_lines.append(
+                f"- @{c['name']}（{c.get('role_tag') or '角色'}{v_hint}）："
+                f"{str(c.get('description') or '')[:240]}{neg_hint}"
+            )
+        if eff_modality == "audio" and purpose == "voice":
+            prompt_parts.append(
+                "关联角色人设与音色特征（请贴合角色性格口吻润色纯台词，不要输出导演括号旁注）：\n"
+                + "\n".join(card_lines)
+            )
+        else:
+            prompt_parts.append(
+                "匹配到的角色资产卡设定（润色后务必原样保留 `@角色名` 标记，并自然融入角色连续性细节）：\n"
+                + "\n".join(card_lines)
+            )
 
     try:
         res = await llm_prov.generate_text(

@@ -196,6 +196,7 @@ export interface UpstreamNodeRefItem {
   url: string;
   thumb: string;
   textPreview: string;
+  slot?: string;
 }
 
 export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamNodeRefItem[] {
@@ -207,6 +208,7 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
     for (let i = 0; i < edges.length; i += 1) {
       const e = edges[i];
       if (e.target !== nodeId) continue;
+      const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
       let snap = '';
       let title = '';
       for (let j = 0; j < nodes.length; j += 1) {
@@ -222,7 +224,7 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
           break;
         }
       }
-      sig += `${e.id}:${e.source}:${title}:${snap}|`;
+      sig += `${e.id}:${e.source}:${slot}:${title}:${snap}|`;
     }
     return sig;
   });
@@ -236,6 +238,7 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
       .map((edge) => {
         const src = byId.get(edge.source);
         if (!src || src.type !== 'mediaNode') return null;
+        const slot = typeof edge.data?.slot === 'string' ? edge.data.slot : undefined;
         return {
           edgeId: edge.id,
           nodeId: src.id,
@@ -244,6 +247,7 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
           url: src.data.output?.url || src.data.output?.thumbnail_url || '',
           thumb: src.data.output?.thumbnail_url || src.data.output?.url || '',
           textPreview: src.data.output?.text || '',
+          ...(slot ? { slot } : {}),
         };
       })
       .filter((x): x is UpstreamNodeRefItem => Boolean(x));

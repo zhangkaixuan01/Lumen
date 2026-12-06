@@ -73,6 +73,7 @@ import { usePresence } from '@/hooks/usePresence';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
 import {
   flushPendingNodeMutations,
   runWithoutTemporalHistory,
@@ -567,6 +568,16 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       canvasStore.threads.find((th) => th.role === 'reception_desk') ?? canvasStore.threads[0];
     const targetTid = canvasStore.activeThreadId || receptionThread?.id || '';
     const tempMsgId = `msg_sb_${Date.now()}`;
+    const threadRun = targetTid ? runtime.activeRunsByThread[targetTid] : undefined;
+    const isThreadRunLive = Boolean(
+      threadRun?.status &&
+        threadRun.status !== 'completed' &&
+        threadRun.status !== 'failed' &&
+        threadRun.status !== 'cancelled' &&
+        threadRun.status !== 'stopped',
+    );
+    const hasLiveRunOnThread =
+      Boolean(targetTid && runtime.streamingByThread[targetTid]?.runId) || isThreadRunLive;
 
     if (targetTid) {
       runtime.appendThreadMessage(targetTid, {
@@ -576,7 +587,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         selectedNodeIds: [id],
         createdAt: new Date().toISOString(),
       });
-      if (!runtime.activeRunsByThread[targetTid] && !runtime.streamingByThread[targetTid]) {
+      if (!hasLiveRunOnThread) {
         runtime.startThreadStreaming(targetTid, 'pending');
       }
     }
@@ -584,12 +595,16 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     canvasStore.setReceptionOpen(true);
 
     try {
-      await flushPendingNodeMutations([id]);
+      await flushPendingNodeMutations();
       const res = await triggerReceptionRun(activeCanvasId, promptText, {
         threadId: targetTid || undefined,
         selectedNodeIds: [id],
+        viewportRect: resolveViewportFlowRect(),
       });
       const resolvedTid = res.thread_id || targetTid;
+      if (resolvedTid) {
+        canvasStore.setActiveThreadId(resolvedTid);
+      }
       if (resolvedTid && res.message_id) {
         runtime.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
@@ -597,6 +612,9 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         showToast('已加入 Agent 队列，将在下一步拆解分镜工作流', 'info');
         setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步自动拆解分镜工作流' });
       } else {
+        if (resolvedTid && res.run_id) {
+          runtime.startThreadStreaming(resolvedTid, res.run_id);
+        }
         runtime.setActiveRun(res.run_id, res.status, resolvedTid || undefined);
         setComposerBanner({
           kind: 'delivered',
@@ -604,7 +622,9 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         });
       }
     } catch (err) {
-      if (targetTid) runtime.clearThreadStreaming(targetTid);
+      if (targetTid && !hasLiveRunOnThread) {
+        runtime.clearThreadStreaming(targetTid);
+      }
       const msg = err instanceof Error ? err.message : '拆解分镜工作流失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });

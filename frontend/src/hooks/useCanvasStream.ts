@@ -13,9 +13,9 @@ import {
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { useTeamStore } from '@/store/useTeamStore';
 import {
+  clientActionDedupeKey,
   dedupeClientActions,
   isRunTerminated,
-  isSingletonClientAction,
   markRunTerminated,
   parseAgentStep,
   parseChangesetSummary,
@@ -23,6 +23,7 @@ import {
   parseConfirmItem,
   parseCostBreakdown,
   parseCostState,
+  parseEntityLinks,
   parseThreadContextUsage,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
@@ -39,7 +40,9 @@ import {
   DEFAULT_PRECOMPACT_TOKENS,
   type MediaNodeData,
   type MemoryScope,
+  type NodeModality,
   type NodeStatus,
+  type ProductionBibleData,
   type SearchSourceItem,
   type TaskBoardItem,
 } from '@/types/canvas';
@@ -140,6 +143,42 @@ function wakeUpFromWaitingGeneration(
   if (useRuntimeStore.getState().composerBanner?.kind === 'waiting_generation') {
     runtime.setComposerBanner(null);
   }
+}
+
+function mapRawTaskBoardItem(
+  t: Record<string, unknown>,
+  fallbackRunId?: string | null,
+  fallbackThreadId?: string | null,
+  defaultAwaitingApproval = false,
+): TaskBoardItem {
+  const rawModality = t.modality;
+  const modality: NodeModality | undefined =
+    rawModality === 'text' ||
+    rawModality === 'image' ||
+    rawModality === 'video' ||
+    rawModality === 'audio'
+      ? rawModality
+      : undefined;
+  return {
+    id: String(t.id ?? t.task_id ?? ''),
+    runId:
+      (typeof t.run_id === 'string' && t.run_id ? t.run_id : fallbackRunId) ?? undefined,
+    title: String(t.title ?? ''),
+    agentColor: t.agent_color as string | undefined,
+    threadId:
+      (typeof t.thread_id === 'string' && t.thread_id ? t.thread_id : fallbackThreadId) ??
+      undefined,
+    targetNodeId: t.target_node_id as string | undefined,
+    status: (t.status as TaskBoardItem['status']) ?? 'pending',
+    progress: Number(t.progress ?? 0),
+    awaitingApproval:
+      t.awaiting_approval !== undefined
+        ? Boolean(t.awaiting_approval)
+        : defaultAwaitingApproval,
+    estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
+    modality,
+    dependsOn: Array.isArray(t.depends_on) ? t.depends_on.map(String) : undefined,
+  };
 }
 
 export function useCanvasStream(canvasId: string) {
@@ -481,22 +520,17 @@ export function useCanvasStream(canvasId: string) {
           }
         } else if (evt.type === 'task.plan.created') {
           const rawTasks = (evt.data.tasks as Record<string, unknown>[] | undefined) ?? [];
-          const mappedTasks: TaskBoardItem[] = rawTasks.map((t) => ({
-            id: String(t.id),
-            runId: evt.run_id ?? undefined,
-            title: String(t.title ?? ''),
-            agentColor: t.agent_color as string | undefined,
-            threadId: t.thread_id as string | undefined,
-            targetNodeId: t.target_node_id as string | undefined,
-            status: (t.status as TaskBoardItem['status']) ?? 'pending',
-            progress: Number(t.progress ?? 0),
-          }));
+          const mappedTasks: TaskBoardItem[] = rawTasks
+            .map((t) => mapRawTaskBoardItem(t, evt.run_id, evt.thread_id, false))
+            .filter((t) => Boolean(t.id));
           if (mappedTasks.length > 0) {
             runtime.upsertTaskBoardItems(mappedTasks);
-            runtime.setComposerBanner({
-              kind: 'delivered',
-              agentText: `已派发 ${mappedTasks.length} 项并行生成任务`,
-            });
+            if (!mappedTasks.some((t) => t.awaitingApproval)) {
+              runtime.setComposerBanner({
+                kind: 'delivered',
+                agentText: `已派发 ${mappedTasks.length} 项并行生成任务`,
+              });
+            }
           }
         } else if (evt.type === 'reception.message.done') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
@@ -550,6 +584,9 @@ export function useCanvasStream(canvasId: string) {
               evt.data.cost_breakdown && typeof evt.data.cost_breakdown === 'object'
                 ? parseCostBreakdown(evt.data.cost_breakdown)
                 : undefined;
+            const entityLinks = parseEntityLinks(
+              evt.data.entity_links ?? evt.data.entityLinks,
+            );
 
             const prevStream = threadId ? runtime.streamingByThread[threadId] : undefined;
             const mergedSuggestions =
@@ -563,11 +600,10 @@ export function useCanvasStream(canvasId: string) {
             if (clientActions && clientActions.length > 0) {
               const combined = dedupeClientActions(clientActions);
               for (const liveAct of dedupeClientActions(prevStream?.clientActions ?? [])) {
-                const alreadyExists = isSingletonClientAction(liveAct.action)
-                  ? combined.some((c) => c.action === liveAct.action)
-                  : combined.some(
-                      (c) => c.action === liveAct.action && c.label === liveAct.label,
-                    );
+                const liveKey = clientActionDedupeKey(liveAct);
+                const alreadyExists = combined.some(
+                  (c) => clientActionDedupeKey(c) === liveKey,
+                );
                 if (!alreadyExists) {
                   combined.push(liveAct);
                 }
@@ -599,6 +635,7 @@ export function useCanvasStream(canvasId: string) {
               hasUnpriced: Boolean(evt.data.has_unpriced) || undefined,
               suggestions: mergedSuggestions,
               clientActions: mergedClientActions,
+              ...(entityLinks ? { entityLinks } : {}),
               errorCode,
               createdAt: evt.timestamp || new Date().toISOString(),
             });
@@ -664,10 +701,38 @@ export function useCanvasStream(canvasId: string) {
             }
           }
         } else if (evt.type === 'task.item.updated') {
-          const taskId = String(evt.data.task_id ?? '');
-          const status = evt.data.status as TaskBoardItem['status'];
-          const progress = Number(evt.data.progress ?? 0);
-          runtime.updateTaskBoardItem(taskId, { status, progress });
+          const taskId = String(evt.data.task_id ?? evt.data.id ?? '');
+          if (taskId) {
+            const status = evt.data.status as TaskBoardItem['status'] | undefined;
+            const rawModality = evt.data.modality;
+            const modality: NodeModality | undefined =
+              rawModality === 'text' ||
+              rawModality === 'image' ||
+              rawModality === 'video' ||
+              rawModality === 'audio'
+                ? rawModality
+                : undefined;
+            runtime.updateTaskBoardItem(taskId, {
+              ...(status ? { status } : {}),
+              ...(typeof evt.data.progress === 'number'
+                ? { progress: evt.data.progress }
+                : status === 'completed'
+                  ? { progress: 100 }
+                  : {}),
+              ...('awaiting_approval' in evt.data
+                ? { awaitingApproval: Boolean(evt.data.awaiting_approval) }
+                : status && status !== 'pending'
+                  ? { awaitingApproval: false }
+                  : {}),
+              ...(typeof evt.data.estimated_cny === 'number'
+                ? { estimatedCny: evt.data.estimated_cny }
+                : {}),
+              ...(modality ? { modality } : {}),
+              ...(Array.isArray(evt.data.depends_on)
+                ? { dependsOn: evt.data.depends_on.map(String) }
+                : {}),
+            });
+          }
         } else if (evt.type === 'node.status' && evt.node_id) {
           const st = (evt.data.status as NodeStatus) ?? 'generating';
           runtime.setNodeRuntime(evt.node_id, {
@@ -680,11 +745,12 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'node.output' && evt.node_id) {
           const out = evt.data.output as MediaNodeData['output'];
           const prompt = evt.data.prompt as string | undefined;
+          const keepLocalPrompt = runtime.localEditingNodeId === evt.node_id;
           canvasStore.updateNodeData(
             evt.node_id,
             {
               output: out,
-              ...(prompt ? { prompt } : {}),
+              ...(prompt && !keepLocalPrompt ? { prompt } : {}),
             },
             false,
           );
@@ -696,6 +762,30 @@ export function useCanvasStream(canvasId: string) {
           });
         } else if (evt.type === 'run.waiting_approval' && evt.run_id) {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          const rawApprovalTasks = Array.isArray(evt.data.tasks)
+            ? (evt.data.tasks as Record<string, unknown>[])
+            : Array.isArray(evt.data.pending_tasks)
+              ? (evt.data.pending_tasks as Record<string, unknown>[])
+              : [];
+          if (rawApprovalTasks.length > 0) {
+            const mappedApprovalTasks = rawApprovalTasks
+              .map((t) => mapRawTaskBoardItem(t, evt.run_id, threadId || null, true))
+              .filter((t) => Boolean(t.id));
+            if (mappedApprovalTasks.length > 0) {
+              runtime.upsertTaskBoardItems(mappedApprovalTasks);
+            }
+          } else if (Array.isArray(evt.data.pending_task_ids)) {
+            const pendingIdSet = new Set(evt.data.pending_task_ids.map(String));
+            for (const tid of pendingIdSet) {
+              runtime.updateTaskBoardItem(tid, { awaitingApproval: true });
+            }
+          } else {
+            for (const existingTask of runtime.taskBoard) {
+              if (existingTask.runId === evt.run_id && existingTask.status === 'pending') {
+                runtime.updateTaskBoardItem(existingTask.id, { awaitingApproval: true });
+              }
+            }
+          }
           const rawTitles =
             evt.data.pending_titles ?? evt.data.waiting_titles ?? evt.data.titles;
           const titles = Array.isArray(rawTitles) ? rawTitles.map(String) : [];
@@ -727,10 +817,28 @@ export function useCanvasStream(canvasId: string) {
               ? evt.data.last_node_id
               : lastTask?.targetNodeId;
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          const completedRunId = evt.run_id ? String(evt.run_id) : '';
+          const completedEntityLinks = parseEntityLinks(
+            evt.data.entity_links ?? evt.data.entityLinks,
+          );
+          if (threadId && completedEntityLinks) {
+            const threadMsgs = useRuntimeStore.getState().messagesByThread[threadId] ?? [];
+            for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+              const cand = threadMsgs[i];
+              if (
+                cand.role === 'assistant' &&
+                (!completedRunId || !cand.runId || cand.runId === completedRunId)
+              ) {
+                runtime.patchThreadMessage(threadId, cand.id, {
+                  entityLinks: completedEntityLinks,
+                });
+                break;
+              }
+            }
+          }
           if (threadId) {
             runtime.clearThreadStreaming(threadId);
           }
-          const completedRunId = evt.run_id ? String(evt.run_id) : '';
           if (completedRunId) {
             markRunTerminated(completedRunId);
           }
@@ -994,6 +1102,12 @@ export function useCanvasStream(canvasId: string) {
               : null;
           if (rawItems !== null) {
             canvasStore.setServerComments(rawItems);
+          }
+        } else if (evt.type === 'canvas.settings.updated') {
+          if ('production_bible' in evt.data) {
+            canvasStore.setServerProductionBible(
+              (evt.data.production_bible as ProductionBibleData | null | undefined) ?? null,
+            );
           }
         } else if (evt.type === 'notification.created') {
           const targetUid =

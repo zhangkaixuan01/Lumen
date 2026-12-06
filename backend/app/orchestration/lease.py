@@ -254,9 +254,18 @@ async def _persist_run_state(
         state["client_actions"] = deps.client_actions
         state["cost"] = deps.cost.to_dict()
         state["dispatched_generation_batches"] = deps.dispatched_generation_batches
+        state["unapproved_spent_cny"] = round(
+            float(getattr(deps, "unapproved_spent_cny", 0.0) or 0.0), 6
+        )
         state["active_generation_task_ids"] = deps.active_generation_task_ids
         state["waiting_approval_task_ids"] = deps.waiting_approval_task_ids
         state["node_retry_counts"] = deps.node_retry_counts
+        state["node_aesthetic_reroll_counts"] = dict(
+            getattr(deps, "node_aesthetic_reroll_counts", {}) or {}
+        )
+        state["recent_op_signatures"] = list(
+            getattr(deps, "recent_op_signatures", []) or []
+        )[-24:]
         state["step_counter"] = deps.step_counter
         state["repeat_tool_key"] = deps.repeat_tool_key
         state["repeat_tool_count"] = deps.repeat_tool_count

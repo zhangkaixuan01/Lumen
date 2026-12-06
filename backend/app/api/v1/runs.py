@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -47,6 +48,7 @@ from app.orchestration.approvals import select_approval_scoped_tasks
 from app.schemas.execution import (
     ReceptionPromptRequest,
     ReceptionRunResponse,
+    RunBatchApproveRequest,
     RunConfirmRequest,
     RunRevertResponse,
     ThreadCompactResponse,
@@ -69,6 +71,35 @@ def _require_run_requester(run: AgentRun, user: User) -> None:
     req_uid = ((run.state or {}).get("run_config") or {}).get("requester_user_id")
     if req_uid and req_uid != user.id:
         raise HTTPException(status_code=403, detail="仅该任务的发起人可执行此操作（密钥与计费严格按个人隔离）")
+
+
+def _sanitize_viewport_rect(raw: Any) -> dict[str, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        x = float(raw.get("x", 0.0))
+        y = float(raw.get("y", 0.0))
+        w = float(raw.get("w", raw.get("width", 0.0)))
+        h = float(raw.get("h", raw.get("height", 0.0)))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
+        return None
+    if w <= 0.0 or h <= 0.0:
+        return None
+    raw_cx = raw.get("cx")
+    raw_cy = raw.get("cy")
+    cx = (
+        float(raw_cx)
+        if isinstance(raw_cx, (int, float)) and math.isfinite(float(raw_cx))
+        else (x + w / 2.0)
+    )
+    cy = (
+        float(raw_cy)
+        if isinstance(raw_cy, (int, float)) and math.isfinite(float(raw_cy))
+        else (y + h / 2.0)
+    )
+    return {"x": x, "y": y, "w": w, "h": h, "cx": cx, "cy": cy}
 
 
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
@@ -193,6 +224,13 @@ async def start_reception_run(
                 detail="当前对话有其他协作者的任务正在执行中，请等待其完成或新建独立对话标签页。",
             )
 
+    clean_viewport_rect = _sanitize_viewport_rect(getattr(payload, "viewport_rect", None))
+    clean_character_ids = [
+        str(cid).strip()[:64]
+        for cid in list(getattr(payload, "character_ids", None) or [])
+        if str(cid or "").strip()
+    ][:30]
+
     user_msg = Message(
         thread_id=target_thread.id,
         sender_role="user",
@@ -200,11 +238,13 @@ async def start_reception_run(
         attachments=payload.attachments,
         metadata_json={
             "selected_node_ids": payload.selected_node_ids,
+            "character_ids": clean_character_ids,
             "model": payload.model,
             "thinking_effort": payload.thinking_effort,
             "web_search": payload.web_search,
             "generation_mode": payload.generation_mode,
             "point_anchor": payload.point_anchor,
+            "viewport_rect": clean_viewport_rect,
             "annotations": payload.annotations,
             "client_id": payload.client_id,
         },
@@ -257,12 +297,16 @@ async def start_reception_run(
             if payload.generation_mode:
                 rcfg["generation_mode"] = payload.generation_mode
             rcfg["selected_node_ids"] = payload.selected_node_ids
+            rcfg["character_ids"] = clean_character_ids
             rcfg["attachments"] = payload.attachments
             rcfg["point_anchor"] = payload.point_anchor
+            if clean_viewport_rect is not None:
+                rcfg["viewport_rect"] = clean_viewport_rect
             rcfg["annotations"] = payload.annotations
             if payload.client_id:
                 rcfg["client_id"] = payload.client_id
             st["run_config"] = rcfg
+            st["unapproved_spent_cny"] = 0.0
             st["waiting_approval_task_ids"] = []
             st["pending_wake_reason"] = "approval_replaced"
             st.pop("resume_prompt", None)
@@ -359,6 +403,9 @@ async def start_reception_run(
                 "user_id": current_user.id,
                 "content": payload.message,
                 "selected_node_ids": list(payload.selected_node_ids or []),
+                "character_ids": clean_character_ids,
+                "point_anchor": payload.point_anchor,
+                "viewport_rect": clean_viewport_rect,
                 "attachments": list(payload.attachments or []),
                 "annotations": list(payload.annotations or []),
                 "created_at": datetime.now(UTC).isoformat(),
@@ -427,6 +474,9 @@ async def start_reception_run(
                 "user_id": current_user.id,
                 "content": payload.message,
                 "selected_node_ids": list(payload.selected_node_ids or []),
+                "character_ids": clean_character_ids,
+                "point_anchor": payload.point_anchor,
+                "viewport_rect": clean_viewport_rect,
                 "attachments": list(payload.attachments or []),
                 "annotations": list(payload.annotations or []),
                 "created_at": datetime.now(UTC).isoformat(),
@@ -545,7 +595,9 @@ async def start_reception_run(
                 or "auto",
                 "budget_cny": user_prefs.get("agent_budget_cny"),
                 "selected_node_ids": payload.selected_node_ids,
+                "character_ids": clean_character_ids,
                 "point_anchor": payload.point_anchor,
+                "viewport_rect": clean_viewport_rect,
                 "annotations": payload.annotations,
                 "attachments": payload.attachments,
             }
@@ -697,9 +749,11 @@ async def stop_reception_run(
 
 
 @router.post("/{canvas_id}/runs/{run_id}/approve")
+@router.post("/{canvas_id}/reception/runs/{run_id}/approve")
 async def approve_reception_run(
     canvas_id: str,
     run_id: str,
+    payload: RunBatchApproveRequest | None = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -713,25 +767,14 @@ async def approve_reception_run(
     _require_run_requester(run, current_user)
     require_user_credentials_for_generation(current_user, requires_agent=True)
 
-    pending_tasks = list(
-        (
-            await db.scalars(
-                select(TaskItem).where(TaskItem.run_id == run.id, TaskItem.status == "pending")
-            )
-        ).all()
-    )
-    for pt in pending_tasks:
-        pl = dict(pt.result_payload or {})
-        if pl.get("awaiting_approval") and pt.target_node_id:
-            nd = await db.get(CanvasNode, pt.target_node_id)
-            if nd is not None:
-                eff_m = (nd.config or {}).get("model") or pl.get("model_spec")
-                require_user_credentials_for_generation(
-                    current_user, modality=nd.node_type, model_spec=eff_m
-                )
-
     try:
-        approved_ids = await approve_run_pending_generations(db=db, run=run)
+        approved_ids = await approve_run_pending_generations(
+            db=db,
+            run=run,
+            approved_task_ids=payload.approved_task_ids if payload is not None else None,
+            skipped_task_ids=payload.skipped_task_ids if payload is not None else None,
+            current_user=current_user,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": run.status, "run_id": run_id, "approved_task_ids": approved_ids}

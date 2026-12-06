@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.character_cards import MAX_CHARACTER_CARDS, sanitize_character_cards
+from app.agents.character_cards import (
+    MAX_CHARACTER_CARDS,
+    sanitize_character_cards,
+    sanitize_production_bible,
+)
 from app.agents.memory import MAX_PROJECT_MEMORIES, sanitize_memory_items
 from app.api.deps import (
     can_access_canvas,
@@ -851,6 +855,7 @@ async def update_canvas(
                         updates["folder_id"] = None
                 updates["team_id"] = resolved_tid
 
+    production_bible_changed = False
     if "settings" in updates and updates["settings"] is not None:
         inc_settings = dict(updates.pop("settings"))
         cur_settings = dict(canvas.settings or {})
@@ -864,6 +869,13 @@ async def update_canvas(
         if "character_cards" in inc_settings and inc_settings["character_cards"] is not None:
             inc_settings["character_cards"] = sanitize_character_cards(
                 inc_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
+            )
+        if "production_bible" in inc_settings:
+            inc_settings["production_bible"] = sanitize_production_bible(
+                inc_settings["production_bible"]
+            )
+            production_bible_changed = cur_settings.get("production_bible") != inc_settings.get(
+                "production_bible"
             )
         merged_settings = {**cur_settings, **inc_settings}
         canvas.settings = merged_settings
@@ -890,6 +902,19 @@ async def update_canvas(
 
     await db.commit()
     await db.refresh(canvas)
+
+    if production_bible_changed:
+        try:
+            await publish_canvas_event(
+                canvas.id,
+                CanvasEvent(
+                    type="canvas.settings.updated",
+                    canvas_id=canvas.id,
+                    data={"production_bible": (canvas.settings or {}).get("production_bible")},
+                ),
+            )
+        except Exception:
+            pass
 
     threads = (
         await db.scalars(

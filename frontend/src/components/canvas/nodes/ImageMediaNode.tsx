@@ -448,20 +448,49 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleSpawnAiImageAction = (label: string, extraParams?: Record<string, unknown>) => {
     setCtxMenuPos(null);
-    const prompt = `${data.prompt || data.title} · [${label}]`;
+    const rawBase = (localPrompt.trim() || (data.prompt ?? '').trim());
+    const isBareFilenameOrUpload =
+      isUploadedImage ||
+      Boolean(data.params?.is_uploaded) ||
+      !rawBase ||
+      /^(本地上传|拖入上传|粘贴上传|上传素材)\s*[:：]/i.test(rawBase) ||
+      /^[^\s]+\.(png|jpe?g|webp|gif|bmp|svg|tiff?|avif)$/i.test(rawBase);
+
+    let prompt: string;
+    if (label === '4K 超清细节增强') {
+      const cleanEnhancePrompt =
+        '保持原图主体、构图、人物五官与光影色彩完全一致，进行 4K 超清细节增强与质感修复';
+      prompt = isBareFilenameOrUpload
+        ? cleanEnhancePrompt
+        : `${rawBase} · ${cleanEnhancePrompt}`;
+    } else if (isBareFilenameOrUpload) {
+      prompt =
+        label === '向外扩图延展'
+          ? '保持原图主体、构图与光影色彩自然衔接，向外扩图延展画面边界'
+          : label === '智能抠图去背景'
+            ? '精准提取画面核心主体并去除背景，输出干净的透明底图像'
+            : label;
+    } else {
+      prompt = `${rawBase} · [${label}]`;
+    }
+
     const newId = branchDownstreamNode(id, 'image');
     if (!newId) return;
+    const cleanSourceTitle =
+      (data.title || '图片').replace(/\.(png|jpe?g|webp|gif|bmp|svg|tiff?|avif)$/i, '').trim() ||
+      '图片';
     const nextParams = {
       ratio,
       size: resolution,
       resolution,
+      is_uploaded: false,
       ...(data.output?.url ? { reference_images: [data.output.url] } : {}),
       ...(extraParams ?? {}),
     };
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}中...` });
     void Promise.resolve(
       updateNodeData(newId, {
-        title: `${data.title} · ${label}`,
+        title: `${cleanSourceTitle} · ${label}`,
         prompt,
         model: selectedModel,
         params: nextParams,
@@ -609,7 +638,12 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             </button>
             <button
               type="button"
-              onClick={() => handleSpawnAiImageAction('4K 超清细节增强')}
+              onClick={() =>
+                handleSpawnAiImageAction('4K 超清细节增强', {
+                  size: '4K',
+                  resolution: '4K',
+                })
+              }
               className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control cursor-pointer"
             >
               <Sparkles className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />

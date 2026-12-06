@@ -31,6 +31,51 @@ export function resolveViewportFlowCenter(
 }
 
 /**
+ * Resolve current visible React Flow viewport bounds `{ x, y, w, h, zoom }` in flow coordinates.
+ */
+export function resolveViewportFlowRect(): {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  zoom: number;
+} | null {
+  if (typeof document === 'undefined') return null;
+  try {
+    const container = document.querySelector('.react-flow') as HTMLElement | null;
+    const viewportEl = document.querySelector('.react-flow__viewport') as HTMLElement | null;
+    if (!container || !viewportEl || container.clientWidth <= 0 || container.clientHeight <= 0) {
+      return null;
+    }
+    const styleTransform = viewportEl.style.transform || '';
+    const translateMatch = styleTransform.match(
+      /translate(?:3d)?\(\s*([-\d.]+)px\s*,\s*([-\d.]+)px/,
+    );
+    const scaleMatch = styleTransform.match(/scale\(\s*([-\d.]+)\s*\)/);
+    const tx = translateMatch ? Number(translateMatch[1]) : 0;
+    const ty = translateMatch ? Number(translateMatch[2]) : 0;
+    const zoom = scaleMatch ? Math.max(0.15, Number(scaleMatch[1]) || 1) : 1;
+    const x = Math.round(-tx / zoom);
+    const y = Math.round(-ty / zoom);
+    const w = Math.round(container.clientWidth / zoom);
+    const h = Math.round(container.clientHeight / zoom);
+    if (
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(w) &&
+      Number.isFinite(h) &&
+      w > 0 &&
+      h > 0
+    ) {
+      return { x, y, w, h, zoom: Number(zoom.toFixed(3)) };
+    }
+  } catch {
+    // ignore DOM lookup errors
+  }
+  return null;
+}
+
+/**
  * Find a clean non-overlapping canvas position near basePos so pasted/uploaded nodes never stack.
  */
 export function findNonOverlappingPosition(

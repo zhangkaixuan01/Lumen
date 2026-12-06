@@ -189,6 +189,7 @@ export function NodeContextMenuPortal({
   locked,
   lockedByAgent,
   onSaveAsset,
+  onAddToChat,
   maxBottomReserve = 340,
   customContentActions,
 }: {
@@ -200,6 +201,7 @@ export function NodeContextMenuPortal({
   locked?: boolean;
   lockedByAgent: boolean;
   onSaveAsset: () => void;
+  onAddToChat?: () => void;
   maxBottomReserve?: number;
   customContentActions?: ReactNode;
 }) {
@@ -252,9 +254,9 @@ export function NodeContextMenuPortal({
       }}
       className="lumen-anim-popover-tl fixed w-[220px] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[13px] text-fg shadow-lm-lg select-none"
     >
-      {hasContent && (canEditActiveCanvas || canSaveAsset) && (
+      {(canEditActiveCanvas || (hasContent && canSaveAsset)) && (
         <>
-          {canEditActiveCanvas && customContentActions && (
+          {hasContent && canEditActiveCanvas && customContentActions && (
             <>
               {customContentActions}
               <div className="mx-1.5 my-1 h-px bg-line" />
@@ -265,7 +267,11 @@ export function NodeContextMenuPortal({
               type="button"
               onClick={() => {
                 onClose();
-                addComposerRefNodes([nodeId]);
+                if (onAddToChat) {
+                  onAddToChat();
+                } else {
+                  addComposerRefNodes([nodeId]);
+                }
               }}
               className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control cursor-pointer"
             >
@@ -273,7 +279,7 @@ export function NodeContextMenuPortal({
               <span>加入 Agent 对话</span>
             </button>
           )}
-          {canSaveAsset && (
+          {hasContent && canSaveAsset && (
             <button
               type="button"
               onClick={onSaveAsset}

@@ -36,6 +36,7 @@ EventType = Literal[
     "memory.saved",
     "canvas.character_cards.updated",
     "canvas.comments.updated",
+    "canvas.settings.updated",
     "collab.presence",
     "collab.spotlight",
     "canvas.permission.updated",

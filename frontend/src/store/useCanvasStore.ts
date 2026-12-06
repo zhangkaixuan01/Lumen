@@ -50,6 +50,7 @@ import type {
   CharacterCardItem,
   GroupNodeData,
   LumenEdge,
+  LumenEdgeData,
   LumenGroupNode,
   LumenMediaNode,
   LumenNode,
@@ -58,6 +59,7 @@ import type {
   NodeStatus,
   NodeVersionItem,
   PinColor,
+  ProductionBibleData,
   SpaceType,
   TextCardColor,
   ThreadItem,
@@ -231,6 +233,9 @@ export function mapApiEdges(records?: ApiEdgeRecord[]): LumenEdge[] {
     sourceHandle: e.source_handle ?? undefined,
     targetHandle: e.target_handle ?? undefined,
     animated: false,
+    data: (e.edge_meta && typeof e.edge_meta === 'object'
+      ? { ...e.edge_meta }
+      : {}) as LumenEdgeData,
   }));
 }
 
@@ -286,6 +291,7 @@ interface CanvasStoreState {
     target: string;
     sourceHandle?: string | null;
     targetHandle?: string | null;
+    data?: LumenEdgeData;
   }[];
   clipboardPasteCount: number;
 
@@ -358,6 +364,7 @@ interface CanvasStoreState {
     scope?: 'canvas' | 'folder',
   ) => void;
   setServerComments: (items: CanvasCommentItem[]) => void;
+  setServerProductionBible: (bible: ProductionBibleData | null | undefined) => void;
 
   onNodesChange: (changes: NodeChange<LumenNode>[]) => void;
   onEdgesChange: (changes: EdgeChange<LumenEdge>[]) => void;
@@ -448,6 +455,7 @@ function normalizeCanvasSettings(raw?: Partial<CanvasSettingsData> | null): Canv
     ...(raw ?? {}),
     memories: Array.isArray(raw?.memories) ? raw.memories : [],
     comments: Array.isArray(raw?.comments) ? raw.comments : [],
+    production_bible: raw?.production_bible ?? undefined,
   };
 }
 
@@ -954,9 +962,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
               state.receptionOpen = true;
             }
             const baseSettings = normalizeCanvasSettings(detail.settings);
-            state.canvasSettings = Array.isArray(snapshot?.comments)
-              ? { ...baseSettings, comments: snapshot.comments }
-              : baseSettings;
+            state.canvasSettings = {
+              ...baseSettings,
+              ...(Array.isArray(snapshot?.comments) ? { comments: snapshot.comments } : {}),
+              ...(snapshot?.production_bible !== undefined
+                ? {
+                    production_bible:
+                      (snapshot.production_bible as ProductionBibleData | null) ?? undefined,
+                  }
+                : {}),
+            };
             state.nodes = matchedNodeExists
               ? mappedNodes.map((n) => ({ ...n, selected: n.id === targetNodeId }))
               : mappedNodes;
@@ -1674,6 +1689,26 @@ export const useCanvasStore = create<CanvasStoreState>()(
         });
       },
 
+      setServerProductionBible: (bible) => {
+        const cid = get().activeCanvasId;
+        const resolved = bible ?? undefined;
+        const nextSettings: CanvasSettingsData = {
+          ...get().canvasSettings,
+          production_bible: resolved,
+        };
+        if (cid) {
+          bumpCanvasSettingsSeq(cid, nextSettings);
+        }
+        runWithoutTemporalHistory(() => {
+          set((state) => {
+            state.canvasSettings = {
+              ...state.canvasSettings,
+              production_bible: resolved,
+            };
+          });
+        });
+      },
+
       // Fast-path: pass plain partial object to bypass Immer Proxy traversal on 60-120Hz drag frames
       onNodesChange: (changes) => {
         const curNodes = get().nodes;
@@ -2188,6 +2223,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         if (!get().canEditActiveCanvas) return null;
         const target = get().nodes.find((n) => n.id === nodeId);
         if (!target || target.type !== 'mediaNode') return null;
+        const verRec = versionItem as unknown as Record<string, unknown>;
         const newId = get().addNode(
           target.data.modality,
           { x: target.position.x + 300, y: target.position.y + 40 },
@@ -2204,9 +2240,18 @@ export const useCanvasStore = create<CanvasStoreState>()(
               model_id: versionItem.model_id,
               is_draft: versionItem.is_draft,
               resolution: versionItem.resolution,
+              ...(verRec.seed !== undefined ? { seed: verRec.seed as number } : {}),
+              ...(typeof verRec.vendor_task_id === 'string'
+                ? { vendor_task_id: verRec.vendor_task_id }
+                : {}),
+              ...(typeof verRec.last_frame_url === 'string'
+                ? { last_frame_url: verRec.last_frame_url }
+                : {}),
+              ...(typeof verRec.duration === 'number' ? { duration: verRec.duration } : {}),
+              ...(typeof verRec.transcript === 'string' ? { transcript: verRec.transcript } : {}),
               active_version: 1,
               versions: [{ ...versionItem, version: 1 }],
-            },
+            } as MediaNodeData['output'],
           },
         );
         if (newId) {
@@ -2224,6 +2269,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
           const versions = target.data.output?.versions ?? [];
           const picked = versions.find((v) => v.version === versionNumber);
           if (!picked) return;
+          const pickedRec = picked as unknown as Record<string, unknown>;
           target.data.prompt = picked.prompt || target.data.prompt;
           target.data.output = {
             ...target.data.output,
@@ -2233,10 +2279,15 @@ export const useCanvasStore = create<CanvasStoreState>()(
             mime_type: picked.mime_type,
             model_id: picked.model_id,
             is_draft: picked.is_draft,
-            resolution: picked.resolution,
+            resolution: pickedRec.resolution as string | undefined,
+            seed: pickedRec.seed as number | undefined,
+            vendor_task_id: pickedRec.vendor_task_id as string | undefined,
+            last_frame_url: pickedRec.last_frame_url as string | undefined,
+            duration: pickedRec.duration as number | undefined,
+            transcript: pickedRec.transcript as string | undefined,
             active_version: versionNumber,
             versions,
-          };
+          } as MediaNodeData['output'];
           didUpdate = true;
         });
         const committed = didUpdate ? get().nodes.find((n) => n.id === nodeId) : undefined;
@@ -2247,9 +2298,26 @@ export const useCanvasStore = create<CanvasStoreState>()(
           committed.type === 'mediaNode' &&
           committed.data.output
         ) {
-          updateCanvasNodeApi(canvasId, nodeId, {
-            output: committed.data.output as Record<string, unknown>,
-          }).catch(() => {});
+          const d = committed.data;
+          const payload = {
+            title: d.title,
+            execution_mode: d.executionMode,
+            config: {
+              prompt: d.prompt,
+              model: d.model,
+              params: d.params ?? {},
+              pin_color: d.pinColor ?? null,
+              pin_colors: d.pinColors ?? [],
+              card_color: d.cardColor ?? 'default',
+              locked: Boolean(d.locked),
+              agent_name: d.agentName,
+              agent_color: d.agentColor,
+            },
+            output: d.output as Record<string, unknown>,
+          };
+          void enqueueNodeMutation(nodeId, () =>
+            updateCanvasNodeApi(canvasId, nodeId, payload),
+          );
         }
       },
 
@@ -2351,10 +2419,12 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 if (existingIdx !== undefined) {
                   const prev = state.nodes[existingIdx];
                   if (prev.type === 'groupNode') {
-                    prev.position = {
-                      x: hasPosX ? Number(rn.position_x) : prev.position.x,
-                      y: hasPosY ? Number(rn.position_y) : prev.position.y,
-                    };
+                    if (!prev.dragging) {
+                      prev.position = {
+                        x: hasPosX ? Number(rn.position_x) : prev.position.x,
+                        y: hasPosY ? Number(rn.position_y) : prev.position.y,
+                      };
+                    }
                     prev.style = {
                       ...prev.style,
                       ...(hasWidth ? { width: Number(rn.width) } : {}),
@@ -2437,16 +2507,21 @@ export const useCanvasStore = create<CanvasStoreState>()(
               if (existingIdx !== undefined) {
                 const prev = state.nodes[existingIdx];
                 if (prev.type === 'mediaNode') {
-                  prev.position = {
-                    x: hasPosX ? Number(rn.position_x) : prev.position.x,
-                    y: hasPosY ? Number(rn.position_y) : prev.position.y,
-                  };
+                  if (!prev.dragging) {
+                    prev.position = {
+                      x: hasPosX ? Number(rn.position_x) : prev.position.x,
+                      y: hasPosY ? Number(rn.position_y) : prev.position.y,
+                    };
+                  }
                   if (hasStyleObj) {
                     prev.style = {
                       ...prev.style,
                       ...(rn.style as Record<string, unknown>),
                     };
                   }
+                  const isLocallyEditing =
+                    useRuntimeStore.getState().localEditingNodeId === id ||
+                    nodePatchQueue.has(id);
                   const nextData: MediaNodeData = {
                     ...prev.data,
                     ...(typeof rn.node_type === 'string'
@@ -2456,7 +2531,9 @@ export const useCanvasStore = create<CanvasStoreState>()(
                     ...(typeof rn.execution_mode === 'string'
                       ? { executionMode: rn.execution_mode as 'manual' | 'agent' }
                       : {}),
-                    ...('prompt' in cfg ? { prompt: String(cfg.prompt ?? '') } : {}),
+                    ...('prompt' in cfg && !isLocallyEditing
+                      ? { prompt: String(cfg.prompt ?? '') }
+                      : {}),
                     ...('model' in cfg ? { model: cfg.model as string | undefined } : {}),
                     ...('params' in cfg && cfg.params && typeof cfg.params === 'object'
                       ? { params: cfg.params as Record<string, unknown> }
@@ -2549,11 +2626,17 @@ export const useCanvasStore = create<CanvasStoreState>()(
               }
             }
 
-            const edgeSet = new Set(state.edges.map((e) => e.id));
+            const edgeById = new Map(state.edges.map((e, i) => [e.id, i]));
             for (const re of rawEdges) {
               if (!re || re.id == null) continue;
               const eid = String(re.id);
-              if (!edgeSet.has(eid)) {
+              const existingEdgeIdx = edgeById.get(eid);
+              const hasIncomingMeta =
+                'edge_meta' in re && re.edge_meta !== null && typeof re.edge_meta === 'object';
+              const incomingMeta = hasIncomingMeta
+                ? { ...(re.edge_meta as Record<string, unknown>) }
+                : undefined;
+              if (existingEdgeIdx === undefined) {
                 structuralChange = true;
                 state.edges.push({
                   id: eid,
@@ -2563,8 +2646,26 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   sourceHandle: (re.source_handle as string | null | undefined) ?? undefined,
                   targetHandle: (re.target_handle as string | null | undefined) ?? undefined,
                   animated: false,
+                  data: (incomingMeta ?? {}) as LumenEdgeData,
                 });
-                edgeSet.add(eid);
+                edgeById.set(eid, state.edges.length - 1);
+              } else {
+                const prevEdge = state.edges[existingEdgeIdx];
+                if ('source_handle' in re) {
+                  prevEdge.sourceHandle =
+                    (re.source_handle as string | null | undefined) ?? undefined;
+                }
+                if ('target_handle' in re) {
+                  prevEdge.targetHandle =
+                    (re.target_handle as string | null | undefined) ?? undefined;
+                }
+                if (incomingMeta !== undefined) {
+                  prevEdge.data = (
+                    Object.keys(incomingMeta).length === 0
+                      ? {}
+                      : { ...(prevEdge.data ?? {}), ...incomingMeta }
+                  ) as LumenEdgeData;
+                }
               }
             }
           });
@@ -3096,6 +3197,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             target: e.target,
             sourceHandle: e.sourceHandle ?? null,
             targetHandle: e.targetHandle ?? null,
+            ...(e.data ? { data: JSON.parse(JSON.stringify(e.data)) as LumenEdgeData } : {}),
           }));
 
         set((state) => {
@@ -3151,16 +3253,45 @@ export const useCanvasStore = create<CanvasStoreState>()(
           }
         }
 
+        const canvasId = get().activeCanvasId;
         for (const edge of clipboardEdges) {
           const newSource = idMap.get(edge.source);
           const newTarget = idMap.get(edge.target);
           if (newSource && newTarget) {
-            get().onConnect({
-              source: newSource,
-              target: newTarget,
-              sourceHandle: edge.sourceHandle ?? null,
-              targetHandle: edge.targetHandle ?? null,
+            const normSourceHandle = edge.sourceHandle ?? null;
+            const normTargetHandle = edge.targetHandle ?? null;
+            const clonedEdgeData = edge.data
+              ? (JSON.parse(JSON.stringify(edge.data)) as LumenEdgeData)
+              : ({} as LumenEdgeData);
+            const hasEdgeMeta = Boolean(edge.data && Object.keys(edge.data).length > 0);
+            const edgeId = makeId('edg');
+            set((state) => {
+              state.edges.push({
+                id: edgeId,
+                type: 'scissorEdge',
+                source: newSource,
+                target: newTarget,
+                sourceHandle: normSourceHandle ?? undefined,
+                targetHandle: normTargetHandle ?? undefined,
+                animated: false,
+                data: clonedEdgeData,
+              });
             });
+            if (canvasId) {
+              const edgePayload: Parameters<typeof createCanvasEdgeApi>[1] & {
+                edge_meta?: Record<string, unknown>;
+              } = {
+                id: edgeId,
+                source_node_id: newSource,
+                target_node_id: newTarget,
+                source_handle: normSourceHandle,
+                target_handle: normTargetHandle,
+                ...(hasEdgeMeta
+                  ? { edge_meta: clonedEdgeData as unknown as Record<string, unknown> }
+                  : {}),
+              };
+              createCanvasEdgeApi(canvasId, edgePayload).catch(() => {});
+            }
           }
         }
 

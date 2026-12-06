@@ -23,10 +23,15 @@ export interface NodeVersionItem {
   prompt: string;
   created_at: string;
   text?: string;
+  transcript?: string;
   url?: string;
   thumbnail_url?: string;
+  last_frame_url?: string | null;
+  duration?: number;
   mime_type?: string;
   model_id?: string;
+  seed?: number | null;
+  vendor_task_id?: string | null;
   is_draft?: boolean;
   resolution?: string;
 }
@@ -48,6 +53,7 @@ export interface MediaNodeData extends Record<string, unknown> {
   agentColor?: string;
   output?: {
     text?: string;
+    transcript?: string;
     reasoning?: string;
     url?: string;
     thumbnail_url?: string;
@@ -56,6 +62,8 @@ export interface MediaNodeData extends Record<string, unknown> {
     duration?: number;
     mime_type?: string;
     model_id?: string;
+    seed?: number | null;
+    vendor_task_id?: string | null;
     ratio?: string;
     is_draft?: boolean;
     resolution?: string;
@@ -71,10 +79,21 @@ export interface GroupNodeData extends Record<string, unknown> {
   memberNodeIds?: string[];
 }
 
+export type EdgeSlotType =
+  | 'first_frame'
+  | 'last_frame'
+  | 'reference'
+  | 'audio_drive'
+  | 'video_ref';
+
+export interface LumenEdgeData extends Record<string, unknown> {
+  slot?: EdgeSlotType | string;
+}
+
 export type LumenMediaNode = Node<MediaNodeData, 'mediaNode'>;
 export type LumenGroupNode = Node<GroupNodeData, 'groupNode'>;
 export type LumenNode = LumenMediaNode | LumenGroupNode;
-export type LumenEdge = Edge;
+export type LumenEdge = Edge<LumenEdgeData>;
 
 export interface ThreadItem {
   id: string;
@@ -161,9 +180,16 @@ export interface WorkflowTemplateItem {
   cover_url?: string | null;
   graph_data: {
     nodes: WorkflowTemplateNodeSpec[];
-    edges: { source: string; target: string }[];
+    edges: {
+      source: string;
+      target: string;
+      source_handle?: string | null;
+      target_handle?: string | null;
+      edge_meta?: Record<string, unknown>;
+    }[];
     group_color?: string;
     group_title?: string;
+    character_cards?: CharacterCardItem[];
   };
   created_at: string;
 }
@@ -186,6 +212,7 @@ export interface CharacterCardItem {
   role_tag?: string;
   description: string;
   reference_image_urls: string[];
+  source_node_ids?: string[];
   avatar_url?: string | null;
   voice_id?: string | null;
   negative_prompt?: string;
@@ -227,9 +254,18 @@ export interface CanvasCommentItem {
   replies?: CommentReplyItem[];
 }
 
+export interface ProductionBibleData {
+  default_ratio?: string;
+  visual_style?: string;
+  negative_constraints?: string;
+  audio_pacing?: string;
+  updated_at?: string;
+}
+
 export interface CanvasSettingsData {
   memories?: CanvasMemoryItem[];
   comments?: CanvasCommentItem[];
+  production_bible?: ProductionBibleData | null;
   shared_public?: boolean;
   agent_appearance?: 'character' | 'dot';
   agent_sound?: boolean;
@@ -460,6 +496,12 @@ export interface MessageAttachmentItem {
   node_id?: string;
 }
 
+export interface EntityLinkItem {
+  title: string;
+  node_id: string;
+  occ?: number;
+}
+
 export interface ReceptionMessage {
   id: string;
   role: 'user' | 'assistant' | 'system_stopped' | 'system_compacted';
@@ -468,6 +510,10 @@ export interface ReceptionMessage {
   streaming?: boolean;
   isError?: boolean;
   selectedNodeIds?: string[];
+  characterIds?: string[];
+  pointAnchor?: { x: number; y: number } | null;
+  rawAnnotations?: Record<string, unknown>[];
+  entityLinks?: EntityLinkItem[];
   attachments?: MessageAttachmentItem[];
   annotationCount?: number;
   thinkingSeconds?: number | null;
@@ -497,6 +543,10 @@ export interface TaskBoardItem {
   targetNodeId?: string;
   status: 'pending' | 'ready' | 'running' | 'completed' | 'failed' | 'cancelled';
   progress: number;
+  awaitingApproval?: boolean;
+  estimatedCny?: number;
+  modality?: NodeModality | string;
+  dependsOn?: string[];
 }
 
 export interface FloatingAgentReplyState {
@@ -544,6 +594,7 @@ export type EventType =
   | 'canvas.access.revoked'
   | 'canvas.character_cards.updated'
   | 'canvas.comments.updated'
+  | 'canvas.settings.updated'
   | 'notification.created';
 
 export type CanvasEventType = EventType;

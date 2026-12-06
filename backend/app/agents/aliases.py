@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from app.models.canvas import CanvasNode
@@ -44,11 +44,14 @@ class AliasRegistry:
         nodes: Iterable[CanvasNode] = (),
         *,
         saved_refs: dict[str, str] | None = None,
+        preferred_ids: Sequence[str] | None = None,
     ) -> None:
         self.id_to_alias: dict[str, str] = {}
         self.alias_to_id: dict[str, str] = {}
         self.id_to_title: dict[str, str] = {}
         self.ref_to_id: dict[str, str] = {}
+        self.node_order: list[str] = []
+        self.preferred_ids: list[str] = [str(x) for x in (preferred_ids or ()) if x]
         for nd in nodes:
             self.register_node(nd)
         if saved_refs:
@@ -71,6 +74,7 @@ class AliasRegistry:
             dict(snap[2]),
             dict(snap[3]),
         )
+        self.node_order = list(self.id_to_title.keys())
 
     def export_refs(self) -> dict[str, str]:
         return {k: v for k, v in self.ref_to_id.items() if v in self.id_to_alias}
@@ -95,6 +99,8 @@ class AliasRegistry:
                 alias = compute_node_alias(node.id, is_group=grp, width=width)
             self.id_to_alias[node.id] = alias
             self.alias_to_id[alias] = node.id
+        if node.id not in self.node_order:
+            self.node_order.append(node.id)
         self.id_to_title[node.id] = (
             node.title or ("新建组" if is_group_node(node) else node.node_type)
         ).strip()
@@ -109,7 +115,11 @@ class AliasRegistry:
     def alias_of(self, node_id: str) -> str:
         return self.id_to_alias.get(node_id, node_id)
 
-    def resolve(self, token: str | None) -> str | None:
+    def resolve(
+        self,
+        token: str | None,
+        preferred_ids: Sequence[str] | None = None,
+    ) -> str | None:
         if not token:
             return None
         clean = token.strip().lstrip("@").strip("[]")
@@ -124,6 +134,15 @@ class AliasRegistry:
         matches = [nid for nid, title in self.id_to_title.items() if title == clean]
         if len(matches) == 1:
             return matches[0]
+        if len(matches) > 1:
+            match_set = set(matches)
+            eff_pref = preferred_ids if preferred_ids is not None else self.preferred_ids
+            for pid in eff_pref:
+                pid_s = str(pid or "").strip()
+                if pid_s in match_set:
+                    return pid_s
+            ordered_matches = [nid for nid in self.node_order if nid in match_set]
+            return ordered_matches[-1] if ordered_matches else matches[-1]
         return None
 
 
@@ -132,45 +151,76 @@ _RAW_NOD_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])((?:nod|edg)_[A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-])"
 )
 _BRACKETED_EDG_RE = re.compile(r"\[edg_[A-Za-z0-9_-]{4,64}\]")
+_COMBINED_ENTITY_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/-])(?:"
+    r"(?P<raw_id>(?:nod|edg)_[A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-])"
+    r"|(?P<alias>[ng][0-9][0-9a-z]{3,7})(?![A-Za-z0-9_])"
+    r")"
+)
+
+
+def sanitize_reply_aliases_with_links(
+    text: str, registry: AliasRegistry
+) -> tuple[str, list[dict[str, Any]]]:
+    """Sanitize internal aliases / raw IDs into `[Title]` and emit ordered `entity_links`."""
+    if not text:
+        return text, []
+
+    src = _BRACKETED_EDG_RE.sub("", text)
+    entity_links: list[dict[str, Any]] = []
+    out_parts: list[str] = []
+    last_end = 0
+
+    for match in _COMBINED_ENTITY_TOKEN_RE.finditer(src):
+        s, e = match.start(), match.end()
+        if s < last_end:
+            continue
+        raw_id = match.group("raw_id")
+        alias_tok = match.group("alias")
+
+        if raw_id is not None:
+            if raw_id.startswith("edg_"):
+                out_parts.append(src[last_end:s])
+                last_end = e
+                continue
+            nid = raw_id
+            title = registry.id_to_title.get(nid)
+            if not title:
+                out_parts.append(src[last_end:s])
+                last_end = e
+                continue
+        else:
+            tok = alias_tok or ""
+            nid = registry.alias_to_id.get(tok) or ""
+            title = registry.id_to_title.get(nid) if nid else None
+            if not nid or not title:
+                out_parts.append(src[last_end:e])
+                last_end = e
+                continue
+
+        wrap_s, wrap_e = s, e
+        while (
+            wrap_s > last_end
+            and src[wrap_s - 1] == "["
+            and wrap_e < len(src)
+            and src[wrap_e] == "]"
+        ):
+            wrap_s -= 1
+            wrap_e += 1
+
+        out_parts.append(src[last_end:wrap_s])
+        prefix_now = "".join(out_parts)
+        bracketed_title = f"[{title}]"
+        occ_idx = prefix_now.count(bracketed_title)
+        entity_links.append({"title": title, "node_id": nid, "occ": occ_idx})
+        out_parts.append(bracketed_title)
+        last_end = wrap_e
+
+    out_parts.append(src[last_end:])
+    cleaned = "".join(out_parts)
+    return cleaned, entity_links
 
 
 def sanitize_reply_aliases(text: str, registry: AliasRegistry) -> str:
     """Ensure internal aliases (`n1a2`/`g3f1`) or raw `nod_...`/`edg_...` IDs never leak into user replies."""
-    if not text:
-        return text
-
-    replaced_titles: set[str] = set()
-
-    def _is_wrapped_in_brackets(match: re.Match[str]) -> bool:
-        s, e, src = match.start(), match.end(), match.string
-        return s > 0 and e < len(src) and src[s - 1] == "[" and src[e] == "]"
-
-    def _replace_alias(match: re.Match[str]) -> str:
-        tok = match.group(1)
-        nid = registry.alias_to_id.get(tok)
-        if not nid:
-            return tok
-        title = registry.id_to_title.get(nid)
-        if not title:
-            return tok
-        replaced_titles.add(title)
-        return title if _is_wrapped_in_brackets(match) else f"[{title}]"
-
-    def _replace_id(match: re.Match[str]) -> str:
-        nid = match.group(1)
-        if nid.startswith("edg_"):
-            return ""
-        title = registry.id_to_title.get(nid)
-        if not title:
-            return ""
-        replaced_titles.add(title)
-        return title if _is_wrapped_in_brackets(match) else f"[{title}]"
-
-    cleaned = _BRACKETED_EDG_RE.sub("", text)
-    cleaned = _RAW_ALIAS_RE.sub(_replace_alias, cleaned)
-    cleaned = _RAW_NOD_ID_RE.sub(_replace_id, cleaned)
-    for t in replaced_titles:
-        double_tok = f"[[{t}]]"
-        while double_tok in cleaned:
-            cleaned = cleaned.replace(double_tok, f"[{t}]")
-    return cleaned
+    return sanitize_reply_aliases_with_links(text, registry)[0]

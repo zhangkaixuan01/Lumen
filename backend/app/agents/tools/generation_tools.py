@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 from typing import Any
 
+from PIL import Image, ImageChops, ImageDraw
 from pydantic_ai import RunContext, ToolReturn
 from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
@@ -17,7 +20,7 @@ from app.agents.canvas_ops import (
     serialize_node_for_sse,
 )
 from app.agents.deps import AgentDeps
-from app.agents.perception import perceive_media_nodes_for_agent
+from app.agents.perception import load_node_media, perceive_media_nodes_for_agent
 from app.agents.prompt import MAX_NODE_AUTO_RETRIES
 from app.agents.tools.common import (
     _check_loop_breaker,
@@ -35,6 +38,11 @@ from app.core.user_credentials import assert_registry_can_generate
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import TaskItem
+
+MAX_GENERATE_BATCH_ITEMS = 24
+MAX_NODE_AESTHETIC_REROLLS = 2
+SMART_BATCH_COST_THRESHOLD_CNY = 3.00
+SMART_CUMULATIVE_FREE_CNY = 5.00
 
 
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
@@ -64,28 +72,139 @@ def _compute_bbox_pct_from_annotation(ann: dict[str, Any]) -> dict[str, int] | N
     return None
 
 
-def _maybe_inherit_spatial_annotation_mask(
+def _decode_mask_to_l_sync(mask_bytes: bytes) -> Image.Image | None:
+    try:
+        with Image.open(io.BytesIO(mask_bytes)) as im:
+            if im.mode == "RGBA":
+                _, _, _, a_ch = im.split()
+                return ImageChops.multiply(im.convert("L"), a_ch)
+            return im.convert("L").copy()
+    except Exception:
+        return None
+
+
+def _union_masks_to_png_sync(
+    mask_bytes_list: list[bytes],
+    extra_bboxes: list[dict[str, int]],
+) -> bytes | None:
+    acc: Image.Image | None = None
+    for mb in mask_bytes_list:
+        m_l = _decode_mask_to_l_sync(mb)
+        if m_l is None:
+            continue
+        if acc is None:
+            acc = m_l
+        else:
+            if m_l.size != acc.size:
+                m_l = m_l.resize(acc.size, Image.Resampling.BILINEAR)
+            acc = ImageChops.lighter(acc, m_l)
+    if extra_bboxes:
+        mw, mh = acc.size if acc is not None else (1024, 1024)
+        rect_mask = Image.new("L", (mw, mh), 0)
+        draw = ImageDraw.Draw(rect_mask)
+        for bb in extra_bboxes:
+            px0 = max(0, min(mw - 1, round(mw * (bb["x0"] / 100.0))))
+            py0 = max(0, min(mh - 1, round(mh * (bb["y0"] / 100.0))))
+            px1 = max(px0 + 1, min(mw, round(mw * (bb["x1"] / 100.0))))
+            py1 = max(py0 + 1, min(mh, round(mh * (bb["y1"] / 100.0))))
+            draw.rectangle([px0, py0, px1 - 1, py1 - 1], fill=255)
+        acc = rect_mask if acc is None else ImageChops.lighter(acc, rect_mask)
+    if acc is None:
+        return None
+    buf = io.BytesIO()
+    acc.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+async def _load_mask_bytes(
+    mask_url: str,
+    *,
+    nd: CanvasNode,
+    deps: AgentDeps,
+) -> bytes | None:
+    s = (mask_url or "").strip()
+    if not s:
+        return None
+    if s.startswith("data:"):
+        _, _, b64_payload = s.partition(",")
+        if not b64_payload:
+            return None
+        try:
+            return base64.b64decode(b64_payload)
+        except Exception:
+            return None
+    try:
+        media = await load_node_media(
+            nd,
+            deps.storage,
+            target_url=s,
+            db=deps.db,
+            requester_user_id=deps.requester_user_id,
+        )
+        if media and media.data:
+            return media.data
+    except Exception:
+        return None
+    return None
+
+
+async def _maybe_inherit_spatial_annotation_mask(
     *,
     nd: CanvasNode,
     raw_item: dict[str, Any],
     merged_params: dict[str, Any],
     deps: AgentDeps,
     upstream_by_target: dict[str, set[str]],
-) -> None:
-    """Auto-inject `mask_url` + `mask_bbox_pct` onto an `image` node from Circle-to-Agent `spatial_annotations`."""
-    if nd.node_type != "image" or not deps.spatial_annotations:
-        return
-    if merged_params.get("mask_url") or merged_params.get("mask_bbox_pct"):
-        return
+) -> dict[str, Any] | None:
+    """Collect & union Circle-to-Agent masks into an ephemeral payload (NEVER polluting `nd.config.params`)."""
+    raw_p = raw_item.get("params") if isinstance(raw_item.get("params"), dict) else {}
+    explicit_mask_u = str(raw_p.get("mask_url") or "").strip()
+    explicit_bbox = raw_p.get("mask_bbox_pct") if isinstance(raw_p.get("mask_bbox_pct"), dict) else None
+    # Strip any legacy/transient `mask_url` & `mask_bbox_pct` from `merged_params` so `nd.config.params` stays clean!
+    merged_params.pop("mask_url", None)
+    merged_params.pop("mask_bbox_pct", None)
+
+    if nd.node_type != "image":
+        return None
+
+    if explicit_mask_u or explicit_bbox is not None:
+        ep_explicit: dict[str, Any] = {}
+        if explicit_mask_u:
+            ep_explicit["mask_url"] = explicit_mask_u
+        if explicit_bbox is not None:
+            ep_explicit["mask_bbox_pct"] = explicit_bbox
+        own_u = str((nd.output or {}).get("url") or "").strip()
+        if own_u:
+            ep_explicit["source_image_url"] = own_u
+        return ep_explicit
+
+    if not deps.spatial_annotations:
+        return None
 
     candidate_ids: set[str] = {nd.id, *upstream_by_target.get(nd.id, set())}
+    nd_cfg = dict(nd.config or {})
+    for clone_key in ("cloned_from_node_id", "source_node_id"):
+        raw_clone_id = str(nd_cfg.get(clone_key) or "").strip()
+        if raw_clone_id:
+            resolved_clone = deps.aliases.resolve(raw_clone_id) or raw_clone_id
+            candidate_ids.add(resolved_clone)
+            candidate_ids.update(upstream_by_target.get(resolved_clone, set()))
     for dep_tok in _as_str_list(raw_item.get("depends_on")):
         dep_nid = deps.aliases.resolve(dep_tok)
         if dep_nid:
             candidate_ids.add(dep_nid)
 
-    for ann in reversed(deps.spatial_annotations):
-        if not isinstance(ann, dict) or not isinstance(ann.get("region_norm"), dict):
+    matched_anns: list[dict[str, Any]] = []
+    matched_source_nids: list[str] = []
+    for ann in deps.spatial_annotations:
+        if not isinstance(ann, dict):
+            continue
+        has_region = (
+            isinstance(ann.get("region_norm"), dict)
+            or bool(str(ann.get("mask_url") or "").strip())
+            or isinstance(ann.get("mask_bbox_pct"), dict)
+        )
+        if not has_region:
             continue
         ann_targets: set[str] = set()
         for single_key in ("target_node_id", "node_id"):
@@ -96,16 +215,96 @@ def _maybe_inherit_spatial_annotation_mask(
             s_tid = str(multi_tid or "").strip()
             if s_tid:
                 ann_targets.add(deps.aliases.resolve(s_tid) or s_tid)
-        if not (ann_targets & candidate_ids):
+        hit_ids = ann_targets & candidate_ids
+        if not hit_ids:
             continue
+        matched_anns.append(ann)
+        for hid in hit_ids:
+            if hid not in matched_source_nids:
+                matched_source_nids.append(hid)
 
-        mask_u = str(ann.get("mask_url") or "").strip()
-        if mask_u:
-            merged_params["mask_url"] = mask_u
-        bbox_pct = _compute_bbox_pct_from_annotation(ann)
-        if bbox_pct is not None:
-            merged_params["mask_bbox_pct"] = bbox_pct
-        return
+    if not matched_anns:
+        return None
+
+    bboxes: list[dict[str, int]] = []
+    mask_urls: list[str] = []
+    unmasked_bboxes: list[dict[str, int]] = []
+    for ann in matched_anns:
+        bb = _compute_bbox_pct_from_annotation(ann)
+        if bb is not None:
+            bboxes.append(bb)
+        mu = str(ann.get("mask_url") or "").strip()
+        if mu:
+            if mu not in mask_urls:
+                mask_urls.append(mu)
+        elif bb is not None:
+            unmasked_bboxes.append(bb)
+
+    union_bbox: dict[str, int] | None = None
+    if bboxes:
+        union_bbox = {
+            "x0": min(b["x0"] for b in bboxes),
+            "y0": min(b["y0"] for b in bboxes),
+            "x1": max(b["x1"] for b in bboxes),
+            "y1": max(b["y1"] for b in bboxes),
+        }
+
+    final_mask_url: str | None = None
+    if len(mask_urls) == 1 and not unmasked_bboxes:
+        final_mask_url = mask_urls[0]
+    elif len(mask_urls) >= 2 or (mask_urls and unmasked_bboxes):
+        loaded_masks: list[bytes] = []
+        for mu in mask_urls:
+            mb = await _load_mask_bytes(mu, nd=nd, deps=deps)
+            if mb:
+                loaded_masks.append(mb)
+        if len(loaded_masks) >= 2 or (loaded_masks and unmasked_bboxes):
+            unioned_png = await asyncio.to_thread(
+                _union_masks_to_png_sync, loaded_masks, unmasked_bboxes
+            )
+            if unioned_png:
+                try:
+                    key = deps.storage.build_object_key(
+                        category=f"canvas/{deps.canvas_id}/masks",
+                        filename=f"union_mask_{nd.id}.png",
+                        content_type="image/png",
+                    )
+                    stored_m = await deps.storage.put_bytes(
+                        unioned_png, object_key=key, content_type="image/png"
+                    )
+                    final_mask_url = stored_m.public_url
+                except Exception:
+                    final_mask_url = (
+                        "data:image/png;base64,"
+                        + base64.b64encode(unioned_png).decode("ascii")
+                    )
+        if not final_mask_url and mask_urls:
+            final_mask_url = mask_urls[-1]
+
+    source_image_url = str((nd.output or {}).get("url") or "").strip()
+    if not source_image_url:
+        for cand_nid in matched_source_nids:
+            if cand_nid == nd.id:
+                continue
+            src_nd = await deps.db.get(CanvasNode, cand_nid)
+            if (
+                src_nd is not None
+                and src_nd.canvas_id == deps.canvas_id
+                and src_nd.node_type == "image"
+                and (src_nd.output or {}).get("url")
+            ):
+                source_image_url = str(src_nd.output["url"]).strip()
+                if source_image_url:
+                    break
+
+    ephemeral: dict[str, Any] = {}
+    if final_mask_url:
+        ephemeral["mask_url"] = final_mask_url
+    if union_bbox is not None:
+        ephemeral["mask_bbox_pct"] = union_bbox
+    if source_image_url:
+        ephemeral["source_image_url"] = source_image_url
+    return ephemeral or None
 
 
 async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> str:
@@ -127,6 +326,8 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
     async with deps.op_lock:
         if tc_id and tc_id in deps.executed_tool_calls:
             return f"TOOL_ALREADY_EXECUTED: {deps.executed_tool_calls[tc_id]}（幂等重放，请勿重复调用）"
+        if getattr(deps, "pending_spec_confirmation", False):
+            return "已向用户发出创作规格确认卡（ask_specs），请先结束本回合等待用户确认规格后再启动生成。"
         breaker = _check_loop_breaker(deps, "generate", items)
         if breaker:
             return breaker
@@ -135,8 +336,28 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
         resolved_items: list[tuple[dict[str, Any], CanvasNode]] = []
         seen_target_ids: set[str] = set()
         errors: list[str] = []
+        pending_reroll_increments: dict[str, int] = {}
 
-        for raw in (items or [])[:12]:
+        all_input_items = list(items or [])
+        overflow_items = all_input_items[MAX_GENERATE_BATCH_ITEMS:]
+        overflow_notice = ""
+        if overflow_items:
+            total_in = len(all_input_items)
+            ovf_preview = "、".join(
+                f"#{idx}({str(it.get('target') or '?').strip()})"
+                if isinstance(it, dict)
+                else f"#{idx}"
+                for idx, it in enumerate(overflow_items[:12], start=MAX_GENERATE_BATCH_ITEMS + 1)
+            )
+            if len(overflow_items) > 12:
+                ovf_preview += f" 等共 {len(overflow_items)} 项"
+            overflow_notice = (
+                f"\n⚠️ 超出单批生成上限（{MAX_GENERATE_BATCH_ITEMS}项）："
+                f"第 {MAX_GENERATE_BATCH_ITEMS + 1}~{total_in} 项（{ovf_preview}）尚未派发，"
+                "请在本批后继续调用 generate 补齐。"
+            )
+
+        for raw in all_input_items[:MAX_GENERATE_BATCH_ITEMS]:
             if not isinstance(raw, dict):
                 continue
             tok = str(raw.get("target") or "").strip()
@@ -171,11 +392,26 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                     "达到单节点自动重试上限，禁止重复重试"
                 )
                 continue
+            nd_out = dict(nd.output or {})
+            has_done_output = bool(
+                nd.status == "done"
+                and (nd_out.get("url") or str(nd_out.get("text") or "").strip())
+            )
+            if has_done_output:
+                next_reroll = deps.node_aesthetic_reroll_counts.get(nd.id, 0) + 1
+                if next_reroll > MAX_NODE_AESTHETIC_REROLLS:
+                    errors.append(
+                        f"节点「{nd.title}」已达单轮自发审美重抽上限（{MAX_NODE_AESTHETIC_REROLLS}次），"
+                        "禁止继续自动重跑；请调用 ui_action(kind='compare_candidates') "
+                        "展示现有版本供用户比稿或先向用户请示"
+                    )
+                    continue
+                pending_reroll_increments[nd.id] = next_reroll
             seen_target_ids.add(nd.id)
             resolved_items.append((raw, nd))
 
         if not resolved_items:
-            return "无法派发生成：" + "；".join(errors or ["参数列表为空"])
+            return "无法派发生成：" + "；".join(errors or ["参数列表为空"]) + overflow_notice
 
         upstream_by_target: dict[str, set[str]] = {}
         if deps.spatial_annotations:
@@ -197,11 +433,14 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                     cfg["prompt"] = str(raw["prompt"])
                 if raw.get("model"):
                     cfg["model"] = str(raw["model"])
+                clean_cfg_p = dict(cfg.get("params") or {})
+                clean_cfg_p.pop("mask_url", None)
+                clean_cfg_p.pop("mask_bbox_pct", None)
                 merged_manual_p = {
-                    **dict(cfg.get("params") or {}),
+                    **clean_cfg_p,
                     **(dict(raw["params"]) if isinstance(raw.get("params"), dict) else {}),
                 }
-                _maybe_inherit_spatial_annotation_mask(
+                await _maybe_inherit_spatial_annotation_mask(
                     nd=nd,
                     raw_item=raw,
                     merged_params=merged_manual_p,
@@ -240,6 +479,7 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
             manual_out = (
                 f"当前为「手动」模式：已为 {len(updated_nodes)} 个节点写入提示词与参数，"
                 "请提示用户点击节点上的「生成」按钮开始。"
+                + overflow_notice
             )
             if tc_id:
                 deps.executed_tool_calls[tc_id] = manual_out
@@ -341,14 +581,18 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
         batch_est = 0.0
         per_item_est: list[float] = []
         merged_params_list: list[dict[str, Any]] = []
+        ephemeral_inpaint_list: list[dict[str, Any] | None] = []
         for raw, nd in resolved_items:
             cfg = dict(nd.config or {})
+            clean_cfg_p = dict(cfg.get("params") or {})
+            clean_cfg_p.pop("mask_url", None)
+            clean_cfg_p.pop("mask_bbox_pct", None)
             raw_p = raw.get("params")
             merged_p = {
-                **dict(cfg.get("params") or {}),
+                **clean_cfg_p,
                 **(dict(raw_p) if isinstance(raw_p, dict) else {}),
             }
-            _maybe_inherit_spatial_annotation_mask(
+            ep_inpaint = await _maybe_inherit_spatial_annotation_mask(
                 nd=nd,
                 raw_item=raw,
                 merged_params=merged_p,
@@ -356,6 +600,7 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 upstream_by_target=upstream_by_target,
             )
             merged_params_list.append(merged_p)
+            ephemeral_inpaint_list.append(ep_inpaint)
             model_cand = str(raw.get("model") or cfg.get("model") or "") or None
             est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, merged_p)
             if unpriced:
@@ -370,7 +615,12 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 f"单次上限 ¥{deps.cost.budget_cny:.2f}）。请告知用户可调高预算上限或缩减生成数量。"
             )
 
-        needs_approval = deps.generation_mode == "smart" and deps.dispatched_generation_batches >= 1
+        video_item_count = sum(1 for _, nd in resolved_items if nd.node_type == "video")
+        needs_approval = deps.generation_mode == "smart" and (
+            batch_est >= SMART_BATCH_COST_THRESHOLD_CNY
+            or video_item_count >= 2
+            or (deps.unapproved_spent_cny + batch_est) > SMART_CUMULATIVE_FREE_CNY
+        )
 
         node_to_task: dict[str, TaskItem] = {}
         created_tasks: list[TaskItem] = []
@@ -390,8 +640,12 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 (e.source_node_id, e.target_node_id) for e in existing_edges_all
             }
 
-            for (raw, nd), est, params_val in zip(
-                resolved_items, per_item_est, merged_params_list, strict=False
+            for (raw, nd), est, params_val, ep_inpaint in zip(
+                resolved_items,
+                per_item_est,
+                merged_params_list,
+                ephemeral_inpaint_list,
+                strict=False,
             ):
                 cfg = dict(nd.config or {})
                 raw_prompt = str(raw.get("prompt") or "").strip()
@@ -431,6 +685,20 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                     or (nd.output or {}).get("url")
                     or str((nd.output or {}).get("text") or "").strip()
                 )
+                task_payload: dict[str, Any] = {
+                    "agent_name": badge["name"],
+                    "agent_color": badge["color"],
+                    "agent_role": badge["role_label"],
+                    "modality": nd.node_type,
+                    "model_spec": model_val,
+                    "params": params_val,
+                    "estimated_cny": est,
+                    "requester_user_id": deps.requester_user_id,
+                    "allow_sandbox": deps.allow_sandbox,
+                    "awaiting_approval": needs_approval,
+                }
+                if ep_inpaint:
+                    task_payload["ephemeral_inpaint"] = ep_inpaint
                 task = TaskItem(
                     id=generate_id("tsk"),
                     run_id=deps.run_id,
@@ -442,17 +710,7 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                     depends_on=[],
                     status="pending",
                     progress=0,
-                    result_payload={
-                        "agent_name": badge["name"],
-                        "agent_color": badge["color"],
-                        "agent_role": badge["role_label"],
-                        "model_spec": model_val,
-                        "params": params_val,
-                        "estimated_cny": est,
-                        "requester_user_id": deps.requester_user_id,
-                        "allow_sandbox": deps.allow_sandbox,
-                        "awaiting_approval": needs_approval,
-                    },
+                    result_payload=task_payload,
                 )
                 db.add(task)
                 await db.flush()
@@ -546,7 +804,13 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 for rt in root_tasks:
                     rt.status = "ready"
                 deps.cost.reserved_cny = round(deps.cost.reserved_cny + batch_est, 6)
+                if deps.generation_mode == "smart":
+                    deps.unapproved_spent_cny = round(
+                        deps.unapproved_spent_cny + batch_est, 6
+                    )
 
+            for r_nid, r_cnt in pending_reroll_increments.items():
+                deps.node_aesthetic_reroll_counts[r_nid] = r_cnt
             deps.dispatched_generation_batches += 1
             await db.commit()
         except Exception as exc:
@@ -564,6 +828,7 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
         smart_out = (
             f"智能模式已挂起等待用户审批这 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）。"
             "用户确认后系统会以节点当前提示词自动派发。"
+            + overflow_notice
         )
         task_summary = "、".join(
             f"{deps.aliases.alias_of(t.target_node_id or '')}「{t.title}」(task_id={t.id})"
@@ -574,6 +839,7 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
             f"已异步派发 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）：{task_summary}{err_note}。"
             "如无需等待审片或下游推进，可直接回复用户结束；"
             "如需等出图/出视频完成后看片再决定下一步，请调用 await_generations()。"
+            + overflow_notice
         )
         if needs_approval:
             deps.waiting_approval_task_ids.extend([t.id for t in created_tasks])
@@ -630,7 +896,16 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                             "agent_color": (t.result_payload or {}).get("agent_color", "#EF4444"),
                             "agent_role": (t.result_payload or {}).get("agent_role", ""),
                             "target_node_id": t.target_node_id,
-                            "depends_on": t.depends_on,
+                            "depends_on": list(t.depends_on or []),
+                            "estimated_cny": float(
+                                (t.result_payload or {}).get("estimated_cny") or 0.0
+                            ),
+                            "modality": (t.result_payload or {}).get("modality")
+                            or (t.assigned_agent or "").removesuffix("_agent")
+                            or None,
+                            "awaiting_approval": bool(
+                                (t.result_payload or {}).get("awaiting_approval")
+                            ),
                             "status": t.status,
                             "progress": t.progress,
                         }
@@ -678,6 +953,10 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 for nd in updated_nodes_sse:
                     nd.status = "failed"
                 deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - batch_est), 6)
+                if deps.generation_mode == "smart":
+                    deps.unapproved_spent_cny = round(
+                        max(0.0, deps.unapproved_spent_cny - batch_est), 6
+                    )
                 created_set = {t.id for t in created_tasks}
                 deps.active_generation_task_ids = [
                     tid for tid in deps.active_generation_task_ids if tid not in created_set
@@ -750,7 +1029,19 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                 )
                 if r.status == "completed" and nd is not None:
                     done_nodes.append(nd)
-                    lines.append(f"- [已完成 v{nd.version}] {al}「{nd.title}」({nd.node_type})")
+                    nd_out = dict(nd.output or {})
+                    extra_bits: list[str] = [nd.node_type]
+                    if nd.node_type == "audio" and nd_out.get("duration") is not None:
+                        extra_bits.append(f"实测时长 {float(nd_out['duration']):.2f}s")
+                        sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
+                        if sub_nid:
+                            sub_nd = await deps.db.get(CanvasNode, sub_nid)
+                            if sub_nd is not None:
+                                sub_al = deps.aliases.alias_of(sub_nd.id)
+                                extra_bits.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
+                    lines.append(
+                        f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(extra_bits)})"
+                    )
                 else:
                     err_suffix = f": {r.error_message}" if r.error_message else ""
                     lines.append(f"- [{r.status}] {al}「{r.title}」{err_suffix}")

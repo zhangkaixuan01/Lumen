@@ -1,7 +1,97 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, CheckCircle2, SlidersHorizontal } from 'lucide-react';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { AgentClientAction, CreativeSpecQuestion } from '@/types/canvas';
+import type {
+  AgentClientAction,
+  CreativeSpecQuestion,
+  ProductionBibleData,
+} from '@/types/canvas';
+
+const SUPPORTED_BIBLE_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'] as const;
+
+function stripRecommendedSuffix(label: string): string {
+  return label
+    .replace(/\s*(?:\(推荐\)|（推荐）|\(recommended\))\s*/gi, '')
+    .trim();
+}
+
+function matchSupportedRatio(text: string): string | undefined {
+  for (const ratio of SUPPORTED_BIBLE_RATIOS) {
+    const escaped = ratio.replace(':', '\\:');
+    const re = new RegExp(`(?:^|[^0-9])${escaped}(?:$|[^0-9])`);
+    if (re.test(text)) return ratio;
+  }
+  return undefined;
+}
+
+function extractProductionBibleFromSpecs(
+  questions: CreativeSpecQuestion[],
+  selectedByQ: Record<string, string[]>,
+  cleanNote: string,
+): Partial<ProductionBibleData> {
+  const styleParts: string[] = [];
+  const negativeParts: string[] = [];
+  const audioParts: string[] = [];
+  let matchedRatio: string | undefined;
+
+  for (const q of questions) {
+    const rawChosen = selectedByQ[q.id] ?? [];
+    if (rawChosen.length === 0) continue;
+    const cleanedChosen = rawChosen.map(stripRecommendedSuffix).filter(Boolean);
+    if (cleanedChosen.length === 0) continue;
+
+    const metaText = `${q.id} ${q.header} ${q.question ?? ''}`;
+    const combinedVal = cleanedChosen.join('、');
+
+    const isRatioQ = /画幅|比例|尺寸|竖屏|横屏|方图|ratio|aspect|format/i.test(metaText);
+    const ratioInVal = matchSupportedRatio(combinedVal);
+    if (ratioInVal && (!matchedRatio || isRatioQ)) {
+      matchedRatio = ratioInVal;
+    }
+
+    if (/禁令|禁忌|避免|排除|不要|负向|严禁|禁止|negative|avoid|forbid|exclude/i.test(metaText)) {
+      negativeParts.push(combinedVal);
+    } else if (
+      /配音|音频|语速|节奏|配乐|旁白|声音|音效|音乐|混音|闪避|audio|voice|music|bgm|pacing|tempo/i.test(
+        metaText,
+      )
+    ) {
+      audioParts.push(combinedVal);
+    } else if (
+      /风格|色调|影调|质感|画风|美学|视觉|基调|氛围|光影|年代|style|tone|visual|look|aesthetic|mood/i.test(
+        metaText,
+      )
+    ) {
+      styleParts.push(combinedVal);
+    }
+  }
+
+  if (!matchedRatio && cleanNote) {
+    matchedRatio = matchSupportedRatio(cleanNote);
+  }
+  if (cleanNote) {
+    const negMatches = cleanNote.match(/(?:不要|严禁|禁止|避免|切忌)[^，。；,\n]+/g);
+    if (negMatches && negMatches.length > 0) {
+      negativeParts.push(negMatches.map((s) => s.trim()).join('；'));
+    }
+  }
+
+  const extracted: Partial<ProductionBibleData> = {};
+  if (matchedRatio) {
+    extracted.default_ratio = matchedRatio;
+  }
+  if (styleParts.length > 0) {
+    extracted.visual_style = styleParts.join('；');
+  }
+  if (negativeParts.length > 0) {
+    extracted.negative_constraints = negativeParts.join('；');
+  }
+  if (audioParts.length > 0) {
+    extracted.audio_pacing = audioParts.join('；');
+  }
+  return extracted;
+}
 
 function isRecommendedLabel(label: string): boolean {
   return (
@@ -123,6 +213,24 @@ export function CreativeSpecsCard({
     if (!(providerStatus.loaded && !providerStatus.deepseekEnabled)) {
       setSubmittedRows(rows);
     }
+
+    const extractedBible = extractProductionBibleFromSpecs(questions, selectedByQ, cleanNote);
+    const canvasStore = useCanvasStore.getState();
+    if (
+      canvasStore.canEditActiveCanvas &&
+      canvasStore.activeCanvasId &&
+      Object.keys(extractedBible).length > 0
+    ) {
+      const prevBible = canvasStore.canvasSettings.production_bible ?? {};
+      void canvasStore.updateCanvasSettings({
+        production_bible: {
+          ...prevBible,
+          ...extractedBible,
+          updated_at: new Date().toISOString(),
+        },
+      });
+    }
+
     const formatted = `已确认创作规格：\n${rows
       .map((r) => `- ${r.header}：${r.value}`)
       .join('\n')}`;

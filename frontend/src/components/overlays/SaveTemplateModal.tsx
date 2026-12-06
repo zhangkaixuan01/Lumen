@@ -16,11 +16,13 @@ import {
   Textarea,
 } from '@/components/ui';
 import { LAYERS } from '@/lib/layers';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 import type {
+  CharacterCardItem,
   LumenEdge,
+  LumenEdgeData,
   LumenGroupNode,
   LumenMediaNode,
   LumenNode,
@@ -28,6 +30,84 @@ import type {
   SpaceType,
   WorkflowTemplateNodeSpec,
 } from '@/types/canvas';
+
+interface SerializedTemplateEdgeSpec {
+  source: string;
+  target: string;
+  source_handle?: string;
+  target_handle?: string;
+  edge_meta?: LumenEdgeData;
+}
+
+const EPHEMERAL_TEMPLATE_PARAM_KEYS = [
+  'first_frame_url',
+  'last_frame_url',
+  'mask_url',
+  'mask_bbox_pct',
+  'is_uploaded',
+] as const;
+
+const EPHEMERAL_MEDIA_REF_PARAM_KEYS = [
+  'reference_images',
+  'reference_image_url',
+  'reference_audios',
+  'reference_videos',
+] as const;
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildMentionRightGuard(cleanName: string): string {
+  if (/[0-9]$/.test(cleanName)) return '(?![0-9])';
+  if (/[A-Za-z_]$/.test(cleanName)) return '(?![A-Za-z0-9_])';
+  return '';
+}
+
+function collectReferencedTemplateCharacterCards(
+  corpusTexts: string[],
+  activeCards: CharacterCardItem[],
+): CharacterCardItem[] {
+  const combined = corpusTexts.filter(Boolean).join('\n');
+  if (!combined || activeCards.length === 0) return [];
+  const validCards = activeCards.filter((c) => Boolean(c?.name?.trim()));
+  if (validCards.length === 0) return [];
+
+  const sortedByLen = [...validCards].sort((a, b) => b.name.trim().length - a.name.trim().length);
+  const matched = new Map<string, CharacterCardItem>();
+
+  const altPattern = sortedByLen
+    .map((c) => {
+      const clean = c.name.trim();
+      return `${escapeRegExp(clean)}${buildMentionRightGuard(clean)}`;
+    })
+    .join('|');
+
+  if (altPattern) {
+    const atRe = new RegExp(`@(${altPattern})`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = atRe.exec(combined)) !== null) {
+      const hitName = m[1];
+      const found = sortedByLen.find((c) => c.name.trim() === hitName);
+      if (found) matched.set(found.id || found.name.trim(), { ...found });
+    }
+  }
+
+  for (const c of sortedByLen) {
+    const clean = c.name.trim();
+    const key = c.id || clean;
+    if (matched.has(key)) continue;
+    if (
+      combined.includes(`[${clean}]`) ||
+      combined.includes(`「${clean}」`) ||
+      (clean.length >= 3 && combined.includes(clean))
+    ) {
+      matched.set(key, { ...c });
+    }
+  }
+
+  return Array.from(matched.values());
+}
 
 const EMPTY_NODES: LumenNode[] = [];
 const EMPTY_EDGES: LumenEdge[] = [];
@@ -86,7 +166,7 @@ export function SaveTemplateModal() {
     if (!modalNodeIds || modalNodeIds.length === 0) {
       return {
         targetMediaNodes: [] as LumenMediaNode[],
-        internalEdgeSpecs: [] as { source: string; target: string }[],
+        internalEdgeSpecs: [] as SerializedTemplateEdgeSpec[],
         groupColor: 'slate',
         inferredGroupTitle: '',
       };
@@ -154,9 +234,18 @@ export function SaveTemplateModal() {
     }
 
     const idSet = new Set(collected.map((n) => n.id));
-    const edgeList = edges
+    const edgeList: SerializedTemplateEdgeSpec[] = edges
       .filter((e) => idSet.has(e.source) && idSet.has(e.target) && e.source !== e.target)
-      .map((e) => ({ source: e.source, target: e.target }));
+      .map((e) => {
+        const hasEdgeMeta = Boolean(e.data && Object.keys(e.data).length > 0);
+        return {
+          source: e.source,
+          target: e.target,
+          ...(e.sourceHandle ? { source_handle: e.sourceHandle } : {}),
+          ...(e.targetHandle ? { target_handle: e.targetHandle } : {}),
+          ...(hasEdgeMeta ? { edge_meta: { ...e.data } } : {}),
+        };
+      });
 
     return {
       targetMediaNodes: collected,
@@ -206,25 +295,44 @@ export function SaveTemplateModal() {
     setErrorMsg(null);
 
     try {
-      const minX = Math.min(...targetMediaNodes.map((n) => n.position.x));
-      const minY = Math.min(...targetMediaNodes.map((n) => n.position.y));
+      const minX = Math.min(
+        ...targetMediaNodes.map((n) => (Number.isFinite(n.position.x) ? n.position.x : 0)),
+      );
+      const minY = Math.min(
+        ...targetMediaNodes.map((n) => (Number.isFinite(n.position.y) ? n.position.y : 0)),
+      );
 
+      const promptCorpus: string[] = [];
       const nodeSpecs: WorkflowTemplateNodeSpec[] = targetMediaNodes.map((n) => {
-        const cleanParams = { ...(n.data.params ?? {}) };
-        if (!keepMediaUrls) {
-          delete cleanParams.is_uploaded;
+        const cleanParams: Record<string, unknown> = { ...(n.data.params ?? {}) };
+        for (const k of EPHEMERAL_TEMPLATE_PARAM_KEYS) {
+          delete cleanParams[k];
         }
+        if (!keepMediaUrls) {
+          for (const k of EPHEMERAL_MEDIA_REF_PARAM_KEYS) {
+            delete cleanParams[k];
+          }
+        }
+        const promptStr = n.data.prompt || '';
+        const keptText =
+          keepTextBody && n.data.modality === 'text' && n.data.output?.text
+            ? n.data.output.text
+            : '';
+        if (promptStr) promptCorpus.push(promptStr);
+        if (keptText) promptCorpus.push(keptText);
+
+        const posX = Number.isFinite(n.position.x) ? n.position.x : minX;
+        const posY = Number.isFinite(n.position.y) ? n.position.y : minY;
+
         return {
           key: n.id,
           node_type: n.data.modality,
           title: n.data.title,
-          dx: Math.round(n.position.x - minX),
-          dy: Math.round(n.position.y - minY),
-          prompt: n.data.prompt || '',
+          dx: Math.max(0, Math.round(posX - minX)),
+          dy: Math.max(0, Math.round(posY - minY)),
+          prompt: promptStr,
           ...(n.data.model ? { model: n.data.model } : {}),
-          ...(keepTextBody && n.data.modality === 'text' && n.data.output?.text
-            ? { text: n.data.output.text }
-            : {}),
+          ...(keptText ? { text: keptText } : {}),
           ...(keepMediaUrls && n.data.modality !== 'text' && n.data.output?.url
             ? { url: n.data.output.url }
             : {}),
@@ -234,6 +342,16 @@ export function SaveTemplateModal() {
           params: cleanParams,
         };
       });
+
+      const storeSnap = useCanvasStore.getState();
+      const activeCharacterCards = mergeActiveCharacterCards(
+        storeSnap.folderCharacterCards,
+        storeSnap.canvasCharacterCards,
+      );
+      const referencedCharacterCards = collectReferencedTemplateCharacterCards(
+        promptCorpus,
+        activeCharacterCards,
+      );
 
       const coverCandidate = keepMediaUrls
         ? targetMediaNodes.find((n) => Boolean(n.data.output?.thumbnail_url || n.data.output?.url))
@@ -252,6 +370,9 @@ export function SaveTemplateModal() {
           edges: internalEdgeSpecs,
           group_color: groupColor,
           group_title: cleanName,
+          ...(referencedCharacterCards.length > 0
+            ? { character_cards: referencedCharacterCards }
+            : {}),
         },
       });
 

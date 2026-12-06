@@ -1,6 +1,7 @@
 import { Fragment, type ReactNode, useMemo } from 'react';
 import { Layers } from 'lucide-react';
-import type { LumenNode, NodeModality } from '@/types/canvas';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import type { EntityLinkItem, LumenNode, NodeModality } from '@/types/canvas';
 
 const MODALITY_DOT_COLORS: Record<NodeModality, string> = {
   text: 'var(--lm-mod-text)',
@@ -150,71 +151,159 @@ export function AssistantReplyBody({
   text,
   nodesByTitle,
   onFocusNode,
+  entityLinks,
   streamingCursor = false,
   compact = false,
 }: {
   text: string;
   nodesByTitle: Map<string, LumenNode>;
   onFocusNode: (nodeId: string) => void;
+  entityLinks?: EntityLinkItem[];
   streamingCursor?: boolean;
   compact?: boolean;
 }) {
+  // Lightweight signature for linked node IDs (ignores x/y so dragging causes 0 re-renders)
+  const linkedNodeSig = useCanvasStore((s) => {
+    if (!entityLinks || entityLinks.length === 0) return '';
+    const targetIds = new Set(entityLinks.map((l) => l.node_id).filter(Boolean));
+    if (targetIds.size === 0) return '';
+    let sig = '';
+    for (const n of s.nodes) {
+      if (!targetIds.has(n.id) || n.hidden) continue;
+      if (n.type === 'groupNode') {
+        sig += `G:${n.id}:${n.data.title}:${n.data.color ?? 'slate'}|`;
+      } else if (n.type === 'mediaNode') {
+        const thumb = n.data.output?.thumbnail_url || n.data.output?.url || '';
+        sig += `M:${n.id}:${n.data.modality}:${n.data.title}:${thumb}|`;
+      }
+    }
+    return sig;
+  });
+
+  const liveNodesById = useMemo(() => {
+    void linkedNodeSig;
+    const byId = new Map<string, LumenNode>();
+    if (!entityLinks || entityLinks.length === 0) return byId;
+    const targetIds = new Set(entityLinks.map((l) => l.node_id).filter(Boolean));
+    for (const n of useCanvasStore.getState().nodes) {
+      if (!n.hidden && targetIds.has(n.id) && (n.type === 'mediaNode' || n.type === 'groupNode')) {
+        byId.set(n.id, n);
+      }
+    }
+    return byId;
+  }, [entityLinks, linkedNodeSig]);
+
+  const { linksByTitle, isOneBasedOcc } = useMemo(() => {
+    const map = new Map<string, EntityLinkItem[]>();
+    if (!entityLinks || entityLinks.length === 0) {
+      return { linksByTitle: map, isOneBasedOcc: false };
+    }
+    const isOneBased =
+      !entityLinks.some((l) => l.occ === 0) &&
+      entityLinks.every((l) => typeof l.occ === 'number' && l.occ >= 1);
+    for (const link of entityLinks) {
+      const t = (link.title || '').trim();
+      if (!t || !link.node_id) continue;
+      const list = map.get(t) ?? [];
+      list.push(link);
+      map.set(t, list);
+    }
+    return { linksByTitle: map, isOneBasedOcc: isOneBased };
+  }, [entityLinks]);
+
   const nodePattern = useMemo(() => {
-    if (nodesByTitle.size === 0) return null;
-    const titles = Array.from(nodesByTitle.keys())
+    const titleSet = new Set<string>();
+    for (const k of nodesByTitle.keys()) {
+      if (k) titleSet.add(k);
+    }
+    for (const k of linksByTitle.keys()) {
+      if (k) titleSet.add(k);
+    }
+    if (titleSet.size === 0) return null;
+    const titles = Array.from(titleSet)
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
     if (titles.length === 0) return null;
     const escaped = titles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     return new RegExp(`(?:@(${escaped.join('|')})|\\[(${escaped.join('|')})\\](?!\\())`, 'g');
-  }, [nodesByTitle]);
-
-  const renderInlineWithPills = (line: string, keyPrefix: string): ReactNode[] => {
-    if (!nodePattern) {
-      return parseMarkdownInline(line, keyPrefix);
-    }
-    nodePattern.lastIndex = 0;
-    const nodes: ReactNode[] = [];
-    let lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let segIdx = 0;
-
-    while ((m = nodePattern.exec(line)) !== null) {
-      if (m.index > lastIndex) {
-        segIdx += 1;
-        nodes.push(
-          <Fragment key={`${keyPrefix}_t_${segIdx}`}>
-            {parseMarkdownInline(line.slice(lastIndex, m.index), `${keyPrefix}_s_${segIdx}`)}
-          </Fragment>,
-        );
-      }
-      const matchedTitle = m[1] || m[2] || '';
-      const nd = nodesByTitle.get(matchedTitle);
-      segIdx += 1;
-      if (nd) {
-        nodes.push(renderNodePill(nd, `${keyPrefix}_nd_${nd.id}_${segIdx}`, onFocusNode));
-      } else {
-        nodes.push(
-          <Fragment key={`${keyPrefix}_raw_${segIdx}`}>
-            {parseMarkdownInline(m[0], `${keyPrefix}_r_${segIdx}`)}
-          </Fragment>,
-        );
-      }
-      lastIndex = nodePattern.lastIndex;
-    }
-
-    if (lastIndex < line.length) {
-      segIdx += 1;
-      nodes.push(
-        <Fragment key={`${keyPrefix}_tail_${segIdx}`}>
-          {parseMarkdownInline(line.slice(lastIndex), `${keyPrefix}_tl_${segIdx}`)}
-        </Fragment>,
-      );
-    }
-    return nodes;
-  };
+  }, [linksByTitle, nodesByTitle]);
 
   const renderedBlocks = useMemo(() => {
+    const occurrenceCountByTitle = new Map<string, number>();
+
+    const renderInlineWithPills = (line: string, keyPrefix: string): ReactNode[] => {
+      if (!nodePattern) {
+        return parseMarkdownInline(line, keyPrefix);
+      }
+      nodePattern.lastIndex = 0;
+      const nodes: ReactNode[] = [];
+      let lastIndex = 0;
+      let m: RegExpExecArray | null;
+      let segIdx = 0;
+
+      while ((m = nodePattern.exec(line)) !== null) {
+        if (m.index > lastIndex) {
+          segIdx += 1;
+          nodes.push(
+            <Fragment key={`${keyPrefix}_t_${segIdx}`}>
+              {parseMarkdownInline(line.slice(lastIndex, m.index), `${keyPrefix}_s_${segIdx}`)}
+            </Fragment>,
+          );
+        }
+        const matchedTitle = m[1] || m[2] || '';
+        const occIdx = occurrenceCountByTitle.get(matchedTitle) ?? 0;
+        occurrenceCountByTitle.set(matchedTitle, occIdx + 1);
+
+        const linksForTitle = linksByTitle.get(matchedTitle);
+        let resolvedNode: LumenNode | undefined;
+        let handledByEntityLink = false;
+
+        if (linksForTitle && linksForTitle.length > 0) {
+          const targetOcc = isOneBasedOcc ? occIdx + 1 : occIdx;
+          let matchedLink =
+            linksForTitle.find((l) => l.occ === targetOcc) ?? linksForTitle[occIdx];
+          if (
+            !matchedLink &&
+            linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
+          ) {
+            matchedLink = linksForTitle[0];
+          }
+          if (matchedLink?.node_id) {
+            handledByEntityLink = true;
+            resolvedNode = liveNodesById.get(matchedLink.node_id);
+          }
+        }
+
+        if (!handledByEntityLink) {
+          resolvedNode = nodesByTitle.get(matchedTitle);
+        }
+
+        segIdx += 1;
+        if (resolvedNode) {
+          nodes.push(
+            renderNodePill(resolvedNode, `${keyPrefix}_nd_${resolvedNode.id}_${segIdx}`, onFocusNode),
+          );
+        } else {
+          nodes.push(
+            <Fragment key={`${keyPrefix}_raw_${segIdx}`}>
+              {parseMarkdownInline(m[0], `${keyPrefix}_r_${segIdx}`)}
+            </Fragment>,
+          );
+        }
+        lastIndex = nodePattern.lastIndex;
+      }
+
+      if (lastIndex < line.length) {
+        segIdx += 1;
+        nodes.push(
+          <Fragment key={`${keyPrefix}_tail_${segIdx}`}>
+            {parseMarkdownInline(line.slice(lastIndex), `${keyPrefix}_tl_${segIdx}`)}
+          </Fragment>,
+        );
+      }
+      return nodes;
+    };
+
     const sanitized = cleanLeakedAliases(text || '').replace(/\r\n/g, '\n');
     const lines = sanitized.split('\n');
     const blocks: ReactNode[] = [];
@@ -371,8 +460,16 @@ export function AssistantReplyBody({
     }
 
     return blocks;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [compact, nodePattern, nodesByTitle, onFocusNode, text]);
+  }, [
+    compact,
+    isOneBasedOcc,
+    linksByTitle,
+    liveNodesById,
+    nodePattern,
+    nodesByTitle,
+    onFocusNode,
+    text,
+  ]);
 
   return (
     <div

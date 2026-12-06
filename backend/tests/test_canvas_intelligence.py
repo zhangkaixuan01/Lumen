@@ -600,9 +600,12 @@ async def test_async_generation_suspend_wake_budget_and_smart_approval(
         exec_res = await execute_generation_task(task_id=gen_tasks[0].id, models=models, storage=storage)
         assert exec_res["status"] == "completed"
 
-        # Now resume the woken Run: batch 2 in `smart` mode pauses with `waiting_approval`!
+        # Now resume the woken Run: once cumulative free spend is near the ¥5.00 smart cap,
+        # the next batch in `smart` mode pauses with `waiting_approval`!
         refreshed_run = await db.get(AgentRun, gen_run_id)
         assert refreshed_run is not None
+        refreshed_run.state = {**dict(refreshed_run.state or {}), "unapproved_spent_cny": 4.95}
+        await db.commit()
 
         def _batch2_smart_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
             return ModelResponse(
@@ -1231,11 +1234,11 @@ async def test_agent_v9_dag_edge_sync_ordered_frames_local_b64_and_step_limit(
         )
         assert len(up_imgs) == 1 and up_imgs[0].startswith("data:image/png;base64,")
 
-        # Verify `reject_run_pending_generations` cleanly cancels `waiting_approval` batch & resets node to `idle`
+        # Verify `reject_run_pending_generations` cleanly cancels `waiting_approval` batch & resets nodes to `idle`
         rejected = await reject_run_pending_generations(db=db, run=run)
-        assert task_by_title["备选海报"].id in rejected
-        await db.refresh(by_title["备选海报"])
-        assert by_title["备选海报"].status == "idle"
+        assert task_by_title["主镜头"].id in rejected
+        await db.refresh(by_title["主镜头"])
+        assert by_title["主镜头"].status == "idle"
 
         # Verify graceful `UsageLimitExceeded` completion (never a failed crash!)
         monkeypatch.setattr("app.orchestration.agent_runner.MAX_AGENT_STEPS", 2)

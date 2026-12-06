@@ -9,6 +9,7 @@ Supports:
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 import httpx
@@ -36,6 +37,122 @@ _LEGACY_EFFORT_MAP: dict[str, DeepSeekEffort] = {
     "ultra": "max",
 }
 
+_PURE_STRUCTURAL_KEYWORDS: tuple[str, ...] = (
+    "重命名",
+    "改名",
+    "改标题",
+    "改个名",
+    "排版",
+    "自动排版",
+    "整理布局",
+    "对齐",
+    "打组",
+    "编组",
+    "建组",
+    "分组",
+    "解组",
+    "取消分组",
+    "移到",
+    "移动",
+    "挪到",
+    "删除",
+    "删掉",
+    "移除",
+    "清空",
+    "连接",
+    "连线",
+    "连到",
+    "断开",
+    "取消连线",
+    "上锁",
+    "锁定",
+    "解锁",
+    "标绿",
+    "标黄",
+    "标橙",
+    "标红",
+    "标蓝",
+    "标紫",
+    "钉色",
+    "钉选",
+    "卡片颜色",
+    "切换版本",
+    "切回v",
+    "设为当前版本",
+    "rename",
+    "auto_layout",
+    "layout",
+    "align",
+    "ungroup",
+    "unlock",
+    "disconnect",
+    "pin",
+)
+
+_NON_STRUCTURAL_CREATIVE_KEYWORDS: tuple[str, ...] = (
+    "生成",
+    "出图",
+    "出一",
+    "生一",
+    "画一",
+    "制作",
+    "创作",
+    "新建图片",
+    "新建视频",
+    "新建音频",
+    "配音",
+    "配乐",
+    "音效",
+    "字幕",
+    "分镜",
+    "脚本",
+    "故事",
+    "短片",
+    "广告",
+    "宣传片",
+    "粗剪",
+    "合成",
+    "导出",
+    "抠图",
+    "扩图",
+    "修图",
+    "重绘",
+    "局部",
+    "微调",
+    "改画面",
+    "改背景",
+    "改光影",
+    "改表情",
+    "改动作",
+    "改台词",
+    "改文案",
+    "重写",
+    "润色",
+    "换脸",
+    "换背景",
+    "换装",
+    "提示词",
+    "prompt",
+    "审阅",
+    "审片",
+    "检查",
+    "看看",
+    "评价",
+    "分析",
+    "对比",
+    "比稿",
+    "为什么",
+    "风格",
+    "/review",
+    "generate",
+    "render",
+    "critique",
+    "review",
+    "inpaint",
+    "upscale",
+    "storyboard",
+)
+
 _COMPLEX_GOAL_KEYWORDS: tuple[str, ...] = (
     "分镜",
     "脚本",
@@ -49,35 +166,117 @@ _COMPLEX_GOAL_KEYWORDS: tuple[str, ...] = (
     "宣传片",
     "系列",
     "对比",
+    "比稿",
     "多机位",
     "首尾帧",
+    "审片",
+    "审阅",
+    "检查画布",
+    "/review",
     "storyboard",
     "workflow",
     "campaign",
+    "critique",
+)
+
+_MAX_SCALE_KEYWORDS: tuple[str, ...] = (
+    "全片分镜",
+    "完整短片",
+    "多幕短片",
+    "多场戏",
+    "多场景短片",
+    "全套分镜",
+    "微电影",
+    "mv全片",
+    "漫剧全流程",
+    "九宫格分镜",
+    "full storyboard",
+    "short film",
+    "multi-scene",
 )
 
 _QUICK_EDIT_KEYWORDS: tuple[str, ...] = (
-    "排版",
-    "打组",
-    "解组",
-    "重命名",
-    "改名",
-    "改标题",
-    "删除",
-    "清空",
-    "连接",
-    "连线",
-    "断开",
-    "移到",
-    "移动",
-    "对齐",
-    "撤销",
-    "上锁",
-    "解锁",
-    "切换版本",
     "保存记忆",
     "记住",
+    "撤销",
+    "改成16:9",
+    "改成9:16",
+    "改成1:1",
+    "改成竖屏",
+    "改成横屏",
+    "改成4k",
+    "改成2k",
+    "改成1080p",
+    "换个音色",
+    "语速",
+    "音量",
+    "改一下文案",
 )
+
+_SHOT_COUNT_RE = re.compile(
+    r"(\d+)\s*(?:个|组|张|条|段|格)?\s*(?:镜头|分镜|镜|幕|场戏|场景|shots?|scenes?|panels?|clips?)",
+    re.IGNORECASE,
+)
+_CJK_SHOT_COUNT_MAP: tuple[tuple[str, int], ...] = (
+    ("十二", 12),
+    ("十一", 11),
+    ("十", 10),
+    ("九", 9),
+    ("八", 8),
+    ("七", 7),
+    ("六", 6),
+    ("五", 5),
+    ("四", 4),
+    ("三", 3),
+    ("两", 2),
+    ("二", 2),
+)
+_DURATION_MIN_RE = re.compile(r"(\d+)\s*(?:分钟|min\b)", re.IGNORECASE)
+_DURATION_SEC_RE = re.compile(r"(\d+)\s*(?:秒|s\b|sec\b)", re.IGNORECASE)
+
+
+def _extract_requested_shot_count(text: str) -> int:
+    low = (text or "").lower()
+    best = 0
+    for m in _SHOT_COUNT_RE.finditer(low):
+        try:
+            best = max(best, int(m.group(1)))
+        except ValueError:
+            pass
+    for cjk_num, val in _CJK_SHOT_COUNT_MAP:
+        if re.search(rf"{cjk_num}\s*(?:个|组|张|条|段|格)?\s*(?:镜头|分镜|镜|幕|场戏|场景|宫格)", low):
+            best = max(best, val)
+    if any(k in low for k in ("短片", "分镜", "视频", "宣传片", "广告", "故事", "film", "video")):
+        for m_min in _DURATION_MIN_RE.finditer(low):
+            if int(m_min.group(1)) >= 1:
+                best = max(best, 8)
+        for m_sec in _DURATION_SEC_RE.finditer(low):
+            secs = int(m_sec.group(1))
+            if secs >= 30:
+                best = max(best, secs // 5)
+    return best
+
+
+def is_pure_structural_canvas_goal(
+    text: str,
+    *,
+    has_spatial_annotations: bool = False,
+) -> bool:
+    """True when `text` is a pure structural/meta canvas operation without creative generation/review."""
+    if has_spatial_annotations:
+        return False
+    clean = (text or "").strip()
+    if not clean or len(clean) > 80:
+        return False
+    low = clean.lower()
+    if any(bad_kw in low for bad_kw in _NON_STRUCTURAL_CREATIVE_KEYWORDS):
+        return False
+    if any(struct_kw in low for struct_kw in _PURE_STRUCTURAL_KEYWORDS):
+        return True
+    # Word-bounded English structural verbs (`move`, `group`, `lock`, `delete`, `connect`)
+    if re.search(r"\b(?:move|group|lock|delete|connect)\b", low):
+        return True
+    return False
 
 
 def normalize_deepseek_effort(raw: str | None) -> DeepSeekEffort:
@@ -94,21 +293,63 @@ def resolve_adaptive_deepseek_effort(
     is_wrapup_step: bool = False,
     resume_reason: str | None = None,
     has_media_or_attachments: bool = False,
+    has_spatial_annotations: bool = False,
+    selected_count: int = 0,
+    canvas_node_count: int = 0,
+    all_generations_succeeded: bool = False,
 ) -> DeepSeekEffort:
-    """Resolve `"auto"` into `"low"` vs `"high"` per task complexity & step phase, while preserving manual overrides."""
+    """Route `"auto"` across all 4 DeepSeek effort tiers (`none`|`low`|`high`|`max`) while preserving overrides."""
     clean = (raw or "auto").strip().lower()
     if clean and clean != "auto":
         return normalize_deepseek_effort(clean)
     if is_wrapup_step:
         return "low"
-    if resume_reason == "generation_done" or has_media_or_attachments:
-        return "high"
+
     text = (goal or "").strip()
     low_text = text.lower()
-    if any(kw in low_text for kw in _COMPLEX_GOAL_KEYWORDS) or len(text) > 68:
+    shot_count = _extract_requested_shot_count(text)
+    is_multi_shot_goal = bool(
+        shot_count >= 2
+        or selected_count >= 3
+        or any(k in low_text for k in ("分镜", "短片", "广告片", "宣传片", "全套", "系列", "storyboard", "campaign"))
+    )
+
+    if resume_reason == "generation_done":
+        if all_generations_succeeded and not has_spatial_annotations and not is_multi_shot_goal:
+            return "low"
         return "high"
-    if any(kw in low_text for kw in _QUICK_EDIT_KEYWORDS) or len(text) <= 36:
+
+    # Checked BEFORE `has_media_or_attachments` so selecting an image to rename/pin/move uses `"none"`!
+    if not resume_reason and is_pure_structural_canvas_goal(
+        text, has_spatial_annotations=has_spatial_annotations
+    ):
+        return "none"
+
+    # `"max"`: >= 6-shot full storyboard / short-film / multi-scene orchestration
+    if (
+        shot_count >= 6
+        or any(mk in low_text for mk in _MAX_SCALE_KEYWORDS)
+        or (canvas_node_count >= 24 and is_multi_shot_goal and len(text) > 80)
+    ):
+        return "max"
+
+    # `"high"`: Circle-to-Agent annotations, multimodal critique, failed-gen diagnosis, or 2~5 shot workflows
+    if has_spatial_annotations or has_media_or_attachments:
+        return "high"
+    if (
+        2 <= shot_count <= 5
+        or any(kw in low_text for kw in _COMPLEX_GOAL_KEYWORDS)
+        or any(err_kw in low_text for err_kw in ("失败", "报错", "崩了", "穿模", "不对", "重做"))
+        or len(text) > 68
+    ):
+        return "high"
+
+    # `"low"`: single-node quick text/param tweak without spatial annotations
+    if selected_count <= 1 and (
+        any(kw in low_text for kw in _QUICK_EDIT_KEYWORDS) or len(text) <= 36
+    ):
         return "low"
+
     return "high"
 
 

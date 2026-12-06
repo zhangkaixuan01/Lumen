@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -68,21 +69,123 @@ _OLD_OBS_PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
 _OFFLOADED_IMAGE_PLACEHOLDER = "[较早审阅过的参考画面已归档省流，如需复看原图可调用 inspect(detail='image')]"
 
 COMPACTION_INSTRUCTION = (
-    "请作为会话上下文归档整理器，基于上方对话历史（以及如有的早期会话压缩归档摘要），"
-    "将已发生的对话合并提炼为一份结构化中文归档摘要。\n"
+    "请作为影视与视觉创作总监的会话上下文交接整理器，基于上方对话历史（以及如有的早期会话压缩归档摘要），"
+    "将已发生的创作决策与画布演进合并提炼为一份高保真结构化中文交接摘要。\n"
     "硬性规则：\n"
     "1. 严禁调用任何工具，零工具调用，仅输出纯文本摘要。\n"
     "2. 仅输出 `<compacted-summary>...</compacted-summary>` 标签包裹的正文，不加任何前后缀或寒暄。\n"
-    "3. 严格按以下 6 个固定二级标题组织简洁中文要点列表（某节无内容写 `- 暂无`）：\n"
-    "## 核心创作目标与意图\n"
-    "## 已确认风格与规格约束\n"
-    "## 画布关键节点与资产进展\n"
-    "## 已解决与避坑记录\n"
-    "## 当前推进进度\n"
-    "## 下一步待办\n"
-    "4. 合并先前 `<compacted-summary>` 或早期归档摘要时，保留仍然成立的事实与约束，"
-    "剔除已被推翻或过时的中间状态，总长不超过 1800 字。"
+    "3. 严格按以下 5 个固定二级标题组织简洁中文要点列表（某节无内容写 `- 暂无`）：\n"
+    "## 全片创作规格与视觉圣经\n"
+    "## 角色/资产定妆锚点与节点映射\n"
+    "## 分镜进度与当前画布拓扑\n"
+    "## 已否决方向与审美避坑记录（严禁重犯）\n"
+    "## 待办下一步\n"
+    "4. 合并先前 `<compacted-summary>` 或早期归档摘要时，完整保留仍然成立的视觉规格、角色定妆映射、"
+    "关键节点标题/ID与用户明确否决过的审美雷区，剔除已被推翻的中间临时状态，总长不超过 1800 字。"
 )
+
+_PIN_COLOR_SYNONYMS: dict[str, str] = {
+    "emerald": "emerald",
+    "green": "emerald",
+    "绿": "emerald",
+    "绿色": "emerald",
+    "已确认": "emerald",
+    "amber": "amber",
+    "yellow": "amber",
+    "orange": "amber",
+    "黄": "amber",
+    "黄色": "amber",
+    "橙": "amber",
+    "橙色": "amber",
+    "待修改": "amber",
+    "blue": "blue",
+    "cyan": "blue",
+    "蓝": "blue",
+    "蓝色": "blue",
+    "青": "blue",
+    "青色": "blue",
+    "候选": "blue",
+    "purple": "purple",
+    "violet": "purple",
+    "magenta": "purple",
+    "紫": "purple",
+    "紫色": "purple",
+    "rose": "rose",
+    "red": "rose",
+    "pink": "rose",
+    "红": "rose",
+    "红色": "rose",
+    "粉": "rose",
+    "粉色": "rose",
+    "作废": "rose",
+    "slate": "slate",
+    "gray": "slate",
+    "grey": "slate",
+    "灰": "slate",
+    "灰色": "slate",
+}
+
+_PIN_REVIEW_LABELS: dict[str, str] = {
+    "emerald": "已确认(emerald)",
+    "amber": "待修改(amber)",
+    "blue": "候选(blue)",
+    "purple": "重点参考(purple)",
+    "violet": "重点参考(violet)",
+    "rose": "作废(rose)",
+    "slate": "标记(slate)",
+}
+
+_EDGE_SLOT_BADGES: dict[str, str] = {
+    "first_frame": "首帧",
+    "first": "首帧",
+    "start_frame": "首帧",
+    "首帧": "首帧",
+    "last_frame": "尾帧",
+    "last": "尾帧",
+    "end_frame": "尾帧",
+    "尾帧": "尾帧",
+    "reference": "参考",
+    "reference_image": "参考",
+    "ref": "参考",
+    "参考": "参考",
+    "audio_drive": "音驱",
+    "reference_audio": "音驱",
+    "音驱": "音驱",
+    "video_ref": "视频参考",
+    "reference_video": "视频参考",
+    "视频参考": "视频参考",
+}
+
+
+def normalize_pin_color(raw: str | None) -> str:
+    clean = str(raw or "").strip().lower()
+    if not clean:
+        return ""
+    return _PIN_COLOR_SYNONYMS.get(clean, clean)
+
+
+def extract_node_pin_colors(cfg: dict[str, Any] | None) -> list[str]:
+    if not isinstance(cfg, dict):
+        return []
+    out: list[str] = []
+    raw_list = cfg.get("pin_colors")
+    if isinstance(raw_list, (list, tuple)):
+        for item in raw_list:
+            norm = normalize_pin_color(str(item or ""))
+            if norm and norm not in out:
+                out.append(norm)
+    single = normalize_pin_color(str(cfg.get("pin_color") or ""))
+    if single and single not in out:
+        out.append(single)
+    return out
+
+
+def format_edge_slot_badge(slot: str | None) -> str:
+    clean = str(slot or "").strip()
+    if not clean:
+        return ""
+    mapped = _EDGE_SLOT_BADGES.get(clean.lower(), _EDGE_SLOT_BADGES.get(clean, clean))
+    return f"[{mapped}]"
 
 _SUMMARY_TAG_RE = re.compile(r"<compacted-summary>([\s\S]*?)</compacted-summary>", re.IGNORECASE)
 _ZONE1_TOKEN_CACHE: tuple[int, int] | None = None
@@ -275,18 +378,73 @@ def _format_folded_assistant_message(msg: Message) -> str:
     return base
 
 
-def _format_user_history_message(msg: Message) -> str:
-    """Render a past user turn cleanly; images/attachments downgraded to text references."""
+def _format_user_history_message(
+    msg: Message,
+    node_titles: dict[str, str] | None = None,
+) -> str:
+    """Render a past user turn cleanly; preserve referenced node titles/IDs & spatial annotation notes."""
     body = (msg.content or "").strip()
     meta = dict(msg.metadata_json or {})
+    meta_titles = meta.get("selected_node_titles")
+    title_lookup: dict[str, str] = dict(node_titles or {})
+    if isinstance(meta_titles, dict):
+        for k, v in meta_titles.items():
+            if k and v:
+                title_lookup[str(k)] = str(v)
+
     notes: list[str] = []
-    sel = list(meta.get("selected_node_ids") or [])
+    sel = [str(s).strip() for s in list(meta.get("selected_node_ids") or []) if str(s).strip()]
     if sel:
-        notes.append(f"当时选中节点数: {len(sel)}")
+        sel_refs: list[str] = []
+        for idx, sid in enumerate(sel[:10]):
+            t_str = title_lookup.get(sid, "").strip()
+            if not t_str and isinstance(meta_titles, list) and idx < len(meta_titles):
+                t_str = str(meta_titles[idx] or "").strip()
+            sel_refs.append(f"「{t_str}」({sid})" if t_str else sid)
+        extra_n = f" 等共{len(sel)}个" if len(sel) > 10 else ""
+        notes.append("当时选中节点: " + "、".join(sel_refs) + extra_n)
+
+    anns = [
+        a
+        for a in list(meta.get("annotations") or meta.get("spatial_annotations") or [])[:6]
+        if isinstance(a, dict)
+    ]
+    if anns:
+        ann_refs: list[str] = []
+        for a in anns:
+            anid = str(a.get("node_id") or "").strip()
+            atitle = title_lookup.get(anid, "").strip() if anid else ""
+            anote = str(
+                a.get("note") or a.get("comment") or a.get("label") or a.get("text") or ""
+            ).strip()
+            target_part = (
+                f"「{atitle}」({anid})"
+                if (atitle and anid)
+                else (anid or "画布区域")
+            )
+            ann_refs.append(f"{target_part}: {anote[:100]}" if anote else target_part)
+        notes.append("当时圈选标注: " + "；".join(ann_refs))
+
+    raw_pa = meta.get("point_anchor")
+    if isinstance(raw_pa, dict) and ("x" in raw_pa or "cx" in raw_pa):
+        try:
+            px = int(float(raw_pa.get("x", raw_pa.get("cx", 0))))
+            py = int(float(raw_pa.get("y", raw_pa.get("cy", 0))))
+            notes.append(f"指定画布锚点: ({px},{py})")
+        except (TypeError, ValueError):
+            pass
+
     atts = list(msg.attachments or [])
     if atts:
-        att_names = [str(a.get("name") or a.get("title") or "图片附件") for a in atts[:4]]
-        notes.append("附带图片/文件(已降级为引用): " + "、".join(att_names))
+        att_names: list[str] = []
+        for a in atts[:4]:
+            if not isinstance(a, dict):
+                continue
+            aname = str(a.get("name") or a.get("title") or "图片附件")
+            anid = str(a.get("node_id") or "").strip()
+            att_names.append(f"{aname}({anid})" if anid else aname)
+        if att_names:
+            notes.append("附带图片/文件(已降级为引用): " + "、".join(att_names))
     if notes:
         return f"{body}\n（{'；'.join(notes)}）"
     return body
@@ -1045,45 +1203,128 @@ def schedule_background_precompact(
         pass
 
 
+_ANCHOR_REF_IMAGE_RE = re.compile(
+    r"(?:角色|定妆|立绘|三视图|人设|资产卡|风格参考|视觉锚点|参考锚点|参考节点|标准参考|"
+    r"character|turnaround|style[\s_-]*ref|anchor|reference[\s_-]*sheet)",
+    re.IGNORECASE,
+)
+
+
+def _extract_part_text_context(req: ModelRequest, part: UserPromptPart | ToolReturnPart) -> str:
+    snippets: list[str] = []
+    if isinstance(part, ToolReturnPart) and getattr(part, "tool_name", None):
+        snippets.append(str(part.tool_name))
+    c = part.content
+    if isinstance(c, str):
+        snippets.append(c[:600])
+    elif isinstance(c, Sequence) and not isinstance(c, (str, bytes, bytearray)):
+        for sub in c:
+            if isinstance(sub, str):
+                snippets.append(sub[:400])
+    for sibling in req.parts:
+        if sibling is part:
+            continue
+        sc = getattr(sibling, "content", None)
+        if isinstance(sc, str):
+            snippets.append(sc[:400])
+        elif isinstance(sc, Sequence) and not isinstance(sc, (str, bytes, bytearray)):
+            for sub in sc:
+                if isinstance(sub, str):
+                    snippets.append(sub[:300])
+    return "\n".join(snippets)
+
+
 def _offload_quantum_inline_images(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Offload oldest batch (quantum of 4) of inline `BinaryContent` / `ImageUrl` images when > 8 images or > 12 MiB."""
-    img_locs: list[tuple[int, int, int | None, int]] = []
+    """Offload oldest batch (quantum of 4) of inline `BinaryContent` / `ImageUrl` images when > 8 images or > 12 MiB.
+    Pins up to 2 character/style reference `BinaryContent` blocks so FIFO eviction only evicts shot inspection images.
+    """
+    img_locs: list[tuple[int, int, int | None, int, bool, bool]] = []
     total_bytes = 0
+    has_tool_return_images = False
     for mi, m in enumerate(messages):
         if not isinstance(m, ModelRequest):
             continue
         for pi, part in enumerate(m.parts):
             if isinstance(part, (UserPromptPart, ToolReturnPart)):
+                is_user_turn_part = isinstance(part, UserPromptPart)
+                if isinstance(part, ToolReturnPart):
+                    c_probe = part.content
+                    if isinstance(c_probe, (BinaryContent, ImageUrl)) or (
+                        isinstance(c_probe, Sequence)
+                        and not isinstance(c_probe, (str, bytes, bytearray))
+                        and any(isinstance(x, (BinaryContent, ImageUrl)) for x in c_probe)
+                    ):
+                        has_tool_return_images = True
+                ctx_txt = _extract_part_text_context(m, part)
+                is_explicit_anchor = bool(_ANCHOR_REF_IMAGE_RE.search(ctx_txt))
                 c = part.content
                 if isinstance(c, BinaryContent) and str(c.media_type).startswith("image/"):
                     sz = len(c.data)
                     total_bytes += sz
-                    img_locs.append((mi, pi, None, sz))
+                    img_locs.append((mi, pi, None, sz, is_explicit_anchor, is_user_turn_part))
                 elif isinstance(c, ImageUrl):
-                    img_locs.append((mi, pi, None, 0))
+                    img_locs.append((mi, pi, None, 0, is_explicit_anchor, is_user_turn_part))
                 elif isinstance(c, Sequence) and not isinstance(c, (str, bytes, bytearray)):
                     for si, sub in enumerate(c):
                         if isinstance(sub, BinaryContent) and str(sub.media_type).startswith("image/"):
                             sz = len(sub.data)
                             total_bytes += sz
-                            img_locs.append((mi, pi, si, sz))
+                            img_locs.append((mi, pi, si, sz, is_explicit_anchor, is_user_turn_part))
                         elif isinstance(sub, ImageUrl):
-                            img_locs.append((mi, pi, si, 0))
+                            img_locs.append((mi, pi, si, 0, is_explicit_anchor, is_user_turn_part))
 
     if len(img_locs) <= MAX_INLINE_RUN_IMAGES and total_bytes <= MAX_INLINE_RUN_IMAGE_BYTES:
         return messages
+
+    # Pin up to 2 character/style reference blocks so shot inspection images evict first
+    pinned_keys: set[tuple[int, int, int | None]] = set()
+    pinned_bytes = 0
+    max_pin_bytes = MAX_INLINE_RUN_IMAGE_BYTES // 2
+    for mi, pi, si, sz, is_explicit_anchor, _is_user in img_locs:
+        if len(pinned_keys) >= 2:
+            break
+        if is_explicit_anchor and pinned_bytes + sz <= max_pin_bytes:
+            pinned_keys.add((mi, pi, si))
+            pinned_bytes += sz
+    if has_tool_return_images and len(pinned_keys) < 2:
+        for mi, pi, si, sz, _is_explicit, is_user_turn_part in img_locs:
+            if len(pinned_keys) >= 2:
+                break
+            if (
+                is_user_turn_part
+                and (mi, pi, si) not in pinned_keys
+                and pinned_bytes + sz <= max_pin_bytes
+            ):
+                pinned_keys.add((mi, pi, si))
+                pinned_bytes += sz
+
+    evict_order = [
+        (mi, pi, si, sz)
+        for mi, pi, si, sz, _exp, _usr in img_locs
+        if (mi, pi, si) not in pinned_keys
+    ] + [
+        (mi, pi, si, sz)
+        for mi, pi, si, sz, _exp, _usr in img_locs
+        if (mi, pi, si) in pinned_keys
+    ]
 
     out = list(messages)
     idx = 0
     remaining_count = len(img_locs)
     remaining_bytes = total_bytes
+    unpinned_avail = len(img_locs) - len(pinned_keys)
     to_offload: set[tuple[int, int, int | None]] = set()
     while (
         remaining_count > MAX_INLINE_RUN_IMAGES or remaining_bytes > MAX_INLINE_RUN_IMAGE_BYTES
-    ) and remaining_count > 1:
-        batch_n = min(IMAGE_OFFLOAD_QUANTUM, remaining_count - 1)
+    ) and remaining_count > 1 and idx < len(evict_order):
+        # Keep at least 1 newest shot image alongside pinned anchors unless byte cap forces eviction
+        min_keep = min(len(img_locs), len(pinned_keys) + 1) if unpinned_avail > 1 else 1
+        if remaining_count <= min_keep and remaining_bytes <= MAX_INLINE_RUN_IMAGE_BYTES:
+            break
+        cap_this_step = max(1, remaining_count - min_keep)
+        batch_n = min(IMAGE_OFFLOAD_QUANTUM, cap_this_step, len(evict_order) - idx)
         for _ in range(batch_n):
-            mi, pi, si, sz = img_locs[idx]
+            mi, pi, si, sz = evict_order[idx]
             idx += 1
             remaining_count -= 1
             remaining_bytes -= sz
@@ -1254,6 +1495,58 @@ def _extract_search_grams(query: str) -> tuple[list[str], list[str]]:
             if bg not in bigrams:
                 bigrams.append(bg)
     return raw_words, bigrams
+
+
+def score_search_relevance(query: str, text: str, *, title_text: str = "") -> int:
+    """CJK Bigram + token-coverage relevance scorer shared across workspace & history retrieval."""
+    q_clean = (query or "").strip()
+    if not q_clean:
+        return 1
+    q_low = q_clean.lower()
+    low_blob = (text or "").lower()
+    low_title = (title_text or "").strip().lower()
+    if not low_blob and not low_title:
+        return 0
+
+    words, bigrams = _extract_search_grams(q_clean)
+    if not words and not bigrams:
+        return 4 if (q_low in low_blob or q_low in low_title) else 0
+
+    score = 0
+    phrase_hit = q_low in low_blob or (bool(low_title) and q_low in low_title)
+    if phrase_hit:
+        score += 8
+        if low_title and q_low in low_title:
+            score += 4
+
+    word_hits = 0
+    for w in words:
+        if w in low_blob or (low_title and w in low_title):
+            word_hits += 1
+            score += 6
+            if low_title and w in low_title:
+                score += 4
+
+    bg_hits = 0
+    for bg in bigrams:
+        if bg in low_blob or (low_title and bg in low_title):
+            bg_hits += 1
+            score += 2
+            if low_title and bg in low_title:
+                score += 2
+
+    title_sub_hit = bool(len(low_title) >= 2 and low_title in q_low)
+    if title_sub_hit:
+        score += 5
+
+    if phrase_hit or word_hits > 0 or title_sub_hit:
+        return score
+
+    if bigrams:
+        min_bg = 1 if len(bigrams) <= 3 else max(2, math.ceil(len(bigrams) * 0.25))
+        if bg_hits >= min_bg:
+            return score
+    return 0
 
 
 async def search_thread_history(
@@ -1532,6 +1825,72 @@ def _render_unresolved_comments_block(
     )
 
 
+_BIBLE_FIELD_LABELS: dict[str, str] = {
+    "title": "项目/剧名",
+    "logline": "核心梗概",
+    "genre": "题材类型",
+    "aspect_ratio": "全片画幅",
+    "ratio": "全片画幅",
+    "visual_style": "视觉美术风格",
+    "art_style": "视觉美术风格",
+    "style": "视觉美术风格",
+    "color_palette": "色彩与影调",
+    "lighting": "光影基调",
+    "camera_language": "摄影与镜头语言",
+    "lens_style": "摄影与镜头语言",
+    "world_setting": "世界观与环境设定",
+    "era_setting": "时代背景设定",
+    "audio_style": "声音与配乐基调",
+    "bgm_style": "配乐基调",
+    "negative_prompt": "全片审美禁区(禁用项)",
+    "negative_constraints": "全片审美禁区(禁用项)",
+    "taboos": "全片审美禁区(禁用项)",
+    "continuity_rules": "连戏与一致性铁律",
+    "notes": "导演补充备注",
+    "summary": "总纲摘要",
+}
+
+
+def _render_production_bible_block(bible: Any) -> str:
+    """Render `canvas.settings['production_bible']` into Zone 4 Blackboard when present."""
+    if not bible:
+        return ""
+    if isinstance(bible, str):
+        clean_s = _escape_memory_guidance_tags(bible.strip()[:1600])
+        if not clean_s:
+            return ""
+        return (
+            "【全片制片圣经 Production Bible（分镜/生图/生视频/配乐须严格遵循统一视觉与声音基调）】\n"
+            f"{clean_s}"
+        )
+    if not isinstance(bible, dict):
+        return ""
+    lines: list[str] = []
+    skip_meta_keys = {"updated_at", "created_at", "updated_by", "version", "id"}
+    for raw_k, raw_v in bible.items():
+        k_str = str(raw_k or "").strip()
+        if not k_str or k_str in skip_meta_keys or raw_v in (None, "", [], {}):
+            continue
+        label = _BIBLE_FIELD_LABELS.get(k_str, k_str)
+        if isinstance(raw_v, (list, tuple)):
+            val_txt = "、".join(str(x).strip() for x in raw_v if str(x).strip())
+        elif isinstance(raw_v, dict):
+            val_txt = "；".join(
+                f"{sk}:{sv}" for sk, sv in raw_v.items() if sv not in (None, "", [], {})
+            )
+        else:
+            val_txt = str(raw_v).strip()
+        val_txt = _escape_memory_guidance_tags(re.sub(r"\s+", " ", val_txt)[:300])
+        if val_txt:
+            lines.append(f"- {label}: {val_txt}")
+    if not lines:
+        return ""
+    return (
+        "【全片制片圣经 Production Bible（分镜/生图/生视频/配乐须严格遵循统一视觉与声音基调）】\n"
+        + "\n".join(lines[:16])
+    )
+
+
 async def build_canvas_blackboard_and_diff(
     *,
     db: AsyncSession,
@@ -1572,11 +1931,31 @@ async def build_canvas_blackboard_and_diff(
             await db.scalars(
                 select(CanvasEdge)
                 .where(CanvasEdge.canvas_id == canvas_id)
+                .order_by(CanvasEdge.created_at.asc(), CanvasEdge.id.asc())
                 .execution_options(populate_existing=True)
             )
         ).all()
     )
-    aliases = AliasRegistry(nodes, saved_refs=saved_refs)
+    in_viewport_ids: set[str] = set()
+    in_viewport_order: list[str] = []
+    if viewport_rect:
+        vx1_p = float(viewport_rect.get("x", -1e9))
+        vy1_p = float(viewport_rect.get("y", -1e9))
+        vx2_p = vx1_p + float(viewport_rect.get("w", 1400))
+        vy2_p = vy1_p + float(viewport_rect.get("h", 900))
+        for nd_vp in nodes:
+            nx1_p, ny1_p = float(nd_vp.position_x), float(nd_vp.position_y)
+            nx2_p = nx1_p + float(nd_vp.width or 272)
+            ny2_p = ny1_p + float(nd_vp.height or 255)
+            if nx2_p >= vx1_p and nx1_p <= vx2_p and ny2_p >= vy1_p and ny1_p <= vy2_p:
+                in_viewport_ids.add(nd_vp.id)
+                in_viewport_order.append(nd_vp.id)
+
+    aliases = AliasRegistry(
+        nodes,
+        saved_refs=saved_refs,
+        preferred_ids=[*selected_node_ids, *in_viewport_order],
+    )
     by_id = {n.id: n for n in nodes}
 
     sections: list[str] = []
@@ -1603,6 +1982,11 @@ async def build_canvas_blackboard_and_diff(
     )
     if mem_guidance_block:
         sections.append(mem_guidance_block)
+
+    prod_bible = (canvas.settings or {}).get("production_bible") if canvas is not None else None
+    prod_bible_block = _render_production_bible_block(prod_bible)
+    if prod_bible_block:
+        sections.append(prod_bible_block)
 
     char_cards_block = render_character_cards_blackboard(character_cards)
     if char_cards_block:
@@ -1820,6 +2204,7 @@ async def build_canvas_blackboard_and_diff(
         if c.get("node_id"):
             open_comments_by_node.setdefault(str(c["node_id"]), []).append(txt)
 
+    title_counts = Counter((nd.title or "未命名").strip() for nd in media_nodes)
     l1_lines: list[str] = []
     bg_count = 0
     for n in media_nodes:
@@ -1834,12 +2219,23 @@ async def build_canvas_blackboard_and_diff(
             tags.append("已选中")
         if n.id in touch_set:
             tags.append("本轮操作")
+        if n.id in in_viewport_ids:
+            tags.append("视野内")
         if cfg.get("locked"):
             tags.append("已锁定")
         if n.id in active_set:
             tags.append("用户正在编辑")
         if n.id in node_to_group_label:
             tags.append(f"组:{node_to_group_label[n.id]}")
+        pins = extract_node_pin_colors(cfg)
+        if pins:
+            pin_lbls = [_PIN_REVIEW_LABELS.get(p, p) for p in pins]
+            tags.append(f"审片标:{'/'.join(pin_lbls)}")
+        card_c = str(cfg.get("card_color") or "").strip()
+        if card_c and card_c.lower() not in ("default", "none", "slate"):
+            tags.append(f"卡色:{card_c}")
+        if str(out.get("last_frame_url") or "").strip():
+            tags.append("可抽尾帧")
         tag_str = f" [{'·'.join(tags)}]" if tags else ""
 
         cfg_params = dict(cfg.get("params") or {})
@@ -1889,7 +2285,10 @@ async def build_canvas_blackboard_and_diff(
         if n.status == "failed" and out.get("error"):
             err_prefix = f"失败原因:{str(out['error']).replace(chr(10), ' ')[:140]} | "
 
-        raw_cfg_prompt = str(cfg.get("prompt") or "").replace("\n", " ").strip()
+        raw_cfg_prompt_orig = str(cfg.get("prompt") or "").strip()
+        raw_out_prompt_orig = str(out.get("prompt") or "").strip()
+        raw_cfg_prompt = raw_cfg_prompt_orig.replace("\n", " ").strip()
+        clipped_p = ""
         prompt_preview = ""
         if raw_cfg_prompt:
             p_cap = 600 if n.id in sel_set else 160
@@ -1900,13 +2299,28 @@ async def build_canvas_blackboard_and_diff(
             )
             prompt_preview = f"已填提示词: {clipped_p}"
 
-        desc = (
+        cur_url = str(out.get("url") or "").strip()
+        cap_url = str(out.get("media_caption_url") or "").strip()
+        trusted_caption = (
             str(out.get("media_caption") or "").replace("\n", " ").strip()[:200]
+            if (not cap_url or cap_url == cur_url)
+            else ""
+        )
+        media_or_text_desc = (
+            trusted_caption
             or str(out.get("text") or "").replace("\n", " ").strip()[:200]
             or (n.summary or "").strip()
-            or prompt_preview
-            or "(空)"
         )
+        if (
+            n.status == "done"
+            and raw_cfg_prompt_orig
+            and raw_cfg_prompt_orig != raw_out_prompt_orig
+        ):
+            base_desc = media_or_text_desc or "已生成成片"
+            desc = f"{base_desc} | ⚠️用户已修改待跑新提示词: {clipped_p}"
+        else:
+            desc = media_or_text_desc or prompt_preview or "(空)"
+
         cmt_note = ""
         if n.id in open_comments_by_node:
             cmt_note = " | 批注: " + "; ".join(open_comments_by_node[n.id][:2])
@@ -1914,9 +2328,17 @@ async def build_canvas_blackboard_and_diff(
         h = int(n.height or 260)
         px_i = int(n.position_x)
         py_i = int(n.position_y)
+        vers_list = list(out.get("versions") or [])
+        ver_str = (
+            f"v{n.version}/共{len(vers_list)}版"
+            if len(vers_list) > 1
+            else f"v{n.version}"
+        )
+        clean_title = (n.title or "未命名").strip() or "未命名"
+        disambig = f"(x={px_i},y={py_i})" if title_counts.get(clean_title, 0) > 1 else ""
         l1_lines.append(
-            f"- {al}{tag_str} ({n.node_type}, 状态:{n.status}, v{n.version}{spec_str}, "
-            f"坐标:({px_i},{py_i}) {w}x{h}) 「{n.title or '未命名'}」: {err_prefix}{desc}{cmt_note}"
+            f"- {al}{tag_str} ({n.node_type}, 状态:{n.status}, {ver_str}{spec_str}, "
+            f"坐标:({px_i},{py_i}) {w}x{h}) 「{clean_title}」{disambig}: {err_prefix}{desc}{cmt_note}"
         )
 
     sections.append("【画布 L1 焦点节点详情（画布实时状态一律以本区为准）】\n" + "\n".join(l1_lines))
@@ -1929,13 +2351,16 @@ async def build_canvas_blackboard_and_diff(
         and e.target_node_id in by_id
     ]
     if focus_edges:
-        e_lines = [
-            f"- {aliases.alias_of(e.source_node_id)}「{by_id[e.source_node_id].title}」"
-            f"{'' if e.source_node_id in focus_ids else '(背景)'} -> "
-            f"{aliases.alias_of(e.target_node_id)}「{by_id[e.target_node_id].title}」"
-            f"{'' if e.target_node_id in focus_ids else '(背景)'}"
-            for e in focus_edges[:36]
-        ]
+        e_lines: list[str] = []
+        for e in focus_edges[:36]:
+            slot_badge = format_edge_slot_badge((e.edge_meta or {}).get("slot"))
+            slot_infix = f" {slot_badge}" if slot_badge else ""
+            e_lines.append(
+                f"- {aliases.alias_of(e.source_node_id)}「{by_id[e.source_node_id].title}」"
+                f"{'' if e.source_node_id in focus_ids else '(背景)'} ->{slot_infix} "
+                f"{aliases.alias_of(e.target_node_id)}「{by_id[e.target_node_id].title}」"
+                f"{'' if e.target_node_id in focus_ids else '(背景)'}"
+            )
         sections.append("焦点连线拓扑:\n" + "\n".join(e_lines))
 
     unresolved_comments_block = _render_unresolved_comments_block(

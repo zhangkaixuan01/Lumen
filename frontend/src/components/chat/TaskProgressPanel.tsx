@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -19,20 +19,25 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { InlineWaitingApprovalBanner } from '@/components/chat/ApprovalCards';
+import {
+  InlineWaitingApprovalBanner,
+  type SelectiveApproveOptions,
+} from '@/components/chat/ApprovalCards';
 import { formatCostCny } from '@/components/chat/chatHelpers';
 import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCard';
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
 import { DeliverablesShowcaseCard } from '@/components/chat/DeliverablesShowcaseCard';
 import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
-import type {
-  QueuedSteerItem,
-  SettingsSection,
-  StreamingThreadState,
+import {
+  type QueuedSteerItem,
+  type SettingsSection,
+  type StreamingThreadState,
+  useRuntimeStore,
 } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
   AgentCostState,
+  EntityLinkItem,
   FloatingAgentReplyState,
   LumenNode,
   TaskBoardItem,
@@ -120,8 +125,11 @@ export function LiveStreamProgressCard({
   rejectingRunId,
   onApproveRun,
   onRejectRun,
+  nodesById,
   nodesByTitle,
   onFocusNode,
+  onPreviewNode,
+  onSendPrompt,
   onOpenSettings,
   visibleQueuedSteers,
   busySteerId,
@@ -140,10 +148,13 @@ export function LiveStreamProgressCard({
   showTaskBoardInCurrent: boolean;
   approvingRunId: string | null;
   rejectingRunId: string | null;
-  onApproveRun: (runId: string) => void;
+  onApproveRun: (runId: string, opts?: SelectiveApproveOptions) => void;
   onRejectRun: (runId: string) => void;
+  nodesById?: Map<string, LumenNode>;
   nodesByTitle: Map<string, LumenNode>;
   onFocusNode: (nodeId: string) => void;
+  onPreviewNode?: (nodeId: string) => void;
+  onSendPrompt?: (text: string, explicitNodeIds?: string[]) => void;
   onOpenSettings: (section: SettingsSection) => void;
   visibleQueuedSteers: QueuedSteerItem[];
   busySteerId?: string | null;
@@ -152,6 +163,30 @@ export function LiveStreamProgressCard({
   renderLiveClientActions: () => ReactNode;
   readOnly?: boolean;
 }) {
+  const fallbackNodesById = useMemo(() => {
+    if (nodesById) return nodesById;
+    const map = new Map<string, LumenNode>();
+    for (const nd of nodesByTitle.values()) {
+      map.set(nd.id, nd);
+    }
+    return map;
+  }, [nodesById, nodesByTitle]);
+
+  const liveRichActions = useMemo(
+    () =>
+      (activeStream?.clientActions ?? []).filter(
+        (a) =>
+          a.action === 'ask_specs' ||
+          a.action === 'present_deliverables' ||
+          a.action === 'compare_candidates',
+      ),
+    [activeStream?.clientActions],
+  );
+
+  const steerReplyText =
+    visibleQueuedSteers.length > 0
+      ? visibleQueuedSteers[visibleQueuedSteers.length - 1].content
+      : null;
   return (
     <div className="lumen-anim-msg space-y-3">
       {/* Status + Live Cost Badge Row */}
@@ -311,6 +346,7 @@ export function LiveStreamProgressCard({
           rejectingRunId={rejectingRunId}
           onApprove={onApproveRun}
           onReject={onRejectRun}
+          onFocusNode={onFocusNode}
           readOnly={readOnly}
         />
       )}
@@ -323,6 +359,45 @@ export function LiveStreamProgressCard({
           onFocusNode={onFocusNode}
           streamingCursor
         />
+      )}
+
+      {/* Live Co-Creation Rich Cards (CreativeSpecsCard / CandidateComparisonCard / DeliverablesShowcaseCard) */}
+      {liveRichActions.length > 0 && (
+        <div className="space-y-2.5">
+          {liveRichActions.map((act, rIdx) =>
+            act.action === 'ask_specs' ? (
+              <CreativeSpecsCard
+                key={`live_specs_${act.label ?? ''}_${rIdx}`}
+                action={act}
+                isLastMessage
+                isRunBusy={false}
+                readOnly={readOnly}
+                nextMessageContent={steerReplyText}
+                onSendPrompt={onSendPrompt ?? (() => {})}
+              />
+            ) : act.action === 'compare_candidates' ? (
+              <CandidateComparisonCard
+                key={`live_cmp_${act.label ?? ''}_${rIdx}`}
+                action={act}
+                nodesById={fallbackNodesById}
+                isRunBusy={false}
+                readOnly={readOnly}
+                nextMessageContent={steerReplyText}
+                onFocusNode={onFocusNode}
+                onPreviewNode={onPreviewNode ?? onFocusNode}
+                onSendPrompt={onSendPrompt ?? (() => {})}
+              />
+            ) : (
+              <DeliverablesShowcaseCard
+                key={`live_deliv_${act.label ?? ''}_${rIdx}`}
+                action={act}
+                nodesById={fallbackNodesById}
+                onFocusNode={onFocusNode}
+                onPreviewNode={onPreviewNode ?? onFocusNode}
+              />
+            ),
+          )}
+        </div>
       )}
 
       {/* Live Client Actions */}
@@ -411,11 +486,21 @@ export function TaskBoardPanel({
   rejectingRunId: string | null;
   onStopRun: () => void;
   onSelectTask: (task: TaskBoardItem) => void;
-  onApproveRun: (runId: string) => void;
+  onApproveRun: (runId: string, opts?: SelectiveApproveOptions) => void;
   onRejectRun: (runId: string) => void;
   readOnly?: boolean;
 }) {
   const completedCount = tasks.filter((t) => t.status === 'completed').length;
+  const isWaitingApproval = Boolean(threadRunStatus === 'waiting_approval' && threadRunId);
+  const progressListTasks = isWaitingApproval
+    ? tasks.filter(
+        (t) =>
+          !(
+            (t.awaitingApproval || t.status === 'pending') &&
+            (!t.runId || t.runId === threadRunId)
+          ),
+      )
+    : tasks;
 
   return (
     <div className="lumen-anim-msg rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
@@ -438,65 +523,72 @@ export function TaskBoardPanel({
         </div>
       </div>
 
-      <div className="space-y-1">
-        {tasks.map((task) => {
-          const isCompleted = task.status === 'completed';
-          const isRunning = task.status === 'running';
-          const isFailed = task.status === 'failed';
-          return (
-            <button
-              key={task.id}
-              type="button"
-              onClick={() => onSelectTask(task)}
-              className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-control cursor-pointer"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                {isCompleted ? (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={2} />
-                ) : isRunning ? (
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
-                ) : isFailed ? (
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" strokeWidth={1.75} />
-                ) : (
-                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                    <span className="h-1.5 w-1.5 rounded-full bg-line-strong" />
+      {progressListTasks.length > 0 && (
+        <div className="space-y-1">
+          {progressListTasks.map((task) => {
+            const isCompleted = task.status === 'completed';
+            const isRunning = task.status === 'running';
+            const isFailed = task.status === 'failed';
+            return (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => onSelectTask(task)}
+                className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-control cursor-pointer"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  {isCompleted ? (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={2} />
+                  ) : isRunning ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                  ) : isFailed ? (
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" strokeWidth={1.75} />
+                  ) : (
+                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                      <span className="h-1.5 w-1.5 rounded-full bg-line-strong" />
+                    </span>
+                  )}
+                  <span
+                    className={`truncate ${
+                      isRunning
+                        ? 'font-medium text-fg'
+                        : isCompleted
+                          ? 'text-fg-muted'
+                          : 'text-fg-faint'
+                    }`}
+                  >
+                    {task.title}
                   </span>
-                )}
-                <span
-                  className={`truncate ${
-                    isRunning
-                      ? 'font-medium text-fg'
-                      : isCompleted
-                        ? 'text-fg-muted'
-                        : 'text-fg-faint'
-                  }`}
-                >
-                  {task.title}
+                </div>
+                <span className="ml-2 shrink-0 font-mono text-[11px] text-fg-faint tabular-nums">
+                  {isCompleted
+                    ? '完成'
+                    : isFailed
+                      ? '失败'
+                      : task.status === 'cancelled'
+                        ? '已跳过'
+                        : `${task.progress}%`}
                 </span>
-              </div>
-              <span className="ml-2 shrink-0 font-mono text-[11px] text-fg-faint tabular-nums">
-                {isCompleted
-                  ? '完成'
-                  : isFailed
-                    ? '失败'
-                    : task.status === 'cancelled'
-                      ? '已停'
-                      : `${task.progress}%`}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
-      {threadRunStatus === 'waiting_approval' && threadRunId && (
+      {isWaitingApproval && threadRunId && (
         <InlineWaitingApprovalBanner
           runId={threadRunId}
+          tasks={tasks}
           approvingRunId={approvingRunId}
           rejectingRunId={rejectingRunId}
           onApprove={onApproveRun}
           onReject={onRejectRun}
+          onFocusNode={(nid) => {
+            const matched = tasks.find((t) => t.targetNodeId === nid);
+            if (matched) onSelectTask(matched);
+          }}
           readOnly={readOnly}
-          className="mt-2.5"
+          className={progressListTasks.length > 0 ? 'mt-2.5' : ''}
         />
       )}
     </div>
@@ -583,6 +675,7 @@ export function FloatingAgentReplyCard({
   nodesByTitle,
   isRunBusy = false,
   readOnly = false,
+  nextMessageContent,
   onFocusNode,
   onPreviewNode,
   onSendPrompt,
@@ -599,6 +692,7 @@ export function FloatingAgentReplyCard({
   nodesByTitle: Map<string, LumenNode>;
   isRunBusy?: boolean;
   readOnly?: boolean;
+  nextMessageContent?: string | null;
   onFocusNode: (nodeId: string) => void;
   onPreviewNode: (nodeId: string) => void;
   onSendPrompt: (text: string, explicitNodeIds?: string[]) => void;
@@ -608,6 +702,52 @@ export function FloatingAgentReplyCard({
   onClientAction: (act: AgentClientAction, key: string) => void;
   onSelectSuggestion: (suggestion: string) => void;
 }) {
+  const storeNextUserContent = useRuntimeStore((s) => {
+    const tid = card.threadId;
+    if (!tid) return null;
+    const list = s.messagesByThread[tid];
+    if (list && list.length > 0) {
+      let assistantIdx = -1;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (m.role === 'assistant' && (!card.runId || !m.runId || m.runId === card.runId)) {
+          assistantIdx = i;
+          break;
+        }
+      }
+      if (assistantIdx >= 0) {
+        for (let j = assistantIdx + 1; j < list.length; j += 1) {
+          const cand = list[j];
+          if (cand.role === 'system_compacted' || cand.role === 'system_stopped') continue;
+          if (cand.role === 'user') return cand.content;
+          break;
+        }
+      }
+    }
+    const steer = s.queuedSteers.find((q) => !q.threadId || q.threadId === tid);
+    return steer ? steer.content : null;
+  });
+
+  const resolvedNextMessageContent =
+    nextMessageContent !== undefined ? nextMessageContent : storeNextUserContent;
+
+  const resolvedEntityLinks = useRuntimeStore((s): EntityLinkItem[] | undefined => {
+    const cardLinks = (card as FloatingAgentReplyState & { entityLinks?: EntityLinkItem[] })
+      .entityLinks;
+    if (cardLinks && cardLinks.length > 0) return cardLinks;
+    const tid = card.threadId;
+    if (!tid) return undefined;
+    const list = s.messagesByThread[tid];
+    if (!list || list.length === 0) return undefined;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      if (m.role === 'assistant' && (!card.runId || !m.runId || m.runId === card.runId)) {
+        return m.entityLinks;
+      }
+    }
+    return undefined;
+  });
+
   const richActions = (card.clientActions ?? []).filter(
     (a) =>
       a.action === 'ask_specs' ||
@@ -692,6 +832,7 @@ export function FloatingAgentReplyCard({
             text={card.content}
             nodesByTitle={nodesByTitle}
             onFocusNode={onFocusNode}
+            {...(resolvedEntityLinks ? { entityLinks: resolvedEntityLinks } : {})}
             compact
           />
         )}
@@ -701,27 +842,29 @@ export function FloatingAgentReplyCard({
             {richActions.map((act, rIdx) =>
               act.action === 'ask_specs' ? (
                 <CreativeSpecsCard
-                  key={`float_specs_${rIdx}`}
+                  key={`float_specs_${act.label ?? ''}_${rIdx}`}
                   action={act}
-                  isLastMessage
+                  isLastMessage={resolvedNextMessageContent === null}
                   isRunBusy={isRunBusy}
                   readOnly={readOnly}
+                  nextMessageContent={resolvedNextMessageContent}
                   onSendPrompt={onSendPrompt}
                 />
               ) : act.action === 'compare_candidates' ? (
                 <CandidateComparisonCard
-                  key={`float_cmp_${rIdx}`}
+                  key={`float_cmp_${act.label ?? ''}_${rIdx}`}
                   action={act}
                   nodesById={nodesById}
                   isRunBusy={isRunBusy}
                   readOnly={readOnly}
+                  nextMessageContent={resolvedNextMessageContent}
                   onFocusNode={onFocusNode}
                   onPreviewNode={onPreviewNode}
                   onSendPrompt={onSendPrompt}
                 />
               ) : (
                 <DeliverablesShowcaseCard
-                  key={`float_deliv_${rIdx}`}
+                  key={`float_deliv_${act.label ?? ''}_${rIdx}`}
                   action={act}
                   nodesById={nodesById}
                   onFocusNode={onFocusNode}

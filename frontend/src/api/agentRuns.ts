@@ -37,6 +37,8 @@ export interface RuntimeActiveRunSnapshot {
   pending_task_ids?: string[];
   partial_thinking?: string;
   partial_text?: string;
+  client_actions?: Record<string, unknown>[];
+  suggestions?: string[];
 }
 
 export interface RuntimeSnapshotResponse {
@@ -84,6 +86,7 @@ export interface RuntimeSnapshotResponse {
   folder_character_cards?: CharacterCardItem[];
   canvas_character_cards?: CharacterCardItem[];
   comments?: CanvasCommentItem[];
+  production_bible?: Record<string, unknown> | null;
   folder_can_edit?: boolean | null;
   folder_access_role?: AccessRole | null;
   folder_pending_request_id?: string | null;
@@ -105,6 +108,10 @@ export interface RuntimeSnapshotResponse {
     status: string;
     progress: number;
     error?: string | null;
+    awaiting_approval?: boolean;
+    estimated_cny?: number;
+    modality?: string;
+    depends_on?: string[];
   }[];
 }
 
@@ -131,6 +138,8 @@ export async function triggerReceptionRun(
     generationMode?: GenerationAutonomy;
     pointAnchor?: { x: number; y: number } | null;
     annotations?: Record<string, unknown>[];
+    viewportRect?: { x: number; y: number; w: number; h: number; zoom?: number } | null;
+    characterIds?: string[];
     clientId?: string;
   },
   ): Promise<{
@@ -156,6 +165,8 @@ export async function triggerReceptionRun(
       generation_mode: options?.generationMode ?? null,
       point_anchor: options?.pointAnchor ?? null,
       annotations: options?.annotations ?? [],
+      viewport_rect: options?.viewportRect ?? null,
+      character_ids: options?.characterIds ?? [],
       client_id: options?.clientId ?? getClientId(),
     }),
   });
@@ -171,12 +182,31 @@ export async function stopReceptionRunApi(canvasId: string, runId: string): Prom
   if (!res.ok) throw new Error(await parseErrorMessage(res, '停止任务失败'));
 }
 
-export async function approveRunGenerationsApi(canvasId: string, runId: string): Promise<void> {
+export async function approveRunGenerationsApi(
+  canvasId: string,
+  runId: string,
+  options?: { approvedTaskIds?: string[]; skippedTaskIds?: string[] },
+): Promise<{
+  status: string;
+  run_id: string;
+  approved_task_ids?: string[];
+  skipped_task_ids?: string[];
+}> {
+  const hasBody = Boolean(options?.approvedTaskIds || options?.skippedTaskIds);
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/approve`, {
     method: 'POST',
-    headers: authHeaders(),
+    headers: authHeaders(hasBody ? { 'Content-Type': 'application/json' } : undefined),
+    ...(hasBody
+      ? {
+          body: JSON.stringify({
+            ...(options?.approvedTaskIds ? { approved_task_ids: options.approvedTaskIds } : {}),
+            ...(options?.skippedTaskIds ? { skipped_task_ids: options.skippedTaskIds } : {}),
+          }),
+        }
+      : {}),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '确认继续生成失败'));
+  return res.json();
 }
 
 export async function rejectRunGenerationsApi(canvasId: string, runId: string): Promise<void> {
@@ -345,6 +375,7 @@ export function subscribeCanvasEvents(
     'canvas.access.revoked',
     'canvas.character_cards.updated',
     'canvas.comments.updated',
+    'canvas.settings.updated',
     'notification.created',
   ];
 

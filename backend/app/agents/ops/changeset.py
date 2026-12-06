@@ -1,7 +1,8 @@
-"""Changeset summarization, confirmed node deletion, and conflict-aware Run revert."""
+"""Changeset summarization, confirmed node deletion, and conflict-aware lossless Run revert."""
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from sqlalchemy import select
@@ -22,8 +23,18 @@ from app.agents.ops.spatial import _recompute_group_bounds
 from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
+from app.models.library import WorkflowTemplate
 from app.models.task import AgentRun
 from app.models.thread import Message
+
+_CANVAS_LOCK_KINDS = frozenset(
+    {
+        "rename_canvas",
+        "comment",
+        "upsert_character_card",
+        "upsert_production_bible",
+    }
+)
 
 
 def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
@@ -49,11 +60,13 @@ def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
             "rename_canvas",
             "comment",
             "upsert_character_card",
+            "upsert_production_bible",
+            "save_template",
         ):
             counts["updated"] += 1
         elif kind == "delete_node":
             counts["deleted"] += 1
-        elif kind in ("create_edge", "delete_edge"):
+        elif kind in ("create_edge", "delete_edge", "update_edge"):
             counts["connected"] += 1
         elif kind in ("create_group", "delete_group", "update_group"):
             counts["grouped"] += 1
@@ -64,6 +77,45 @@ def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
         if kind:
             counts["total"] += 1
     return counts
+
+
+def _revert_character_cards_diff(
+    current_cards: list[dict[str, Any]],
+    entry: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Perform ID-scoped diff rollback when `card_id` is recorded, preserving concurrent additions."""
+    card_id = str(entry.get("card_id") or "").strip()
+    if not card_id:
+        return [
+            copy.deepcopy(dict(c))
+            for c in list(entry.get("before_cards") or [])
+            if isinstance(c, dict)
+        ]
+
+    before_card = entry.get("before_card")
+    if isinstance(before_card, dict):
+        restored_card = copy.deepcopy(before_card)
+        before_name_low = str(restored_card.get("name") or "").strip().lstrip("@").strip().lower()
+        updated: list[dict[str, Any]] = []
+        replaced = False
+        for c in current_cards:
+            c_id = str(c.get("id") or "").strip()
+            c_name_low = str(c.get("name") or "").strip().lstrip("@").strip().lower()
+            if not replaced and (c_id == card_id or (before_name_low and c_name_low == before_name_low)):
+                updated.append(restored_card)
+                replaced = True
+            else:
+                updated.append(copy.deepcopy(dict(c)))
+        if not replaced:
+            updated.append(restored_card)
+        return updated
+
+    # `before_card is None` -> card was newly inserted by this op; delete ONLY `card_id`!
+    return [
+        copy.deepcopy(dict(c))
+        for c in current_cards
+        if str(c.get("id") or "").strip() != card_id
+    ]
 
 
 async def execute_confirmed_delete(
@@ -172,7 +224,7 @@ async def execute_confirmed_delete(
             await db.delete(nd)
 
         for g in updated_groups:
-            _recompute_group_bounds(g, by_id)
+            _recompute_group_bounds(g, by_id, push_apart=False)
 
         target_cfm["status"] = "approved"
         target_cfm["deleted_node_ids"] = deleted_node_ids
@@ -268,9 +320,10 @@ async def revert_run_changeset(
     db: AsyncSession,
     run: AgentRun,
 ) -> dict[str, Any]:
-    """Conflict-aware revert of an AgentRun's changeset under row lock & emit `run.reverted`."""
+    """Conflict-aware lossless revert of an AgentRun's changeset under row lock & emit `run.reverted`."""
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
-    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
+    if is_pg:
         stmt = stmt.with_for_update()
     locked_run = (await db.scalar(stmt)) or run
 
@@ -285,9 +338,18 @@ async def revert_run_changeset(
     if not changeset:
         return {"run_id": locked_run.id, "reverted": 0, "skipped": []}
 
-    canvas = await db.scalar(
-        select(Canvas).where(Canvas.id == locked_run.canvas_id).execution_options(populate_existing=True)
+    touches_canvas_settings = any(
+        str(e.get("kind") or "") in _CANVAS_LOCK_KINDS for e in changeset
     )
+    canvas_stmt = (
+        select(Canvas)
+        .where(Canvas.id == locked_run.canvas_id)
+        .execution_options(populate_existing=True)
+    )
+    if is_pg and touches_canvas_settings:
+        canvas_stmt = canvas_stmt.with_for_update()
+    canvas = await db.scalar(canvas_stmt)
+
     reverted_count = 0
     skipped: list[dict[str, str]] = []
     upserted_nodes: dict[str, CanvasNode] = {}
@@ -341,6 +403,10 @@ async def revert_run_changeset(
 
     reverted_canvas_title: str | None = None
     reverted_comments: list[dict[str, Any]] | None = None
+    has_reverted_bible = False
+    reverted_bible_val: dict[str, Any] | None = None
+    reverted_canvas_cards: list[dict[str, Any]] | None = None
+    reverted_folder_cards: dict[str, list[dict[str, Any]]] = {}
 
     for entry in reversed(changeset):
         kind = str(entry.get("kind") or "")
@@ -393,27 +459,34 @@ async def revert_run_changeset(
         elif kind in ("update_node", "move_node", "set_version", "node_flag", "update_group"):
             nid = str(entry.get("node_id") or "")
             before = dict(entry.get("before") or {})
+            has_before_output = isinstance(entry.get("before_output"), dict)
             nd = await db.get(CanvasNode, nid) if nid else None
-            if nd is None or not before:
+            if nd is None or (not before and not has_before_output):
                 continue
             if nd.id in conflicted_node_ids:
                 _record_skip(nd)
                 continue
-            if "title" in before and before["title"] is not None:
-                nd.title = str(before["title"])
-            nd.status = str(before.get("status") or nd.status)
-            if before.get("position_x") is not None:
-                nd.position_x = float(before["position_x"])
-            if before.get("position_y") is not None:
-                nd.position_y = float(before["position_y"])
-            nd.width = before.get("width")
-            nd.height = before.get("height")
-            nd.config = dict(before.get("config") or {})
-            nd.output = dict(before.get("output") or {})
-            nd.summary = str(before.get("summary") or "")
-            nd.version = int(before.get("version") or 1)
-            flag_modified(nd, "config")
-            flag_modified(nd, "output")
+            if before:
+                if "title" in before and before["title"] is not None:
+                    nd.title = str(before["title"])
+                nd.status = str(before.get("status") or nd.status)
+                if before.get("position_x") is not None:
+                    nd.position_x = float(before["position_x"])
+                if before.get("position_y") is not None:
+                    nd.position_y = float(before["position_y"])
+                nd.width = before.get("width")
+                nd.height = before.get("height")
+                nd.config = dict(before.get("config") or {})
+                nd.output = dict(before.get("output") or {})
+                nd.summary = str(before.get("summary") or "")
+                nd.version = int(before.get("version") or 1)
+                flag_modified(nd, "config")
+                flag_modified(nd, "output")
+            else:
+                nd.output = dict(entry["before_output"])
+                if entry.get("before_version") is not None:
+                    nd.version = int(entry["before_version"])
+                flag_modified(nd, "output")
             upserted_nodes[nd.id] = nd
             reverted_count += 1
 
@@ -575,6 +648,15 @@ async def revert_run_changeset(
                     upserted_edges[ed.id] = ed
                     reverted_count += 1
 
+        elif kind == "update_edge":
+            eid = str(entry.get("edge_id") or "")
+            ed = await db.get(CanvasEdge, eid) if eid else None
+            if ed is not None and ed.id not in removed_edge_ids:
+                ed.edge_meta = copy.deepcopy(dict(entry.get("before_edge_meta") or {}))
+                flag_modified(ed, "edge_meta")
+                upserted_edges[ed.id] = ed
+                reverted_count += 1
+
         elif kind == "layout":
             moved_back_any = False
             for pos in list(entry.get("before_positions") or []):
@@ -604,37 +686,105 @@ async def revert_run_changeset(
 
         elif kind == "comment" and canvas is not None:
             cid = str(entry.get("comment_id") or "")
+            action = str(entry.get("action") or "")
             c_settings = dict(canvas.settings or {})
             comments = [
-                dict(c) for c in list(c_settings.get("comments") or []) if isinstance(c, dict)
+                copy.deepcopy(dict(c))
+                for c in list(c_settings.get("comments") or [])
+                if isinstance(c, dict)
             ]
-            if entry.get("action") == "add":
+            if action == "add":
                 comments = [c for c in comments if c.get("id") != cid]
-            elif entry.get("action") == "resolve":
+            elif action == "resolve":
                 for c in comments:
                     if c.get("id") == cid:
-                        c["resolved"] = False
+                        c["resolved"] = bool(entry.get("before_resolved", False))
+            elif action == "reply":
+                reply_id = str(entry.get("reply_id") or "")
+                for c in comments:
+                    if c.get("id") == cid:
+                        if reply_id:
+                            c["replies"] = [
+                                r
+                                for r in list(c.get("replies") or [])
+                                if isinstance(r, dict) and str(r.get("id") or "") != reply_id
+                            ]
+                        c["resolved"] = bool(
+                            entry.get("before_resolved", c.get("resolved", False))
+                        )
             c_settings["comments"] = comments
             canvas.settings = c_settings
             flag_modified(canvas, "settings")
             reverted_comments = comments
             reverted_count += 1
 
+        elif kind == "upsert_production_bible" and canvas is not None:
+            c_settings = dict(canvas.settings or {})
+            before_bible = entry.get("before_bible")
+            if isinstance(before_bible, dict):
+                restored_bible = copy.deepcopy(before_bible)
+                c_settings["production_bible"] = restored_bible
+                reverted_bible_val = restored_bible
+            else:
+                c_settings.pop("production_bible", None)
+                reverted_bible_val = None
+            canvas.settings = c_settings
+            flag_modified(canvas, "settings")
+            has_reverted_bible = True
+            reverted_count += 1
+
+        elif kind == "save_template":
+            tpl_id = str(entry.get("template_id") or "")
+            tpl = await db.get(WorkflowTemplate, tpl_id) if tpl_id else None
+            if tpl is not None:
+                src_cid = str((tpl.graph_data or {}).get("source_canvas_id") or "")
+                run_uid = str(state.get("requester_user_id") or "")
+                owns_tpl = (
+                    src_cid == locked_run.canvas_id
+                    or (canvas is not None and canvas.user_id and tpl.user_id == canvas.user_id)
+                    or (run_uid and tpl.user_id == run_uid)
+                    or tpl.user_id is None
+                )
+                if owns_tpl:
+                    await db.delete(tpl)
+                    reverted_count += 1
+
         elif kind == "upsert_character_card":
-            before_cards = list(entry.get("before_cards") or [])
             if entry.get("scope") == "folder" and entry.get("folder_id"):
-                fld = await db.get(CanvasFolder, str(entry["folder_id"]))
+                fld_id = str(entry["folder_id"])
+                fld_stmt = (
+                    select(CanvasFolder)
+                    .where(CanvasFolder.id == fld_id)
+                    .execution_options(populate_existing=True)
+                )
+                if is_pg:
+                    fld_stmt = fld_stmt.with_for_update()
+                fld = await db.scalar(fld_stmt)
                 if fld is not None:
                     f_settings = dict(fld.settings or {})
-                    f_settings["character_cards"] = before_cards
+                    cur_f_cards = [
+                        dict(c)
+                        for c in list(f_settings.get("character_cards") or [])
+                        if isinstance(c, dict)
+                    ]
+                    updated_f_cards = _revert_character_cards_diff(cur_f_cards, entry)
+                    f_settings["character_cards"] = updated_f_cards
                     fld.settings = f_settings
                     flag_modified(fld, "settings")
+                    reverted_folder_cards[fld.id] = updated_f_cards
                     reverted_count += 1
             elif canvas is not None:
                 c_settings = dict(canvas.settings or {})
-                c_settings["character_cards"] = before_cards
+                cur_c_cards = [
+                    dict(c)
+                    for c in list(c_settings.get("character_cards") or [])
+                    if isinstance(c, dict)
+                ]
+                updated_c_cards = _revert_character_cards_diff(cur_c_cards, entry)
+                c_settings["character_cards"] = updated_c_cards
                 canvas.settings = c_settings
                 flag_modified(canvas, "settings")
+                reverted_canvas_cards = updated_c_cards
                 reverted_count += 1
 
     state["reverted"] = True
@@ -660,6 +810,12 @@ async def revert_run_changeset(
                 tm.metadata_json = mmeta
                 flag_modified(tm, "metadata_json")
 
+    sibling_cids_by_folder: dict[str, list[str]] = {}
+    for fld_id in reverted_folder_cards:
+        sibling_cids_by_folder[fld_id] = list(
+            (await db.scalars(select(Canvas.id).where(Canvas.folder_id == fld_id))).all()
+        )
+
     await db.commit()
 
     if reverted_comments is not None:
@@ -673,6 +829,49 @@ async def revert_run_changeset(
                 data={"items": reverted_comments},
             ),
         )
+
+    if has_reverted_bible:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="canvas.settings.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={
+                    "production_bible": reverted_bible_val,
+                    "settings": {"production_bible": reverted_bible_val},
+                },
+            ),
+        )
+
+    if reverted_canvas_cards is not None:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="canvas.character_cards.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={"scope": "canvas", "items": reverted_canvas_cards},
+            ),
+        )
+
+    for fld_id, f_cards in reverted_folder_cards.items():
+        targets = list(
+            dict.fromkeys([locked_run.canvas_id, *sibling_cids_by_folder.get(fld_id, [])])
+        )
+        for target_cid in targets:
+            await _safe_publish(
+                target_cid,
+                CanvasEvent(
+                    type="canvas.character_cards.updated",
+                    canvas_id=target_cid,
+                    run_id=locked_run.id,
+                    thread_id=locked_run.thread_id if target_cid == locked_run.canvas_id else None,
+                    data={"scope": "folder", "folder_id": fld_id, "items": f_cards},
+                ),
+            )
 
     if upserted_nodes or upserted_edges or reverted_canvas_title is not None:
         patch_data: dict[str, Any] = {

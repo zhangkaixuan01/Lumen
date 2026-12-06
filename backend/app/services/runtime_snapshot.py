@@ -166,8 +166,65 @@ async def build_canvas_runtime_snapshot(
                     req_uid = (rst.get("run_config") or {}).get("requester_user_id")
                     healed_run_events.append((r.id, r.thread_id, req_uid))
                     healed_orphan = True
+    # Heal stale (>10m, unlocked, no active TaskItem) orphan `CanvasNode.status == "generating"` nodes
+    stale_gen_nodes = list(
+        (
+            await db.scalars(
+                select(CanvasNode)
+                .where(CanvasNode.canvas_id == canvas_id, CanvasNode.status == "generating")
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    healed_orphan_gen_nodes: list[tuple[str, str, str]] = []
+    for gnd in stale_gen_nodes:
+        g_ts = gnd.updated_at or gnd.created_at
+        if g_ts and g_ts.tzinfo is None:
+            g_ts = g_ts.replace(tzinfo=UTC)
+        g_age_sec = (now_utc - g_ts).total_seconds() if g_ts else 999.0
+        if g_age_sec <= 600.0:
+            continue
+        if await _check_node_locked_fail_closed(gnd.id, redis_conn):
+            continue
+        active_ti_id = await db.scalar(
+            select(TaskItem.id)
+            .where(
+                TaskItem.target_node_id == gnd.id,
+                TaskItem.status.in_(("pending", "ready", "running")),
+            )
+            .limit(1)
+        )
+        if active_ti_id is not None:
+            continue
+        g_out = dict(gnd.output or {})
+        has_g_out = bool(g_out.get("url") or str(g_out.get("text") or "").strip())
+        orphan_err = "后台任务异常中断，已自动解除占用"
+        gnd.status = "done" if has_g_out else "failed"
+        gnd.output = {**g_out, "error": orphan_err}
+        flag_modified(gnd, "output")
+        healed_orphan_gen_nodes.append((gnd.id, gnd.status, orphan_err))
+        healed_orphan = True
+
     if healed_orphan:
         await db.commit()
+        for g_nid, g_status, g_err in healed_orphan_gen_nodes:
+            try:
+                await _canvases_api.publish_canvas_event(
+                    canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=canvas_id,
+                        node_id=g_nid,
+                        data={
+                            "status": g_status,
+                            "progress": 0,
+                            "error": g_err,
+                            "message": g_err,
+                        },
+                    ),
+                )
+            except Exception:
+                pass
         for rid, nid, n_status in healed_node_events:
             try:
                 await _canvases_api.publish_canvas_event(
@@ -251,6 +308,12 @@ async def build_canvas_runtime_snapshot(
                     "status": ti.status,
                     "progress": ti.progress,
                     "error": ti.error_message,
+                    "awaiting_approval": bool(meta.get("awaiting_approval")),
+                    "estimated_cny": float(meta.get("estimated_cny") or 0.0),
+                    "modality": meta.get("modality")
+                    or (ti.assigned_agent or "").removesuffix("_agent")
+                    or None,
+                    "depends_on": list(ti.depends_on or []),
                 }
             )
 
@@ -283,6 +346,8 @@ async def build_canvas_runtime_snapshot(
                 "waiting_titles": p_titles,
                 "pending_titles": p_titles,
                 "pending_task_ids": p_ids,
+                "client_actions": list(ar_state.get("client_actions") or []),
+                "suggestions": list(ar_state.get("suggestions") or []),
                 "partial_thinking": str(ar_state.get("partial_thinking") or ""),
                 "partial_text": str(ar_state.get("partial_text") or ""),
             }
@@ -374,6 +439,7 @@ async def build_canvas_runtime_snapshot(
             list((folder.settings or {}).get("character_cards") or []) if folder else []
         ),
         "canvas_character_cards": list((canvas.settings or {}).get("character_cards") or []),
+        "production_bible": (canvas.settings or {}).get("production_bible"),
         "comments": list((canvas.settings or {}).get("comments") or []),
         "threads": [ThreadRead.model_validate(t).model_dump(mode="json") for t in threads],
         "messages_by_thread": messages_by_thread,

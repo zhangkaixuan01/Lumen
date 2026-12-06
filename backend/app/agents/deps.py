@@ -102,6 +102,7 @@ class AgentDeps:
 
     # Live context inputs
     selected_node_ids: list[str] = field(default_factory=list)
+    explicit_character_ids: list[str] = field(default_factory=list)
     point_anchor: dict[str, float] | None = None
     spatial_annotations: list[dict[str, Any]] = field(default_factory=list)
     attachments: list[dict[str, Any]] = field(default_factory=list)
@@ -121,9 +122,12 @@ class AgentDeps:
 
     # Generation batch tracking inside this Run
     dispatched_generation_batches: int = 0
+    unapproved_spent_cny: float = 0.0
     active_generation_task_ids: list[str] = field(default_factory=list)
     waiting_approval_task_ids: list[str] = field(default_factory=list)
     node_retry_counts: dict[str, int] = field(default_factory=dict)
+    node_aesthetic_reroll_counts: dict[str, int] = field(default_factory=dict)
+    pending_spec_confirmation: bool = False
 
     # Control signals set by tools and read by agent_runner after CallToolsNode
     suspend_reason: str | None = None  # "waiting_generation" | "waiting_approval" | "budget_exhausted" | "cancelled"

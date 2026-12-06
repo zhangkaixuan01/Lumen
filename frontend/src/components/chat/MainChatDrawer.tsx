@@ -34,8 +34,14 @@ import {
   triggerReceptionRun,
   uploadAssetApi,
 } from '@/api';
-import { DrawerDeleteConfirmationCards } from '@/components/chat/ApprovalCards';
-import { ChatMessageCard } from '@/components/chat/ChatMessageCard';
+import {
+  DrawerDeleteConfirmationCards,
+  type SelectiveApproveOptions,
+} from '@/components/chat/ApprovalCards';
+import {
+  ChatMessageCard,
+  type SendPromptOptions,
+} from '@/components/chat/ChatMessageCard';
 import {
   AgentSignalBars,
   formatTokens,
@@ -81,7 +87,11 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
-import { findNonOverlappingPosition, resolveViewportFlowCenter } from '@/lib/viewportGeometry';
+import {
+  findNonOverlappingPosition,
+  resolveViewportFlowCenter,
+  resolveViewportFlowRect,
+} from '@/lib/viewportGeometry';
 import {
   flushPendingNodeMutations,
   mergeActiveCharacterCards,
@@ -96,6 +106,7 @@ import {
 } from '@/store/useRuntimeStore';
 import {
   type AgentClientAction,
+  type CharacterCardItem,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_LIMIT_TOKENS,
   DEFAULT_PRECOMPACT_TOKENS,
@@ -104,6 +115,100 @@ import {
 } from '@/types/canvas';
 
 const EMPTY_REACTIONS: string[] = [];
+
+function getNodeLatestTimestamp(node: LumenNode): number {
+  if (node.type !== 'mediaNode') return 0;
+  const versions = node.data.output?.versions;
+  if (!versions || versions.length === 0) return 0;
+  for (let i = versions.length - 1; i >= 0; i -= 1) {
+    const raw = versions[i]?.created_at;
+    if (raw) {
+      const ts = Date.parse(raw);
+      if (Number.isFinite(ts)) return ts;
+    }
+  }
+  return 0;
+}
+
+function shouldPreferNodeForTitle(
+  candidate: LumenNode,
+  candIdx: number,
+  existing: LumenNode,
+  existIdx: number,
+  selectedSet: Set<string>,
+): boolean {
+  const candSel = selectedSet.has(candidate.id) || Boolean(candidate.selected);
+  const existSel = selectedSet.has(existing.id) || Boolean(existing.selected);
+  if (candSel !== existSel) return candSel;
+
+  const candTs = getNodeLatestTimestamp(candidate);
+  const existTs = getNodeLatestTimestamp(existing);
+  if (candTs !== existTs) return candTs > existTs;
+
+  const candHasOutput =
+    candidate.type === 'mediaNode' &&
+    Boolean(candidate.data.output?.url || candidate.data.output?.text);
+  const existHasOutput =
+    existing.type === 'mediaNode' &&
+    Boolean(existing.data.output?.url || existing.data.output?.text);
+  if (candHasOutput !== existHasOutput) return candHasOutput;
+
+  return candIdx >= existIdx;
+}
+
+function resolvePromptCharacterIds(
+  text: string,
+  cards: CharacterCardItem[],
+  composerPickedIds: string[],
+  retryIds?: string[],
+): string[] {
+  const resolved = new Set<string>();
+  for (const rid of retryIds ?? []) {
+    if (rid) resolved.add(rid);
+  }
+  if (!text.trim() || cards.length === 0) {
+    return Array.from(resolved);
+  }
+
+  const pickedSet = new Set(composerPickedIds);
+  const sortedCards = [...cards]
+    .filter((c) => Boolean(c.id && c.name?.trim()))
+    .sort((a, b) => b.name.trim().length - a.name.trim().length);
+
+  const consumedSpans: [number, number][] = [];
+  const isOverlapping = (start: number, end: number) =>
+    consumedSpans.some(([s, e]) => start < e && end > s);
+
+  for (const card of sortedCards) {
+    const name = card.name.trim();
+    if (!name) continue;
+    const mentionToken = `@${name}`;
+    let searchFrom = 0;
+    let matchedAt = false;
+    while (searchFrom < text.length) {
+      const idx = text.indexOf(mentionToken, searchFrom);
+      if (idx < 0) break;
+      const end = idx + mentionToken.length;
+      if (!isOverlapping(idx, end)) {
+        consumedSpans.push([idx, end]);
+        matchedAt = true;
+      }
+      searchFrom = idx + 1;
+    }
+    if (matchedAt) {
+      resolved.add(card.id);
+      continue;
+    }
+    if (
+      pickedSet.has(card.id) &&
+      (text.includes(`[${name}]`) || text.includes(`「${name}」`) || text.includes(name))
+    ) {
+      resolved.add(card.id);
+    }
+  }
+
+  return Array.from(resolved);
+}
 
 function isDefaultReceptionTitle(title?: string | null): boolean {
   return (
@@ -163,13 +268,30 @@ export function MainChatDrawer({
         const thumb = n.data.output?.thumbnail_url || '';
         const url = n.data.output?.url || '';
         const txt = String(n.data.output?.text || n.data.prompt || '');
-        sig += `M:${n.id}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${txt.length}:${txt.slice(0, 120)}|`;
+        const versions = n.data.output?.versions;
+        const lastVerTs =
+          versions && versions.length > 0
+            ? (versions[versions.length - 1]?.created_at ?? '')
+            : '';
+        sig += `M:${n.id}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${lastVerTs}:${txt.length}:${txt.slice(0, 120)}|`;
       } else if (n.type === 'groupNode') {
         const members = (n.data.memberNodeIds ?? []).join(',');
         sig += `G:${n.id}:${n.data.title}:${n.data.color ?? 'slate'}:${members}|`;
       }
     }
     return sig;
+  });
+
+  const hasDuplicateNodeTitles = useCanvasStore((s) => {
+    const seen = new Set<string>();
+    for (const n of s.nodes) {
+      if (n.hidden || (n.type !== 'mediaNode' && n.type !== 'groupNode')) continue;
+      const t = n.data.title;
+      if (!t) continue;
+      if (seen.has(t)) return true;
+      seen.add(t);
+    }
+    return false;
   });
 
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
@@ -264,6 +386,7 @@ export function MainChatDrawer({
   const [slashDismissedForInput, setSlashDismissedForInput] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [excludedSelectedIds, setExcludedSelectedIds] = useState<Set<string>>(() => new Set());
+  const [composerCharacterIds, setComposerCharacterIds] = useState<string[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<AttachedComposerFile[]>([]);
   const [awaitingSendUploads, setAwaitingSendUploads] = useState(false);
   const [busySteerId, setBusySteerId] = useState<string | null>(null);
@@ -285,6 +408,7 @@ export function MainChatDrawer({
   const attachedFilesRef = useRef<AttachedComposerFile[]>([]);
   attachedFilesRef.current = attachedFiles;
   const uploadPromisesRef = useRef<Map<string, Promise<UploadedAssetPayload | null>>>(new Map());
+  const mentionedNodeIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
 
   const { dictating, toggleDictation, stopDictation } = useVoiceAsr({
@@ -449,16 +573,35 @@ export function MainChatDrawer({
     [selectedIdsSig],
   );
 
+  const dupTitleSelectedSig = hasDuplicateNodeTitles ? selectedIdsSig : '';
+
   const { nodesById, nodesByTitle, allMentionableNodes } = useMemo(() => {
     void nodeContentSig;
+    const selectedSet = new Set(
+      dupTitleSelectedSig ? dupTitleSelectedSig.slice(0, -1).split(',') : [],
+    );
     const byId = new Map<string, LumenNode>();
     const byTitle = new Map<string, LumenNode>();
+    const titleIdxMap = new Map<string, number>();
     const mentionable: LumenNode[] = [];
-    for (const n of useCanvasStore.getState().nodes) {
+    const curNodes = useCanvasStore.getState().nodes;
+    for (let idx = 0; idx < curNodes.length; idx += 1) {
+      const n = curNodes[idx];
       if (n.hidden) continue;
       if (n.type === 'mediaNode' || n.type === 'groupNode') {
         byId.set(n.id, n);
-        if (n.data.title) byTitle.set(n.data.title, n);
+        const title = n.data.title;
+        if (title) {
+          const existing = byTitle.get(title);
+          const existIdx = titleIdxMap.get(title) ?? -1;
+          if (
+            !existing ||
+            shouldPreferNodeForTitle(n, idx, existing, existIdx, selectedSet)
+          ) {
+            byTitle.set(title, n);
+            titleIdxMap.set(title, idx);
+          }
+        }
         mentionable.push(n);
       }
     }
@@ -467,7 +610,7 @@ export function MainChatDrawer({
       nodesByTitle: byTitle,
       allMentionableNodes: mentionable,
     };
-  }, [nodeContentSig]);
+  }, [dupTitleSelectedSig, nodeContentSig]);
 
   // Prune excludedSelectedIds when nodes are deselected on canvas so re-selecting brings them back
   useEffect(() => {
@@ -535,6 +678,11 @@ export function MainChatDrawer({
     if (item.kind === 'character') {
       const { nextText, nextCaret } = spliceAtMention(input, atMatch, item.card.name || '角色');
       setInput(nextText);
+      if (item.card.id) {
+        setComposerCharacterIds((prev) =>
+          prev.includes(item.card.id) ? prev : [...prev, item.card.id],
+        );
+      }
       setAtMatch(null);
       setAtActiveIdx(0);
       requestAnimationFrame(() => {
@@ -549,6 +697,7 @@ export function MainChatDrawer({
     const nd = item.node;
     const { nextText, nextCaret } = spliceAtMention(input, atMatch, nd.data.title || '节点');
     setInput(nextText);
+    mentionedNodeIdsRef.current.add(nd.id);
     if (!composerRefNodeIds.includes(nd.id)) {
       setComposerRefNodes([...composerRefNodeIds, nd.id]);
     }
@@ -624,6 +773,14 @@ export function MainChatDrawer({
   };
 
   const handleRemoveDrawerRefChip = (rid: string) => {
+    mentionedNodeIdsRef.current.delete(rid);
+    const nd = nodesById.get(rid);
+    const nodeTitle = nd?.data.title?.trim();
+    if (nodeTitle) {
+      const escaped = nodeTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const tokenRe = new RegExp(`@${escaped}(?:\\s+|$)`, 'g');
+      setInput((prev) => (prev.includes(`@${nodeTitle}`) ? prev.replace(tokenRe, '') : prev));
+    }
     if (composerRefNodeIds.includes(rid)) {
       removeComposerRefNode(rid);
     }
@@ -724,6 +881,7 @@ export function MainChatDrawer({
     activeStream?.text,
     activeStream?.thinking,
     activeStream?.steps.length,
+    activeStream?.clientActions?.length,
     visibleConfirmations.length,
     visibleQueuedSteers.length,
   ]);
@@ -946,20 +1104,35 @@ export function MainChatDrawer({
     }
   };
 
-  const handleApproveRun = async (runId: string) => {
+  const handleApproveRun = async (
+    runId: string,
+    opts?: SelectiveApproveOptions,
+  ) => {
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
     if (!activeCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
+    if (opts?.approvedTaskIds && opts.approvedTaskIds.length === 0) {
+      await handleRejectRun(runId);
+      return;
+    }
     setApprovingRunId(runId);
     try {
-      await approveRunGenerationsApi(activeCanvasId, runId);
+      const res = await approveRunGenerationsApi(activeCanvasId, runId, opts);
       useRuntimeStore.getState().setWaitingApprovalMinimized(false);
-      setActiveRun(runId, 'waiting_generation', currentThread?.id);
-      useRuntimeStore
-        .getState()
-        .setComposerBanner({ kind: 'delivered', agentText: '已确认，继续生成...' });
+      const nextStatus =
+        res && typeof (res as { status?: unknown }).status === 'string'
+          ? String((res as { status?: string }).status)
+          : 'waiting_generation';
+      setActiveRun(runId, nextStatus, currentThread?.id);
+      useRuntimeStore.getState().setComposerBanner({
+        kind: 'delivered',
+        agentText:
+          opts?.skippedTaskIds && opts.skippedTaskIds.length > 0
+            ? `已批准 ${opts.approvedTaskIds?.length ?? 0} 项生成，跳过 ${opts.skippedTaskIds.length} 项`
+            : '已确认，继续生成...',
+      });
     } catch (err) {
       showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
     } finally {
@@ -1323,6 +1496,7 @@ export function MainChatDrawer({
     explicitNodeIds?: string[],
     bypassByok = false,
     fromComposer = false,
+    retryOpts?: SendPromptOptions,
   ) => {
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
@@ -1337,7 +1511,8 @@ export function MainChatDrawer({
       return;
     }
 
-    const firstFileName = pendingComposerFiles[0]?.file.name ?? '';
+    const firstFileName =
+      pendingComposerFiles[0]?.file.name ?? retryOpts?.attachments?.[0]?.name ?? '';
     const text =
       rawText.trim() ||
       (firstFileName
@@ -1346,13 +1521,30 @@ export function MainChatDrawer({
     if (!text || !activeCanvasId) return;
 
     const baseNodeIds = explicitNodeIds ?? effectiveComposerRefIds;
-    const submittedAnchor = fromComposer ? useRuntimeStore.getState().pointAnchor : null;
+    const submittedAnchor =
+      retryOpts?.pointAnchor !== undefined
+        ? retryOpts.pointAnchor
+        : fromComposer
+          ? useRuntimeStore.getState().pointAnchor
+          : null;
+    const submittedAnnotations =
+      retryOpts?.rawAnnotations && retryOpts.rawAnnotations.length > 0
+        ? retryOpts.rawAnnotations
+        : undefined;
+    const resolvedCharacterIds = resolvePromptCharacterIds(
+      text,
+      mergedCharacterCards,
+      fromComposer ? composerCharacterIds : [],
+      retryOpts?.characterIds,
+    );
 
     const curProvider = useRuntimeStore.getState().providerStatus;
     if (!bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
       useRuntimeStore
         .getState()
-        .setPendingByokAction(() => sendPrompt(rawText, explicitNodeIds, true, fromComposer));
+        .setPendingByokAction(() =>
+          sendPrompt(rawText, explicitNodeIds, true, fromComposer, retryOpts),
+        );
       showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
       openSettingsModal(true, 'providers');
       return;
@@ -1395,6 +1587,11 @@ export function MainChatDrawer({
 
     const uploadedNodeIds: string[] = [];
     const wireAttachments: Record<string, unknown>[] = [];
+    if (retryOpts?.attachments && retryOpts.attachments.length > 0) {
+      for (const att of retryOpts.attachments) {
+        wireAttachments.push({ ...att });
+      }
+    }
     if (resolvedAssets.length > 0) {
       const basePos = submittedAnchor ?? resolveViewportFlowCenter();
       resolvedAssets.forEach(({ item, asset }, idx) => {
@@ -1454,6 +1651,8 @@ export function MainChatDrawer({
       setAtMatch(null);
       setPointAnchor(null);
       setExcludedSelectedIds(new Set());
+      setComposerCharacterIds([]);
+      mentionedNodeIdsRef.current.clear();
       clearComposerRefNodes();
     }
     isNearBottomRef.current = true;
@@ -1478,6 +1677,14 @@ export function MainChatDrawer({
           wireAttachments.length > 0
             ? (wireAttachments as unknown as MessageAttachmentItem[])
             : undefined,
+        ...(submittedAnchor ? { pointAnchor: submittedAnchor } : {}),
+        ...(submittedAnnotations
+          ? {
+              rawAnnotations: submittedAnnotations,
+              annotationCount: submittedAnnotations.length,
+            }
+          : {}),
+        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
         createdAt: new Date().toISOString(),
       });
       if (!isRunBusy) {
@@ -1486,14 +1693,16 @@ export function MainChatDrawer({
     }
 
     try {
-      if (boundNodeIds.length > 0) {
-        await flushPendingNodeMutations(boundNodeIds);
-      }
+      await flushPendingNodeMutations();
+      const viewportRect = resolveViewportFlowRect();
       const res = await triggerReceptionRun(activeCanvasId, text, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: boundNodeIds,
         attachments: wireAttachments,
         pointAnchor: submittedAnchor,
+        ...(submittedAnnotations ? { annotations: submittedAnnotations } : {}),
+        ...(viewportRect ? { viewportRect } : {}),
+        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       });
       if (res.thread_title && res.thread_id) {
         updateThreadTitle(res.thread_id, res.thread_title);
@@ -1565,12 +1774,12 @@ export function MainChatDrawer({
   handleClientActionRef.current = handleClientAction;
 
   const handleCardSendPrompt = useCallback(
-    (promptText: string, explicitNodeIds?: string[]) => {
+    (promptText: string, explicitNodeIds?: string[], opts?: SendPromptOptions) => {
       if (!useCanvasStore.getState().canEditActiveCanvas) {
         showToast('当前画布为只读浏览模式', 'warning');
         return;
       }
-      void sendPromptRef.current(promptText, explicitNodeIds);
+      void sendPromptRef.current(promptText, explicitNodeIds, false, false, opts);
     },
     [showToast],
   );
@@ -2035,10 +2244,13 @@ export function MainChatDrawer({
                 showTaskBoardInCurrent={showTaskBoardInCurrent}
                 approvingRunId={approvingRunId}
                 rejectingRunId={rejectingRunId}
-                onApproveRun={(rid) => void handleApproveRun(rid)}
+                onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
                 onRejectRun={(rid) => void handleRejectRun(rid)}
+                nodesById={nodesById}
                 nodesByTitle={nodesByTitle}
                 onFocusNode={handleFocusCanvasNode}
+                onPreviewNode={handlePreviewCanvasNode}
+                onSendPrompt={handleCardSendPrompt}
                 onOpenSettings={handleOpenSettings}
                 visibleQueuedSteers={visibleQueuedSteers}
                 busySteerId={busySteerId}
@@ -2082,7 +2294,7 @@ export function MainChatDrawer({
                   if (task.targetNodeId) handleFocusCanvasNode(task.targetNodeId);
                   if (task.threadId) setActiveThreadId(task.threadId);
                 }}
-                onApproveRun={(rid) => void handleApproveRun(rid)}
+                onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
                 onRejectRun={(rid) => void handleRejectRun(rid)}
               />
             )}
@@ -2247,6 +2459,16 @@ export function MainChatDrawer({
               onChange={(e) => {
                 const v = e.target.value;
                 setInput(v);
+                if (mentionedNodeIdsRef.current.size > 0) {
+                  for (const nid of Array.from(mentionedNodeIdsRef.current)) {
+                    const nd = nodesById.get(nid);
+                    const nodeTitle = nd?.data.title?.trim();
+                    if (nodeTitle && !v.includes(`@${nodeTitle}`)) {
+                      mentionedNodeIdsRef.current.delete(nid);
+                      removeComposerRefNode(nid);
+                    }
+                  }
+                }
                 setSlashDismissedForInput(null);
                 setSlashActiveIdx(0);
                 setAtMatch(detectAtMentionAtCursor(v, e.target.selectionStart));

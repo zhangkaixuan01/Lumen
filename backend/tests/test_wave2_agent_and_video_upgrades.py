@@ -763,11 +763,11 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
 
             await db.refresh(dst_img)
             persisted_params = dict((dst_img.config or {}).get("params") or {})
-            assert persisted_params["mask_bbox_pct"] == {"x0": 20, "y0": 30, "x1": 60, "y1": 80}
+            assert "mask_bbox_pct" not in persisted_params
 
             task_row = await db.scalar(select(TaskItem).where(TaskItem.target_node_id == dst_img.id))
             assert task_row is not None
-            assert task_row.result_payload["params"]["mask_bbox_pct"] == {
+            assert task_row.result_payload["ephemeral_inpaint"]["mask_bbox_pct"] == {
                 "x0": 20,
                 "y0": 30,
                 "x1": 60,
@@ -782,6 +782,7 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
                 models=reg,
                 storage=local_storage,
                 params=task_row.result_payload["params"],
+                ephemeral_inpaint=task_row.result_payload["ephemeral_inpaint"],
             )
             assert len(captured_img_reqs) == 1
             ireq = captured_img_reqs[0]

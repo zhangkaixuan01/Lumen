@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic_ai import RunContext
-from sqlalchemy import String, cast, or_, select
+from sqlalchemy import String, and_, cast, or_, select
 
 from app.agents.aliases import is_group_node
 from app.agents.canvas_ops import _is_template_authorized
-from app.agents.context import _escape_memory_guidance_tags, search_thread_history
+from app.agents.context import (
+    _escape_memory_guidance_tags,
+    extract_node_pin_colors,
+    normalize_pin_color,
+    score_search_relevance,
+    search_thread_history,
+)
 from app.agents.deps import AgentDeps
 from app.agents.skills import get_skill_card
 from app.agents.tools.common import _check_loop_breaker, emit_step
@@ -25,9 +31,11 @@ async def search_workspace(
     node_type: str | None = None,
     status: str | None = None,
     in_view: bool = False,
+    pin_color: str | None = None,
+    offset: int = 0,
 ) -> str:
     """统一站内检索工具：
-    - nodes: 在超大画布中按关键词、类型、状态或当前视野检索节点/分组，返回短别名与坐标
+    - nodes: 在超大画布中按关键词、类型、状态、钉色(pin_color)或当前视野检索节点/分组，支持 offset 翻页
     - assets: 检索用户本人与团队素材库中的图片/音频/视频，返回可用于 `create_node(asset_id=...)` 的素材 ID
     - templates: 检索可用工作流模板，返回可用于 `canvas_ops([{op:"apply_template", template_id:...}])` 的模板 ID
     - history: 在当前会话的全部原始消息中检索被压缩前的早期细节
@@ -35,6 +43,8 @@ async def search_workspace(
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    safe_off = max(0, int(offset or 0))
+    norm_pin = normalize_pin_color(pin_color)
     reminder = _check_loop_breaker(
         deps,
         "search_workspace",
@@ -44,6 +54,8 @@ async def search_workspace(
             "node_type": node_type,
             "status": status,
             "in_view": in_view,
+            "pin_color": norm_pin or None,
+            "offset": safe_off,
         },
         is_mutating=False,
     )
@@ -177,7 +189,7 @@ async def search_workspace(
                 ).all()
             )
 
-            proj_hits: list[CanvasNode] = []
+            scored_proj: list[tuple[int, CanvasNode]] = []
             for nd in sib_nodes:
                 if is_group_node(nd) and node_type != "group":
                     continue
@@ -189,37 +201,44 @@ async def search_workspace(
                     continue
                 if status and nd.status != status:
                     continue
+                cfg = dict(nd.config or {})
+                if norm_pin and norm_pin not in extract_node_pin_colors(cfg):
+                    continue
                 sib_cvs = sibling_by_id.get(nd.canvas_id)
                 if sib_cvs is None:
                     continue
                 out = dict(nd.output or {})
-                cfg = dict(nd.config or {})
+                rel_score = 1
                 if q:
+                    cap_ok = not out.get("media_caption_url") or out.get("media_caption_url") == out.get("url")
                     blob = " ".join(
                         [
                             sib_cvs.title or "",
                             nd.title or "",
                             nd.summary or "",
                             str(out.get("text") or "")[:500],
-                            str(out.get("media_caption") or "")[:400],
+                            str(out.get("media_caption") or "")[:400] if cap_ok else "",
                             str(cfg.get("prompt") or "")[:300],
                         ]
-                    ).lower()
-                    if not all(tok in blob for tok in q.split() if tok):
+                    )
+                    rel_score = score_search_relevance(q, blob, title_text=nd.title or "")
+                    if rel_score <= 0:
                         continue
-                proj_hits.append(nd)
+                scored_proj.append((rel_score, nd))
 
-            proj_hits.sort(
+            scored_proj.sort(
                 key=lambda item: (
                     0
                     if (
                         canvas.folder_id
-                        and sibling_by_id[item.canvas_id].folder_id == canvas.folder_id
+                        and sibling_by_id[item[1].canvas_id].folder_id == canvas.folder_id
                     )
                     else 1,
-                    sibling_order.get(item.canvas_id, 999),
+                    -item[0],
+                    sibling_order.get(item[1].canvas_id, 999),
                 )
             )
+            proj_hits = [item[1] for item in scored_proj]
 
             await emit_step(
                 deps,
@@ -230,7 +249,11 @@ async def search_workspace(
             if not proj_hits:
                 return _with_reminder("跨画布项目检索未找到匹配的节点或素材。")
 
-            top_hits = proj_hits[:20]
+            top_hits = proj_hits[safe_off : safe_off + 20]
+            if not top_hits:
+                return _with_reminder(
+                    f"跨画布项目检索共命中 {len(proj_hits)} 项（offset={safe_off} 已超出末尾）。"
+                )
             sibling_assets = list(
                 (
                     await db.scalars(
@@ -301,8 +324,9 @@ async def search_workspace(
                     f"「{safe_nd_title}」: {safe_excerpt}{asset_note}"
                 )
 
+            end_proj = safe_off + len(top_hits)
             body = (
-                f"跨画布项目检索命中 {len(proj_hits)} 项（展示前 {len(top_hits)} 项）：\n"
+                f"跨画布项目检索共命中 {len(proj_hits)} 项（当前展示 {safe_off}..{end_proj}）：\n"
                 "<external_content type='project_workspace' untrusted='true'>\n"
                 + "\n".join(lines)
                 + "\n</external_content>"
@@ -321,9 +345,9 @@ async def search_workspace(
             )
             for nd in all_nodes:
                 deps.aliases.register_node(nd)
-            hits: list[CanvasNode] = []
+            scored_nodes: list[tuple[int, int, CanvasNode]] = []
             vp = deps.viewport_rect
-            for nd in all_nodes:
+            for idx_n, nd in enumerate(all_nodes):
                 if (
                     node_type
                     and nd.node_type != node_type
@@ -332,6 +356,10 @@ async def search_workspace(
                     continue
                 if status and nd.status != status:
                     continue
+                cfg = dict(nd.config or {})
+                nd_pins = extract_node_pin_colors(cfg)
+                if norm_pin and norm_pin not in nd_pins:
+                    continue
                 if in_view and vp:
                     vx1, vy1 = float(vp.get("x", -1e9)), float(vp.get("y", -1e9))
                     vx2, vy2 = vx1 + float(vp.get("w", 1400)), vy1 + float(vp.get("h", 900))
@@ -339,83 +367,151 @@ async def search_workspace(
                     nx2, ny2 = nx1 + float(nd.width or 280), ny1 + float(nd.height or 260)
                     if not (nx2 >= vx1 and nx1 <= vx2 and ny2 >= vy1 and ny1 <= vy2):
                         continue
+                rel_score = 1
                 if q:
                     out = dict(nd.output or {})
-                    cfg = dict(nd.config or {})
+                    cap_ok = not out.get("media_caption_url") or out.get("media_caption_url") == out.get("url")
                     blob = " ".join(
                         [
                             nd.title or "",
                             nd.summary or "",
                             str(out.get("text") or "")[:300],
-                            str(out.get("media_caption") or "")[:300],
-                            str(cfg.get("prompt") or "")[:200],
+                            str(out.get("media_caption") or "")[:300] if cap_ok else "",
+                            str(cfg.get("prompt") or "")[:300],
                         ]
-                    ).lower()
-                    if not all(tok in blob for tok in q.split() if tok):
+                    )
+                    rel_score = score_search_relevance(q, blob, title_text=nd.title or "")
+                    if rel_score <= 0:
                         continue
-                hits.append(nd)
+                scored_nodes.append((rel_score, idx_n, nd))
+            if q:
+                scored_nodes.sort(key=lambda item: (-item[0], item[1]))
+            hits = [item[2] for item in scored_nodes]
             await emit_step(
                 deps,
                 tool="search_workspace",
-                summary=f"在画布检索「{query or node_type or '全部'}」命中 {len(hits)} 项",
-                node_ids=[h.id for h in hits[:5]],
+                summary=f"在画布检索「{query or norm_pin or node_type or '全部'}」命中 {len(hits)} 项",
+                node_ids=[h.id for h in hits[safe_off : safe_off + 5]],
                 tool_call_id=tc_id,
             )
             if not hits:
                 return _with_reminder("画布中未找到匹配节点。")
-            lines = [
-                f"- {deps.aliases.alias_of(h.id)} "
-                f"({'group' if is_group_node(h) else h.node_type}, {h.status}, "
-                f"坐标:({int(h.position_x)},{int(h.position_y)}))「{h.title}」: {(h.summary or '')[:100]}"
-                for h in hits[:25]
-            ]
+            page_nodes = hits[safe_off : safe_off + 25]
+            if not page_nodes:
+                return _with_reminder(
+                    f"画布检索共命中 {len(hits)} 项（offset={safe_off} 已超出末尾）。"
+                )
+            lines = []
+            for h in page_nodes:
+                h_cfg = dict(h.config or {})
+                h_pins = extract_node_pin_colors(h_cfg)
+                h_card_c = str(h_cfg.get("card_color") or "").strip()
+                color_bits: list[str] = []
+                if h_pins:
+                    color_bits.append(f"pin_colors=[{','.join(h_pins)}]")
+                if h_card_c and h_card_c.lower() not in ("default", "none"):
+                    color_bits.append(f"card_color={h_card_c}")
+                color_suffix = f", {', '.join(color_bits)}" if color_bits else ""
+                lines.append(
+                    f"- {deps.aliases.alias_of(h.id)} "
+                    f"({'group' if is_group_node(h) else h.node_type}, {h.status}, "
+                    f"坐标:({int(h.position_x)},{int(h.position_y)}){color_suffix})「{h.title}」: "
+                    f"{(h.summary or '')[:100]}"
+                )
+            end_nodes = safe_off + len(page_nodes)
             return _with_reminder(
-                f"画布检索命中 {len(hits)} 项（展示前 {min(25, len(hits))} 项）：\n"
+                f"画布检索共命中 {len(hits)} 项（当前展示 {safe_off}..{end_nodes}）：\n"
                 + "\n".join(lines)
             )
 
         if scope == "assets":
+            from app.api.v1.teams import get_user_accessible_team_ids
+
             canvas = await db.get(Canvas, deps.canvas_id)
-            where_clauses = [Asset.canvas_id == deps.canvas_id]
-            if deps.requester_user_id:
-                where_clauses.append(cast(Asset.meta, String).contains(deps.requester_user_id))
-            if canvas is not None and canvas.space_type == "team":
-                where_clauses.append(cast(Asset.meta, String).contains("team"))
-            stmt = (
-                select(Asset)
-                .where(or_(*where_clauses))
-                .order_by(Asset.created_at.desc())
-                .limit(300)
+            accessible_tids = set(await get_user_accessible_team_ids(db, deps.requester_user_id))
+            req_uid = str(deps.requester_user_id or "").strip()
+            is_pg = (
+                db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
             )
+            team_authorized = bool(
+                canvas is not None
+                and canvas.space_type == "team"
+                and bool(canvas.team_id)
+                and canvas.team_id in accessible_tids
+            )
+
+            where_clauses: list[Any] = [Asset.canvas_id == deps.canvas_id]
+            if is_pg:
+                if req_uid:
+                    where_clauses.append(Asset.meta.op("->>")("user_id") == req_uid)
+                if team_authorized and canvas is not None and canvas.team_id:
+                    where_clauses.append(
+                        and_(
+                            Asset.meta.op("->>")("space_type") == "team",
+                            Asset.meta.op("->>")("team_id") == str(canvas.team_id),
+                            Asset.meta.op("->>")("saved") == "true",
+                        )
+                    )
+            else:
+                if req_uid:
+                    where_clauses.append(cast(Asset.meta, String).contains(req_uid))
+                if team_authorized and canvas is not None and canvas.team_id:
+                    where_clauses.append(
+                        and_(
+                            cast(Asset.meta, String).contains("team"),
+                            cast(Asset.meta, String).contains(str(canvas.team_id)),
+                        )
+                    )
+
+            stmt = select(Asset).where(or_(*where_clauses))
+            if is_pg:
+                stmt = stmt.where(
+                    or_(
+                        Asset.meta.op("->>")("deleted_from_library").is_(None),
+                        Asset.meta.op("->>")("deleted_from_library") != "true",
+                    )
+                )
             if node_type:
                 stmt = stmt.where(Asset.media_type == node_type)
+            stmt = stmt.order_by(Asset.created_at.desc()).limit(300)
+
             all_assets = list((await db.scalars(stmt)).all())
-            matched_assets: list[Asset] = []
-            for a in all_assets:
+            scored_assets: list[tuple[int, int, Asset]] = []
+            for idx_a, a in enumerate(all_assets):
                 meta = dict(a.meta or {})
                 if meta.get("deleted_from_library"):
                     continue
-                owner = meta.get("user_id")
+                owner = str(meta.get("user_id") or "").strip()
                 visible = bool(
-                    (deps.requester_user_id and owner == deps.requester_user_id)
+                    (req_uid and owner == req_uid)
                     or (a.canvas_id and a.canvas_id == deps.canvas_id)
                     or (
                         canvas is not None
                         and canvas.space_type == "team"
                         and meta.get("space_type") == "team"
                         and bool(meta.get("saved"))
+                        and bool(canvas.team_id)
+                        and meta.get("team_id") == canvas.team_id
+                        and canvas.team_id in accessible_tids
                     )
                 )
                 if not visible:
                     continue
+                rel_score = 1
                 if q:
+                    a_title = str(meta.get("title") or meta.get("filename") or "")
                     blob = (
                         f"{meta.get('title', '')} {meta.get('filename', '')} "
-                        f"{meta.get('tags', '')} {a.media_type}"
-                    ).lower()
-                    if not all(tok in blob for tok in q.split() if tok):
+                        f"{meta.get('tags', '')} {meta.get('prompt', '')} "
+                        f"{meta.get('description', '')} {a.media_type}"
+                    )
+                    rel_score = score_search_relevance(q, blob, title_text=a_title)
+                    if rel_score <= 0:
                         continue
-                matched_assets.append(a)
+                scored_assets.append((rel_score, idx_a, a))
+            if q:
+                scored_assets.sort(key=lambda item: (-item[0], item[1]))
+            matched_assets = [item[2] for item in scored_assets]
             await emit_step(
                 deps,
                 tool="search_workspace",
@@ -424,31 +520,70 @@ async def search_workspace(
             )
             if not matched_assets:
                 return _with_reminder("素材库中未找到匹配素材。")
+            page_assets = matched_assets[safe_off : safe_off + 15]
+            if not page_assets:
+                return _with_reminder(
+                    f"素材库检索共命中 {len(matched_assets)} 项（offset={safe_off} 已超出末尾）。"
+                )
             lines = [
                 f"- asset_id={a.id} ({a.media_type}) "
                 f"「{(a.meta or {}).get('title') or (a.meta or {}).get('filename') or a.id}」"
-                for a in matched_assets[:15]
+                for a in page_assets
             ]
+            end_assets = safe_off + len(page_assets)
             return _with_reminder(
-                "素材库检索结果（可用 create_node(asset_id=...) 放到画布上）：\n" + "\n".join(lines)
+                f"素材库检索共命中 {len(matched_assets)} 项"
+                f"（当前展示 {safe_off}..{end_assets}，可用 create_node(asset_id=...) 放到画布上）：\n"
+                + "\n".join(lines)
             )
 
         if scope == "templates":
             from app.api.v1.teams import get_user_accessible_team_ids
 
             canvas = await db.get(Canvas, deps.canvas_id)
-            accessible_tids = await get_user_accessible_team_ids(db, deps.requester_user_id)
+            accessible_tids = set(await get_user_accessible_team_ids(db, deps.requester_user_id))
+            req_uid = str(deps.requester_user_id or "").strip()
+            is_pg_tpl = (
+                db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+            )
+            tpl_clauses: list[Any] = [WorkflowTemplate.space_type == "public"]
+            if req_uid:
+                tpl_clauses.append(WorkflowTemplate.user_id == req_uid)
+            if accessible_tids:
+                tid_strs = [str(tid) for tid in accessible_tids if tid]
+                tpl_team_col = getattr(WorkflowTemplate, "team_id", None)
+                if tpl_team_col is not None:
+                    tpl_clauses.append(tpl_team_col.in_(tid_strs))
+                elif is_pg_tpl:
+                    tpl_clauses.append(
+                        and_(
+                            WorkflowTemplate.space_type == "team",
+                            or_(
+                                WorkflowTemplate.graph_data.op("->>")("team_id").is_(None),
+                                WorkflowTemplate.graph_data.op("->>")("team_id").in_(tid_strs),
+                            ),
+                        )
+                    )
+                else:
+                    sq_team_sub = [
+                        ~cast(WorkflowTemplate.graph_data, String).contains('"team_id"'),
+                        *[cast(WorkflowTemplate.graph_data, String).contains(t_s) for t_s in tid_strs],
+                    ]
+                    tpl_clauses.append(
+                        and_(WorkflowTemplate.space_type == "team", or_(*sq_team_sub))
+                    )
             all_tpls = list(
                 (
                     await db.scalars(
                         select(WorkflowTemplate)
+                        .where(or_(*tpl_clauses))
                         .order_by(WorkflowTemplate.created_at.desc())
                         .limit(100)
                     )
                 ).all()
             )
-            matched_tpls: list[WorkflowTemplate] = []
-            for t in all_tpls:
+            scored_tpls: list[tuple[int, int, WorkflowTemplate]] = []
+            for idx_t, t in enumerate(all_tpls):
                 if canvas is not None and not _is_template_authorized(
                     t,
                     canvas=canvas,
@@ -456,11 +591,31 @@ async def search_workspace(
                     accessible_team_ids=accessible_tids,
                 ):
                     continue
+                rel_score = 1
                 if q:
-                    blob = f"{t.name} {t.description}".lower()
-                    if not all(tok in blob for tok in q.split() if tok):
+                    gdata = (
+                        dict(t.graph_data or {})
+                        if isinstance(getattr(t, "graph_data", None), dict)
+                        else {}
+                    )
+                    tpl_prompts = " ".join(
+                        f"{nd_i.get('title', '')} {nd_i.get('prompt', '')} "
+                        + (
+                            str((nd_i.get("config") or {}).get("prompt", ""))
+                            if isinstance(nd_i.get("config"), dict)
+                            else ""
+                        )
+                        for nd_i in list(gdata.get("nodes") or [])
+                        if isinstance(nd_i, dict)
+                    )
+                    blob = f"{t.name or ''} {t.description or ''} {tpl_prompts}"
+                    rel_score = score_search_relevance(q, blob, title_text=t.name or "")
+                    if rel_score <= 0:
                         continue
-                matched_tpls.append(t)
+                scored_tpls.append((rel_score, idx_t, t))
+            if q:
+                scored_tpls.sort(key=lambda item: (-item[0], item[1]))
+            matched_tpls = [item[2] for item in scored_tpls]
             await emit_step(
                 deps,
                 tool="search_workspace",
@@ -469,16 +624,25 @@ async def search_workspace(
             )
             if not matched_tpls:
                 return _with_reminder("未找到匹配的工作流模板。")
+            page_tpls = matched_tpls[safe_off : safe_off + 15]
+            if not page_tpls:
+                return _with_reminder(
+                    f"工作流模板检索共命中 {len(matched_tpls)} 项（offset={safe_off} 已超出末尾）。"
+                )
             lines = [
                 f"- template_id={t.id} 「{t.name}」: {(t.description or '')[:100]}"
-                for t in matched_tpls[:15]
+                for t in page_tpls
             ]
+            end_tpls = safe_off + len(page_tpls)
             return _with_reminder(
-                "可用工作流模板（可用 canvas_ops([{op:'apply_template', template_id:...}]) 套用）：\n"
+                f"工作流模板检索共命中 {len(matched_tpls)} 项（当前展示 {safe_off}..{end_tpls}，"
+                "可用 canvas_ops([{op:'apply_template', template_id:...}]) 套用）：\n"
                 + "\n".join(lines)
             )
 
-        hist_hits = await search_thread_history(db, deps.thread_id, query, limit=8)
+        hist_hits = await search_thread_history(
+            db, deps.thread_id, query, limit=safe_off + 8
+        )
         await emit_step(
             deps,
             tool="search_workspace",
@@ -487,8 +651,17 @@ async def search_workspace(
         )
         if not hist_hits:
             return _with_reminder(f"历史对话中未找到与「{query}」相关的记录。")
-        lines = [f"- [{h['time']} {h['role']}]: {h['content']}" for h in hist_hits]
-        return _with_reminder("历史原始对话检索结果：\n" + "\n".join(lines))
+        page_hist = hist_hits[safe_off : safe_off + 8]
+        if not page_hist:
+            return _with_reminder(
+                f"历史原始对话共命中 {len(hist_hits)} 条（offset={safe_off} 已超出末尾）。"
+            )
+        lines = [f"- [{h['time']} {h['role']}]: {h['content']}" for h in page_hist]
+        end_hist = safe_off + len(page_hist)
+        return _with_reminder(
+            f"历史原始对话共命中 {len(hist_hits)} 条（当前展示 {safe_off}..{end_hist}）：\n"
+            + "\n".join(lines)
+        )
 
 
 async def load_skill(

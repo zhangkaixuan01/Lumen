@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic_ai import RunContext, ToolReturn
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic_ai import BinaryContent, RunContext, ToolReturn
+from sqlalchemy import or_, select
 
 from app.agents.aliases import is_group_node
 from app.agents.canvas_ops import _as_str_list, execute_canvas_ops_batch
+from app.agents.context import extract_node_pin_colors, format_edge_slot_badge
 from app.agents.deps import AgentDeps
-from app.agents.perception import perceive_media_nodes_for_agent
+from app.agents.perception import (
+    DEEPSEEK_SUPPORTED_IMAGE_MIMES,
+    MAX_DEEPSEEK_VISION_BYTES,
+    MAX_FLASH_INLINE_IMAGES,
+    VIDEO_KEYFRAMES_PROMPT,
+    LoadedMedia,
+    _normalize_image_for_deepseek_vision,
+    answer_visual_question_with_vlm,
+    build_video_keyframes_sheet,
+    perceive_media_nodes_for_agent,
+    probe_node_media_timeline,
+    resolve_node_version_url,
+)
 from app.agents.tools.common import (
     _check_loop_breaker,
     _drain_steers_suffix,
@@ -22,14 +37,67 @@ from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 
 _CLOSING_EXT_TAG_RE = re.compile(r"</\s*external_content\s*>", re.IGNORECASE)
+_SRT_CUE_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
+)
+_UNREADY_CARD_STATUSES = frozenset({"idle", "queued", "generating", "planning", "needs_review"})
+
+
+class SpecOptionItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    label: str
+    description: str = ""
+
+
+class SpecQuestionItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    header: str
+    question: str = ""
+    multi_select: bool = False
+    options: list[SpecOptionItem] = Field(default_factory=list)
 
 
 def _escape_external_content(text: str) -> str:
     return _CLOSING_EXT_TAG_RE.sub("&lt;/external_content&gt;", text or "")
 
 
+def _format_node_color_meta(cfg: dict[str, Any]) -> str:
+    pins = extract_node_pin_colors(cfg)
+    card_c = str(cfg.get("card_color") or "").strip()
+    bits: list[str] = []
+    if pins:
+        bits.append(f"pin_colors=[{','.join(pins)}]")
+    if card_c and card_c.lower() not in ("default", "none"):
+        bits.append(f"card_color={card_c}")
+    return f" ({', '.join(bits)})" if bits else ""
+
+
+def _parse_srt_cues(text: str) -> list[tuple[float, float]]:
+    cues: list[tuple[float, float]] = []
+    for m in _SRT_CUE_RE.finditer(text or ""):
+        ms1 = m.group(4).ljust(3, "0")[:3]
+        ms2 = m.group(8).ljust(3, "0")[:3]
+        t_start = (
+            int(m.group(1)) * 3600
+            + int(m.group(2)) * 60
+            + int(m.group(3))
+            + int(ms1) / 1000.0
+        )
+        t_end = (
+            int(m.group(5)) * 3600
+            + int(m.group(6)) * 60
+            + int(m.group(7))
+            + int(ms2) / 1000.0
+        )
+        cues.append((round(t_start, 3), round(t_end, 3)))
+    return cues
+
+
 async def canvas_ops(ctx: RunContext[AgentDeps], ops: list[dict[str, Any]]) -> str:
-    """批量执行画布操作（最多 40 项，单事务提交）。支持：
+    """批量执行画布操作（最多 100 项）。支持：
         - create_node: {op:"create_node", ref?, node_type:"text"|"image"|"video"|"audio", \
 title, text?, prompt?, model?, params?, placement?:"right_of"|"left_of"|"below"|"above"|\
 "in_group"|"near_selection"|"at_anchor"|"in_view", anchor?, attachment_index?, asset_id?, \
@@ -38,20 +106,24 @@ card_color?, pin_color?}
         - duplicate_node: {op:"duplicate_node", target, ref?, title?, placement?}
         - move_nodes: {op:"move_nodes", targets:[], placement?, anchor?, dx?, dy?}
         - delete_nodes: {op:"delete_nodes", targets:[], delete_members?:false}（空节点直接删，有内容节点弹确认卡片）
-        - connect / disconnect: {op:"connect"|"disconnect", source, target}
+        - connect / disconnect: {op:"connect"|"disconnect", source, target, slot?}
         - group / ungroup / update_group: {op:"group", ref?, title, color?, members:[]} / \
 {op:"ungroup", target} / {op:"update_group", target, title?, color?, add_members?:[], remove_members?:[]}
-        - auto_layout: {op:"auto_layout", mode:"flow"|"grid"|"row", targets?:[], group?}
+        - auto_layout: {op:"auto_layout", mode:"flow"|"grid"|"row"|"storyboard"|"ab_compare"|\
+"moodboard"|"scenes", targets?:[], group?}
         - set_active_version / split_version: {op:"set_active_version"|"split_version", target, version, ref?, title?}
         - lock / pin: {op:"lock", targets:[], locked?:bool} / {op:"pin", target, color|colors}
-        - add_comment / resolve_comment: {op:"add_comment", text, target?} / {op:"resolve_comment", comment_id}
-        - save_to_assets: {op:"save_to_assets", target, title?}
-        - apply_template: {op:"apply_template", template_id?, query?}
-        - upsert_character_card: {op:"upsert_character_card", name, scope?:"canvas"|"project", \
-role_tag?, description?, negative_prompt?, voice_id?, source_nodes?:[], reference_image_urls?:[]}
-        - export_rough_cut: {op:"export_rough_cut", ref?, video_targets?:[], group?, \
-audio_target?, subtitle_target?, resolution?:"720p"|"1080p", title?}
-        - rename_canvas: {op:"rename_canvas", title}
+        - add_comment / reply_comment / resolve_comment: {op:"add_comment", text, target?} / \
+{op:"reply_comment", comment_id, text, resolve?} / {op:"resolve_comment", comment_id}
+        - save_to_assets / save_template / apply_template: {op:"save_to_assets", target, title?} / \
+{op:"save_template", name, targets?:[], group?} / {op:"apply_template", template_id?, query?}
+        - upsert_character_card / upsert_production_bible: {op:"upsert_character_card", name, \
+scope?:"canvas"|"project", role_tag?, description?, negative_prompt?, voice_id?, source_nodes?:[], \
+reference_image_urls?:[]} / {op:"upsert_production_bible", ...}
+        - export_rough_cut: {op:"export_rough_cut", ref?, video_targets?:[], group?, audio_target?, \
+bgm_target?, subtitle_target?, ratio?:"auto", transition?, resolution?:"720p"|"1080p", title?}
+        - 精修工坊操作: video_clip | extract_video_frame | audio_clip | image_process | \
+rename_canvas（详细参数调 load_skill 查阅）
         """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -96,25 +168,43 @@ async def inspect(
     ctx: RunContext[AgentDeps],
     targets: list[str],
     detail: Literal[
-        "full_text", "versions", "image", "group_members", "upstream", "comments"
+        "full_text",
+        "versions",
+        "image",
+        "keyframes",
+        "timeline",
+        "group_members",
+        "upstream",
+        "comments",
     ] = "full_text",
     offset: int = 0,
     limit: int = 3000,
+    version: int | None = None,
+    question: str | None = None,
 ) -> Any:
     """按需深读画布节点/分组的详细内容：
     - full_text: 读取完整正文或提示词（支持 offset/limit 分页）
-    - versions: 查看所有历史版本列表
-    - image: 查看图像原图（flash 直接返回视觉原图，v4-pro 返回高精度画面描述）
+    - versions: 查看所有历史版本列表（含文本正文、seed、duration、last_frame_url）
+    - image: 查看图像或指定历史版本原图（支持 version=N 与 question=... 定向视觉核查）
+    - keyframes: 提取视频 4~6 帧带时间戳分格胶片进行动作与崩坏审片
+    - timeline: 探测视频/音频真实 FFmpeg 时长、音轨有无、SRT 字幕轴与上下游时长不匹配警告
     - group_members: 查看分组内的所有成员节点及位置摘要
-    - upstream: 查看节点的所有上游连线节点
-    - comments: 查看节点关联或全画布的批注列表
+    - upstream: 查看节点的所有上游连线及连接槽位（首帧/尾帧/参考/音驱/视频参考）
+    - comments: 查看节点关联或全画布的审阅批注及完整回复串
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     reminder = _check_loop_breaker(
         deps,
         "inspect",
-        {"targets": targets, "detail": detail, "offset": offset, "limit": limit},
+        {
+            "targets": targets,
+            "detail": detail,
+            "offset": offset,
+            "limit": limit,
+            "version": version,
+            "question": question,
+        },
         is_mutating=False,
     )
     if deps.loop_breaker_triggered and reminder:
@@ -127,7 +217,7 @@ async def inspect(
         db = deps.db
         resolved_nodes: list[CanvasNode] = []
         for tok in _as_str_list(targets)[:8]:
-            nid = deps.aliases.resolve(tok)
+            nid = deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids)
             if nid:
                 nd = await db.scalar(
                     select(CanvasNode)
@@ -155,10 +245,36 @@ async def inspect(
             )
             if not matched:
                 return _with_reminder("暂无匹配的批注。")
-            lines = [
-                f"- [{c.get('id')}] {'(已解决)' if c.get('resolved') else '(待处理)'} {c.get('text', '')}"
-                for c in matched[:30]
-            ]
+            lines: list[str] = []
+            for c in matched[:30]:
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("id") or "")
+                status_lbl = "(已解决)" if c.get("resolved") else "(待处理)"
+                author = str(c.get("author") or "审阅人").strip()
+                try:
+                    cx = int(float(c.get("x") or 0.0))
+                    cy = int(float(c.get("y") or 0.0))
+                except (TypeError, ValueError):
+                    cx, cy = 0, 0
+                c_nid = str(c.get("node_id") or "").strip()
+                node_ref = ""
+                if c_nid:
+                    c_al = deps.aliases.alias_of(c_nid)
+                    c_title = deps.aliases.id_to_title.get(c_nid, "")
+                    node_ref = f" 节点:{c_al}{f'「{c_title}」' if c_title else ''}"
+                lines.append(
+                    f"- [{cid}] {status_lbl} 作者:{author} 坐标:({cx},{cy}){node_ref}: "
+                    f"{c.get('text', '')}"
+                )
+                for rep in list(c.get("replies") or []):
+                    if not isinstance(rep, dict):
+                        continue
+                    r_author = str(rep.get("author") or "回复").strip()
+                    r_time = str(rep.get("created_at") or "").strip()[:19]
+                    r_txt = str(rep.get("text") or "").strip()
+                    time_sfx = f" ({r_time})" if r_time else ""
+                    lines.append(f"  ↳ [{r_author}{time_sfx}]: {r_txt}")
             return _with_reminder(
                 "<external_content type='canvas_comments' untrusted='true'>\n"
                 + _escape_external_content("\n".join(lines))
@@ -169,7 +285,18 @@ async def inspect(
             return _with_reminder("未找到对应的画布节点或分组。")
 
         touched = [n.id for n in resolved_nodes]
+        eff_cards = list(getattr(deps, "character_cards", None) or [])
+        if not eff_cards and question:
+            cvs_for_cards = await db.get(Canvas, deps.canvas_id)
+            if cvs_for_cards is not None:
+                eff_cards = list((cvs_for_cards.settings or {}).get("character_cards") or [])
+
         if detail == "image":
+            color_notes = [
+                f"- {deps.aliases.alias_of(n.id)}「{n.title}」{_format_node_color_meta(dict(n.config or {}))}"
+                for n in resolved_nodes
+                if _format_node_color_meta(dict(n.config or {}))
+            ]
             bundle = await perceive_media_nodes_for_agent(
                 db=db,
                 nodes=resolved_nodes,
@@ -178,17 +305,24 @@ async def inspect(
                 agent_model_spec=deps.agent_model,
                 requester_user_id=deps.requester_user_id,
                 aliases=deps.aliases,
+                spatial_annotations=deps.spatial_annotations,
+                version=version,
+                question=question,
+                character_cards=eff_cards,
+                deps=deps,
             )
             await emit_step(
                 deps,
                 tool="inspect",
-                summary=f"查看 {len(resolved_nodes)} 个媒体节点画面",
+                summary=f"查看 {len(resolved_nodes)} 个媒体节点画面"
+                + (f" (v{version})" if version is not None else ""),
                 node_ids=touched,
                 tool_call_id=tc_id,
             )
             steer = await _drain_steers_suffix(deps)
+            color_hdr = ("节点标记属性:\n" + "\n".join(color_notes) + "\n") if color_notes else ""
             raw_ctx = _escape_external_content(
-                bundle.context_block or "所选节点暂无可查看的媒体图片。"
+                color_hdr + (bundle.context_block or "所选节点暂无可查看的媒体图片。")
             )
             text_out = _with_reminder(
                 f"<external_content type='canvas_media' untrusted='true'>\n"
@@ -201,6 +335,82 @@ async def inspect(
                 )
             return text_out
 
+        if detail == "keyframes":
+            llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
+            supports_vis = llm_prov.provider_name == "deepseek" and model_id == "deepseek-flash"
+            kf_lines: list[str] = []
+            kf_binaries: list[BinaryContent] = []
+            for nd in resolved_nodes:
+                al = deps.aliases.alias_of(nd.id)
+                c_meta = _format_node_color_meta(dict(nd.config or {}))
+                if nd.node_type != "video":
+                    kf_lines.append(
+                        f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
+                        "如需审阅图片请用 inspect(detail='image')。"
+                    )
+                    continue
+                v_url, _v_meta, _is_hist = resolve_node_version_url(nd, version)
+                if not v_url:
+                    ver_lbl = f" v{version}" if version is not None else ""
+                    kf_lines.append(f"- {al}「{nd.title}」{c_meta} 暂无可用的{ver_lbl}视频文件。")
+                    continue
+                sheet_png = await build_video_keyframes_sheet(
+                    v_url,
+                    num_frames=5,
+                    storage=deps.storage,
+                    node=nd,
+                    db=db,
+                    requester_user_id=deps.requester_user_id,
+                )
+                ver_tag = f" [v{version}]" if version is not None else ""
+                if not sheet_png:
+                    kf_lines.append(
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：未能提取关键帧胶片（视频尚未就绪或格式不支持）。"
+                    )
+                    continue
+                nb, nm, tw, th = _normalize_image_for_deepseek_vision(sheet_png, "image/png")
+                if supports_vis and nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
+                    if len(kf_binaries) < MAX_FLASH_INLINE_IMAGES:
+                        kf_binaries.append(BinaryContent(data=nb, media_type=nm))
+                    q_sfx = f"；请重点核查：{question}" if question else ""
+                    kf_lines.append(
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：已提取 5 帧带时间戳分格胶片 ({tw}x{th}){q_sfx}"
+                    )
+                else:
+                    sheet_uri = LoadedMedia(mime_type=nm, url=v_url, size=len(nb), data=nb).to_data_uri()
+                    vlm_q = (question or "").strip() or VIDEO_KEYFRAMES_PROMPT
+                    ans = await answer_visual_question_with_vlm(
+                        question=vlm_q,
+                        models=deps.models,
+                        image_urls=[sheet_uri],
+                        character_cards=eff_cards,
+                        storage=deps.storage,
+                        node=nd,
+                        db=db,
+                        requester_user_id=deps.requester_user_id,
+                    )
+                    kf_lines.append(
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta} 关键帧审片报告：\n"
+                        f"  {ans or '（未配置可用多模态模型，暂无法解析关键帧细节）'}"
+                    )
+
+            await emit_step(
+                deps,
+                tool="inspect",
+                summary=f"提取 {len(resolved_nodes)} 个视频关键帧胶片",
+                node_ids=touched,
+                tool_call_id=tc_id,
+            )
+            steer = await _drain_steers_suffix(deps)
+            kf_body = _escape_external_content("\n".join(kf_lines))
+            kf_out = _with_reminder(
+                f"<external_content type='canvas_video_keyframes' untrusted='true'>\n"
+                f"{kf_body}\n</external_content>{steer}"
+            )
+            if kf_binaries:
+                return ToolReturn(return_value=kf_out, content=kf_binaries)
+            return kf_out
+
         lines_out: list[str] = []
         safe_off = max(0, int(offset or 0))
         safe_lim = max(200, min(8000, int(limit or 3000)))
@@ -208,6 +418,7 @@ async def inspect(
             al = deps.aliases.alias_of(nd.id)
             out = dict(nd.output or {})
             cfg = dict(nd.config or {})
+            c_meta = _format_node_color_meta(cfg)
             if detail == "full_text":
                 body = str(out.get("text") or cfg.get("prompt") or "")
                 start = min(safe_off, len(body))
@@ -217,24 +428,62 @@ async def inspect(
                     if len(body) > len(chunk)
                     else ""
                 )
-                lines_out.append(f"### {al}「{nd.title}」{more}\n{chunk or '(空)'}")
+                lines_out.append(f"### {al}「{nd.title}」{c_meta}{more}\n{chunk or '(空)'}")
             elif detail == "versions":
                 vers = list(out.get("versions") or [])
                 if not vers:
-                    lines_out.append(f"- {al}「{nd.title}」暂无历史版本")
+                    lines_out.append(f"- {al}「{nd.title}」{c_meta} 暂无历史版本")
                 else:
                     cur_ver = int(nd.version or 1)
-                    v_lines = [
-                        f"  - v{v.get('version')} "
-                        f"{'[当前]' if int(v.get('version') or 0) == cur_ver else ''}: "
-                        f"prompt={str(v.get('prompt') or '')[:100]} | "
-                        f"url={str(v.get('url') or '')[:60]}"
-                        for v in vers[-12:]
-                    ]
-                    lines_out.append(f"### {al}「{nd.title}」历史版本：\n" + "\n".join(v_lines))
+                    v_lines: list[str] = []
+                    cand_vers = (
+                        [v for v in vers if isinstance(v, dict) and int(v.get("version") or -1) == int(version)]
+                        if version is not None
+                        else [v for v in vers[-15:] if isinstance(v, dict)]
+                    )
+                    for v in cand_vers:
+                        v_num = v.get("version")
+                        cur_badge = "[当前] " if int(v_num or 0) == cur_ver else ""
+                        v_bits: list[str] = []
+                        v_text = str(v.get("text") or "").strip()
+                        v_prompt = str(v.get("prompt") or "").strip()
+                        v_seed = (
+                            v.get("seed")
+                            if v.get("seed") is not None
+                            else (v.get("params") or {}).get("seed")
+                            if isinstance(v.get("params"), dict)
+                            else None
+                        )
+                        v_dur = (
+                            v.get("duration")
+                            if v.get("duration") is not None
+                            else (v.get("params") or {}).get("duration")
+                            if isinstance(v.get("params"), dict)
+                            else None
+                        )
+                        v_url = str(v.get("url") or "").strip()
+                        v_lf = str(v.get("last_frame_url") or "").strip()
+                        if v_text:
+                            t_cap = safe_lim if version is not None else 240
+                            v_bits.append(f"text={v_text[:t_cap]}")
+                        if v_prompt:
+                            v_bits.append(f"prompt={v_prompt[:120]}")
+                        if v_seed is not None:
+                            v_bits.append(f"seed={v_seed}")
+                        if v_dur is not None:
+                            v_bits.append(f"duration={v_dur}s")
+                        if v_url:
+                            v_bits.append(f"url={v_url[:70]}")
+                        if v_lf:
+                            v_bits.append(f"last_frame_url={v_lf[:70]}")
+                        v_lines.append(f"  - v{v_num} {cur_badge}" + " | ".join(v_bits))
+                    lines_out.append(
+                        f"### {al}「{nd.title}」{c_meta} 历史版本：\n"
+                        + ("\n".join(v_lines) or f"  (未找到版本 v{version})")
+                    )
             elif detail == "group_members":
                 if not is_group_node(nd):
-                    lines_out.append(f"- {al}「{nd.title}」不是分组")
+                    lines_out.append(f"- {al}「{nd.title}」{c_meta} 不是分组")
                     continue
                 mids = list(cfg.get("member_node_ids") or [])
                 members = (
@@ -253,26 +502,28 @@ async def inspect(
                 )
                 m_lines = [
                     f"  - {deps.aliases.alias_of(m.id)} "
-                    f"({m.node_type}, {m.status}, ({int(m.position_x)},{int(m.position_y)})) "
-                    f"「{m.title}」"
+                    f"({m.node_type}, {m.status}, ({int(m.position_x)},{int(m.position_y)}))"
+                    f"{_format_node_color_meta(dict(m.config or {}))} 「{m.title}」"
                     for m in members
                 ]
                 lines_out.append(
-                    f"### 分组 {al}「{nd.title}」成员（{len(members)} 个）：\n"
+                    f"### 分组 {al}「{nd.title}」{c_meta} 成员（{len(members)} 个）：\n"
                     + ("\n".join(m_lines) or "  (空组)")
                 )
             elif detail == "upstream":
                 edges = list(
                     (
                         await db.scalars(
-                            select(CanvasEdge).where(
+                            select(CanvasEdge)
+                            .where(
                                 CanvasEdge.canvas_id == deps.canvas_id,
                                 CanvasEdge.target_node_id == nd.id,
                             )
+                            .order_by(CanvasEdge.created_at.asc(), CanvasEdge.id.asc())
                         )
                     ).all()
                 )
-                src_ids = [e.source_node_id for e in edges]
+                src_ids = list(dict.fromkeys(e.source_node_id for e in edges))
                 srcs = (
                     list(
                         (
@@ -287,16 +538,173 @@ async def inspect(
                     if src_ids
                     else []
                 )
-                s_lines = []
-                for s in srcs:
-                    s_out = s.output or {}
+                src_by_id = {s.id: s for s in srcs}
+                s_lines: list[str] = []
+                for e in edges:
+                    s = src_by_id.get(e.source_node_id)
+                    if s is None:
+                        continue
+                    s_out = dict(s.output or {})
+                    s_cap_ok = (
+                        not s_out.get("media_caption_url")
+                        or s_out.get("media_caption_url") == s_out.get("url")
+                    )
                     s_desc = str(
-                        s_out.get("media_caption") or s_out.get("text") or s.summary or ""
+                        (s_out.get("media_caption") if s_cap_ok else "")
+                        or s_out.get("text")
+                        or s.summary
+                        or ""
                     )[:160]
                     s_al = deps.aliases.alias_of(s.id)
-                    s_lines.append(f"  - {s_al} ({s.node_type}, {s.status})「{s.title}」: {s_desc}")
+                    slot_b = format_edge_slot_badge((e.edge_meta or {}).get("slot"))
+                    slot_prefix = f"{slot_b} " if slot_b else ""
+                    s_color = _format_node_color_meta(dict(s.config or {}))
+                    s_lines.append(
+                        f"  - {slot_prefix}{s_al} ({s.node_type}, {s.status}){s_color}「{s.title}」: {s_desc}"
+                    )
                 lines_out.append(
-                    f"### {al}「{nd.title}」上游节点：\n" + ("\n".join(s_lines) or "  (无上游)")
+                    f"### {al}「{nd.title}」{c_meta} 上游节点：\n" + ("\n".join(s_lines) or "  (无上游)")
+                )
+            elif detail == "timeline":
+                tl_bullets: list[str] = []
+                cfg_params = dict(cfg.get("params") or {})
+                meta_dur = out.get("duration") or cfg_params.get("duration")
+                eff_dur: float | None = None
+
+                if nd.node_type in ("video", "audio"):
+                    v_url, _, _ = resolve_node_version_url(nd, version)
+                    if v_url:
+                        probed = await probe_node_media_timeline(
+                            nd,
+                            deps.storage,
+                            target_url=v_url,
+                            db=db,
+                            requester_user_id=deps.requester_user_id,
+                        )
+                    else:
+                        probed = {"duration_sec": None, "has_audio": False, "has_video": False}
+                    p_dur = probed.get("duration_sec")
+                    if isinstance(p_dur, (int, float)) and p_dur > 0:
+                        eff_dur = float(p_dur)
+                        tl_bullets.append(f"  - FFmpeg 实测精确时长: {eff_dur:.2f}s")
+                    elif meta_dur is not None:
+                        try:
+                            md_f = float(meta_dur)
+                            eff_dur = md_f / 1000.0 if md_f > 300 else md_f
+                            tl_bullets.append(f"  - 元数据记录时长: {eff_dur:.2f}s（本地流未实测）")
+                        except (TypeError, ValueError):
+                            pass
+                    else:
+                        tl_bullets.append("  - 时长: 暂无可用媒体流")
+
+                    if nd.node_type == "video":
+                        if probed.get("video_resolution"):
+                            fps_s = f" @ {probed['fps']}fps" if probed.get("fps") else ""
+                            v_codec = probed.get("video_codec") or "video"
+                            tl_bullets.append(
+                                f"  - 视频轨: {probed['video_resolution']}{fps_s} ({v_codec})"
+                            )
+                        if probed.get("duration_sec") is not None:
+                            aud_present = bool(probed.get("has_audio"))
+                            a_codec = str(probed.get("audio_codec") or "audio")
+                            aud_desc = f"有 ({a_codec})" if aud_present else "无（纯画面静音视频）"
+                            tl_bullets.append(f"  - 内嵌音轨: {aud_desc}")
+                    elif nd.node_type == "audio" and probed.get("audio_codec"):
+                        tl_bullets.append(f"  - 音频编码: {probed['audio_codec']}")
+
+                raw_txt = str(out.get("srt") or out.get("text") or cfg.get("prompt") or "")
+                own_cues = _parse_srt_cues(raw_txt)
+                if own_cues:
+                    srt_end = max(c[1] for c in own_cues)
+                    overlaps = sum(
+                        1
+                        for idx_c in range(1, len(own_cues))
+                        if own_cues[idx_c][0] < own_cues[idx_c - 1][1] - 0.02
+                    )
+                    tl_bullets.append(
+                        f"  - SRT 字幕轴: 共 {len(own_cues)} 条字幕，时间范围 {own_cues[0][0]:.2f}s ~ {srt_end:.2f}s"
+                        + (f"（⚠️ 含 {overlaps} 处时间轴重叠）" if overlaps else "")
+                    )
+                    if eff_dur is None:
+                        eff_dur = srt_end
+                elif nd.node_type == "text":
+                    tl_bullets.append("  - 未检测到标准 SRT 时间轴（`00:00:00,000 --> ...`）")
+
+                # Inspect connected upstream & downstream nodes for audio/video/SRT duration mismatches
+                rel_edges = list(
+                    (
+                        await db.scalars(
+                            select(CanvasEdge).where(
+                                CanvasEdge.canvas_id == deps.canvas_id,
+                                or_(
+                                    CanvasEdge.source_node_id == nd.id,
+                                    CanvasEdge.target_node_id == nd.id,
+                                ),
+                            )
+                        )
+                    ).all()
+                )
+                neighbor_ids: set[str] = {
+                    e.target_node_id if e.source_node_id == nd.id else e.source_node_id
+                    for e in rel_edges
+                }
+                spawned_sub = str(out.get("spawned_subtitle_node_id") or "").strip()
+                if spawned_sub:
+                    neighbor_ids.add(spawned_sub)
+                neighbor_ids.discard(nd.id)
+
+                if neighbor_ids:
+                    neighbors = list(
+                        (
+                            await db.scalars(
+                                select(CanvasNode).where(
+                                    CanvasNode.canvas_id == deps.canvas_id,
+                                    CanvasNode.id.in_(list(neighbor_ids)),
+                                )
+                            )
+                        ).all()
+                    )
+                    for nb_nd in neighbors:
+                        nb_al = deps.aliases.alias_of(nb_nd.id)
+                        nb_out = dict(nb_nd.output or {})
+                        nb_cfg_p = dict(dict(nb_nd.config or {}).get("params") or {})
+                        nb_dur: float | None = None
+                        if nb_nd.node_type in ("video", "audio") and nb_out.get("url"):
+                            nb_probe = await probe_node_media_timeline(
+                                nb_nd,
+                                deps.storage,
+                                db=db,
+                                requester_user_id=deps.requester_user_id,
+                            )
+                            if isinstance(nb_probe.get("duration_sec"), (int, float)):
+                                nb_dur = float(nb_probe["duration_sec"])
+                            elif (nb_out.get("duration") or nb_cfg_p.get("duration")) is not None:
+                                try:
+                                    raw_nd = float(nb_out.get("duration") or nb_cfg_p.get("duration"))
+                                    nb_dur = raw_nd / 1000.0 if raw_nd > 300 else raw_nd
+                                except (TypeError, ValueError):
+                                    pass
+                        nb_cues = _parse_srt_cues(str(nb_out.get("srt") or nb_out.get("text") or ""))
+                        if nb_cues and nb_dur is None:
+                            nb_dur = max(c[1] for c in nb_cues)
+
+                        if eff_dur is not None and nb_dur is not None:
+                            diff_s = abs(eff_dur - nb_dur)
+                            if diff_s > 0.5:
+                                tl_bullets.append(
+                                    f"  - ⚠️ 时长不匹配警告：当前节点 ({eff_dur:.2f}s) 与关联节点 "
+                                    f"{nb_al}「{nb_nd.title}」({nb_nd.node_type}, {nb_dur:.2f}s) "
+                                    f"相差 {diff_s:.2f}s，建议用 video_clip / audio_clip 对齐后再口型驱动或粗剪合成！"
+                                )
+                            else:
+                                tl_bullets.append(
+                                    f"  - 关联节点 {nb_al}「{nb_nd.title}」"
+                                    f"({nb_nd.node_type}): {nb_dur:.2f}s（时长匹配良好）"
+                                )
+
+                lines_out.append(
+                    f"### {al}「{nd.title}」{c_meta} 时间轴与音画同步诊断：\n"
+                    + ("\n".join(tl_bullets) or "  (无时间轴信息)")
                 )
 
         await emit_step(
@@ -315,10 +723,16 @@ async def inspect(
         )
 
 
-def _normalize_spec_questions(raw_questions: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _normalize_spec_questions(
+    raw_questions: Sequence[SpecQuestionItem | dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
-    for idx, q in enumerate((raw_questions or [])[:4]):
-        if not isinstance(q, dict):
+    for idx, raw_q in enumerate((raw_questions or [])[:4]):
+        if isinstance(raw_q, BaseModel):
+            q = raw_q.model_dump()
+        elif isinstance(raw_q, dict):
+            q = raw_q
+        else:
             continue
         qid = str(q.get("id") or f"q{idx + 1}").strip()[:40] or f"q{idx + 1}"
         header = str(q.get("header") or q.get("title") or f"规格 {idx + 1}").strip()[:24]
@@ -328,7 +742,11 @@ def _normalize_spec_questions(raw_questions: list[dict[str, Any]] | None) -> lis
         clean_opts: list[dict[str, str]] = []
         if isinstance(raw_opts, list):
             for opt in raw_opts[:6]:
-                if isinstance(opt, dict):
+                if isinstance(opt, BaseModel):
+                    opt_d = opt.model_dump()
+                    lbl = str(opt_d.get("label") or "").strip()[:60]
+                    desc = str(opt_d.get("description") or "").strip()[:120]
+                elif isinstance(opt, dict):
                     lbl = str(opt.get("label") or opt.get("value") or "").strip()[:60]
                     desc = str(opt.get("description") or "").strip()[:120]
                 else:
@@ -349,6 +767,83 @@ def _normalize_spec_questions(raw_questions: list[dict[str, Any]] | None) -> lis
     return normalized
 
 
+async def _expand_and_gate_card_targets(
+    deps: AgentDeps,
+    resolved_ids: list[str],
+    *,
+    max_items: int = 6,
+) -> tuple[list[str], list[str]]:
+    """Expand `group` nodes into `member_node_ids` and verify every target has completed deliverable content."""
+    if not resolved_ids:
+        return [], []
+    if deps.db is None:
+        return list(dict.fromkeys(resolved_ids))[:max_items], []
+
+    rows = list(
+        (
+            await deps.db.scalars(
+                select(CanvasNode)
+                .where(
+                    CanvasNode.canvas_id == deps.canvas_id,
+                    CanvasNode.id.in_(resolved_ids),
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    by_nid: dict[str, CanvasNode] = {n.id: n for n in rows}
+    expanded: list[str] = []
+    extra_member_ids: list[str] = []
+
+    for nid in resolved_ids:
+        nd = by_nid.get(nid)
+        if nd is None:
+            continue
+        if is_group_node(nd):
+            for mid in list((nd.config or {}).get("member_node_ids") or []):
+                ms = str(mid or "").strip()
+                if ms and ms not in expanded:
+                    expanded.append(ms)
+                    if ms not in by_nid:
+                        extra_member_ids.append(ms)
+        elif nid not in expanded:
+            expanded.append(nid)
+
+    if extra_member_ids:
+        member_rows = list(
+            (
+                await deps.db.scalars(
+                    select(CanvasNode)
+                    .where(
+                        CanvasNode.canvas_id == deps.canvas_id,
+                        CanvasNode.id.in_(extra_member_ids),
+                    )
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        for m_nd in member_rows:
+            by_nid[m_nd.id] = m_nd
+            deps.aliases.register_node(m_nd)
+
+    final_ids: list[str] = []
+    unready_labels: list[str] = []
+    for cid in expanded[:max_items]:
+        c_nd = by_nid.get(cid)
+        if c_nd is None:
+            continue
+        final_ids.append(cid)
+        c_out = dict(c_nd.output or {})
+        has_deliverable = bool(
+            str(c_out.get("url") or "").strip() or str(c_out.get("text") or "").strip()
+        )
+        if c_nd.status in _UNREADY_CARD_STATUSES and not has_deliverable:
+            c_al = deps.aliases.alias_of(c_nd.id)
+            unready_labels.append(f"{c_al}「{c_nd.title}」({c_nd.status})")
+
+    return final_ids, unready_labels
+
+
 async def ui_action(
     ctx: RunContext[AgentDeps],
     kind: Literal[
@@ -363,7 +858,7 @@ async def ui_action(
     ],
     targets: list[str] | None = None,
     options: list[str] | None = None,
-    questions: list[dict[str, Any]] | None = None,
+    questions: list[SpecQuestionItem] | None = None,
     label: str = "",
     highlight: bool = True,
 ) -> str:
@@ -374,12 +869,16 @@ async def ui_action(
       每题含 {id, header, question, multi_select, options:[{label, description}]}）
     - compare_candidates: 展示多方案 A/B 比稿选片卡片（targets 支持候选节点或分组别名自动展开，
       options 可附各方案看点简述）
-    - present_deliverables: 展示最终核心成片交付画廊卡片（targets，1~6 个成品节点别名）
+    - present_deliverables: 展示最终核心成片交付画廊卡片（targets，支持成品节点或分组别名自动展开）
     - download_zip / open_preview / open_settings: 在消息下方附带可点击的动作按钮
     """
     deps = ctx.deps
     _check_loop_breaker(deps, "ui_action", {"kind": kind})
-    resolved_ids = [nid for tok in _as_str_list(targets) if (nid := deps.aliases.resolve(tok))]
+    resolved_ids = [
+        nid
+        for tok in _as_str_list(targets)
+        if (nid := deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids))
+    ]
     if kind == "focus_viewport":
         if not resolved_ids:
             return "未指定有效的聚焦目标。"
@@ -426,6 +925,8 @@ async def ui_action(
         normalized_questions = _normalize_spec_questions(questions)
         if not normalized_questions:
             return "规格确认问题列表为空或格式无效，已忽略。"
+        if hasattr(deps, "pending_spec_confirmation"):
+            deps.pending_spec_confirmation = True
         spec_payload: dict[str, Any] = {
             "run_id": deps.run_id,
             "action": "ask_specs",
@@ -450,48 +951,37 @@ async def ui_action(
         return f"已展示结构化规格确认卡片（共 {len(normalized_questions)} 项待确认规格）。"
 
     if kind == "compare_candidates":
-        cand_ids: list[str] = []
-        if resolved_ids and deps.db is not None:
-            rows = list(
-                (
-                    await deps.db.scalars(
-                        select(CanvasNode)
-                        .where(
-                            CanvasNode.canvas_id == deps.canvas_id,
-                            CanvasNode.id.in_(resolved_ids),
-                        )
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            by_nid = {n.id: n for n in rows}
-            for nid in resolved_ids:
-                nd = by_nid.get(nid)
-                if nd is None:
-                    continue
-                if is_group_node(nd):
-                    for mid in list((nd.config or {}).get("member_node_ids") or []):
-                        ms = str(mid or "").strip()
-                        if ms and ms not in cand_ids:
-                            cand_ids.append(ms)
-                elif nid not in cand_ids:
-                    cand_ids.append(nid)
-        elif resolved_ids:
-            cand_ids = list(dict.fromkeys(resolved_ids))
-        cand_ids = cand_ids[:6]
+        cand_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
         if len(cand_ids) < 1:
             return "未指定有效的候选方案节点，已忽略。"
+        if unready:
+            return (
+                f"比稿卡片拦截：候选节点尚未生成完成（{'、'.join(unready)}）。"
+                "请先调用 generate / await_generations() 等待全部候选出图/出片完成后，再调用 compare_candidates。"
+            )
 
+        eff_label = label or "多方案比稿选片"
         clean_notes = [str(o).strip()[:80] for o in _as_str_list(options) if str(o).strip()][:6]
         cmp_payload: dict[str, Any] = {
             "run_id": deps.run_id,
             "action": "compare_candidates",
             "node_ids": cand_ids,
-            "label": label or "多方案比稿选片",
+            "label": eff_label,
             **({"options": clean_notes} if clean_notes else {}),
         }
         deps.client_actions = [
-            a for a in deps.client_actions if a.get("action") != "compare_candidates"
+            a
+            for a in deps.client_actions
+            if not (
+                a.get("action") == "compare_candidates"
+                and (
+                    a.get("label") == eff_label
+                    or (
+                        bool(a.get("node_ids"))
+                        and set(a.get("node_ids") or []).issubset(set(cand_ids))
+                    )
+                )
+            )
         ]
         deps.client_actions.append(cmp_payload)
         await _safe_publish(
@@ -507,17 +997,35 @@ async def ui_action(
         return f"已展示多方案比稿选片卡片（共 {len(cand_ids)} 项候选方案）。"
 
     if kind == "present_deliverables":
-        deliv_ids = list(dict.fromkeys(resolved_ids))[:6]
+        deliv_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
         if not deliv_ids:
             return "未指定有效的最终成片交付节点，已忽略。"
+        if unready:
+            return (
+                f"交付卡片拦截：目标节点尚未生成完成（{'、'.join(unready)}）。"
+                "请先调用 generate / await_generations() 等待生成完毕后，再调用 present_deliverables。"
+            )
+
+        eff_label = label or "最终成片交付"
         deliv_payload: dict[str, Any] = {
             "run_id": deps.run_id,
             "action": "present_deliverables",
             "node_ids": deliv_ids,
-            "label": label or "最终成片交付",
+            "label": eff_label,
         }
         deps.client_actions = [
-            a for a in deps.client_actions if a.get("action") != "present_deliverables"
+            a
+            for a in deps.client_actions
+            if not (
+                a.get("action") == "present_deliverables"
+                and (
+                    a.get("label") == eff_label
+                    or (
+                        bool(a.get("node_ids"))
+                        and set(a.get("node_ids") or []).issubset(set(deliv_ids))
+                    )
+                )
+            )
         ]
         deps.client_actions.append(deliv_payload)
         await _safe_publish(

@@ -16,6 +16,7 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { triggerReceptionRun, uploadAssetApi, uploadAssetFile } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
+import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -44,6 +45,11 @@ interface RegionNorm {
   h: number;
 }
 
+interface PointNorm {
+  x_pct: number;
+  y_pct: number;
+}
+
 interface AnnotationMark {
   id: string;
   kind: MarkKind;
@@ -58,6 +64,7 @@ interface AnnotationMark {
   sourceNodeTitle?: string;
   sourceBounds?: { x: number; y: number; w: number; h: number };
   regionNorm?: RegionNorm;
+  pointNorm?: PointNorm;
   bbox?: { x: number; y: number; w: number; h: number };
   centerAnchor: FlowPoint;
 }
@@ -228,6 +235,7 @@ function detectTargetNodes(
   targetNodes: MatchedTargetItem[];
   sourceNode?: MatchedTargetItem;
   regionNorm?: RegionNorm;
+  pointNorm?: PointNorm;
   bbox?: { x: number; y: number; w: number; h: number };
   centerAnchor: FlowPoint;
 } {
@@ -269,8 +277,18 @@ function detectTargetNodes(
   if (kind === 'point') {
     const p = pts[0];
     const hit = hitPoint(p, 16);
+    let pointNorm: PointNorm | undefined;
+    if (hit && !hit.isGroup && hit.bounds.w > 0 && hit.bounds.h > 0) {
+      const rawXPct = ((p.x - hit.bounds.x) / hit.bounds.w) * 100;
+      const rawYPct = ((p.y - hit.bounds.y) / hit.bounds.h) * 100;
+      pointNorm = {
+        x_pct: Math.min(100, Math.max(0, Math.round(rawXPct * 10) / 10)),
+        y_pct: Math.min(100, Math.max(0, Math.round(rawYPct * 10) / 10)),
+      };
+    }
     return {
       targetNodes: hit ? [hit] : [],
+      pointNorm,
       centerAnchor: { x: Math.round(p.x), y: Math.round(p.y) },
     };
   }
@@ -780,6 +798,8 @@ export function CircleToAgentOverlay({
         } else if (m.targetNodeTitle) {
           targetStr = `（指向目标节点: @${m.targetNodeTitle}）`;
         }
+      } else if (m.kind === 'point' && m.pointNorm && m.targetNodeTitle) {
+        targetStr = `（@${m.targetNodeTitle} 画面坐标 x=${m.pointNorm.x_pct}%, y=${m.pointNorm.y_pct}%）`;
       } else if (m.regionNorm && m.targetNodeTitle) {
         targetStr = `（@${m.targetNodeTitle} 局部区域 x=${m.regionNorm.x}, y=${m.regionNorm.y}, w=${m.regionNorm.w}, h=${m.regionNorm.h}）`;
       } else if (m.targetNodes.length > 0) {
@@ -801,6 +821,7 @@ export function CircleToAgentOverlay({
       index: idx + 1,
       kind: m.kind,
       note: m.note.trim(),
+      node_id: m.targetNodeId ?? null,
       target_node_id: m.targetNodeId ?? null,
       target_node_title: m.targetNodeTitle ?? null,
       target_node_ids: m.targetNodes.map((t) => t.id),
@@ -808,10 +829,13 @@ export function CircleToAgentOverlay({
       source_node_id: m.sourceNodeId ?? null,
       source_node_title: m.sourceNodeTitle ?? null,
       region_norm: m.regionNorm ?? null,
+      point_norm: m.pointNorm ?? null,
       crop_url: cropUrlsByMarkId.get(m.id) ?? null,
       mask_url: maskUrlsByMarkId.get(m.id) ?? null,
       mask_bbox_pct: bboxByMarkId.get(m.id) ?? null,
       bbox: m.bbox ?? null,
+      x: m.centerAnchor.x,
+      y: m.centerAnchor.y,
       point_anchor: m.centerAnchor,
       start: m.points[0],
       end: m.points[m.points.length - 1],
@@ -875,13 +899,12 @@ export function CircleToAgentOverlay({
     });
 
     try {
-      if (mergedNodeIds.length > 0) {
-        await flushPendingNodeMutations(mergedNodeIds);
-      }
+      await flushPendingNodeMutations();
       const res = await triggerReceptionRun(activeCanvasId, composedPrompt, {
         threadId: targetThread?.id,
         selectedNodeIds: mergedNodeIds,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : null,
+        viewportRect: resolveViewportFlowRect(),
         annotations: annotationsPayload,
       });
       const resolvedTid = res.thread_id || targetThread?.id;
@@ -1075,6 +1098,7 @@ export function CircleToAgentOverlay({
           sourceNodeTitle: analysis.sourceNode?.title,
           sourceBounds: analysis.sourceNode?.bounds,
           regionNorm: analysis.regionNorm,
+          pointNorm: analysis.pointNorm,
           bbox: analysis.bbox,
           centerAnchor: analysis.centerAnchor,
         };

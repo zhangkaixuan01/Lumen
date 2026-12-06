@@ -1,12 +1,14 @@
-"""Storyboard Rough-Cut MP4 stitching & audio mixing service (`imageio-ffmpeg`)."""
+"""Storyboard Rough-Cut MP4 stitching, adaptive aspect ratio, narration freeze-pad & BGM ducking service."""
 
 from __future__ import annotations
 
 import asyncio
+import math
 import mimetypes
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -18,11 +20,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.canvas_ops import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.ops.spatial import _estimate_node_dimensions
 from app.agents.perception import load_node_media
 from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
+from app.services.audio_clip import probe_audio_duration_sync
+from app.services.image_studio import load_studio_media_to_path_sync
 from app.services.video_clip import (
     SUBTITLE_FORCE_STYLE,
     build_normalized_srt,
@@ -35,14 +40,51 @@ UNGENERATED_VIDEO_DETAIL = (
     "所选视频节点尚未生成真实视频文件（MP4/MOV/WEBM），请先生成视频后再导出粗剪成片"
 )
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_VIDEO_DIM_RE = re.compile(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b")
+
+SUPPORTED_ROUGH_CUT_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+_RATIO_FLOAT_MAP: dict[str, float] = {
+    "16:9": 16.0 / 9.0,
+    "9:16": 9.0 / 16.0,
+    "1:1": 1.0,
+    "4:3": 4.0 / 3.0,
+    "3:4": 3.0 / 4.0,
+    "21:9": 21.0 / 9.0,
+}
+_RESOLUTION_TABLE: dict[tuple[str, str], tuple[int, int]] = {
+    ("16:9", "1080p"): (1920, 1080),
+    ("9:16", "1080p"): (1080, 1920),
+    ("1:1", "1080p"): (1080, 1080),
+    ("4:3", "1080p"): (1440, 1080),
+    ("3:4", "1080p"): (1080, 1440),
+    ("21:9", "1080p"): (1920, 822),
+    ("16:9", "720p"): (1280, 720),
+    ("9:16", "720p"): (720, 1280),
+    ("1:1", "720p"): (720, 720),
+    ("4:3", "720p"): (960, 720),
+    ("3:4", "720p"): (720, 960),
+    ("21:9", "720p"): (1280, 548),
+}
+
+
+class RoughCutAudioSpec(BaseModel):
+    node_id: str | None = None
+    url: str | None = None
+    volume_db: float = -12.0
 
 
 class RoughCutExportRequest(BaseModel):
     video_node_ids: list[str] = Field(..., min_length=1, max_length=24)
     audio_node_id: str | None = None
+    bgm_node_id: str | None = None
+    bgm_url: str | None = None
+    bgm_clip: RoughCutAudioSpec | None = None
+    bgm_volume_db: float = -12.0
     subtitle_node_id: str | None = None
     subtitle_srt: str | None = Field(default=None, max_length=50000)
     resolution: Literal["720p", "1080p"] = "720p"
+    ratio: str = "auto"
+    transition: Literal["cut", "fade"] = "cut"
     save_to_canvas: bool = True
     title: str = Field(default="分镜粗剪成片", max_length=200)
 
@@ -56,8 +98,8 @@ def _is_svg_output(out: dict[str, Any]) -> bool:
     return clean_path.endswith(".svg") or url.startswith("data:image/svg+xml")
 
 
-def _probe_clip_info_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float]:
-    """Return `(has_audio_stream, duration_seconds)` by inspecting `ffmpeg -i` stderr."""
+def _probe_clip_details_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float, int, int]:
+    """Return `(has_audio_stream, duration_seconds, width, height)` by inspecting `ffmpeg -i` stderr."""
     proc = subprocess.run(
         [ffmpeg_exe, "-hide_banner", "-i", str(clip_path)],
         capture_output=True,
@@ -72,7 +114,56 @@ def _probe_clip_info_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float
     m = _DURATION_RE.search(stderr)
     if m:
         dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    vw, vh = 0, 0
+    dm = _VIDEO_DIM_RE.search(stderr)
+    if dm:
+        vw, vh = int(dm.group(1)), int(dm.group(2))
+    return has_audio, dur, vw, vh
+
+
+def _probe_clip_info_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float]:
+    """Return `(has_audio_stream, duration_seconds)` (backward-compatible helper)."""
+    has_audio, dur, _, _ = _probe_clip_details_sync(ffmpeg_exe, clip_path)
     return has_audio, dur
+
+
+def _classify_aspect_ratio(width: int, height: int) -> str:
+    if width <= 0 or height <= 0:
+        return "16:9"
+    ar = width / height
+    return min(
+        SUPPORTED_ROUGH_CUT_RATIOS,
+        key=lambda r: abs(math.log(ar / _RATIO_FLOAT_MAP[r])),
+    )
+
+
+def resolve_rough_cut_canvas_size(
+    ratio: str,
+    resolution: str,
+    clip_dims: list[tuple[int, int]],
+) -> tuple[int, int, str]:
+    """Determine `(target_w, target_h, canonical_ratio)` from explicit `ratio` or dominant clip ratio."""
+    res_key = "1080p" if str(resolution).strip().lower() == "1080p" else "720p"
+    clean_ratio = str(ratio or "auto").strip()
+    if clean_ratio in SUPPORTED_ROUGH_CUT_RATIOS:
+        chosen_ratio = clean_ratio
+    else:
+        buckets: list[str] = [
+            _classify_aspect_ratio(w, h) for w, h in clip_dims if w > 0 and h > 0
+        ]
+        if buckets:
+            counts = Counter(buckets)
+            first_seen: dict[str, int] = {}
+            for idx, b in enumerate(buckets):
+                first_seen.setdefault(b, idx)
+            chosen_ratio = max(
+                counts.keys(), key=lambda b: (counts[b], -first_seen[b])
+            )
+        else:
+            chosen_ratio = "16:9"
+
+    target_w, target_h = _RESOLUTION_TABLE.get((chosen_ratio, res_key), (1280, 720))
+    return target_w, target_h, chosen_ratio
 
 
 def _run_ffmpeg_pipeline_sync(
@@ -83,21 +174,165 @@ def _run_ffmpeg_pipeline_sync(
     width: int,
     height: int,
     work_dir: Path,
+    bgm_path: Path | None = None,
+    bgm_volume_db: float = -12.0,
+    transition: Literal["cut", "fade"] = "cut",
+    clip_voiceover_paths: list[Path | None] | None = None,
 ) -> tuple[bytes, float]:
-    """Normalize all clips (injecting silent stereo track when missing), concat, and optionally mix BGM/VO."""
-    vf_expr = (
+    """Normalize clips (with freeze-frame narration protection), concat, and mix VO + ducked BGM."""
+    base_vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
         "setsar=1,fps=24,format=yuv420p"
     )
+
+    probed_clips: list[tuple[bool, float]] = []
+    per_clip_vo: list[tuple[Path | None, float]] = []
+    has_any_clip_vo = False
+
+    for idx, clip_path in enumerate(clip_paths):
+        has_audio, clip_dur, _, _ = _probe_clip_details_sync(ffmpeg_exe, clip_path)
+        eff_clip_dur = clip_dur if clip_dur > 0 else 4.0
+        probed_clips.append((has_audio, eff_clip_dur))
+
+        c_vo_path = (
+            clip_voiceover_paths[idx]
+            if (clip_voiceover_paths and idx < len(clip_voiceover_paths))
+            else None
+        )
+        c_vo_dur = 0.0
+        if c_vo_path is not None and c_vo_path.is_file():
+            c_vo_dur = probe_audio_duration_sync(ffmpeg_exe, c_vo_path)
+            if c_vo_dur > 0:
+                has_any_clip_vo = True
+        per_clip_vo.append((c_vo_path if c_vo_dur > 0 else None, c_vo_dur))
+
+    # Probe global voiceover duration so we NEVER chop narration if VO > total video duration (`#13/#15`)
+    global_vo_dur = 0.0
+    if audio_path is not None and audio_path.is_file():
+        global_vo_dur = probe_audio_duration_sync(ffmpeg_exe, audio_path)
+
+    planned_clip_durs: list[float] = []
+    pad_durations: list[float] = []
+    for idx, (_, c_dur) in enumerate(probed_clips):
+        _, c_vo_dur = per_clip_vo[idx]
+        if c_vo_dur > c_dur + 0.15:
+            pad_s = round(c_vo_dur - c_dur, 3)
+            pad_durations.append(pad_s)
+            planned_clip_durs.append(c_dur + pad_s)
+        else:
+            pad_durations.append(0.0)
+            planned_clip_durs.append(c_dur)
+
+    sum_planned = sum(planned_clip_durs)
+    if global_vo_dur > sum_planned + 0.15 and pad_durations:
+        extra_tail = round(global_vo_dur - sum_planned, 3)
+        pad_durations[-1] = round(pad_durations[-1] + extra_tail, 3)
+        planned_clip_durs[-1] = round(planned_clip_durs[-1] + extra_tail, 3)
+
     norm_paths: list[Path] = []
     fallback_dur_sum = 0.0
 
     for idx, clip_path in enumerate(clip_paths):
-        has_audio, clip_dur = _probe_clip_info_sync(ffmpeg_exe, clip_path)
-        fallback_dur_sum += clip_dur if clip_dur > 0 else 4.0
+        has_audio, _ = probed_clips[idx]
+        target_seg_dur = planned_clip_durs[idx]
+        pad_sec = pad_durations[idx]
+        c_vo_path, _ = per_clip_vo[idx]
+        fallback_dur_sum += target_seg_dur
+
+        vf_parts = [base_vf]
+        if pad_sec > 0.05:
+            vf_parts.append(f"tpad=stop_mode=clone:stop_duration={pad_sec:.3f}")
+        if transition == "fade" and len(clip_paths) > 1 and target_seg_dur >= 0.8:
+            fade_d = min(0.25, target_seg_dur * 0.2)
+            if idx > 0:
+                vf_parts.append(f"fade=t=in:st=0:d={fade_d:.3f}")
+            if idx < len(clip_paths) - 1:
+                vf_parts.append(f"fade=t=out:st={max(0.0, target_seg_dur - fade_d):.3f}:d={fade_d:.3f}")
+        vf_full = ",".join(vf_parts)
+
         norm_path = work_dir / f"norm_{idx:03d}.mp4"
-        if has_audio:
+        if c_vo_path is not None:
+            # Mix or attach per-shot voiceover directly onto this clip (padded cleanly to `target_seg_dur`)
+            if has_audio:
+                fc = (
+                    f"[0:a]apad=whole_dur={target_seg_dur:.3f}[ca];"
+                    f"[1:a]apad=whole_dur={target_seg_dur:.3f}[va];"
+                    f"[ca][va]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+                    f"atrim=0:{target_seg_dur:.3f},asetpts=PTS-STARTPTS[aout]"
+                )
+                cmd = [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(clip_path),
+                    "-i",
+                    str(c_vo_path),
+                    "-filter_complex",
+                    fc,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                    "-vf",
+                    vf_full,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "23",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "128k",
+                    str(norm_path),
+                ]
+            else:
+                fc = f"[1:a]apad=whole_dur={target_seg_dur:.3f},atrim=0:{target_seg_dur:.3f},asetpts=PTS-STARTPTS[aout]"
+                cmd = [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(clip_path),
+                    "-i",
+                    str(c_vo_path),
+                    "-filter_complex",
+                    fc,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                    "-vf",
+                    vf_full,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "23",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "128k",
+                    str(norm_path),
+                ]
+        elif has_audio:
+            af_args = (
+                ["-af", f"apad=whole_dur={target_seg_dur:.3f},atrim=0:{target_seg_dur:.3f}"]
+                if pad_sec > 0.05
+                else []
+            )
             cmd = [
                 ffmpeg_exe,
                 "-y",
@@ -105,7 +340,8 @@ def _run_ffmpeg_pipeline_sync(
                 "-i",
                 str(clip_path),
                 "-vf",
-                vf_expr,
+                vf_full,
+                *af_args,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -139,7 +375,7 @@ def _run_ffmpeg_pipeline_sync(
                 "-map",
                 "0:a:0",
                 "-vf",
-                vf_expr,
+                vf_full,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -178,7 +414,10 @@ def _run_ffmpeg_pipeline_sync(
     concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
     final_path = work_dir / "final.mp4"
-    if audio_path is None:
+    has_vo_track = audio_path is not None and audio_path.is_file()
+    has_bgm_track = bgm_path is not None and bgm_path.is_file()
+
+    if not has_vo_track and not has_bgm_track:
         concat_cmd = [
             ffmpeg_exe,
             "-y",
@@ -234,44 +473,236 @@ def _run_ffmpeg_pipeline_sync(
             err_tail = (cres.stderr or "").strip()[-300:]
             raise RuntimeError(f"分镜拼接失败：{err_tail}")
 
-        mix_cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-hide_banner",
-            "-i",
-            str(joined_path),
-            "-i",
-            str(audio_path),
-            "-filter_complex",
-            "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-            "-map",
-            "0:v:0",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-movflags",
-            "+faststart",
-            str(final_path),
-        ]
-        mres = subprocess.run(
-            mix_cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-        )
-        if mres.returncode != 0 or not final_path.is_file():
-            err_tail = (mres.stderr or "").strip()[-300:]
-            raise RuntimeError(f"音轨混音合成失败：{err_tail}")
+        _, joined_dur = _probe_clip_info_sync(ffmpeg_exe, joined_path)
+        timeline_dur = max(1.0, joined_dur if joined_dur > 0 else fallback_dur_sum, global_vo_dur)
+        fade_out_d = min(1.2, max(0.2, timeline_dur * 0.15))
+        fade_out_st = max(0.0, timeline_dur - fade_out_d)
+        clamped_bgm_db = max(-36.0, min(0.0, float(bgm_volume_db)))
+
+        if has_vo_track and not has_bgm_track:
+            assert audio_path is not None
+            mix_cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-hide_banner",
+                "-i",
+                str(joined_path),
+                "-i",
+                str(audio_path),
+                "-filter_complex",
+                "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-movflags",
+                "+faststart",
+                str(final_path),
+            ]
+            mres = subprocess.run(
+                mix_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+            if mres.returncode != 0 or not final_path.is_file():
+                err_tail = (mres.stderr or "").strip()[-300:]
+                raise RuntimeError(f"音轨混音合成失败：{err_tail}")
+        elif not has_vo_track and has_bgm_track:
+            assert bgm_path is not None
+            bgm_prep = (
+                f"[1:a]atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}"
+            )
+            mix_succeeded = False
+            if has_any_clip_vo or any(ha for ha, _ in probed_clips):
+                base_trim_db = min(-3.0, clamped_bgm_db + 6.0)
+                duck_fc = (
+                    f"{bgm_prep},volume={base_trim_db:.1f}dB[bgm_pre];"
+                    "[0:a]asplit=2[vo_sc][vo_fg];"
+                    "[bgm_pre][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=35:release=350[bgm_duck];"
+                    "[vo_fg][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                )
+                sc_res = subprocess.run(
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-hide_banner",
+                        "-i",
+                        str(joined_path),
+                        "-stream_loop",
+                        "-1",
+                        "-i",
+                        str(bgm_path),
+                        "-filter_complex",
+                        duck_fc,
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "[aout]",
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "160k",
+                        "-movflags",
+                        "+faststart",
+                        str(final_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                )
+                mix_succeeded = sc_res.returncode == 0 and final_path.is_file()
+
+            if not mix_succeeded:
+                fallback_fc = (
+                    f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];"
+                    "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                )
+                mres = subprocess.run(
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-hide_banner",
+                        "-i",
+                        str(joined_path),
+                        "-stream_loop",
+                        "-1",
+                        "-i",
+                        str(bgm_path),
+                        "-filter_complex",
+                        fallback_fc,
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "[aout]",
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "160k",
+                        "-movflags",
+                        "+faststart",
+                        str(final_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                )
+                if mres.returncode != 0 or not final_path.is_file():
+                    err_tail = (mres.stderr or "").strip()[-300:]
+                    raise RuntimeError(f"BGM 混音合成失败：{err_tail}")
+        else:
+            # Dual-Track Voiceover (`[1:a]`) + Loop/Fade BGM (`[2:a]`) with automatic ducking!
+            assert audio_path is not None and bgm_path is not None
+            bgm_prep = (
+                f"[2:a]atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}"
+            )
+            base_trim_db = min(-4.0, clamped_bgm_db + 5.0)
+            duck_fc = (
+                "[1:a]asplit=2[vo_sc][vo_main];"
+                "[0:a][vo_main]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[fg];"
+                f"{bgm_prep},volume={base_trim_db:.1f}dB[bgm_pre];"
+                "[bgm_pre][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=35:release=350[bgm_duck];"
+                "[fg][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+            )
+            sc_res = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(joined_path),
+                    "-i",
+                    str(audio_path),
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                    str(bgm_path),
+                    "-filter_complex",
+                    duck_fc,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "160k",
+                    "-movflags",
+                    "+faststart",
+                    str(final_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+            if sc_res.returncode != 0 or not final_path.is_file():
+                fallback_fc = (
+                    f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];"
+                    "[0:a][1:a][bgm]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0[aout]"
+                )
+                mres = subprocess.run(
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-hide_banner",
+                        "-i",
+                        str(joined_path),
+                        "-i",
+                        str(audio_path),
+                        "-stream_loop",
+                        "-1",
+                        "-i",
+                        str(bgm_path),
+                        "-filter_complex",
+                        fallback_fc,
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "[aout]",
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "160k",
+                        "-movflags",
+                        "+faststart",
+                        str(final_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                )
+                if mres.returncode != 0 or not final_path.is_file():
+                    err_tail = (mres.stderr or "").strip()[-300:]
+                    raise RuntimeError(f"双轨闪避混音合成失败：{err_tail}")
 
     _, final_dur = _probe_clip_info_sync(ffmpeg_exe, final_path)
-    total_dur = final_dur if final_dur > 0 else max(1.0, fallback_dur_sum)
+    total_dur = final_dur if final_dur > 0 else max(1.0, fallback_dur_sum, global_vo_dur)
     return final_path.read_bytes(), total_dur
 
 
@@ -326,6 +757,67 @@ def _burn_subtitles_on_rough_cut_sync(
     return out_subbed.read_bytes()
 
 
+def render_rough_cut_media_sync(
+    *,
+    clip_paths: list[Path],
+    audio_path: Path | None,
+    bgm_path: Path | None,
+    bgm_volume_db: float,
+    raw_subtitle_text: str,
+    resolution: Literal["720p", "1080p"],
+    ratio: str,
+    transition: Literal["cut", "fade"],
+    work_dir: Path,
+    clip_voiceover_paths: list[Path | None] | None = None,
+    node_ratio_hints: list[str] | None = None,
+    node_dim_hints: list[tuple[int, int]] | None = None,
+) -> tuple[bytes, float, int, int, str]:
+    """Lock-free synchronous worker pipeline returning `(mp4_bytes, total_dur, w, h, resolved_ratio)`."""
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    clip_dims: list[tuple[int, int]] = []
+    for cp in clip_paths:
+        _, _, vw, vh = _probe_clip_details_sync(ffmpeg_exe, cp)
+        if vw > 0 and vh > 0:
+            clip_dims.append((vw, vh))
+
+    eff_ratio = ratio
+    if str(eff_ratio or "auto").strip() not in SUPPORTED_ROUGH_CUT_RATIOS and node_ratio_hints:
+        valid_hints = [r for r in node_ratio_hints if r in SUPPORTED_ROUGH_CUT_RATIOS]
+        if valid_hints:
+            counts = Counter(valid_hints)
+            eff_ratio = max(counts.keys(), key=lambda r: counts[r])
+
+    dims_for_ratio = (
+        [d for d in (node_dim_hints or []) if d[0] > 0 and d[1] > 0] or clip_dims
+    )
+    target_w, target_h, resolved_ratio = resolve_rough_cut_canvas_size(
+        ratio=eff_ratio,
+        resolution=resolution,
+        clip_dims=dims_for_ratio,
+    )
+    final_bytes, total_dur = _run_ffmpeg_pipeline_sync(
+        ffmpeg_exe=ffmpeg_exe,
+        clip_paths=clip_paths,
+        audio_path=audio_path,
+        width=target_w,
+        height=target_h,
+        work_dir=work_dir,
+        bgm_path=bgm_path,
+        bgm_volume_db=bgm_volume_db,
+        transition=transition,
+        clip_voiceover_paths=clip_voiceover_paths,
+    )
+    if raw_subtitle_text.strip():
+        final_bytes = _burn_subtitles_on_rough_cut_sync(
+            ffmpeg_exe=ffmpeg_exe,
+            src_mp4=work_dir / "final.mp4",
+            total_dur=total_dur,
+            raw_subtitle_text=raw_subtitle_text,
+            work_dir=work_dir,
+        )
+    return final_bytes, total_dur, target_w, target_h, resolved_ratio
+
+
 async def export_storyboard_rough_cut(
     *,
     db: AsyncSession,
@@ -335,7 +827,7 @@ async def export_storyboard_rough_cut(
     storage: StorageProvider | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
-    """Validate selected storyboard video/audio/subtitle nodes, stitch via FFmpeg, store MP4, and create node."""
+    """Validate selected storyboard video/audio/BGM/subtitle nodes, stitch via FFmpeg, store MP4, and create node."""
     canvas_id = canvas.id
     store = storage or get_storage_provider()
 
@@ -374,15 +866,34 @@ async def export_storyboard_rough_cut(
         if not str((audio_node.output or {}).get("url") or "").strip():
             raise HTTPException(status_code=400, detail="所选音频节点尚未生成音频文件")
 
+    bgm_node: CanvasNode | None = None
+    eff_bgm_node_id = (
+        payload.bgm_node_id
+        or (payload.bgm_clip.node_id if payload.bgm_clip is not None else None)
+    )
+    eff_bgm_url = (
+        payload.bgm_url
+        or (payload.bgm_clip.url if payload.bgm_clip is not None else None)
+    )
+    eff_bgm_vol_db = (
+        payload.bgm_clip.volume_db
+        if (payload.bgm_clip is not None and payload.bgm_volume_db == -12.0)
+        else payload.bgm_volume_db
+    )
+    if eff_bgm_node_id and eff_bgm_node_id.strip():
+        bid = eff_bgm_node_id.strip()
+        bgm_node = await db.get(CanvasNode, bid)
+        if bgm_node is None or bgm_node.canvas_id != canvas_id or bgm_node.node_type != "audio":
+            raise HTTPException(status_code=400, detail="所选 BGM 节点不存在或不是音频节点")
+        if not str((bgm_node.output or {}).get("url") or "").strip():
+            raise HTTPException(status_code=400, detail="所选 BGM 节点尚未生成音频文件")
+
     raw_sub_text, subtitle_node = await resolve_subtitle_text_and_node(
         db,
         canvas_id=canvas_id,
         subtitle_node_id=payload.subtitle_node_id,
         subtitle_srt=payload.subtitle_srt,
     )
-
-    target_w, target_h = (1920, 1080) if payload.resolution == "1080p" else (1280, 720)
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
     with tempfile.TemporaryDirectory(prefix="lumen_rough_cut_") as tmpdir_str:
         tmpdir = Path(tmpdir_str)
@@ -436,25 +947,68 @@ async def export_storyboard_rough_cut(
                 await asyncio.to_thread(tmp_aud.write_bytes, amedia.data)
                 audio_path = tmp_aud
 
+        bgm_path: Path | None = None
+        if bgm_node is not None:
+            bmedia = await load_node_media(
+                bgm_node,
+                store,
+                max_inline_bytes=ROUGH_CUT_MAX_BYTES,
+                db=db,
+                requester_user_id=requester_user_id,
+            )
+            if bmedia is None or (bmedia.local_path is None and not bmedia.data):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"无法读取 BGM 节点「{bgm_node.title or bgm_node.id}」的音频文件",
+                )
+            if bmedia.local_path is not None and bmedia.local_path.is_file():
+                bgm_path = bmedia.local_path
+            else:
+                assert bmedia.data is not None
+                b_ext = mimetypes.guess_extension(bmedia.mime_type) or ".mp3"
+                tmp_bgm = tmpdir / f"src_bgm{b_ext}"
+                await asyncio.to_thread(tmp_bgm.write_bytes, bmedia.data)
+                bgm_path = tmp_bgm
+        elif eff_bgm_url and str(eff_bgm_url).strip():
+            try:
+                bgm_path = await asyncio.to_thread(
+                    load_studio_media_to_path_sync,
+                    str(eff_bgm_url).strip(),
+                    tmpdir,
+                    filename_prefix="src_bgm_url",
+                    default_ext=".mp3",
+                    storage=store,
+                    max_bytes=ROUGH_CUT_MAX_BYTES,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"无法加载 BGM 链接：{exc}") from exc
+
+        node_ratio_hints: list[str] = []
+        node_dim_hints: list[tuple[int, int]] = []
+        for vn in video_nodes:
+            v_out = dict(vn.output or {})
+            v_params = dict((vn.config or {}).get("params") or {})
+            r_hint = str(v_out.get("ratio") or v_params.get("ratio") or "").strip()
+            if r_hint:
+                node_ratio_hints.append(r_hint)
+            if vn.width and vn.height and float(vn.width) > 0 and float(vn.height) > 0:
+                node_dim_hints.append((int(round(float(vn.width))), int(round(float(vn.height)))))
+
         try:
-            final_bytes, total_dur = await asyncio.to_thread(
-                _run_ffmpeg_pipeline_sync,
-                ffmpeg_exe=ffmpeg_exe,
+            final_bytes, total_dur, target_w, target_h, resolved_ratio = await asyncio.to_thread(
+                render_rough_cut_media_sync,
                 clip_paths=clip_paths,
                 audio_path=audio_path,
-                width=target_w,
-                height=target_h,
+                bgm_path=bgm_path,
+                bgm_volume_db=eff_bgm_vol_db,
+                raw_subtitle_text=raw_sub_text,
+                resolution=payload.resolution,
+                ratio=payload.ratio,
+                transition=payload.transition,
                 work_dir=tmpdir,
+                node_ratio_hints=node_ratio_hints,
+                node_dim_hints=node_dim_hints,
             )
-            if raw_sub_text.strip():
-                final_bytes = await asyncio.to_thread(
-                    _burn_subtitles_on_rough_cut_sync,
-                    ffmpeg_exe=ffmpeg_exe,
-                    src_mp4=tmpdir / "final.mp4",
-                    total_dur=total_dur,
-                    raw_subtitle_text=raw_sub_text,
-                    work_dir=tmpdir,
-                )
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(status_code=504, detail="分镜粗剪合成超时，请减少片段数后重试") from exc
         except RuntimeError as exc:
@@ -468,7 +1022,7 @@ async def export_storyboard_rough_cut(
     stored = await store.put_bytes(final_bytes, object_key=obj_key, content_type="video/mp4")
 
     clean_title = (payload.title or "").strip()[:200] or "分镜粗剪成片"
-    prompt_desc = f"分镜粗剪合成（共 {len(video_nodes)} 镜）"
+    prompt_desc = f"分镜粗剪合成（共 {len(video_nodes)} 镜 · {resolved_ratio}）"
     first_out = dict(video_nodes[0].output or {})
     thumb_url = str(first_out.get("thumbnail_url") or stored.public_url)
     new_node_id = generate_id("nod") if payload.save_to_canvas else None
@@ -501,6 +1055,7 @@ async def export_storyboard_rough_cut(
         pos_y = sum(float(v.position_y) for v in video_nodes) / len(video_nodes)
         now_iso = datetime.now(UTC).isoformat()
         dur_rounded = round(total_dur, 1)
+        card_w, card_h = _estimate_node_dimensions("video", {"ratio": resolved_ratio})
 
         base_entry: dict[str, Any] = {
             "url": stored.public_url,
@@ -510,8 +1065,10 @@ async def export_storyboard_rough_cut(
             "size_bytes": stored.size,
             "asset_id": asset.id,
             "duration": dur_rounded,
-            "ratio": "16:9",
+            "ratio": resolved_ratio,
             "resolution": payload.resolution,
+            "width": target_w,
+            "height": target_h,
         }
         version_item = {
             "version": 1,
@@ -528,12 +1085,12 @@ async def export_storyboard_rough_cut(
             execution_mode="manual",
             position_x=pos_x,
             position_y=pos_y,
-            width=336.0,
-            height=189.0,
+            width=card_w,
+            height=card_h,
             config={
                 "prompt": prompt_desc,
                 "params": {
-                    "ratio": "16:9",
+                    "ratio": resolved_ratio,
                     "resolution": payload.resolution,
                     "duration": max(4, round(total_dur)),
                 },
@@ -544,7 +1101,7 @@ async def export_storyboard_rough_cut(
                 "versions": [version_item],
                 "error": None,
             },
-            summary=f"粗剪成片 ({len(video_nodes)} 镜 · {dur_rounded}s)",
+            summary=f"粗剪成片 ({len(video_nodes)} 镜 · {resolved_ratio} · {dur_rounded}s)",
             version=1,
         )
         db.add(new_node)
@@ -552,6 +1109,8 @@ async def export_storyboard_rough_cut(
         source_ids = list(dict.fromkeys(v.id for v in video_nodes))
         if audio_node is not None and audio_node.id not in source_ids:
             source_ids.append(audio_node.id)
+        if bgm_node is not None and bgm_node.id not in source_ids:
+            source_ids.append(bgm_node.id)
         if subtitle_node is not None and subtitle_node.id not in source_ids:
             source_ids.append(subtitle_node.id)
         for src_id in source_ids:
@@ -593,5 +1152,8 @@ async def export_storyboard_rough_cut(
         "node_id": new_node.id if new_node is not None else None,
         "clip_count": len(video_nodes),
         "duration_seconds": round(total_dur, 2),
+        "ratio": resolved_ratio,
+        "width": target_w,
+        "height": target_h,
         "size_bytes": stored.size,
     }

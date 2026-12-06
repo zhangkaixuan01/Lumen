@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { RuntimeActiveRunSnapshot, RuntimeSnapshotResponse } from '@/lib/api';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import {
   type AgentChangesetSummary,
   type AgentClientAction,
@@ -16,11 +17,13 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_LIMIT_TOKENS,
   DEFAULT_PRECOMPACT_TOKENS,
+  type EntityLinkItem,
   type FloatingAgentReplyState,
   type MemoryScope,
   type MessageAttachmentItem,
   type NodeModality,
   type NodeStatus,
+  type ProductionBibleData,
   type ReceptionMessage,
   type TaskBoardItem,
   type ThreadContextUsage,
@@ -328,34 +331,31 @@ export function parseClientAction(raw: unknown): AgentClientAction | null {
   return {
     action,
     nodeIds: rawNodeIds ? rawNodeIds.map(String) : undefined,
-    label: typeof r.label === 'string' && r.label.trim() ? r.label : fallbackLabel,
+    label: typeof r.label === 'string' && r.label.trim() ? r.label.trim() : fallbackLabel,
     ...(questions ? { questions } : {}),
     ...(options ? { options } : {}),
   };
 }
 
 export function isSingletonClientAction(action: AgentClientAction['action']): boolean {
-  return (
-    action === 'ask_specs' ||
-    action === 'present_deliverables' ||
-    action === 'compare_candidates'
-  );
+  return action === 'ask_specs';
+}
+
+export function clientActionDedupeKey(
+  act: Pick<AgentClientAction, 'action' | 'label'>,
+): string {
+  if (isSingletonClientAction(act.action)) {
+    return act.action;
+  }
+  return `${act.action}::${act.label || ''}`;
 }
 
 export function upsertClientActionList(
   existing: AgentClientAction[],
   incoming: AgentClientAction,
 ): AgentClientAction[] {
-  if (isSingletonClientAction(incoming.action)) {
-    const idx = existing.findIndex((c) => c.action === incoming.action);
-    if (idx >= 0) {
-      return existing.map((c, i) => (i === idx ? incoming : c));
-    }
-    return [...existing, incoming];
-  }
-  const dupIdx = existing.findIndex(
-    (c) => c.action === incoming.action && c.label === incoming.label,
-  );
+  const incomingKey = clientActionDedupeKey(incoming);
+  const dupIdx = existing.findIndex((c) => clientActionDedupeKey(c) === incomingKey);
   if (dupIdx >= 0) {
     return existing.map((c, i) => (i === dupIdx ? incoming : c));
   }
@@ -368,6 +368,30 @@ export function dedupeClientActions(actions: AgentClientAction[]): AgentClientAc
     result = upsertClientActionList(result, act);
   }
   return result;
+}
+
+export function parseEntityLinks(raw: unknown): EntityLinkItem[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const items: EntityLinkItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const r = entry as Record<string, unknown>;
+    const title = typeof r.title === 'string' ? r.title.trim() : '';
+    const node_id =
+      typeof r.node_id === 'string' && r.node_id
+        ? r.node_id
+        : typeof r.nodeId === 'string' && r.nodeId
+          ? r.nodeId
+          : '';
+    if (!title || !node_id) continue;
+    const occ = typeof r.occ === 'number' ? r.occ : undefined;
+    items.push({
+      title,
+      node_id,
+      ...(occ !== undefined ? { occ } : {}),
+    } as EntityLinkItem);
+  }
+  return items.length > 0 ? items : undefined;
 }
 
 function parseMessageAttachments(raw: unknown): MessageAttachmentItem[] | undefined {
@@ -1406,6 +1430,9 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
       const existing = state.messagesByThread[threadId] ?? [];
       const dupIdx = existing.findIndex((m) => m.id === mergedMsg.id);
+      if (dupIdx >= 0 && !mergedMsg.entityLinks && existing[dupIdx]?.entityLinks) {
+        mergedMsg.entityLinks = existing[dupIdx].entityLinks;
+      }
       const nextList =
         dupIdx >= 0
           ? existing.map((m, i) => (i === dupIdx ? mergedMsg : m))
@@ -1960,7 +1987,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   triggerAddMenu: () => set((s) => ({ addMenuTick: s.addMenuTick + 1 })),
   triggerCanvasUpload: () => set((s) => ({ uploadTriggerTick: s.uploadTriggerTick + 1 })),
 
-  hydrateFromSnapshot: (snapshot, initialNodeStatuses) =>
+  hydrateFromSnapshot: (snapshot, initialNodeStatuses) => {
     set(() => {
       const revertedRunIds = new Set<string>();
       if (snapshot.latest_run?.reverted && snapshot.latest_run.id) {
@@ -2020,6 +2047,14 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         if (t.run_id && t.thread_id && !runIdToThreadId.has(t.run_id)) {
           runIdToThreadId.set(t.run_id, t.thread_id);
         }
+        const rawModality = t.modality;
+        const modality: NodeModality | undefined =
+          rawModality === 'text' ||
+          rawModality === 'image' ||
+          rawModality === 'video' ||
+          rawModality === 'audio'
+            ? rawModality
+            : undefined;
         return {
           id: t.id,
           runId: t.run_id,
@@ -2029,6 +2064,10 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           targetNodeId: t.target_node_id,
           status: t.status as TaskBoardItem['status'],
           progress: t.progress,
+          awaitingApproval: Boolean(t.awaiting_approval),
+          estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
+          modality,
+          dependsOn: Array.isArray(t.depends_on) ? t.depends_on.map(String) : undefined,
         };
       });
 
@@ -2087,12 +2126,31 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           const waitTaskIds = Array.isArray(ar.pending_task_ids)
             ? ar.pending_task_ids.map(String)
             : [];
+          const liveClientActions = Array.isArray(ar.client_actions)
+            ? dedupeClientActions(
+                ar.client_actions
+                  .map((a) => parseClientAction(a))
+                  .filter((x): x is AgentClientAction => Boolean(x)),
+              )
+            : undefined;
+          const liveSuggestions = Array.isArray(ar.suggestions)
+            ? ar.suggestions
+                .map((x) => (typeof x === 'string' ? x.trim() : ''))
+                .filter(Boolean)
+                .slice(0, 4)
+            : undefined;
           streamingByThread[targetTid] = {
             runId: ar.id,
             thinking: typeof ar.partial_thinking === 'string' ? ar.partial_thinking : '',
             text: typeof ar.partial_text === 'string' ? ar.partial_text : '',
             steps,
             startedAt: Date.now(),
+            ...(liveClientActions && liveClientActions.length > 0
+              ? { clientActions: liveClientActions }
+              : {}),
+            ...(liveSuggestions && liveSuggestions.length > 0
+              ? { suggestions: liveSuggestions }
+              : {}),
             waitingGeneration:
               ar.status === 'waiting_generation'
                 ? {
@@ -2132,7 +2190,28 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
               : attachmentNodeIds.length > 0
                 ? Array.from(new Set(attachmentNodeIds))
                 : undefined;
-          const rawAnns = Array.isArray(meta.annotations) ? meta.annotations.length : 0;
+          const rawAnnotationItems = Array.isArray(meta.annotations)
+            ? (meta.annotations.filter(
+                (a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'),
+              ))
+            : undefined;
+          const rawAnns = rawAnnotationItems ? rawAnnotationItems.length : 0;
+          const rawPointAnchor =
+            meta.point_anchor && typeof meta.point_anchor === 'object'
+              ? (meta.point_anchor as Record<string, unknown>)
+              : null;
+          const pointAnchor =
+            rawPointAnchor &&
+            typeof rawPointAnchor.x === 'number' &&
+            Number.isFinite(rawPointAnchor.x) &&
+            typeof rawPointAnchor.y === 'number' &&
+            Number.isFinite(rawPointAnchor.y)
+              ? { x: rawPointAnchor.x, y: rawPointAnchor.y }
+              : undefined;
+          const characterIds = Array.isArray(meta.character_ids)
+            ? meta.character_ids.map(String).filter(Boolean)
+            : undefined;
+          const entityLinks = parseEntityLinks(meta.entity_links);
           const errorCode =
             typeof meta.error_code === 'string' && meta.error_code ? meta.error_code : undefined;
           const isNonFatalStopCode =
@@ -2234,6 +2313,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
             isError: isErr || undefined,
             selectedNodeIds: mergedSelIds,
             attachments: parsedAttachments,
+            pointAnchor,
+            rawAnnotations:
+              rawAnnotationItems && rawAnnotationItems.length > 0
+                ? rawAnnotationItems
+                : undefined,
+            characterIds: characterIds && characterIds.length > 0 ? characterIds : undefined,
+            entityLinks,
             annotationCount: rawAnns > 0 ? rawAnns : undefined,
             thinkingSeconds,
             reasoning,
@@ -2284,7 +2370,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       const approvalRun = activeRunsList.find((r) => r.status === 'waiting_approval');
       const waitGenRun = activeRunsList.find((r) => r.status === 'waiting_generation');
       if (approvalRun) {
-        const waitingTasks = taskBoard.filter((t) => t.status === 'pending');
+        const waitingTasks = taskBoard.filter(
+          (t) =>
+            (t.awaitingApproval || t.status === 'pending') &&
+            (!approvalRun.id || !t.runId || t.runId === approvalRun.id),
+        );
         const rawTitles = approvalRun.pending_titles ?? approvalRun.waiting_titles;
         const titles =
           Array.isArray(rawTitles) && rawTitles.length > 0
@@ -2385,7 +2475,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         viewportSuggestion: null,
         viewportFocusRequest: null,
       };
-    }),
+    });
+    if (snapshot.production_bible !== undefined) {
+      useCanvasStore
+        .getState()
+        .setServerProductionBible(snapshot.production_bible as ProductionBibleData | null);
+    }
+  },
 
   resetRuntime: () => {
     if (memoryBannerTimer !== null && typeof window !== 'undefined') {

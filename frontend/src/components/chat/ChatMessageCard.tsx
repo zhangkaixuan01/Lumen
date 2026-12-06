@@ -41,7 +41,19 @@ import { LumenLogo } from '@/components/common/LumenLogo';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { LAYERS } from '@/lib/layers';
 import type { SettingsSection } from '@/store/useRuntimeStore';
-import type { AgentClientAction, LumenNode, ReceptionMessage } from '@/types/canvas';
+import type {
+  AgentClientAction,
+  LumenNode,
+  MessageAttachmentItem,
+  ReceptionMessage,
+} from '@/types/canvas';
+
+export interface SendPromptOptions {
+  attachments?: MessageAttachmentItem[];
+  pointAnchor?: { x: number; y: number } | null;
+  rawAnnotations?: Record<string, unknown>[];
+  characterIds?: string[];
+}
 
 export interface ChatMessageCardProps {
   message: ReceptionMessage;
@@ -70,7 +82,11 @@ export interface ChatMessageCardProps {
   onToggleMoreMenu: (msgId: string) => void;
   onCloseMoreMenu: () => void;
   onSaveAsTextNode: (content: string) => void;
-  onSendPrompt: (text: string, explicitNodeIds?: string[]) => void;
+  onSendPrompt: (
+    text: string,
+    explicitNodeIds?: string[],
+    opts?: SendPromptOptions,
+  ) => void;
   onRevertRun: (runId: string) => void;
   onOpenSettings: (section: SettingsSection) => void;
   onClientAction: (act: AgentClientAction, key: string) => void;
@@ -175,6 +191,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                 text={cleanedSummary}
                 nodesByTitle={nodesByTitle}
                 onFocusNode={onFocusNode}
+                {...(m.entityLinks ? { entityLinks: m.entityLinks } : {})}
                 compact
               />
             </div>
@@ -396,7 +413,14 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               {prevUserMsg && (
                 <button
                   type="button"
-                  onClick={() => onSendPrompt(prevUserMsg.content, prevUserMsg.selectedNodeIds)}
+                  onClick={() =>
+                    onSendPrompt(prevUserMsg.content, prevUserMsg.selectedNodeIds, {
+                      attachments: prevUserMsg.attachments,
+                      pointAnchor: prevUserMsg.pointAnchor,
+                      rawAnnotations: prevUserMsg.rawAnnotations,
+                      characterIds: prevUserMsg.characterIds,
+                    })
+                  }
                   className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-danger/30 bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-danger/50 hover:bg-hover cursor-pointer"
                 >
                   <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
@@ -609,6 +633,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           text={m.content}
           nodesByTitle={nodesByTitle}
           onFocusNode={onFocusNode}
+          {...(m.entityLinks ? { entityLinks: m.entityLinks } : {})}
         />
       )}
 
@@ -648,7 +673,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               {richActions.map((act, rIdx) =>
                 act.action === 'ask_specs' ? (
                   <CreativeSpecsCard
-                    key={`${m.id}_specs_${rIdx}`}
+                    key={`${m.id}_specs_${act.label ?? ''}_${rIdx}`}
                     action={act}
                     isLastMessage={isLastMessage}
                     isRunBusy={isRunBusy}
@@ -660,7 +685,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   />
                 ) : act.action === 'compare_candidates' ? (
                   <CandidateComparisonCard
-                    key={`${m.id}_cmp_${rIdx}`}
+                    key={`${m.id}_cmp_${act.label ?? ''}_${rIdx}`}
                     action={act}
                     nodesById={nodesById}
                     isRunBusy={isRunBusy}
@@ -674,7 +699,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   />
                 ) : (
                   <DeliverablesShowcaseCard
-                    key={`${m.id}_deliv_${rIdx}`}
+                    key={`${m.id}_deliv_${act.label ?? ''}_${rIdx}`}
                     action={act}
                     nodesById={nodesById}
                     onFocusNode={onFocusNode}
@@ -821,7 +846,12 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     type="button"
                     onClick={() => {
                       onCloseMoreMenu();
-                      onSendPrompt(prevMessage.content, prevMessage.selectedNodeIds);
+                      onSendPrompt(prevMessage.content, prevMessage.selectedNodeIds, {
+                        attachments: prevMessage.attachments,
+                        pointAnchor: prevMessage.pointAnchor,
+                        rawAnnotations: prevMessage.rawAnnotations,
+                        characterIds: prevMessage.characterIds,
+                      });
                     }}
                     className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left transition-colors hover:bg-control cursor-pointer"
                   >

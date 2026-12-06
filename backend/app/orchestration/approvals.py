@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -10,17 +12,29 @@ from app.agents.deps import RunCostTracker
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import get_arq_pool
+from app.core.user_credentials import require_user_credentials_for_generation
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.orchestration.lease import _recompute_task_costs_ssot, _safe_publish
+
+if TYPE_CHECKING:
+    from app.models.user import User
+
+
+def _reset_cancelled_node_status(nd: CanvasNode) -> str:
+    out = dict(nd.output or {})
+    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
 
 
 async def approve_run_pending_generations(
     *,
     db: AsyncSession,
     run: AgentRun,
+    approved_task_ids: list[str] | None = None,
+    skipped_task_ids: list[str] | None = None,
+    current_user: User | None = None,
 ) -> list[str]:
-    """Atomically approve `waiting_approval` tasks (honoring user-edited prompts/models/params)."""
+    """Atomically approve selected `waiting_approval` tasks, cascade-skip locked/deselected tasks, & reset quota."""
     stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
     if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
         stmt = stmt.with_for_update()
@@ -33,17 +47,25 @@ async def approve_run_pending_generations(
         (
             await db.scalars(
                 select(TaskItem)
-                .where(TaskItem.run_id == locked_run.id, TaskItem.status == "pending")
+                .where(TaskItem.run_id == locked_run.id, TaskItem.status.in_(("pending", "ready")))
+                .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
                 .execution_options(populate_existing=True)
             )
         ).all()
     )
-    approval_tasks = [pt for pt in all_pending if bool((pt.result_payload or {}).get("awaiting_approval"))]
+    approval_tasks = [
+        pt
+        for pt in all_pending
+        if pt.status == "pending" and bool((pt.result_payload or {}).get("awaiting_approval"))
+    ]
 
     if not approval_tasks:
         locked_run.status = "running"
         state["waiting_approval_task_ids"] = []
+        state["unapproved_spent_cny"] = 0.0
         locked_run.state = state
+        run.status = "running"
+        run.state = state
         flag_modified(locked_run, "state")
         await db.commit()
         req_uid = (state.get("run_config") or {}).get("requester_user_id")
@@ -54,18 +76,85 @@ async def approve_run_pending_generations(
             pass
         return []
 
+    nodes_by_id: dict[str, CanvasNode] = {}
+    for pt in all_pending:
+        if pt.target_node_id and pt.target_node_id not in nodes_by_id:
+            nd_row = await db.get(CanvasNode, pt.target_node_id)
+            if nd_row is not None:
+                nodes_by_id[pt.target_node_id] = nd_row
+
+    explicit_skip_set = {
+        str(tid).strip() for tid in (skipped_task_ids or []) if str(tid or "").strip()
+    }
+    explicit_approve_set = (
+        {str(tid).strip() for tid in approved_task_ids if str(tid or "").strip()}
+        if approved_task_ids is not None
+        else None
+    )
+
+    skipped_set: set[str] = set()
+    user_skipped_titles: list[str] = []
+    locked_skipped_titles: list[str] = []
+    cascaded_skipped_titles: list[str] = []
+    skip_reasons: dict[str, str] = {}
+
+    for pt in all_pending:
+        nd = nodes_by_id.get(pt.target_node_id or "")
+        lbl = (nd.title if nd is not None and nd.title else pt.title) or pt.id
+        if nd is not None and bool((nd.config or {}).get("locked")):
+            skipped_set.add(pt.id)
+            locked_skipped_titles.append(lbl)
+            skip_reasons[pt.id] = "节点已上锁，自动跳过生成"
+        elif pt.id in explicit_skip_set or (
+            explicit_approve_set is not None
+            and bool((pt.result_payload or {}).get("awaiting_approval"))
+            and pt.id not in explicit_approve_set
+        ):
+            skipped_set.add(pt.id)
+            user_skipped_titles.append(lbl)
+            skip_reasons[pt.id] = "已按审批勾选跳过本项生成"
+
+    changed = True
+    while changed:
+        changed = False
+        for pt in all_pending:
+            if pt.id not in skipped_set and any(
+                dep in skipped_set for dep in list(pt.depends_on or [])
+            ):
+                skipped_set.add(pt.id)
+                nd_c = nodes_by_id.get(pt.target_node_id or "")
+                lbl_c = (nd_c.title if nd_c is not None and nd_c.title else pt.title) or pt.id
+                cascaded_skipped_titles.append(lbl_c)
+                skip_reasons[pt.id] = "前置依赖任务已跳过，自动级联取消"
+                changed = True
+
+    to_approve = [pt for pt in approval_tasks if pt.id not in skipped_set]
+    to_cancel = [pt for pt in all_pending if pt.id in skipped_set]
+
+    # Validate user credentials ONLY on the remaining approved tasks!
+    if current_user is not None and to_approve:
+        for pt in to_approve:
+            pl = dict(pt.result_payload or {})
+            if not pl.get("allow_sandbox") and pt.target_node_id:
+                nd = nodes_by_id.get(pt.target_node_id)
+                if nd is not None:
+                    eff_m = (nd.config or {}).get("model") or pl.get("model_spec")
+                    require_user_credentials_for_generation(
+                        current_user, modality=nd.node_type, model_spec=eff_m
+                    )
+
     cost_obj = RunCostTracker.from_dict(state.get("cost"))
     gen_cny, res_cny = await _recompute_task_costs_ssot(db, locked_run.id)
     cost_obj.generation_cny = gen_cny
     cost_obj.reserved_cny = res_cny
 
-    est_total = 0.0
+    est_approved = 0.0
     recomputed_ests: list[float] = []
-    target_nodes: list[CanvasNode | None] = []
-    for pt in approval_tasks:
+    approve_nodes: list[CanvasNode | None] = []
+    for pt in to_approve:
         pl = dict(pt.result_payload or {})
-        nd = await db.get(CanvasNode, pt.target_node_id) if pt.target_node_id else None
-        target_nodes.append(nd)
+        nd = nodes_by_id.get(pt.target_node_id or "")
+        approve_nodes.append(nd)
         if nd is not None:
             ncfg = dict(nd.config or {})
             merged_p = {**dict(pl.get("params") or {}), **dict(ncfg.get("params") or {})}
@@ -74,14 +163,132 @@ async def approve_run_pending_generations(
         else:
             est = float(pl.get("estimated_cny") or 0.0)
         recomputed_ests.append(est)
-        est_total += est
+        est_approved += est
 
-    if not cost_obj.can_spend(est_total):
+    if to_approve and not cost_obj.can_spend(est_approved):
         rem = cost_obj.remaining_cny or 0.0
         raise ValueError(
-            f"当前剩余单次预算（约 ¥{rem:.2f}）不足以执行这批生成（预估约 ¥{est_total:.2f}），"
-            "请先在个人设置调高预算上限。"
+            f"当前剩余单次预算（约 ¥{rem:.2f}）不足以执行所选生成（预估约 ¥{est_approved:.2f}），"
+            "请取消勾选部分高成本任务或在个人设置调高预算上限。"
         )
+
+    # Cancel skipped / locked / cascaded tasks and restore their nodes + changeset
+    cancelled_ids_set: set[str] = set()
+    cancelled_node_ids: set[str] = set()
+    reset_nodes: list[tuple[CanvasNode, str]] = []
+    for pt in to_cancel:
+        reason_msg = skip_reasons.get(pt.id, "已跳过生成")
+        pt.status = "cancelled"
+        pt.error_message = reason_msg
+        cancelled_ids_set.add(pt.id)
+        if pt.target_node_id:
+            cancelled_node_ids.add(pt.target_node_id)
+            nd = nodes_by_id.get(pt.target_node_id)
+            if nd is not None and nd.status in ("needs_review", "queued"):
+                nd.status = _reset_cancelled_node_status(nd)
+                reset_nodes.append((nd, reason_msg))
+
+    if cancelled_ids_set:
+        await db.flush()
+        if state.get("active_generation_task_ids"):
+            state["active_generation_task_ids"] = [
+                tid
+                for tid in list(state.get("active_generation_task_ids") or [])
+                if tid not in cancelled_ids_set
+            ]
+        if state.get("changeset"):
+            state["changeset"] = [
+                cs
+                for cs in list(state.get("changeset") or [])
+                if not (
+                    cs.get("kind") == "generate"
+                    and (
+                        cs.get("task_id") in cancelled_ids_set
+                        if cs.get("task_id")
+                        else cs.get("node_id") in cancelled_node_ids
+                    )
+                )
+            ]
+
+    state["unapproved_spent_cny"] = 0.0
+    state["waiting_approval_task_ids"] = []
+
+    if not to_approve:
+        gen_cny_after, res_cny_after = await _recompute_task_costs_ssot(db, locked_run.id)
+        cost_obj.generation_cny = gen_cny_after
+        cost_obj.reserved_cny = res_cny_after
+        state["cost"] = cost_obj.to_dict()
+
+        detail_bits: list[str] = []
+        if user_skipped_titles:
+            detail_bits.append("用户手动跳过：" + "、".join(f"「{t}」" for t in user_skipped_titles))
+        if locked_skipped_titles:
+            detail_bits.append("节点已锁定跳过：" + "、".join(f"「{t}」" for t in locked_skipped_titles))
+        if cascaded_skipped_titles:
+            detail_bits.append(
+                "因前置依赖跳过而级联取消：" + "、".join(f"「{t}」" for t in cascaded_skipped_titles)
+            )
+        detail_str = "（" + "；".join(detail_bits) + "）" if detail_bits else ""
+        state["resume_prompt"] = (
+            f"本次待确认生成均未执行{detail_str}，各节点已填提示词保留在画布上。"
+            "请直接基于现有画布状态向用户总结交付或询问下一步调整需求。"
+        )
+        state["pending_wake_reason"] = "approval_rejected"
+        locked_run.state = state
+        locked_run.status = "running"
+        run.status = "running"
+        run.state = state
+        flag_modified(locked_run, "state")
+        await db.commit()
+
+        for pt in to_cancel:
+            await _safe_publish(
+                locked_run.canvas_id,
+                CanvasEvent(
+                    type="task.item.updated",
+                    canvas_id=locked_run.canvas_id,
+                    run_id=locked_run.id,
+                    node_id=pt.target_node_id,
+                    data={
+                        "task_id": pt.id,
+                        "status": "cancelled",
+                        "progress": 0,
+                        "error": pt.error_message,
+                    },
+                ),
+            )
+        for nd, msg in reset_nodes:
+            await _safe_publish(
+                locked_run.canvas_id,
+                CanvasEvent(
+                    type="node.status",
+                    canvas_id=locked_run.canvas_id,
+                    run_id=locked_run.id,
+                    node_id=nd.id,
+                    data={"status": nd.status, "progress": 0, "message": msg},
+                ),
+            )
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="run.cost",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={"run_id": locked_run.id, **cost_obj.to_dict()},
+            ),
+        )
+        req_uid = (
+            current_user.id
+            if current_user is not None
+            else (state.get("run_config") or {}).get("requester_user_id")
+        )
+        try:
+            pool = await get_arq_pool()
+            await pool.enqueue_job("job_run_reception", locked_run.id, req_uid, "approval_rejected")
+        except Exception:
+            pass
+        return []
 
     done_ids = set(
         (
@@ -96,7 +303,7 @@ async def approve_run_pending_generations(
     root_ids: list[str] = []
     queued_nodes: list[CanvasNode] = []
 
-    for pt, nd, est in zip(approval_tasks, target_nodes, recomputed_ests, strict=False):
+    for pt, nd, est in zip(to_approve, approve_nodes, recomputed_ests, strict=False):
         pl = dict(pt.result_payload or {})
         pl["awaiting_approval"] = False
         pl["estimated_cny"] = est
@@ -108,7 +315,10 @@ async def approve_run_pending_generations(
             if ncfg.get("model"):
                 pl["model_spec"] = ncfg["model"]
             if isinstance(ncfg.get("params"), dict):
-                pl["params"] = {**dict(pl.get("params") or {}), **dict(ncfg["params"])}
+                clean_ncfg_p = dict(ncfg["params"])
+                clean_ncfg_p.pop("mask_url", None)
+                clean_ncfg_p.pop("mask_bbox_pct", None)
+                pl["params"] = {**dict(pl.get("params") or {}), **clean_ncfg_p}
             if nd.status == "needs_review":
                 nd.status = "queued"
                 queued_nodes.append(nd)
@@ -119,12 +329,14 @@ async def approve_run_pending_generations(
             root_ids.append(pt.id)
         approved_ids.append(pt.id)
 
-    cost_obj.reserved_cny = round(cost_obj.reserved_cny + est_total, 6)
+    await db.flush()
+    gen_cny_fin, res_cny_fin = await _recompute_task_costs_ssot(db, locked_run.id)
+    cost_obj.generation_cny = gen_cny_fin
+    cost_obj.reserved_cny = res_cny_fin
     state["cost"] = cost_obj.to_dict()
     state["active_generation_task_ids"] = list(
         dict.fromkeys([*list(state.get("active_generation_task_ids") or []), *approved_ids])
     )
-    state["waiting_approval_task_ids"] = []
     locked_run.state = state
     locked_run.status = "waiting_generation"
     run.status = "waiting_generation"
@@ -132,6 +344,33 @@ async def approve_run_pending_generations(
     flag_modified(locked_run, "state")
     await db.commit()
 
+    for pt in to_cancel:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                node_id=pt.target_node_id,
+                data={
+                    "task_id": pt.id,
+                    "status": "cancelled",
+                    "progress": 0,
+                    "error": pt.error_message,
+                },
+            ),
+        )
+    for nd, msg in reset_nodes:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="node.status",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                node_id=nd.id,
+                data={"status": nd.status, "progress": 0, "message": msg},
+            ),
+        )
     for nd in queued_nodes:
         await _safe_publish(
             locked_run.canvas_id,
@@ -143,7 +382,7 @@ async def approve_run_pending_generations(
                 data={"status": "queued", "progress": 5, "message": "已确认，排队生成中"},
             ),
         )
-    for pt in approval_tasks:
+    for pt in to_approve:
         await _safe_publish(
             locked_run.canvas_id,
             CanvasEvent(
@@ -175,7 +414,7 @@ async def approve_run_pending_generations(
                 "run_id": locked_run.id,
                 "thread_id": locked_run.thread_id,
                 "pending_task_ids": approved_ids,
-                "titles": [pt.title for pt in approval_tasks],
+                "titles": [pt.title for pt in to_approve],
             },
         ),
     )
