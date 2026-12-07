@@ -38,7 +38,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.aliases import AliasRegistry, is_group_node
+from app.agents.aliases import AliasRegistry, compute_node_alias, is_group_node
 from app.agents.perception import DEFAULT_GENERIC_TITLES
 from app.agents.prompt import CANVAS_AGENT_SYSTEM_PROMPT
 from app.core.config import Settings, get_settings
@@ -90,6 +90,7 @@ _PIN_COLOR_SYNONYMS: dict[str, str] = {
     "绿": "emerald",
     "绿色": "emerald",
     "已确认": "emerald",
+    "通过": "emerald",
     "amber": "amber",
     "yellow": "amber",
     "orange": "amber",
@@ -97,19 +98,23 @@ _PIN_COLOR_SYNONYMS: dict[str, str] = {
     "黄色": "amber",
     "橙": "amber",
     "橙色": "amber",
-    "待修改": "amber",
+    "待确认": "amber",
+    "待定": "amber",
     "blue": "blue",
     "cyan": "blue",
     "蓝": "blue",
     "蓝色": "blue",
     "青": "blue",
     "青色": "blue",
+    "参考": "blue",
     "候选": "blue",
     "purple": "purple",
     "violet": "purple",
     "magenta": "purple",
     "紫": "purple",
     "紫色": "purple",
+    "精选": "purple",
+    "重点参考": "purple",
     "rose": "rose",
     "red": "rose",
     "pink": "rose",
@@ -117,21 +122,25 @@ _PIN_COLOR_SYNONYMS: dict[str, str] = {
     "红色": "rose",
     "粉": "rose",
     "粉色": "rose",
+    "需修改": "rose",
+    "待修改": "rose",
+    "待返工": "rose",
     "作废": "rose",
     "slate": "slate",
     "gray": "slate",
     "grey": "slate",
     "灰": "slate",
     "灰色": "slate",
+    "标记": "slate",
 }
 
 _PIN_REVIEW_LABELS: dict[str, str] = {
     "emerald": "已确认(emerald)",
-    "amber": "待修改(amber)",
-    "blue": "候选(blue)",
-    "purple": "重点参考(purple)",
-    "violet": "重点参考(violet)",
-    "rose": "作废(rose)",
+    "amber": "待确认(amber)",
+    "blue": "参考(blue)",
+    "purple": "精选(purple)",
+    "violet": "精选(violet)",
+    "rose": "需修改(rose)",
     "slate": "标记(slate)",
 }
 
@@ -378,11 +387,54 @@ def _format_folded_assistant_message(msg: Message) -> str:
     return base
 
 
+_SHORT_ALIAS_CHECK_RE = re.compile(r"^[ng][0-9][0-9a-z]{3,7}$")
+
+
+def _history_node_alias(nid: str, group_ids: set[str] | None = None) -> str:
+    clean = str(nid or "").strip()
+    if not clean:
+        return ""
+    if _SHORT_ALIAS_CHECK_RE.match(clean):
+        return clean
+    return compute_node_alias(clean, is_group=bool(group_ids and clean in group_ids))
+
+
+async def _load_canvas_node_title_map(
+    db: AsyncSession | None,
+    canvas_id: str | None,
+) -> tuple[dict[str, str], set[str]]:
+    if db is None or not canvas_id:
+        return {}, set()
+    try:
+        rows = list(
+            (
+                await db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.canvas_id == canvas_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        titles: dict[str, str] = {}
+        grp_ids: set[str] = set()
+        for nd in rows:
+            if is_group_node(nd):
+                grp_ids.add(nd.id)
+            t = (nd.title or ("新建组" if is_group_node(nd) else nd.node_type) or "").strip()
+            if t:
+                titles[nd.id] = t
+        return titles, grp_ids
+    except Exception:
+        return {}, set()
+
+
 def _format_user_history_message(
     msg: Message,
     node_titles: dict[str, str] | None = None,
+    *,
+    group_ids: set[str] | None = None,
 ) -> str:
-    """Render a past user turn cleanly; preserve referenced node titles/IDs & spatial annotation notes."""
+    """Render a past user turn cleanly; preserve referenced node titles/aliases & spatial annotation notes."""
     body = (msg.content or "").strip()
     meta = dict(msg.metadata_json or {})
     meta_titles = meta.get("selected_node_titles")
@@ -400,7 +452,8 @@ def _format_user_history_message(
             t_str = title_lookup.get(sid, "").strip()
             if not t_str and isinstance(meta_titles, list) and idx < len(meta_titles):
                 t_str = str(meta_titles[idx] or "").strip()
-            sel_refs.append(f"「{t_str}」({sid})" if t_str else sid)
+            s_al = _history_node_alias(sid, group_ids)
+            sel_refs.append(f"「{t_str}」({s_al})" if t_str else s_al)
         extra_n = f" 等共{len(sel)}个" if len(sel) > 10 else ""
         notes.append("当时选中节点: " + "、".join(sel_refs) + extra_n)
 
@@ -412,16 +465,25 @@ def _format_user_history_message(
     if anns:
         ann_refs: list[str] = []
         for a in anns:
-            anid = str(a.get("node_id") or "").strip()
-            atitle = title_lookup.get(anid, "").strip() if anid else ""
+            anid = str(a.get("target_node_id") or a.get("node_id") or "").strip()
+            atitle = (
+                (title_lookup.get(anid, "").strip() if anid else "")
+                or str(a.get("target_node_title") or "").strip()
+            )
+            if not atitle:
+                raw_tt = a.get("target_node_titles")
+                if isinstance(raw_tt, list) and raw_tt:
+                    atitle = "、".join(str(x).strip() for x in raw_tt[:4] if str(x or "").strip())
+            aal = _history_node_alias(anid, group_ids) if anid else ""
             anote = str(
                 a.get("note") or a.get("comment") or a.get("label") or a.get("text") or ""
             ).strip()
-            target_part = (
-                f"「{atitle}」({anid})"
-                if (atitle and anid)
-                else (anid or "画布区域")
-            )
+            if atitle and aal:
+                target_part = f"「{atitle}」({aal})"
+            elif atitle:
+                target_part = f"「{atitle}」"
+            else:
+                target_part = aal or "画布区域"
             ann_refs.append(f"{target_part}: {anote[:100]}" if anote else target_part)
         notes.append("当时圈选标注: " + "；".join(ann_refs))
 
@@ -442,7 +504,8 @@ def _format_user_history_message(
                 continue
             aname = str(a.get("name") or a.get("title") or "图片附件")
             anid = str(a.get("node_id") or "").strip()
-            att_names.append(f"{aname}({anid})" if anid else aname)
+            aal = _history_node_alias(anid, group_ids) if anid else ""
+            att_names.append(f"{aname}({aal})" if aal else aname)
         if att_names:
             notes.append("附带图片/文件(已降级为引用): " + "、".join(att_names))
     if notes:
@@ -464,7 +527,11 @@ def _deterministic_compact(prev_summary: str, msgs: list[Message]) -> str:
 
 
 def _build_zone23_model_messages(
-    summary_text: str, active_msgs: Sequence[Message]
+    summary_text: str,
+    active_msgs: Sequence[Message],
+    *,
+    node_titles: dict[str, str] | None = None,
+    group_ids: set[str] | None = None,
 ) -> list[ModelMessage]:
     """Build deterministic Zone 2 (archive summary) + Zone 3 (real user/assistant turns) prefix."""
     history: list[ModelMessage] = []
@@ -485,7 +552,7 @@ def _build_zone23_model_messages(
 
     for m in active_msgs:
         if m.sender_role == "user":
-            txt = _format_user_history_message(m)
+            txt = _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
             if history and isinstance(history[-1], ModelRequest):
                 prev_part = history[-1].parts[-1]
                 if isinstance(prev_part, UserPromptPart) and isinstance(prev_part.content, str):
@@ -535,6 +602,8 @@ async def _llm_compact_messages(
     model_spec: str | None = None,
     user_cache_key: str | None = None,
     override_model: Any = None,
+    node_titles: dict[str, str] | None = None,
+    group_ids: set[str] | None = None,
 ) -> str:
     """Cache-reusing compaction: replays exact Zone 1 (`CANVAS_AGENT_SYSTEM_PROMPT` + 12 tools) + Zone 2 + Zone 3
     history and appends `COMPACTION_INSTRUCTION` as the final user turn (~99% DeepSeek KV prefix cache hit!).
@@ -554,7 +623,9 @@ async def _llm_compact_messages(
             user_cache_key=user_cache_key,
             override_model=override_model,
         )
-        comp_history = _build_zone23_model_messages(prev_summary, msgs)
+        comp_history = _build_zone23_model_messages(
+            prev_summary, msgs, node_titles=node_titles, group_ids=group_ids
+        )
         comp_settings: dict[str, Any] = {
             "openai_reasoning_effort": "none",
             "tool_choice": "none",
@@ -671,7 +742,11 @@ def _reset_anchor_after_compaction(
 
 
 def _split_by_keep_recent_tokens(
-    msgs: list[Message], keep_tokens: int = KEEP_RECENT_TOKENS
+    msgs: list[Message],
+    keep_tokens: int = KEEP_RECENT_TOKENS,
+    *,
+    node_titles: dict[str, str] | None = None,
+    group_ids: set[str] | None = None,
 ) -> tuple[list[Message], list[Message]]:
     """Keep the newest `keep_tokens` verbatim (never splitting inside the latest turn)."""
     if not msgs:
@@ -680,7 +755,11 @@ def _split_by_keep_recent_tokens(
     cut_idx = len(msgs)
     for idx in range(len(msgs) - 1, -1, -1):
         m = msgs[idx]
-        txt = _format_user_history_message(m) if m.sender_role == "user" else _format_folded_assistant_message(m)
+        txt = (
+            _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
+            if m.sender_role == "user"
+            else _format_folded_assistant_message(m)
+        )
         t = estimate_tokens_from_text(txt)
         if acc + t > keep_tokens and cut_idx < len(msgs):
             break
@@ -748,10 +827,15 @@ async def compact_thread_history(
     covered_until_id = str(entry.get("covered_until_id") or "")
     covered_until_ts = float(entry.get("covered_until_ts") or 0.0)
 
+    node_titles, group_ids = (
+        await _load_canvas_node_title_map(db, canvas.id) if valid_msgs else ({}, set())
+    )
     active_msgs = _slice_after_covered(valid_msgs, covered_until_id, covered_until_ts)
     before_z23 = estimate_tokens_from_text(prev_summary) + sum(
         estimate_tokens_from_text(
-            _format_user_history_message(m) if m.sender_role == "user" else _format_folded_assistant_message(m)
+            _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
+            if m.sender_role == "user"
+            else _format_folded_assistant_message(m)
         )
         for m in active_msgs
     )
@@ -760,9 +844,13 @@ async def compact_thread_history(
 
     if force and len(active_msgs) >= 4:
         target_keep = min(eff_keep, max(2000, before_z23 // 3))
-        to_compact, kept = _split_by_keep_recent_tokens(active_msgs, target_keep)
+        to_compact, kept = _split_by_keep_recent_tokens(
+            active_msgs, target_keep, node_titles=node_titles, group_ids=group_ids
+        )
     else:
-        to_compact, kept = _split_by_keep_recent_tokens(active_msgs, eff_keep)
+        to_compact, kept = _split_by_keep_recent_tokens(
+            active_msgs, eff_keep, node_titles=node_titles, group_ids=group_ids
+        )
 
     if not to_compact:
         # Reset inflated anchor / `last_input_tokens` so we never spin on no-op compactions
@@ -805,13 +893,17 @@ async def compact_thread_history(
         model_spec=model_spec,
         user_cache_key=user_cache_key,
         override_model=override_model,
+        node_titles=node_titles,
+        group_ids=group_ids,
     )
     last_compacted = to_compact[-1]
     new_covered_id = last_compacted.id
     new_covered_ts = _to_utc_ts(last_compacted.created_at)
     after_z23 = estimate_tokens_from_text(new_summary) + sum(
         estimate_tokens_from_text(
-            _format_user_history_message(m) if m.sender_role == "user" else _format_folded_assistant_message(m)
+            _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
+            if m.sender_role == "user"
+            else _format_folded_assistant_message(m)
         )
         for m in kept
     )
@@ -893,6 +985,8 @@ async def build_thread_history_messages(
     precompact_tokens: int | None = None,
     hard_compact_tokens: int | None = None,
     keep_recent_tokens: int | None = None,
+    node_titles: dict[str, str] | None = None,
+    group_ids: set[str] | None = None,
 ) -> tuple[list[ModelMessage], dict[str, Any]]:
     """Build Zone 2 (archive summary) + Zone 3 (real user/assistant turns) + trigger 120K/160K compaction."""
     spec = resolve_compact_spec(model_spec, settings=models.settings if models else None)
@@ -946,17 +1040,26 @@ async def build_thread_history_messages(
     covered_until_id = str(entry.get("covered_until_id") or "")
     covered_until_ts = float(entry.get("covered_until_ts") or 0.0)
 
+    eff_titles: dict[str, str] = dict(node_titles or {})
+    eff_grp_ids: set[str] = set(group_ids or set())
+    if prior_msgs and not eff_titles and canvas is not None:
+        eff_titles, eff_grp_ids = await _load_canvas_node_title_map(db, canvas.id)
+
     active_msgs = _slice_after_covered(prior_msgs, covered_until_id, covered_until_ts)
     est_zone23 = estimate_tokens_from_text(summary_text) + sum(
         estimate_tokens_from_text(
-            _format_user_history_message(m) if m.sender_role == "user" else _format_folded_assistant_message(m)
+            _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
+            if m.sender_role == "user"
+            else _format_folded_assistant_message(m)
         )
         for m in active_msgs
     )
     projected_tokens, _, _ = project_thread_context_tokens(
         est_zone23, entry, has_messages=bool(prior_msgs)
     )
-    to_compact_probe, _ = _split_by_keep_recent_tokens(active_msgs, eff_keep)
+    to_compact_probe, _ = _split_by_keep_recent_tokens(
+        active_msgs, eff_keep, node_titles=eff_titles, group_ids=eff_grp_ids
+    )
 
     # 160K hard switch: swap in ready pre-compaction OR run synchronous compaction now
     if (
@@ -978,7 +1081,7 @@ async def build_thread_history_messages(
             after_msgs_cand = _slice_after_covered(prior_msgs, draft_cov_id, draft_ts)
             new_est = estimate_tokens_from_text(draft_summary) + sum(
                 estimate_tokens_from_text(
-                    _format_user_history_message(m)
+                    _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
                     if m.sender_role == "user"
                     else _format_folded_assistant_message(m)
                 )
@@ -1016,7 +1119,7 @@ async def build_thread_history_messages(
             active_msgs = _slice_after_covered(prior_msgs, covered_until_id, covered_until_ts)
             est_zone23 = estimate_tokens_from_text(summary_text) + sum(
                 estimate_tokens_from_text(
-                    _format_user_history_message(m)
+                    _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
                     if m.sender_role == "user"
                     else _format_folded_assistant_message(m)
                 )
@@ -1055,7 +1158,7 @@ async def build_thread_history_messages(
             active_msgs = _slice_after_covered(prior_msgs, covered_until_id, covered_until_ts)
             est_zone23 = estimate_tokens_from_text(summary_text) + sum(
                 estimate_tokens_from_text(
-                    _format_user_history_message(m)
+                    _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
                     if m.sender_role == "user"
                     else _format_folded_assistant_message(m)
                 )
@@ -1065,7 +1168,9 @@ async def build_thread_history_messages(
                 est_zone23, entry, has_messages=bool(prior_msgs)
             )
 
-    to_compact_after, _ = _split_by_keep_recent_tokens(active_msgs, eff_keep)
+    to_compact_after, _ = _split_by_keep_recent_tokens(
+        active_msgs, eff_keep, node_titles=eff_titles, group_ids=eff_grp_ids
+    )
     pending_existing = dict(entry.get("pending_compaction") or {})
     has_valid_pending = bool(
         pending_existing.get("summary")
@@ -1079,7 +1184,9 @@ async def build_thread_history_messages(
         and thread_id not in _BG_IN_FLIGHT_THREADS
     )
 
-    history = _build_zone23_model_messages(summary_text, active_msgs)
+    history = _build_zone23_model_messages(
+        summary_text, active_msgs, node_titles=eff_titles, group_ids=eff_grp_ids
+    )
 
     usage_meta = {
         "tokens": projected_tokens,
@@ -1136,8 +1243,11 @@ async def run_background_precompact(
             prev_summary = str(entry.get("summary") or "")
             covered_id = str(entry.get("covered_until_id") or "")
             covered_ts = float(entry.get("covered_until_ts") or 0.0)
+            bg_titles, bg_grps = await _load_canvas_node_title_map(db, canvas.id)
             active = _slice_after_covered(valid, covered_id, covered_ts)
-            to_compact, _ = _split_by_keep_recent_tokens(active, spec["keep_recent_tokens"])
+            to_compact, _ = _split_by_keep_recent_tokens(
+                active, spec["keep_recent_tokens"], node_titles=bg_titles, group_ids=bg_grps
+            )
             if not to_compact:
                 return
             draft_summary = await _llm_compact_messages(
@@ -1146,6 +1256,8 @@ async def run_background_precompact(
                 models,
                 model_spec=model_spec,
                 user_cache_key=user_cache_key,
+                node_titles=bg_titles,
+                group_ids=bg_grps,
             )
             last_compacted = to_compact[-1]
             draft_ts = _to_utc_ts(last_compacted.created_at)
@@ -1234,10 +1346,49 @@ def _extract_part_text_context(req: ModelRequest, part: UserPromptPart | ToolRet
     return "\n".join(snippets)
 
 
-def _offload_quantum_inline_images(messages: list[ModelMessage]) -> list[ModelMessage]:
+def _build_explicit_character_anchor_tokens(
+    explicit_character_ids: Sequence[str] | None,
+    character_cards: Sequence[dict[str, Any]] | None,
+) -> set[str]:
+    if not explicit_character_ids:
+        return set()
+    explicit_set = {
+        str(cid).strip() for cid in explicit_character_ids if str(cid or "").strip()
+    }
+    if not explicit_set:
+        return set()
+    tokens: set[str] = set(explicit_set)
+    for card in character_cards or ():
+        if not isinstance(card, dict):
+            continue
+        cid = str(card.get("id") or "").strip()
+        if cid not in explicit_set:
+            continue
+        cname = str(card.get("name") or "").strip().lstrip("@").strip()
+        if cname:
+            tokens.add(f"@{cname}")
+            if len(cname) >= 2:
+                tokens.add(cname)
+        for raw_sid in list(card.get("source_node_ids") or []):
+            sid = str(raw_sid or "").strip()
+            if sid:
+                tokens.add(sid)
+                tokens.add(compute_node_alias(sid))
+    return tokens
+
+
+def _offload_quantum_inline_images(
+    messages: list[ModelMessage],
+    *,
+    explicit_character_ids: Sequence[str] | None = None,
+    character_cards: Sequence[dict[str, Any]] | None = None,
+) -> list[ModelMessage]:
     """Offload oldest batch (quantum of 4) of inline `BinaryContent` / `ImageUrl` images when > 8 images or > 12 MiB.
     Pins up to 2 character/style reference `BinaryContent` blocks so FIFO eviction only evicts shot inspection images.
     """
+    explicit_anchor_tokens = _build_explicit_character_anchor_tokens(
+        explicit_character_ids, character_cards
+    )
     img_locs: list[tuple[int, int, int | None, int, bool, bool]] = []
     total_bytes = 0
     has_tool_return_images = False
@@ -1256,7 +1407,10 @@ def _offload_quantum_inline_images(messages: list[ModelMessage]) -> list[ModelMe
                     ):
                         has_tool_return_images = True
                 ctx_txt = _extract_part_text_context(m, part)
-                is_explicit_anchor = bool(_ANCHOR_REF_IMAGE_RE.search(ctx_txt))
+                is_explicit_anchor = bool(_ANCHOR_REF_IMAGE_RE.search(ctx_txt)) or (
+                    bool(explicit_anchor_tokens)
+                    and any(tok in ctx_txt for tok in explicit_anchor_tokens)
+                )
                 c = part.content
                 if isinstance(c, BinaryContent) and str(c.media_type).startswith("image/"):
                     sz = len(c.data)
@@ -1376,7 +1530,11 @@ def _bound_single_tool_return_text(txt: str) -> tuple[str, bool]:
 
 
 def prune_large_run_observations(
-    messages: list[ModelMessage], max_obs_tokens: int = MAX_INTRA_RUN_OBS_TOKENS
+    messages: list[ModelMessage],
+    max_obs_tokens: int = MAX_INTRA_RUN_OBS_TOKENS,
+    *,
+    explicit_character_ids: Sequence[str] | None = None,
+    character_cards: Sequence[dict[str, Any]] | None = None,
 ) -> list[ModelMessage]:
     """2-tier intra-run observation pruning + quantum inline-image offloading:
     1) Offload oldest batch of 4 inline `BinaryContent` images when > 8 images or > 12 MiB.
@@ -1384,7 +1542,11 @@ def prune_large_run_observations(
     3) Under intra-run pressure (> `max_obs_tokens`), prune older `ToolReturnPart` texts to
        `head[:4096] + ... + tail[-1024:]` (and > 1600 chars under high pressure) keeping aliases & errors!
     """
-    pruned = _offload_quantum_inline_images(messages)
+    pruned = _offload_quantum_inline_images(
+        messages,
+        explicit_character_ids=explicit_character_ids,
+        character_cards=character_cards,
+    )
     copied = pruned is not messages
 
     obs_entries: list[tuple[int, int, int, int]] = []
@@ -1829,19 +1991,32 @@ _BIBLE_FIELD_LABELS: dict[str, str] = {
     "title": "项目/剧名",
     "logline": "核心梗概",
     "genre": "题材类型",
+    "default_ratio": "默认画幅",
     "aspect_ratio": "全片画幅",
     "ratio": "全片画幅",
+    "default_resolution": "默认清晰度",
+    "resolution": "默认清晰度",
+    "fps": "帧率规格",
+    "target_duration": "目标总时长",
+    "duration": "目标总时长",
     "visual_style": "视觉美术风格",
     "art_style": "视觉美术风格",
     "style": "视觉美术风格",
+    "character_style": "人物造型基调",
     "color_palette": "色彩与影调",
     "lighting": "光影基调",
+    "mood": "情绪氛围",
+    "tone": "全片基调",
     "camera_language": "摄影与镜头语言",
     "lens_style": "摄影与镜头语言",
     "world_setting": "世界观与环境设定",
     "era_setting": "时代背景设定",
+    "audio_pacing": "声音与节奏",
+    "pacing": "叙事节奏",
     "audio_style": "声音与配乐基调",
     "bgm_style": "配乐基调",
+    "voice_style": "人声与旁白基调",
+    "sound_design": "音效与环境声",
     "negative_prompt": "全片审美禁区(禁用项)",
     "negative_constraints": "全片审美禁区(禁用项)",
     "taboos": "全片审美禁区(禁用项)",
@@ -1891,6 +2066,48 @@ def _render_production_bible_block(bible: Any) -> str:
     )
 
 
+def _resolve_baseline_output_prompt(out: dict[str, Any], node_version: int | None) -> str:
+    """Resolve the prompt that produced the node's current active output (falling back to `versions[i].prompt`)."""
+    top_p = str(out.get("prompt") or "").strip()
+    if top_p:
+        return top_p
+    raw_versions = out.get("versions")
+    if not isinstance(raw_versions, list) or not raw_versions:
+        return ""
+    dict_versions = [v for v in raw_versions if isinstance(v, dict)]
+    if not dict_versions:
+        return ""
+    target_ver_raw = out.get("active_version")
+    if target_ver_raw is None:
+        target_ver_raw = node_version
+    if target_ver_raw is not None:
+        try:
+            target_ver = int(target_ver_raw)
+            for v in reversed(dict_versions):
+                try:
+                    if int(v.get("version") or -1) == target_ver:
+                        vp = str(v.get("prompt") or "").strip()
+                        if vp:
+                            return vp
+                        break
+                except (TypeError, ValueError):
+                    continue
+        except (TypeError, ValueError):
+            pass
+    return str(dict_versions[-1].get("prompt") or "").strip()
+
+
+def _has_valid_media_caption(out: dict[str, Any], *, node_type: str = "") -> bool:
+    """Only trust `media_caption` on an image/video/audio node when `cur_url` is non-empty and `cap_url == cur_url`."""
+    if not str(out.get("media_caption") or "").strip():
+        return False
+    cur_url = str(out.get("url") or "").strip()
+    cap_url = str(out.get("media_caption_url") or "").strip()
+    if node_type in ("image", "video", "audio") or cur_url:
+        return bool(cur_url and cap_url == cur_url)
+    return not cap_url
+
+
 async def build_canvas_blackboard_and_diff(
     *,
     db: AsyncSession,
@@ -1909,6 +2126,8 @@ async def build_canvas_blackboard_and_diff(
     folder_memories: list[dict[str, Any]] | None = None,
     folder_name: str | None = None,
     character_cards: list[dict[str, Any]] | None = None,
+    explicit_character_ids: Sequence[str] | None = None,
+    production_bible: Any = None,
     learn_from_generations: bool = True,
     cost_summary_line: str = "",
     saved_refs: dict[str, str] | None = None,
@@ -1983,12 +2202,42 @@ async def build_canvas_blackboard_and_diff(
     if mem_guidance_block:
         sections.append(mem_guidance_block)
 
-    prod_bible = (canvas.settings or {}).get("production_bible") if canvas is not None else None
+    prod_bible = (
+        production_bible
+        if production_bible is not None
+        else ((canvas.settings or {}).get("production_bible") if canvas is not None else None)
+    )
     prod_bible_block = _render_production_bible_block(prod_bible)
     if prod_bible_block:
         sections.append(prod_bible_block)
 
+    explicit_char_set = {
+        str(cid).strip() for cid in (explicit_character_ids or ()) if str(cid or "").strip()
+    }
+    explicit_char_anchor_node_ids: set[str] = set()
+    explicit_char_names: list[str] = []
+    if explicit_char_set and character_cards:
+        for cc in character_cards:
+            if not isinstance(cc, dict):
+                continue
+            cc_id = str(cc.get("id") or "").strip()
+            if cc_id in explicit_char_set:
+                cc_name = str(cc.get("name") or "").strip().lstrip("@").strip()
+                if cc_name and cc_name not in explicit_char_names:
+                    explicit_char_names.append(cc_name)
+                for raw_sid in list(cc.get("source_node_ids") or []):
+                    sid = str(raw_sid or "").strip()
+                    if sid:
+                        explicit_char_anchor_node_ids.add(sid)
+
     char_cards_block = render_character_cards_blackboard(character_cards)
+    if explicit_char_names:
+        lock_line = (
+            "本轮已显式选定锁定角色: "
+            + "、".join(f"@{nm}" for nm in explicit_char_names)
+            + "（生成与审片须严格保持该角色外貌与音色锚点一致）"
+        )
+        char_cards_block = f"{char_cards_block}\n{lock_line}" if char_cards_block else lock_line
     if char_cards_block:
         sections.append(char_cards_block)
 
@@ -2140,7 +2389,7 @@ async def build_canvas_blackboard_and_diff(
     active_set = set(active_node_ids or set())
     lower_focus = (focus_text or "").lower()
 
-    seed_ids: set[str] = set(sel_set | touch_set)
+    seed_ids: set[str] = set(sel_set | touch_set | (explicit_char_anchor_node_ids & set(by_id.keys())))
     for n in media_nodes:
         al = aliases.alias_of(n.id)
         t_clean = (n.title or "").strip().lower()
@@ -2217,6 +2466,8 @@ async def build_canvas_blackboard_and_diff(
         tags: list[str] = []
         if n.id in sel_set:
             tags.append("已选中")
+        if n.id in explicit_char_anchor_node_ids:
+            tags.append("角色定妆参考锚点")
         if n.id in touch_set:
             tags.append("本轮操作")
         if n.id in in_viewport_ids:
@@ -2240,9 +2491,27 @@ async def build_canvas_blackboard_and_diff(
 
         cfg_params = dict(cfg.get("params") or {})
         spec_bits: list[str] = []
-        cfg_model_v = str(out.get("model_id") or cfg.get("model") or "").strip()
-        if cfg_model_v and n.node_type in ("image", "video", "audio"):
-            spec_bits.append(cfg_model_v.split(":", 1)[-1])
+        from app.agents.ops.serializers import (
+            get_default_node_model_spec,
+            normalize_node_model_spec,
+        )
+
+        raw_cfg_m = str(cfg.get("model") or "").strip()
+        norm_cfg_m, _ = normalize_node_model_spec(n.node_type, raw_cfg_m) if raw_cfg_m else (None, None)
+        eff_cfg_m = norm_cfg_m or raw_cfg_m
+        raw_out_m = str(out.get("model_id") or "").strip()
+        norm_out_m, _ = normalize_node_model_spec(n.node_type, raw_out_m) if raw_out_m else (None, None)
+        eff_out_m = norm_out_m or raw_out_m
+
+        if n.node_type in ("image", "video", "audio"):
+            disp_m = eff_cfg_m or eff_out_m or get_default_node_model_spec(n.node_type)
+            if disp_m:
+                if eff_cfg_m and eff_out_m and eff_cfg_m != eff_out_m:
+                    spec_bits.append(f"模型:{disp_m}(旧版产物:{eff_out_m.split(':', 1)[-1]})")
+                else:
+                    spec_bits.append(f"模型:{disp_m}")
+        elif n.node_type == "text" and eff_cfg_m:
+            spec_bits.append(f"模型:{eff_cfg_m}")
         ratio_v = out.get("ratio") or cfg_params.get("ratio") or cfg_params.get("aspect_ratio")
         if ratio_v and n.node_type in ("image", "video"):
             spec_bits.append(str(ratio_v))
@@ -2286,7 +2555,7 @@ async def build_canvas_blackboard_and_diff(
             err_prefix = f"失败原因:{str(out['error']).replace(chr(10), ' ')[:140]} | "
 
         raw_cfg_prompt_orig = str(cfg.get("prompt") or "").strip()
-        raw_out_prompt_orig = str(out.get("prompt") or "").strip()
+        raw_out_prompt_orig = _resolve_baseline_output_prompt(out, n.version)
         raw_cfg_prompt = raw_cfg_prompt_orig.replace("\n", " ").strip()
         clipped_p = ""
         prompt_preview = ""
@@ -2299,11 +2568,9 @@ async def build_canvas_blackboard_and_diff(
             )
             prompt_preview = f"已填提示词: {clipped_p}"
 
-        cur_url = str(out.get("url") or "").strip()
-        cap_url = str(out.get("media_caption_url") or "").strip()
         trusted_caption = (
             str(out.get("media_caption") or "").replace("\n", " ").strip()[:200]
-            if (not cap_url or cap_url == cur_url)
+            if _has_valid_media_caption(out, node_type=n.node_type)
             else ""
         )
         media_or_text_desc = (
@@ -2314,6 +2581,7 @@ async def build_canvas_blackboard_and_diff(
         if (
             n.status == "done"
             and raw_cfg_prompt_orig
+            and bool(raw_out_prompt_orig)
             and raw_cfg_prompt_orig != raw_out_prompt_orig
         ):
             base_desc = media_or_text_desc or "已生成成片"

@@ -8,7 +8,11 @@ import type {
   ThreadContextUsage,
   ThreadItem,
 } from '@/types/canvas';
-import { type DeepSeekThinkingEffort, usePreferencesStore } from '@/store/usePreferencesStore';
+import {
+  type DeepSeekThinkingEffort,
+  type MediaQualityTier,
+  usePreferencesStore,
+} from '@/store/usePreferencesStore';
 import {
   API_BASE,
   authHeaders,
@@ -111,6 +115,8 @@ export interface RuntimeSnapshotResponse {
     awaiting_approval?: boolean;
     estimated_cny?: number;
     modality?: string;
+    model_spec?: string | null;
+    params?: Record<string, unknown> | null;
     depends_on?: string[];
   }[];
 }
@@ -136,6 +142,7 @@ export async function triggerReceptionRun(
     thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
     webSearch?: boolean;
     generationMode?: GenerationAutonomy;
+    mediaTier?: MediaQualityTier;
     pointAnchor?: { x: number; y: number } | null;
     annotations?: Record<string, unknown>[];
     viewportRect?: { x: number; y: number; w: number; h: number; zoom?: number } | null;
@@ -163,6 +170,7 @@ export async function triggerReceptionRun(
       thinking_effort: options?.thinkingEffort ?? prefs.agentThinkingEffort,
       web_search: options?.webSearch ?? prefs.agentWebSearch,
       generation_mode: options?.generationMode ?? null,
+      media_tier: options?.mediaTier ?? prefs.mediaQualityTier,
       point_anchor: options?.pointAnchor ?? null,
       annotations: options?.annotations ?? [],
       viewport_rect: options?.viewportRect ?? null,
@@ -185,14 +193,23 @@ export async function stopReceptionRunApi(canvasId: string, runId: string): Prom
 export async function approveRunGenerationsApi(
   canvasId: string,
   runId: string,
-  options?: { approvedTaskIds?: string[]; skippedTaskIds?: string[] },
+  options?: {
+    approvedTaskIds?: string[];
+    skippedTaskIds?: string[];
+    taskModels?: Record<string, string>;
+  },
 ): Promise<{
   status: string;
   run_id: string;
   approved_task_ids?: string[];
   skipped_task_ids?: string[];
 }> {
-  const hasBody = Boolean(options?.approvedTaskIds || options?.skippedTaskIds);
+  const hasTaskModels = Boolean(
+    options?.taskModels && Object.keys(options.taskModels).length > 0,
+  );
+  const hasBody = Boolean(
+    options?.approvedTaskIds || options?.skippedTaskIds || hasTaskModels,
+  );
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/approve`, {
     method: 'POST',
     headers: authHeaders(hasBody ? { 'Content-Type': 'application/json' } : undefined),
@@ -201,6 +218,7 @@ export async function approveRunGenerationsApi(
           body: JSON.stringify({
             ...(options?.approvedTaskIds ? { approved_task_ids: options.approvedTaskIds } : {}),
             ...(options?.skippedTaskIds ? { skipped_task_ids: options.skippedTaskIds } : {}),
+            ...(hasTaskModels ? { task_models: options?.taskModels } : {}),
           }),
         }
       : {}),

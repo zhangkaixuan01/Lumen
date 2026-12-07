@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import io
 import math
 import re
@@ -14,7 +15,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
 from PIL import Image, ImageChops, ImageFilter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +29,7 @@ from app.agents.character_cards import (
     resolve_voice_preset,
     sanitize_production_bible,
 )
+from app.agents.ops.serializers import normalize_edge_slot
 from app.agents.perception import (
     MAX_MEDIA_INLINE_BYTES,
     _is_local_storage_backed,
@@ -62,6 +63,15 @@ from app.providers import (
 )
 from app.storage import StorageProvider
 
+_SEEDANCE_VIDEO_RATIO_FALLBACKS: dict[str, str] = {
+    "2:3": "3:4",
+    "4:5": "3:4",
+    "3:2": "4:3",
+}
+_SEEDANCE_SUPPORTED_VIDEO_RATIOS = frozenset(
+    {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"}
+)
+
 
 def _safe_num(val: Any, default: float) -> float:
     try:
@@ -69,6 +79,20 @@ def _safe_num(val: Any, default: float) -> float:
         return f if math.isfinite(f) else default
     except (ValueError, TypeError):
         return default
+
+
+def _coerce_seed_int(raw_seed: Any) -> int | None:
+    if raw_seed is None or isinstance(raw_seed, bool):
+        return None
+    if isinstance(raw_seed, str) and not raw_seed.strip():
+        return None
+    try:
+        f_val = float(raw_seed)
+        if not math.isfinite(f_val):
+            return None
+        return int(f_val)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _coerce_bool(val: Any, default: bool = False) -> bool:
@@ -316,10 +340,13 @@ async def fetch_upstream_nodes(
 
 
 def _has_valid_media_caption(out: dict[str, Any]) -> bool:
-    return bool(
-        out.get("media_caption")
-        and (not out.get("media_caption_url") or out.get("media_caption_url") == out.get("url"))
-    )
+    if not out.get("media_caption"):
+        return False
+    cur_url = str(out.get("url") or "").strip()
+    cap_url = str(out.get("media_caption_url") or "").strip()
+    if cur_url:
+        return bool(cur_url and cap_url == cur_url)
+    return True
 
 
 @dataclass
@@ -335,6 +362,7 @@ class _SlottedUpstreamContext:
     upstream_audios: list[str] = field(default_factory=list)
     has_slot_audio_drive: bool = False
     has_slot_video_ref: bool = False
+    max_audio_drive_duration_sec: float = 0.0
 
 
 async def _collect_slotted_upstream_context(
@@ -385,7 +413,8 @@ async def _collect_slotted_upstream_context(
         if sn is None:
             continue
         out = dict(sn.output or {})
-        raw_slot = str((e.edge_meta or {}).get("slot") or "").strip().lower()
+        norm_slot, _ = normalize_edge_slot((e.edge_meta or {}).get("slot"))
+        raw_slot = norm_slot or ""
 
         if sn.id not in seen_text_nids:
             seen_text_nids.add(sn.id)
@@ -457,6 +486,11 @@ async def _collect_slotted_upstream_context(
                 ctx.upstream_audios.append(enc_url)
             if raw_slot == "audio_drive":
                 ctx.has_slot_audio_drive = True
+                src_dur = _safe_num(out.get("duration"), 0.0)
+                if src_dur > 300.0:
+                    src_dur = src_dur / 1000.0
+                if src_dur > ctx.max_audio_drive_duration_sec:
+                    ctx.max_audio_drive_duration_sec = src_dur
 
     ctx.upstream_text = "\n".join(texts)
     return ctx
@@ -545,19 +579,7 @@ async def _load_media_bytes_for_processing(
         if media and media.data:
             return media.data
     except Exception:
-        pass
-    if _is_public_http_url(s):
-        try:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-                resp = await client.get(s)
-                if (
-                    resp.status_code == 200
-                    and _is_public_http_url(str(resp.url))
-                    and len(resp.content) <= MAX_MEDIA_INLINE_BYTES * 3
-                ):
-                    return resp.content
-        except Exception:
-            return None
+        return None
     return None
 
 
@@ -710,15 +732,19 @@ async def execute_node_directly(
 ) -> dict[str, Any]:
     """Run generation for a single node, preserve version history, mirror media to StorageProvider, and emit SSE."""
     params = dict(params) if isinstance(params, dict) else {}
+    ephemeral_char_ids_raw = params.pop("_explicit_character_ids", None)
     transient_inpaint = params.pop("_ephemeral_inpaint", None)
-    eff_inpaint: dict[str, Any] = (
-        dict(ephemeral_inpaint)
-        if isinstance(ephemeral_inpaint, dict)
-        else (dict(transient_inpaint) if isinstance(transient_inpaint, dict) else {})
-    )
-    if execution_mode == "agent" and eff_inpaint:
-        params.pop("mask_url", None)
-        params.pop("mask_bbox_pct", None)
+    popped_mask_url = params.pop("mask_url", None)
+    popped_mask_bbox = params.pop("mask_bbox_pct", None)
+    eff_inpaint: dict[str, Any] = {}
+    if isinstance(transient_inpaint, dict):
+        eff_inpaint.update(transient_inpaint)
+    if isinstance(ephemeral_inpaint, dict):
+        eff_inpaint.update(ephemeral_inpaint)
+    if popped_mask_url and not eff_inpaint.get("mask_url"):
+        eff_inpaint["mask_url"] = popped_mask_url
+    if popped_mask_bbox is not None and eff_inpaint.get("mask_bbox_pct") is None:
+        eff_inpaint["mask_bbox_pct"] = popped_mask_bbox
     node_id = node.id
     canvas_id = node.canvas_id
 
@@ -778,9 +804,16 @@ async def execute_node_directly(
             list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
             list((canvas.settings or {}).get("character_cards") or []) if canvas is not None else [],
         )
-        explicit_char_ids = (
-            params.get("character_ids") if isinstance(params.get("character_ids"), list) else None
-        )
+        combined_char_ids: list[str] = []
+        for raw_cid_src in (params.get("character_ids"), ephemeral_char_ids_raw):
+            if isinstance(raw_cid_src, str) and raw_cid_src.strip():
+                combined_char_ids.append(raw_cid_src.strip())
+            elif isinstance(raw_cid_src, (list, tuple, set)):
+                for cid_item in raw_cid_src:
+                    cid_s = str(cid_item or "").strip()
+                    if cid_s:
+                        combined_char_ids.append(cid_s)
+        explicit_char_ids = list(dict.fromkeys(combined_char_ids)) or None
         matched_cards = match_character_cards_in_prompt(prompt, all_cards, explicit_char_ids)
 
         slotted_ctx = await _collect_slotted_upstream_context(
@@ -834,13 +867,13 @@ async def execute_node_directly(
                 if resolved_card_refs:
                     character_ref_images = list(dict.fromkeys(resolved_card_refs))
 
-        bible_neg = str((production_bible or {}).get("negative_constraints") or "").strip()
-        if (
-            bible_neg
-            and node.node_type in ("image", "video")
-            and bible_neg[:80] not in effective_prompt
-        ):
-            effective_prompt = f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:300]}]"
+        if node.node_type in ("image", "video") and production_bible:
+            bible_style = str(production_bible.get("visual_style") or "").strip()
+            if bible_style and bible_style[:80] not in effective_prompt:
+                effective_prompt = f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:300]}]"
+            bible_neg = str(production_bible.get("negative_constraints") or "").strip()
+            if bible_neg and bible_neg[:80] not in effective_prompt:
+                effective_prompt = f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:300]}]"
 
         all_ref_images = list(dict.fromkeys([*character_ref_images, *upstream_images]))
 
@@ -878,6 +911,10 @@ async def execute_node_directly(
         explicit_ratio = str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
         bible_default_ratio = str((production_bible or {}).get("default_ratio") or "").strip()
         ratio = explicit_ratio or bible_default_ratio or "16:9"
+        if node.node_type == "video":
+            ratio = _SEEDANCE_VIDEO_RATIO_FALLBACKS.get(ratio, ratio)
+            if ratio not in _SEEDANCE_SUPPORTED_VIDEO_RATIOS:
+                ratio = "16:9"
         transparent_bg = bool(
             params.get("transparent_bg")
             or ("抠图" in prompt and "不要抠图" not in prompt and "勿抠图" not in prompt)
@@ -1210,7 +1247,14 @@ async def execute_node_directly(
                     else None
                 )
                 img_extra_params: dict[str, Any] = {}
-                for allowed_key in ("seed", "optimize_prompt_options", "sequential_image_generation"):
+                coerced_img_seed = _coerce_seed_int(params.get("seed"))
+                if coerced_img_seed is not None:
+                    img_extra_params["seed"] = coerced_img_seed
+                for allowed_key in (
+                    "optimize_prompt_options",
+                    "sequential_image_generation",
+                    "sequential_image_generation_options",
+                ):
                     if params.get(allowed_key) is not None:
                         img_extra_params[allowed_key] = params[allowed_key]
                 res = await provider.generate_image(
@@ -1234,32 +1278,30 @@ async def execute_node_directly(
                 persist_bytes: bytes | None = res.media_bytes
                 persist_mime: str = res.mime_type
                 if resolved_mask and inpaint_base_raw_url:
-                    orig_b, gen_b, mask_b = await asyncio.gather(
-                        _load_media_bytes_for_processing(
-                            inpaint_base_raw_url,
+                    orig_b = await _load_media_bytes_for_processing(
+                        inpaint_base_raw_url,
+                        db=db,
+                        node=node,
+                        storage=storage,
+                        requester_user_id=owner_user_id,
+                    )
+                    gen_b = (
+                        res.media_bytes
+                        if res.media_bytes
+                        else await _load_media_bytes_for_processing(
+                            res.media_url,
                             db=db,
                             node=node,
                             storage=storage,
                             requester_user_id=owner_user_id,
-                        ),
-                        (
-                            asyncio.sleep(0, result=res.media_bytes)
-                            if res.media_bytes
-                            else _load_media_bytes_for_processing(
-                                res.media_url,
-                                db=db,
-                                node=node,
-                                storage=storage,
-                                requester_user_id=owner_user_id,
-                            )
-                        ),
-                        _load_media_bytes_for_processing(
-                            resolved_mask,
-                            db=db,
-                            node=node,
-                            storage=storage,
-                            requester_user_id=owner_user_id,
-                        ),
+                        )
+                    )
+                    mask_b = await _load_media_bytes_for_processing(
+                        resolved_mask,
+                        db=db,
+                        node=node,
+                        storage=storage,
+                        requester_user_id=owner_user_id,
                     )
                     if orig_b and gen_b and mask_b:
                         comp = await asyncio.to_thread(
@@ -1289,13 +1331,17 @@ async def execute_node_directly(
                 result_entry["watermark"] = watermark
                 img_meta = dict(res.metadata or {})
                 if img_meta.get("seed") is not None:
-                    result_entry["seed"] = img_meta["seed"]
-                elif params.get("seed") is not None:
-                    result_entry["seed"] = params["seed"]
+                    meta_img_seed = _coerce_seed_int(img_meta["seed"])
+                    result_entry["seed"] = (
+                        meta_img_seed if meta_img_seed is not None else img_meta["seed"]
+                    )
+                elif coerced_img_seed is not None:
+                    result_entry["seed"] = coerced_img_seed
                 img_vtid = (
                     img_meta.get("vendor_task_id")
                     or img_meta.get("task_id")
                     or img_meta.get("id")
+                    or getattr(res, "vendor_task_id", None)
                 )
                 if img_vtid:
                     result_entry["vendor_task_id"] = str(img_vtid)
@@ -1387,7 +1433,7 @@ async def execute_node_directly(
                 )
                 merged_vref_auds = list(dict.fromkeys([*explicit_vref_auds, *upstream_audios]))
 
-                safe_ff = await _resolve_ref_tokens_to_provider_urls(
+                raw_safe_ff = await _resolve_ref_tokens_to_provider_urls(
                     [params.get("first_frame_url") or params.get("first_frame")],
                     db=db,
                     canvas_id=canvas_id,
@@ -1395,7 +1441,7 @@ async def execute_node_directly(
                     storage=storage,
                     requester_user_id=owner_user_id,
                 )
-                safe_lf = await _resolve_ref_tokens_to_provider_urls(
+                raw_safe_lf = await _resolve_ref_tokens_to_provider_urls(
                     [params.get("last_frame_url") or params.get("last_frame")],
                     db=db,
                     canvas_id=canvas_id,
@@ -1403,8 +1449,19 @@ async def execute_node_directly(
                     storage=storage,
                     requester_user_id=owner_user_id,
                 )
+                safe_ff = [
+                    u
+                    for u in raw_safe_ff
+                    if u not in slotted_ref_images and (not slot_last_frame or u != slot_last_frame)
+                ]
+                safe_lf = [
+                    u
+                    for u in raw_safe_lf
+                    if u not in slotted_ref_images and (not slot_first_frame or u != slot_first_frame)
+                ]
 
                 is_edit_or_extend = raw_mode in ("edit", "extend")
+                is_explicit_reference = raw_mode == "reference"
                 is_first_last_mode = raw_mode == "first_last"
                 has_explicit_frame_urls = bool(safe_ff or safe_lf)
                 has_frame_slots = bool(slot_first_frame or slot_last_frame)
@@ -1412,7 +1469,7 @@ async def execute_node_directly(
                     slotted_ctx.has_slot_audio_drive or slotted_ctx.has_slot_video_ref
                 )
 
-                # Route `audio_drive`/`video_ref` slots to omni-reference unless forced to `first_last`!
+                # Route `reference` or `audio_drive`/`video_ref` slots to omni-reference without stale frame URL hijack!
                 has_standalone_char_first_frame = (
                     is_first_last_mode
                     and not has_explicit_frame_urls
@@ -1424,14 +1481,14 @@ async def execute_node_directly(
                     and not merged_vref_auds
                     and bool(character_ref_images)
                 )
-                if has_omni_drive_slots and not (
-                    is_first_last_mode and (has_explicit_frame_urls or has_frame_slots)
-                ):
+                if is_edit_or_extend or is_explicit_reference:
+                    use_frame_roles = False
+                elif has_omni_drive_slots and not (is_first_last_mode and has_frame_slots):
                     use_frame_roles = False
                 else:
-                    use_frame_roles = not is_edit_or_extend and (
-                        has_explicit_frame_urls
-                        or has_frame_slots
+                    use_frame_roles = (
+                        has_frame_slots
+                        or has_explicit_frame_urls
                         or (is_first_last_mode and bool(unslotted_edge_images))
                         or has_standalone_char_first_frame
                     )
@@ -1439,27 +1496,26 @@ async def execute_node_directly(
                 first_frame: str | None = None
                 last_frame: str | None = None
                 if use_frame_roles:
-                    # NEVER let `character_ref_images` hijack connected or explicit keyframes (`#17`);
-                    # only use `character_ref_images[0]` when `first_last` was explicitly requested
-                    # with zero other frames!
-                    if safe_ff:
-                        first_frame = safe_ff[0]
-                    elif slot_first_frame:
+                    # Live edge `slot_first_frame` / `slot_last_frame` ALWAYS take priority over
+                    # static `params.first_frame_url` / `params.last_frame_url` (`R-07`).
+                    if slot_first_frame:
                         first_frame = slot_first_frame
+                    elif safe_ff:
+                        first_frame = safe_ff[0]
                     elif unslotted_edge_images:
                         first_frame = unslotted_edge_images[0]
                     elif has_standalone_char_first_frame:
                         first_frame = character_ref_images[0]
 
-                    if safe_lf:
-                        last_frame = safe_lf[0]
-                    elif slot_last_frame:
+                    if slot_last_frame:
                         last_frame = slot_last_frame
+                    elif safe_lf:
+                        last_frame = safe_lf[0]
                     elif is_first_last_mode:
-                        if not safe_ff and not slot_first_frame and len(unslotted_edge_images) > 1:
+                        if not slot_first_frame and not safe_ff and len(unslotted_edge_images) > 1:
                             last_frame = unslotted_edge_images[1]
                         elif (
-                            (safe_ff or slot_first_frame)
+                            (slot_first_frame or safe_ff)
                             and unslotted_edge_images
                             and unslotted_edge_images[0] != first_frame
                         ):
@@ -1471,9 +1527,11 @@ async def execute_node_directly(
                 merged_omni_ref_imgs = list(
                     dict.fromkeys(
                         [
-                            *(safe_ff if is_edit_or_extend else []),
+                            *(raw_safe_ff if is_edit_or_extend else []),
                             *explicit_vref_imgs,
                             *slotted_ref_images,
+                            *([slot_first_frame] if slot_first_frame else []),
+                            *([slot_last_frame] if slot_last_frame else []),
                             *unslotted_edge_images,
                             *character_ref_images,
                         ]
@@ -1488,6 +1546,8 @@ async def execute_node_directly(
                     omni_task_type: Any = None
                 elif raw_mode in ("auto", "edit", "extend"):
                     omni_task_type = raw_mode
+                elif raw_mode == "reference":
+                    omni_task_type = "reference" if has_any_omni_refs else None
                 elif slotted_ctx.has_slot_video_ref and ref_videos:
                     omni_task_type = "auto"
                 elif has_any_omni_refs and (
@@ -1496,12 +1556,29 @@ async def execute_node_directly(
                     omni_task_type = "reference"
                 else:
                     omni_task_type = None
-                dur_m = re.search(r"\d+", str(params.get("duration") or "5"))
-                duration_sec = max(4, min(12, int(dur_m.group(0)) if dur_m else 5))
+                has_explicit_duration = (
+                    "duration" in params
+                    and params.get("duration") is not None
+                    and str(params.get("duration")).strip() != ""
+                )
+                if (
+                    not has_explicit_duration
+                    and not use_frame_roles
+                    and slotted_ctx.max_audio_drive_duration_sec > 0
+                ):
+                    duration_sec = max(
+                        4, min(12, int(math.ceil(slotted_ctx.max_audio_drive_duration_sec)))
+                    )
+                else:
+                    dur_m = re.search(r"\d+", str(params.get("duration") or "5"))
+                    duration_sec = max(4, min(12, int(dur_m.group(0)) if dur_m else 5))
                 gen_audio = bool(params.get("generate_audio", params.get("with_audio", True)))
                 want_last_frame = _coerce_bool(params.get("return_last_frame"), True)
                 video_extra_params: dict[str, Any] = {}
-                for allowed_key in ("seed", "service_tier", "camera_fixed"):
+                coerced_vid_seed = _coerce_seed_int(params.get("seed"))
+                if coerced_vid_seed is not None:
+                    video_extra_params["seed"] = coerced_vid_seed
+                for allowed_key in ("service_tier", "camera_fixed"):
                     if params.get(allowed_key) is not None:
                         video_extra_params[allowed_key] = params[allowed_key]
                 res = await provider.generate_video(
@@ -1564,13 +1641,17 @@ async def execute_node_directly(
                     except Exception:
                         pass
                 if vid_meta.get("seed") is not None:
-                    result_entry["seed"] = vid_meta["seed"]
-                elif params.get("seed") is not None:
-                    result_entry["seed"] = params["seed"]
+                    meta_vid_seed = _coerce_seed_int(vid_meta["seed"])
+                    result_entry["seed"] = (
+                        meta_vid_seed if meta_vid_seed is not None else vid_meta["seed"]
+                    )
+                elif coerced_vid_seed is not None:
+                    result_entry["seed"] = coerced_vid_seed
                 vid_vtid = (
                     vid_meta.get("vendor_task_id")
                     or vid_meta.get("task_id")
                     or vid_meta.get("id")
+                    or getattr(res, "vendor_task_id", None)
                 )
                 if vid_vtid:
                     result_entry["vendor_task_id"] = str(vid_vtid)
@@ -1734,6 +1815,7 @@ async def execute_node_directly(
         updated_versions = [*prev_versions, version_item]
         merged_output: dict[str, Any] = {
             **result_entry,
+            "prompt": prompt,
             "active_version": next_ver,
             "versions": updated_versions,
             "error": None,
@@ -1751,6 +1833,7 @@ async def execute_node_directly(
         spawned_sub_node: CanvasNode | None = None
         spawned_sub_edge: CanvasEdge | None = None
         updated_group_for_sub: CanvasNode | None = None
+        updated_subtitle_group_before: dict[str, Any] | None = None
         if node.node_type == "audio" and bool(params.get("subtitles")):
             sub_text = _build_subtitle_markdown(
                 prompt, raw_subtitle=raw_audio_subtitle, total_duration=raw_audio_duration
@@ -1791,6 +1874,9 @@ async def execute_node_directly(
                 existing_sub.summary = f"音频字幕: {prompt[:60]}"
                 flag_modified(existing_sub, "output")
                 spawned_sub_node = existing_sub
+                merged_output["spawned_subtitle_node_id"] = existing_sub.id
+                node.output = merged_output
+                flag_modified(node, "output")
             else:
                 from app.agents.canvas_ops import (
                     _compute_semantic_position,
@@ -1823,6 +1909,7 @@ async def execute_node_directly(
                     height=260.0,
                     config={"prompt": f"字幕: {prompt[:60]}", "card_color": "amber"},
                     output={
+                        "prompt": f"字幕: {prompt[:60]}",
                         "text": sub_text,
                         "active_version": 1,
                         "versions": [
@@ -1853,6 +1940,19 @@ async def execute_node_directly(
 
                 parent_grp = _find_containing_group(node_id, all_cvs_nodes)
                 if parent_grp is not None:
+                    before_sub_grp = {
+                        "id": parent_grp.id,
+                        "title": parent_grp.title,
+                        "status": parent_grp.status,
+                        "position_x": float(parent_grp.position_x),
+                        "position_y": float(parent_grp.position_y),
+                        "width": float(parent_grp.width) if parent_grp.width is not None else None,
+                        "height": float(parent_grp.height) if parent_grp.height is not None else None,
+                        "config": copy.deepcopy(dict(parent_grp.config or {})),
+                        "output": copy.deepcopy(dict(parent_grp.output or {})),
+                        "summary": parent_grp.summary or "",
+                        "version": int(parent_grp.version or 1),
+                    }
                     gcfg = dict(parent_grp.config or {})
                     mids = list(gcfg.get("member_node_ids") or [])
                     if sub_id not in mids:
@@ -1863,6 +1963,7 @@ async def execute_node_directly(
                         by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, spawned_sub_node]}
                         _recompute_group_bounds(parent_grp, by_id_map)
                         updated_group_for_sub = parent_grp
+                        updated_subtitle_group_before = before_sub_grp
                         merged_output["updated_subtitle_group_id"] = updated_group_for_sub.id
                         node.output = merged_output
                         flag_modified(node, "output")
@@ -1870,6 +1971,7 @@ async def execute_node_directly(
         spawned_layer_nodes: list[CanvasNode] = []
         spawned_layer_edges: list[CanvasEdge] = []
         updated_group_for_layers: CanvasNode | None = None
+        updated_layer_group_before: dict[str, Any] | None = None
         if node.node_type == "image" and extra_layer_entries:
             from app.agents.canvas_ops import (
                 _find_containing_group,
@@ -1984,6 +2086,7 @@ async def execute_node_directly(
                     },
                     output={
                         **l_entry,
+                        "prompt": layer_prompt[:500],
                         "active_version": 1,
                         "versions": [layer_ver_item],
                         "error": None,
@@ -2010,6 +2113,27 @@ async def execute_node_directly(
 
             parent_grp_layers = _find_containing_group(node_id, all_cvs_nodes_for_layers)
             if parent_grp_layers is not None:
+                before_layer_grp = {
+                    "id": parent_grp_layers.id,
+                    "title": parent_grp_layers.title,
+                    "status": parent_grp_layers.status,
+                    "position_x": float(parent_grp_layers.position_x),
+                    "position_y": float(parent_grp_layers.position_y),
+                    "width": (
+                        float(parent_grp_layers.width)
+                        if parent_grp_layers.width is not None
+                        else None
+                    ),
+                    "height": (
+                        float(parent_grp_layers.height)
+                        if parent_grp_layers.height is not None
+                        else None
+                    ),
+                    "config": copy.deepcopy(dict(parent_grp_layers.config or {})),
+                    "output": copy.deepcopy(dict(parent_grp_layers.output or {})),
+                    "summary": parent_grp_layers.summary or "",
+                    "version": int(parent_grp_layers.version or 1),
+                }
                 gcfg = dict(parent_grp_layers.config or {})
                 mids = list(gcfg.get("member_node_ids") or [])
                 added_any = False
@@ -2027,6 +2151,10 @@ async def execute_node_directly(
                     }
                     _recompute_group_bounds(parent_grp_layers, by_id_map)
                     updated_group_for_layers = parent_grp_layers
+                    updated_layer_group_before = before_layer_grp
+                    merged_output["updated_layer_group_id"] = updated_group_for_layers.id
+                    node.output = merged_output
+                    flag_modified(node, "output")
 
         await db.commit()
 
@@ -2080,6 +2208,14 @@ async def execute_node_directly(
                     },
                 ),
             )
+
+        if updated_layer_group_before is not None or updated_subtitle_group_before is not None:
+            ret_out = dict(merged_output)
+            if updated_layer_group_before is not None:
+                ret_out["_updated_layer_group_before"] = updated_layer_group_before
+            if updated_subtitle_group_before is not None:
+                ret_out["_updated_subtitle_group_before"] = updated_subtitle_group_before
+            return ret_out
 
         return merged_output
 

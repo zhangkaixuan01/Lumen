@@ -5,11 +5,28 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterable, Sequence
+from datetime import UTC
 from typing import Any
 
 from app.models.canvas import CanvasNode
 
 _BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _node_updated_ts(node: Any) -> float:
+    dt = getattr(node, "updated_at", None) or getattr(node, "created_at", None)
+    if dt is None:
+        return 0.0
+    if isinstance(dt, (int, float)):
+        return float(dt)
+    if hasattr(dt, "timestamp"):
+        try:
+            if getattr(dt, "tzinfo", None) is None:
+                return float(dt.replace(tzinfo=UTC).timestamp())
+            return float(dt.timestamp())
+        except Exception:
+            return 0.0
+    return 0.0
 
 
 def _to_base36(value: int, length: int = 8) -> str:
@@ -49,6 +66,8 @@ class AliasRegistry:
         self.id_to_alias: dict[str, str] = {}
         self.alias_to_id: dict[str, str] = {}
         self.id_to_title: dict[str, str] = {}
+        self.title_to_ids: dict[str, list[str]] = {}
+        self.id_to_updated_ts: dict[str, float] = {}
         self.ref_to_id: dict[str, str] = {}
         self.node_order: list[str] = []
         self.preferred_ids: list[str] = [str(x) for x in (preferred_ids or ()) if x]
@@ -57,24 +76,48 @@ class AliasRegistry:
         if saved_refs:
             self.import_refs(saved_refs)
 
-    def snapshot(self) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    def _rebuild_title_index(self) -> None:
+        self.title_to_ids = {}
+        ordered = [*self.node_order, *[nid for nid in self.id_to_title if nid not in self.node_order]]
+        for nid in ordered:
+            t = self.id_to_title.get(nid, "").strip()
+            if t:
+                bucket = self.title_to_ids.setdefault(t, [])
+                if nid not in bucket:
+                    bucket.append(nid)
+
+    def snapshot(
+        self,
+    ) -> tuple[
+        dict[str, str],
+        dict[str, str],
+        dict[str, str],
+        dict[str, str],
+        list[str],
+        dict[str, float],
+    ]:
         return (
             dict(self.id_to_alias),
             dict(self.alias_to_id),
             dict(self.id_to_title),
             dict(self.ref_to_id),
+            list(self.preferred_ids),
+            dict(self.id_to_updated_ts),
         )
 
-    def restore(
-        self, snap: tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]
-    ) -> None:
+    def restore(self, snap: tuple[Any, ...]) -> None:
         self.id_to_alias, self.alias_to_id, self.id_to_title, self.ref_to_id = (
             dict(snap[0]),
             dict(snap[1]),
             dict(snap[2]),
             dict(snap[3]),
         )
+        if len(snap) >= 5 and snap[4] is not None:
+            self.preferred_ids = [str(x) for x in snap[4] if x]
+        if len(snap) >= 6 and isinstance(snap[5], dict):
+            self.id_to_updated_ts = {str(k): float(v) for k, v in snap[5].items()}
         self.node_order = list(self.id_to_title.keys())
+        self._rebuild_title_index()
 
     def export_refs(self) -> dict[str, str]:
         return {k: v for k, v in self.ref_to_id.items() if v in self.id_to_alias}
@@ -101,9 +144,24 @@ class AliasRegistry:
             self.alias_to_id[alias] = node.id
         if node.id not in self.node_order:
             self.node_order.append(node.id)
-        self.id_to_title[node.id] = (
+        old_title = self.id_to_title.get(node.id)
+        new_title = (
             node.title or ("新建组" if is_group_node(node) else node.node_type)
         ).strip()
+        self.id_to_title[node.id] = new_title
+        if old_title and old_title != new_title and old_title in self.title_to_ids:
+            rem = [nid for nid in self.title_to_ids[old_title] if nid != node.id]
+            if rem:
+                self.title_to_ids[old_title] = rem
+            else:
+                self.title_to_ids.pop(old_title, None)
+        if new_title:
+            bucket = self.title_to_ids.setdefault(new_title, [])
+            if node.id not in bucket:
+                bucket.append(node.id)
+        ts = _node_updated_ts(node)
+        if ts > 0.0 or node.id not in self.id_to_updated_ts:
+            self.id_to_updated_ts[node.id] = ts
         if ref and ref.strip():
             self.ref_to_id[ref.strip()] = node.id
         return alias
@@ -136,13 +194,16 @@ class AliasRegistry:
             return matches[0]
         if len(matches) > 1:
             match_set = set(matches)
-            eff_pref = preferred_ids if preferred_ids is not None else self.preferred_ids
+            eff_pref = [*(preferred_ids or ()), *self.preferred_ids]
             for pid in eff_pref:
                 pid_s = str(pid or "").strip()
                 if pid_s in match_set:
                     return pid_s
-            ordered_matches = [nid for nid in self.node_order if nid in match_set]
-            return ordered_matches[-1] if ordered_matches else matches[-1]
+            order_idx = {nid: idx for idx, nid in enumerate(self.node_order)}
+            return max(
+                matches,
+                key=lambda nid: (self.id_to_updated_ts.get(nid, 0.0), order_idx.get(nid, -1)),
+            )
         return None
 
 
@@ -157,18 +218,20 @@ _COMBINED_ENTITY_TOKEN_RE = re.compile(
     r"|(?P<alias>[ng][0-9][0-9a-z]{3,7})(?![A-Za-z0-9_])"
     r")"
 )
+_BRACKETED_TITLE_RE = re.compile(r"\[([^\[\]\r\n]+)\](?!\(\s*(?:https?://|mailto:|/))")
 
 
 def sanitize_reply_aliases_with_links(
     text: str, registry: AliasRegistry
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Sanitize internal aliases / raw IDs into `[Title]` and emit ordered `entity_links`."""
+    """Sanitize internal aliases / raw IDs into `[Title]` and emit ordered 0-based `entity_links`."""
     if not text:
         return text, []
 
     src = _BRACKETED_EDG_RE.sub("", text)
-    entity_links: list[dict[str, Any]] = []
     out_parts: list[str] = []
+    pass1_span_to_nid: dict[tuple[int, int], str] = {}
+    cur_len = 0
     last_end = 0
 
     for match in _COMBINED_ENTITY_TOKEN_RE.finditer(src):
@@ -180,13 +243,17 @@ def sanitize_reply_aliases_with_links(
 
         if raw_id is not None:
             if raw_id.startswith("edg_"):
-                out_parts.append(src[last_end:s])
+                seg = src[last_end:s]
+                out_parts.append(seg)
+                cur_len += len(seg)
                 last_end = e
                 continue
             nid = raw_id
             title = registry.id_to_title.get(nid)
             if not title:
-                out_parts.append(src[last_end:s])
+                seg = src[last_end:s]
+                out_parts.append(seg)
+                cur_len += len(seg)
                 last_end = e
                 continue
         else:
@@ -194,7 +261,9 @@ def sanitize_reply_aliases_with_links(
             nid = registry.alias_to_id.get(tok) or ""
             title = registry.id_to_title.get(nid) if nid else None
             if not nid or not title:
-                out_parts.append(src[last_end:e])
+                seg = src[last_end:e]
+                out_parts.append(seg)
+                cur_len += len(seg)
                 last_end = e
                 continue
 
@@ -208,16 +277,50 @@ def sanitize_reply_aliases_with_links(
             wrap_s -= 1
             wrap_e += 1
 
-        out_parts.append(src[last_end:wrap_s])
-        prefix_now = "".join(out_parts)
+        seg = src[last_end:wrap_s]
+        out_parts.append(seg)
+        cur_len += len(seg)
         bracketed_title = f"[{title}]"
-        occ_idx = prefix_now.count(bracketed_title)
-        entity_links.append({"title": title, "node_id": nid, "occ": occ_idx})
+        pass1_span_to_nid[(cur_len, cur_len + len(bracketed_title))] = nid
         out_parts.append(bracketed_title)
+        cur_len += len(bracketed_title)
         last_end = wrap_e
 
     out_parts.append(src[last_end:])
     cleaned = "".join(out_parts)
+
+    known_titles: dict[str, list[str]] = dict(registry.title_to_ids)
+    for nid, t in registry.id_to_title.items():
+        ts = (t or "").strip()
+        if ts and ts not in known_titles:
+            known_titles[ts] = [nid]
+
+    if not known_titles:
+        return cleaned, []
+
+    if any("[" in t or "]" in t for t in known_titles):
+        sorted_t = sorted(known_titles.keys(), key=len, reverse=True)
+        pill_re = re.compile(
+            r"\[\s*("
+            + "|".join(re.escape(t) for t in sorted_t)
+            + r")\s*\](?!\(\s*(?:https?://|mailto:|/))"
+        )
+    else:
+        pill_re = _BRACKETED_TITLE_RE
+
+    entity_links: list[dict[str, Any]] = []
+    occ_by_title: dict[str, int] = {}
+    for m in pill_re.finditer(cleaned):
+        title = m.group(1).strip()
+        if not title or title not in known_titles:
+            continue
+        nid = pass1_span_to_nid.get((m.start(), m.end())) or registry.resolve(title) or ""
+        if not nid:
+            continue
+        occ_idx = occ_by_title.get(title, 0)
+        occ_by_title[title] = occ_idx + 1
+        entity_links.append({"title": title, "node_id": nid, "occ": occ_idx})
+
     return cleaned, entity_links
 
 

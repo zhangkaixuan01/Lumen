@@ -243,6 +243,7 @@ async def start_reception_run(
             "thinking_effort": payload.thinking_effort,
             "web_search": payload.web_search,
             "generation_mode": payload.generation_mode,
+            "media_tier": payload.media_tier,
             "point_anchor": payload.point_anchor,
             "viewport_rect": clean_viewport_rect,
             "annotations": payload.annotations,
@@ -296,6 +297,8 @@ async def start_reception_run(
                 rcfg["web_search"] = bool(payload.web_search)
             if payload.generation_mode:
                 rcfg["generation_mode"] = payload.generation_mode
+            if payload.media_tier:
+                rcfg["media_tier"] = payload.media_tier
             rcfg["selected_node_ids"] = payload.selected_node_ids
             rcfg["character_ids"] = clean_character_ids
             rcfg["attachments"] = payload.attachments
@@ -593,6 +596,10 @@ async def start_reception_run(
                 or (canvas.settings or {}).get("generation_mode")
                 or user_prefs.get("generation_mode")
                 or "auto",
+                "media_tier": payload.media_tier
+                or (canvas.settings or {}).get("media_tier")
+                or user_prefs.get("media_tier")
+                or "auto",
                 "budget_cny": user_prefs.get("agent_budget_cny"),
                 "selected_node_ids": payload.selected_node_ids,
                 "character_ids": clean_character_ids,
@@ -773,6 +780,7 @@ async def approve_reception_run(
             run=run,
             approved_task_ids=payload.approved_task_ids if payload is not None else None,
             skipped_task_ids=payload.skipped_task_ids if payload is not None else None,
+            task_models=payload.task_models if payload is not None else None,
             current_user=current_user,
         )
     except ValueError as exc:

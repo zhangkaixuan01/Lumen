@@ -18,7 +18,9 @@ if TYPE_CHECKING:
 MAX_CHARACTER_CARDS = 30
 MAX_CARD_REF_IMAGES = 6
 MAX_CARD_SOURCE_NODES = 8
-ALLOWED_PRODUCTION_BIBLE_RATIOS = frozenset({"16:9", "9:16", "1:1", "4:3", "3:4", "21:9"})
+ALLOWED_PRODUCTION_BIBLE_RATIOS = frozenset(
+    {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "2:3", "3:2", "4:5"}
+)
 
 VOICE_PRESET_MAP: dict[str, str] = {
     "zh_female_warm": "zh_female_cancan_mars_bigtts",

@@ -105,10 +105,12 @@ export interface MemorySavedBannerState {
   canvasId?: string | null;
 }
 
-interface LastSubmittedPromptInfo {
+export interface LastSubmittedPromptInfo {
   text: string;
   selectedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
+  characterIds?: string[];
+  rawAnnotations?: Record<string, unknown>[];
 }
 
 interface ProviderRuntimeStatus {
@@ -342,12 +344,24 @@ export function isSingletonClientAction(action: AgentClientAction['action']): bo
 }
 
 export function clientActionDedupeKey(
-  act: Pick<AgentClientAction, 'action' | 'label'>,
+  act: Pick<AgentClientAction, 'action' | 'label' | 'nodeIds'>,
 ): string {
   if (isSingletonClientAction(act.action)) {
     return act.action;
   }
-  return `${act.action}::${act.label || ''}`;
+  const cleanLabel = (act.label || '').trim();
+  if (act.action === 'compare_candidates' || act.action === 'present_deliverables') {
+    return `${act.action}::${cleanLabel}::${(act.nodeIds || []).join(',')}`;
+  }
+  return `${act.action}::${cleanLabel}`;
+}
+
+function isNodeIdSubset(sub: string[] | undefined, sup: string[] | undefined): boolean {
+  const a = (sub ?? []).filter(Boolean);
+  const b = (sup ?? []).filter(Boolean);
+  if (a.length === 0 || b.length === 0 || a.length > b.length) return false;
+  const supSet = new Set(b);
+  return a.every((id) => supSet.has(id));
 }
 
 export function upsertClientActionList(
@@ -355,7 +369,19 @@ export function upsertClientActionList(
   incoming: AgentClientAction,
 ): AgentClientAction[] {
   const incomingKey = clientActionDedupeKey(incoming);
-  const dupIdx = existing.findIndex((c) => clientActionDedupeKey(c) === incomingKey);
+  let dupIdx = existing.findIndex((c) => clientActionDedupeKey(c) === incomingKey);
+  if (
+    dupIdx < 0 &&
+    (incoming.action === 'compare_candidates' || incoming.action === 'present_deliverables')
+  ) {
+    const incomingLabel = (incoming.label || '').trim();
+    dupIdx = existing.findIndex(
+      (c) =>
+        c.action === incoming.action &&
+        (c.label || '').trim() === incomingLabel &&
+        isNodeIdSubset(c.nodeIds, incoming.nodeIds),
+    );
+  }
   if (dupIdx >= 0) {
     return existing.map((c, i) => (i === dupIdx ? incoming : c));
   }
@@ -550,6 +576,7 @@ interface RuntimeStoreState {
   // Shared draft & explicit node refs across Bottom Command Bar and Right Agent Panel
   composerDraft: string;
   composerRefNodeIds: string[];
+  composerMentionLinkedNodeIds: string[];
 
   // Interactive canvas reference-picking mode (multi-select eligible upstream nodes on canvas)
   refPickSession: RefPickSession | null;
@@ -673,6 +700,10 @@ interface RuntimeStoreState {
   setComposerRefNodes: (nodeIds: string[]) => void;
   removeComposerRefNode: (nodeId: string) => void;
   clearComposerRefNodes: () => void;
+  addComposerMentionLinkedNode: (nodeId: string) => void;
+  setComposerMentionLinkedNodes: (nodeIds: string[]) => void;
+  removeComposerMentionLinkedNode: (nodeId: string) => void;
+  clearComposerMentionLinkedNodes: () => void;
 
   startRefPickSession: (session: {
     targetNodeId: string;
@@ -870,6 +901,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   spotlightInvite: null,
   composerDraft: '',
   composerRefNodeIds: [],
+  composerMentionLinkedNodeIds: [],
   refPickSession: null,
 
   composerExpandTick: 0,
@@ -1645,6 +1677,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       if (!nodeIds || nodeIds.length === 0) return state;
       const delSet = new Set(nodeIds);
       const nextRefs = state.composerRefNodeIds.filter((id) => !delSet.has(id));
+      const nextMentionLinked = state.composerMentionLinkedNodeIds.filter((id) => !delSet.has(id));
       const nextFullscreen =
         state.fullscreenNodeId && delSet.has(state.fullscreenNodeId)
           ? null
@@ -1692,6 +1725,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
       return {
         composerRefNodeIds: nextRefs,
+        composerMentionLinkedNodeIds: nextMentionLinked,
         fullscreenNodeId: nextFullscreen,
         ...(nextFullscreen === null ? { fullscreenStartEdit: false } : {}),
         imageStudioNodeId: nextImageStudio,
@@ -1925,14 +1959,36 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       composerExpandTick: s.composerExpandTick + 1,
     })),
   setComposerRefNodes: (nodeIds) =>
-    set({
-      composerRefNodeIds: Array.from(new Set(nodeIds)),
+    set((s) => {
+      const nextRefs = Array.from(new Set(nodeIds));
+      const refSet = new Set(nextRefs);
+      return {
+        composerRefNodeIds: nextRefs,
+        composerMentionLinkedNodeIds: s.composerMentionLinkedNodeIds.filter((id) =>
+          refSet.has(id),
+        ),
+      };
     }),
   removeComposerRefNode: (nodeId) =>
     set((s) => ({
       composerRefNodeIds: s.composerRefNodeIds.filter((id) => id !== nodeId),
+      composerMentionLinkedNodeIds: s.composerMentionLinkedNodeIds.filter((id) => id !== nodeId),
     })),
-  clearComposerRefNodes: () => set({ composerRefNodeIds: [] }),
+  clearComposerRefNodes: () =>
+    set({ composerRefNodeIds: [], composerMentionLinkedNodeIds: [] }),
+  addComposerMentionLinkedNode: (nodeId) =>
+    set((s) =>
+      s.composerMentionLinkedNodeIds.includes(nodeId)
+        ? s
+        : { composerMentionLinkedNodeIds: [...s.composerMentionLinkedNodeIds, nodeId] },
+    ),
+  setComposerMentionLinkedNodes: (nodeIds) =>
+    set({ composerMentionLinkedNodeIds: Array.from(new Set(nodeIds)) }),
+  removeComposerMentionLinkedNode: (nodeId) =>
+    set((s) => ({
+      composerMentionLinkedNodeIds: s.composerMentionLinkedNodeIds.filter((id) => id !== nodeId),
+    })),
+  clearComposerMentionLinkedNodes: () => set({ composerMentionLinkedNodeIds: [] }),
 
   startRefPickSession: ({
     targetNodeId,
@@ -2067,6 +2123,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           awaitingApproval: Boolean(t.awaiting_approval),
           estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
           modality,
+          modelSpec: typeof t.model_spec === 'string' && t.model_spec ? t.model_spec : undefined,
+          params:
+            typeof t.params === 'object' && t.params !== null
+              ? (t.params as Record<string, unknown>)
+              : undefined,
           dependsOn: Array.isArray(t.depends_on) ? t.depends_on.map(String) : undefined,
         };
       });
@@ -2519,6 +2580,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       spotlightInvite: null,
       composerDraft: '',
       composerRefNodeIds: [],
+      composerMentionLinkedNodeIds: [],
       refPickSession: null,
       storyboardOpen: false,
       storyboardInitialNodeIds: [],

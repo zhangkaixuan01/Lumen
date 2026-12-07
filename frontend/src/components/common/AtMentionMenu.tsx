@@ -273,6 +273,32 @@ export function spliceAtMention(
   };
 }
 
+function escapeMentionRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function buildMentionRightGuard(cleanName: string): string {
+  if (/[0-9]$/.test(cleanName)) return '(?![0-9])';
+  if (/[A-Za-z_]$/.test(cleanName)) return '(?![A-Za-z0-9_])';
+  return '';
+}
+
+export function countMentionOccurrences(text: string, rawTitle: string): number {
+  const clean = rawTitle.replace(/^@+/, '').trim();
+  if (!clean || !text) return 0;
+  const re = new RegExp(`@${escapeMentionRegExp(clean)}${buildMentionRightGuard(clean)}`, 'g');
+  return text.match(re)?.length ?? 0;
+}
+
+export function stripSingleMentionTokenFromText(text: string, rawTitle: string): string {
+  const clean = rawTitle.replace(/^@+/, '').trim();
+  if (!clean || !text) return text;
+  const re = new RegExp(
+    `@${escapeMentionRegExp(clean)}${buildMentionRightGuard(clean)}(?:[ \\t])?`,
+  );
+  return text.replace(re, '').replace(/[ \t]{2,}/g, ' ');
+}
+
 export function AtMentionMenu({
   candidates,
   activeIndex,

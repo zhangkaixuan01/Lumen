@@ -15,6 +15,12 @@ SKILL_INDEX_LINES = (
 SKILL_CARDS: dict[str, str] = {
     "image_edit": (
         "【Skill · image_edit 图像生成、套图连出与工坊精修规范】\n"
+        "- 可选图像模型 (`model` 字段，须带 `volcengine:` 前缀；省略时系统按出片档位智能分层)：\n"
+        '  - `"volcengine:doubao-seedream-5-5-261028"`'
+        "（Seedream 5.5，适合角色三视图设定卡、多图参考一致性、图层拆解与精修，约 ¥0.25）\n"
+        '  - `"volcengine:doubao-seedream-5-0-pro"`（Seedream 5.0 Pro，电影质感精修，约 ¥0.25）\n'
+        '  - `"volcengine:doubao-seedream-5-0-flash"`'
+        "（Seedream 5.0 Flash，**适合批量分镜草稿与多候选抽卡，低成本极速出图**，约 ¥0.16）\n"
         "- `generate` 参数 (`params`) 支持：\n"
         '  - `ratio`: `"1:1" | "16:9" | "9:16" | "4:3" | "3:4" | "3:2" | "2:3" | "4:5" | "21:9"`'
         '（默认 `"16:9"`，底层自动转换为火山 Seedream 精确像素尺寸）\n'
@@ -36,6 +42,12 @@ SKILL_CARDS: dict[str, str] = {
     ),
     "video_motion": (
         "【Skill · video_motion 视频运镜、多模态槽位互斥铁律与剪辑抽帧规范】\n"
+        "- 可选视频模型 (`model` 字段，须带 `volcengine:` 前缀；省略时系统按出片档位智能分层)：\n"
+        '  - `"volcengine:doubao-seedance-2-5-260628"`'
+        "（Seedance 2.5，适合多模态全能参考、音画同步对口型与 1080p 高清终稿）\n"
+        '  - `"volcengine:doubao-seedance-2-5-flash"`'
+        "（Seedance 2.5 Flash，**适合分镜批量试拍与首轮动态预览，成本约 6 折且速度翻倍**）\n"
+        '  - `"volcengine:doubao-seedance-2-0"`（Seedance 2.0，经典稳定首尾帧）\n'
         "- `generate` 参数 (`params`) 支持：\n"
         "  - `duration`: 整数 `4 ~ 12` 秒，推荐 `5`（默认，约 ¥2.5）或 `10`（约 ¥4.8）；"
         "超过 12 秒拆为多个相连镜头节点！\n"
@@ -67,6 +79,7 @@ SKILL_CARDS: dict[str, str] = {
     ),
     "audio_voice": (
         "【Skill · audio_voice 配音、看图配乐与音频后期规范】\n"
+        '- 可选音频模型 (`model`)：`"volcengine:seed-audio-1.0"`（Seed Audio 1.0，默认音乐/配音/音效，约 ¥0.08）\n'
         "- `generate` 参数 (`params`) 支持：\n"
         '  - `purpose`: `"voice"`（旁白/角色台词）| `"music"`（氛围配乐/BGM）| `"sfx"`（环境音效）\n'
         '  - `voice_id`: 可选豆包精品音色 ID（如女声 `"zh_female_cancan_mars_bigtts"` 温柔灿灿、'

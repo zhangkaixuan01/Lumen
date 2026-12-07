@@ -197,9 +197,8 @@ async def build_canvas_runtime_snapshot(
         if active_ti_id is not None:
             continue
         g_out = dict(gnd.output or {})
-        has_g_out = bool(g_out.get("url") or str(g_out.get("text") or "").strip())
         orphan_err = "后台任务异常中断，已自动解除占用"
-        gnd.status = "done" if has_g_out else "failed"
+        gnd.status = "failed"
         gnd.output = {**g_out, "error": orphan_err}
         flag_modified(gnd, "output")
         healed_orphan_gen_nodes.append((gnd.id, gnd.status, orphan_err))
@@ -313,6 +312,8 @@ async def build_canvas_runtime_snapshot(
                     "modality": meta.get("modality")
                     or (ti.assigned_agent or "").removesuffix("_agent")
                     or None,
+                    "model_spec": meta.get("model_spec"),
+                    "params": meta.get("params") if isinstance(meta.get("params"), dict) else None,
                     "depends_on": list(ti.depends_on or []),
                 }
             )

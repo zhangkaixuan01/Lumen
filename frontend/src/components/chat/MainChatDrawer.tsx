@@ -21,6 +21,7 @@ import {
   Upload,
   UserRound,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   approveRunGenerationsApi,
@@ -32,6 +33,7 @@ import {
   revertReceptionRunApi,
   stopReceptionRunApi,
   triggerReceptionRun,
+  updateUserPreferencesApi,
   uploadAssetApi,
 } from '@/api';
 import {
@@ -68,8 +70,11 @@ import {
   AtMentionMenu,
   type AtMentionMatch,
   buildAtMentionCandidates,
+  buildMentionRightGuard,
+  countMentionOccurrences,
   detectAtMentionAtCursor,
   spliceAtMention,
+  stripSingleMentionTokenFromText,
 } from '@/components/common/AtMentionMenu';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { LumenLogo } from '@/components/common/LumenLogo';
@@ -82,7 +87,12 @@ import {
   type SlashCommandItem,
 } from '@/components/common/SlashCommandMenu';
 import { Button, IconButton, Tooltip } from '@/components/ui';
-import { AGENT_MODEL_OPTIONS, AGENT_THINKING_OPTIONS } from '@/config/models';
+import {
+  AGENT_MODEL_OPTIONS,
+  AGENT_THINKING_OPTIONS,
+  MEDIA_QUALITY_TIER_OPTIONS,
+  type MediaQualityTier,
+} from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
@@ -92,6 +102,7 @@ import {
   resolveViewportFlowCenter,
   resolveViewportFlowRect,
 } from '@/lib/viewportGeometry';
+import { useAuthStore } from '@/store/useAuthStore';
 import {
   flushPendingNodeMutations,
   mergeActiveCharacterCards,
@@ -182,18 +193,17 @@ function resolvePromptCharacterIds(
   for (const card of sortedCards) {
     const name = card.name.trim();
     if (!name) continue;
-    const mentionToken = `@${name}`;
-    let searchFrom = 0;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tokenRe = new RegExp(`@${escaped}${buildMentionRightGuard(name)}`, 'g');
     let matchedAt = false;
-    while (searchFrom < text.length) {
-      const idx = text.indexOf(mentionToken, searchFrom);
-      if (idx < 0) break;
-      const end = idx + mentionToken.length;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(text)) !== null) {
+      const idx = m.index;
+      const end = idx + m[0].length;
       if (!isOverlapping(idx, end)) {
         consumedSpans.push([idx, end]);
         matchedAt = true;
       }
-      searchFrom = idx + 1;
     }
     if (matchedAt) {
       resolved.add(card.id);
@@ -301,6 +311,8 @@ export function MainChatDrawer({
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
   const agentWebSearch = usePreferencesStore((s) => s.agentWebSearch);
   const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
+  const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
+  const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
   const isDark = resolvedTheme === 'dark';
 
   const messagesByThread = useRuntimeStore((s) => s.messagesByThread);
@@ -329,9 +341,12 @@ export function MainChatDrawer({
   const composerDraft = useRuntimeStore((s) => s.composerDraft);
   const setComposerDraft = useRuntimeStore((s) => s.setComposerDraft);
   const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
+  const composerMentionLinkedNodeIds = useRuntimeStore((s) => s.composerMentionLinkedNodeIds);
   const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
   const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
   const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
+  const addComposerMentionLinkedNode = useRuntimeStore((s) => s.addComposerMentionLinkedNode);
+  const removeComposerMentionLinkedNode = useRuntimeStore((s) => s.removeComposerMentionLinkedNode);
   const pointAnchor = useRuntimeStore((s) => s.pointAnchor);
   const setPointAnchor = useRuntimeStore((s) => s.setPointAnchor);
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
@@ -369,6 +384,7 @@ export function MainChatDrawer({
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [agentModelMenuOpen, setAgentModelMenuOpen] = useState(false);
   const [agentThinkingMenuOpen, setAgentThinkingMenuOpen] = useState(false);
+  const [mediaTierMenuOpen, setMediaTierMenuOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
   const [liveThinkingOpen, setLiveThinkingOpen] = useState(true);
@@ -404,6 +420,7 @@ export function MainChatDrawer({
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const agentModelMenuRef = useRef<HTMLDivElement | null>(null);
   const agentThinkingMenuRef = useRef<HTMLDivElement | null>(null);
+  const mediaTierMenuRef = useRef<HTMLDivElement | null>(null);
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
   const attachedFilesRef = useRef<AttachedComposerFile[]>([]);
   attachedFilesRef.current = attachedFiles;
@@ -442,6 +459,7 @@ export function MainChatDrawer({
       plusMenuOpen ||
       agentModelMenuOpen ||
       agentThinkingMenuOpen ||
+      mediaTierMenuOpen ||
       reactionPickerMsgId ||
       moreMenuMsgId,
   );
@@ -453,6 +471,7 @@ export function MainChatDrawer({
       setPlusMenuOpen(false);
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
+      setMediaTierMenuOpen(false);
       setReactionPickerMsgId(null);
       setMoreMenuMsgId(null);
     },
@@ -466,6 +485,7 @@ export function MainChatDrawer({
       setPlusMenuOpen(false);
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
+      setMediaTierMenuOpen(false);
       setReactionPickerMsgId(null);
       setMoreMenuMsgId(null);
       setHeaderRenaming(false);
@@ -549,6 +569,14 @@ export function MainChatDrawer({
       ) {
         setAgentThinkingMenuOpen(false);
       }
+      if (
+        mediaTierMenuOpen &&
+        mediaTierMenuRef.current &&
+        tgt &&
+        !mediaTierMenuRef.current.contains(tgt)
+      ) {
+        setMediaTierMenuOpen(false);
+      }
       if (reactionPickerMsgId && !(tgt instanceof Element && tgt.closest('[data-msg-react]'))) {
         setReactionPickerMsgId(null);
       }
@@ -564,6 +592,7 @@ export function MainChatDrawer({
     plusMenuOpen,
     agentModelMenuOpen,
     agentThinkingMenuOpen,
+    mediaTierMenuOpen,
     reactionPickerMsgId,
     moreMenuMsgId,
   ]);
@@ -701,6 +730,7 @@ export function MainChatDrawer({
     if (!composerRefNodeIds.includes(nd.id)) {
       setComposerRefNodes([...composerRefNodeIds, nd.id]);
     }
+    addComposerMentionLinkedNode(nd.id);
     setExcludedSelectedIds((prev) => {
       if (!prev.has(nd.id)) return prev;
       const next = new Set(prev);
@@ -772,14 +802,54 @@ export function MainChatDrawer({
     });
   };
 
+  // Bi-directional sync: if user backspaces `@Title` in drawer (including chips linked before Ctrl+J), remove auto-linked ref chip
+  useEffect(() => {
+    if (!receptionOpen) return;
+    const curLinkedIds = Array.from(
+      new Set([
+        ...useRuntimeStore.getState().composerMentionLinkedNodeIds,
+        ...mentionedNodeIdsRef.current,
+      ]),
+    );
+    if (curLinkedIds.length === 0) return;
+    const idsByTitle = new Map<string, string[]>();
+    for (const nid of curLinkedIds) {
+      const rawTitle = nodesById.get(nid)?.data.title ?? '';
+      const clean = rawTitle.replace(/^@+/, '').trim();
+      if (!clean) continue;
+      const arr = idsByTitle.get(clean) ?? [];
+      arr.push(nid);
+      idsByTitle.set(clean, arr);
+    }
+    const curRefs = useRuntimeStore.getState().composerRefNodeIds;
+    for (const [cleanTitle, linkedIds] of idsByTitle.entries()) {
+      const remainingOccurrences = countMentionOccurrences(input, cleanTitle);
+      while (linkedIds.length > remainingOccurrences) {
+        const removedId = linkedIds.pop();
+        if (!removedId) break;
+        mentionedNodeIdsRef.current.delete(removedId);
+        removeComposerMentionLinkedNode(removedId);
+        if (curRefs.includes(removedId)) {
+          removeComposerRefNode(removedId);
+        }
+      }
+    }
+  }, [
+    composerMentionLinkedNodeIds,
+    input,
+    nodesById,
+    receptionOpen,
+    removeComposerMentionLinkedNode,
+    removeComposerRefNode,
+  ]);
+
   const handleRemoveDrawerRefChip = (rid: string) => {
     mentionedNodeIdsRef.current.delete(rid);
+    removeComposerMentionLinkedNode(rid);
     const nd = nodesById.get(rid);
     const nodeTitle = nd?.data.title?.trim();
     if (nodeTitle) {
-      const escaped = nodeTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const tokenRe = new RegExp(`@${escaped}(?:\\s+|$)`, 'g');
-      setInput((prev) => (prev.includes(`@${nodeTitle}`) ? prev.replace(tokenRe, '') : prev));
+      setInput((prev) => stripSingleMentionTokenFromText(prev, nodeTitle));
     }
     if (composerRefNodeIds.includes(rid)) {
       removeComposerRefNode(rid);
@@ -882,6 +952,7 @@ export function MainChatDrawer({
     activeStream?.thinking,
     activeStream?.steps.length,
     activeStream?.clientActions?.length,
+    activeStream?.suggestions?.length,
     visibleConfirmations.length,
     visibleQueuedSteers.length,
   ]);
@@ -1661,7 +1732,9 @@ export function MainChatDrawer({
     useRuntimeStore.getState().setLastSubmittedPrompt({
       text,
       selectedNodeIds: boundNodeIds,
-      pointAnchor: submittedAnchor,
+      pointAnchor: submittedAnchor ?? undefined,
+      characterIds: resolvedCharacterIds.length > 0 ? resolvedCharacterIds : undefined,
+      ...(submittedAnnotations ? { rawAnnotations: submittedAnnotations } : {}),
     });
     useRuntimeStore.getState().dismissFloatingAgentCard();
 
@@ -1812,6 +1885,27 @@ export function MainChatDrawer({
     AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
   const activeThinkingOpt =
     AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+  const activeMediaTierOpt =
+    MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
+    MEDIA_QUALITY_TIER_OPTIONS[0];
+
+  const handleSelectDrawerMediaTier = useCallback(
+    (tier: MediaQualityTier) => {
+      setMediaQualityTier(tier);
+      setMediaTierMenuOpen(false);
+      const curToken = useAuthStore.getState().token;
+      if (curToken) {
+        updateUserPreferencesApi({ media_tier: tier })
+          .then((updated) => {
+            if (useAuthStore.getState().token === curToken) {
+              useAuthStore.getState().setSession(curToken, updated);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [setMediaQualityTier],
+  );
 
   const canSendComposer =
     !awaitingSendUploads &&
@@ -2459,19 +2553,14 @@ export function MainChatDrawer({
               onChange={(e) => {
                 const v = e.target.value;
                 setInput(v);
-                if (mentionedNodeIdsRef.current.size > 0) {
-                  for (const nid of Array.from(mentionedNodeIdsRef.current)) {
-                    const nd = nodesById.get(nid);
-                    const nodeTitle = nd?.data.title?.trim();
-                    if (nodeTitle && !v.includes(`@${nodeTitle}`)) {
-                      mentionedNodeIdsRef.current.delete(nid);
-                      removeComposerRefNode(nid);
-                    }
-                  }
-                }
                 setSlashDismissedForInput(null);
                 setSlashActiveIdx(0);
-                setAtMatch(detectAtMentionAtCursor(v, e.target.selectionStart));
+                setAtMatch(
+                  detectAtMentionAtCursor(v, e.target.selectionStart, {
+                    nodes: allMentionableNodes,
+                    characterCards: mergedCharacterCards,
+                  }),
+                );
                 setAtActiveIdx(0);
               }}
               onKeyUp={(e) => {
@@ -2482,7 +2571,14 @@ export function MainChatDrawer({
                   e.key === 'End'
                 ) {
                   setAtMatch(
-                    detectAtMentionAtCursor(e.currentTarget.value, e.currentTarget.selectionStart),
+                    detectAtMentionAtCursor(
+                      e.currentTarget.value,
+                      e.currentTarget.selectionStart,
+                      {
+                        nodes: allMentionableNodes,
+                        characterCards: mergedCharacterCards,
+                      },
+                    ),
                   );
                 }
               }}
@@ -2697,6 +2793,7 @@ export function MainChatDrawer({
                     onClick={() => {
                       setAgentModelMenuOpen((v) => !v);
                       setAgentThinkingMenuOpen(false);
+                      setMediaTierMenuOpen(false);
                       setPlusMenuOpen(false);
                     }}
                     title={`Agent 底座模型：${activeAgentModelOpt.label}`}
@@ -2764,6 +2861,7 @@ export function MainChatDrawer({
                     onClick={() => {
                       setAgentThinkingMenuOpen((v) => !v);
                       setAgentModelMenuOpen(false);
+                      setMediaTierMenuOpen(false);
                       setPlusMenuOpen(false);
                     }}
                     title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
@@ -2777,6 +2875,82 @@ export function MainChatDrawer({
                       <AgentSignalBars bars={activeThinkingOpt.bars} />
                     )}
                     {!isCompactComposer && <span>思考 · {activeThinkingOpt.shortLabel}</span>}
+                  </button>
+                </div>
+
+                {/* Media Generation Quality Tier Chip */}
+                <div ref={mediaTierMenuRef} className="relative shrink-0">
+                  {mediaTierMenuOpen && (
+                    <div
+                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                    >
+                      {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                        const isSelected = opt.id === mediaQualityTier;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => handleSelectDrawerMediaTier(opt.id)}
+                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              isSelected ? 'bg-control' : 'hover:bg-hover'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div
+                                className={`flex items-center gap-1.5 truncate text-[12px] text-fg ${
+                                  isSelected ? 'font-semibold' : 'font-medium'
+                                }`}
+                              >
+                                {opt.id === 'economy' ? (
+                                  <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
+                                ) : (
+                                  <Sparkles
+                                    className={`h-3.5 w-3.5 shrink-0 ${opt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
+                                    strokeWidth={1.75}
+                                  />
+                                )}
+                                <span>{opt.label}</span>
+                              </div>
+                              <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
+                                {opt.desc}
+                              </div>
+                            </div>
+                            {isSelected && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMediaTierMenuOpen((v) => !v);
+                      setAgentThinkingMenuOpen(false);
+                      setAgentModelMenuOpen(false);
+                      setPlusMenuOpen(false);
+                    }}
+                    title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
+                    className={`inline-flex h-[26px] items-center rounded-[6px] border text-[12px] font-medium transition-colors cursor-pointer ${
+                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                    } ${
+                      activeMediaTierOpt.id === 'economy'
+                        ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
+                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                    }`}
+                  >
+                    {activeMediaTierOpt.id === 'economy' ? (
+                      <Zap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    ) : (
+                      <Sparkles
+                        className={`h-3.5 w-3.5 shrink-0 ${activeMediaTierOpt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
+                        strokeWidth={1.75}
+                      />
+                    )}
+                    {!isCompactComposer && <span>出片 · {activeMediaTierOpt.shortLabel}</span>}
                   </button>
                 </div>
 

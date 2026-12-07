@@ -7,21 +7,49 @@ import {
   HelpCircle,
   Loader2,
   Lock,
+  Sparkles,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   formatCostCny,
   MODALITY_DOT_COLORS,
   MODALITY_ICONS,
 } from '@/components/chat/chatHelpers';
+import {
+  ECONOMY_NODE_MODEL_BY_MODALITY,
+  estimateGenerationCostCny,
+  getNextCycledNodeModel,
+  getShortNodeModelLabel,
+  isFlashNodeModel,
+  QUALITY_NODE_MODEL_BY_MODALITY,
+  resolveCanonicalNodeModel,
+} from '@/config/models';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { AgentConfirmItem, NodeModality, TaskBoardItem } from '@/types/canvas';
 
 export interface SelectiveApproveOptions {
-  approvedTaskIds: string[];
-  skippedTaskIds: string[];
+  approvedTaskIds?: string[];
+  skippedTaskIds?: string[];
+  taskModels?: Record<string, string>;
+}
+
+function applyTaskModelSwitch(
+  task: TaskBoardItem,
+  modality: 'image' | 'video',
+  nextModel: string,
+  mergedParams: Record<string, unknown>,
+) {
+  const nextEst = estimateGenerationCostCny(modality, nextModel, mergedParams);
+  useRuntimeStore.getState().updateTaskBoardItem(task.id, {
+    modelSpec: nextModel,
+    estimatedCny: nextEst,
+  });
+  if (task.targetNodeId) {
+    useCanvasStore.getState().updateNodeData(task.targetNodeId, { model: nextModel });
+  }
 }
 
 export function InlineWaitingApprovalBanner({
@@ -46,31 +74,30 @@ export function InlineWaitingApprovalBanner({
   className?: string;
 }) {
   const storeTasks = useRuntimeStore((s) => s.taskBoard);
-  const nodeLockAndModalitySig = useCanvasStore((s) => {
-    let sig = '';
-    for (const n of s.nodes) {
-      if (n.type === 'mediaNode' && !n.hidden) {
-        sig += `${n.id}:${n.data.modality}:${n.data.locked ? 1 : 0}|`;
-      }
-    }
-    return sig;
-  });
+  const canvasNodes = useCanvasStore((s) => s.nodes);
 
   const nodeInfoById = useMemo(() => {
-    const map = new Map<string, { modality: NodeModality; locked: boolean }>();
-    if (!nodeLockAndModalitySig) return map;
-    for (const seg of nodeLockAndModalitySig.split('|')) {
-      if (!seg) continue;
-      const [id, mod, lockedFlag] = seg.split(':');
-      if (!id) continue;
-      const modality: NodeModality =
-        mod === 'text' || mod === 'image' || mod === 'video' || mod === 'audio'
-          ? mod
-          : 'image';
-      map.set(id, { modality, locked: lockedFlag === '1' });
+    const map = new Map<
+      string,
+      {
+        modality: NodeModality;
+        locked: boolean;
+        model?: string;
+        params?: Record<string, unknown>;
+      }
+    >();
+    for (const n of canvasNodes) {
+      if (n.type === 'mediaNode' && !n.hidden) {
+        map.set(n.id, {
+          modality: n.data.modality,
+          locked: Boolean(n.data.locked),
+          model: n.data.model,
+          params: n.data.params,
+        });
+      }
     }
     return map;
-  }, [nodeLockAndModalitySig]);
+  }, [canvasNodes]);
 
   const sourceTasks = tasks && tasks.length > 0 ? tasks : storeTasks;
 
@@ -88,9 +115,11 @@ export function InlineWaitingApprovalBanner({
   }, [runId, sourceTasks]);
 
   const [uncheckedIds, setUncheckedIds] = useState<Set<string>>(() => new Set());
+  const [localTaskModels, setLocalTaskModels] = useState<Record<string, string>>({});
 
   useEffect(() => {
     setUncheckedIds(new Set());
+    setLocalTaskModels({});
   }, [runId]);
 
   const { lockedTaskIds, directSkipIds, cascadedSkipIds, approvedTasks, skippedTasks } =
@@ -181,14 +210,90 @@ export function InlineWaitingApprovalBanner({
     unlockedSelectableTasks.length > 0 &&
     unlockedSelectableTasks.every((t) => !uncheckedIds.has(t.id));
 
+  const taskPricingById = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        modality: NodeModality;
+        modelSpec: string;
+        mergedParams: Record<string, unknown>;
+        estimatedCny: number;
+      }
+    >();
+    for (const task of pendingTasks) {
+      const nodeInfo = task.targetNodeId ? nodeInfoById.get(task.targetNodeId) : undefined;
+      const rawMod = task.modality ?? nodeInfo?.modality;
+      const modality: NodeModality =
+        rawMod === 'text' || rawMod === 'image' || rawMod === 'video' || rawMod === 'audio'
+          ? rawMod
+          : 'image';
+      const rawModel = localTaskModels[task.id] ?? nodeInfo?.model ?? task.modelSpec;
+      const modelSpec = resolveCanonicalNodeModel(modality, rawModel);
+      const mergedParams = { ...(task.params ?? {}), ...(nodeInfo?.params ?? {}) };
+      const modelChanged =
+        Boolean(localTaskModels[task.id]) ||
+        Boolean(
+          nodeInfo?.model &&
+            task.modelSpec &&
+            resolveCanonicalNodeModel(modality, nodeInfo.model) !==
+              resolveCanonicalNodeModel(modality, task.modelSpec),
+        );
+      const estimatedCny =
+        (modality === 'image' || modality === 'video') &&
+        (modelChanged || typeof task.estimatedCny !== 'number')
+          ? estimateGenerationCostCny(modality, modelSpec, mergedParams)
+          : typeof task.estimatedCny === 'number'
+            ? task.estimatedCny
+            : estimateGenerationCostCny(modality, modelSpec, mergedParams);
+      map.set(task.id, { modality, modelSpec, mergedParams, estimatedCny });
+    }
+    return map;
+  }, [localTaskModels, nodeInfoById, pendingTasks]);
+
   const selectedCount = approvedTasks.length;
   const selectedTotalCny = approvedTasks.reduce(
-    (sum, t) => sum + (typeof t.estimatedCny === 'number' ? t.estimatedCny : 0),
+    (sum, t) => sum + (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0),
     0,
   );
   const hasAnyPrice = pendingTasks.some(
-    (t) => typeof t.estimatedCny === 'number' && t.estimatedCny > 0,
+    (t) => (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0) > 0,
   );
+
+  const switchableApprovedTasks = approvedTasks.filter((t) => {
+    const mod = taskPricingById.get(t.id)?.modality;
+    return mod === 'image' || mod === 'video';
+  });
+  const anyApprovedNotFlash = switchableApprovedTasks.some((t) => {
+    const info = taskPricingById.get(t.id);
+    return info ? !isFlashNodeModel(info.modality, info.modelSpec) : false;
+  });
+  const batchTierDeltaCny = switchableApprovedTasks.reduce((acc, t) => {
+    const info = taskPricingById.get(t.id);
+    if (!info || (info.modality !== 'image' && info.modality !== 'video')) return acc;
+    const targetModel = anyApprovedNotFlash
+      ? ECONOMY_NODE_MODEL_BY_MODALITY[info.modality]
+      : QUALITY_NODE_MODEL_BY_MODALITY[info.modality];
+    const targetEst = estimateGenerationCostCny(info.modality, targetModel, info.mergedParams);
+    return acc + (targetEst - info.estimatedCny);
+  }, 0);
+
+  const handleBatchSwitchTier = (toTier: 'economy' | 'quality') => {
+    if (readOnly || isBusy) return;
+    const nextOverrides: Record<string, string> = {};
+    for (const t of unlockedSelectableTasks) {
+      const info = taskPricingById.get(t.id);
+      if (!info || (info.modality !== 'image' && info.modality !== 'video')) continue;
+      const targetModel =
+        toTier === 'economy'
+          ? ECONOMY_NODE_MODEL_BY_MODALITY[info.modality]
+          : QUALITY_NODE_MODEL_BY_MODALITY[info.modality];
+      nextOverrides[t.id] = targetModel;
+      applyTaskModelSwitch(t, info.modality, targetModel, info.mergedParams);
+    }
+    if (Object.keys(nextOverrides).length > 0) {
+      setLocalTaskModels((prev) => ({ ...prev, ...nextOverrides }));
+    }
+  };
 
   const toggleTask = (taskId: string) => {
     if (readOnly || isBusy || lockedTaskIds.has(taskId) || cascadedSkipIds.has(taskId)) {
@@ -216,21 +321,55 @@ export function InlineWaitingApprovalBanner({
             智能模式待确认（共 {pendingTasks.length} 项生成）
           </span>
         </div>
-        {!readOnly && unlockedSelectableTasks.length > 1 && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => {
-              if (allSelectableChecked) {
-                setUncheckedIds(new Set(unlockedSelectableTasks.map((t) => t.id)));
-              } else {
-                setUncheckedIds(new Set());
-              }
-            }}
-            className="shrink-0 text-[11px] font-medium text-fg-muted hover:text-fg disabled:opacity-50 cursor-pointer"
-          >
-            {allSelectableChecked ? '全不选' : '全选'}
-          </button>
+        {!readOnly && (
+          <div className="flex shrink-0 items-center gap-2">
+            {switchableApprovedTasks.length > 0 && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() =>
+                  handleBatchSwitchTier(anyApprovedNotFlash ? 'economy' : 'quality')
+                }
+                title={
+                  anyApprovedNotFlash
+                    ? '将所有待跑图片/视频切换为 Flash 低成本模型'
+                    : '将所有待跑图片/视频切换为旗舰最高画质模型'
+                }
+                className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 cursor-pointer ${
+                  anyApprovedNotFlash
+                    ? 'border-ok/35 bg-ok/12 text-ok hover:bg-ok/18'
+                    : 'border-line-strong bg-panel text-fg-muted hover:text-fg'
+                }`}
+              >
+                {anyApprovedNotFlash ? (
+                  <Zap className="h-3 w-3 shrink-0" strokeWidth={2} />
+                ) : (
+                  <Sparkles className="h-3 w-3 shrink-0 text-accent" strokeWidth={1.75} />
+                )}
+                <span>
+                  {anyApprovedNotFlash
+                    ? `全切 Flash${batchTierDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(batchTierDeltaCny))})` : ''}`
+                    : `全切旗舰${batchTierDeltaCny > 0.005 ? ` (+¥${formatCostCny(batchTierDeltaCny)})` : ''}`}
+                </span>
+              </button>
+            )}
+            {unlockedSelectableTasks.length > 1 && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  if (allSelectableChecked) {
+                    setUncheckedIds(new Set(unlockedSelectableTasks.map((t) => t.id)));
+                  } else {
+                    setUncheckedIds(new Set());
+                  }
+                }}
+                className="shrink-0 text-[11px] font-medium text-fg-muted hover:text-fg disabled:opacity-50 cursor-pointer"
+              >
+                {allSelectableChecked ? '全不选' : '全选'}
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -240,10 +379,22 @@ export function InlineWaitingApprovalBanner({
           const isCascaded = cascadedSkipIds.has(task.id);
           const isSkipped = directSkipIds.has(task.id) || isCascaded;
           const isChecked = !isSkipped;
-          const resolvedModality: NodeModality =
-            task.modality ??
-            (task.targetNodeId ? nodeInfoById.get(task.targetNodeId)?.modality : undefined) ??
-            'image';
+          const pricingInfo = taskPricingById.get(task.id);
+          const resolvedModality: NodeModality = pricingInfo?.modality ?? 'image';
+          const effectiveModelSpec = pricingInfo?.modelSpec ?? '';
+          const effectiveEstCny = pricingInfo?.estimatedCny ?? task.estimatedCny ?? 0;
+          const canSwitchRowModel =
+            !readOnly &&
+            !isBusy &&
+            !isLocked &&
+            (resolvedModality === 'image' || resolvedModality === 'video');
+          const rowIsFlash = isFlashNodeModel(resolvedModality, effectiveModelSpec);
+          const shortModelLabel =
+            resolvedModality === 'image' ||
+            resolvedModality === 'video' ||
+            resolvedModality === 'audio'
+              ? getShortNodeModelLabel(resolvedModality, effectiveModelSpec)
+              : '';
           const ModIcon = MODALITY_ICONS[resolvedModality];
           const dotColor = MODALITY_DOT_COLORS[resolvedModality];
           const checkboxDisabled = readOnly || isBusy || isLocked || isCascaded;
@@ -309,7 +460,41 @@ export function InlineWaitingApprovalBanner({
                     随上游一并跳过
                   </span>
                 )}
-                {typeof task.estimatedCny === 'number' && task.estimatedCny > 0 && (
+                {shortModelLabel &&
+                  (canSwitchRowModel ? (
+                    <button
+                      type="button"
+                      title="点击切换该节点生成模型（Flash / 旗舰）"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (resolvedModality !== 'image' && resolvedModality !== 'video') return;
+                        const nextM = getNextCycledNodeModel(
+                          resolvedModality,
+                          effectiveModelSpec,
+                        );
+                        setLocalTaskModels((prev) => ({ ...prev, [task.id]: nextM }));
+                        applyTaskModelSwitch(
+                          task,
+                          resolvedModality,
+                          nextM,
+                          pricingInfo?.mergedParams ?? {},
+                        );
+                      }}
+                      className={`inline-flex items-center gap-0.5 rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                        rowIsFlash
+                          ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/18'
+                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                      }`}
+                    >
+                      {rowIsFlash && <Zap className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />}
+                      <span>{shortModelLabel}</span>
+                    </button>
+                  ) : (
+                    <span className="rounded-[5px] border border-line/70 bg-control/70 px-1.5 py-0.5 text-[10px] font-medium text-fg-faint">
+                      {shortModelLabel}
+                    </span>
+                  ))}
+                {effectiveEstCny > 0 && (
                   <span
                     className={`rounded-[5px] border px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
                       isChecked
@@ -317,7 +502,7 @@ export function InlineWaitingApprovalBanner({
                         : 'border-line/60 bg-control/50 text-fg-faint line-through'
                     }`}
                   >
-                    约 ¥{formatCostCny(task.estimatedCny)}
+                    约 ¥{formatCostCny(effectiveEstCny)}
                   </span>
                 )}
                 {task.targetNodeId && onFocusNode && (
@@ -373,9 +558,23 @@ export function InlineWaitingApprovalBanner({
                   onReject(runId);
                   return;
                 }
+                const taskModelsPayload: Record<string, string> = {};
+                for (const t of approvedTasks) {
+                  const pInfo = taskPricingById.get(t.id);
+                  if (
+                    pInfo &&
+                    (pInfo.modality === 'image' || pInfo.modality === 'video') &&
+                    pInfo.modelSpec
+                  ) {
+                    taskModelsPayload[t.id] = pInfo.modelSpec;
+                  }
+                }
                 onApprove(runId, {
                   approvedTaskIds: approvedTasks.map((t) => t.id),
                   skippedTaskIds: skippedTasks.map((t) => t.id),
+                  ...(Object.keys(taskModelsPayload).length > 0
+                    ? { taskModels: taskModelsPayload }
+                    : {}),
                 });
               }}
               className={`lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2.5 text-[12px] font-medium transition disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed ${
@@ -630,6 +829,13 @@ export function FloatingWaitingApprovalCard({
   readOnly?: boolean;
 }) {
   const storeTasks = useRuntimeStore((s) => s.taskBoard);
+  const canvasNodes = useCanvasStore((s) => s.nodes);
+  const [floatingTaskModels, setFloatingTaskModels] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setFloatingTaskModels({});
+  }, [approvalRunId]);
+
   const runAwaitingTasks = useMemo(() => {
     const runTasks = storeTasks.filter((t) => !t.runId || t.runId === approvalRunId);
     const awaiting = runTasks.filter(
@@ -644,18 +850,95 @@ export function FloatingWaitingApprovalCard({
       : runTasks.filter((t) => t.status === 'pending');
   }, [approvalRunId, storeTasks]);
 
+  const floatingPricing = useMemo(() => {
+    const nodeMap = new Map<
+      string,
+      { modality: NodeModality; locked: boolean; model?: string; params?: Record<string, unknown> }
+    >();
+    for (const n of canvasNodes) {
+      if (n.type === 'mediaNode' && !n.hidden) {
+        nodeMap.set(n.id, {
+          modality: n.data.modality,
+          locked: Boolean(n.data.locked),
+          model: n.data.model,
+          params: n.data.params,
+        });
+      }
+    }
+    const items = runAwaitingTasks.map((t) => {
+      const nInfo = t.targetNodeId ? nodeMap.get(t.targetNodeId) : undefined;
+      const rawMod = t.modality ?? nInfo?.modality;
+      const modality: NodeModality =
+        rawMod === 'text' || rawMod === 'image' || rawMod === 'video' || rawMod === 'audio'
+          ? rawMod
+          : 'image';
+      const rawModel = floatingTaskModels[t.id] ?? nInfo?.model ?? t.modelSpec;
+      const modelSpec = resolveCanonicalNodeModel(modality, rawModel);
+      const mergedParams = { ...(t.params ?? {}), ...(nInfo?.params ?? {}) };
+      const modelChanged =
+        Boolean(floatingTaskModels[t.id]) ||
+        Boolean(
+          nInfo?.model &&
+            t.modelSpec &&
+            resolveCanonicalNodeModel(modality, nInfo.model) !==
+              resolveCanonicalNodeModel(modality, t.modelSpec),
+        );
+      const estimatedCny =
+        (modality === 'image' || modality === 'video') &&
+        (modelChanged || typeof t.estimatedCny !== 'number')
+          ? estimateGenerationCostCny(modality, modelSpec, mergedParams)
+          : typeof t.estimatedCny === 'number'
+            ? t.estimatedCny
+            : estimateGenerationCostCny(modality, modelSpec, mergedParams);
+      return {
+        task: t,
+        modality,
+        locked: Boolean(nInfo?.locked),
+        modelSpec,
+        mergedParams,
+        estimatedCny,
+      };
+    });
+    return items;
+  }, [canvasNodes, floatingTaskModels, runAwaitingTasks]);
+
   const totalEstCny = useMemo(
-    () =>
-      runAwaitingTasks.reduce(
-        (sum, t) => sum + (typeof t.estimatedCny === 'number' ? t.estimatedCny : 0),
-        0,
-      ),
-    [runAwaitingTasks],
+    () => floatingPricing.reduce((sum, it) => sum + it.estimatedCny, 0),
+    [floatingPricing],
   );
-  const hasPrice = runAwaitingTasks.some(
-    (t) => typeof t.estimatedCny === 'number' && t.estimatedCny > 0,
-  );
+  const hasPrice = floatingPricing.some((it) => it.estimatedCny > 0);
   const itemCount = Math.max(1, runAwaitingTasks.length || approvalTitles.length);
+  const switchableFloating = floatingPricing.filter(
+    (it) => !it.locked && (it.modality === 'image' || it.modality === 'video'),
+  );
+  const floatingAnyNotFlash = switchableFloating.some(
+    (it) => !isFlashNodeModel(it.modality, it.modelSpec),
+  );
+  const floatingDeltaCny = switchableFloating.reduce((acc, it) => {
+    if (it.modality !== 'image' && it.modality !== 'video') return acc;
+    const targetM = floatingAnyNotFlash
+      ? ECONOMY_NODE_MODEL_BY_MODALITY[it.modality]
+      : QUALITY_NODE_MODEL_BY_MODALITY[it.modality];
+    return acc + (estimateGenerationCostCny(it.modality, targetM, it.mergedParams) - it.estimatedCny);
+  }, 0);
+
+  const handleFloatingBatchSwitch = (toTier: 'economy' | 'quality') => {
+    const isBusyNow = approvingRunId === approvalRunId || rejectingRunId === approvalRunId;
+    if (readOnly || isBusyNow) return;
+    const nextOverrides: Record<string, string> = {};
+    for (const it of switchableFloating) {
+      if (it.modality !== 'image' && it.modality !== 'video') continue;
+      const targetM =
+        toTier === 'economy'
+          ? ECONOMY_NODE_MODEL_BY_MODALITY[it.modality]
+          : QUALITY_NODE_MODEL_BY_MODALITY[it.modality];
+      nextOverrides[it.task.id] = targetM;
+      applyTaskModelSwitch(it.task, it.modality, targetM, it.mergedParams);
+    }
+    if (Object.keys(nextOverrides).length > 0) {
+      setFloatingTaskModels((prev) => ({ ...prev, ...nextOverrides }));
+    }
+  };
 
   if (minimized) {
     return (
@@ -697,24 +980,40 @@ export function FloatingWaitingApprovalCard({
         </button>
       </div>
 
-      {runAwaitingTasks.length > 0 ? (
+      {floatingPricing.length > 0 ? (
         <div className="mt-2 flex flex-wrap gap-1.5">
-          {runAwaitingTasks.slice(0, 5).map((t) => (
-            <span
-              key={t.id}
-              className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/10 px-2 py-0.5 text-[12px] font-medium text-fg tabular-nums"
-            >
-              <span>{t.title}</span>
-              {typeof t.estimatedCny === 'number' && t.estimatedCny > 0 && (
-                <span className="font-mono text-[11px] text-fg-muted">
-                  · ¥{formatCostCny(t.estimatedCny)}
-                </span>
-              )}
-            </span>
-          ))}
-          {runAwaitingTasks.length > 5 && (
+          {floatingPricing.slice(0, 5).map((it) => {
+            const shortLbl =
+              it.modality === 'image' || it.modality === 'video'
+                ? getShortNodeModelLabel(it.modality, it.modelSpec)
+                : '';
+            const isFl = isFlashNodeModel(it.modality, it.modelSpec);
+            return (
+              <span
+                key={it.task.id}
+                className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/10 px-2 py-0.5 text-[12px] font-medium text-fg tabular-nums"
+              >
+                <span>{it.task.title}</span>
+                {shortLbl && (
+                  <span
+                    className={`rounded-[4px] px-1 py-0.2 text-[10px] ${
+                      isFl ? 'bg-ok/15 text-ok' : 'bg-control text-fg-muted'
+                    }`}
+                  >
+                    {shortLbl}
+                  </span>
+                )}
+                {it.estimatedCny > 0 && (
+                  <span className="font-mono text-[11px] text-fg-muted">
+                    · ¥{formatCostCny(it.estimatedCny)}
+                  </span>
+                )}
+              </span>
+            );
+          })}
+          {floatingPricing.length > 5 && (
             <span className="px-1 py-0.5 text-[11px] text-fg-faint tabular-nums">
-              +{runAwaitingTasks.length - 5}
+              +{floatingPricing.length - 5}
             </span>
           )}
         </div>
@@ -737,14 +1036,41 @@ export function FloatingWaitingApprovalCard({
       ) : null}
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={onOpenDrawer}
-          className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[12px] font-medium text-fg-muted hover:bg-control hover:text-fg cursor-pointer"
-        >
-          <span>{readOnly ? '查看详情' : '分节点勾选'}</span>
-          <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenDrawer}
+            className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[12px] font-medium text-fg-muted hover:bg-control hover:text-fg cursor-pointer"
+          >
+            <span>{readOnly ? '查看详情' : '分节点勾选/改模'}</span>
+            <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
+          {!readOnly && switchableFloating.length > 0 && (
+            <button
+              type="button"
+              disabled={rejectingRunId === approvalRunId || approvingRunId === approvalRunId}
+              onClick={() =>
+                handleFloatingBatchSwitch(floatingAnyNotFlash ? 'economy' : 'quality')
+              }
+              className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 cursor-pointer tabular-nums ${
+                floatingAnyNotFlash
+                  ? 'border-ok/35 bg-ok/12 text-ok hover:bg-ok/18'
+                  : 'border-line bg-control text-fg-muted hover:text-fg'
+              }`}
+            >
+              {floatingAnyNotFlash ? (
+                <Zap className="h-3 w-3 shrink-0" strokeWidth={2} />
+              ) : (
+                <Sparkles className="h-3 w-3 shrink-0 text-accent" strokeWidth={1.75} />
+              )}
+              <span>
+                {floatingAnyNotFlash
+                  ? `全切 Flash${floatingDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(floatingDeltaCny))})` : ''}`
+                  : `全切旗舰${floatingDeltaCny > 0.005 ? ` (+¥${formatCostCny(floatingDeltaCny)})` : ''}`}
+              </span>
+            </button>
+          )}
+        </div>
 
         {readOnly ? (
           <span className="rounded-[8px] bg-warn/12 px-3 py-1.5 text-[12px] font-medium text-warn">
@@ -764,7 +1090,20 @@ export function FloatingWaitingApprovalCard({
             <button
               type="button"
               disabled={approvingRunId === approvalRunId || rejectingRunId === approvalRunId}
-              onClick={() => onApprove(approvalRunId)}
+              onClick={() => {
+                const taskModelsPayload: Record<string, string> = {};
+                for (const it of switchableFloating) {
+                  if (it.modelSpec) {
+                    taskModelsPayload[it.task.id] = it.modelSpec;
+                  }
+                }
+                onApprove(
+                  approvalRunId,
+                  Object.keys(taskModelsPayload).length > 0
+                    ? { taskModels: taskModelsPayload }
+                    : undefined,
+                );
+              }}
               className="lm-press inline-flex h-8 items-center gap-1 rounded-[8px] bg-accent px-3.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover disabled:opacity-50 cursor-pointer tabular-nums"
             >
               {approvingRunId === approvalRunId && <Loader2 className="h-3 w-3 animate-spin" />}

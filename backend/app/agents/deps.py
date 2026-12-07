@@ -95,6 +95,7 @@ class AgentDeps:
     thinking_effort: str = "auto"
     web_search_enabled: bool = False
     generation_mode: str = "auto"  # manual | smart | auto
+    media_tier: str = "auto"  # auto | economy | quality
     allow_sandbox: bool = False
     learn_from_generations: bool = True
     latest_user_text: str = ""

@@ -1,4 +1,4 @@
-import { type DragEvent, memo, useEffect, useRef, useState } from 'react';
+import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
   ArrowLeftRight,
@@ -27,6 +27,7 @@ import {
   executeNodeDirect,
   polishNodePromptApi,
   saveNodeToAssetsApi,
+  updateCanvasEdgeApi,
   uploadAssetFile,
 } from '@/api';
 import {
@@ -70,6 +71,7 @@ import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import { Badge, Chip, SegmentedControl, Switch } from '@/components/ui';
 import {
   getVideoRatioSpec,
+  resolveCanonicalNodeModel,
   VIDEO_DURATIONS,
   VIDEO_MODELS,
   VIDEO_RATIO_SPECS,
@@ -120,12 +122,32 @@ function sameFrameRef(a: FrameRefItem | null, b: FrameRefItem | null): boolean {
   );
 }
 
+function isExplicitNonKeyframeVideoMode(rawMode: unknown): boolean {
+  return rawMode === 'reference' || rawMode === 'edit' || rawMode === 'extend';
+}
+
+function resolveVideoModeFromParams(
+  params: Record<string, unknown> | undefined,
+  hasSlottedKeyframeEdge = false,
+): VideoMode {
+  const rawMode = params?.video_mode;
+  if (rawMode === 'first_last') return 'first_last';
+  if (isExplicitNonKeyframeVideoMode(rawMode)) return 'reference';
+  const hasParamFrameUrl =
+    (typeof params?.first_frame_url === 'string' && Boolean(params.first_frame_url)) ||
+    (typeof params?.last_frame_url === 'string' && Boolean(params.last_frame_url));
+  if (hasSlottedKeyframeEdge || hasParamFrameUrl) return 'first_last';
+  return 'reference';
+}
+
 function syncIncomingEdgeSlotInStore(
   targetNodeId: string,
   ref: { edgeId?: string; sourceNodeId?: string },
-  slot: NonNullable<LumenEdgeData['slot']>,
+  slot: LumenEdgeData['slot'] | null,
 ): void {
   if (!ref.edgeId && !ref.sourceNodeId) return;
+  const edgesToPersist: { id: string; nextMeta: Record<string, unknown> }[] = [];
+  const nextSlot = slot ?? null;
   runWithoutTemporalHistory(() => {
     useCanvasStore.setState((s) => ({
       edges: s.edges.map((e) => {
@@ -133,14 +155,33 @@ function syncIncomingEdgeSlotInStore(
         const matched = ref.edgeId
           ? e.id === ref.edgeId
           : Boolean(ref.sourceNodeId && e.source === ref.sourceNodeId);
-        if (!matched || e.data?.slot === slot) return e;
+        const curSlot = e.data?.slot ?? null;
+        if (!matched || curSlot === nextSlot) return e;
+        const nextData: LumenEdgeData = { ...(e.data ?? {}) };
+        if (nextSlot === null) {
+          delete nextData.slot;
+        } else {
+          nextData.slot = nextSlot;
+        }
+        edgesToPersist.push({
+          id: e.id,
+          nextMeta: { ...(e.data ?? {}), slot: nextSlot },
+        });
         return {
           ...e,
-          data: { ...(e.data ?? {}), slot },
+          data: nextData,
         };
       }),
     }));
   });
+  const { activeCanvasId, canEditActiveCanvas } = useCanvasStore.getState();
+  if (activeCanvasId && canEditActiveCanvas && edgesToPersist.length > 0) {
+    for (const item of edgesToPersist) {
+      updateCanvasEdgeApi(activeCanvasId, item.id, {
+        edge_meta: item.nextMeta,
+      }).catch(() => {});
+    }
+  }
 }
 
 function VideoModelIcon({ accent }: { accent: VideoModelMeta['accent'] }) {
@@ -309,13 +350,40 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     };
   }, [id]);
 
-  const [selectedModel, setSelectedModel] = useState(
-    data.model && VIDEO_MODELS.some((m) => m.id === data.model)
-      ? data.model
-      : VIDEO_MODELS[0].id,
+  const upstreamRefs = useUpstreamNodeRefs(id, true);
+  const upstreamVideoFrameSig = useCanvasStore((s) => {
+    let sig = '';
+    for (let i = 0; i < s.edges.length; i += 1) {
+      const e = s.edges[i];
+      if (e.target !== id) continue;
+      const slot = e.data?.slot;
+      if (slot !== 'first_frame' && slot !== 'last_frame') continue;
+      for (let j = 0; j < s.nodes.length; j += 1) {
+        const n = s.nodes[j];
+        if (n.id === e.source && n.type === 'mediaNode' && n.data.modality === 'video') {
+          sig += `${e.id}:${slot}:${n.data.output?.last_frame_url ?? ''}:${n.data.output?.thumbnail_url ?? ''}:${n.data.output?.url ?? ''}|`;
+          break;
+        }
+      }
+    }
+    return sig;
+  });
+
+  const hasSlottedIncomingKeyframe = useMemo(
+    () =>
+      upstreamRefs.some(
+        (r) =>
+          (r.modality === 'image' || r.modality === 'video') &&
+          (r.slot === 'first_frame' || r.slot === 'last_frame'),
+      ),
+    [upstreamRefs],
   );
-  const [videoMode, setVideoMode] = useState<VideoMode>(
-    data.params?.video_mode === 'first_last' ? 'first_last' : 'reference',
+
+  const [selectedModel, setSelectedModel] = useState(() =>
+    resolveCanonicalNodeModel('video', data.model),
+  );
+  const [videoMode, setVideoMode] = useState<VideoMode>(() =>
+    resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe),
   );
   const [ratio, setRatio] = useState<VideoRatio>(
     getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio,
@@ -363,6 +431,18 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const trackedFirstEdgeKeyRef = useRef<string | null>(null);
+  const trackedLastEdgeKeyRef = useRef<string | null>(null);
+  const prevParamsFirstUrlRef = useRef<string | null>(
+    typeof data.params?.first_frame_url === 'string' && data.params.first_frame_url
+      ? data.params.first_frame_url
+      : null,
+  );
+  const prevParamsLastUrlRef = useRef<string | null>(
+    typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url
+      ? data.params.last_frame_url
+      : null,
+  );
 
   const {
     atMatch,
@@ -396,13 +476,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model && VIDEO_MODELS.some((m) => m.id === data.model)) {
-      setSelectedModel(data.model);
+    if (data.model) {
+      setSelectedModel(resolveCanonicalNodeModel('video', data.model));
     }
   }, [data.model]);
 
   useEffect(() => {
-    setVideoMode(data.params?.video_mode === 'first_last' ? 'first_last' : 'reference');
+    setVideoMode(resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe));
     setRatio(getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio);
     setResolution(
       VIDEO_RESOLUTIONS.includes(data.params?.resolution as VideoResolution)
@@ -415,23 +495,42 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     );
     const rawFirst = data.params?.first_frame_url;
     const firstUrl = typeof rawFirst === 'string' && rawFirst ? rawFirst : null;
+    const firstUrlChangedExternally = firstUrl !== prevParamsFirstUrlRef.current;
+    prevParamsFirstUrlRef.current = firstUrl;
     setFirstFrame((prev) => {
       if (firstUrl) {
-        return prev?.url === firstUrl ? prev : { url: firstUrl, title: '首帧' };
+        return prev?.url === firstUrl ? prev : { url: firstUrl, title: prev?.title || '首帧' };
       }
-      if (rawFirst === null || !prev?.sourceNodeId) return null;
+      if (rawFirst === null || !prev?.sourceNodeId || firstUrlChangedExternally) {
+        return null;
+      }
       return prev;
     });
+
     const rawLast = data.params?.last_frame_url;
     const lastUrl = typeof rawLast === 'string' && rawLast ? rawLast : null;
+    const lastUrlChangedExternally = lastUrl !== prevParamsLastUrlRef.current;
+    prevParamsLastUrlRef.current = lastUrl;
     setLastFrame((prev) => {
       if (lastUrl) {
-        return prev?.url === lastUrl ? prev : { url: lastUrl, title: '尾帧' };
+        return prev?.url === lastUrl ? prev : { url: lastUrl, title: prev?.title || '尾帧' };
       }
-      if (rawLast === null || !prev?.sourceNodeId) return null;
+      if (rawLast === null || !prev?.sourceNodeId || lastUrlChangedExternally) {
+        return null;
+      }
       return prev;
     });
-  }, [data.params, data.output?.ratio]);
+  }, [data.params, data.output?.ratio, hasSlottedIncomingKeyframe]);
+
+  useEffect(() => {
+    if (
+      hasSlottedIncomingKeyframe &&
+      !isExplicitNonKeyframeVideoMode(data.params?.video_mode) &&
+      videoMode !== 'first_last'
+    ) {
+      setVideoMode('first_last');
+    }
+  }, [hasSlottedIncomingKeyframe, data.params?.video_mode, videoMode]);
 
   useEffect(() => {
     if (!isSingleSelected || data.locked || lockedByAgent) {
@@ -506,19 +605,62 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     VIDEO_MODELS.find((m) => m.id === selectedModel) ?? VIDEO_MODELS[0];
   const activeModeLabel = videoMode === 'first_last' ? '首尾帧' : '多参考';
 
-  const upstreamRefs = useUpstreamNodeRefs(id, isSingleSelected || videoMode === 'first_last');
-
-  // Auto-sync connected upstream image nodes into 首帧 / 尾帧, honoring edge.data?.slot first
+  // Auto-sync connected upstream image/slotted-video nodes into 首帧 / 尾帧, honoring edge.data?.slot first
   useEffect(() => {
     if (videoMode !== 'first_last') return;
-    const connectedImages = upstreamRefs.filter((r) => r.modality === 'image' && Boolean(r.url));
-    const connectedByNodeId = new Map(connectedImages.map((img) => [img.nodeId, img]));
+    void upstreamVideoFrameSig;
+    const storeNodes = useCanvasStore.getState().nodes;
 
-    const explicitFirst = connectedImages.find((r) => r.slot === 'first_frame');
-    const explicitLast = connectedImages.find((r) => r.slot === 'last_frame');
+    const connectedKeyframeRefs = upstreamRefs
+      .map((r) => {
+        if (r.modality === 'image') {
+          const frameUrl = r.url || r.thumb;
+          return frameUrl ? { ...r, url: frameUrl } : null;
+        }
+        if (
+          r.modality === 'video' &&
+          (r.slot === 'first_frame' || r.slot === 'last_frame')
+        ) {
+          const srcNode = storeNodes.find((n) => n.id === r.nodeId);
+          const lastFrameUrl =
+            srcNode && srcNode.type === 'mediaNode'
+              ? srcNode.data.output?.last_frame_url || ''
+              : '';
+          const frameUrl = lastFrameUrl || r.thumb || r.url;
+          return frameUrl ? { ...r, url: frameUrl } : null;
+        }
+        return null;
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-    let nextFirst: FrameRefItem | null = firstFrame;
-    let nextLast: FrameRefItem | null = lastFrame;
+    const connectedByNodeId = new Map(connectedKeyframeRefs.map((item) => [item.nodeId, item]));
+    const allIncomingByNodeId = new Map(upstreamRefs.map((item) => [item.nodeId, item]));
+
+    const explicitFirst = connectedKeyframeRefs.find((r) => r.slot === 'first_frame');
+    const explicitLast = connectedKeyframeRefs.find((r) => r.slot === 'last_frame');
+
+    const curFirstUrl =
+      typeof data.params?.first_frame_url === 'string' && data.params.first_frame_url
+        ? data.params.first_frame_url
+        : null;
+    const curLastUrl =
+      typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url
+        ? data.params.last_frame_url
+        : null;
+
+    const wasFirstEdgeTracked = Boolean(
+      firstFrame?.sourceNodeId || firstFrame?.edgeId || trackedFirstEdgeKeyRef.current,
+    );
+    const wasLastEdgeTracked = Boolean(
+      lastFrame?.sourceNodeId || lastFrame?.edgeId || trackedLastEdgeKeyRef.current,
+    );
+
+    let nextFirst: FrameRefItem | null =
+      firstFrame ??
+      (curFirstUrl && !wasFirstEdgeTracked ? { url: curFirstUrl, title: '首帧' } : null);
+    let nextLast: FrameRefItem | null =
+      lastFrame ??
+      (curLastUrl && !wasLastEdgeTracked ? { url: curLastUrl, title: '尾帧' } : null);
 
     // 1. Resolve 首帧: explicit `slot === 'first_frame'` wins, otherwise validate existing binding
     if (explicitFirst) {
@@ -530,7 +672,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       };
     } else if (nextFirst?.sourceNodeId) {
       const live = connectedByNodeId.get(nextFirst.sourceNodeId);
-      if (!live || (live.slot && live.slot !== 'first_frame')) {
+      const anyLive = allIncomingByNodeId.get(nextFirst.sourceNodeId);
+      if (!live || (anyLive?.slot && anyLive.slot !== 'first_frame')) {
         nextFirst = null;
       } else {
         nextFirst = {
@@ -541,7 +684,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         };
       }
     } else if (nextFirst) {
-      const match = connectedImages.find(
+      const match = connectedKeyframeRefs.find(
         (img) => img.url === nextFirst!.url && (!img.slot || img.slot === 'first_frame'),
       );
       if (match) {
@@ -552,7 +695,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           edgeId: match.edgeId,
         };
       } else if (
-        connectedImages.some(
+        connectedKeyframeRefs.some(
           (img) => img.url === nextFirst!.url && img.slot && img.slot !== 'first_frame',
         )
       ) {
@@ -570,9 +713,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       };
     } else if (nextLast?.sourceNodeId) {
       const live = connectedByNodeId.get(nextLast.sourceNodeId);
+      const anyLive = allIncomingByNodeId.get(nextLast.sourceNodeId);
       if (
         !live ||
-        (live.slot && live.slot !== 'last_frame') ||
+        (anyLive?.slot && anyLive.slot !== 'last_frame') ||
         live.nodeId === nextFirst?.sourceNodeId
       ) {
         nextLast = null;
@@ -586,13 +730,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       }
     } else if (nextLast) {
       const match =
-        connectedImages.find(
+        connectedKeyframeRefs.find(
           (img) =>
             img.url === nextLast!.url &&
             (!img.slot || img.slot === 'last_frame') &&
             img.nodeId !== nextFirst?.sourceNodeId,
         ) ??
-        connectedImages.find(
+        connectedKeyframeRefs.find(
           (img) => img.url === nextLast!.url && (!img.slot || img.slot === 'last_frame'),
         );
       if (match) {
@@ -603,7 +747,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           edgeId: match.edgeId,
         };
       } else if (
-        connectedImages.some(
+        connectedKeyframeRefs.some(
           (img) => img.url === nextLast!.url && img.slot && img.slot !== 'last_frame',
         )
       ) {
@@ -619,8 +763,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (nextFirst?.url) usedUrls.add(nextFirst.url);
     if (nextLast?.url) usedUrls.add(nextLast.url);
 
-    for (const img of connectedImages) {
-      if (img.slot) continue;
+    for (const img of connectedKeyframeRefs) {
+      if (img.modality !== 'image' || img.slot) continue;
       if (usedNodeIds.has(img.nodeId) || usedUrls.has(img.url)) continue;
       if (!nextFirst) {
         nextFirst = {
@@ -643,6 +787,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       }
     }
 
+    trackedFirstEdgeKeyRef.current = nextFirst?.edgeId ?? nextFirst?.sourceNodeId ?? null;
+    trackedLastEdgeKeyRef.current = nextLast?.edgeId ?? nextLast?.sourceNodeId ?? null;
+
     if (!sameFrameRef(firstFrame, nextFirst)) {
       setFirstFrame(nextFirst);
     }
@@ -650,17 +797,29 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setLastFrame(nextLast);
     }
 
-    const nextFirstUrl = nextFirst?.url ?? null;
-    const nextLastUrl = nextLast?.url ?? null;
-    const curFirstUrl =
-      typeof data.params?.first_frame_url === 'string' && data.params.first_frame_url
-        ? data.params.first_frame_url
-        : null;
-    const curLastUrl =
-      typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url
-        ? data.params.last_frame_url
-        : null;
+    const rawNextFirstUrl = nextFirst?.url ?? null;
+    const rawNextLastUrl = nextLast?.url ?? null;
+
+    // Never auto-overwrite a non-empty external first_frame_url / last_frame_url with null
+    // when there are NO incoming keyframe edges unless a previously tracked edge was disconnected!
+    const nextFirstUrl =
+      connectedKeyframeRefs.length === 0 &&
+      rawNextFirstUrl === null &&
+      curFirstUrl &&
+      !wasFirstEdgeTracked
+        ? curFirstUrl
+        : rawNextFirstUrl;
+    const nextLastUrl =
+      connectedKeyframeRefs.length === 0 &&
+      rawNextLastUrl === null &&
+      curLastUrl &&
+      !wasLastEdgeTracked
+        ? curLastUrl
+        : rawNextLastUrl;
+
     if (canEditActiveCanvas && (nextFirstUrl !== curFirstUrl || nextLastUrl !== curLastUrl)) {
+      prevParamsFirstUrlRef.current = nextFirstUrl;
+      prevParamsLastUrlRef.current = nextLastUrl;
       runWithoutTemporalHistory(() => {
         void updateNodeData(id, {
           params: {
@@ -674,6 +833,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [
     videoMode,
     upstreamRefs,
+    upstreamVideoFrameSig,
     firstFrame,
     lastFrame,
     canEditActiveCanvas,
@@ -698,6 +858,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       patch.first_frame_url !== undefined ? patch.first_frame_url : firstFrame?.url ?? null;
     const nextLast =
       patch.last_frame_url !== undefined ? patch.last_frame_url : lastFrame?.url ?? null;
+    prevParamsFirstUrlRef.current = nextFirst;
+    prevParamsLastUrlRef.current = nextLast;
     const nextParams = {
       ...(data.params ?? {}),
       video_mode: patch.video_mode ?? videoMode,
@@ -727,8 +889,18 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         for (const edge of edges) {
           if (edge.target !== id) continue;
           const src = nodes.find((n) => n.id === edge.source);
-          if (!src || src.type !== 'mediaNode' || src.data.modality !== 'image') continue;
-          const srcUrl = src.data.output?.url || src.data.output?.thumbnail_url || '';
+          if (
+            !src ||
+            src.type !== 'mediaNode' ||
+            (src.data.modality !== 'image' && src.data.modality !== 'video')
+          ) {
+            continue;
+          }
+          const srcUrl =
+            src.data.output?.last_frame_url ||
+            src.data.output?.url ||
+            src.data.output?.thumbnail_url ||
+            '';
           if (srcUrl && srcUrl === prevFrame.url && src.id !== otherFrame?.sourceNodeId) {
             removeEdge(edge.id);
           }
@@ -750,9 +922,11 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       );
     }
     if (slot === 'first') {
+      trackedFirstEdgeKeyRef.current = frame?.edgeId ?? frame?.sourceNodeId ?? null;
       setFirstFrame(frame);
       syncVideoParams({ first_frame_url: frame?.url ?? null });
     } else {
+      trackedLastEdgeKeyRef.current = frame?.edgeId ?? frame?.sourceNodeId ?? null;
       setLastFrame(frame);
       syncVideoParams({ last_frame_url: frame?.url ?? null });
     }
@@ -784,23 +958,27 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         const imgUrl = imgNode.data.output?.url || imgNode.data.output?.thumbnail_url || '';
         if (!imgUrl) return;
         const existingEdge = state.edges.find((e) => e.source === chosenId && e.target === id);
+        const targetEdgeSlot = slot === 'first' ? 'first_frame' : 'last_frame';
         if (!existingEdge) {
-          state.onConnect({
-            source: chosenId,
-            target: id,
-            sourceHandle: null,
-            targetHandle: null,
-          });
+          state.onConnect(
+            {
+              source: chosenId,
+              target: id,
+              sourceHandle: null,
+              targetHandle: null,
+            },
+            { slot: targetEdgeSlot },
+          );
+        } else {
+          syncIncomingEdgeSlotInStore(
+            id,
+            { edgeId: existingEdge.id, sourceNodeId: chosenId },
+            targetEdgeSlot,
+          );
         }
         const liveEdge = useCanvasStore
           .getState()
           .edges.find((e) => e.source === chosenId && e.target === id);
-        const targetEdgeSlot = slot === 'first' ? 'first_frame' : 'last_frame';
-        syncIncomingEdgeSlotInStore(
-          id,
-          { edgeId: liveEdge?.id ?? existingEdge?.id, sourceNodeId: chosenId },
-          targetEdgeSlot,
-        );
         handleSetFrame(slot, {
           url: imgUrl,
           title: imgNode.data.title || '图片',
@@ -814,6 +992,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const handleSwapFrames = () => {
     const prevFirst = firstFrame;
     const prevLast = lastFrame;
+    const edgesToPersist: { id: string; nextMeta: Record<string, unknown> }[] = [];
     runWithoutTemporalHistory(() => {
       useCanvasStore.setState((s) => ({
         edges: s.edges.map((e) => {
@@ -825,15 +1004,29 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             ? e.id === prevLast.edgeId
             : Boolean(prevLast?.sourceNodeId && e.source === prevLast.sourceNodeId);
           if (matchesPrevFirst && !matchesPrevLast) {
-            return { ...e, data: { ...(e.data ?? {}), slot: 'last_frame' } };
+            const nextData: LumenEdgeData = { ...(e.data ?? {}), slot: 'last_frame' };
+            edgesToPersist.push({ id: e.id, nextMeta: nextData });
+            return { ...e, data: nextData };
           }
           if (matchesPrevLast && !matchesPrevFirst) {
-            return { ...e, data: { ...(e.data ?? {}), slot: 'first_frame' } };
+            const nextData: LumenEdgeData = { ...(e.data ?? {}), slot: 'first_frame' };
+            edgesToPersist.push({ id: e.id, nextMeta: nextData });
+            return { ...e, data: nextData };
           }
           return e;
         }),
       }));
     });
+    const { activeCanvasId, canEditActiveCanvas: canEdit } = useCanvasStore.getState();
+    if (activeCanvasId && canEdit && edgesToPersist.length > 0) {
+      for (const item of edgesToPersist) {
+        updateCanvasEdgeApi(activeCanvasId, item.id, {
+          edge_meta: item.nextMeta,
+        }).catch(() => {});
+      }
+    }
+    trackedFirstEdgeKeyRef.current = prevLast?.edgeId ?? prevLast?.sourceNodeId ?? null;
+    trackedLastEdgeKeyRef.current = prevFirst?.edgeId ?? prevFirst?.sourceNodeId ?? null;
     setFirstFrame(prevLast);
     setLastFrame(prevFirst);
     syncVideoParams({
@@ -852,6 +1045,44 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleSelectMode = (nextMode: VideoMode) => {
     setVideoMode(nextMode);
+    if (nextMode === 'reference') {
+      const edgesToClear: { id: string; nextMeta: Record<string, unknown> }[] = [];
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          edges: s.edges.map((e) => {
+            if (e.target !== id) return e;
+            if (e.data?.slot !== 'first_frame' && e.data?.slot !== 'last_frame') {
+              return e;
+            }
+            const nextData: LumenEdgeData = { ...(e.data ?? {}) };
+            delete nextData.slot;
+            edgesToClear.push({
+              id: e.id,
+              nextMeta: { ...(e.data ?? {}), slot: null },
+            });
+            return { ...e, data: nextData };
+          }),
+        }));
+      });
+      const { activeCanvasId, canEditActiveCanvas: canEdit } = useCanvasStore.getState();
+      if (activeCanvasId && canEdit && edgesToClear.length > 0) {
+        for (const item of edgesToClear) {
+          updateCanvasEdgeApi(activeCanvasId, item.id, {
+            edge_meta: item.nextMeta,
+          }).catch(() => {});
+        }
+      }
+      trackedFirstEdgeKeyRef.current = null;
+      trackedLastEdgeKeyRef.current = null;
+      setFirstFrame(null);
+      setLastFrame(null);
+      syncVideoParams({
+        video_mode: 'reference',
+        first_frame_url: null,
+        last_frame_url: null,
+      });
+      return;
+    }
     syncVideoParams({ video_mode: nextMode });
   };
 
@@ -992,6 +1223,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       is_draft: false,
       duration,
       generate_audio: audioOn,
+      ...(typeof data.output?.seed === 'number' ? { seed: data.output.seed } : {}),
       ...(videoMode === 'first_last'
         ? {
             ...(effFirst ? { first_frame_url: effFirst } : {}),
@@ -1134,7 +1366,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         return;
       }
 
-      const newId = branchDownstreamNode(id, 'video');
+      if (!data.output?.last_frame_url && resolvedFrameUrl && resolvedFrameUrl !== videoUrl) {
+        void updateNodeData(id, {
+          output: {
+            ...data.output,
+            last_frame_url: resolvedFrameUrl,
+          },
+        });
+      }
+
+      const newId = branchDownstreamNode(id, 'video', { slot: 'first_frame' });
       if (!newId) return;
       await updateNodeData(newId, {
         title: `${data.title || '视频'} · 续镜`,

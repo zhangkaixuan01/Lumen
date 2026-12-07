@@ -568,18 +568,51 @@ async def _load_Standalone_url_media(
 def extract_mentioned_character_ref_urls(
     text: str,
     character_cards: Sequence[dict[str, Any]] | None,
+    *,
+    explicit_character_ids: Sequence[str] | None = None,
 ) -> list[str]:
-    """Extract `@Character` reference image URLs mentioned in `text` (longest-name-first)."""
-    if not text or not character_cards:
+    """Extract `@Character` reference image URLs mentioned in `text` or `explicit_character_ids`."""
+    if not character_cards:
+        return []
+    explicit_set = {
+        str(cid).strip() for cid in (explicit_character_ids or ()) if str(cid or "").strip()
+    }
+    if not text and not explicit_set:
         return []
     valid_cards = [
-        c for c in character_cards if isinstance(c, dict) and str(c.get("name") or "").strip()
+        c
+        for c in character_cards
+        if isinstance(c, dict)
+        and (str(c.get("name") or "").strip() or str(c.get("id") or "").strip())
     ]
-    valid_cards.sort(key=lambda c: len(str(c.get("name") or "").strip()), reverse=True)
+    valid_cards.sort(
+        key=lambda c: (
+            0 if str(c.get("id") or "").strip() in explicit_set else 1,
+            -len(str(c.get("name") or "").strip()),
+        )
+    )
+    text_low = (text or "").lower()
     ref_urls: list[str] = []
     for card in valid_cards:
-        cname = str(card.get("name") or "").strip()
-        if f"@{cname}" in text or f"[{cname}]" in text or (len(cname) >= 2 and cname in text):
+        cid = str(card.get("id") or "").strip()
+        cname = str(card.get("name") or "").strip().lstrip("@").strip()
+        cname_low = cname.lower()
+        esc_name = re.escape(cname_low) if cname_low else ""
+        has_explicit_delim = bool(
+            cname_low
+            and (
+                bool(re.search(rf"@{esc_name}(?![0-9a-z_])", text_low))
+                or f"[{cname_low}]" in text_low
+                or f"「{cname_low}」" in text_low
+                or f"【{cname_low}】" in text_low
+            )
+        )
+        has_bare_prose_hit = bool(
+            len(cname) >= 3
+            and esc_name
+            and re.search(rf"(?<![0-9a-z_]){esc_name}(?![0-9a-z_])", text_low)
+        )
+        if (cid and cid in explicit_set) or has_explicit_delim or has_bare_prose_hit:
             for u in list(card.get("reference_image_urls") or []):
                 us = str(u or "").strip()
                 if us and us not in ref_urls:
@@ -598,6 +631,7 @@ async def answer_visual_question_with_vlm(
     reference_image_urls: Sequence[str] = (),
     video_urls: Sequence[str] = (),
     character_cards: Sequence[dict[str, Any]] | None = None,
+    explicit_character_ids: Sequence[str] | None = None,
     storage: StorageProvider | None = None,
     node: CanvasNode | None = None,
     db: AsyncSession | None = None,
@@ -607,7 +641,9 @@ async def answer_visual_question_with_vlm(
     """Targeted VLM Q&A helper supporting `question` + optional `@Character` reference anchor comparison."""
     clean_q = (question or "").strip() or IMAGE_PERCEPTION_PROMPT
     merged_refs: list[str] = list(dict.fromkeys(str(u).strip() for u in reference_image_urls if str(u).strip()))
-    for auto_u in extract_mentioned_character_ref_urls(clean_q, character_cards):
+    for auto_u in extract_mentioned_character_ref_urls(
+        clean_q, character_cards, explicit_character_ids=explicit_character_ids
+    ):
         if auto_u not in merged_refs:
             merged_refs.append(auto_u)
 
@@ -789,6 +825,7 @@ async def _perceive_single_node(
     is_historical_version: bool = False,
     question: str | None = None,
     character_cards: Sequence[dict[str, Any]] | None = None,
+    explicit_character_ids: Sequence[str] | None = None,
 ) -> tuple[str | None, BinaryContent | ImageUrl | None, bool, tuple[int, int]]:
     """Analyze a single media node if needed. Returns `(caption, image_part, mutated, dims)`."""
     out = dict(effective_meta if effective_meta is not None else (node.output or {}))
@@ -826,6 +863,7 @@ async def _perceive_single_node(
                 models=models,
                 image_urls=[url],
                 character_cards=character_cards,
+                explicit_character_ids=explicit_character_ids,
                 storage=storage,
                 node=node,
                 db=db,
@@ -1031,6 +1069,7 @@ async def _perceive_single_node(
                 image_urls=kf_uris,
                 video_urls=[url] if (is_external_public and not kf_uris) else (),
                 character_cards=character_cards,
+                explicit_character_ids=explicit_character_ids,
                 storage=storage,
                 node=node,
                 db=db,
@@ -1972,6 +2011,7 @@ async def perceive_media_nodes_for_agent(
     version: int | None = None,
     question: str | None = None,
     character_cards: Sequence[dict[str, Any]] | None = None,
+    explicit_character_ids: Sequence[str] | None = None,
     deps: Any = None,
 ) -> PerceptionBundle:
     """Run multimodal perception + DB caching across referenced media nodes & spatial `crop_url` zooms."""
@@ -1985,11 +2025,81 @@ async def perceive_media_nodes_for_agent(
         if character_cards is not None
         else list(getattr(deps, "character_cards", None) or [])
     )
-    crop_anns = [
-        a
-        for a in eff_anns
-        if isinstance(a, dict) and str(a.get("crop_url") or "").strip()
+    eff_explicit_cids = [
+        str(cid).strip()
+        for cid in (
+            list(explicit_character_ids)
+            if explicit_character_ids is not None
+            else list(getattr(deps, "explicit_character_ids", None) or [])
+        )
+        if str(cid or "").strip()
     ]
+    explicit_cid_set = set(eff_explicit_cids)
+
+    # Hydrate live `source_node_ids` for character cards when `db` and `canvas_id` are available
+    inferred_canvas_id = (
+        (nodes[0].canvas_id if nodes else "")
+        or str(getattr(deps, "canvas_id", "") or "").strip()
+    )
+    if eff_cards and db is not None and inferred_canvas_id and (question or explicit_cid_set):
+        try:
+            from app.agents.character_cards import resolve_character_card_live_urls
+
+            hydrated_cards: list[dict[str, Any]] = []
+            for raw_card in eff_cards:
+                if not isinstance(raw_card, dict):
+                    continue
+                c_copy = dict(raw_card)
+                if c_copy.get("source_node_ids"):
+                    live_urls = await resolve_character_card_live_urls(
+                        db, inferred_canvas_id, c_copy
+                    )
+                    if live_urls:
+                        c_copy["reference_image_urls"] = live_urls
+                        if not c_copy.get("avatar_url"):
+                            c_copy["avatar_url"] = live_urls[0]
+                hydrated_cards.append(c_copy)
+            eff_cards = hydrated_cards
+        except Exception:
+            pass
+
+    explicit_anchor_node_ids: set[str] = set()
+    if explicit_cid_set and eff_cards:
+        for cc in eff_cards:
+            if isinstance(cc, dict) and str(cc.get("id") or "").strip() in explicit_cid_set:
+                for raw_sid in list(cc.get("source_node_ids") or []):
+                    sid = str(raw_sid or "").strip()
+                    if sid:
+                        explicit_anchor_node_ids.add(sid)
+
+    target_node_ids_set = {n.id for n in nodes}
+    is_initial_turn_perception = deps is None and version is None and question is None
+    crop_anns: list[dict[str, Any]] = []
+    for a in eff_anns:
+        if not isinstance(a, dict) or not str(a.get("crop_url") or "").strip():
+            continue
+        raw_tid = str(a.get("target_node_id") or a.get("node_id") or "").strip()
+        resolved_tid = (
+            (aliases.resolve(raw_tid) or raw_tid)
+            if (aliases is not None and raw_tid)
+            else raw_tid
+        )
+        multi_tids = {
+            (aliases.resolve(str(t).strip()) or str(t).strip())
+            if aliases is not None
+            else str(t).strip()
+            for t in list(a.get("target_node_ids") or [])
+            if str(t or "").strip()
+        }
+        bound_ids = ({resolved_tid} if resolved_tid else set()) | multi_tids
+        if target_node_ids_set:
+            if bound_ids:
+                if bound_ids & target_node_ids_set:
+                    crop_anns.append(a)
+            elif is_initial_turn_perception:
+                crop_anns.append(a)
+        else:
+            crop_anns.append(a)
 
     candidate_nodes: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
     missing_version_lines: list[str] = []
@@ -2053,6 +2163,7 @@ async def perceive_media_nodes_for_agent(
                     is_historical_version=is_hist,
                     question=question,
                     character_cards=eff_cards,
+                    explicit_character_ids=eff_explicit_cids,
                 )
                 for n, v_url, eff_meta, is_hist in authorized_entries
             ]
@@ -2074,6 +2185,7 @@ async def perceive_media_nodes_for_agent(
         ver_tag = f" [v{version}]" if version is not None else ""
         if changed:
             mutated.append(node)
+        anchor_badge = " [角色定妆参考锚点]" if node.id in explicit_anchor_node_ids else ""
         if bin_img is not None and len(binary_images) < MAX_FLASH_INLINE_IMAGES:
             binary_images.append(bin_img)
             tw, th = dims
@@ -2082,18 +2194,29 @@ async def perceive_media_nodes_for_agent(
                 vis_tokens = deepseek_image_tokens(tw, th)
                 dim_note = f" ({tw}x{th}, ~{vis_tokens} vision tokens)"
             lines.append(
-                f"- {ref_tok}{ver_tag} ({kind_label})「{node.title or '未命名'}」：已直接附带高清视觉输入{dim_note}"
+                f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」："
+                f"已直接附带高清视觉输入{dim_note}"
                 + (f"；补充解析：<media_caption>{caption}</media_caption>" if caption else "")
             )
         elif caption:
             lines.append(
-                f"- {ref_tok}{ver_tag} ({kind_label})「{node.title or '未命名'}」"
+                f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」"
                 f"内容解析：<media_caption>{caption}</media_caption>"
             )
 
-    # `@Character` reference image injection for vision models when `question` mentions `@角色`
-    if question and agent_supports_vision and eff_cards and len(binary_images) < MAX_FLASH_INLINE_IMAGES:
-        for ref_u in extract_mentioned_character_ref_urls(question, eff_cards)[:2]:
+    # `@Character` reference image injection for vision models on `question` or `explicit_character_ids`
+    if (
+        (question or eff_explicit_cids)
+        and agent_supports_vision
+        and eff_cards
+        and len(binary_images) < MAX_FLASH_INLINE_IMAGES
+    ):
+        already_perceived_urls = {v_u for _, v_u, _, _ in authorized_entries}
+        for ref_u in extract_mentioned_character_ref_urls(
+            question or "", eff_cards, explicit_character_ids=eff_explicit_cids
+        )[:2]:
+            if not question and ref_u in already_perceived_urls:
+                continue
             if len(binary_images) >= MAX_FLASH_INLINE_IMAGES:
                 break
             ref_loaded = await _load_Standalone_url_media(
@@ -2117,7 +2240,12 @@ async def perceive_media_nodes_for_agent(
         crop_u = str(crop_ann.get("crop_url") or "").strip()
         if not crop_u:
             continue
-        ann_nid = str(crop_ann.get("node_id") or "").strip()
+        raw_ann_nid = str(crop_ann.get("target_node_id") or crop_ann.get("node_id") or "").strip()
+        ann_nid = (
+            (aliases.resolve(raw_ann_nid) or raw_ann_nid)
+            if (aliases is not None and raw_ann_nid)
+            else raw_ann_nid
+        )
         ann_nd = node_by_id.get(ann_nid)
         if ann_nd is None and ann_nid and db is not None:
             ann_nd = await db.get(CanvasNode, ann_nid)
@@ -2168,6 +2296,7 @@ async def perceive_media_nodes_for_agent(
                 models=models,
                 image_urls=pair_imgs,
                 character_cards=eff_cards,
+                explicit_character_ids=eff_explicit_cids,
                 storage=storage,
                 node=ann_nd,
                 db=db,

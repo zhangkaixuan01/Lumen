@@ -10,11 +10,12 @@ import {
   Plus,
   Sparkles,
   X,
+  Zap,
 } from 'lucide-react';
 import { TopNavBar } from '@/components/common/TopNavBar';
 import { Button, Skeleton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
-import { fetchCanvases } from '@/lib/api';
+import { fetchCanvases, updateUserPreferencesApi } from '@/lib/api';
 import { continuePromptIntoCanvas } from '@/lib/continueToCanvas';
 import { formatRelativeTime, getCanvasCoverGradient } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
@@ -25,6 +26,8 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
+  MEDIA_QUALITY_TIER_OPTIONS,
+  type MediaQualityTier,
   usePreferencesStore,
 } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -64,6 +67,8 @@ export function HomeLanding() {
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
   const agentWebSearch = usePreferencesStore((s) => s.agentWebSearch);
   const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
+  const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
+  const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
   const { locale, t } = useI18n();
 
   const hasWarmCache = Boolean(
@@ -88,6 +93,7 @@ export function HomeLanding() {
   // Agent Model & Thinking Intensity dropdown states
   const [modelOpen, setModelOpen] = useState(false);
   const [thinkingOpen, setThinkingOpen] = useState(false);
+  const [mediaTierOpen, setMediaTierOpen] = useState(false);
 
   // Typewriter state machine
   const [phraseIdx, setPhraseIdx] = useState(0);
@@ -98,6 +104,7 @@ export function HomeLanding() {
   const homeUploadInputRef = useRef<HTMLInputElement | null>(null);
   const modelRef = useRef<HTMLDivElement | null>(null);
   const thinkingRef = useRef<HTMLDivElement | null>(null);
+  const mediaTierRef = useRef<HTMLDivElement | null>(null);
 
   // Reset composer defaults on mount while preserving user's saved default thinking effort
   useEffect(() => {
@@ -158,17 +165,18 @@ export function HomeLanding() {
 
   // Escape layer & outside-click listener for model / thinking dropdowns
   useEscapeLayer(
-    modelOpen || thinkingOpen,
+    modelOpen || thinkingOpen || mediaTierOpen,
     () => {
       setModelOpen(false);
       setThinkingOpen(false);
+      setMediaTierOpen(false);
       return true;
     },
     LAYERS.INLINE_POPOVER,
   );
 
   useEffect(() => {
-    if (!modelOpen && !thinkingOpen) return;
+    if (!modelOpen && !thinkingOpen && !mediaTierOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       const tgt = e.target as Node;
       if (modelOpen && modelRef.current && !modelRef.current.contains(tgt)) {
@@ -177,12 +185,15 @@ export function HomeLanding() {
       if (thinkingOpen && thinkingRef.current && !thinkingRef.current.contains(tgt)) {
         setThinkingOpen(false);
       }
+      if (mediaTierOpen && mediaTierRef.current && !mediaTierRef.current.contains(tgt)) {
+        setMediaTierOpen(false);
+      }
     };
     window.addEventListener('pointerdown', handlePointerDown, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [modelOpen, thinkingOpen]);
+  }, [modelOpen, thinkingOpen, mediaTierOpen]);
 
   // Auto-resize hero textarea up to 168px
   useEffect(() => {
@@ -237,6 +248,24 @@ export function HomeLanding() {
     AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
   const activeThinkingOption =
     AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+  const activeMediaTierOption =
+    MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
+    MEDIA_QUALITY_TIER_OPTIONS[0];
+
+  const handleSelectHomeMediaTier = (tier: MediaQualityTier) => {
+    setMediaQualityTier(tier);
+    setMediaTierOpen(false);
+    const curToken = useAuthStore.getState().token;
+    if (curToken) {
+      updateUserPreferencesApi({ media_tier: tier })
+        .then((updated) => {
+          if (useAuthStore.getState().token === curToken) {
+            useAuthStore.getState().setSession(curToken, updated);
+          }
+        })
+        .catch(() => {});
+    }
+  };
 
   const activeThinkingTriggerText =
     locale === 'en'
@@ -701,6 +730,7 @@ export function HomeLanding() {
                       onClick={() => {
                         setThinkingOpen((v) => !v);
                         setModelOpen(false);
+                        setMediaTierOpen(false);
                       }}
                       className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border border-line bg-control px-2.5 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:text-fg aria-expanded:border-line-strong aria-expanded:text-fg cursor-pointer"
                     >
@@ -771,6 +801,98 @@ export function HomeLanding() {
                                   }`}
                                 >
                                   {label}
+                                </span>
+                              </span>
+                              {isSelected && (
+                                <Check
+                                  className="h-3.5 w-3.5 shrink-0 text-accent"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                    {/* Media Generation Quality Tier Dropdown */}
+                  <div ref={mediaTierRef} className="relative">
+                    <button
+                      type="button"
+                      aria-haspopup="listbox"
+                      aria-expanded={mediaTierOpen}
+                      onClick={() => {
+                        setMediaTierOpen((v) => !v);
+                        setModelOpen(false);
+                        setThinkingOpen(false);
+                      }}
+                      title={
+                        locale === 'en'
+                          ? `${activeMediaTierOption.labelEn}: ${activeMediaTierOption.descEn}`
+                          : `出片档位：${activeMediaTierOption.label}（${activeMediaTierOption.desc}）`
+                      }
+                      className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        activeMediaTierOption.id === 'economy'
+                          ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
+                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg aria-expanded:border-line-strong aria-expanded:text-fg'
+                      }`}
+                    >
+                      {activeMediaTierOption.id === 'economy' ? (
+                        <Zap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <Sparkles
+                          className="h-3.5 w-3.5 shrink-0"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="hidden sm:inline">
+                        {locale === 'en'
+                          ? `Media · ${activeMediaTierOption.shortLabelEn}`
+                          : `出片 · ${activeMediaTierOption.shortLabel}`}
+                      </span>
+                    </button>
+
+                    {mediaTierOpen && (
+                      <div
+                        role="listbox"
+                        aria-label={locale === 'en' ? 'Media quality tier' : '出片档位'}
+                        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                        className="lumen-anim-popover absolute top-[calc(100%+6px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[236px] flex-col gap-0.5 rounded-[8px] border border-line-strong bg-elevated p-1 shadow-lm-lg sm:right-auto sm:left-0"
+                      >
+                        {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                          const isSelected = opt.id === mediaQualityTier;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => handleSelectHomeMediaTier(opt.id)}
+                              className={`flex w-full items-center justify-between gap-3 rounded-[6px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                                isSelected ? 'bg-control' : 'hover:bg-hover'
+                              }`}
+                            >
+                              <span className="flex flex-col items-start gap-0.5">
+                                <span
+                                  className={`inline-flex items-center gap-1.5 text-[12px] whitespace-nowrap ${
+                                    isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
+                                  }`}
+                                >
+                                  {opt.id === 'economy' ? (
+                                    <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
+                                  ) : (
+                                    <Sparkles
+                                      className="h-3.5 w-3.5 shrink-0 text-fg-muted"
+                                      strokeWidth={1.75}
+                                    />
+                                  )}
+                                  <span>{locale === 'en' ? opt.labelEn : opt.label}</span>
+                                </span>
+                                <span className="text-[11px] leading-snug text-fg-faint">
+                                  {locale === 'en' ? opt.descEn : opt.desc}
                                 </span>
                               </span>
                               {isSelected && (

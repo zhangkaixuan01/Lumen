@@ -177,6 +177,19 @@ def _is_pure_structural_turn(text: str, *, has_spatial_annotations: bool = False
     return any(k in low for k in structural_kw) and not any(c in low for c in creative_kw)
 
 
+_STEER_REVIEW_KEYWORDS: tuple[str, ...] = (
+    "/review",
+    "审片",
+    "质检",
+    "review",
+    "检查画面",
+    "检查画布",
+    "审阅",
+    "巡检",
+    "critique",
+)
+
+
 def _call_resolve_effort(
     thinking_effort: str,
     *,
@@ -189,7 +202,8 @@ def _call_resolve_effort(
     canvas_node_count: int = 0,
     all_generations_succeeded: bool = False,
 ) -> str:
-    sig = inspect.signature(resolve_adaptive_deepseek_effort)
+    resolver_fn = getattr(_ds_llm, "resolve_auto_thinking_effort", None) or resolve_adaptive_deepseek_effort
+    sig = inspect.signature(resolver_fn)
     kwargs: dict[str, Any] = {
         "goal": goal,
         "resume_reason": resume_reason,
@@ -208,7 +222,7 @@ def _call_resolve_effort(
     for k, v in optional_extra.items():
         if accepts_var_kw or k in sig.parameters:
             kwargs[k] = v
-    return resolve_adaptive_deepseek_effort(thinking_effort, **kwargs)
+    return resolver_fn(thinking_effort, **kwargs)
 
 
 async def _call_perceive_media_nodes(
@@ -281,6 +295,34 @@ async def _refresh_presence_and_viewport(
     return active_ids, presence_vp
 
 
+def _safe_ann_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val if val is not None else default)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_point_norm_pct(pnorm: Any) -> tuple[int, int] | None:
+    if not isinstance(pnorm, dict):
+        return None
+    has_pct = "x_pct" in pnorm or "y_pct" in pnorm
+    has_xy = "x" in pnorm or "y" in pnorm
+    if not (has_pct or has_xy):
+        return None
+    if has_pct:
+        raw_x = _safe_ann_float(pnorm.get("x_pct", pnorm.get("x", 0.0)))
+        raw_y = _safe_ann_float(pnorm.get("y_pct", pnorm.get("y", 0.0)))
+        return max(0, min(100, int(round(raw_x)))), max(0, min(100, int(round(raw_y))))
+    raw_x = _safe_ann_float(pnorm.get("x", 0.0))
+    raw_y = _safe_ann_float(pnorm.get("y", 0.0))
+    scale = 100.0 if (0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0) else 1.0
+    return (
+        max(0, min(100, int(round(raw_x * scale)))),
+        max(0, min(100, int(round(raw_y * scale)))),
+    )
+
+
 def _format_spatial_annotations(raw_annotations: Any) -> str:
     """Format CircleToAgent spatial marks (loops, points, in-image regions, arrows) into Chinese context."""
     if not raw_annotations:
@@ -297,27 +339,27 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
         t_titles = item.get("target_node_titles") or (
             [item["target_node_title"]] if item.get("target_node_title") else []
         )
-        reg = item.get("region_norm")
+        target_nid = str(item.get("target_node_id") or item.get("node_id") or "").strip()
+        reg = item.get("region_norm") or item.get("bbox_norm") or item.get("rect_norm")
         if kind == "arrow":
             src_t = item.get("source_node_title") or "起点空白处"
             end_pt = item.get("end") or item.get("point_anchor") or {}
             dst_t = (
                 "、".join(f"[{t}]" for t in t_titles)
                 if t_titles
-                else f"坐标 ({int(float(end_pt.get('x', 0) or 0))}, {int(float(end_pt.get('y', 0) or 0))})"
+                else f"坐标 ({int(_safe_ann_float(end_pt.get('x', 0)))}, {int(_safe_ann_float(end_pt.get('y', 0)))})"
             )
             lines.append(f"- 标注 #{idx} (箭头指向): 从 [{src_t}] 指向 {dst_t}{cmt_suffix}")
         elif kind == "point":
-            pnorm = item.get("point_norm")
+            pnorm_pct = _extract_point_norm_pct(item.get("point_norm"))
             pt_anc = item.get("point_anchor") or item.get("center") or item.get("start") or {}
             target_lbl = (
                 f"节点 [{t_titles[0]}]"
                 if t_titles
-                else (f"节点 ({item['target_node_id']})" if item.get("target_node_id") else "")
+                else (f"节点 ({target_nid})" if target_nid else "")
             )
-            if isinstance(pnorm, dict) and ("x" in pnorm or "y" in pnorm):
-                px_pct = max(0, min(100, int(round(float(pnorm.get("x", 0) or 0) * 100))))
-                py_pct = max(0, min(100, int(round(float(pnorm.get("y", 0) or 0) * 100))))
+            if pnorm_pct is not None:
+                px_pct, py_pct = pnorm_pct
                 loc_str = (
                     f"{target_lbl} 画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%)"
                     if target_lbl
@@ -327,19 +369,24 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             elif target_lbl:
                 coord_bit = ""
                 if isinstance(pt_anc, dict) and ("x" in pt_anc or "y" in pt_anc):
-                    cx = int(float(pt_anc.get("x", 0) or 0))
-                    cy = int(float(pt_anc.get("y", 0) or 0))
+                    cx = int(_safe_ann_float(pt_anc.get("x", 0)))
+                    cy = int(_safe_ann_float(pt_anc.get("y", 0)))
                     coord_bit = f" (画布坐标 ({cx}, {cy}))"
                 lines.append(f"- 标注 #{idx} (定点指画): 点中了 {target_lbl}{coord_bit}{cmt_suffix}")
             else:
-                cx = int(float((pt_anc if isinstance(pt_anc, dict) else {}).get("x", 0) or 0))
-                cy = int(float((pt_anc if isinstance(pt_anc, dict) else {}).get("y", 0) or 0))
+                cx = int(_safe_ann_float((pt_anc if isinstance(pt_anc, dict) else {}).get("x", 0)))
+                cy = int(_safe_ann_float((pt_anc if isinstance(pt_anc, dict) else {}).get("y", 0)))
                 lines.append(f"- 标注 #{idx} (空白处定点): 目标落点坐标约 ({cx}, {cy}){cmt_suffix}")
-        elif isinstance(reg, dict) and (t_titles or item.get("target_node_id")):
-            rx = max(0, min(100, int(round(float(reg.get("x", 0)) * 100))))
-            ry = max(0, min(100, int(round(float(reg.get("y", 0)) * 100))))
-            rw = max(0, min(100 - rx, int(round(float(reg.get("w", 0)) * 100))))
-            rh = max(0, min(100 - ry, int(round(float(reg.get("h", 0)) * 100))))
+        elif isinstance(reg, dict) and (t_titles or target_nid):
+            raw_rx = _safe_ann_float(reg.get("x", 0))
+            raw_ry = _safe_ann_float(reg.get("y", 0))
+            raw_rw = _safe_ann_float(reg.get("w", 0))
+            raw_rh = _safe_ann_float(reg.get("h", 0))
+            r_scale = 100.0 if max(raw_rx, raw_ry, raw_rw, raw_rh) <= 1.0 else 1.0
+            rx = max(0, min(100, int(round(raw_rx * r_scale))))
+            ry = max(0, min(100, int(round(raw_ry * r_scale))))
+            rw = max(0, min(100 - rx, int(round(raw_rw * r_scale))))
+            rh = max(0, min(100 - ry, int(round(raw_rh * r_scale))))
             target_lbl = f"节点 [{t_titles[0]}] " if t_titles else "目标图像节点 "
             mask_ready_hint = (
                 "（局部重绘蒙版已就绪：新建连线至该图的下游 image 节点或直接对该节点调用 generate，"
@@ -1120,6 +1167,13 @@ async def run_canvas_agent_session(
             or user_prefs.get("generation_mode")
             or "auto"
         )
+        media_tier = str(
+            run_cfg.get("media_tier")
+            or msg_meta.get("media_tier")
+            or canvas_settings.get("media_tier")
+            or user_prefs.get("media_tier")
+            or "auto"
+        )
         raw_budget = (
             run_cfg.get("budget_cny") if "budget_cny" in run_cfg else user_prefs.get("agent_budget_cny")
         )
@@ -1127,13 +1181,33 @@ async def run_canvas_agent_session(
             float(raw_budget) if raw_budget is not None and float(raw_budget) > 0 else None
         )
         client_id = run_cfg.get("client_id") or msg_meta.get("client_id")
-        selected_node_ids = list(
-            run_cfg.get("selected_node_ids") or msg_meta.get("selected_node_ids") or []
-        )
+        if resume_reason == "approval_replaced":
+            selected_node_ids = list(
+                dict.fromkeys(
+                    str(sid).strip()
+                    for sid in list(
+                        run_cfg.get("selected_node_ids") or msg_meta.get("selected_node_ids") or []
+                    )
+                    if str(sid or "").strip()
+                )
+            )
+        else:
+            selected_node_ids = list(
+                dict.fromkeys(
+                    str(sid).strip()
+                    for sid in [
+                        *list(state.get("selected_node_ids") or []),
+                        *list(run_cfg.get("selected_node_ids") or []),
+                        *list(msg_meta.get("selected_node_ids") or []),
+                    ]
+                    if str(sid or "").strip()
+                )
+            )
         explicit_character_ids = list(
             dict.fromkeys(
                 str(cid).strip()
                 for cid in [
+                    *list(state.get("explicit_character_ids") or []),
                     *list(run_cfg.get("character_ids") or []),
                     *list(msg_meta.get("character_ids") or []),
                 ]
@@ -1141,11 +1215,26 @@ async def run_canvas_agent_session(
             )
         )
         point_anchor = run_cfg.get("point_anchor") or msg_meta.get("point_anchor")
-        attachments = list(
-            run_cfg.get("attachments")
-            or (latest_user_msg.attachments if latest_user_msg else [])
-            or []
-        )
+        saved_state_atts = [
+            dict(a) for a in list(state.get("attachments") or []) if isinstance(a, dict)
+        ]
+        cfg_turn_atts = [
+            dict(a)
+            for a in list(
+                run_cfg.get("attachments")
+                or (latest_user_msg.attachments if latest_user_msg else [])
+                or []
+            )
+            if isinstance(a, dict)
+        ]
+        if resume_reason == "approval_replaced":
+            repl_att_start_idx = len(saved_state_atts)
+            repl_turn_atts = cfg_turn_atts
+            attachments = [*saved_state_atts, *repl_turn_atts]
+        else:
+            repl_att_start_idx = 0
+            repl_turn_atts = []
+            attachments = saved_state_atts if saved_state_atts else cfg_turn_atts
 
         active_node_ids, presence_vp = await _refresh_presence_and_viewport(
             run.canvas_id, req_uid, client_id
@@ -1203,6 +1292,7 @@ async def run_canvas_agent_session(
             thinking_effort=thinking_effort,
             web_search_enabled=web_search_enabled,
             generation_mode=gen_mode,
+            media_tier=media_tier,
             allow_sandbox=allow_sandbox,
             learn_from_generations=learn_from_generations,
             latest_user_text=latest_user_text,
@@ -1234,10 +1324,27 @@ async def run_canvas_agent_session(
             repeat_tool_count=int(state.get("repeat_tool_count") or 0),
         )
 
-        cost_line = f"本次已花费约 ¥{deps.cost.spent_cny:.2f}" + (
-            f" / 预算上限 ¥{deps.cost.budget_cny:.2f}"
-            if deps.cost.budget_cny is not None
-            else "（预算不限）"
+        tier_note_map = {
+            "economy": "省钱优先（未指定模型时默认用 Seedream 5.0 Flash / Seedance 2.5 Flash）",
+            "quality": "画质优先（未指定模型时默认用旗舰 Seedream 5.5 / Seedance 2.5）",
+            "auto": (
+                "智能分层（批量分镜/草稿/首次试动态优先用 Flash 省钱，"
+                "角色卡/多参精修/全能参考成片用旗舰 5.5/2.5；省略 model 时自动按阶段路由）"
+            ),
+        }
+        norm_tier_key = (
+            "economy"
+            if media_tier.strip().lower() in ("economy", "flash", "fast", "省钱")
+            else ("quality" if media_tier.strip().lower() in ("quality", "flagship", "pro", "旗舰") else "auto")
+        )
+        cost_line = (
+            f"本次已花费约 ¥{deps.cost.spent_cny:.2f}"
+            + (
+                f" / 预算上限 ¥{deps.cost.budget_cny:.2f}"
+                if deps.cost.budget_cny is not None
+                else "（预算不限）"
+            )
+            + f"；出片档位偏好：{tier_note_map[norm_tier_key]}"
         )
 
         cache_user_tag = f"lumen_{req_uid or 'anon'}_{run.thread_id or run.canvas_id}"
@@ -1359,9 +1466,12 @@ async def run_canvas_agent_session(
         )
         deps.aliases = aliases
 
+        clean_effort_pref = (thinking_effort or "auto").strip().lower()
+        is_explicit_none_effort = clean_effort_pref in ("none", "off")
         has_media_context = False
         all_gen_succeeded = False
         turn_has_spatial_annotations = False
+        turn_new_attachments_present = False
         skip_perception_fast_path = False
         user_prompt_input: Any
         eff_canvas_id = canvas.id if canvas is not None else run.canvas_id
@@ -1445,10 +1555,35 @@ async def run_canvas_agent_session(
                             if sub_nd is None and sub_nid:
                                 sub_nd = await db.get(CanvasNode, sub_nid)
                             if sub_nd is not None:
-                                sub_al = deps.aliases.alias_of(sub_nd.id)
+                                sub_al = deps.aliases.register_node(sub_nd)
                                 meta_bits_gd.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
-                        elif nd.node_type == "video" and nd_out.get("duration") is not None:
-                            meta_bits_gd.append(f"{nd_out['duration']}s")
+                        elif nd.node_type == "video":
+                            if nd_out.get("duration") is not None:
+                                meta_bits_gd.append(f"{nd_out['duration']}s")
+                            if nd_out.get("is_draft"):
+                                meta_bits_gd.append("draft")
+                            elif nd_out.get("resolution"):
+                                meta_bits_gd.append(str(nd_out["resolution"]))
+                            if nd_out.get("seed") is not None:
+                                meta_bits_gd.append(f"seed={nd_out['seed']}")
+                        elif nd.node_type == "image" and nd_out.get("spawned_layer_node_ids"):
+                            spawned_labels: list[str] = []
+                            for raw_lnid in list(nd_out.get("spawned_layer_node_ids") or []):
+                                lnid_s = str(raw_lnid or "").strip()
+                                if not lnid_s:
+                                    continue
+                                l_nd = next((en for en in existing_nodes if en.id == lnid_s), None)
+                                if l_nd is None:
+                                    l_nd = await db.get(CanvasNode, lnid_s)
+                                if l_nd is not None:
+                                    l_al = deps.aliases.register_node(l_nd)
+                                    spawned_labels.append(f"{l_al}「{l_nd.title}」")
+                                    if all(d.id != l_nd.id for d in done_nodes):
+                                        done_nodes.append(l_nd)
+                            if spawned_labels:
+                                meta_bits_gd.append(
+                                    f"已派生子节点: {'、'.join(spawned_labels)}"
+                                )
                         rep_lines.append(
                             f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)})"
                         )
@@ -1550,11 +1685,15 @@ async def run_canvas_agent_session(
                     *steer_anns_now,
                 ]
                 turn_has_spatial_annotations = bool(raw_ann)
+                has_steer_atts_repl = any(bool(s.get("attachments")) for s in queued_steers_now)
+                has_new_repl_atts = bool(repl_turn_atts or has_steer_atts_repl)
+                turn_new_attachments_present = has_new_repl_atts
                 att_matched_ids, att_transient_nodes, att_block = _prepare_attachments_for_turn(
-                    attachments,
+                    repl_turn_atts,
                     existing_nodes=existing_nodes,
                     canvas_id=eff_canvas_id,
                     aliases=deps.aliases,
+                    start_index=repl_att_start_idx,
                 )
                 eff_sel_repl = list(dict.fromkeys([*selected_node_ids, *att_matched_ids]))
                 deps.selected_node_ids = eff_sel_repl
@@ -1562,6 +1701,7 @@ async def run_canvas_agent_session(
                     all_nodes=existing_nodes,
                     selected_node_ids=eff_sel_repl,
                     prompt_text=repl_prompt,
+                    deps=deps,
                 )
                 perceive_repl = [
                     *ref_nodes,
@@ -1571,17 +1711,21 @@ async def run_canvas_agent_session(
                     thinking_effort,
                     goal=repl_prompt,
                     resume_reason=resume_reason,
-                    has_media_or_attachments=bool(attachments or perceive_repl),
+                    has_media_or_attachments=bool(has_new_repl_atts or perceive_repl),
                     has_spatial_annotations=turn_has_spatial_annotations,
                     selected_count=len(eff_sel_repl),
                     canvas_node_count=len(existing_nodes),
                 )
-                skip_perception_fast_path = not attachments and (
-                    pre_repl_effort == "none"
-                    or (
-                        (thinking_effort or "auto").strip().lower() == "auto"
-                        and _is_pure_structural_turn(
-                            repl_prompt, has_spatial_annotations=turn_has_spatial_annotations
+                skip_perception_fast_path = is_explicit_none_effort or (
+                    not has_new_repl_atts
+                    and not turn_has_spatial_annotations
+                    and (
+                        pre_repl_effort == "none"
+                        or (
+                            clean_effort_pref == "auto"
+                            and _is_pure_structural_turn(
+                                repl_prompt, has_spatial_annotations=turn_has_spatial_annotations
+                            )
                         )
                     )
                 )
@@ -1720,12 +1864,18 @@ async def run_canvas_agent_session(
                 steer_prompt_joined = "\n".join(
                     str(s.get("content") or "") for s in queued_steers_now
                 )
+                low_steer_prompt = steer_prompt_joined.strip().lower()
+                is_steer_review_intent = any(
+                    kw in low_steer_prompt for kw in _STEER_REVIEW_KEYWORDS
+                )
                 turn_has_spatial_annotations = bool(steer_anns_now)
                 has_steer_atts = any(bool(s.get("attachments")) for s in queued_steers_now)
+                turn_new_attachments_present = has_steer_atts
                 steer_ref_nodes: list[CanvasNode] = []
                 if (
                     steer_focus_ids
                     or turn_has_spatial_annotations
+                    or is_steer_review_intent
                     or "@" in steer_prompt_joined
                     or "[" in steer_prompt_joined
                 ):
@@ -1733,10 +1883,21 @@ async def run_canvas_agent_session(
                         all_nodes=existing_nodes,
                         selected_node_ids=steer_focus_ids,
                         prompt_text=steer_prompt_joined,
+                        spatial_annotations=steer_anns_now,
+                        deps=deps,
                     )
+                    if is_steer_review_intent and not cand_refs:
+                        cand_refs = select_referenced_media_nodes(
+                            all_nodes=existing_nodes,
+                            selected_node_ids=steer_focus_ids,
+                            prompt_text=f"{steer_prompt_joined}\n/review",
+                            spatial_annotations=steer_anns_now,
+                            deps=deps,
+                        )
                     if (
                         steer_focus_ids
                         or turn_has_spatial_annotations
+                        or is_steer_review_intent
                         or any(
                             bool(
                                 n.title
@@ -1766,12 +1927,17 @@ async def run_canvas_agent_session(
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     canvas_node_count=len(existing_nodes),
                 )
-                skip_perception_fast_path = not has_steer_atts and (
-                    pre_steer_effort == "none"
-                    or (
-                        (thinking_effort or "auto").strip().lower() == "auto"
-                        and _is_pure_structural_turn(
-                            active_turn_goal, has_spatial_annotations=turn_has_spatial_annotations
+                skip_perception_fast_path = is_explicit_none_effort or (
+                    not has_steer_atts
+                    and not turn_has_spatial_annotations
+                    and (
+                        pre_steer_effort == "none"
+                        or (
+                            clean_effort_pref == "auto"
+                            and _is_pure_structural_turn(
+                                active_turn_goal,
+                                has_spatial_annotations=turn_has_spatial_annotations,
+                            )
                         )
                     )
                 )
@@ -1909,12 +2075,18 @@ async def run_canvas_agent_session(
                 all_nodes=existing_nodes,
                 selected_node_ids=eff_sel_init,
                 prompt_text=active_turn_goal,
+                deps=deps,
             )
             perceive_init = list(ref_nodes)
             for tn in [*att_transient_nodes, *steer_trans_init]:
                 if all(r.id != tn.id for r in perceive_init):
                     perceive_init.append(tn)
-            has_any_atts = bool(attachments or steer_trans_init)
+            has_any_atts = bool(
+                cfg_turn_atts
+                or steer_trans_init
+                or any(bool(s.get("attachments")) for s in queued_steers_now)
+            )
+            turn_new_attachments_present = has_any_atts
             pre_init_effort = _call_resolve_effort(
                 thinking_effort,
                 goal=active_turn_goal,
@@ -1924,12 +2096,17 @@ async def run_canvas_agent_session(
                 selected_count=len(eff_sel_init),
                 canvas_node_count=len(existing_nodes),
             )
-            skip_perception_fast_path = not has_any_atts and (
-                pre_init_effort == "none"
-                or (
-                    (thinking_effort or "auto").strip().lower() == "auto"
-                    and _is_pure_structural_turn(
-                        active_turn_goal, has_spatial_annotations=turn_has_spatial_annotations
+            skip_perception_fast_path = is_explicit_none_effort or (
+                not has_any_atts
+                and not turn_has_spatial_annotations
+                and (
+                    pre_init_effort == "none"
+                    or (
+                        clean_effort_pref == "auto"
+                        and _is_pure_structural_turn(
+                            active_turn_goal,
+                            has_spatial_annotations=turn_has_spatial_annotations,
+                        )
                     )
                 )
             )
@@ -1995,14 +2172,16 @@ async def run_canvas_agent_session(
                 [entry_text, *init_perc_imgs] if init_perc_imgs else entry_text
             )
 
-        if skip_perception_fast_path and (thinking_effort or "auto").strip().lower() == "auto":
+        if is_explicit_none_effort:
+            resolved_effort = "none"
+        elif skip_perception_fast_path and clean_effort_pref == "auto":
             resolved_effort = "none"
         else:
             resolved_effort = _call_resolve_effort(
                 thinking_effort,
                 goal=active_turn_goal,
                 resume_reason=resume_reason,
-                has_media_or_attachments=bool(attachments or has_media_context),
+                has_media_or_attachments=bool(turn_new_attachments_present or has_media_context),
                 has_spatial_annotations=turn_has_spatial_annotations,
                 selected_count=len(deps.selected_node_ids),
                 canvas_node_count=len(existing_nodes),

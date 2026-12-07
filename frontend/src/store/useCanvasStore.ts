@@ -9,6 +9,7 @@ import {
 import { temporal } from 'zundo';
 import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
+import { resolveDefaultModelForTier, tryNormalizeNodeModel } from '@/config/models';
 import {
   batchCanvasesApi,
   createCanvasApi,
@@ -183,7 +184,7 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
       title: r.title || MODALITY_LABELS[r.node_type],
       executionMode: r.execution_mode,
       prompt: String(cfg.prompt ?? ''),
-      model: cfg.model as string | undefined,
+      model: tryNormalizeNodeModel(r.node_type, cfg.model),
       params: (cfg.params as Record<string, unknown> | undefined) ?? {},
       pinColor: mergedPins[0] ?? null,
       pinColors: mergedPins,
@@ -368,7 +369,7 @@ interface CanvasStoreState {
 
   onNodesChange: (changes: NodeChange<LumenNode>[]) => void;
   onEdgesChange: (changes: EdgeChange<LumenEdge>[]) => void;
-  onConnect: (connection: Connection) => void;
+  onConnect: (connection: Connection, edgeMeta?: Record<string, unknown>) => void;
   persistNodePosition: (nodeId: string, x: number, y: number) => void;
   persistNodeSize: (
     nodeId: string,
@@ -382,13 +383,18 @@ interface CanvasStoreState {
     position?: { x: number; y: number },
     initialPatch?: Partial<MediaNodeData>,
   ) => string;
-  branchDownstreamNode: (sourceNodeId: string, modality: NodeModality) => string;
+  branchDownstreamNode: (
+    sourceNodeId: string,
+    modality: NodeModality,
+    edgeMeta?: Record<string, unknown>,
+  ) => string;
   branchUpstreamNode: (targetNodeId: string, modality: NodeModality) => string;
   fanInDownstreamNode: (sourceNodeIds: string[], modality: NodeModality) => string;
   updateGroupData: (nodeId: string, patch: Partial<GroupNodeData>) => void;
   duplicateNode: (nodeId: string) => string | null;
   splitVersionToNewNode: (nodeId: string, versionItem: NodeVersionItem) => string | null;
   switchNodeActiveVersion: (nodeId: string, versionNumber: number) => void;
+  hasPendingNodeMutation: (nodeId: string) => boolean;
   updateNodeData: (
     nodeId: string,
     patch: Partial<MediaNodeData>,
@@ -487,6 +493,10 @@ function enqueueNodeMutation(nodeId: string, task: () => Promise<unknown>): Prom
   });
   nodePatchQueue.set(nodeId, tracked);
   return tracked;
+}
+
+export function hasPendingNodeMutation(nodeId: string): boolean {
+  return nodePatchQueue.has(nodeId);
 }
 
 export async function flushPendingNodeMutations(nodeIds?: string[]): Promise<void> {
@@ -1949,7 +1959,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         }
       },
 
-      onConnect: (connection) => {
+      onConnect: (connection, edgeMeta) => {
         if (!get().canEditActiveCanvas) return;
         if (!connection.source || !connection.target || connection.source === connection.target) {
           return;
@@ -1967,6 +1977,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
           return;
         }
         const edgeId = makeId('edg');
+        const cleanMeta =
+          edgeMeta && typeof edgeMeta === 'object' ? { ...edgeMeta } : undefined;
         set((state) => {
           state.edges = addEdge(
             {
@@ -1974,6 +1986,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
               id: edgeId,
               type: 'scissorEdge',
               animated: false,
+              data: (cleanMeta ?? {}) as LumenEdgeData,
             },
             state.edges,
           );
@@ -1986,6 +1999,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             target_node_id: connection.target,
             source_handle: connection.sourceHandle ?? null,
             target_handle: connection.targetHandle ?? null,
+            ...(cleanMeta && Object.keys(cleanMeta).length > 0 ? { edge_meta: cleanMeta } : {}),
           }).catch(() => {});
         }
       },
@@ -2036,12 +2050,18 @@ export const useCanvasStore = create<CanvasStoreState>()(
         let pos = position ?? { x: 260, y: 180 };
         const pinColors =
           initialPatch?.pinColors ?? (initialPatch?.pinColor ? [initialPatch.pinColor] : []);
+        const defaultTierModel =
+          initialPatch?.model ??
+          resolveDefaultModelForTier(
+            modality,
+            usePreferencesStore.getState().mediaQualityTier,
+          );
         const nodeData: MediaNodeData = {
           modality,
           title,
           executionMode: initialPatch?.executionMode ?? 'agent',
           prompt: initialPatch?.prompt ?? '',
-          model: initialPatch?.model,
+          model: defaultTierModel,
           params: initialPatch?.params ?? {},
           pinColor: pinColors[0] ?? initialPatch?.pinColor ?? null,
           pinColors,
@@ -2095,7 +2115,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         return nodeId;
       },
 
-      branchDownstreamNode: (sourceNodeId, modality) => {
+      branchDownstreamNode: (sourceNodeId, modality, edgeMeta) => {
         if (!get().canEditActiveCanvas) return '';
         const curNodes = get().nodes;
         const src = curNodes.find((n) => n.id === sourceNodeId);
@@ -2128,12 +2148,15 @@ export const useCanvasStore = create<CanvasStoreState>()(
           }
         }
         const newNodeId = get().addNode(modality, pos, initialPatch);
-        get().onConnect({
-          source: sourceNodeId,
-          target: newNodeId,
-          sourceHandle: null,
-          targetHandle: null,
-        });
+        get().onConnect(
+          {
+            source: sourceNodeId,
+            target: newNodeId,
+            sourceHandle: null,
+            targetHandle: null,
+          },
+          edgeMeta,
+        );
         return newNodeId;
       },
 
@@ -2270,9 +2293,12 @@ export const useCanvasStore = create<CanvasStoreState>()(
           const picked = versions.find((v) => v.version === versionNumber);
           if (!picked) return;
           const pickedRec = picked as unknown as Record<string, unknown>;
-          target.data.prompt = picked.prompt || target.data.prompt;
-          target.data.output = {
-            ...target.data.output,
+          const nextPrompt = picked.prompt || target.data.prompt;
+          target.data.prompt = nextPrompt;
+          const prevOutRec = (target.data.output ?? {}) as Record<string, unknown>;
+          const nextOutput: Record<string, unknown> = {
+            ...prevOutRec,
+            prompt: nextPrompt,
             text: picked.text,
             url: picked.url,
             thumbnail_url: picked.thumbnail_url,
@@ -2285,9 +2311,13 @@ export const useCanvasStore = create<CanvasStoreState>()(
             last_frame_url: pickedRec.last_frame_url as string | undefined,
             duration: pickedRec.duration as number | undefined,
             transcript: pickedRec.transcript as string | undefined,
+            ...('object_key' in prevOutRec || 'object_key' in pickedRec
+              ? { object_key: (pickedRec.object_key as string | null | undefined) ?? null }
+              : {}),
             active_version: versionNumber,
             versions,
-          } as MediaNodeData['output'];
+          };
+          target.data.output = nextOutput as MediaNodeData['output'];
           didUpdate = true;
         });
         const committed = didUpdate ? get().nodes.find((n) => n.id === nodeId) : undefined;
@@ -2320,6 +2350,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
           );
         }
       },
+
+      hasPendingNodeMutation: (nodeId) => nodePatchQueue.has(nodeId),
 
       updateNodeData: (nodeId, patch, persist = true) => {
         if (persist && !get().canEditActiveCanvas) {
@@ -2522,6 +2554,10 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   const isLocallyEditing =
                     useRuntimeStore.getState().localEditingNodeId === id ||
                     nodePatchQueue.has(id);
+                  const effModality: NodeModality =
+                    typeof rn.node_type === 'string'
+                      ? (rn.node_type as NodeModality)
+                      : prev.data.modality;
                   const nextData: MediaNodeData = {
                     ...prev.data,
                     ...(typeof rn.node_type === 'string'
@@ -2534,7 +2570,9 @@ export const useCanvasStore = create<CanvasStoreState>()(
                     ...('prompt' in cfg && !isLocallyEditing
                       ? { prompt: String(cfg.prompt ?? '') }
                       : {}),
-                    ...('model' in cfg ? { model: cfg.model as string | undefined } : {}),
+                    ...('model' in cfg
+                      ? { model: tryNormalizeNodeModel(effModality, cfg.model) }
+                      : {}),
                     ...('params' in cfg && cfg.params && typeof cfg.params === 'object'
                       ? { params: cfg.params as Record<string, unknown> }
                       : {}),
@@ -2631,10 +2669,11 @@ export const useCanvasStore = create<CanvasStoreState>()(
               if (!re || re.id == null) continue;
               const eid = String(re.id);
               const existingEdgeIdx = edgeById.get(eid);
-              const hasIncomingMeta =
-                'edge_meta' in re && re.edge_meta !== null && typeof re.edge_meta === 'object';
+              const hasIncomingMeta = 'edge_meta' in re && re.edge_meta !== undefined;
               const incomingMeta = hasIncomingMeta
-                ? { ...(re.edge_meta as Record<string, unknown>) }
+                ? re.edge_meta && typeof re.edge_meta === 'object'
+                  ? { ...(re.edge_meta as Record<string, unknown>) }
+                  : {}
                 : undefined;
               if (existingEdgeIdx === undefined) {
                 structuralChange = true;
@@ -2646,7 +2685,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   sourceHandle: (re.source_handle as string | null | undefined) ?? undefined,
                   targetHandle: (re.target_handle as string | null | undefined) ?? undefined,
                   animated: false,
-                  data: (incomingMeta ?? {}) as LumenEdgeData,
+                  data: { ...(incomingMeta ?? {}) } as LumenEdgeData,
                 });
                 edgeById.set(eid, state.edges.length - 1);
               } else {
@@ -2659,12 +2698,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   prevEdge.targetHandle =
                     (re.target_handle as string | null | undefined) ?? undefined;
                 }
-                if (incomingMeta !== undefined) {
-                  prevEdge.data = (
-                    Object.keys(incomingMeta).length === 0
-                      ? {}
-                      : { ...(prevEdge.data ?? {}), ...incomingMeta }
-                  ) as LumenEdgeData;
+                if (re.edge_meta !== undefined) {
+                  prevEdge.data = { ...(incomingMeta ?? {}) } as LumenEdgeData;
                 }
               }
             }
@@ -3112,70 +3147,305 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       applyWorkflowTemplate: (template, centerPos) => {
         if (!get().canEditActiveCanvas) return;
+        const graphDataRec = (template.graph_data ?? {}) as Record<string, unknown>;
         const specs = template.graph_data?.nodes ?? [];
+        const extraGroups = Array.isArray(graphDataRec.groups)
+          ? (graphDataRec.groups as Record<string, unknown>[])
+          : [];
         const edgeSpecs = template.graph_data?.edges ?? [];
-        if (specs.length === 0) return;
+        if (specs.length === 0 && extraGroups.length === 0) return;
+
+        // Normalize negative (minDx, minDy) across all template groups & nodes
+        let minDx = 0;
+        let minDy = 0;
+        for (const item of [...(specs as unknown as Record<string, unknown>[]), ...extraGroups]) {
+          const rawDx = Number(item.dx ?? item.position_x ?? 0);
+          const rawDy = Number(item.dy ?? item.position_y ?? 0);
+          if (Number.isFinite(rawDx) && rawDx < minDx) minDx = rawDx;
+          if (Number.isFinite(rawDy) && rawDy < minDy) minDy = rawDy;
+        }
+
+        const EPHEMERAL_PARAM_KEYS = [
+          'first_frame_url',
+          'last_frame_url',
+          'mask_url',
+          'mask_bbox_pct',
+        ] as const;
 
         const keyToId: Record<string, string> = {};
         const createdIds: string[] = [];
+        const embeddedGroupSpecs: {
+          rawKey: string;
+          title: string;
+          color: string;
+          dx: number;
+          dy: number;
+          width: number;
+          height: number;
+          rawMemberIds: string[];
+        }[] = [];
+
+        for (const grpItem of extraGroups) {
+          const gCfg =
+            grpItem.config && typeof grpItem.config === 'object'
+              ? (grpItem.config as Record<string, unknown>)
+              : {};
+          const rawMembers = Array.isArray(grpItem.member_node_ids)
+            ? grpItem.member_node_ids.map(String)
+            : Array.isArray(gCfg.member_node_ids)
+              ? gCfg.member_node_ids.map(String)
+              : [];
+          embeddedGroupSpecs.push({
+            rawKey: String(grpItem.key ?? grpItem.id ?? ''),
+            title: String(grpItem.title || '新建组'),
+            color: String(grpItem.group_color ?? gCfg.group_color ?? 'slate'),
+            dx: (Number(grpItem.dx ?? grpItem.position_x ?? 0) || 0) - minDx,
+            dy: (Number(grpItem.dy ?? grpItem.position_y ?? 0) || 0) - minDy,
+            width: Math.max(360, Number(grpItem.width ?? 560) || 560),
+            height: Math.max(290, Number(grpItem.height ?? 340) || 340),
+            rawMemberIds: rawMembers,
+          });
+        }
 
         for (const sp of specs) {
-          const pos = { x: centerPos.x + (sp.dx ?? 0), y: centerPos.y + (sp.dy ?? 0) };
-          const hasSeedOutput = Boolean(sp.text || sp.url);
+          const spRec = sp as unknown as Record<string, unknown>;
+          const spCfg =
+            spRec.config && typeof spRec.config === 'object'
+              ? (spRec.config as Record<string, unknown>)
+              : {};
+          const isEmbeddedGroup = Boolean(spRec.is_group || spCfg.is_group);
+          const normDx = (Number(sp.dx ?? spRec.position_x ?? 0) || 0) - minDx;
+          const normDy = (Number(sp.dy ?? spRec.position_y ?? 0) || 0) - minDy;
+          const specKey = String(sp.key ?? spRec.id ?? '');
+
+          if (isEmbeddedGroup) {
+            const rawMembers = Array.isArray(spRec.member_node_ids)
+              ? spRec.member_node_ids.map(String)
+              : Array.isArray(spCfg.member_node_ids)
+                ? spCfg.member_node_ids.map(String)
+                : [];
+            embeddedGroupSpecs.push({
+              rawKey: specKey,
+              title: sp.title || '新建组',
+              color: String(spRec.group_color ?? spCfg.group_color ?? 'slate'),
+              dx: normDx,
+              dy: normDy,
+              width: Math.max(360, Number(spRec.width ?? 560) || 560),
+              height: Math.max(290, Number(spRec.height ?? 340) || 340),
+              rawMemberIds: rawMembers,
+            });
+            continue;
+          }
+
+          const pos = { x: centerPos.x + normDx, y: centerPos.y + normDy };
+          const clonedParams: Record<string, unknown> = {
+            ...(spCfg.params && typeof spCfg.params === 'object'
+              ? (spCfg.params as Record<string, unknown>)
+              : {}),
+            ...(sp.params ?? {}),
+          };
+          for (const ek of EPHEMERAL_PARAM_KEYS) {
+            delete clonedParams[ek];
+          }
+
+          // Strip media output URLs on non-text template nodes; preserve text output on text nodes
+          const rawOut =
+            spRec.output && typeof spRec.output === 'object'
+              ? (spRec.output as Record<string, unknown>)
+              : undefined;
+          const seedText =
+            sp.node_type === 'text'
+              ? typeof sp.text === 'string' && sp.text.trim()
+                ? sp.text
+                : typeof rawOut?.text === 'string' && rawOut.text.trim()
+                  ? rawOut.text
+                  : undefined
+              : undefined;
+          const hasSeedOutput = Boolean(seedText);
+          const resolvedPrompt =
+            sp.prompt !== undefined
+              ? sp.prompt
+              : typeof spCfg.prompt === 'string'
+                ? spCfg.prompt
+                : '';
+          const resolvedModel =
+            sp.model ?? (typeof spCfg.model === 'string' ? spCfg.model : undefined);
+          const resolvedCardColor =
+            sp.card_color ??
+            (typeof spCfg.card_color === 'string'
+              ? (spCfg.card_color as TextCardColor)
+              : 'default');
+
           const nid = get().addNode(sp.node_type, pos, {
             title: sp.title,
             executionMode: 'manual',
-            prompt: sp.prompt ?? '',
-            ...(sp.model ? { model: sp.model } : {}),
-            cardColor: sp.card_color ?? 'default',
-            params: sp.params ?? {},
+            prompt: resolvedPrompt,
+            ...(resolvedModel ? { model: resolvedModel } : {}),
+            cardColor: resolvedCardColor,
+            params: clonedParams,
             ...(hasSeedOutput
               ? {
                   output: {
-                    text: sp.text,
-                    url: sp.url,
-                    thumbnail_url: sp.url,
+                    prompt: resolvedPrompt || sp.title,
+                    text: seedText,
                     active_version: 1,
                     versions: [
                       {
                         version: 1,
-                        prompt: sp.prompt ?? sp.title,
+                        prompt: resolvedPrompt || sp.title,
                         created_at: new Date().toISOString(),
-                        text: sp.text,
-                        url: sp.url,
-                        thumbnail_url: sp.url,
+                        text: seedText,
                       },
                     ],
-                  },
+                  } as MediaNodeData['output'],
                 }
               : {}),
           });
-          if (hasSeedOutput) {
+          if (hasSeedOutput && nid) {
             useRuntimeStore.getState().setNodeRuntime(nid, { status: 'done', progress: 100 });
           }
-          keyToId[sp.key] = nid;
-          createdIds.push(nid);
+          if (specKey && nid) {
+            keyToId[specKey] = nid;
+          }
+          if (typeof spRec.id === 'string' && spRec.id && nid) {
+            keyToId[spRec.id] = nid;
+          }
+          if (nid) {
+            createdIds.push(nid);
+          }
         }
+
+        const canvasId = get().activeCanvasId;
 
         for (const es of edgeSpecs) {
           const sId = keyToId[es.source];
           const tId = keyToId[es.target];
-          if (sId && tId) {
-            get().onConnect({
-              source: sId,
-              target: tId,
-              sourceHandle: null,
-              targetHandle: null,
+          if (sId && tId && sId !== tId) {
+            const newEdgeId = makeId('edg');
+            const edgeMeta =
+              es.edge_meta && typeof es.edge_meta === 'object' ? { ...es.edge_meta } : {};
+            set((state) => {
+              state.edges.push({
+                id: newEdgeId,
+                type: 'scissorEdge',
+                source: sId,
+                target: tId,
+                sourceHandle: es.source_handle ?? undefined,
+                targetHandle: es.target_handle ?? undefined,
+                animated: false,
+                data: { ...edgeMeta } as LumenEdgeData,
+              });
             });
+            if (canvasId) {
+              createCanvasEdgeApi(canvasId, {
+                id: newEdgeId,
+                source_node_id: sId,
+                target_node_id: tId,
+                source_handle: es.source_handle ?? null,
+                target_handle: es.target_handle ?? null,
+                edge_meta: edgeMeta,
+              }).catch(() => {});
+            }
           }
         }
 
-        // 模板中的节点和连线作为一个节点组加入当前画布（连带保留模板分组标题与背景色）
-        get().groupSelectedNodes(createdIds, {
-          title: template.graph_data?.group_title || template.name || '新建组',
-          color: template.graph_data?.group_color || 'slate',
-          allowSingle: true,
-        });
+        if (embeddedGroupSpecs.length > 0) {
+          for (const gs of embeddedGroupSpecs) {
+            const groupId = makeId('nod_grp');
+            const groupTitle = resolveUniqueDefaultTitle(get().nodes, gs.title);
+            const mappedMembers = gs.rawMemberIds
+              .map((m) => keyToId[m])
+              .filter((x): x is string => Boolean(x));
+            const gx = centerPos.x + gs.dx;
+            const gy = centerPos.y + gs.dy;
+            set((state) => {
+              state.nodes.unshift({
+                id: groupId,
+                type: 'groupNode',
+                position: { x: gx, y: gy },
+                style: { width: gs.width, height: gs.height, zIndex: -1 },
+                data: {
+                  title: groupTitle,
+                  color: gs.color,
+                  memberNodeIds: mappedMembers,
+                },
+              });
+            });
+            if (gs.rawKey) {
+              keyToId[gs.rawKey] = groupId;
+            }
+            if (canvasId) {
+              createCanvasNodeApi(canvasId, {
+                id: groupId,
+                node_type: 'text',
+                title: groupTitle,
+                position_x: gx,
+                position_y: gy,
+                width: gs.width,
+                height: gs.height,
+                config: {
+                  is_group: true,
+                  group_color: gs.color,
+                  member_node_ids: mappedMembers,
+                },
+              }).catch(() => {});
+            }
+          }
+        } else if (createdIds.length > 0 && graphDataRec.wrap_group !== false) {
+          // 模板中的节点和连线作为一个节点组加入当前画布（连带保留模板分组标题与背景色）
+          get().groupSelectedNodes(createdIds, {
+            title: template.graph_data?.group_title || template.name || '新建组',
+            color: template.graph_data?.group_color || 'slate',
+            allowSingle: true,
+          });
+        }
+
+        const tplCards = template.graph_data?.character_cards;
+        if (Array.isArray(tplCards) && tplCards.length > 0) {
+          const curCanvasCards = get().canvasCharacterCards;
+          const existingNames = new Set(
+            curCanvasCards
+              .map((c) => (c?.name || '').trim().toLowerCase())
+              .filter(Boolean),
+          );
+          const missingCards: CharacterCardItem[] = [];
+          for (const rawCard of tplCards) {
+            const nm = (rawCard?.name || '').trim();
+            if (!nm) continue;
+            const lower = nm.toLowerCase();
+            if (existingNames.has(lower)) continue;
+            existingNames.add(lower);
+            missingCards.push({
+              ...rawCard,
+              id: rawCard.id || makeId('chr'),
+              name: nm,
+              description: rawCard.description ?? '',
+              reference_image_urls: Array.isArray(rawCard.reference_image_urls)
+                ? [...rawCard.reference_image_urls]
+                : [],
+              source_node_ids: Array.isArray(rawCard.source_node_ids)
+                ? rawCard.source_node_ids
+                    .map((sid) => keyToId[sid])
+                    .filter((x): x is string => Boolean(x))
+                : [],
+            });
+          }
+          if (missingCards.length > 0) {
+            const mergedCards = [...curCanvasCards, ...missingCards];
+            runWithoutTemporalHistory(() => {
+              set((state) => {
+                state.canvasCharacterCards = mergedCards;
+              });
+            });
+            if (canvasId) {
+              updateCanvasApi(canvasId, {
+                settings: {
+                  character_cards: mergedCards,
+                } as unknown as Partial<CanvasSettingsData>,
+              }).catch(() => {});
+            }
+          }
+        }
       },
 
       copyNodes: (nodeIds) => {

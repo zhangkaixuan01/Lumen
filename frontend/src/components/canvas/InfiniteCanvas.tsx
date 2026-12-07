@@ -70,12 +70,11 @@ import { layoutGraphWithElk } from '@/lib/elkLayout';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { CanvasCommentItem, LumenNode, NodeModality } from '@/types/canvas';
+import type { CanvasCommentItem, LumenNode } from '@/types/canvas';
 
 const AssetLibraryDrawer = lazy(() =>
   import('@/components/overlays').then((m) => ({
@@ -755,19 +754,6 @@ function CanvasInner() {
     [setCenter],
   );
 
-  const handleEmptyQuickCreate = useCallback(
-    (modality: NodeModality) => {
-      if (!useCanvasStore.getState().canEditActiveCanvas) return;
-      const curNodes = useCanvasStore.getState().nodes;
-      const pos = findNonOverlappingPosition(getViewportCenter(), curNodes, 0);
-      const nid = addNode(modality, pos);
-      if (nid) {
-        focusNodeSmooth(nid);
-      }
-    },
-    [addNode, focusNodeSmooth, getViewportCenter],
-  );
-
   // Ensure every newly entered / switched canvas starts at a comfortable, non-exaggerated zoom
   useEffect(() => {
     if (!activeCanvasId) return;
@@ -1413,96 +1399,30 @@ function CanvasInner() {
         </div>
       )}
 
-      {/* Empty Canvas Quick-Start Card & BYOK Prompt */}
-      {isCanvasEmpty && canvasToolMode === 'select' && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center px-6 pb-12 select-none">
-          {!canEditActiveCanvas ? (
-            <div className="pointer-events-auto rounded-[10px] border border-line bg-panel/90 px-4 py-2.5 text-[12px] text-fg-faint shadow-lm-sm backdrop-blur-sm">
-              当前画布暂无节点（只读浏览模式）
-            </div>
-          ) : (
-            <div className="pointer-events-auto flex max-w-[520px] flex-col items-center gap-3 rounded-[12px] border border-line bg-panel/90 px-5 py-4 text-center shadow-lm-md backdrop-blur-sm">
-              {providerStatus.loaded && !providerStatus.deepseekEnabled && (
-                <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-1.5 text-[12px] font-medium text-warn">
-                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                  <span>尚未配置 DeepSeek API Key</span>
-                  <button
-                    type="button"
-                    onClick={() => openSettingsModal(true, 'providers')}
-                    className="font-semibold underline underline-offset-2 hover:opacity-85 cursor-pointer"
-                  >
-                    配置 API Key →
-                  </button>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-center gap-2">
+      {/* Empty Canvas Read-Only / Missing BYOK Notice (No redundant center tutorial box) */}
+      {isCanvasEmpty &&
+        canvasToolMode === 'select' &&
+        (!canEditActiveCanvas || (providerStatus.loaded && !providerStatus.deepseekEnabled)) && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center px-6 pb-12 select-none">
+            {!canEditActiveCanvas ? (
+              <div className="pointer-events-auto rounded-[10px] border border-line bg-panel/90 px-4 py-2.5 text-[12px] text-fg-faint shadow-lm-sm backdrop-blur-sm">
+                当前画布暂无节点（只读浏览模式）
+              </div>
+            ) : (
+              <div className="pointer-events-auto inline-flex flex-wrap items-center justify-center gap-2 rounded-[10px] border border-warn/30 bg-panel/90 px-3.5 py-2 text-[12px] font-medium text-warn shadow-lm-sm backdrop-blur-sm">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>尚未配置 DeepSeek API Key</span>
                 <button
                   type="button"
-                  onClick={() => handleEmptyQuickCreate('text')}
-                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
+                  onClick={() => openSettingsModal(true, 'providers')}
+                  className="font-semibold underline underline-offset-2 hover:opacity-85 cursor-pointer"
                 >
-                  <span
-                    style={{ backgroundColor: 'var(--lm-mod-text)' }}
-                    className="h-1.5 w-1.5 rounded-full"
-                  />
-                  <Type className="h-3.5 w-3.5 text-fg-muted" />
-                  <span>{t.canvas.nodeText}</span>
-                  <Kbd>T</Kbd>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleEmptyQuickCreate('image')}
-                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
-                >
-                  <span
-                    style={{ backgroundColor: 'var(--lm-mod-image)' }}
-                    className="h-1.5 w-1.5 rounded-full"
-                  />
-                  <ImageIcon className="h-3.5 w-3.5 text-fg-muted" />
-                  <span>{t.canvas.nodeImage}</span>
-                  <Kbd>I</Kbd>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleEmptyQuickCreate('video')}
-                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
-                >
-                  <span
-                    style={{ backgroundColor: 'var(--lm-mod-video)' }}
-                    className="h-1.5 w-1.5 rounded-full"
-                  />
-                  <Video className="h-3.5 w-3.5 text-fg-muted" />
-                  <span>{t.canvas.nodeVideo}</span>
-                  <Kbd>V</Kbd>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => triggerCanvasUpload()}
-                  className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
-                >
-                  <Upload className="h-3.5 w-3.5 text-fg-muted" />
-                  <span>导入素材</span>
-                  <Kbd>U</Kbd>
+                  配置 API Key →
                 </button>
               </div>
-
-              <div className="flex flex-wrap items-center justify-center gap-1.5 text-[12px] text-fg-faint">
-                <Kbd>/</Kbd>
-                <span>唤醒 Agent</span>
-                <span className="mx-0.5 text-fg-faint/50">·</span>
-                <Kbd>A</Kbd>
-                <span>框选批注</span>
-                <span className="mx-0.5 text-fg-faint/50">·</span>
-                <span>右键画布添加节点</span>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+            )}
+          </div>
+        )}
 
       {/* Isolated Infinite React Flow Canvas */}
       <FlowStage

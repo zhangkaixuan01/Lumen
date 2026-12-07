@@ -143,14 +143,18 @@ def estimate_generation_cost_cny(
         return round(unit * mult, 4), False
     if mod == "video":
         res_str = str(p.get("resolution") or "720p").strip().lower()
+        is_flash_vid = "flash" in mspec
         if _coerce_bool(p.get("is_draft")) or res_str == "480p":
-            return GENERATION_ESTIMATE_CNY["video:draft"], False
+            draft_base = GENERATION_ESTIMATE_CNY["video:draft"]
+            return round(draft_base * 0.6 if is_flash_vid else draft_base, 4), False
         dur = _coerce_duration_sec(p.get("duration"), default=5)
         base = GENERATION_ESTIMATE_CNY["video:10s"] if dur >= 8 else GENERATION_ESTIMATE_CNY["video:5s"]
         if res_str == "1080p":
             base *= 1.25
         if "generate_audio" in p and not _coerce_bool(p.get("generate_audio")):
             base *= 0.85
+        if is_flash_vid:
+            base *= 0.6
         return round(base, 4), False
     if mod == "audio":
         return GENERATION_ESTIMATE_CNY["audio"], False

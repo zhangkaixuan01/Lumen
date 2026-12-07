@@ -18,6 +18,7 @@ import {
   Link2,
   List,
   Lock,
+  MoreHorizontal,
   MoreVertical,
   PanelLeft,
   Pencil,
@@ -86,10 +87,12 @@ type OpenMenuTarget =
 
 interface OpenMenuState {
   key: string;
-  right: number;
+  left?: number;
+  right?: number;
   top?: number;
   bottom?: number;
   openUpward?: boolean;
+  alignLeft?: boolean;
   target: OpenMenuTarget;
 }
 
@@ -483,6 +486,12 @@ export function WorkspacePage() {
       if (renameModal.kind === 'folder') {
         await renameFolderApi(renameModal.id, cleanName);
         syncRenamedFolder(renameModal.id, cleanName);
+        setFolders((prev) =>
+          prev.map((f) => (f.id === renameModal.id ? { ...f, name: cleanName } : f)),
+        );
+        setActiveFolderDetail((prev) =>
+          prev && prev.id === renameModal.id ? { ...prev, name: cleanName } : prev,
+        );
       } else {
         await updateCanvasApi(renameModal.id, { title: cleanName });
       }
@@ -498,10 +507,17 @@ export function WorkspacePage() {
 
   const handleDeleteFolder = async (folderId: string) => {
     setOpenMenu(null);
+    const wasViewingDeleted = workspaceFolder?.id === folderId;
     try {
       await deleteFolderApi(folderId);
+      setFolders((prev) => prev.filter((f) => f.id !== folderId));
+      if (wasViewingDeleted) {
+        setActiveFolderDetail(null);
+      }
       cleanupDeletedFolder(folderId);
-      await loadWorkspaceData();
+      if (!wasViewingDeleted) {
+        await loadWorkspaceData();
+      }
       showToast(t.workspace.toastFolderDeleted, 'info');
     } catch (err) {
       showToast(
@@ -888,8 +904,9 @@ export function WorkspacePage() {
 
   const handleToggleItemMenu = (
     key: string,
-    btnEl: HTMLButtonElement,
+    btnEl: HTMLElement,
     target: OpenMenuTarget,
+    anchorSide: 'right' | 'rail' = 'right',
   ) => {
     setFilterMenuOpen(false);
     setSortMenuOpen(false);
@@ -899,18 +916,35 @@ export function WorkspacePage() {
     }
     const rect = btnEl.getBoundingClientRect();
     const vh = window.innerHeight;
+    const vw = window.innerWidth;
     const estHeight = target.kind === 'folder' ? 160 : 320;
     const spaceBelow = vh - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
     const openUpward = spaceBelow < estHeight && spaceAbove > spaceBelow;
     const clampedTop = Math.max(
       12,
-      Math.min(Math.round(rect.bottom + 6), Math.max(12, vh - estHeight - 12)),
+      Math.min(Math.round(rect.bottom + 4), Math.max(12, vh - estHeight - 12)),
     );
-    const clampedBottom = Math.max(12, Math.round(vh - rect.top + 6));
+    const clampedBottom = Math.max(12, Math.round(vh - rect.top + 4));
+    if (anchorSide === 'rail') {
+      const clampedLeft = Math.min(
+        Math.max(12, vw - 192),
+        Math.max(12, Math.round(rect.left)),
+      );
+      setOpenMenu({
+        key,
+        left: clampedLeft,
+        top: openUpward ? undefined : clampedTop,
+        bottom: openUpward ? clampedBottom : undefined,
+        openUpward,
+        alignLeft: true,
+        target,
+      });
+      return;
+    }
     const clampedRight = Math.min(
-      Math.max(12, window.innerWidth - 204),
-      Math.max(12, Math.round(window.innerWidth - rect.right)),
+      Math.max(12, vw - 204),
+      Math.max(12, Math.round(vw - rect.right)),
     );
     setOpenMenu({
       key,
@@ -918,6 +952,37 @@ export function WorkspacePage() {
       top: openUpward ? undefined : clampedTop,
       bottom: openUpward ? clampedBottom : undefined,
       openUpward,
+      target,
+    });
+  };
+
+  const handleOpenItemContextMenuAtPoint = (
+    key: string,
+    clientX: number,
+    clientY: number,
+    target: OpenMenuTarget,
+  ) => {
+    setFilterMenuOpen(false);
+    setSortMenuOpen(false);
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const estHeight = target.kind === 'folder' ? 160 : 320;
+    const spaceBelow = vh - clientY - 12;
+    const spaceAbove = clientY - 12;
+    const openUpward = spaceBelow < estHeight && spaceAbove > spaceBelow;
+    const clampedLeft = Math.min(Math.max(12, vw - 192), Math.max(12, Math.round(clientX)));
+    const clampedTop = Math.max(
+      12,
+      Math.min(Math.round(clientY + 2), Math.max(12, vh - estHeight - 12)),
+    );
+    const clampedBottom = Math.max(12, Math.round(vh - clientY + 2));
+    setOpenMenu({
+      key,
+      left: clampedLeft,
+      top: openUpward ? undefined : clampedTop,
+      bottom: openUpward ? clampedBottom : undefined,
+      openUpward,
+      alignLeft: true,
       target,
     });
   };
@@ -1178,17 +1243,43 @@ export function WorkspacePage() {
           {folders.map((fld) => {
             const isCurrent = workspaceFolder?.id === fld.id;
             const fldReadOnly = fld.can_edit === false;
+            const fldOwned = isItemOwned(fld);
+            const railMenuKey = `rail_folder:${fld.id}`;
+            const isRailMenuOpen = openMenu?.key === railMenuKey;
             const isRailDrop =
               dragOverTarget?.kind === 'rail_folder' && dragOverTarget.id === fld.id;
 
             return (
-              <button
+              <div
                 key={fld.id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => {
                   setActiveFolderDetail(fld);
                   setWorkspaceFolder({ id: fld.id, name: fld.name });
                   setMobileRailOpen(false);
+                }}
+                onDoubleClick={(e) => {
+                  if (!fldReadOnly && fldOwned) {
+                    e.stopPropagation();
+                    handleOpenRenameModal('folder', fld.id, fld.name);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleOpenItemContextMenuAtPoint(railMenuKey, e.clientX, e.clientY, {
+                    kind: 'folder',
+                    folder: fld,
+                  });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setActiveFolderDetail(fld);
+                    setWorkspaceFolder({ id: fld.id, name: fld.name });
+                    setMobileRailOpen(false);
+                  }
                 }}
                 onDragOver={(e) => {
                   if (!draggedCanvasId || fldReadOnly || isCurrent) return;
@@ -1210,10 +1301,10 @@ export function WorkspacePage() {
                   e.preventDefault();
                   void handleDropCanvasOnFolder(fld.id);
                 }}
-                className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[8px] border px-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                className={`group flex h-8 w-full items-center justify-between gap-1.5 rounded-[8px] border pr-1.5 pl-2.5 text-left text-[13px] transition-colors select-none cursor-pointer ${
                   isRailDrop
                     ? 'border-accent bg-accent-soft/30 font-medium text-accent'
-                    : isCurrent
+                    : isCurrent || isRailMenuOpen
                       ? 'border-transparent bg-control font-medium text-fg'
                       : 'border-transparent text-fg-muted hover:bg-hover hover:text-fg'
                 }`}
@@ -1226,13 +1317,52 @@ export function WorkspacePage() {
                   )}
                   <span className="truncate">{fld.name}</span>
                 </span>
-                <span className="flex shrink-0 items-center gap-1">
-                  {fldReadOnly && <Lock className="h-3 w-3 text-fg-faint" />}
-                  <span className="text-[11px] text-fg-faint tabular-nums">
-                    {fld.canvas_count}
+                <span className="relative flex h-6 min-w-[24px] shrink-0 items-center justify-end">
+                  <span
+                    className={`flex items-center gap-1 pr-1 transition-opacity ${
+                      isRailMenuOpen
+                        ? 'pointer-events-none opacity-0'
+                        : 'opacity-100 group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:opacity-0'
+                    }`}
+                  >
+                    {fldReadOnly && <Lock className="h-3 w-3 text-fg-faint" />}
+                    <span className="text-[11px] text-fg-faint tabular-nums">
+                      {fld.canvas_count}
+                    </span>
                   </span>
+                  <div
+                    data-popover-root
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    className={`absolute inset-y-0 right-0 flex items-center transition-opacity ${
+                      isRailMenuOpen
+                        ? 'opacity-100'
+                        : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      title={fld.name}
+                      aria-label={`${fld.name} 操作菜单`}
+                      onClick={(e) =>
+                        handleToggleItemMenu(
+                          railMenuKey,
+                          e.currentTarget,
+                          { kind: 'folder', folder: fld },
+                          'rail',
+                        )
+                      }
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors cursor-pointer ${
+                        isRailMenuOpen
+                          ? 'bg-hover text-fg'
+                          : 'text-fg-muted hover:bg-panel/80 hover:text-fg'
+                      }`}
+                    >
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </span>
-              </button>
+              </div>
             );
           })}
         </div>
@@ -1260,12 +1390,17 @@ export function WorkspacePage() {
           data-popover-root
           style={{
             zIndex: LAYERS.CONTEXT_PORTAL,
+            left: openMenu.left,
             right: openMenu.right,
             top: openMenu.top,
             bottom: openMenu.bottom,
           }}
           className={`${
-            openMenu.openUpward ? 'lumen-anim-popover-up-right' : 'lumen-anim-popover-tr'
+            openMenu.openUpward
+              ? 'lumen-anim-popover-up-right'
+              : openMenu.alignLeft
+                ? 'lumen-anim-popover-tl'
+                : 'lumen-anim-popover-tr'
           } fixed max-h-[calc(100dvh-24px)] w-44 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 text-[13px] text-fg shadow-lm-lg select-none`}
         >
           <button
@@ -1343,12 +1478,17 @@ export function WorkspacePage() {
         data-popover-root
         style={{
           zIndex: LAYERS.CONTEXT_PORTAL,
+          left: openMenu.left,
           right: openMenu.right,
           top: openMenu.top,
           bottom: openMenu.bottom,
         }}
         className={`${
-          openMenu.openUpward ? 'lumen-anim-popover-up-right' : 'lumen-anim-popover-tr'
+          openMenu.openUpward
+            ? 'lumen-anim-popover-up-right'
+            : openMenu.alignLeft
+              ? 'lumen-anim-popover-tl'
+              : 'lumen-anim-popover-tr'
         } fixed max-h-[calc(100dvh-24px)] w-48 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 text-[13px] text-fg shadow-lm-lg select-none`}
       >
         <button

@@ -6,7 +6,11 @@ import {
   DEFAULT_AGENT_MODEL,
   DEFAULT_AGENT_THINKING,
   DEFAULT_AGENT_WEB_SEARCH,
+  DEFAULT_MEDIA_QUALITY_TIER,
   type DeepSeekThinkingEffort,
+  MEDIA_QUALITY_TIER_OPTIONS,
+  type MediaQualityTier,
+  normalizeMediaQualityTier,
 } from '@/config/models';
 
 export {
@@ -16,7 +20,10 @@ export {
   DEFAULT_AGENT_MODEL,
   DEFAULT_AGENT_THINKING,
   DEFAULT_AGENT_WEB_SEARCH,
+  DEFAULT_MEDIA_QUALITY_TIER,
   type DeepSeekThinkingEffort,
+  MEDIA_QUALITY_TIER_OPTIONS,
+  type MediaQualityTier,
 };
 
 export type LocaleCode = 'zh-CN' | 'zh-TW' | 'en';
@@ -25,6 +32,19 @@ export type ResolvedTheme = 'dark' | 'light';
 
 const LOCALE_STORAGE_KEY = 'lumen_locale';
 const THEME_STORAGE_KEY = 'lumen_theme_mode';
+const MEDIA_TIER_STORAGE_KEY = 'lumen_media_quality_tier';
+
+function readInitialMediaTier(): MediaQualityTier {
+  try {
+    const raw = localStorage.getItem(MEDIA_TIER_STORAGE_KEY);
+    if (raw === 'auto' || raw === 'economy' || raw === 'quality') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_MEDIA_QUALITY_TIER;
+}
 
 function readInitialLocale(): LocaleCode {
   try {
@@ -92,11 +112,14 @@ interface PreferencesState {
   agentModel: AgentModelSpec;
   agentThinkingEffort: DeepSeekThinkingEffort;
   agentWebSearch: boolean;
+  mediaQualityTier: MediaQualityTier;
   setLocale: (locale: LocaleCode) => void;
   setThemeMode: (mode: ThemeMode) => void;
   setAgentModel: (model: AgentModelSpec) => void;
   setAgentThinkingEffort: (effort: DeepSeekThinkingEffort) => void;
   setAgentWebSearch: (enabled: boolean) => void;
+  setMediaQualityTier: (tier: MediaQualityTier) => void;
+  hydrateUserMediaTier: (rawTier: unknown) => void;
   resetAgentComposerDefaults: () => void;
 }
 
@@ -107,6 +130,7 @@ export const usePreferencesStore = create<PreferencesState>()((set, get) => ({
   agentModel: DEFAULT_AGENT_MODEL,
   agentThinkingEffort: DEFAULT_AGENT_THINKING,
   agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
+  mediaQualityTier: readInitialMediaTier(),
 
   setLocale: (locale) => {
     try {
@@ -134,6 +158,27 @@ export const usePreferencesStore = create<PreferencesState>()((set, get) => ({
   setAgentThinkingEffort: (agentThinkingEffort) => set({ agentThinkingEffort }),
 
   setAgentWebSearch: (agentWebSearch) => set({ agentWebSearch }),
+
+  setMediaQualityTier: (tier) => {
+    const normalized = normalizeMediaQualityTier(tier);
+    try {
+      localStorage.setItem(MEDIA_TIER_STORAGE_KEY, normalized);
+    } catch {
+      // ignore
+    }
+    set({ mediaQualityTier: normalized });
+  },
+
+  hydrateUserMediaTier: (rawTier) => {
+    if (typeof rawTier !== 'string' || !rawTier.trim()) return;
+    const normalized = normalizeMediaQualityTier(rawTier);
+    try {
+      localStorage.setItem(MEDIA_TIER_STORAGE_KEY, normalized);
+    } catch {
+      // ignore
+    }
+    set({ mediaQualityTier: normalized });
+  },
 
   resetAgentComposerDefaults: () =>
     set({

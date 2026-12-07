@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect as py_inspect
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -12,7 +13,15 @@ from sqlalchemy import or_, select
 
 from app.agents.aliases import is_group_node
 from app.agents.canvas_ops import _as_str_list, execute_canvas_ops_batch
-from app.agents.context import extract_node_pin_colors, format_edge_slot_badge
+from app.agents.character_cards import (
+    merge_character_cards,
+    resolve_character_card_live_urls,
+)
+from app.agents.context import (
+    _has_valid_media_caption,
+    extract_node_pin_colors,
+    format_edge_slot_badge,
+)
 from app.agents.deps import AgentDeps
 from app.agents.perception import (
     DEEPSEEK_SUPPORTED_IMAGE_MIMES,
@@ -35,12 +44,13 @@ from app.agents.tools.common import (
 )
 from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
+from app.models.folder import CanvasFolder
 
 _CLOSING_EXT_TAG_RE = re.compile(r"</\s*external_content\s*>", re.IGNORECASE)
 _SRT_CUE_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
-_UNREADY_CARD_STATUSES = frozenset({"idle", "queued", "generating", "planning", "needs_review"})
+_IN_FLIGHT_CARD_STATUSES = frozenset({"queued", "generating", "planning", "needs_review"})
 
 
 class SpecOptionItem(BaseModel):
@@ -64,10 +74,20 @@ def _escape_external_content(text: str) -> str:
     return _CLOSING_EXT_TAG_RE.sub("&lt;/external_content&gt;", text or "")
 
 
-def _format_node_color_meta(cfg: dict[str, Any]) -> str:
+def _format_node_color_meta(cfg: dict[str, Any], node_type: str = "") -> str:
+    from app.agents.ops.serializers import get_default_node_model_spec, normalize_node_model_spec
+
     pins = extract_node_pin_colors(cfg)
     card_c = str(cfg.get("card_color") or "").strip()
+    raw_m = str(cfg.get("model") or "").strip()
     bits: list[str] = []
+    if node_type in ("image", "video", "audio") or raw_m:
+        norm_m, _ = normalize_node_model_spec(node_type, raw_m) if raw_m else (None, None)
+        eff_m = norm_m or raw_m or (
+            get_default_node_model_spec(node_type) if node_type in ("image", "video", "audio") else ""
+        )
+        if eff_m:
+            bits.append(f"model={eff_m}")
     if pins:
         bits.append(f"pin_colors=[{','.join(pins)}]")
     if card_c and card_c.lower() not in ("default", "none"):
@@ -94,6 +114,35 @@ def _parse_srt_cues(text: str) -> list[tuple[float, float]]:
         )
         cues.append((round(t_start, 3), round(t_end, 3)))
     return cues
+
+
+async def _hydrate_character_cards_live_urls(
+    db: Any,
+    *,
+    canvas_id: str,
+    cards: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not cards or db is None or not canvas_id:
+        return cards
+    sig_rc = py_inspect.signature(resolve_character_card_live_urls)
+    if "cards" in sig_rc.parameters:
+        res = await resolve_character_card_live_urls(  # type: ignore[call-arg]
+            db, canvas_id=canvas_id, cards=cards
+        )
+        if isinstance(res, list) and all(isinstance(x, dict) for x in res):
+            return res
+    hydrated: list[dict[str, Any]] = []
+    for raw_c in cards:
+        if not isinstance(raw_c, dict):
+            continue
+        c_copy = dict(raw_c)
+        live_urls = await resolve_character_card_live_urls(db, canvas_id, c_copy)
+        if live_urls:
+            c_copy["reference_image_urls"] = live_urls
+            if not c_copy.get("avatar_url"):
+                c_copy["avatar_url"] = live_urls[0]
+        hydrated.append(c_copy)
+    return hydrated
 
 
 async def canvas_ops(ctx: RunContext[AgentDeps], ops: list[dict[str, Any]]) -> str:
@@ -123,7 +172,7 @@ reference_image_urls?:[]} / {op:"upsert_production_bible", ...}
         - export_rough_cut: {op:"export_rough_cut", ref?, video_targets?:[], group?, audio_target?, \
 bgm_target?, subtitle_target?, ratio?:"auto", transition?, resolution?:"720p"|"1080p", title?}
         - 精修工坊操作: video_clip | extract_video_frame | audio_clip | image_process | \
-rename_canvas（详细参数调 load_skill 查阅）
+rename_canvas（model 可选ID同 generate；详细参数调 load_skill 查阅）
         """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -217,7 +266,7 @@ async def inspect(
         db = deps.db
         resolved_nodes: list[CanvasNode] = []
         for tok in _as_str_list(targets)[:8]:
-            nid = deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids)
+            nid = deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None)
             if nid:
                 nd = await db.scalar(
                     select(CanvasNode)
@@ -285,11 +334,43 @@ async def inspect(
             return _with_reminder("未找到对应的画布节点或分组。")
 
         touched = [n.id for n in resolved_nodes]
+        eff_explicit_cids = [
+            str(cid).strip()
+            for cid in list(getattr(deps, "explicit_character_ids", None) or [])
+            if str(cid or "").strip()
+        ]
         eff_cards = list(getattr(deps, "character_cards", None) or [])
-        if not eff_cards and question:
-            cvs_for_cards = await db.get(Canvas, deps.canvas_id)
+        if detail in ("image", "keyframes") and (question or eff_explicit_cids):
+            cvs_for_cards = (
+                await db.scalar(
+                    select(Canvas)
+                    .where(Canvas.id == deps.canvas_id)
+                    .execution_options(populate_existing=True)
+                )
+                if db is not None and deps.canvas_id
+                else None
+            )
+            folder_cards: list[dict[str, Any]] = []
+            canvas_cards: list[dict[str, Any]] = []
             if cvs_for_cards is not None:
-                eff_cards = list((cvs_for_cards.settings or {}).get("character_cards") or [])
+                canvas_cards = list((cvs_for_cards.settings or {}).get("character_cards") or [])
+                if cvs_for_cards.folder_id:
+                    fld_for_cards = await db.scalar(
+                        select(CanvasFolder)
+                        .where(CanvasFolder.id == cvs_for_cards.folder_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    if fld_for_cards is not None:
+                        folder_cards = list(
+                            (fld_for_cards.settings or {}).get("character_cards") or []
+                        )
+            merged_db_cards = merge_character_cards(folder_cards, canvas_cards)
+            if merged_db_cards:
+                eff_cards = merge_character_cards(eff_cards, merged_db_cards)
+            if eff_cards:
+                eff_cards = await _hydrate_character_cards_live_urls(
+                    db, canvas_id=deps.canvas_id, cards=eff_cards
+                )
 
         if detail == "image":
             color_notes = [
@@ -309,6 +390,7 @@ async def inspect(
                 version=version,
                 question=question,
                 character_cards=eff_cards,
+                explicit_character_ids=eff_explicit_cids,
                 deps=deps,
             )
             await emit_step(
@@ -384,6 +466,7 @@ async def inspect(
                         models=deps.models,
                         image_urls=[sheet_uri],
                         character_cards=eff_cards,
+                        explicit_character_ids=eff_explicit_cids,
                         storage=deps.storage,
                         node=nd,
                         db=db,
@@ -418,7 +501,7 @@ async def inspect(
             al = deps.aliases.alias_of(nd.id)
             out = dict(nd.output or {})
             cfg = dict(nd.config or {})
-            c_meta = _format_node_color_meta(cfg)
+            c_meta = _format_node_color_meta(cfg, nd.node_type)
             if detail == "full_text":
                 body = str(out.get("text") or cfg.get("prompt") or "")
                 start = min(safe_off, len(body))
@@ -545,10 +628,7 @@ async def inspect(
                     if s is None:
                         continue
                     s_out = dict(s.output or {})
-                    s_cap_ok = (
-                        not s_out.get("media_caption_url")
-                        or s_out.get("media_caption_url") == s_out.get("url")
-                    )
+                    s_cap_ok = _has_valid_media_caption(s_out, node_type=s.node_type)
                     s_desc = str(
                         (s_out.get("media_caption") if s_cap_ok else "")
                         or s_out.get("text")
@@ -837,7 +917,9 @@ async def _expand_and_gate_card_targets(
         has_deliverable = bool(
             str(c_out.get("url") or "").strip() or str(c_out.get("text") or "").strip()
         )
-        if c_nd.status in _UNREADY_CARD_STATUSES and not has_deliverable:
+        if c_nd.status in _IN_FLIGHT_CARD_STATUSES or (
+            c_nd.status != "done" and not has_deliverable
+        ):
             c_al = deps.aliases.alias_of(c_nd.id)
             unready_labels.append(f"{c_al}「{c_nd.title}」({c_nd.status})")
 
@@ -877,7 +959,7 @@ async def ui_action(
     resolved_ids = [
         nid
         for tok in _as_str_list(targets)
-        if (nid := deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids))
+        if (nid := deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None))
     ]
     if kind == "focus_viewport":
         if not resolved_ids:
@@ -974,13 +1056,8 @@ async def ui_action(
             for a in deps.client_actions
             if not (
                 a.get("action") == "compare_candidates"
-                and (
-                    a.get("label") == eff_label
-                    or (
-                        bool(a.get("node_ids"))
-                        and set(a.get("node_ids") or []).issubset(set(cand_ids))
-                    )
-                )
+                and bool(a.get("node_ids"))
+                and set(a.get("node_ids") or []).issubset(set(cand_ids))
             )
         ]
         deps.client_actions.append(cmp_payload)
@@ -1018,13 +1095,8 @@ async def ui_action(
             for a in deps.client_actions
             if not (
                 a.get("action") == "present_deliverables"
-                and (
-                    a.get("label") == eff_label
-                    or (
-                        bool(a.get("node_ids"))
-                        and set(a.get("node_ids") or []).issubset(set(deliv_ids))
-                    )
-                )
+                and bool(a.get("node_ids"))
+                and set(a.get("node_ids") or []).issubset(set(deliv_ids))
             )
         ]
         deps.client_actions.append(deliv_payload)

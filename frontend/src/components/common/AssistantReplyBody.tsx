@@ -193,14 +193,11 @@ export function AssistantReplyBody({
     return byId;
   }, [entityLinks, linkedNodeSig]);
 
-  const { linksByTitle, isOneBasedOcc } = useMemo(() => {
+  const linksByTitle = useMemo(() => {
     const map = new Map<string, EntityLinkItem[]>();
     if (!entityLinks || entityLinks.length === 0) {
-      return { linksByTitle: map, isOneBasedOcc: false };
+      return map;
     }
-    const isOneBased =
-      !entityLinks.some((l) => l.occ === 0) &&
-      entityLinks.every((l) => typeof l.occ === 'number' && l.occ >= 1);
     for (const link of entityLinks) {
       const t = (link.title || '').trim();
       if (!t || !link.node_id) continue;
@@ -208,7 +205,7 @@ export function AssistantReplyBody({
       list.push(link);
       map.set(t, list);
     }
-    return { linksByTitle: map, isOneBasedOcc: isOneBased };
+    return map;
   }, [entityLinks]);
 
   const nodePattern = useMemo(() => {
@@ -250,28 +247,36 @@ export function AssistantReplyBody({
             </Fragment>,
           );
         }
-        const matchedTitle = m[1] || m[2] || '';
-        const occIdx = occurrenceCountByTitle.get(matchedTitle) ?? 0;
-        occurrenceCountByTitle.set(matchedTitle, occIdx + 1);
-
+        const isBracketMatch = Boolean(m[2]);
+        const matchedTitle = m[2] || m[1] || '';
         const linksForTitle = linksByTitle.get(matchedTitle);
         let resolvedNode: LumenNode | undefined;
         let handledByEntityLink = false;
 
-        if (linksForTitle && linksForTitle.length > 0) {
-          const targetOcc = isOneBasedOcc ? occIdx + 1 : occIdx;
-          let matchedLink =
-            linksForTitle.find((l) => l.occ === targetOcc) ?? linksForTitle[occIdx];
-          if (
-            !matchedLink &&
-            linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
-          ) {
-            matchedLink = linksForTitle[0];
+        if (isBracketMatch) {
+          const occIdx = occurrenceCountByTitle.get(matchedTitle) ?? 0;
+          occurrenceCountByTitle.set(matchedTitle, occIdx + 1);
+
+          if (linksForTitle && linksForTitle.length > 0) {
+            let matchedLink = linksForTitle.find((l) => l.occ === occIdx);
+            if (
+              !matchedLink &&
+              linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
+            ) {
+              matchedLink = linksForTitle[0];
+            }
+            if (matchedLink?.node_id) {
+              handledByEntityLink = true;
+              resolvedNode = liveNodesById.get(matchedLink.node_id);
+            }
           }
-          if (matchedLink?.node_id) {
-            handledByEntityLink = true;
-            resolvedNode = liveNodesById.get(matchedLink.node_id);
-          }
+        } else if (
+          linksForTitle &&
+          linksForTitle.length > 0 &&
+          linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
+        ) {
+          handledByEntityLink = true;
+          resolvedNode = liveNodesById.get(linksForTitle[0].node_id);
         }
 
         if (!handledByEntityLink) {
@@ -462,7 +467,6 @@ export function AssistantReplyBody({
     return blocks;
   }, [
     compact,
-    isOneBasedOcc,
     linksByTitle,
     liveNodesById,
     nodePattern,

@@ -277,6 +277,7 @@ export interface CanvasSettingsData {
 export interface UserPreferencesData {
   custom_instructions?: string;
   generation_mode?: GenerationAutonomy;
+  media_tier?: 'auto' | 'economy' | 'quality';
   learn_from_generations?: boolean;
   ai_watermark?: boolean;
   bio?: string;
@@ -546,6 +547,8 @@ export interface TaskBoardItem {
   awaitingApproval?: boolean;
   estimatedCny?: number;
   modality?: NodeModality | string;
+  modelSpec?: string;
+  params?: Record<string, unknown>;
   dependsOn?: string[];
 }
 

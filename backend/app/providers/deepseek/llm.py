@@ -287,7 +287,7 @@ def normalize_deepseek_effort(raw: str | None) -> DeepSeekEffort:
 
 
 def resolve_adaptive_deepseek_effort(
-    raw: str | None,
+    raw: str | None = "auto",
     *,
     goal: str = "",
     is_wrapup_step: bool = False,
@@ -299,13 +299,24 @@ def resolve_adaptive_deepseek_effort(
     all_generations_succeeded: bool = False,
 ) -> DeepSeekEffort:
     """Route `"auto"` across all 4 DeepSeek effort tiers (`none`|`low`|`high`|`max`) while preserving overrides."""
-    clean = (raw or "auto").strip().lower()
+    raw_str = (raw or "").strip()
+    clean = (raw_str or "auto").lower()
+    eff_goal = goal
+    if (
+        not eff_goal
+        and clean
+        and clean != "auto"
+        and clean not in _LEGACY_EFFORT_MAP
+        and (not clean.isascii() or " " in raw_str)
+    ):
+        eff_goal = raw_str
+        clean = "auto"
     if clean and clean != "auto":
         return normalize_deepseek_effort(clean)
     if is_wrapup_step:
         return "low"
 
-    text = (goal or "").strip()
+    text = (eff_goal or "").strip()
     low_text = text.lower()
     shot_count = _extract_requested_shot_count(text)
     is_multi_shot_goal = bool(
@@ -320,7 +331,12 @@ def resolve_adaptive_deepseek_effort(
         return "high"
 
     # Checked BEFORE `has_media_or_attachments` so selecting an image to rename/pin/move uses `"none"`!
-    if not resume_reason and is_pure_structural_canvas_goal(
+    if resume_reason in (
+        None,
+        "",
+        "user_steer",
+        "approval_replaced",
+    ) and is_pure_structural_canvas_goal(
         text, has_spatial_annotations=has_spatial_annotations
     ):
         return "none"
@@ -353,6 +369,9 @@ def resolve_adaptive_deepseek_effort(
     return "high"
 
 
+resolve_auto_thinking_effort = resolve_adaptive_deepseek_effort
+
+
 class DeepSeekLLMProvider(LLMProvider):
     provider_name = "deepseek"
 
@@ -380,10 +399,18 @@ class DeepSeekLLMProvider(LLMProvider):
             raise RuntimeError("DEEPSEEK_API_KEY is not configured.")
 
         raw_effort = req.params.get("reasoning_effort") or req.params.get("thinking_effort")
-        if raw_effort is not None:
-            effort = normalize_deepseek_effort(str(raw_effort))
-        elif req.thinking_enabled is False:
-            effort = "none"
+        if req.thinking_enabled is False and raw_effort is None:
+            effort: DeepSeekEffort = "none"
+        elif raw_effort is not None:
+            raw_effort_s = str(raw_effort).strip()
+            if raw_effort_s.lower() == "auto":
+                effort = resolve_adaptive_deepseek_effort(
+                    "auto",
+                    goal=req.prompt,
+                    has_media_or_attachments=bool(req.image_urls or req.video_urls),
+                )
+            else:
+                effort = normalize_deepseek_effort(raw_effort_s)
         else:
             effort = "high"
 

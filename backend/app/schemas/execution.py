@@ -37,6 +37,7 @@ class ReceptionPromptRequest(BaseModel):
     thinking_effort: Literal["auto", "none", "low", "high", "max", "off", "fast", "expert"] | None = None
     web_search: bool | None = None
     generation_mode: Literal["manual", "smart", "auto"] | None = None
+    media_tier: Literal["auto", "economy", "quality"] | None = None
     point_anchor: dict[str, float] | None = Field(
         default=None,
         description="Optional empty-canvas target coordinates when pointing while talking.",
@@ -75,6 +76,10 @@ class ReceptionPromptRequest(BaseModel):
 class RunBatchApproveRequest(BaseModel):
     approved_task_ids: list[str] | None = Field(default=None, max_length=200)
     skipped_task_ids: list[str] | None = Field(default=None, max_length=200)
+    task_models: dict[str, str] | None = Field(
+        default=None,
+        description="Optional per-task `<provider>:<model_id>` overrides chosen on the approval card.",
+    )
 
 
 class RunConfirmRequest(BaseModel):

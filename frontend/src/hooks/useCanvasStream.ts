@@ -13,7 +13,6 @@ import {
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { useTeamStore } from '@/store/useTeamStore';
 import {
-  clientActionDedupeKey,
   dedupeClientActions,
   isRunTerminated,
   markRunTerminated,
@@ -25,6 +24,7 @@ import {
   parseCostState,
   parseEntityLinks,
   parseThreadContextUsage,
+  upsertClientActionList,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
 import {
@@ -177,6 +177,11 @@ function mapRawTaskBoardItem(
         : defaultAwaitingApproval,
     estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
     modality,
+    modelSpec: typeof t.model_spec === 'string' && t.model_spec ? t.model_spec : undefined,
+    params:
+      typeof t.params === 'object' && t.params !== null
+        ? (t.params as Record<string, unknown>)
+        : undefined,
     dependsOn: Array.isArray(t.depends_on) ? t.depends_on.map(String) : undefined,
   };
 }
@@ -598,15 +603,9 @@ export function useCanvasStream(canvasId: string) {
 
             let mergedClientActions: AgentClientAction[] | undefined;
             if (clientActions && clientActions.length > 0) {
-              const combined = dedupeClientActions(clientActions);
-              for (const liveAct of dedupeClientActions(prevStream?.clientActions ?? [])) {
-                const liveKey = clientActionDedupeKey(liveAct);
-                const alreadyExists = combined.some(
-                  (c) => clientActionDedupeKey(c) === liveKey,
-                );
-                if (!alreadyExists) {
-                  combined.push(liveAct);
-                }
+              let combined = dedupeClientActions(prevStream?.clientActions ?? []);
+              for (const act of clientActions) {
+                combined = upsertClientActionList(combined, act);
               }
               mergedClientActions = combined;
             } else if (prevStream?.clientActions && prevStream.clientActions.length > 0) {
@@ -727,6 +726,9 @@ export function useCanvasStream(canvasId: string) {
               ...(typeof evt.data.estimated_cny === 'number'
                 ? { estimatedCny: evt.data.estimated_cny }
                 : {}),
+              ...(typeof evt.data.model_spec === 'string' && evt.data.model_spec
+                ? { modelSpec: evt.data.model_spec }
+                : {}),
               ...(modality ? { modality } : {}),
               ...(Array.isArray(evt.data.depends_on)
                 ? { dependsOn: evt.data.depends_on.map(String) }
@@ -745,7 +747,9 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'node.output' && evt.node_id) {
           const out = evt.data.output as MediaNodeData['output'];
           const prompt = evt.data.prompt as string | undefined;
-          const keepLocalPrompt = runtime.localEditingNodeId === evt.node_id;
+          const keepLocalPrompt =
+            runtime.localEditingNodeId === evt.node_id ||
+            useCanvasStore.getState().hasPendingNodeMutation(evt.node_id);
           canvasStore.updateNodeData(
             evt.node_id,
             {

@@ -46,6 +46,8 @@ interface RegionNorm {
 }
 
 interface PointNorm {
+  x: number;
+  y: number;
   x_pct: number;
   y_pct: number;
 }
@@ -118,6 +120,20 @@ function dist(a: FlowPoint, b: FlowPoint): number {
 
 function clamp01(v: number): number {
   return Math.min(1, Math.max(0, Math.round(v * 1000) / 1000));
+}
+
+function computeNormalizedPointOnNode(
+  p: FlowPoint,
+  bounds: { x: number; y: number; w: number; h: number },
+): PointNorm {
+  const nx = Math.min(1, Math.max(0, (p.x - bounds.x) / bounds.w));
+  const ny = Math.min(1, Math.max(0, (p.y - bounds.y) / bounds.h));
+  return {
+    x: Number(nx.toFixed(4)),
+    y: Number(ny.toFixed(4)),
+    x_pct: Number((nx * 100).toFixed(1)),
+    y_pct: Number((ny * 100).toFixed(1)),
+  };
 }
 
 function classifyGesture(pts: FlowPoint[], zoom: number): MarkKind {
@@ -279,12 +295,7 @@ function detectTargetNodes(
     const hit = hitPoint(p, 16);
     let pointNorm: PointNorm | undefined;
     if (hit && !hit.isGroup && hit.bounds.w > 0 && hit.bounds.h > 0) {
-      const rawXPct = ((p.x - hit.bounds.x) / hit.bounds.w) * 100;
-      const rawYPct = ((p.y - hit.bounds.y) / hit.bounds.h) * 100;
-      pointNorm = {
-        x_pct: Math.min(100, Math.max(0, Math.round(rawXPct * 10) / 10)),
-        y_pct: Math.min(100, Math.max(0, Math.round(rawYPct * 10) / 10)),
-      };
+      pointNorm = computeNormalizedPointOnNode(p, hit.bounds);
     }
     return {
       targetNodes: hit ? [hit] : [],
@@ -877,6 +888,8 @@ export function CircleToAgentOverlay({
         content: composedPrompt,
         displayText: overall || `按 ${marks.length} 处画布批注处理`,
         selectedNodeIds: mergedNodeIds,
+        pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
+        rawAnnotations: annotationsPayload,
         annotationCount: marks.length,
         createdAt: new Date().toISOString(),
       });
@@ -888,7 +901,8 @@ export function CircleToAgentOverlay({
     setLastSubmittedPrompt({
       text: composedPrompt,
       selectedNodeIds: mergedNodeIds,
-      pointAnchor: primaryAnchor,
+      pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
+      rawAnnotations: annotationsPayload,
     });
     dismissFloatingAgentCard();
 

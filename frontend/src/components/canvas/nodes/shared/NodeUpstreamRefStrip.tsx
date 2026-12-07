@@ -7,6 +7,14 @@ import {
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useCanvasStore } from '@/store/useCanvasStore';
 
+const EDGE_SLOT_BADGE_LABELS: Record<string, string> = {
+  first_frame: '首帧',
+  last_frame: '尾帧',
+  reference: '参考',
+  audio_drive: '音驱',
+  video_ref: '视频参考',
+};
+
 export function NodeUpstreamRefStrip({
   upstreamRefs,
   onAddRefClick,
@@ -31,23 +39,44 @@ export function NodeUpstreamRefStrip({
         const isVisual =
           (refItem.modality === 'image' || (allowVideoThumb && refItem.modality === 'video')) &&
           Boolean(refItem.thumb);
+        const slotLabel = refItem.slot ? EDGE_SLOT_BADGE_LABELS[refItem.slot] : undefined;
         return (
           <div key={refItem.edgeId} className="group/refthumb relative">
             {isVisual ? (
-              <div className="flex h-7 w-7 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-control">
-                <MediaThumbPreview
-                  url={refItem.thumb}
-                  alt={refItem.title}
-                  className="h-full w-full object-cover select-none"
-                />
-              </div>
+              slotLabel ? (
+                <div className="inline-flex h-7 items-center gap-1 overflow-hidden rounded-[6px] border border-line bg-control pr-1.5">
+                  <div className="h-full w-7 shrink-0 overflow-hidden bg-panel">
+                    <MediaThumbPreview
+                      url={refItem.thumb}
+                      alt={refItem.title}
+                      className="h-full w-full object-cover select-none"
+                    />
+                  </div>
+                  <span className="shrink-0 text-[10px] leading-none font-medium text-accent select-none">
+                    {slotLabel}
+                  </span>
+                </div>
+              ) : (
+                <div className="flex h-7 w-7 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-control">
+                  <MediaThumbPreview
+                    url={refItem.thumb}
+                    alt={refItem.title}
+                    className="h-full w-full object-cover select-none"
+                  />
+                </div>
+              )
             ) : (
-              <div className="inline-flex h-7 max-w-[132px] items-center gap-1.5 rounded-[6px] border border-line bg-control px-2 text-[12px] text-fg">
+              <div className="inline-flex h-7 max-w-[164px] items-center gap-1.5 rounded-[6px] border border-line bg-control px-2 text-[12px] text-fg">
                 <span
                   style={{ backgroundColor: MODALITY_DOT_COLORS[refItem.modality] }}
                   className="h-1.5 w-1.5 shrink-0 rounded-full"
                 />
                 <span className="truncate">{refItem.title}</span>
+                {slotLabel && (
+                  <span className="shrink-0 rounded-[4px] border border-accent/25 bg-accent-soft px-1 py-0.5 text-[10px] leading-none font-medium text-accent select-none">
+                    {slotLabel}
+                  </span>
+                )}
               </div>
             )}
 
@@ -71,17 +100,29 @@ export function NodeUpstreamRefStrip({
                     alt={refItem.title}
                     className="max-h-[132px] w-full object-cover"
                   />
-                  <div className="border-t border-line bg-elevated px-2.5 py-1.5">
-                    <span className="block truncate text-[12px] font-medium text-fg">
+                  <div className="flex items-center justify-between gap-1.5 border-t border-line bg-elevated px-2.5 py-1.5">
+                    <span className="min-w-0 truncate text-[12px] font-medium text-fg">
                       @{refItem.title}
                     </span>
+                    {slotLabel && (
+                      <span className="shrink-0 rounded-[4px] border border-accent/25 bg-accent-soft px-1 py-0.5 text-[10px] leading-none font-medium text-accent">
+                        {slotLabel}
+                      </span>
+                    )}
                   </div>
                 </div>
               ) : (
                 <div className="w-[188px] rounded-[10px] border border-line-strong bg-elevated p-2.5 shadow-lm-md">
-                  <div className="mb-1 flex items-center gap-1.5 text-[12px] font-semibold text-fg">
-                    <RIcon className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                    <span className="truncate">@{refItem.title}</span>
+                  <div className="mb-1 flex items-center justify-between gap-1.5 text-[12px] font-semibold text-fg">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <RIcon className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                      <span className="truncate">@{refItem.title}</span>
+                    </div>
+                    {slotLabel && (
+                      <span className="shrink-0 rounded-[4px] border border-accent/25 bg-accent-soft px-1 py-0.5 text-[10px] leading-none font-medium text-accent">
+                        {slotLabel}
+                      </span>
+                    )}
                   </div>
                   <p className="line-clamp-3 text-[11px] leading-relaxed text-fg-muted">
                     {refItem.textPreview?.trim() || emptyTextFallback}

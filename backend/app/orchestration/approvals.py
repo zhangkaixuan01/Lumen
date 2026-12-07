@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
+from app.agents.ops.serializers import normalize_node_model_spec, serialize_node_for_sse
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import get_arq_pool
@@ -32,6 +33,7 @@ async def approve_run_pending_generations(
     run: AgentRun,
     approved_task_ids: list[str] | None = None,
     skipped_task_ids: list[str] | None = None,
+    task_models: dict[str, str] | None = None,
     current_user: User | None = None,
 ) -> list[str]:
     """Atomically approve selected `waiting_approval` tasks, cascade-skip locked/deselected tasks, & reset quota."""
@@ -130,6 +132,40 @@ async def approve_run_pending_generations(
 
     to_approve = [pt for pt in approval_tasks if pt.id not in skipped_set]
     to_cancel = [pt for pt in all_pending if pt.id in skipped_set]
+
+    model_patched_nodes: list[CanvasNode] = []
+    clean_task_models = {
+        str(k).strip(): str(v).strip()
+        for k, v in (task_models or {}).items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
+    if clean_task_models:
+        for pt in approval_tasks:
+            override_raw = clean_task_models.get(pt.id)
+            if not override_raw:
+                continue
+            nd_ov = nodes_by_id.get(pt.target_node_id or "")
+            eff_mod = (
+                nd_ov.node_type
+                if nd_ov is not None
+                else str((pt.result_payload or {}).get("modality") or "image")
+            )
+            norm_m, m_err = normalize_node_model_spec(eff_mod, override_raw)
+            if m_err is not None or not norm_m:
+                raise ValueError(m_err or f"无效的模型规格: {override_raw}")
+            pl_ov = dict(pt.result_payload or {})
+            pl_ov["model_spec"] = norm_m
+            pt.result_payload = pl_ov
+            flag_modified(pt, "result_payload")
+            if nd_ov is not None and not bool((nd_ov.config or {}).get("locked")):
+                ncfg_ov = dict(nd_ov.config or {})
+                if ncfg_ov.get("model") != norm_m or "model_source" in ncfg_ov:
+                    ncfg_ov["model"] = norm_m
+                    ncfg_ov.pop("model_source", None)
+                    nd_ov.config = ncfg_ov
+                    flag_modified(nd_ov, "config")
+                    if nd_ov not in model_patched_nodes:
+                        model_patched_nodes.append(nd_ov)
 
     # Validate user credentials ONLY on the remaining approved tasks!
     if current_user is not None and to_approve:
@@ -382,7 +418,24 @@ async def approve_run_pending_generations(
                 data={"status": "queued", "progress": 5, "message": "已确认，排队生成中"},
             ),
         )
+    if model_patched_nodes:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="canvas.patch",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={
+                    "actor": "user",
+                    "run_id": locked_run.id,
+                    "nodes": [serialize_node_for_sse(n) for n in model_patched_nodes],
+                    "edges": [],
+                },
+            ),
+        )
     for pt in to_approve:
+        pt_pl = dict(pt.result_payload or {})
         await _safe_publish(
             locked_run.canvas_id,
             CanvasEvent(
@@ -390,7 +443,13 @@ async def approve_run_pending_generations(
                 canvas_id=locked_run.canvas_id,
                 run_id=locked_run.id,
                 node_id=pt.target_node_id,
-                data={"task_id": pt.id, "status": pt.status, "progress": 5},
+                data={
+                    "task_id": pt.id,
+                    "status": pt.status,
+                    "progress": 5,
+                    "estimated_cny": float(pt_pl.get("estimated_cny") or 0.0),
+                    "model_spec": pt_pl.get("model_spec"),
+                },
             ),
         )
     await _safe_publish(

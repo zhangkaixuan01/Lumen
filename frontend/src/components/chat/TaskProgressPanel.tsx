@@ -405,6 +405,28 @@ export function LiveStreamProgressCard({
         activeStream.clientActions.length > 0 &&
         renderLiveClientActions()}
 
+      {/* Live Follow-Up Suggestion Chips during waiting_approval / waiting_generation */}
+      {!readOnly &&
+        onSendPrompt &&
+        (threadRunStatus === 'waiting_approval' ||
+          threadRunStatus === 'waiting_generation' ||
+          Boolean(activeStream?.waitingGeneration)) &&
+        activeStream?.suggestions &&
+        activeStream.suggestions.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {activeStream.suggestions.map((sug, sIdx) => (
+              <button
+                key={`live_sug_${sIdx}`}
+                type="button"
+                onClick={() => onSendPrompt(sug)}
+                className="rounded-[6px] border border-line bg-control px-2.5 py-1 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+              >
+                {sug}
+              </button>
+            ))}
+          </div>
+        )}
+
       {/* Queued Mid-Run Steer Badges */}
       {visibleQueuedSteers.length > 0 && (
         <div className="space-y-1.5">

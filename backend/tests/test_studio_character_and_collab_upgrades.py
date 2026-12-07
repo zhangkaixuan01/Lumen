@@ -980,7 +980,8 @@ async def test_storyboard_rough_cut_ffmpeg_stitch_silent_and_voiced_clips(
                 errors="replace",
             )
             assert "Video: h264" in probe.stderr
-            assert "1280x720" in probe.stderr
+            # 320x240 clips resolve to native 4:3 (960x720) under ratio="auto" (ignoring 336x189 UI card chrome)
+            assert "960x720" in probe.stderr
             assert "Audio: aac" in probe.stderr
 
             # Verify new CanvasNode + 3 incoming CanvasEdges (vn1, vn2, an_bgm) + SSE patch

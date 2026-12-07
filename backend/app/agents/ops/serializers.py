@@ -26,14 +26,42 @@ VALID_GROUP_COLORS = ("slate", "blue", "emerald", "amber", "violet", "rose")
 VALID_PIN_COLORS = ("emerald", "amber", "blue", "purple", "rose")
 PIN_COLOR_SYNONYMS: dict[str, str] = {
     "green": "emerald",
+    "绿": "emerald",
+    "绿色": "emerald",
+    "已确认": "emerald",
+    "通过": "emerald",
     "yellow": "amber",
     "orange": "amber",
+    "黄": "amber",
+    "黄色": "amber",
+    "橙": "amber",
+    "橙色": "amber",
+    "待确认": "amber",
+    "待定": "amber",
     "cyan": "blue",
     "sky": "blue",
+    "蓝": "blue",
+    "蓝色": "blue",
+    "青": "blue",
+    "青色": "blue",
+    "参考": "blue",
+    "候选": "blue",
     "violet": "purple",
     "magenta": "purple",
+    "紫": "purple",
+    "紫色": "purple",
+    "精选": "purple",
+    "重点参考": "purple",
     "red": "rose",
     "pink": "rose",
+    "红": "rose",
+    "红色": "rose",
+    "粉": "rose",
+    "粉色": "rose",
+    "需修改": "rose",
+    "待修改": "rose",
+    "待返工": "rose",
+    "作废": "rose",
 }
 VALID_EDGE_SLOTS = ("first_frame", "last_frame", "reference", "audio_drive", "video_ref")
 EDGE_SLOT_SYNONYMS: dict[str, str] = {
@@ -42,10 +70,33 @@ EDGE_SLOT_SYNONYMS: dict[str, str] = {
     "ref": "reference",
     "reference_image": "reference",
     "audio": "audio_drive",
+    "ref_audio": "audio_drive",
     "reference_audio": "audio_drive",
     "video": "video_ref",
+    "ref_video": "video_ref",
     "reference_video": "video_ref",
 }
+VERSIONED_MEDIA_OUTPUT_KEYS = (
+    "url",
+    "thumbnail_url",
+    "object_key",
+    "asset_id",
+    "last_frame_url",
+    "prompt",
+    "text",
+    "transcript",
+    "mime_type",
+    "model_id",
+    "ratio",
+    "resolution",
+    "duration",
+    "width",
+    "height",
+    "size_bytes",
+    "seed",
+    "vendor_task_id",
+    "is_draft",
+)
 
 
 def normalize_pin_colors(raw_colors: Any) -> tuple[list[str], list[str]]:
@@ -79,6 +130,406 @@ def normalize_edge_slot(raw_slot: Any) -> tuple[str | None, str | None]:
     return None, (
         f"不支持的连线槽位 '{raw_slot}'，可选值为: {', '.join(VALID_EDGE_SLOTS)}"
     )
+
+
+NODE_MODEL_CATALOG: dict[str, tuple[tuple[str, str], ...]] = {
+    "image": (
+        ("volcengine:doubao-seedream-5-5-261028", "Seedream 5.5"),
+        ("volcengine:doubao-seedream-5-0-pro", "Seedream 5.0 Pro"),
+        ("volcengine:doubao-seedream-5-0-flash", "Seedream 5.0 Flash"),
+    ),
+    "video": (
+        ("volcengine:doubao-seedance-2-5-260628", "Seedance 2.5"),
+        ("volcengine:doubao-seedance-2-5-flash", "Seedance 2.5 Flash"),
+        ("volcengine:doubao-seedance-2-0", "Seedance 2.0"),
+    ),
+    "audio": (
+        ("volcengine:seed-audio-1.0", "Seed Audio 1.0"),
+        ("deepseek:deepseek-tts", "DeepSeek TTS"),
+    ),
+    "text": (
+        ("deepseek:deepseek-flash", "DeepSeek V4 Flash"),
+        ("deepseek:deepseek-v4-pro", "DeepSeek V4 Pro"),
+        ("volcengine:doubao-seed-2-1-pro-260915", "Doubao Seed 2.1 Pro"),
+        ("volcengine:doubao-seed-2-1-lite-260915", "Doubao Seed 2.1 Lite"),
+        ("volcengine:deepseek-v3-1", "DeepSeek V3.1"),
+    ),
+}
+
+DEFAULT_NODE_MODELS: dict[str, str] = {
+    mod: items[0][0] for mod, items in NODE_MODEL_CATALOG.items()
+}
+
+MEDIA_QUALITY_TIERS = ("auto", "economy", "quality")
+
+ECONOMY_NODE_MODELS: dict[str, str] = {
+    "image": "volcengine:doubao-seedream-5-0-flash",
+    "video": "volcengine:doubao-seedance-2-5-flash",
+    "audio": "volcengine:seed-audio-1.0",
+    "text": "deepseek:deepseek-flash",
+}
+
+QUALITY_NODE_MODELS: dict[str, str] = {
+    "image": "volcengine:doubao-seedream-5-5-261028",
+    "video": "volcengine:doubao-seedance-2-5-260628",
+    "audio": "volcengine:seed-audio-1.0",
+    "text": "deepseek:deepseek-flash",
+}
+
+_USER_ECONOMY_KEYWORDS: tuple[str, ...] = (
+    "flash",
+    "省钱",
+    "低成本",
+    "便宜",
+    "省流",
+    "快速预览",
+    "草稿预览",
+    "先出草稿",
+    "先看草稿",
+)
+
+_USER_QUALITY_KEYWORDS: tuple[str, ...] = (
+    "旗舰",
+    "最高画质",
+    "高清成片",
+    "最终成片",
+    "电影级精修",
+    "精修终稿",
+    "seedream 5.5",
+    "seedream5.5",
+    "seedream-5.5",
+    "seedance 2.5 pro",
+    "终稿",
+)
+
+_ANCHOR_ASSET_KEYWORDS: tuple[str, ...] = (
+    "三视图",
+    "设定图",
+    "设定卡",
+    "角色卡",
+    "角色设定",
+    "人物设定",
+    "定妆",
+    "基准图",
+    "主视觉锚点",
+    "character sheet",
+    "turnaround",
+    "model sheet",
+)
+
+_CANDIDATE_EXPLORATION_KEYWORDS: tuple[str, ...] = (
+    "候选",
+    "方案a",
+    "方案b",
+    "方案c",
+    "方案1",
+    "方案2",
+    "方案3",
+    "草稿",
+    "抽卡",
+    "variation",
+    "candidate",
+)
+
+_VIDEO_AUDIO_SYNC_KEYWORDS: tuple[str, ...] = (
+    "音画同步",
+    "对口型",
+    "口型同步",
+    "唇形同步",
+    "lip sync",
+    "lipsync",
+)
+
+
+def normalize_media_tier(raw_tier: Any) -> str:
+    s = str(raw_tier or "").strip().lower()
+    if s in ("economy", "flash", "fast", "lite", "save", "cheap", "省钱", "省钱优先"):
+        return "economy"
+    if s in ("quality", "flagship", "pro", "hd", "旗舰", "画质", "画质优先"):
+        return "quality"
+    return "auto"
+
+
+def resolve_smart_default_node_model(
+    modality: str,
+    *,
+    media_tier: str | None = "auto",
+    user_text: str = "",
+    title: str = "",
+    prompt: str = "",
+    params: dict[str, Any] | None = None,
+    batch_modality_count: int = 1,
+    batch_has_video: bool = False,
+    has_inpaint_mask: bool = False,
+    upstream_image_ref_count: int = 0,
+    has_multimodal_video_ref: bool = False,
+    has_explicit_characters: bool = False,
+    is_refining_existing_output: bool = False,
+) -> str:
+    """Resolve the optimal default `<provider>:<model_id>` when a node has no user-pinned model."""
+    mod = str(modality or "").strip().lower()
+    if mod not in ("image", "video"):
+        return DEFAULT_NODE_MODELS.get(mod, DEFAULT_NODE_MODELS["image"])
+
+    p = dict(params) if isinstance(params, dict) else {}
+    tier = normalize_media_tier(media_tier)
+    u_low = (user_text or "").strip().lower()
+    tp_low = f"{title or ''} {prompt or ''}".strip().lower()
+
+    # Capability hard-requirement: layer decomposition requires Seedream 5.5
+    if mod == "image" and bool(p.get("layer_decomposition")):
+        return QUALITY_NODE_MODELS["image"]
+
+    # Explicit user prompt intent overrides ambient tier preference
+    if u_low:
+        negated_flash = any(neg in u_low for neg in ("不要flash", "不用flash", "非flash", "别用flash"))
+        if not negated_flash and any(k in u_low for k in _USER_ECONOMY_KEYWORDS):
+            return ECONOMY_NODE_MODELS[mod]
+        if any(k in u_low for k in _USER_QUALITY_KEYWORDS) or (
+            ("精修" in u_low or "高清" in u_low) and "草稿" not in u_low
+        ):
+            return QUALITY_NODE_MODELS[mod]
+
+    if tier == "economy":
+        return ECONOMY_NODE_MODELS[mod]
+    if tier == "quality":
+        return QUALITY_NODE_MODELS[mod]
+
+    # --- `tier == "auto"` (Stage-Aware Smart Tiering) ---
+    if mod == "image":
+        size_up = str(p.get("size") or p.get("resolution") or "2K").strip().upper()
+        bg_low = str(p.get("background") or "").strip().lower()
+        seq_opt = p.get("sequential_image_generation_options")
+        seq_cnt = (
+            int(seq_opt.get("max_images") or 1)
+            if isinstance(seq_opt, dict)
+            else int(p.get("sequential_count") or 1)
+        )
+        if (
+            "4K" in size_up
+            or bg_low == "transparent"
+            or has_inpaint_mask
+            or upstream_image_ref_count >= 2
+            or has_explicit_characters
+            or any(k in tp_low for k in _ANCHOR_ASSET_KEYWORDS)
+        ):
+            return QUALITY_NODE_MODELS["image"]
+
+        if (
+            batch_modality_count >= 3
+            or (batch_modality_count >= 2 and batch_has_video)
+            or seq_cnt >= 3
+            or "1K" in size_up
+            or any(k in tp_low for k in _CANDIDATE_EXPLORATION_KEYWORDS)
+        ):
+            return ECONOMY_NODE_MODELS["image"]
+
+        return QUALITY_NODE_MODELS["image"]
+
+    # `mod == "video"`
+    res_low = str(p.get("resolution") or "720p").strip().lower()
+    vmode_low = str(p.get("video_mode") or "").strip().lower()
+    is_draft = bool(p.get("is_draft")) or res_low == "480p"
+    if is_draft:
+        return ECONOMY_NODE_MODELS["video"]
+
+    ref_imgs_p = p.get("reference_images")
+    ref_vids_p = p.get("reference_videos")
+    ref_auds_p = p.get("reference_audios")
+    has_rich_omni_ref = (
+        has_multimodal_video_ref
+        or vmode_low in ("edit", "extend")
+        or (vmode_low != "first_last" and upstream_image_ref_count >= 2)
+        or (isinstance(ref_imgs_p, list) and len(ref_imgs_p) >= 2)
+        or (isinstance(ref_vids_p, list) and len(ref_vids_p) > 0)
+        or (isinstance(ref_auds_p, list) and len(ref_auds_p) > 0)
+    )
+    if (
+        has_rich_omni_ref
+        or res_low == "1080p"
+        or (has_explicit_characters and vmode_low != "first_last")
+        or any(k in tp_low or k in u_low for k in _VIDEO_AUDIO_SYNC_KEYWORDS)
+        or (is_refining_existing_output and batch_modality_count == 1)
+    ):
+        return QUALITY_NODE_MODELS["video"]
+
+    # Batch storyboard clips or first-pass motion trials default to Seedance 2.5 Flash (40% savings & 2x faster)
+    return ECONOMY_NODE_MODELS["video"]
+
+_ALL_MODEL_LABELS: dict[str, str] = {
+    spec: label
+    for items in NODE_MODEL_CATALOG.values()
+    for spec, label in items
+}
+
+_MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
+    "image": {
+        "flash": "volcengine:doubao-seedream-5-0-flash",
+        "lite": "volcengine:doubao-seedream-5-0-flash",
+        "fast": "volcengine:doubao-seedream-5-0-flash",
+        "seedream-flash": "volcengine:doubao-seedream-5-0-flash",
+        "seedream5.0flash": "volcengine:doubao-seedream-5-0-flash",
+        "seedream-5.0-flash": "volcengine:doubao-seedream-5-0-flash",
+        "seedream-5-0-flash": "volcengine:doubao-seedream-5-0-flash",
+        "doubao-seedream-flash": "volcengine:doubao-seedream-5-0-flash",
+        "doubao-seedream-5.0-flash": "volcengine:doubao-seedream-5-0-flash",
+        "pro": "volcengine:doubao-seedream-5-0-pro",
+        "seedream-pro": "volcengine:doubao-seedream-5-0-pro",
+        "seedream5.0pro": "volcengine:doubao-seedream-5-0-pro",
+        "seedream-5.0-pro": "volcengine:doubao-seedream-5-0-pro",
+        "seedream-5-0-pro": "volcengine:doubao-seedream-5-0-pro",
+        "doubao-seedream-5.0-pro": "volcengine:doubao-seedream-5-0-pro",
+        "seedream": "volcengine:doubao-seedream-5-5-261028",
+        "seedream5.5": "volcengine:doubao-seedream-5-5-261028",
+        "seedream-5.5": "volcengine:doubao-seedream-5-5-261028",
+        "seedream-5-5": "volcengine:doubao-seedream-5-5-261028",
+        "doubao-seedream-5-5": "volcengine:doubao-seedream-5-5-261028",
+        "doubao-seedream-5.5": "volcengine:doubao-seedream-5-5-261028",
+    },
+    "video": {
+        "flash": "volcengine:doubao-seedance-2-5-flash",
+        "lite": "volcengine:doubao-seedance-2-5-flash",
+        "fast": "volcengine:doubao-seedance-2-5-flash",
+        "seedance-flash": "volcengine:doubao-seedance-2-5-flash",
+        "seedance2.5flash": "volcengine:doubao-seedance-2-5-flash",
+        "seedance-2.5-flash": "volcengine:doubao-seedance-2-5-flash",
+        "seedance-2-5-flash": "volcengine:doubao-seedance-2-5-flash",
+        "doubao-seedance-flash": "volcengine:doubao-seedance-2-5-flash",
+        "doubao-seedance-2.5-flash": "volcengine:doubao-seedance-2-5-flash",
+        "pro": "volcengine:doubao-seedance-2-5-260628",
+        "seedance": "volcengine:doubao-seedance-2-5-260628",
+        "seedance2.5": "volcengine:doubao-seedance-2-5-260628",
+        "seedance-2.5": "volcengine:doubao-seedance-2-5-260628",
+        "seedance-2-5": "volcengine:doubao-seedance-2-5-260628",
+        "doubao-seedance-2-5": "volcengine:doubao-seedance-2-5-260628",
+        "doubao-seedance-2.5": "volcengine:doubao-seedance-2-5-260628",
+        "seedance2.0": "volcengine:doubao-seedance-2-0",
+        "seedance-2.0": "volcengine:doubao-seedance-2-0",
+        "seedance-2-0": "volcengine:doubao-seedance-2-0",
+        "doubao-seedance-2.0": "volcengine:doubao-seedance-2-0",
+    },
+    "audio": {
+        "flash": "volcengine:seed-audio-1.0",
+        "seed-audio": "volcengine:seed-audio-1.0",
+        "seedaudio1.0": "volcengine:seed-audio-1.0",
+        "seed-audio-1": "volcengine:seed-audio-1.0",
+        "deepseek-tts": "deepseek:deepseek-tts",
+        "tts": "volcengine:seed-audio-1.0",
+    },
+    "text": {
+        "flash": "deepseek:deepseek-flash",
+        "deepseek-flash": "deepseek:deepseek-flash",
+        "deepseekv4flash": "deepseek:deepseek-flash",
+        "pro": "deepseek:deepseek-v4-pro",
+        "v4-pro": "deepseek:deepseek-v4-pro",
+        "deepseek-pro": "deepseek:deepseek-v4-pro",
+        "deepseek-v4-pro": "deepseek:deepseek-v4-pro",
+        "deepseekv4pro": "deepseek:deepseek-v4-pro",
+        "lite": "volcengine:doubao-seed-2-1-lite-260915",
+        "seed-lite": "volcengine:doubao-seed-2-1-lite-260915",
+        "doubao-lite": "volcengine:doubao-seed-2-1-lite-260915",
+        "doubao-seed-2-1-lite": "volcengine:doubao-seed-2-1-lite-260915",
+        "seed-pro": "volcengine:doubao-seed-2-1-pro-260915",
+        "doubao-pro": "volcengine:doubao-seed-2-1-pro-260915",
+        "doubao-seed-2-1-pro": "volcengine:doubao-seed-2-1-pro-260915",
+        "deepseek-v3-1": "volcengine:deepseek-v3-1",
+        "deepseekv3.1": "volcengine:deepseek-v3-1",
+    },
+}
+
+_ALLOWED_PROVIDER_PREFIXES_BY_MODALITY: dict[str, set[str]] = {
+    "image": {"volcengine"},
+    "video": {"volcengine"},
+    "audio": {"volcengine", "deepseek"},
+    "text": {"deepseek", "volcengine", "openai"},
+}
+
+
+def get_default_node_model_spec(modality: str) -> str:
+    return DEFAULT_NODE_MODELS.get(str(modality or "").strip().lower(), DEFAULT_NODE_MODELS["image"])
+
+
+def format_node_model_label(spec: str | None) -> str:
+    clean = str(spec or "").strip()
+    if not clean:
+        return ""
+    if clean in _ALL_MODEL_LABELS:
+        return _ALL_MODEL_LABELS[clean]
+    for mod in NODE_MODEL_CATALOG:
+        norm, _ = normalize_node_model_spec(mod, clean)
+        if norm and norm in _ALL_MODEL_LABELS:
+            return _ALL_MODEL_LABELS[norm]
+    return clean.split(":", 1)[-1]
+
+
+def normalize_node_model_spec(modality: str, raw_model: Any) -> tuple[str | None, str | None]:
+    """Normalize a node `model` ID/shorthand for `modality`, returning `(canonical_spec, error_msg)`."""
+    if raw_model is None:
+        return None, None
+    raw_s = str(raw_model).strip()
+    if not raw_s or raw_s.lower() in ("none", "null", "default", "auto"):
+        return None, None
+
+    mod = str(modality or "").strip().lower()
+    catalog = NODE_MODEL_CATALOG.get(mod)
+    if not catalog:
+        return raw_s, None
+
+    low = raw_s.lower()
+    compact = "".join(low.split()).replace("_", "-")
+    bare_compact = compact.split(":", 1)[-1] if ":" in compact else compact
+
+    # 1. Exact canonical spec, bare model_id without provider prefix, or human display label
+    for spec, label in catalog:
+        spec_low = spec.lower()
+        spec_bare = spec_low.split(":", 1)[-1]
+        lbl_compact = "".join(label.lower().split()).replace("_", "-")
+        if low == spec_low or bare_compact == spec_bare or compact == lbl_compact or bare_compact == lbl_compact:
+            return spec, None
+
+    # 2. Modality-specific shorthand & synonym lookup (e.g. "flash", "seedream 5.0 flash", "doubao-seedream-5-0-flash")
+    aliases = _MODALITY_MODEL_ALIASES.get(mod, {})
+    if compact in aliases:
+        return aliases[compact], None
+    if bare_compact in aliases:
+        return aliases[bare_compact], None
+
+    # 3. Detect cross-modality mistakes (e.g., passing `deepseek-flash` or `seedance` to an `image` node)
+    for other_mod, other_items in NODE_MODEL_CATALOG.items():
+        if other_mod == mod:
+            continue
+        other_aliases = _MODALITY_MODEL_ALIASES.get(other_mod, {})
+        matched_other: str | None = None
+        for o_spec, o_lbl in other_items:
+            o_low = o_spec.lower()
+            o_bare = o_low.split(":", 1)[-1]
+            o_lbl_c = "".join(o_lbl.lower().split()).replace("_", "-")
+            if low == o_low or bare_compact == o_bare or compact == o_lbl_c:
+                matched_other = o_spec
+                break
+        if not matched_other and bare_compact not in ("flash", "pro", "lite", "fast"):
+            matched_other = other_aliases.get(compact) or other_aliases.get(bare_compact)
+        if matched_other:
+            opts_str = " | ".join(f"{s} ({lbl})" for s, lbl in catalog)
+            return None, (
+                f"模型 '{raw_s}' 属于 {other_mod} 模态，不能用于 {mod} 节点；"
+                f"{mod} 节点可选模型为: {opts_str}"
+            )
+
+    # 4. Allow custom Volcengine Ark Endpoint IDs (`volcengine:ep-...` or `ep-...`) & OpenAI-compat text specs
+    allowed_provs = _ALLOWED_PROVIDER_PREFIXES_BY_MODALITY.get(mod, set())
+    if bare_compact.startswith("ep-") and "volcengine" in allowed_provs:
+        ep_id = raw_s.split(":", 1)[-1].strip() if ":" in raw_s else raw_s
+        return f"volcengine:{ep_id}", None
+    if ":" in raw_s:
+        prov, mid = raw_s.split(":", 1)
+        prov_low = prov.strip().lower()
+        mid_clean = mid.strip()
+        if prov_low == "openai" and mod == "text" and mid_clean:
+            return f"openai:{mid_clean}", None
+
+    opts_str = " | ".join(f"{s} ({lbl})" for s, lbl in catalog)
+    return None, f"不支持的 {mod} 节点模型 '{raw_s}'；可选标准模型为: {opts_str}"
 
 
 def _as_str_list(val: Any) -> list[str]:
@@ -245,6 +696,7 @@ def _is_asset_authorized(
     requester_user_id: str | None,
     asset_canvas: Canvas | None = None,
     authorized_canvas_ids: set[str] | None = None,
+    accessible_team_ids: set[str] | None = None,
 ) -> bool:
     meta = dict(asset.meta or {})
     if meta.get("deleted_from_library"):
@@ -263,15 +715,26 @@ def _is_asset_authorized(
         and asset_canvas.space_type == canvas.space_type
         and asset_canvas.team_id == canvas.team_id
     ):
+        if canvas.space_type == "team":
+            if not canvas.team_id:
+                return False
+            if accessible_team_ids is not None and str(canvas.team_id) not in accessible_team_ids:
+                return False
         return True
     if (
         canvas.space_type == "team"
+        and bool(canvas.team_id)
         and meta.get("space_type") == "team"
         and bool(meta.get("saved"))
     ):
-        if asset_canvas is not None and asset_canvas.team_id and canvas.team_id:
-            return asset_canvas.team_id == canvas.team_id
-        return True
+        if accessible_team_ids is not None and str(canvas.team_id) not in accessible_team_ids:
+            return False
+        eff_tid = (
+            str(asset_canvas.team_id).strip()
+            if (asset_canvas is not None and asset_canvas.team_id)
+            else str(meta.get("team_id") or "").strip()
+        )
+        return bool(eff_tid) and str(eff_tid) == str(canvas.team_id)
     return False
 
 

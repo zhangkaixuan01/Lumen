@@ -63,6 +63,75 @@ async def _emit_cost(deps: AgentDeps) -> None:
     )
 
 
+def format_spatial_annotation_loc(ann: dict[str, Any]) -> str:
+    """Format spatial annotation coordinates (`x_pct/y_pct`, `x/y`, `region_norm`, `mask_bbox_pct`)."""
+    kind = str(ann.get("kind") or ann.get("type") or "region").strip().lower()
+    pnorm = ann.get("point_norm") or ann.get("point")
+    ann_pa = ann.get("point_anchor") or ann.get("center")
+    reg_n = ann.get("region_norm") or ann.get("bbox_norm") or ann.get("rect_norm")
+    mask_bb = ann.get("mask_bbox_pct")
+
+    loc_str = ""
+    if (kind == "point" or isinstance(pnorm, dict)) and isinstance(pnorm, dict):
+        try:
+            if "x_pct" in pnorm or "y_pct" in pnorm:
+                px_pct = max(0, min(100, round(float(pnorm.get("x_pct", 0.0) or 0.0))))
+                py_pct = max(0, min(100, round(float(pnorm.get("y_pct", 0.0) or 0.0))))
+                loc_str = f"点选(左起{px_pct}%,上起{py_pct}%)"
+            elif any(k in pnorm for k in ("x", "y", "u", "v")):
+                ux = float(pnorm.get("x", pnorm.get("u", 0.0)) or 0.0)
+                uy = float(pnorm.get("y", pnorm.get("v", 0.0)) or 0.0)
+                if 0.0 <= ux <= 1.0 and 0.0 <= uy <= 1.0:
+                    px_pct = max(0, min(100, round(ux * 100.0)))
+                    py_pct = max(0, min(100, round(uy * 100.0)))
+                else:
+                    px_pct = max(0, min(100, round(ux)))
+                    py_pct = max(0, min(100, round(uy)))
+                loc_str = f"点选(左起{px_pct}%,上起{py_pct}%)"
+        except (TypeError, ValueError):
+            pass
+
+    if not loc_str and isinstance(reg_n, dict) and any(k in reg_n for k in ("x", "y", "w", "h")):
+        try:
+            bx = float(reg_n.get("x", 0.0) or 0.0)
+            by = float(reg_n.get("y", 0.0) or 0.0)
+            bw = float(reg_n.get("w", 0.0) or 0.0)
+            bh = float(reg_n.get("h", 0.0) or 0.0)
+            if max(abs(bx), abs(by), abs(bw), abs(bh)) <= 1.05:
+                x0_p = max(0, min(100, round(bx * 100.0)))
+                y0_p = max(0, min(100, round(by * 100.0)))
+                x1_p = max(x0_p, min(100, round((bx + bw) * 100.0)))
+                y1_p = max(y0_p, min(100, round((by + bh) * 100.0)))
+                loc_str = f"框选(左起{x0_p}%~{x1_p}%,上起{y0_p}%~{y1_p}%)"
+            else:
+                loc_str = f"框选(x={bx:.2f},y={by:.2f},w={bw:.2f},h={bh:.2f})"
+        except (TypeError, ValueError):
+            pass
+
+    if not loc_str and isinstance(mask_bb, dict) and ("x0" in mask_bb or "x1" in mask_bb):
+        try:
+            x0_p = max(0, min(100, round(float(mask_bb.get("x0", 0) or 0))))
+            y0_p = max(0, min(100, round(float(mask_bb.get("y0", 0) or 0))))
+            x1_p = max(x0_p, min(100, round(float(mask_bb.get("x1", 100) or 100))))
+            y1_p = max(y0_p, min(100, round(float(mask_bb.get("y1", 100) or 100))))
+            loc_str = f"框选(左起{x0_p}%~{x1_p}%,上起{y0_p}%~{y1_p}%)"
+        except (TypeError, ValueError):
+            pass
+
+    if not loc_str and all(k in ann for k in ("x", "y", "w", "h")):
+        loc_str = f"框选({ann['x']},{ann['y']},{ann['w']}x{ann['h']})"
+
+    if not loc_str and isinstance(ann_pa, dict) and ("x" in ann_pa or "cx" in ann_pa):
+        try:
+            cx = int(float(ann_pa.get("x", ann_pa.get("cx", 0.0))))
+            cy = int(float(ann_pa.get("y", ann_pa.get("cy", 0.0))))
+            loc_str = f"中心({cx},{cy})"
+        except (TypeError, ValueError):
+            pass
+
+    return loc_str
+
+
 async def _drain_steers_suffix(deps: AgentDeps) -> str:
     """Atomically drain live mid-run user steer messages (FOR UPDATE session on PG; caller session on SQLite)."""
     import app.agents.canvas_agent as _ca
@@ -120,8 +189,13 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             if isinstance(a, dict) and a.get("node_id"):
                 extra_node_ids.add(str(a["node_id"]))
         for ann in list(s.get("annotations") or []):
-            if isinstance(ann, dict) and ann.get("node_id"):
-                extra_node_ids.add(str(ann["node_id"]))
+            if isinstance(ann, dict):
+                ann_tid = ann.get("target_node_id") or ann.get("node_id")
+                if ann_tid:
+                    extra_node_ids.add(str(ann_tid))
+                for mtid in list(ann.get("target_node_ids") or []):
+                    if mtid:
+                        extra_node_ids.add(str(mtid))
     missing_ids = [nid for nid in extra_node_ids if nid not in deps.aliases.id_to_alias]
     if missing_ids and deps.db is not None and deps.canvas_id:
         try:
@@ -167,7 +241,11 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             deps.latest_user_text = f"{deps.latest_user_text}\n{txt}".strip()[-4000:]
             for cand_nid, cand_al in deps.aliases.id_to_alias.items():
                 cand_title = deps.aliases.id_to_title.get(cand_nid, "")
-                if cand_al in txt or cand_nid in txt or (cand_title and f"@{cand_title}" in txt):
+                if (
+                    cand_al in txt
+                    or cand_nid in txt
+                    or (cand_title and (f"@{cand_title}" in txt or f"[{cand_title}]" in txt))
+                ):
                     referenced_node_ids.add(cand_nid)
 
         sel_labels: list[str] = []
@@ -223,46 +301,27 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             deps.spatial_annotations.extend(s_anns)
             ann_descs: list[str] = []
             for a_idx, ann in enumerate(s_anns, 1):
-                ann_nid = str(ann.get("node_id") or "").strip()
+                ann_nid = str(ann.get("target_node_id") or ann.get("node_id") or "").strip()
                 if ann_nid:
                     referenced_node_ids.add(ann_nid)
                     ann_al = deps.aliases.alias_of(ann_nid)
-                    ann_title = deps.aliases.id_to_title.get(ann_nid, "")
+                    ann_title = (
+                        deps.aliases.id_to_title.get(ann_nid, "")
+                        or str(ann.get("target_node_title") or "").strip()
+                    )
                     target_lbl = f"{ann_al}「{ann_title}」" if ann_title else ann_al
                 else:
-                    target_lbl = "画布区域"
+                    multi_lbls: list[str] = []
+                    for mtid_raw in list(ann.get("target_node_ids") or [])[:4]:
+                        mtid = str(mtid_raw or "").strip()
+                        if mtid:
+                            referenced_node_ids.add(mtid)
+                            m_al = deps.aliases.alias_of(mtid)
+                            m_title = deps.aliases.id_to_title.get(mtid, "")
+                            multi_lbls.append(f"{m_al}「{m_title}」" if m_title else m_al)
+                    target_lbl = "、".join(multi_lbls) if multi_lbls else "画布区域"
 
-                kind = str(ann.get("kind") or ann.get("type") or "region").strip().lower()
-                loc_str = ""
-                pnorm = ann.get("point_norm") or ann.get("point")
-                ann_pa = ann.get("point_anchor") or ann.get("center")
-                bbox_n = ann.get("bbox_norm") or ann.get("rect_norm")
-                if (kind == "point" or isinstance(pnorm, dict)) and isinstance(pnorm, dict):
-                    try:
-                        ux = float(pnorm.get("x", pnorm.get("u", 0.0)))
-                        uy = float(pnorm.get("y", pnorm.get("v", 0.0)))
-                        loc_str = f"点选({ux:.2f},{uy:.2f})"
-                    except (TypeError, ValueError):
-                        pass
-                elif isinstance(bbox_n, dict):
-                    try:
-                        bx = float(bbox_n.get("x", 0.0))
-                        by = float(bbox_n.get("y", 0.0))
-                        bw = float(bbox_n.get("w", 0.0))
-                        bh = float(bbox_n.get("h", 0.0))
-                        loc_str = f"框选(x={bx:.2f},y={by:.2f},w={bw:.2f},h={bh:.2f})"
-                    except (TypeError, ValueError):
-                        pass
-                elif all(k in ann for k in ("x", "y", "w", "h")):
-                    loc_str = f"框选({ann['x']},{ann['y']},{ann['w']}x{ann['h']})"
-
-                if not loc_str and isinstance(ann_pa, dict) and ("x" in ann_pa or "cx" in ann_pa):
-                    try:
-                        cx = int(float(ann_pa.get("x", ann_pa.get("cx", 0.0))))
-                        cy = int(float(ann_pa.get("y", ann_pa.get("cy", 0.0))))
-                        loc_str = f"中心({cx},{cy})"
-                    except (TypeError, ValueError):
-                        pass
+                loc_str = format_spatial_annotation_loc(ann)
 
                 note = str(
                     ann.get("note") or ann.get("comment") or ann.get("label") or ann.get("text") or ""
@@ -292,13 +351,21 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         deps.unapproved_spent_cny = 0.0
     if hasattr(deps, "pending_spec_confirmation"):
         deps.pending_spec_confirmation = False
-    for ref_nid in referenced_node_ids:
+    if referenced_node_ids:
+        for ref_nid in referenced_node_ids:
+            if hasattr(deps, "node_retry_counts") and isinstance(deps.node_retry_counts, dict):
+                deps.node_retry_counts.pop(ref_nid, None)
+            if hasattr(deps, "node_aesthetic_reroll_counts") and isinstance(
+                deps.node_aesthetic_reroll_counts, dict
+            ):
+                deps.node_aesthetic_reroll_counts.pop(ref_nid, None)
+    else:
         if hasattr(deps, "node_retry_counts") and isinstance(deps.node_retry_counts, dict):
-            deps.node_retry_counts.pop(ref_nid, None)
+            deps.node_retry_counts.clear()
         if hasattr(deps, "node_aesthetic_reroll_counts") and isinstance(
             deps.node_aesthetic_reroll_counts, dict
         ):
-            deps.node_aesthetic_reroll_counts.pop(ref_nid, None)
+            deps.node_aesthetic_reroll_counts.clear()
     reset_loop_breaker(deps)
     return "\n\n【用户中途插话（请立即优先响应并在下一步调整）】\n" + "\n".join(lines)
 

@@ -107,14 +107,28 @@ class ModelRegistry:
         return self.resolve_llm(normalized)
 
     def resolve_llm(self, spec: str | None = None) -> tuple[LLMProvider, str]:
-        provider_name, model_id = parse_model_spec(spec or self.default_spec("llm"))
+        eff_spec = (spec or "").strip()
+        if eff_spec and ":" not in eff_spec:
+            from app.agents.ops.serializers import normalize_node_model_spec
+
+            norm, _ = normalize_node_model_spec("text", eff_spec)
+            if norm:
+                eff_spec = norm
+        provider_name, model_id = parse_model_spec(eff_spec or self.default_spec("llm"))
         provider = self._llm.get(provider_name)
         if provider is None:
             raise ValueError(f"Unknown LLM provider {provider_name!r}. Registered: {list(self._llm)}")
         return provider, model_id
 
     def resolve_image(self, spec: str | None = None) -> tuple[ImageGenProvider, str]:
-        provider_name, model_id = parse_model_spec(spec or self.default_spec("image"))
+        eff_spec = (spec or "").strip()
+        if eff_spec and ":" not in eff_spec:
+            from app.agents.ops.serializers import normalize_node_model_spec
+
+            norm, _ = normalize_node_model_spec("image", eff_spec)
+            if norm:
+                eff_spec = norm
+        provider_name, model_id = parse_model_spec(eff_spec or self.default_spec("image"))
         provider = self._image.get(provider_name)
         if provider is None:
             raise ValueError(
@@ -123,7 +137,14 @@ class ModelRegistry:
         return provider, model_id
 
     def resolve_video(self, spec: str | None = None) -> tuple[VideoGenProvider, str]:
-        provider_name, model_id = parse_model_spec(spec or self.default_spec("video"))
+        eff_spec = (spec or "").strip()
+        if eff_spec and ":" not in eff_spec:
+            from app.agents.ops.serializers import normalize_node_model_spec
+
+            norm, _ = normalize_node_model_spec("video", eff_spec)
+            if norm:
+                eff_spec = norm
+        provider_name, model_id = parse_model_spec(eff_spec or self.default_spec("video"))
         provider = self._video.get(provider_name)
         if provider is None:
             raise ValueError(
@@ -133,6 +154,12 @@ class ModelRegistry:
 
     def resolve_audio(self, spec: str | None = None) -> tuple[AudioProvider, str]:
         raw = (spec or "").strip()
+        if raw and ":" not in raw and raw.lower() not in ("deepseek", "deepseek-tts"):
+            from app.agents.ops.serializers import normalize_node_model_spec
+
+            norm, _ = normalize_node_model_spec("audio", raw)
+            if norm:
+                raw = norm
         if raw.lower().startswith("deepseek:"):
             _, model_id = parse_model_spec(raw)
             return self._audio["deepseek"], (model_id or "deepseek-tts")

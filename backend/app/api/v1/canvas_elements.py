@@ -9,6 +9,7 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.ops.serializers import normalize_edge_slot, normalize_node_model_spec
 from app.api.deps import can_manage_canvas, get_editable_canvas
 from app.core.database import get_db
 from app.core.events import CanvasEvent
@@ -22,6 +23,7 @@ from app.models.user import User
 from app.schemas.canvas import (
     EdgeCreate,
     EdgeRead,
+    EdgeUpdate,
     NodeCreate,
     NodeRead,
     NodeUpdate,
@@ -239,7 +241,14 @@ async def update_node(
 
     updates = payload.model_dump(exclude_unset=True)
     if "config" in updates and updates["config"] is not None:
-        node.config = {**dict(node.config or {}), **updates.pop("config")}
+        cfg_patch = dict(updates.pop("config"))
+        merged_cfg = {**dict(node.config or {}), **cfg_patch}
+        if "model" in cfg_patch and cfg_patch.get("model"):
+            norm_m, _ = normalize_node_model_spec(node.node_type, cfg_patch.get("model"))
+            if norm_m:
+                merged_cfg["model"] = norm_m
+            merged_cfg.pop("model_source", None)
+        node.config = merged_cfg
         flag_modified(node, "config")
     if "output" in updates and updates["output"] is not None:
         node.output = {**dict(node.output or {}), **updates.pop("output")}
@@ -331,6 +340,19 @@ async def create_edge(
     if await db.get(CanvasEdge, edge_id) is not None:
         edge_id = generate_id("edg")
 
+    edge_meta_in = dict(payload.edge_meta or {})
+    if "slot" in edge_meta_in:
+        raw_slot = edge_meta_in.get("slot")
+        if raw_slot is None or str(raw_slot).strip() == "":
+            edge_meta_in.pop("slot", None)
+        else:
+            norm_slot, slot_err = normalize_edge_slot(raw_slot)
+            if slot_err is not None or norm_slot is None:
+                raise HTTPException(
+                    status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}"
+                )
+            edge_meta_in["slot"] = norm_slot
+
     edge = CanvasEdge(
         id=edge_id,
         canvas_id=canvas_id,
@@ -338,10 +360,50 @@ async def create_edge(
         target_node_id=payload.target_node_id,
         source_handle=payload.source_handle,
         target_handle=payload.target_handle,
-        edge_meta=dict(payload.edge_meta),
+        edge_meta=edge_meta_in,
     )
     canvas.updated_at = datetime.now(UTC)
     db.add(edge)
+    await db.commit()
+    await db.refresh(edge)
+    return EdgeRead.model_validate(edge)
+
+
+@router.patch("/{canvas_id}/edges/{edge_id}", response_model=EdgeRead)
+async def update_edge(
+    canvas_id: str,
+    edge_id: str,
+    payload: EdgeUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> EdgeRead:
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    edge = await db.get(CanvasEdge, edge_id)
+    if edge is None or edge.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Edge not found")
+
+    updates = payload.model_dump(exclude_unset=True)
+    if "edge_meta" in updates and updates["edge_meta"] is not None:
+        merged_meta = {**dict(edge.edge_meta or {}), **dict(updates.pop("edge_meta"))}
+        if "slot" in merged_meta:
+            raw_slot = merged_meta.get("slot")
+            if raw_slot is None or str(raw_slot).strip() == "":
+                merged_meta.pop("slot", None)
+            else:
+                norm_slot, slot_err = normalize_edge_slot(raw_slot)
+                if slot_err is not None or norm_slot is None:
+                    raise HTTPException(
+                        status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}"
+                    )
+                merged_meta["slot"] = norm_slot
+        edge.edge_meta = merged_meta
+        flag_modified(edge, "edge_meta")
+
+    for field_name, value in updates.items():
+        setattr(edge, field_name, value)
+    canvas.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(edge)
     return EdgeRead.model_validate(edge)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import io
 import ipaddress
 import mimetypes
@@ -10,8 +11,10 @@ import re
 import socket
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -19,7 +22,6 @@ import imageio_ffmpeg
 from PIL import Image, ImageOps
 
 from app.core.config import get_settings
-from app.services.video_clip import probe_video_stream_sync
 from app.storage import StorageProvider, get_storage_provider
 
 MAX_STUDIO_IMAGE_PIXELS = 64_000_000
@@ -27,6 +29,131 @@ STUDIO_MAX_MEDIA_BYTES = 150 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
 
 _GRID_RE = re.compile(r"^\s*(\d+)\s*[xX×*]\s*(\d+)\s*$")
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_CLOUD_IMDS_IPS = frozenset({"169.254.169.254", "100.100.100.200"})
+
+
+class SubprocessCancelToken:
+    """Thread-safe tracker for child `Popen` processes so Stage B timeouts kill & reap FFmpeg before tempdir cleanup."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._procs: list[subprocess.Popen[Any]] = []
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def has_active_procs(self) -> bool:
+        with self._lock:
+            return bool(self._procs)
+
+    def register(self, proc: subprocess.Popen[Any]) -> None:
+        kill_now = False
+        with self._lock:
+            if self._cancelled:
+                kill_now = True
+            else:
+                self._procs.append(proc)
+        if kill_now:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def unregister(self, proc: subprocess.Popen[Any]) -> None:
+        with self._lock:
+            if proc in self._procs:
+                self._procs.remove(proc)
+
+    def cancel_and_kill_all(self, wait_timeout_sec: float = 3.0) -> None:
+        with self._lock:
+            self._cancelled = True
+            procs = list(self._procs)
+            self._procs.clear()
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        deadline = time.monotonic() + max(0.2, wait_timeout_sec)
+        for proc in procs:
+            if proc.poll() is None:
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=min(0.6, rem))
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+                    except Exception:
+                        pass
+
+
+_ACTIVE_CANCEL_TOKEN: contextvars.ContextVar[SubprocessCancelToken | None] = (
+    contextvars.ContextVar("studio_subprocess_cancel_token", default=None)
+)
+
+
+def activate_subprocess_cancel_token(
+    token: SubprocessCancelToken,
+) -> contextvars.Token[SubprocessCancelToken | None]:
+    return _ACTIVE_CANCEL_TOKEN.set(token)
+
+
+def reset_subprocess_cancel_token(
+    ctx_token: contextvars.Token[SubprocessCancelToken | None],
+) -> None:
+    _ACTIVE_CANCEL_TOKEN.reset(ctx_token)
+
+
+def run_ffmpeg_killable(
+    cmd: list[str],
+    *,
+    cwd: str | None = None,
+    timeout: float = 180.0,
+    text: bool = True,
+    cancel_token: SubprocessCancelToken | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """Execute `cmd` via tracked `Popen` so outer `asyncio.wait_for` timeouts terminate/kill FFmpeg cleanly."""
+    token = cancel_token if cancel_token is not None else _ACTIVE_CANCEL_TOKEN.get()
+    if token is not None and token.cancelled:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        text=text,
+        encoding="utf-8" if text else None,
+        errors="replace" if text else None,
+    )
+    if token is not None:
+        token.register(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.communicate(timeout=3.0)
+        except Exception:
+            pass
+        raise
+    finally:
+        if token is not None:
+            token.unregister(proc)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def parse_grid_spec(grid: str) -> tuple[int, int]:
@@ -41,12 +168,13 @@ def parse_grid_spec(grid: str) -> tuple[int, int]:
 
 
 def _is_disallowed_ip(ip_str: str) -> bool:
-    """Return True if `ip_str` is loopback, link-local, RFC1918 private, multicast, or unspecified."""
+    """Return True if `ip_str` is non-global (e.g. 100.64.0.0/10), loopback, link-local, private, or reserved."""
     addr = ipaddress.ip_address(ip_str)
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
     return bool(
-        addr.is_loopback
+        not addr.is_global
+        or addr.is_loopback
         or addr.is_link_local
         or addr.is_private
         or addr.is_multicast
@@ -76,7 +204,7 @@ def _configured_public_storage_origins() -> list[str]:
             val = f"https://{val}"
         parsed = urlparse(val)
         host = (parsed.hostname or "").strip().lower()
-        if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"):
+        if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", *_CLOUD_IMDS_IPS):
             continue
         candidates.append(val)
     return candidates
@@ -123,6 +251,7 @@ def validate_safe_studio_url(
                 check_ip.is_loopback
                 or check_ip.is_link_local
                 or check_ip.is_unspecified
+                or str(check_ip) in _CLOUD_IMDS_IPS
                 or not matches_configured_storage
             ):
                 raise ValueError(f"拒绝访问受限内网或本地地址 ({hostname})")
@@ -155,6 +284,7 @@ def validate_safe_studio_url(
                 eff_ip.is_loopback
                 or eff_ip.is_link_local
                 or eff_ip.is_unspecified
+                or str(eff_ip) in _CLOUD_IMDS_IPS
                 or not matches_configured_storage
             ):
                 raise ValueError(f"拒绝访问解析至内网或受限地址的媒体链接 ({hostname} -> {ip_str})")
@@ -234,7 +364,7 @@ def load_studio_media_bytes_sync(
         return raw, mime
 
     current_url = validate_safe_studio_url(clean_url)
-    with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
+    with httpx.Client(timeout=timeout_sec, follow_redirects=False, trust_env=False) as client:
         for _hop in range(4):
             with client.stream("GET", current_url) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
@@ -390,7 +520,14 @@ def extract_video_frame_sync(
         raise ValueError("视频源文件不存在，无法抽帧")
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    _, duration = probe_video_stream_sync(ffmpeg_exe, video_path)
+    probe_proc = run_ffmpeg_killable(
+        [ffmpeg_exe, "-hide_banner", "-i", str(video_path)],
+        timeout=30,
+    )
+    duration = 0.0
+    m_dur = _DURATION_RE.search(probe_proc.stderr or "")
+    if m_dur:
+        duration = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
 
     attempts: list[list[str]] = []
     if which == "first":
@@ -428,12 +565,8 @@ def extract_video_frame_sync(
                 "png",
                 str(out_png.resolve()),
             ]
-            proc = subprocess.run(
+            proc = run_ffmpeg_killable(
                 cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=45,
             )
             if proc.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:

@@ -124,8 +124,14 @@ class VolcengineImageProvider(ImageGenProvider):
             "watermark": _parse_bool(req.watermark),
         }
         ref_urls = list(req.reference_image_urls)
-        if req.mask_image_url and req.mask_image_url not in ref_urls and len(ref_urls) < 10:
-            ref_urls.append(req.mask_image_url)
+        if req.mask_image_url:
+            if req.mask_image_url in ref_urls:
+                ref_urls.remove(req.mask_image_url)
+            if len(ref_urls) < 10:
+                if ref_urls:
+                    ref_urls.insert(1, req.mask_image_url)
+                else:
+                    ref_urls.append(req.mask_image_url)
         if ref_urls:
             if len(ref_urls) > 10:
                 raise ValueError("Seedream supports at most 10 reference images.")

@@ -245,6 +245,23 @@ async def _persist_run_state(
         # Note: `queued_steers` in `state` is intentionally preserved untouched unless explicitly drained!
         state["alias_refs"] = deps.aliases.export_refs()
         state["spatial_annotations"] = deps.spatial_annotations
+        state["explicit_character_ids"] = list(
+            dict.fromkeys(
+                str(cid).strip()
+                for cid in list(getattr(deps, "explicit_character_ids", None) or [])
+                if str(cid or "").strip()
+            )
+        )
+        state["selected_node_ids"] = list(
+            dict.fromkeys(
+                str(sid).strip()
+                for sid in list(getattr(deps, "selected_node_ids", None) or [])
+                if str(sid or "").strip()
+            )
+        )
+        state["attachments"] = [
+            dict(a) for a in list(getattr(deps, "attachments", None) or []) if isinstance(a, dict)
+        ]
         state["changeset"] = deps.changeset
         state["executed_tool_calls"] = deps.executed_tool_calls
         state["steps"] = deps.steps

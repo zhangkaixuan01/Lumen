@@ -68,6 +68,7 @@ import {
   IMAGE_MODELS,
   IMAGE_RATIO_SPECS,
   IMAGE_RESOLUTIONS,
+  resolveCanonicalNodeModel,
   type ImageModelMeta,
   type ImageRatio,
   type ImageResolution,
@@ -152,10 +153,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     };
   }, [id]);
 
-  const [selectedModel, setSelectedModel] = useState(
-    data.model && IMAGE_MODELS.some((m) => m.id === data.model)
-      ? data.model
-      : IMAGE_MODELS[0].id,
+  const [selectedModel, setSelectedModel] = useState(() =>
+    resolveCanonicalNodeModel('image', data.model),
   );
   const [ratio, setRatio] = useState<ImageRatio>(
     getImageRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio,
@@ -219,8 +218,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model && IMAGE_MODELS.some((m) => m.id === data.model)) {
-      setSelectedModel(data.model);
+    if (data.model) {
+      setSelectedModel(resolveCanonicalNodeModel('image', data.model));
     }
   }, [data.model]);
 

@@ -27,7 +27,7 @@ from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.services.audio_clip import probe_audio_duration_sync
-from app.services.image_studio import load_studio_media_to_path_sync
+from app.services.image_studio import load_studio_media_to_path_sync, run_ffmpeg_killable
 from app.services.video_clip import (
     SUBTITLE_FORCE_STYLE,
     build_normalized_srt,
@@ -100,12 +100,8 @@ def _is_svg_output(out: dict[str, Any]) -> bool:
 
 def _probe_clip_details_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float, int, int]:
     """Return `(has_audio_stream, duration_seconds, width, height)` by inspecting `ffmpeg -i` stderr."""
-    proc = subprocess.run(
+    proc = run_ffmpeg_killable(
         [ffmpeg_exe, "-hide_banner", "-i", str(clip_path)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=30,
     )
     stderr = proc.stderr or ""
@@ -393,12 +389,8 @@ def _run_ffmpeg_pipeline_sync(
                 str(norm_path),
             ]
 
-        res = subprocess.run(
+        res = run_ffmpeg_killable(
             cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=180,
         )
         if res.returncode != 0 or not norm_path.is_file():
@@ -434,12 +426,8 @@ def _run_ffmpeg_pipeline_sync(
             "+faststart",
             str(final_path),
         ]
-        cres = subprocess.run(
+        cres = run_ffmpeg_killable(
             concat_cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=180,
         )
         if cres.returncode != 0 or not final_path.is_file():
@@ -461,12 +449,8 @@ def _run_ffmpeg_pipeline_sync(
             "copy",
             str(joined_path),
         ]
-        cres = subprocess.run(
+        cres = run_ffmpeg_killable(
             concat_cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=180,
         )
         if cres.returncode != 0 or not joined_path.is_file():
@@ -505,12 +489,8 @@ def _run_ffmpeg_pipeline_sync(
                 "+faststart",
                 str(final_path),
             ]
-            mres = subprocess.run(
+            mres = run_ffmpeg_killable(
                 mix_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=180,
             )
             if mres.returncode != 0 or not final_path.is_file():
@@ -527,11 +507,11 @@ def _run_ffmpeg_pipeline_sync(
                 base_trim_db = min(-3.0, clamped_bgm_db + 6.0)
                 duck_fc = (
                     f"{bgm_prep},volume={base_trim_db:.1f}dB[bgm_pre];"
-                    "[0:a]asplit=2[vo_sc][vo_fg];"
+                    f"[0:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_fg];"
                     "[bgm_pre][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=35:release=350[bgm_duck];"
                     "[vo_fg][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
                 )
-                sc_res = subprocess.run(
+                sc_res = run_ffmpeg_killable(
                     [
                         ffmpeg_exe,
                         "-y",
@@ -558,10 +538,6 @@ def _run_ffmpeg_pipeline_sync(
                         "+faststart",
                         str(final_path),
                     ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=180,
                 )
                 mix_succeeded = sc_res.returncode == 0 and final_path.is_file()
@@ -571,7 +547,7 @@ def _run_ffmpeg_pipeline_sync(
                     f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];"
                     "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
                 )
-                mres = subprocess.run(
+                mres = run_ffmpeg_killable(
                     [
                         ffmpeg_exe,
                         "-y",
@@ -598,10 +574,6 @@ def _run_ffmpeg_pipeline_sync(
                         "+faststart",
                         str(final_path),
                     ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=180,
                 )
                 if mres.returncode != 0 or not final_path.is_file():
@@ -616,13 +588,13 @@ def _run_ffmpeg_pipeline_sync(
             )
             base_trim_db = min(-4.0, clamped_bgm_db + 5.0)
             duck_fc = (
-                "[1:a]asplit=2[vo_sc][vo_main];"
+                f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_main];"
                 "[0:a][vo_main]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[fg];"
                 f"{bgm_prep},volume={base_trim_db:.1f}dB[bgm_pre];"
                 "[bgm_pre][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=35:release=350[bgm_duck];"
                 "[fg][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
             )
-            sc_res = subprocess.run(
+            sc_res = run_ffmpeg_killable(
                 [
                     ffmpeg_exe,
                     "-y",
@@ -651,10 +623,6 @@ def _run_ffmpeg_pipeline_sync(
                     "+faststart",
                     str(final_path),
                 ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=180,
             )
             if sc_res.returncode != 0 or not final_path.is_file():
@@ -662,7 +630,7 @@ def _run_ffmpeg_pipeline_sync(
                     f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];"
                     "[0:a][1:a][bgm]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0[aout]"
                 )
-                mres = subprocess.run(
+                mres = run_ffmpeg_killable(
                     [
                         ffmpeg_exe,
                         "-y",
@@ -691,10 +659,6 @@ def _run_ffmpeg_pipeline_sync(
                         "+faststart",
                         str(final_path),
                     ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=180,
                 )
                 if mres.returncode != 0 or not final_path.is_file():
@@ -742,13 +706,9 @@ def _burn_subtitles_on_rough_cut_sync(
         "+faststart",
         str(out_subbed.resolve()),
     ]
-    res = subprocess.run(
+    res = run_ffmpeg_killable(
         cmd,
         cwd=str(work_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=180,
     )
     if res.returncode != 0 or not out_subbed.is_file():
@@ -787,9 +747,9 @@ def render_rough_cut_media_sync(
             counts = Counter(valid_hints)
             eff_ratio = max(counts.keys(), key=lambda r: counts[r])
 
-    dims_for_ratio = (
-        [d for d in (node_dim_hints or []) if d[0] > 0 and d[1] > 0] or clip_dims
-    )
+    dims_for_ratio = clip_dims or [
+        d for d in (node_dim_hints or []) if d[0] > 0 and d[1] > 0
+    ]
     target_w, target_h, resolved_ratio = resolve_rough_cut_canvas_size(
         ratio=eff_ratio,
         resolution=resolution,
@@ -991,8 +951,13 @@ async def export_storyboard_rough_cut(
             r_hint = str(v_out.get("ratio") or v_params.get("ratio") or "").strip()
             if r_hint:
                 node_ratio_hints.append(r_hint)
-            if vn.width and vn.height and float(vn.width) > 0 and float(vn.height) > 0:
-                node_dim_hints.append((int(round(float(vn.width))), int(round(float(vn.height)))))
+            try:
+                ow = float(v_out.get("width") or 0)
+                oh = float(v_out.get("height") or 0)
+            except (TypeError, ValueError):
+                ow, oh = 0.0, 0.0
+            if ow > 0 and oh > 0:
+                node_dim_hints.append((int(round(ow)), int(round(oh))))
 
         try:
             final_bytes, total_dur, target_w, target_h, resolved_ratio = await asyncio.to_thread(

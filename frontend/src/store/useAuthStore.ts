@@ -97,6 +97,9 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
   setSession: (token, user) => {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
     localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
+    if (user?.preferences?.media_tier) {
+      usePreferencesStore.getState().hydrateUserMediaTier(user.preferences.media_tier);
+    }
     set({ token, user });
   },
 
@@ -118,6 +121,9 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
       const freshUser = await fetchCurrentUser();
       if (get().token !== token) return;
       localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(freshUser));
+      if (freshUser?.preferences?.media_tier) {
+        usePreferencesStore.getState().hydrateUserMediaTier(freshUser.preferences.media_tier);
+      }
       set({ user: freshUser });
     } catch {
       if (get().token !== token) return;

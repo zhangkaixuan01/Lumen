@@ -411,6 +411,13 @@ async def execute_generation_task(
         node_cfg = dict(node.config or {})
         prompt_to_run = str(node_cfg.get("prompt") or task.instruction or node.title or "").strip()
         params_to_run = {**dict(payload.get("params") or {}), **dict(node_cfg.get("params") or {})}
+        task_char_ids = [
+            str(cid).strip()
+            for cid in list((task.result_payload or {}).get("character_ids") or [])
+            if str(cid or "").strip()
+        ]
+        if task_char_ids:
+            params_to_run["_explicit_character_ids"] = task_char_ids
         model_spec = node_cfg.get("model") or payload.get("model_spec")
         ephemeral_inpaint = (
             dict(payload["ephemeral_inpaint"])
@@ -436,6 +443,16 @@ async def execute_generation_task(
                 allow_sandbox=allow_sandbox,
                 inject_upstream_text=True,
                 ephemeral_inpaint=ephemeral_inpaint,
+            )
+            sub_grp_before = (
+                output.pop("_updated_subtitle_group_before", None)
+                if isinstance(output, dict)
+                else None
+            )
+            layer_grp_before = (
+                output.pop("_updated_layer_group_before", None)
+                if isinstance(output, dict)
+                else None
             )
             task = (
                 await db.scalar(
@@ -468,18 +485,36 @@ async def execute_generation_task(
                 sub_ts = (
                     sub_nd.updated_at.isoformat() if sub_nd and sub_nd.updated_at else ""
                 )
-                extra_sub_cs.append(
-                    {
-                        "kind": "create_node",
-                        "node_id": str(output["spawned_subtitle_node_id"]),
-                        "title": sub_nd.title if sub_nd else "音频字幕",
-                        "after_updated_at": sub_ts,
-                        "after_version": int(sub_nd.version or 1) if sub_nd else 1,
-                    }
-                )
-                if output.get("spawned_subtitle_edge_id"):
+                sub_ver = int(sub_nd.version or 1) if sub_nd else 1
+                if output.get("spawned_subtitle_edge_id") or sub_ver <= 1:
                     extra_sub_cs.append(
-                        {"kind": "create_edge", "edge_id": str(output["spawned_subtitle_edge_id"])}
+                        {
+                            "kind": "create_node",
+                            "node_id": str(output["spawned_subtitle_node_id"]),
+                            "title": sub_nd.title if sub_nd else "音频字幕",
+                            "after_updated_at": sub_ts,
+                            "after_version": sub_ver,
+                        }
+                    )
+                    if output.get("spawned_subtitle_edge_id"):
+                        extra_sub_cs.append(
+                            {
+                                "kind": "create_edge",
+                                "edge_id": str(output["spawned_subtitle_edge_id"]),
+                            }
+                        )
+                elif sub_nd is not None:
+                    extra_node_upds.append((sub_nd.id, sub_ts, sub_ver))
+                    extra_sub_cs.append(
+                        {
+                            "kind": "generate",
+                            "node_id": sub_nd.id,
+                            "title": sub_nd.title,
+                            "before_version": sub_ver - 1,
+                            "before_status": "done",
+                            "after_updated_at": sub_ts,
+                            "after_version": sub_ver,
+                        }
                     )
             if isinstance(output, dict) and output.get("updated_subtitle_group_id"):
                 grp_nd = await db.scalar(
@@ -488,13 +523,21 @@ async def execute_generation_task(
                     .execution_options(populate_existing=True)
                 )
                 if grp_nd is not None:
-                    extra_node_upds.append(
-                        (
-                            grp_nd.id,
-                            grp_nd.updated_at.isoformat() if grp_nd.updated_at else "",
-                            int(grp_nd.version or 1),
+                    grp_ts = grp_nd.updated_at.isoformat() if grp_nd.updated_at else ""
+                    grp_ver = int(grp_nd.version or 1)
+                    extra_node_upds.append((grp_nd.id, grp_ts, grp_ver))
+                    if isinstance(sub_grp_before, dict):
+                        extra_sub_cs.append(
+                            {
+                                "kind": "update_group",
+                                "node_id": grp_nd.id,
+                                "title": grp_nd.title,
+                                "before": sub_grp_before,
+                                "before_config": dict(sub_grp_before.get("config") or {}),
+                                "after_updated_at": grp_ts,
+                                "after_version": grp_ver,
+                            }
                         )
-                    )
             if isinstance(output, dict) and output.get("spawned_layer_node_ids"):
                 for l_nid in list(output.get("spawned_layer_node_ids") or []):
                     l_nd = await db.get(CanvasNode, str(l_nid))
@@ -510,6 +553,28 @@ async def execute_generation_task(
                     )
                 for l_eid in list(output.get("spawned_layer_edge_ids") or []):
                     extra_sub_cs.append({"kind": "create_edge", "edge_id": str(l_eid)})
+            if isinstance(output, dict) and output.get("updated_layer_group_id"):
+                lgrp_nd = await db.scalar(
+                    select(CanvasNode)
+                    .where(CanvasNode.id == str(output["updated_layer_group_id"]))
+                    .execution_options(populate_existing=True)
+                )
+                if lgrp_nd is not None:
+                    lgrp_ts = lgrp_nd.updated_at.isoformat() if lgrp_nd.updated_at else ""
+                    lgrp_ver = int(lgrp_nd.version or 1)
+                    extra_node_upds.append((lgrp_nd.id, lgrp_ts, lgrp_ver))
+                    if isinstance(layer_grp_before, dict):
+                        extra_sub_cs.append(
+                            {
+                                "kind": "update_group",
+                                "node_id": lgrp_nd.id,
+                                "title": lgrp_nd.title,
+                                "before": layer_grp_before,
+                                "before_config": dict(layer_grp_before.get("config") or {}),
+                                "after_updated_at": lgrp_ts,
+                                "after_version": lgrp_ver,
+                            }
+                        )
         except asyncio.CancelledError:
             await db.rollback()
             task_c = await db.scalar(

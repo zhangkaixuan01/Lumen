@@ -12,6 +12,7 @@ from app.core.events import CanvasEvent
 from app.core.redis import get_arq_pool, get_redis, is_node_locked, is_run_lease_held
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
+from app.models.thread import Message, Thread
 from app.orchestration.lease import (
     TERMINAL_RUN_STATUSES,
     _recompute_task_costs_ssot,
@@ -337,9 +338,8 @@ async def recover_orphaned_work() -> dict[str, int]:
             if active_ti is not None:
                 continue
             gout = dict(gnd.output or {})
-            has_existing_out = bool(gout.get("url") or str(gout.get("text") or "").strip())
             orphan_err = "后台任务异常中断，已自动解除占用"
-            gnd.status = "done" if has_existing_out else "failed"
+            gnd.status = "failed"
             gnd.output = {**gout, "error": orphan_err}
             flag_modified(gnd, "output")
             healed_tasks += 1
@@ -425,11 +425,40 @@ async def recover_orphaned_work() -> dict[str, int]:
                 gen_cny, res_cny = await _recompute_task_costs_ssot(db, r.id)
                 cost_obj.generation_cny = gen_cny
                 cost_obj.reserved_cny = res_cny
-                st["cost"] = cost_obj.to_dict()
+                cost_dict = cost_obj.to_dict()
+                st["cost"] = cost_dict
                 r.state = st
                 r.status = "failed"
                 r.summary = cap_err
                 flag_modified(r, "state")
+
+                is_pg_db = (
+                    db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+                )
+                can_insert_msg = bool(r.thread_id) and (
+                    not is_pg_db or (await db.get(Thread, r.thread_id)) is not None
+                )
+                cap_msg_id: str | None = None
+                if can_insert_msg and r.thread_id:
+                    err_msg_row = Message(
+                        thread_id=r.thread_id,
+                        sender_role="assistant",
+                        content=cap_err,
+                        metadata_json={
+                            "run_id": r.id,
+                            "is_error": True,
+                            "error_code": "crash_recovery_limit_exceeded",
+                            "steps": list(st.get("steps") or []),
+                            "cost_cny": cost_dict["spent_cny"],
+                            "cost_breakdown": cost_dict["breakdown"],
+                            "budget_cny": cost_obj.budget_cny,
+                            "has_unpriced": cost_obj.has_unpriced,
+                        },
+                    )
+                    db.add(err_msg_row)
+                    await db.flush()
+                    cap_msg_id = err_msg_row.id
+
                 await db.commit()
                 for spt in stale_pending:
                     await _safe_publish(
@@ -453,6 +482,30 @@ async def recover_orphaned_work() -> dict[str, int]:
                             data={"status": snd.status, "progress": 0, "message": cap_err},
                         ),
                     )
+                if cap_msg_id and r.thread_id:
+                    await _safe_publish(
+                        r.canvas_id,
+                        CanvasEvent(
+                            type="reception.message.done",
+                            canvas_id=r.canvas_id,
+                            run_id=r.id,
+                            thread_id=r.thread_id,
+                            data={
+                                "id": cap_msg_id,
+                                "run_id": r.id,
+                                "requester_user_id": req_uid,
+                                "reply": cap_err,
+                                "entity_links": [],
+                                "is_error": True,
+                                "error_code": "crash_recovery_limit_exceeded",
+                                "steps": list(st.get("steps") or []),
+                                "cost_cny": cost_dict["spent_cny"],
+                                "cost_breakdown": cost_dict["breakdown"],
+                                "budget_cny": cost_obj.budget_cny,
+                                "has_unpriced": cost_obj.has_unpriced,
+                            },
+                        ),
+                    )
                 await _safe_publish(
                     r.canvas_id,
                     CanvasEvent(
@@ -466,6 +519,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                             "requester_user_id": req_uid,
                             "error": cap_err,
                             "error_code": "crash_recovery_limit_exceeded",
+                            "message_id": cap_msg_id,
                         },
                     ),
                 )

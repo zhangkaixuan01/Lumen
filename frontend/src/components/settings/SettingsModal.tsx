@@ -68,6 +68,8 @@ import {
   AGENT_THINKING_OPTIONS,
   type DeepSeekThinkingEffort,
   type LocaleCode,
+  MEDIA_QUALITY_TIER_OPTIONS,
+  type MediaQualityTier,
   type ThemeMode,
   usePreferencesStore,
 } from '@/store/usePreferencesStore';
@@ -334,11 +336,19 @@ function PreferencesSection({
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
+  const currentMediaTier = usePreferencesStore((s) => s.mediaQualityTier);
+  const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
   const { locale, setLocale, t } = useI18n();
+
+  const resolveSavedMediaTier = (raw: unknown): MediaQualityTier =>
+    raw === 'economy' || raw === 'quality' || raw === 'auto' ? raw : currentMediaTier;
 
   const [instructions, setInstructions] = useState(user?.preferences?.custom_instructions ?? '');
   const [genMode, setGenMode] = useState<GenerationAutonomy>(
     (inCanvas ? canvasGenMode : undefined) ?? user?.preferences?.generation_mode ?? 'auto',
+  );
+  const [mediaTier, setMediaTier] = useState<MediaQualityTier>(() =>
+    resolveSavedMediaTier(user?.preferences?.media_tier),
   );
   const [defaultThinking, setDefaultThinking] = useState<DeepSeekThinkingEffort>(() =>
     resolveSavedThinking(user?.preferences?.agent_thinking_effort),
@@ -359,17 +369,26 @@ function PreferencesSection({
         'auto',
     );
     setDefaultThinking(resolveSavedThinking(user?.preferences?.agent_thinking_effort));
+    setMediaTier(
+      user?.preferences?.media_tier === 'economy' ||
+        user?.preferences?.media_tier === 'quality' ||
+        user?.preferences?.media_tier === 'auto'
+        ? user.preferences.media_tier
+        : currentMediaTier,
+    );
     setBudgetInput(normalizeBudgetPref(user?.preferences?.agent_budget_cny));
     setLearnHabits(user?.preferences?.learn_from_generations ?? true);
     setWatermark(Boolean(user?.preferences?.ai_watermark));
   }, [
     inCanvas,
     canvasGenMode,
+    currentMediaTier,
     user?.preferences?.agent_budget_cny,
     user?.preferences?.agent_thinking_effort,
     user?.preferences?.ai_watermark,
     user?.preferences?.custom_instructions,
     user?.preferences?.generation_mode,
+    user?.preferences?.media_tier,
     user?.preferences?.learn_from_generations,
   ]);
 
@@ -379,6 +398,12 @@ function PreferencesSection({
       (inCanvas ? canvasGenMode : undefined) ??
       user?.preferences?.generation_mode ??
       'auto';
+    const savedMediaTier: MediaQualityTier =
+      user?.preferences?.media_tier === 'economy' ||
+      user?.preferences?.media_tier === 'quality' ||
+      user?.preferences?.media_tier === 'auto'
+        ? user.preferences.media_tier
+        : currentMediaTier;
     const savedThinking = resolveSavedThinking(user?.preferences?.agent_thinking_effort);
     const savedBudget = normalizeBudgetPref(user?.preferences?.agent_budget_cny);
     const savedLearnHabits = user?.preferences?.learn_from_generations ?? true;
@@ -386,6 +411,7 @@ function PreferencesSection({
     return (
       instructions !== savedInstructions ||
       genMode !== savedGenMode ||
+      mediaTier !== savedMediaTier ||
       defaultThinking !== savedThinking ||
       budgetInput.trim() !== savedBudget ||
       learnHabits !== savedLearnHabits ||
@@ -394,6 +420,8 @@ function PreferencesSection({
   }, [
     instructions,
     genMode,
+    mediaTier,
+    currentMediaTier,
     defaultThinking,
     budgetInput,
     learnHabits,
@@ -402,6 +430,7 @@ function PreferencesSection({
     canvasGenMode,
     user?.preferences?.custom_instructions,
     user?.preferences?.generation_mode,
+    user?.preferences?.media_tier,
     user?.preferences?.agent_thinking_effort,
     user?.preferences?.agent_budget_cny,
     user?.preferences?.learn_from_generations,
@@ -435,6 +464,7 @@ function PreferencesSection({
       const updated = await updateUserPreferencesApi({
         custom_instructions: instructions,
         generation_mode: genMode,
+        media_tier: mediaTier,
         agent_thinking_effort: defaultThinking,
         learn_from_generations: learnHabits,
         ai_watermark: watermark,
@@ -444,10 +474,14 @@ function PreferencesSection({
       setSession(curToken, updated);
       setBudgetInput(parsedBudget !== null ? String(parsedBudget) : '');
       setAgentThinkingEffort(defaultThinking);
+      setMediaQualityTier(mediaTier);
+    } else {
+      setMediaQualityTier(mediaTier);
     }
   }, [
     inCanvas,
     defaultThinking,
+    mediaTier,
     budgetInput,
     updateCanvasSettings,
     genMode,
@@ -457,6 +491,7 @@ function PreferencesSection({
     watermark,
     setSession,
     setAgentThinkingEffort,
+    setMediaQualityTier,
   ]);
 
   useEffect(() => {
@@ -490,6 +525,20 @@ function PreferencesSection({
   const activeThinkingDesc = useMemo(
     () => AGENT_THINKING_OPTIONS.find((opt) => opt.id === defaultThinking)?.desc ?? '',
     [defaultThinking],
+  );
+
+  const mediaTierOptions = useMemo<SegmentedOption<MediaQualityTier>[]>(
+    () =>
+      MEDIA_QUALITY_TIER_OPTIONS.map((opt) => ({
+        value: opt.id,
+        label: opt.label,
+      })),
+    [],
+  );
+
+  const activeMediaTierDesc = useMemo(
+    () => MEDIA_QUALITY_TIER_OPTIONS.find((opt) => opt.id === mediaTier)?.desc ?? '',
+    [mediaTier],
   );
 
   return (
@@ -569,6 +618,19 @@ function PreferencesSection({
               value={genMode}
               onChange={setGenMode}
               options={GEN_MODE_OPTIONS}
+            />
+          </FieldBlock>
+
+          <FieldBlock
+            label="默认出片档位"
+            hint={activeMediaTierDesc}
+            className="mt-4"
+          >
+            <SegmentedControl
+              fullWidth
+              value={mediaTier}
+              onChange={setMediaTier}
+              options={mediaTierOptions}
             />
           </FieldBlock>
 

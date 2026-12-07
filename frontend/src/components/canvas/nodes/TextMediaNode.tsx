@@ -63,6 +63,7 @@ import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention'
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
   type LlmModelMeta,
+  resolveCanonicalNodeModel,
   TEXT_LLM_MODELS,
   TEXT_MODELS,
   TEXT_THINKING_OPTIONS,
@@ -225,10 +226,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       }
     };
   }, [id]);
-  const [selectedModel, setSelectedModel] = useState(
-    data.model && TEXT_MODELS.some((m) => m.id === data.model)
-      ? data.model
-      : TEXT_MODELS[0].id,
+  const [selectedModel, setSelectedModel] = useState(() =>
+    resolveCanonicalNodeModel('text', data.model),
   );
   const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort>(
     (data.params?.thinking_effort as ThinkingEffort | undefined) ?? 'fast',
@@ -280,8 +279,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model && TEXT_MODELS.some((m) => m.id === data.model)) {
-      setSelectedModel(data.model);
+    if (data.model) {
+      setSelectedModel(resolveCanonicalNodeModel('text', data.model));
     }
   }, [data.model]);
 

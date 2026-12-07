@@ -71,6 +71,7 @@ import {
   AUDIO_MODELS,
   AUDIO_PURPOSE_OPTIONS,
   AUDIO_VOICE_OPTIONS,
+  resolveCanonicalNodeModel,
   type AudioFormat,
   type AudioPurpose,
 } from '@/config/models';
@@ -182,8 +183,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [id]);
 
   const [promptExpanded, setPromptExpanded] = useState(false);
-  const [selectedModel, setSelectedModel] = useState(
-    data.model && AUDIO_MODELS.some((m) => m.id === data.model) ? data.model : AUDIO_MODELS[0].id,
+  const [selectedModel, setSelectedModel] = useState(() =>
+    resolveCanonicalNodeModel('audio', data.model),
   );
   const [purpose, setPurpose] = useState<AudioPurpose>(
     (data.params?.purpose as AudioPurpose | undefined) ?? 'music',
@@ -272,8 +273,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model && AUDIO_MODELS.some((m) => m.id === data.model)) {
-      setSelectedModel(data.model);
+    if (data.model) {
+      setSelectedModel(resolveCanonicalNodeModel('audio', data.model));
     }
   }, [data.model]);
 

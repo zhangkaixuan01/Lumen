@@ -151,6 +151,12 @@ class EdgeCreate(BaseModel):
         return v
 
 
+class EdgeUpdate(BaseModel):
+    source_handle: str | None = None
+    target_handle: str | None = None
+    edge_meta: dict[str, Any] | None = None
+
+
 class EdgeRead(BaseModel):
     id: str
     canvas_id: str

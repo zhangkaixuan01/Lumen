@@ -506,30 +506,39 @@ def _compute_push_delta(
     exp_t: float,
     gutter: float = GROUP_GUTTER,
 ) -> tuple[float, float]:
-    """Compute axis-aligned translation `(dx, dy)` pushing `obs` outside `src` by `gutter`."""
+    """Compute minimum-magnitude axis-aligned escape `(dx, dy)` aligned with `obs`'s relative hemisphere."""
     scx, scy = sx + sw / 2.0, sy + sh / 2.0
     ocx, ocy = ox + ow / 2.0, oy + oh / 2.0
+    rel_x = ocx - scx
+    rel_y = ocy - scy
+    eps = 0.5
 
-    max_x_exp = max(exp_r, exp_l)
-    max_y_exp = max(exp_b, exp_t)
-    if max_x_exp > 0.0 or max_y_exp > 0.0:
-        if max_x_exp >= max_y_exp:
-            if exp_r >= exp_l:
-                return round((sx + sw + gutter) - ox, 1), 0.0
-            return round((sx - gutter - ow) - ox, 1), 0.0
-        if exp_b >= exp_t:
-            return 0.0, round((sy + sh + gutter) - oy, 1)
-        return 0.0, round((sy - gutter - oh) - oy, 1)
+    dx_right = round((sx + sw + gutter) - ox, 1)
+    dx_left = round((sx - gutter - ow) - ox, 1)
+    dy_down = round((sy + sh + gutter) - oy, 1)
+    dy_up = round((sy - gutter - oh) - oy, 1)
 
-    norm_dx = (ocx - scx) / max(1.0, (sw + ow) * 0.5)
-    norm_dy = (ocy - scy) / max(1.0, (sh + oh) * 0.5)
-    if abs(norm_dx) >= abs(norm_dy):
-        if norm_dx >= 0:
-            return round((sx + sw + gutter) - ox, 1), 0.0
-        return round((sx - gutter - ow) - ox, 1), 0.0
-    if norm_dy >= 0:
-        return 0.0, round((sy + sh + gutter) - oy, 1)
-    return 0.0, round((sy - gutter - oh) - oy, 1)
+    all_candidates: list[tuple[str, float, float, bool]] = [
+        ("right", dx_right, 0.0, rel_x >= -eps),
+        ("left", dx_left, 0.0, rel_x <= eps),
+        ("down", 0.0, dy_down, rel_y >= -eps),
+        ("up", 0.0, dy_up, rel_y <= eps),
+    ]
+    aligned = [(d_name, dx, dy) for d_name, dx, dy, ok in all_candidates if ok]
+    if not aligned:
+        aligned = [(d_name, dx, dy) for d_name, dx, dy, _ in all_candidates]
+
+    exp_map = {"right": exp_r, "down": exp_b, "left": exp_l, "up": exp_t}
+    pref_rank = {"right": 0, "down": 1, "left": 2, "up": 3}
+    _, best_dx, best_dy = min(
+        aligned,
+        key=lambda item: (
+            round(abs(item[1]) + abs(item[2]), 1),
+            -round(exp_map[item[0]], 1),
+            pref_rank[item[0]],
+        ),
+    )
+    return best_dx, best_dy
 
 
 def _recompute_group_bounds(

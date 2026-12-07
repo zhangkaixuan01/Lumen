@@ -92,6 +92,24 @@ export async function createCanvasEdgeApi(
   return res.json();
 }
 
+export async function updateCanvasEdgeApi(
+  canvasId: string,
+  edgeId: string,
+  payload: {
+    source_handle?: string | null;
+    target_handle?: string | null;
+    edge_meta?: Record<string, unknown>;
+  },
+): Promise<ApiEdgeRecord> {
+  const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges/${edgeId}`, {
+    method: 'PATCH',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '更新连线属性失败'));
+  return res.json();
+}
+
 export async function deleteCanvasEdgeApi(canvasId: string, edgeId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges/${edgeId}`, {
     method: 'DELETE',

@@ -22,6 +22,7 @@ import {
   TimerOff,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   approveRunGenerationsApi,
@@ -31,11 +32,13 @@ import {
   revertReceptionRunApi,
   stopReceptionRunApi,
   triggerReceptionRun,
+  updateUserPreferencesApi,
   uploadAssetApi,
 } from '@/api';
 import {
   FloatingDeleteConfirmationCards,
   FloatingWaitingApprovalCard,
+  type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
 import {
   getMemoryScopeBannerLabel,
@@ -52,8 +55,11 @@ import {
   AtMentionMenu,
   type AtMentionMatch,
   buildAtMentionCandidates,
+  buildMentionRightGuard,
+  countMentionOccurrences,
   detectAtMentionAtCursor,
   spliceAtMention,
+  stripSingleMentionTokenFromText,
 } from '@/components/common/AtMentionMenu';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import {
@@ -64,11 +70,17 @@ import {
   type SlashCommandItem,
 } from '@/components/common/SlashCommandMenu';
 import { Badge, Button, IconButton, Kbd, Tooltip } from '@/components/ui';
-import { AGENT_MODEL_OPTIONS, AGENT_THINKING_OPTIONS } from '@/config/models';
+import {
+  AGENT_MODEL_OPTIONS,
+  AGENT_THINKING_OPTIONS,
+  MEDIA_QUALITY_TIER_OPTIONS,
+  type MediaQualityTier,
+} from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition, resolveViewportFlowRect } from '@/lib/viewportGeometry';
+import { useAuthStore } from '@/store/useAuthStore';
 import {
   flushPendingNodeMutations,
   mergeActiveCharacterCards,
@@ -86,26 +98,6 @@ import type {
 
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function buildMentionRightGuard(cleanName: string): string {
-  if (/[0-9]$/.test(cleanName)) return '(?![0-9])';
-  if (/[A-Za-z_]$/.test(cleanName)) return '(?![A-Za-z0-9_])';
-  return '';
-}
-
-function countMentionOccurrences(text: string, rawTitle: string): number {
-  const clean = rawTitle.replace(/^@+/, '').trim();
-  if (!clean || !text) return 0;
-  const re = new RegExp(`@${escapeRegExp(clean)}${buildMentionRightGuard(clean)}`, 'g');
-  return text.match(re)?.length ?? 0;
-}
-
-function stripSingleMentionTokenFromText(text: string, rawTitle: string): string {
-  const clean = rawTitle.replace(/^@+/, '').trim();
-  if (!clean || !text) return text;
-  const re = new RegExp(`@${escapeRegExp(clean)}${buildMentionRightGuard(clean)}(?:[ \\t])?`);
-  return text.replace(re, '').replace(/[ \t]{2,}/g, ' ');
 }
 
 function extractReferencedCharacterIds(
@@ -330,6 +322,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
   const agentWebSearch = usePreferencesStore((s) => s.agentWebSearch);
   const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
+  const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
+  const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
 
   // Shared draft across Bottom Command Bar & Right Agent Panel (Ctrl+J)
   const composerDraft = useRuntimeStore((s) => s.composerDraft);
@@ -367,9 +361,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const showToast = useRuntimeStore((s) => s.showToast);
 
   const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
+  const composerMentionLinkedNodeIds = useRuntimeStore((s) => s.composerMentionLinkedNodeIds);
   const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
   const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
   const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
+  const addComposerMentionLinkedNode = useRuntimeStore((s) => s.addComposerMentionLinkedNode);
+  const removeComposerMentionLinkedNode = useRuntimeStore((s) => s.removeComposerMentionLinkedNode);
   const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
   const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
@@ -389,6 +386,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [thinkingPopoverOpen, setThinkingPopoverOpen] = useState(false);
+  const [mediaTierPopoverOpen, setMediaTierPopoverOpen] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [lastFailedText, setLastFailedText] = useState<string | null>(null);
@@ -403,6 +401,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const composerRootRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
+  const mediaTierMenuRef = useRef<HTMLDivElement | null>(null);
   const canvasUploadRef = useRef<HTMLInputElement | null>(null);
   const mentionLinkedNodesRef = useRef<Map<string, string>>(new Map());
   const mentionedCharacterIdsRef = useRef<Map<string, string>>(new Map());
@@ -434,10 +433,11 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   }, [composerDraft, expanded]);
 
   useEscapeLayer(
-    Boolean(modelPopoverOpen || thinkingPopoverOpen) && !receptionOpen,
+    Boolean(modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen) && !receptionOpen,
     () => {
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
+      setMediaTierPopoverOpen(false);
       return true;
     },
     LAYERS.INLINE_POPOVER,
@@ -449,6 +449,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       setAtMatch(null);
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
+      setMediaTierPopoverOpen(false);
       return;
     }
     if (expanded) {
@@ -474,7 +475,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   // Outside click handling for inline menus and expanded command bar
   useEffect(() => {
-    if (!expanded && !atMatch && !modelPopoverOpen && !thinkingPopoverOpen) {
+    if (!expanded && !atMatch && !modelPopoverOpen && !thinkingPopoverOpen && !mediaTierPopoverOpen) {
       return;
     }
     const onDown = (e: PointerEvent) => {
@@ -490,10 +491,18 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       ) {
         setThinkingPopoverOpen(false);
       }
+      if (
+        mediaTierPopoverOpen &&
+        mediaTierMenuRef.current &&
+        !mediaTierMenuRef.current.contains(target)
+      ) {
+        setMediaTierPopoverOpen(false);
+      }
       if (composerRootRef.current && !composerRootRef.current.contains(target)) {
         setAtMatch(null);
         setModelPopoverOpen(false);
         setThinkingPopoverOpen(false);
+        setMediaTierPopoverOpen(false);
         if (!dictating && !useRuntimeStore.getState().refPickSession) {
           setExpanded(false);
         }
@@ -503,7 +512,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     return () => {
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [expanded, atMatch, modelPopoverOpen, thinkingPopoverOpen, dictating]);
+  }, [expanded, atMatch, modelPopoverOpen, thinkingPopoverOpen, mediaTierPopoverOpen, dictating]);
 
   const { nodesById, nodesByTitle, allMentionableNodes, refItems } = useMemo(() => {
     void nodeCatalogSig;
@@ -731,10 +740,15 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   // Bi-directional sync: if user deletes `@Title` from draft text, remove auto-linked ref chip
   useEffect(() => {
-    if (mentionLinkedNodesRef.current.size > 0) {
+    if (receptionOpen) return;
+    const curLinkedIds = useRuntimeStore.getState().composerMentionLinkedNodeIds;
+    if (curLinkedIds.length > 0) {
       const idsByTitle = new Map<string, string[]>();
-      for (const [nid, title] of mentionLinkedNodesRef.current.entries()) {
-        const clean = title.replace(/^@+/, '').trim();
+      for (const nid of curLinkedIds) {
+        const rawTitle =
+          mentionLinkedNodesRef.current.get(nid) ?? nodesById.get(nid)?.data.title ?? '';
+        const clean = rawTitle.replace(/^@+/, '').trim();
+        if (!clean) continue;
         const arr = idsByTitle.get(clean) ?? [];
         arr.push(nid);
         idsByTitle.set(clean, arr);
@@ -746,6 +760,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           const removedId = linkedIds.pop();
           if (!removedId) break;
           mentionLinkedNodesRef.current.delete(removedId);
+          removeComposerMentionLinkedNode(removedId);
           if (curRefs.includes(removedId)) {
             removeComposerRefNode(removedId);
           }
@@ -759,7 +774,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }
       }
     }
-  }, [composerDraft, removeComposerRefNode]);
+  }, [
+    composerDraft,
+    composerMentionLinkedNodeIds,
+    nodesById,
+    receptionOpen,
+    removeComposerMentionLinkedNode,
+    removeComposerRefNode,
+  ]);
 
   useEffect(() => {
     if (mentionLinkedNodesRef.current.size === 0) return;
@@ -776,6 +798,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const linkedTitle =
         mentionLinkedNodesRef.current.get(nodeId) ?? nodesById.get(nodeId)?.data.title ?? '';
       mentionLinkedNodesRef.current.delete(nodeId);
+      removeComposerMentionLinkedNode(nodeId);
       removeComposerRefNode(nodeId);
       if (linkedTitle) {
         const curDraft = useRuntimeStore.getState().composerDraft;
@@ -792,7 +815,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }));
       });
     },
-    [nodesById, removeComposerRefNode, setComposerDraft],
+    [nodesById, removeComposerMentionLinkedNode, removeComposerRefNode, setComposerDraft],
   );
 
   const handleSelectMentionNode = useCallback(
@@ -824,6 +847,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       if (!composerRefNodeIds.includes(nd.id)) {
         setComposerRefNodes([...composerRefNodeIds, nd.id]);
       }
+      addComposerMentionLinkedNode(nd.id);
       setAtMatch(null);
       setAtActiveIdx(0);
       requestAnimationFrame(() => {
@@ -834,7 +858,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }
       });
     },
-    [atMatch, composerDraft, composerRefNodeIds, setComposerRefNodes, setText],
+    [
+      addComposerMentionLinkedNode,
+      atMatch,
+      composerDraft,
+      composerRefNodeIds,
+      setComposerRefNodes,
+      setText,
+    ],
   );
 
   useEffect(() => {
@@ -897,6 +928,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       explicitNodeIds?: string[];
       explicitAnchor?: { x: number; y: number } | null;
       explicitCharacterIds?: string[];
+      explicitAnnotations?: Record<string, unknown>[];
     },
   ) => {
     if (dictating) stopDictation({ discardPending: true });
@@ -922,9 +954,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       canvasSnap.folderCharacterCards,
       canvasSnap.canvasCharacterCards,
     );
-    const characterIds =
+    const referencedCharacterIds =
       opts?.explicitCharacterIds ??
       extractReferencedCharacterIds(clean, latestCharacterCards, mentionedCharacterIdsRef.current);
+    const rawAnnotations =
+      opts?.explicitAnnotations && opts.explicitAnnotations.length > 0
+        ? opts.explicitAnnotations
+        : undefined;
 
     const curProvider = useRuntimeStore.getState().providerStatus;
     if (!opts?.bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
@@ -933,7 +969,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           bypassByok: true,
           explicitNodeIds: selIds,
           explicitAnchor: anchor,
-          explicitCharacterIds: characterIds,
+          explicitCharacterIds: referencedCharacterIds,
+          explicitAnnotations: rawAnnotations,
         }),
       );
       showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
@@ -951,6 +988,11 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         role: 'user',
         content: clean,
         selectedNodeIds: selIds,
+        pointAnchor: anchor ?? undefined,
+        characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+        ...(rawAnnotations
+          ? { rawAnnotations, annotationCount: rawAnnotations.length }
+          : {}),
         createdAt: new Date().toISOString(),
       });
       if (!isLiveRunBusy) {
@@ -961,7 +1003,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     setLastSubmittedPrompt({
       text: clean,
       selectedNodeIds: selIds,
-      pointAnchor: anchor,
+      pointAnchor: anchor ?? undefined,
+      characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+      ...(rawAnnotations ? { rawAnnotations } : {}),
     });
     dismissFloatingAgentCard();
     mentionLinkedNodesRef.current.clear();
@@ -985,7 +1029,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         selectedNodeIds: selIds,
         pointAnchor: anchor,
         viewportRect: resolveViewportFlowRect(),
-        ...(characterIds.length > 0 ? { characterIds } : {}),
+        ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+        ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
       });
       const resolvedTid = res.thread_id || targetThreadId;
       if (res.thread_title && res.thread_id) {
@@ -1196,7 +1241,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     }
   };
 
-  const handleApproveWaitingRun = async (runId: string) => {
+  const handleApproveWaitingRun = async (runId: string, opts?: SelectiveApproveOptions) => {
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
       return;
@@ -1204,7 +1249,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     if (!activeCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
     setApprovingRunId(runId);
     try {
-      await approveRunGenerationsApi(activeCanvasId, runId);
+      await approveRunGenerationsApi(activeCanvasId, runId, opts);
       setWaitingApprovalMinimized(false);
       setActiveRun(runId, 'waiting_generation', receptionThread?.id);
       setComposerBanner({ kind: 'delivered', agentText: '已确认，正在启动全部生成…' });
@@ -1337,6 +1382,27 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
   const activeThinkingOpt =
     AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+  const activeMediaTierOpt =
+    MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
+    MEDIA_QUALITY_TIER_OPTIONS[0];
+
+  const handleSelectMediaTier = useCallback(
+    (tier: MediaQualityTier) => {
+      setMediaQualityTier(tier);
+      setMediaTierPopoverOpen(false);
+      const curToken = useAuthStore.getState().token;
+      if (curToken) {
+        updateUserPreferencesApi({ media_tier: tier })
+          .then((updated) => {
+            if (useAuthStore.getState().token === curToken) {
+              useAuthStore.getState().setSession(curToken, updated);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [setMediaQualityTier],
+  );
 
   const canRetryLastPrompt = Boolean(
     canEditActiveCanvas && (lastFailedText || lastSubmittedPrompt),
@@ -1361,9 +1427,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         msg.includes('DeepSeek'));
     const retryInfo = !canRetryLastPrompt
       ? null
-      : lastFailedText
-        ? { text: lastFailedText, selectedNodeIds: undefined, pointAnchor: undefined }
-        : lastSubmittedPrompt;
+      : lastSubmittedPrompt ??
+        (lastFailedText
+          ? { text: lastFailedText, selectedNodeIds: undefined, pointAnchor: undefined }
+          : null);
     return { isBudget, isKey, retryInfo };
   }, [canRetryLastPrompt, composerBanner, lastFailedText, lastSubmittedPrompt]);
 
@@ -1451,7 +1518,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
               rejectingRunId={rejectingRunId}
               readOnly={!canEditActiveCanvas}
               onOpenDrawer={() => setReceptionOpen(true)}
-              onApprove={(rid) => void handleApproveWaitingRun(rid)}
+              onApprove={(rid, opts) => void handleApproveWaitingRun(rid, opts)}
               onReject={(rid) => void handleRejectWaitingRun(rid)}
             />
           )}
@@ -1626,6 +1693,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                     void submitTaskToReception(errorBannerMeta.retryInfo!.text, {
                       explicitNodeIds: errorBannerMeta.retryInfo!.selectedNodeIds,
                       explicitAnchor: errorBannerMeta.retryInfo!.pointAnchor,
+                      explicitCharacterIds: errorBannerMeta.retryInfo!.characterIds,
+                      explicitAnnotations: errorBannerMeta.retryInfo!.rawAnnotations,
                     })
                   }
                   className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:text-accent cursor-pointer"
@@ -2002,6 +2071,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                         onClick={() => {
                           setModelPopoverOpen((v) => !v);
                           setThinkingPopoverOpen(false);
+                          setMediaTierPopoverOpen(false);
                         }}
                         className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
                       >
@@ -2054,6 +2124,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                         onClick={() => {
                           setThinkingPopoverOpen((v) => !v);
                           setModelPopoverOpen(false);
+                          setMediaTierPopoverOpen(false);
                         }}
                         title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
                         className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
@@ -2066,6 +2137,73 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                           <Timer className="h-3 w-3 opacity-75" />
                         )}
                         <span>思考:{activeThinkingOpt.shortLabel}</span>
+                        <ChevronDown className="h-3 w-3 opacity-70" />
+                      </button>
+                    </div>
+
+                    {/* Media Generation Quality Tier Selector */}
+                    <div ref={mediaTierMenuRef} className="relative">
+                      {mediaTierPopoverOpen && (
+                        <div
+                          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                        >
+                          {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                            const selected = opt.id === mediaQualityTier;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => handleSelectMediaTier(opt.id)}
+                                className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left cursor-pointer ${
+                                  selected
+                                    ? 'bg-active text-fg'
+                                    : 'text-fg-muted hover:bg-hover hover:text-fg'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 truncate font-medium text-fg">
+                                    {opt.id === 'economy' ? (
+                                      <Zap className="h-3.5 w-3.5 shrink-0 text-ok" />
+                                    ) : opt.id === 'auto' ? (
+                                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
+                                    ) : (
+                                      <Layers className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                                    )}
+                                    <span>{opt.label}</span>
+                                  </div>
+                                  <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
+                                    {opt.desc}
+                                  </div>
+                                </div>
+                                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMediaTierPopoverOpen((v) => !v);
+                          setModelPopoverOpen(false);
+                          setThinkingPopoverOpen(false);
+                        }}
+                        title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
+                        className={`inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-[12px] font-medium cursor-pointer ${
+                          activeMediaTierOpt.id === 'economy'
+                            ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
+                            : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                        }`}
+                      >
+                        {activeMediaTierOpt.id === 'economy' ? (
+                          <Zap className="h-3 w-3" />
+                        ) : activeMediaTierOpt.id === 'auto' ? (
+                          <Sparkles className="h-3 w-3 text-accent" />
+                        ) : (
+                          <Layers className="h-3 w-3 opacity-80" />
+                        )}
+                        <span>出片:{activeMediaTierOpt.shortLabel}</span>
                         <ChevronDown className="h-3 w-3 opacity-70" />
                       </button>
                     </div>

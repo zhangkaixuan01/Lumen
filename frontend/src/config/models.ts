@@ -60,6 +60,50 @@ export const DEFAULT_AGENT_MODEL: AgentModelSpec = 'deepseek:deepseek-flash';
 export const DEFAULT_AGENT_THINKING: DeepSeekThinkingEffort = 'auto';
 export const DEFAULT_AGENT_WEB_SEARCH = false;
 
+export type MediaQualityTier = 'auto' | 'economy' | 'quality';
+
+export interface MediaQualityTierOption {
+  id: MediaQualityTier;
+  label: string;
+  shortLabel: string;
+  labelEn: string;
+  shortLabelEn: string;
+  desc: string;
+  descEn: string;
+}
+
+export const MEDIA_QUALITY_TIER_OPTIONS: MediaQualityTierOption[] = [
+  {
+    id: 'auto',
+    label: '智能分层',
+    shortLabel: '分层',
+    labelEn: 'Smart Tier',
+    shortLabelEn: 'Auto',
+    desc: '批量分镜与初版试动态自动用 Flash 省钱，角色卡与多参精修上旗舰',
+    descEn: 'Flash for storyboard drafts & previews, Flagship for anchors & HD',
+  },
+  {
+    id: 'economy',
+    label: '省钱优先',
+    shortLabel: '省钱',
+    labelEn: 'Economy (Flash)',
+    shortLabelEn: 'Flash',
+    desc: '默认采用 Seedream 5.0 Flash / Seedance 2.5 Flash，极速低成本',
+    descEn: 'Default to Flash image & video models for lowest cost & fast speed',
+  },
+  {
+    id: 'quality',
+    label: '画质优先',
+    shortLabel: '旗舰',
+    labelEn: 'Flagship Quality',
+    shortLabelEn: 'Pro',
+    desc: '默认采用 Seedream 5.5 / Seedance 2.5 旗舰模型，追求最高画质上限',
+    descEn: 'Default to flagship Seedream 5.5 & Seedance 2.5 models',
+  },
+];
+
+export const DEFAULT_MEDIA_QUALITY_TIER: MediaQualityTier = 'auto';
+
 /* ==========================================================================
    2. Image Generation Models, Aspect Ratios & Resolutions
    ========================================================================== */
@@ -301,3 +345,247 @@ export const TEXT_THINKING_OPTIONS: { id: ThinkingEffort; label: string; desc: s
   { id: 'fast', label: '快速', desc: '轻量思考，响应更快' },
   { id: 'expert', label: '专家', desc: '深度推理，复杂任务更稳' },
 ];
+
+/* ==========================================================================
+   6. Canonical Node Model Normalization (Tolerates unprefixed / shorthand IDs)
+   ========================================================================== */
+
+type NodeModalityKey = 'text' | 'image' | 'video' | 'audio';
+
+const NODE_MODEL_LISTS: Record<NodeModalityKey, readonly { id: string; label: string }[]> = {
+  image: IMAGE_MODELS,
+  video: VIDEO_MODELS,
+  audio: AUDIO_MODELS,
+  text: TEXT_MODELS,
+};
+
+const NODE_MODEL_SHORTHANDS: Record<NodeModalityKey, Record<string, string>> = {
+  image: {
+    flash: 'volcengine:doubao-seedream-5-0-flash',
+    lite: 'volcengine:doubao-seedream-5-0-flash',
+    fast: 'volcengine:doubao-seedream-5-0-flash',
+    'seedream-flash': 'volcengine:doubao-seedream-5-0-flash',
+    'seedream-5.0-flash': 'volcengine:doubao-seedream-5-0-flash',
+    'seedream-5-0-flash': 'volcengine:doubao-seedream-5-0-flash',
+    'doubao-seedream-5.0-flash': 'volcengine:doubao-seedream-5-0-flash',
+    pro: 'volcengine:doubao-seedream-5-0-pro',
+    'seedream-pro': 'volcengine:doubao-seedream-5-0-pro',
+    'seedream-5.0-pro': 'volcengine:doubao-seedream-5-0-pro',
+    'seedream-5-0-pro': 'volcengine:doubao-seedream-5-0-pro',
+    'doubao-seedream-5.0-pro': 'volcengine:doubao-seedream-5-0-pro',
+    seedream: 'volcengine:doubao-seedream-5-5-261028',
+    'seedream-5.5': 'volcengine:doubao-seedream-5-5-261028',
+    'seedream-5-5': 'volcengine:doubao-seedream-5-5-261028',
+  },
+  video: {
+    flash: 'volcengine:doubao-seedance-2-5-flash',
+    lite: 'volcengine:doubao-seedance-2-5-flash',
+    fast: 'volcengine:doubao-seedance-2-5-flash',
+    'seedance-flash': 'volcengine:doubao-seedance-2-5-flash',
+    'seedance-2.5-flash': 'volcengine:doubao-seedance-2-5-flash',
+    'seedance-2-5-flash': 'volcengine:doubao-seedance-2-5-flash',
+    'doubao-seedance-2.5-flash': 'volcengine:doubao-seedance-2-5-flash',
+    pro: 'volcengine:doubao-seedance-2-5-260628',
+    seedance: 'volcengine:doubao-seedance-2-5-260628',
+    'seedance-2.5': 'volcengine:doubao-seedance-2-5-260628',
+    'seedance-2-5': 'volcengine:doubao-seedance-2-5-260628',
+    'seedance-2.0': 'volcengine:doubao-seedance-2-0',
+    'seedance-2-0': 'volcengine:doubao-seedance-2-0',
+  },
+  audio: {
+    flash: 'volcengine:seed-audio-1.0',
+    'seed-audio': 'volcengine:seed-audio-1.0',
+  },
+  text: {
+    flash: 'deepseek:deepseek-flash',
+    'deepseek-flash': 'deepseek:deepseek-flash',
+    pro: 'deepseek:deepseek-v4-pro',
+    'v4-pro': 'deepseek:deepseek-v4-pro',
+    'deepseek-v4-pro': 'deepseek:deepseek-v4-pro',
+    lite: 'volcengine:doubao-seed-2-1-lite-260915',
+    'seed-lite': 'volcengine:doubao-seed-2-1-lite-260915',
+    'seed-pro': 'volcengine:doubao-seed-2-1-pro-260915',
+  },
+};
+
+export function tryNormalizeNodeModel(
+  modality: NodeModalityKey,
+  rawModel: unknown,
+): string | undefined {
+  if (typeof rawModel !== 'string') return undefined;
+  const trimmed = rawModel.trim();
+  if (!trimmed) return undefined;
+  const list = NODE_MODEL_LISTS[modality];
+  if (!list || list.length === 0) return trimmed;
+
+  const low = trimmed.toLowerCase();
+  const compact = low.replace(/\s+/g, '').replace(/_/g, '-');
+  const bare = compact.includes(':') ? compact.split(':').slice(1).join(':') : compact;
+
+  for (const m of list) {
+    const mLow = m.id.toLowerCase();
+    const mBare = mLow.includes(':') ? mLow.split(':').slice(1).join(':') : mLow;
+    const lblCompact = m.label.toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+    if (low === mLow || bare === mBare || compact === lblCompact || bare === lblCompact) {
+      return m.id;
+    }
+  }
+
+  const aliases = NODE_MODEL_SHORTHANDS[modality] ?? {};
+  if (aliases[compact]) return aliases[compact];
+  if (aliases[bare]) return aliases[bare];
+  if (bare.startsWith('ep-') && (modality === 'image' || modality === 'video' || modality === 'text')) {
+    const epId = trimmed.includes(':') ? trimmed.split(':').slice(1).join(':').trim() : trimmed;
+    return `volcengine:${epId}`;
+  }
+  return trimmed;
+}
+
+export function resolveCanonicalNodeModel(
+  modality: NodeModalityKey,
+  rawModel: unknown,
+): string {
+  const list = NODE_MODEL_LISTS[modality];
+  const fallback = list[0].id;
+  const norm = tryNormalizeNodeModel(modality, rawModel);
+  if (norm && list.some((m) => m.id === norm)) {
+    return norm;
+  }
+  return fallback;
+}
+
+export const ECONOMY_NODE_MODEL_BY_MODALITY: Record<'image' | 'video', string> = {
+  image: 'volcengine:doubao-seedream-5-0-flash',
+  video: 'volcengine:doubao-seedance-2-5-flash',
+};
+
+export const QUALITY_NODE_MODEL_BY_MODALITY: Record<'image' | 'video', string> = {
+  image: 'volcengine:doubao-seedream-5-5-261028',
+  video: 'volcengine:doubao-seedance-2-5-260628',
+};
+
+export function normalizeMediaQualityTier(raw: unknown): MediaQualityTier {
+  if (typeof raw !== 'string') return 'auto';
+  const s = raw.trim().toLowerCase();
+  if (s === 'economy' || s === 'flash' || s === 'fast' || s === 'lite') return 'economy';
+  if (s === 'quality' || s === 'flagship' || s === 'pro') return 'quality';
+  return 'auto';
+}
+
+export function resolveDefaultModelForTier(
+  modality: NodeModalityKey,
+  tier: MediaQualityTier,
+): string | undefined {
+  if (modality !== 'image' && modality !== 'video') return undefined;
+  if (tier === 'economy') return ECONOMY_NODE_MODEL_BY_MODALITY[modality];
+  if (tier === 'quality') return QUALITY_NODE_MODEL_BY_MODALITY[modality];
+  return undefined;
+}
+
+export function isFlashNodeModel(
+  modality: NodeModalityKey,
+  rawModel?: unknown,
+): boolean {
+  const canonical = resolveCanonicalNodeModel(modality, rawModel);
+  return canonical.toLowerCase().includes('flash');
+}
+
+export function getShortNodeModelLabel(
+  modality: NodeModalityKey,
+  rawModel?: unknown,
+): string {
+  const canonical = resolveCanonicalNodeModel(modality, rawModel);
+  if (modality === 'image') {
+    if (canonical.includes('5-0-flash')) return '5.0 Flash';
+    if (canonical.includes('5-0-pro')) return '5.0 Pro';
+    return 'Seedream 5.5';
+  }
+  if (modality === 'video') {
+    if (canonical.includes('2-5-flash')) return '2.5 Flash';
+    if (canonical.includes('2-0')) return 'Seedance 2.0';
+    return 'Seedance 2.5';
+  }
+  if (modality === 'audio') {
+    return 'Seed Audio';
+  }
+  const found = NODE_MODEL_LISTS[modality].find((m) => m.id === canonical);
+  return found?.label ?? canonical;
+}
+
+export function getNextCycledNodeModel(
+  modality: NodeModalityKey,
+  rawModel?: unknown,
+): string {
+  const list = NODE_MODEL_LISTS[modality];
+  if (!list || list.length <= 1) return list?.[0]?.id ?? '';
+  const canonical = resolveCanonicalNodeModel(modality, rawModel);
+  const idx = list.findIndex((m) => m.id === canonical);
+  const nextIdx = idx >= 0 ? (idx + 1) % list.length : 0;
+  return list[nextIdx].id;
+}
+
+function coerceParamBool(val: unknown): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    return s === '1' || s === 'true' || s === 'yes' || s === 'on';
+  }
+  return false;
+}
+
+function coerceDurationSec(val: unknown, fallback = 5): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(1, Math.trunc(val));
+  if (typeof val === 'string') {
+    const m = val.match(/\d+/);
+    if (m) return Math.max(1, Number.parseInt(m[0], 10));
+  }
+  return fallback;
+}
+
+/** Exact frontend mirror of `backend/app/core/pricing.py:estimate_generation_cost_cny`. */
+export function estimateGenerationCostCny(
+  modality: NodeModalityKey,
+  modelSpec?: string | null,
+  params?: Record<string, unknown> | null,
+): number {
+  const p = params ?? {};
+  const mspec = (tryNormalizeNodeModel(modality, modelSpec) ?? String(modelSpec ?? '')).toLowerCase();
+  if (modality === 'text') return 0.02;
+  if (modality === 'audio') return 0.08;
+  if (modality === 'image') {
+    const size = String(p.size ?? p.resolution ?? '2K').toUpperCase();
+    let unit = 0.25;
+    if (mspec.includes('flash')) {
+      unit = 0.16;
+    } else if (size.includes('4K')) {
+      unit = 0.35;
+    } else if (size.includes('1K')) {
+      unit = 0.18;
+    }
+    const seqOpt = p.sequential_image_generation_options ?? p.sequential_count;
+    let mult = 1;
+    if (typeof seqOpt === 'object' && seqOpt !== null && 'max_images' in seqOpt) {
+      const rawMax = Number((seqOpt as Record<string, unknown>).max_images ?? 1);
+      if (Number.isFinite(rawMax)) mult = Math.max(1, Math.min(10, Math.trunc(rawMax)));
+    } else if (typeof seqOpt === 'number' && Number.isFinite(seqOpt)) {
+      mult = Math.max(1, Math.min(10, Math.trunc(seqOpt)));
+    }
+    return Math.round(unit * mult * 10000) / 10000;
+  }
+  if (modality === 'video') {
+    const resStr = String(p.resolution ?? '720p').trim().toLowerCase();
+    const isFlashVid = mspec.includes('flash');
+    if (coerceParamBool(p.is_draft) || resStr === '480p') {
+      const draftBase = 1.0;
+      return Math.round((isFlashVid ? draftBase * 0.6 : draftBase) * 10000) / 10000;
+    }
+    const dur = coerceDurationSec(p.duration, 5);
+    let base = dur >= 8 ? 4.8 : 2.5;
+    if (resStr === '1080p') base *= 1.25;
+    if ('generate_audio' in p && !coerceParamBool(p.generate_audio)) base *= 0.85;
+    if (isFlashVid) base *= 0.6;
+    return Math.round(base * 10000) / 10000;
+  }
+  return 0;
+}

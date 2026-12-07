@@ -20,6 +20,10 @@ from app.agents.canvas_ops import (
     serialize_node_for_sse,
 )
 from app.agents.deps import AgentDeps
+from app.agents.ops.serializers import (
+    normalize_node_model_spec,
+    resolve_smart_default_node_model,
+)
 from app.agents.perception import load_node_media, perceive_media_nodes_for_agent
 from app.agents.prompt import MAX_NODE_AUTO_RETRIES
 from app.agents.tools.common import (
@@ -58,7 +62,7 @@ def _compute_bbox_pct_from_annotation(ann: dict[str, Any]) -> dict[str, int] | N
         x1 = max(x0, min(100, round(float(raw_bbox.get("x1", 100) or 100))))
         y1 = max(y0, min(100, round(float(raw_bbox.get("y1", 100) or 100))))
         return {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
-    reg = ann.get("region_norm")
+    reg = ann.get("region_norm") or ann.get("bbox_norm") or ann.get("rect_norm")
     if isinstance(reg, dict):
         rx = float(reg.get("x", 0.0) or 0.0)
         ry = float(reg.get("y", 0.0) or 0.0)
@@ -201,6 +205,8 @@ async def _maybe_inherit_spatial_annotation_mask(
             continue
         has_region = (
             isinstance(ann.get("region_norm"), dict)
+            or isinstance(ann.get("bbox_norm"), dict)
+            or isinstance(ann.get("rect_norm"), dict)
             or bool(str(ann.get("mask_url") or "").strip())
             or isinstance(ann.get("mask_bbox_pct"), dict)
         )
@@ -252,13 +258,17 @@ async def _maybe_inherit_spatial_annotation_mask(
     final_mask_url: str | None = None
     if len(mask_urls) == 1 and not unmasked_bboxes:
         final_mask_url = mask_urls[0]
-    elif len(mask_urls) >= 2 or (mask_urls and unmasked_bboxes):
+    elif len(mask_urls) >= 2 or (mask_urls and unmasked_bboxes) or len(unmasked_bboxes) >= 2:
         loaded_masks: list[bytes] = []
         for mu in mask_urls:
             mb = await _load_mask_bytes(mu, nd=nd, deps=deps)
             if mb:
                 loaded_masks.append(mb)
-        if len(loaded_masks) >= 2 or (loaded_masks and unmasked_bboxes):
+        if (
+            len(loaded_masks) >= 2
+            or (loaded_masks and unmasked_bboxes)
+            or (not mask_urls and len(unmasked_bboxes) >= 2)
+        ):
             unioned_png = await asyncio.to_thread(
                 _union_masks_to_png_sync, loaded_masks, unmasked_bboxes
             )
@@ -310,9 +320,17 @@ async def _maybe_inherit_spatial_annotation_mask(
 async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> str:
     """异步派发多模态模型生成（图像/修图、视频、音频/配音，或指定外部文本模型）。
         每项格式：{target: 别名或ref, prompt?: 提示词(节点已填提示词且直接执行时可省略 prompt/model/params \
-原样沿用节点配置), model?: 模型名, params?: {...}, depends_on?: [前置目标别名或ref]}。
+原样沿用节点配置), model?: 标准模型ID, params?: {...}, depends_on?: [前置目标别名或ref]}。
+        标准 model 可选（省略 model 时按用户档位与创作阶段自动分层：\
+批量分镜/试动态选 Flash 省钱，角色卡/多参精修选旗舰）：\
+image 用 `volcengine:doubao-seedream-5-5-261028`(旗舰多参/角色卡) | \
+`volcengine:doubao-seedream-5-0-pro` | `volcengine:doubao-seedream-5-0-flash`(批量草稿/低成本快出)；\
+video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
+`volcengine:doubao-seedance-2-5-flash`(分镜试拍/低成本快出) | \
+`volcengine:doubao-seedance-2-0`；audio 用 `volcengine:seed-audio-1.0`。
         - 手动模式：只写入提示词与参数，不执行生成；
-        - 智能模式：本 Run 第 1 批直接执行，第 2 批及以后挂起等待用户审批；
+        - 智能模式：首波关键帧/低成本单步自动执行；单批预估 >= ¥3、含视频的多节点流水线(>=3项)、\
+>=2 个视频或累计免审额超 ¥5 时挂起等待用户审批；
         - 自动模式：校验密钥与预算后立即异步执行。
         """
     import app.agents.canvas_agent as _ca
@@ -407,6 +425,12 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                     )
                     continue
                 pending_reroll_increments[nd.id] = next_reroll
+            if raw.get("model") is not None and str(raw.get("model")).strip() != "":
+                norm_req_m, req_m_err = normalize_node_model_spec(nd.node_type, raw.get("model"))
+                if req_m_err is not None:
+                    errors.append(f"节点「{nd.title}」{req_m_err}")
+                    continue
+                raw = {**raw, "model": norm_req_m}
             seen_target_ids.add(nd.id)
             resolved_items.append((raw, nd))
 
@@ -414,16 +438,111 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
             return "无法派发生成：" + "；".join(errors or ["参数列表为空"]) + overflow_notice
 
         upstream_by_target: dict[str, set[str]] = {}
-        if deps.spatial_annotations:
-            cvs_edges_for_mask = list(
+        edge_slots_by_target: dict[str, list[tuple[str, str]]] = {}
+        cvs_edges_all = list(
+            (
+                await db.scalars(
+                    select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id)
+                )
+            ).all()
+        )
+        for ce in cvs_edges_all:
+            upstream_by_target.setdefault(ce.target_node_id, set()).add(ce.source_node_id)
+            ce_meta = ce.edge_meta if isinstance(getattr(ce, "edge_meta", None), dict) else {}
+            ce_slot = str(ce_meta.get("slot") or "").strip().lower()
+            edge_slots_by_target.setdefault(ce.target_node_id, []).append((ce.source_node_id, ce_slot))
+
+        all_upstream_ids = {
+            src_id
+            for _, nd in resolved_items
+            for src_id in upstream_by_target.get(nd.id, set())
+        }
+        for raw, _ in resolved_items:
+            for dep_tok in _as_str_list(raw.get("depends_on")):
+                dep_nid_u = deps.aliases.resolve(dep_tok)
+                if dep_nid_u:
+                    all_upstream_ids.add(dep_nid_u)
+        upstream_node_types: dict[str, str] = {}
+        if all_upstream_ids:
+            up_rows = list(
                 (
                     await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id)
+                        select(CanvasNode).where(
+                            CanvasNode.canvas_id == deps.canvas_id,
+                            CanvasNode.id.in_(list(all_upstream_ids)),
+                        )
                     )
                 ).all()
             )
-            for ce in cvs_edges_for_mask:
-                upstream_by_target.setdefault(ce.target_node_id, set()).add(ce.source_node_id)
+            for ur in up_rows:
+                upstream_node_types[ur.id] = ur.node_type
+
+        batch_mod_counts: dict[str, int] = {}
+        for _, nd in resolved_items:
+            batch_mod_counts[nd.node_type] = batch_mod_counts.get(nd.node_type, 0) + 1
+        batch_has_video = batch_mod_counts.get("video", 0) > 0
+
+        explicit_cids = [
+            str(cid).strip()
+            for cid in list(getattr(deps, "explicit_character_ids", None) or [])
+            if str(cid or "").strip()
+        ]
+
+        def _resolve_item_effective_model(
+            raw_it: dict[str, Any],
+            nd_it: CanvasNode,
+            merged_p_it: dict[str, Any],
+            ep_mask_it: dict[str, Any] | None,
+        ) -> tuple[str | None, bool]:
+            """Return `(canonical_model_spec, is_auto_routed)`."""
+            cfg_it = dict(nd_it.config or {})
+            if raw_it.get("model"):
+                norm_exp, _ = normalize_node_model_spec(nd_it.node_type, raw_it.get("model"))
+                return norm_exp or str(raw_it["model"]).strip(), False
+            existing_cfg_m = cfg_it.get("model")
+            if existing_cfg_m and cfg_it.get("model_source") != "auto":
+                norm_locked, _ = normalize_node_model_spec(nd_it.node_type, existing_cfg_m)
+                if norm_locked:
+                    return norm_locked, False
+                return str(existing_cfg_m).strip(), False
+            if nd_it.node_type not in ("image", "video"):
+                norm_other, _ = normalize_node_model_spec(nd_it.node_type, existing_cfg_m)
+                return norm_other, False
+
+            up_sources = set(upstream_by_target.get(nd_it.id, set()))
+            for d_tok in _as_str_list(raw_it.get("depends_on")):
+                d_nid = deps.aliases.resolve(d_tok)
+                if d_nid:
+                    up_sources.add(d_nid)
+            img_ref_cnt = sum(1 for sid in up_sources if upstream_node_types.get(sid) == "image")
+            has_mm_vid_ref = False
+            if nd_it.node_type == "video":
+                if any(upstream_node_types.get(sid) in ("video", "audio") for sid in up_sources):
+                    has_mm_vid_ref = True
+                for _, sl in edge_slots_by_target.get(nd_it.id, []):
+                    if sl in ("audio_drive", "ref_audio", "video_ref", "ref_video"):
+                        has_mm_vid_ref = True
+            nd_out_it = dict(nd_it.output or {})
+            is_refining = bool(
+                nd_it.status == "done" and (nd_out_it.get("url") or nd_out_it.get("versions"))
+            )
+            eff_prompt = str(raw_it.get("prompt") or cfg_it.get("prompt") or "")
+            chosen_m = resolve_smart_default_node_model(
+                nd_it.node_type,
+                media_tier=getattr(deps, "media_tier", "auto"),
+                user_text=deps.latest_user_text or deps.goal,
+                title=nd_it.title or "",
+                prompt=eff_prompt,
+                params=merged_p_it,
+                batch_modality_count=batch_mod_counts.get(nd_it.node_type, 1),
+                batch_has_video=batch_has_video,
+                has_inpaint_mask=bool(ep_mask_it),
+                upstream_image_ref_count=img_ref_cnt,
+                has_multimodal_video_ref=has_mm_vid_ref,
+                has_explicit_characters=bool(explicit_cids),
+                is_refining_existing_output=is_refining,
+            )
+            return chosen_m, True
 
         if deps.generation_mode == "manual":
             updated_nodes: list[CanvasNode] = []
@@ -431,22 +550,35 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 cfg = dict(nd.config or {})
                 if raw.get("prompt"):
                     cfg["prompt"] = str(raw["prompt"])
-                if raw.get("model"):
-                    cfg["model"] = str(raw["model"])
                 clean_cfg_p = dict(cfg.get("params") or {})
                 clean_cfg_p.pop("mask_url", None)
                 clean_cfg_p.pop("mask_bbox_pct", None)
+                clean_cfg_p.pop("_ephemeral_inpaint", None)
+                clean_cfg_p.pop("_explicit_character_ids", None)
                 merged_manual_p = {
                     **clean_cfg_p,
                     **(dict(raw["params"]) if isinstance(raw.get("params"), dict) else {}),
                 }
-                await _maybe_inherit_spatial_annotation_mask(
+                ep_manual = await _maybe_inherit_spatial_annotation_mask(
                     nd=nd,
                     raw_item=raw,
                     merged_params=merged_manual_p,
                     deps=deps,
                     upstream_by_target=upstream_by_target,
                 )
+                manual_m, manual_is_auto = _resolve_item_effective_model(
+                    raw, nd, merged_manual_p, ep_manual
+                )
+                if manual_m:
+                    cfg["model"] = manual_m
+                    if manual_is_auto:
+                        cfg["model_source"] = "auto"
+                    else:
+                        cfg.pop("model_source", None)
+                if ep_manual:
+                    merged_manual_p["_ephemeral_inpaint"] = ep_manual
+                if explicit_cids:
+                    merged_manual_p["_explicit_character_ids"] = list(explicit_cids)
                 cfg["params"] = merged_manual_p
                 nd.config = cfg
                 nd.status = _reset_cancelled_node_status(nd)
@@ -488,54 +620,6 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
 
                 await _persist_run_state(deps.run_id, deps)
             return manual_out
-
-        if not deps.allow_sandbox:
-            missing_msgs: list[str] = []
-            for raw, nd in resolved_items:
-                eff_m = str(raw.get("model") or (nd.config or {}).get("model") or "") or None
-                try:
-                    assert_registry_can_generate(
-                        deps.models, modality=nd.node_type, requires_agent=False, model_spec=eff_m
-                    )
-                except RuntimeError as exc:
-                    if str(exc) not in missing_msgs:
-                        missing_msgs.append(str(exc))
-            if missing_msgs:
-                await emit_step(
-                    deps,
-                    tool="generate",
-                    summary="缺少对应模态 API Key，已保留节点与提示词",
-                    node_ids=[nd.id for _, nd in resolved_items],
-                    status="error",
-                    tool_call_id=tc_id,
-                )
-                if not any(a.get("action") == "open_settings" for a in deps.client_actions):
-                    deps.client_actions.append(
-                        {
-                            "action": "open_settings",
-                            "node_ids": [],
-                            "label": "去个人设置配置 API Key",
-                        }
-                    )
-                    await _safe_publish(
-                        deps.canvas_id,
-                        CanvasEvent(
-                            type="agent.client_action",
-                            canvas_id=deps.canvas_id,
-                            run_id=deps.run_id or None,
-                            thread_id=deps.thread_id,
-                            data={
-                                "run_id": deps.run_id,
-                                "action": "open_settings",
-                                "label": "去个人设置配置 API Key",
-                            },
-                        ),
-                    )
-                return (
-                    "无法派发生成（缺少密钥）："
-                    + "；".join(missing_msgs)
-                    + "。画布节点与提示词均已保留，请提示用户前往个人设置配置对应 Key 后点击节点生成。"
-                )
 
         # Pre-validate depends_on targets & merge node params BEFORE estimating cost!
         existing_active_by_node: dict[str, str] = {}
@@ -582,11 +666,14 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
         per_item_est: list[float] = []
         merged_params_list: list[dict[str, Any]] = []
         ephemeral_inpaint_list: list[dict[str, Any] | None] = []
+        resolved_models_list: list[tuple[str | None, bool]] = []
         for raw, nd in resolved_items:
             cfg = dict(nd.config or {})
             clean_cfg_p = dict(cfg.get("params") or {})
             clean_cfg_p.pop("mask_url", None)
             clean_cfg_p.pop("mask_bbox_pct", None)
+            clean_cfg_p.pop("_ephemeral_inpaint", None)
+            clean_cfg_p.pop("_explicit_character_ids", None)
             raw_p = raw.get("params")
             merged_p = {
                 **clean_cfg_p,
@@ -601,26 +688,80 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
             )
             merged_params_list.append(merged_p)
             ephemeral_inpaint_list.append(ep_inpaint)
-            model_cand = str(raw.get("model") or cfg.get("model") or "") or None
+            model_cand, model_is_auto = _resolve_item_effective_model(raw, nd, merged_p, ep_inpaint)
+            resolved_models_list.append((model_cand, model_is_auto))
             est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, merged_p)
             if unpriced:
                 deps.cost.has_unpriced = True
             per_item_est.append(est)
             batch_est += est
 
-        if not deps.cost.can_spend(batch_est):
-            rem = deps.cost.remaining_cny or 0.0
-            return (
-                f"预算不足，已拒绝派发本批生成（本批预估约 ¥{batch_est:.2f}，当前剩余预算约 ¥{rem:.2f}，"
-                f"单次上限 ¥{deps.cost.budget_cny:.2f}）。请告知用户可调高预算上限或缩减生成数量。"
-            )
-
         video_item_count = sum(1 for _, nd in resolved_items if nd.node_type == "video")
         needs_approval = deps.generation_mode == "smart" and (
             batch_est >= SMART_BATCH_COST_THRESHOLD_CNY
             or video_item_count >= 2
+            or (video_item_count >= 1 and len(resolved_items) >= 3)
             or (deps.unapproved_spent_cny + batch_est) > SMART_CUMULATIVE_FREE_CNY
         )
+
+        # Only enforce full-batch upfront credential & budget rejection when NOT parking in selective `waiting_approval`
+        if not needs_approval:
+            if not deps.allow_sandbox:
+                missing_msgs: list[str] = []
+                for (_, nd), (eff_m, _) in zip(resolved_items, resolved_models_list, strict=False):
+                    try:
+                        assert_registry_can_generate(
+                            deps.models,
+                            modality=nd.node_type,
+                            requires_agent=False,
+                            model_spec=eff_m,
+                        )
+                    except RuntimeError as exc:
+                        if str(exc) not in missing_msgs:
+                            missing_msgs.append(str(exc))
+                if missing_msgs:
+                    await emit_step(
+                        deps,
+                        tool="generate",
+                        summary="缺少对应模态 API Key，已保留节点与提示词",
+                        node_ids=[nd.id for _, nd in resolved_items],
+                        status="error",
+                        tool_call_id=tc_id,
+                    )
+                    if not any(a.get("action") == "open_settings" for a in deps.client_actions):
+                        deps.client_actions.append(
+                            {
+                                "action": "open_settings",
+                                "node_ids": [],
+                                "label": "去个人设置配置 API Key",
+                            }
+                        )
+                        await _safe_publish(
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="agent.client_action",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                thread_id=deps.thread_id,
+                                data={
+                                    "run_id": deps.run_id,
+                                    "action": "open_settings",
+                                    "label": "去个人设置配置 API Key",
+                                },
+                            ),
+                        )
+                    return (
+                        "无法派发生成（缺少密钥）："
+                        + "；".join(missing_msgs)
+                        + "。画布节点与提示词均已保留，请提示用户前往个人设置配置对应 Key 后点击节点生成。"
+                    )
+
+            if not deps.cost.can_spend(batch_est):
+                rem = deps.cost.remaining_cny or 0.0
+                return (
+                    f"预算不足，已拒绝派发本批生成（本批预估约 ¥{batch_est:.2f}，当前剩余预算约 ¥{rem:.2f}，"
+                    f"单次上限 ¥{deps.cost.budget_cny:.2f}）。请告知用户可调高预算上限或缩减生成数量。"
+                )
 
         node_to_task: dict[str, TaskItem] = {}
         created_tasks: list[TaskItem] = []
@@ -640,11 +781,12 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 (e.source_node_id, e.target_node_id) for e in existing_edges_all
             }
 
-            for (raw, nd), est, params_val, ep_inpaint in zip(
+            for (raw, nd), est, params_val, ep_inpaint, (model_val, model_is_auto) in zip(
                 resolved_items,
                 per_item_est,
                 merged_params_list,
                 ephemeral_inpaint_list,
+                resolved_models_list,
                 strict=False,
             ):
                 cfg = dict(nd.config or {})
@@ -665,11 +807,14 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                     prompt_val = existing_prompt
                 else:
                     prompt_val = raw_prompt
-                model_val = str(raw.get("model") or cfg.get("model") or "") or None
                 cfg["prompt"] = prompt_val
                 cfg["params"] = params_val
                 if model_val:
                     cfg["model"] = model_val
+                    if model_is_auto:
+                        cfg["model_source"] = "auto"
+                    else:
+                        cfg.pop("model_source", None)
                 badge = MODALITY_BADGES.get(nd.node_type, MODALITY_BADGES["image"])
                 cfg.setdefault("agent_name", badge["name"])
                 cfg.setdefault("agent_color", badge["color"])
@@ -699,6 +844,8 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                 }
                 if ep_inpaint:
                     task_payload["ephemeral_inpaint"] = ep_inpaint
+                if explicit_cids:
+                    task_payload["character_ids"] = list(explicit_cids)
                 task = TaskItem(
                     id=generate_id("tsk"),
                     run_id=deps.run_id,
@@ -903,6 +1050,10 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
                             "modality": (t.result_payload or {}).get("modality")
                             or (t.assigned_agent or "").removesuffix("_agent")
                             or None,
+                            "model_spec": (t.result_payload or {}).get("model_spec"),
+                            "params": (t.result_payload or {}).get("params")
+                            if isinstance((t.result_payload or {}).get("params"), dict)
+                            else None,
                             "awaiting_approval": bool(
                                 (t.result_payload or {}).get("awaiting_approval")
                             ),
@@ -1037,6 +1188,7 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                         if sub_nid:
                             sub_nd = await deps.db.get(CanvasNode, sub_nid)
                             if sub_nd is not None:
+                                deps.aliases.register_node(sub_nd)
                                 sub_al = deps.aliases.alias_of(sub_nd.id)
                                 extra_bits.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
                     lines.append(
@@ -1054,6 +1206,10 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                 agent_model_spec=deps.agent_model,
                 requester_user_id=deps.requester_user_id,
                 aliases=deps.aliases,
+                spatial_annotations=deps.spatial_annotations,
+                character_cards=getattr(deps, "character_cards", None),
+                explicit_character_ids=getattr(deps, "explicit_character_ids", None),
+                deps=deps,
             )
             txt = "所有生成任务已结束，结果如下：\n" + "\n".join(lines)
             if perception.context_block:

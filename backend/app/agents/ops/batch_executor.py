@@ -6,17 +6,20 @@ import asyncio
 import copy
 import heapq
 import io
+import mimetypes
 import re
 import subprocess
 import tempfile
 from collections import defaultdict, deque
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
+from urllib.parse import unquote
 
 import imageio_ffmpeg
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import String, and_, cast, or_, select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry, is_group_node
@@ -26,6 +29,7 @@ from app.agents.ops.serializers import (
     VALID_GROUP_COLORS,
     VALID_MODALITIES,
     VALID_PIN_COLORS,
+    VERSIONED_MEDIA_OUTPUT_KEYS,
     _as_str_list,
     _check_node_writable,
     _edge_snapshot,
@@ -36,8 +40,12 @@ from app.agents.ops.serializers import (
     _safe_float,
     _safe_int,
     _safe_publish,
+    format_node_model_label,
+    get_default_node_model_spec,
     normalize_edge_slot,
+    normalize_node_model_spec,
     normalize_pin_colors,
+    resolve_smart_default_node_model,
     serialize_edge_for_sse,
     serialize_node_for_sse,
 )
@@ -81,6 +89,7 @@ CANVAS_SETTINGS_OPS = frozenset(
     {
         "add_comment",
         "resolve_comment",
+        "reopen_comment",
         "reply_comment",
         "upsert_character_card",
         "upsert_production_bible",
@@ -241,6 +250,90 @@ def _sort_storyboard_video_nodes(
     return ordered
 
 
+def _resolve_split_grid_refs(
+    ref: str | None,
+    refs: list[str],
+    group_ref: str | None,
+) -> tuple[list[str | None], str | None]:
+    """Resolve consistent `(tile_refs, eff_group_ref)` across Stage A, Stage B, and Stage C for `split_grid`."""
+    clean_ref = (ref or "").strip() or None
+    clean_grp_ref = (group_ref or "").strip() or None
+    if refs:
+        eff_grp = clean_grp_ref if clean_grp_ref is not None else clean_ref
+        return list(refs), eff_grp
+    tile_refs: list[str | None] = [clean_ref] if clean_ref is not None else []
+    return tile_refs, clean_grp_ref
+
+
+def _sort_storyboard_video_specs(
+    vspecs: list[dict[str, Any]],
+    sim_edges: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Order Stage A virtual/DB video clip specs by DAG reachability + row-major `(round(y / 80), x)`."""
+    if len(vspecs) <= 1:
+        return list(vspecs)
+    vid_set = {str(v["id"]) for v in vspecs}
+    vid_by_id = {str(v["id"]): v for v in vspecs}
+
+    raw_adj: dict[str, list[str]] = defaultdict(list)
+    for e in sim_edges:
+        u = str(e.get("source_node_id") or "")
+        v = str(e.get("target_node_id") or "")
+        if u and v and u != v:
+            raw_adj[u].append(v)
+
+    vid_adj: dict[str, set[str]] = defaultdict(set)
+    indeg: dict[str, int] = {str(v["id"]): 0 for v in vspecs}
+    for v in vspecs:
+        vid0 = str(v["id"])
+        q: deque[tuple[str, int]] = deque([(nxt, 1) for nxt in raw_adj.get(vid0, [])])
+        seen_hop: set[str] = {vid0}
+        while q:
+            cur_id, depth = q.popleft()
+            if cur_id in seen_hop or depth > 4:
+                continue
+            seen_hop.add(cur_id)
+            if cur_id in vid_set:
+                if cur_id not in vid_adj[vid0]:
+                    vid_adj[vid0].add(cur_id)
+                    indeg[cur_id] += 1
+                continue
+            for nxt in raw_adj.get(cur_id, []):
+                if nxt not in seen_hop:
+                    q.append((nxt, depth + 1))
+
+    def _row_major_spec_key(sp: dict[str, Any]) -> tuple[int, float, str]:
+        return (
+            round(_safe_float(sp.get("position_y"), 0.0) / 80.0),
+            _safe_float(sp.get("position_x"), 0.0),
+            str(sp["id"]),
+        )
+
+    heap: list[tuple[tuple[int, float, str], str]] = [
+        (_row_major_spec_key(v), str(v["id"])) for v in vspecs if indeg[str(v["id"])] == 0
+    ]
+    heapq.heapify(heap)
+    ordered: list[dict[str, Any]] = []
+    visited: set[str] = set()
+
+    while heap:
+        _, vid = heapq.heappop(heap)
+        if vid in visited:
+            continue
+        visited.add(vid)
+        ordered.append(vid_by_id[vid])
+        for nxt_vid in vid_adj[vid]:
+            indeg[nxt_vid] -= 1
+            if indeg[nxt_vid] == 0 and nxt_vid not in visited:
+                heapq.heappush(heap, (_row_major_spec_key(vid_by_id[nxt_vid]), nxt_vid))
+
+    if len(ordered) < len(vspecs):
+        rem_specs = [v for v in vspecs if str(v["id"]) not in visited]
+        rem_specs.sort(key=_row_major_spec_key)
+        ordered.extend(rem_specs)
+    return ordered
+
+
 async def _stage_a_and_b_prepare_media(
     *,
     deps: AgentDeps,
@@ -248,19 +341,33 @@ async def _stage_a_and_b_prepare_media(
     was_in_tx_at_entry: bool,
 ) -> tuple[dict[int, dict[str, Any]], list[str]]:
     """Run Stage A (short read pre-flight, releasing DB read tx) + Stage B (lock-free worker-thread media I/O)."""
+    import app.services.audio_clip as _audio_clip_mod
+    from app.agents.perception import (
+        MAX_MEDIA_INLINE_BYTES,
+        LoadedMedia,
+        _is_local_object_key_authorized,
+        _is_local_storage_backed,
+        _is_public_http_url,
+    )
+    from app.api.deps import has_canvas_access
+    from app.api.v1.teams import get_user_accessible_team_ids
+    from app.core.user_credentials import resolve_user_registry
+    from app.providers import TextGenerationRequest
     from app.services.audio_clip import (
         _is_generic_upload_prompt,
         _run_audio_process_sync,
-        _transcribe_via_volcengine_if_configured,
         probe_audio_duration_sync,
     )
     from app.services.image_studio import (
         MAX_STUDIO_IMAGE_PIXELS,
+        SubprocessCancelToken,
+        activate_subprocess_cancel_token,
         extract_video_frame_sync,
         load_studio_media_bytes_sync,
         load_studio_media_to_path_sync,
         parse_grid_spec,
         process_image_studio_sync,
+        reset_subprocess_cancel_token,
     )
     from app.services.rough_cut import _is_svg_output, render_rough_cut_media_sync
     from app.services.video_clip import (
@@ -270,15 +377,21 @@ async def _stage_a_and_b_prepare_media(
         probe_video_stream_sync,
     )
 
+    _ = was_in_tx_at_entry
     db = deps.db
     staged_media: dict[int, dict[str, Any]] = {}
     all_uploaded_keys: list[str] = []
 
+    async def _release_clean_read_tx() -> None:
+        if db.in_transaction() and not (
+            db.new or db.dirty or db.deleted or db.in_nested_transaction()
+        ):
+            await db.rollback()
+
     # ---------------- STAGE A: Short Read Pre-Flight ----------------
     canvas = await db.scalar(select(Canvas).where(Canvas.id == deps.canvas_id))
     if canvas is None:
-        if not was_in_tx_at_entry and db.in_transaction():
-            await db.rollback()
+        await _release_clean_read_tx()
         return {}, []
 
     stage_a_nodes = list(
@@ -296,13 +409,82 @@ async def _stage_a_and_b_prepare_media(
 
     sim_aliases = AliasRegistry()
     sim_aliases.restore(copy.deepcopy(deps.aliases.snapshot()))
-    sim_by_id: dict[str, CanvasNode] = {n.id: n for n in stage_a_nodes}
     for nd in stage_a_nodes:
         sim_aliases.register_node(nd)
 
-    # Track virtual nodes created earlier in the SAME batch so intra-batch refs work seamlessly
+    # Pure dict simulation of nodes & edges so Stage A NEVER dirties ORM objects before `db.rollback()`!
     virtual_nodes: dict[str, dict[str, Any]] = {}
+    for nd in stage_a_nodes:
+        out_d = copy.deepcopy(dict(nd.output or {}))
+        cfg_d = copy.deepcopy(dict(nd.config or {}))
+        virtual_nodes[nd.id] = {
+            "id": nd.id,
+            "ref": None,
+            "from_stage_b_ref": None,
+            "node_type": nd.node_type,
+            "title": nd.title or nd.node_type,
+            "is_group": is_group_node(nd),
+            "position_x": float(nd.position_x),
+            "position_y": float(nd.position_y),
+            "url": str(out_d.get("url") or "").strip(),
+            "object_key": str(out_d.get("object_key") or "").strip() or None,
+            "mime_type": str(out_d.get("mime_type") or "").strip(),
+            "last_frame_url": str(out_d.get("last_frame_url") or "").strip(),
+            "text": str(out_d.get("text") or "").strip(),
+            "transcript": str(out_d.get("transcript") or "").strip(),
+            "prompt": str(cfg_d.get("prompt") or "").strip(),
+            "output": out_d,
+            "config": cfg_d,
+            "orm_node": nd,
+            "auth_orm_node": nd,
+        }
+
+    sim_edges: list[dict[str, Any]] = [
+        {
+            "id": e.id,
+            "source_node_id": e.source_node_id,
+            "target_node_id": e.target_node_id,
+            "edge_meta": copy.deepcopy(dict(e.edge_meta or {})),
+        }
+        for e in stage_a_edges
+    ]
     stage_a_jobs: dict[int, dict[str, Any]] = {}
+
+    stage_a_accessible_tids: set[str] | None = None
+    has_loaded_tids = False
+    cached_asr_models: Any = None
+    has_loaded_asr_models = False
+
+    async def _get_stage_a_accessible_tids() -> set[str] | None:
+        nonlocal stage_a_accessible_tids, has_loaded_tids
+        if not has_loaded_tids:
+            has_loaded_tids = True
+            if deps.requester_user_id:
+                stage_a_accessible_tids = await get_user_accessible_team_ids(
+                    db, deps.requester_user_id
+                )
+        return stage_a_accessible_tids
+
+    def _clone_vspec(sp: dict[str, Any]) -> dict[str, Any]:
+        cloned = dict(sp)
+        cloned["output"] = copy.deepcopy(dict(sp.get("output") or {}))
+        cloned["config"] = copy.deepcopy(dict(sp.get("config") or {}))
+        return cloned
+
+    def _register_virtual_spec(vspec: dict[str, Any], *, ref: str | None = None) -> None:
+        vid = str(vspec["id"])
+        virtual_nodes[vid] = vspec
+        if vid not in sim_aliases.id_to_alias:
+            sim_aliases.id_to_alias[vid] = vid
+            sim_aliases.alias_to_id[vid] = vid
+        if vid not in sim_aliases.node_order:
+            sim_aliases.node_order.append(vid)
+        sim_aliases.id_to_title[vid] = str(vspec.get("title") or vspec.get("node_type") or "").strip()
+        if ref and ref.strip():
+            r_clean = ref.strip()
+            vspec["ref"] = r_clean
+            sim_aliases.bind_ref(r_clean, vid)
+            virtual_nodes[r_clean] = vspec
 
     def _sim_resolve_spec(token: str | None) -> dict[str, Any] | None:
         if not token:
@@ -313,26 +495,88 @@ async def _stage_a_and_b_prepare_media(
         nid = sim_aliases.resolve(tok)
         if nid and nid in virtual_nodes:
             return virtual_nodes[nid]
-        if nid and nid in sim_by_id:
-            nd = sim_by_id[nid]
-            out = dict(nd.output or {})
-            cfg = dict(nd.config or {})
-            return {
-                "id": nd.id,
-                "node_type": nd.node_type,
-                "title": nd.title or nd.node_type,
-                "is_group": is_group_node(nd),
-                "url": str(out.get("url") or "").strip(),
-                "object_key": str(out.get("object_key") or "").strip() or None,
-                "mime_type": str(out.get("mime_type") or "").strip(),
-                "last_frame_url": str(out.get("last_frame_url") or "").strip(),
-                "text": str(out.get("text") or "").strip(),
-                "transcript": str(out.get("transcript") or "").strip(),
-                "prompt": str(cfg.get("prompt") or "").strip(),
-                "output": out,
-                "config": cfg,
-                "orm_node": nd,
-            }
+        return None
+
+    def _extract_local_candidate_keys(url: str, object_key: str | None) -> list[str]:
+        local_root: Path | None = getattr(deps.storage, "root", None)
+        cands: list[str] = []
+        if local_root is not None and object_key and str(object_key).strip():
+            cands.append(str(object_key).strip().lstrip("/"))
+        clean_url = str(url or "").strip()
+        if clean_url:
+            url_no_q = clean_url.split("?", 1)[0].split("#", 1)[0]
+            if local_root is not None:
+                pub_base = str(getattr(deps.storage, "public_base_url", "") or "").rstrip("/")
+                if pub_base and url_no_q.startswith(f"{pub_base}/"):
+                    cands.append(unquote(url_no_q[len(pub_base) + 1 :]).lstrip("/"))
+            marker = "/static/storage/"
+            if marker in url_no_q:
+                m_idx = url_no_q.find(marker)
+                cands.append(unquote(url_no_q[m_idx + len(marker) :]).lstrip("/"))
+            elif url_no_q.startswith("static/storage/"):
+                cands.append(unquote(url_no_q[len("static/storage/") :]).lstrip("/"))
+        return [c for c in dict.fromkeys(cands) if c]
+
+    async def _verify_stage_a_url_or_key_authorized(
+        url: str,
+        object_key: str | None,
+        auth_node: Any,
+    ) -> str | None:
+        cands = _extract_local_candidate_keys(url, object_key)
+        if not cands:
+            return None
+        local_root: Path | None = getattr(deps.storage, "root", None)
+        root_resolved = local_root.resolve() if local_root is not None else None
+        node_ref = auth_node if auth_node is not None else SimpleNamespace(canvas_id=deps.canvas_id)
+        for cand_key in cands:
+            if root_resolved is not None:
+                try:
+                    (root_resolved / cand_key).resolve().relative_to(root_resolved)
+                except ValueError:
+                    return "拒绝越界存储路径访问"
+            norm_ck = cand_key.replace("\\", "/").lstrip("/")
+            eff_req_uid = (
+                None
+                if (
+                    norm_ck.startswith(f"canvas/{deps.canvas_id}/")
+                    and not canvas.user_id
+                    and not canvas.team_id
+                )
+                else deps.requester_user_id
+            )
+            allowed = await _is_local_object_key_authorized(
+                cand_key,
+                node=node_ref,  # type: ignore[arg-type]
+                db=db,
+                requester_user_id=eff_req_uid,
+            )
+            if not allowed:
+                return "无权访问目标节点的本地媒体文件"
+        return None
+
+    async def _verify_stage_a_spec_authorized(
+        sp: dict[str, Any],
+        *,
+        check_last_frame: bool = False,
+    ) -> str | None:
+        if sp.get("from_stage_b_ref"):
+            return None
+        auth_nd = sp.get("auth_orm_node") or sp.get("orm_node")
+        err = await _verify_stage_a_url_or_key_authorized(
+            str(sp.get("url") or ""),
+            sp.get("object_key"),
+            auth_nd,
+        )
+        if err:
+            return err
+        if check_last_frame and sp.get("last_frame_url"):
+            lf_err = await _verify_stage_a_url_or_key_authorized(
+                str(sp.get("last_frame_url") or ""),
+                None,
+                auth_nd,
+            )
+            if lf_err:
+                return lf_err
         return None
 
     for idx, raw_op in enumerate(executable_ops):
@@ -341,42 +585,386 @@ async def _stage_a_and_b_prepare_media(
         op_name = str(raw_op.get("op") or raw_op.get("type") or "").strip().lower()
 
         if op_name == "create_node":
-            ref = str(raw_op.get("ref") or "").strip()
-            if ref:
-                mod = str(raw_op.get("node_type") or raw_op.get("modality") or "text").strip().lower()
-                v_url = ""
-                v_key = None
-                v_text = str(raw_op.get("text") or raw_op.get("content") or "").strip()
-                att_idx = raw_op.get("attachment_index")
-                if att_idx is not None:
-                    try:
-                        att = deps.attachments[int(att_idx)]
-                        v_url = str(att.get("url") or att.get("public_url") or "").strip()
-                    except (ValueError, IndexError, TypeError):
-                        pass
-                ast_id = str(raw_op.get("asset_id") or "").strip()
-                if ast_id and not v_url:
-                    ast = await db.get(Asset, ast_id)
-                    if ast is not None and not str(ast.public_url or "").startswith("node://"):
-                        v_url = str(ast.public_url or "").strip()
-                        v_key = str(ast.object_key or "").strip() or None
-                virtual_nodes[ref] = {
-                    "id": f"virt_{idx}",
+            ref = str(raw_op.get("ref") or "").strip() or None
+            mod = str(raw_op.get("node_type") or raw_op.get("modality") or "text").strip().lower()
+            if mod not in VALID_MODALITIES:
+                continue
+            v_url = ""
+            v_key = None
+            v_text = str(raw_op.get("text") or raw_op.get("content") or "").strip()
+            att_idx = raw_op.get("attachment_index")
+            if att_idx is not None:
+                try:
+                    att = deps.attachments[int(att_idx)]
+                    v_url = str(att.get("url") or att.get("public_url") or "").strip()
+                except (ValueError, IndexError, TypeError):
+                    pass
+            ast_id = str(raw_op.get("asset_id") or "").strip()
+            if ast_id and not v_url:
+                ast = await db.get(Asset, ast_id)
+                ast_canvas = (
+                    await db.get(Canvas, ast.canvas_id)
+                    if (ast is not None and ast.canvas_id and ast.canvas_id != canvas.id)
+                    else (canvas if (ast is not None and ast.canvas_id == canvas.id) else None)
+                )
+                authorized_cids: set[str] = set()
+                if (
+                    ast_canvas is not None
+                    and ast_canvas.id != canvas.id
+                    and deps.requester_user_id
+                    and await has_canvas_access(db, ast_canvas, deps.requester_user_id)
+                ):
+                    authorized_cids.add(ast_canvas.id)
+                acc_tids = await _get_stage_a_accessible_tids()
+                if ast is None or not _is_asset_authorized(
+                    ast,
+                    canvas=canvas,
+                    requester_user_id=deps.requester_user_id,
+                    asset_canvas=ast_canvas,
+                    authorized_canvas_ids=authorized_cids,
+                    accessible_team_ids=acc_tids,
+                ):
+                    continue
+                if not str(ast.public_url or "").startswith("node://"):
+                    v_url = str(ast.public_url or "").strip()
+                    v_key = str(ast.object_key or "").strip() or None
+                ast_meta = dict(ast.meta or {})
+                if not v_text and ast_meta.get("text"):
+                    v_text = str(ast_meta.get("text") or "").strip()
+            vspec_new = {
+                "id": f"virt_{idx}",
+                "ref": ref,
+                "from_stage_b_ref": None,
+                "node_type": mod,
+                "title": str(raw_op.get("title") or mod),
+                "is_group": False,
+                "position_x": 180.0 + idx * 40.0,
+                "position_y": 180.0,
+                "url": v_url,
+                "object_key": v_key,
+                "mime_type": "",
+                "last_frame_url": "",
+                "text": v_text,
+                "transcript": "",
+                "prompt": str(raw_op.get("prompt") or "").strip(),
+                "output": {"url": v_url, "object_key": v_key, "text": v_text},
+                "config": {
+                    "prompt": str(raw_op.get("prompt") or "").strip(),
+                    "params": dict(raw_op["params"])
+                    if isinstance(raw_op.get("params"), dict)
+                    else {},
+                },
+                "orm_node": None,
+                "auth_orm_node": None,
+            }
+            _register_virtual_spec(vspec_new, ref=ref)
+            continue
+
+        if op_name == "duplicate_node":
+            src_sp = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            if src_sp is not None and not src_sp["is_group"]:
+                ref = str(raw_op.get("ref") or "").strip() or None
+                dup_sp = _clone_vspec(src_sp)
+                dup_sp["id"] = f"virt_{idx}"
+                dup_sp["title"] = str(raw_op.get("title") or f"{src_sp['title']} 副本")[:200]
+                dup_sp["orm_node"] = None
+                dup_sp["config"]["locked"] = False
+                _register_virtual_spec(dup_sp, ref=ref)
+            continue
+
+        if op_name == "split_version":
+            src_sp = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            ver_num = _safe_int(raw_op.get("version"), 1)
+            if src_sp is not None and not src_sp["is_group"]:
+                versions_sv = list((src_sp.get("output") or {}).get("versions") or [])
+                chosen_sv = next(
+                    (v for v in versions_sv if _safe_int(v.get("version"), 0) == ver_num),
+                    None,
+                )
+                if isinstance(chosen_sv, dict):
+                    ref = str(raw_op.get("ref") or "").strip() or None
+                    sv_out = {
+                        **copy.deepcopy(chosen_sv),
+                        "active_version": 1,
+                        "versions": [{**copy.deepcopy(chosen_sv), "version": 1}],
+                    }
+                    sv_sp = {
+                        "id": f"virt_{idx}",
+                        "ref": ref,
+                        "from_stage_b_ref": None,
+                        "node_type": src_sp["node_type"],
+                        "title": str(raw_op.get("title") or f"{src_sp['title']} v{ver_num}")[:200],
+                        "is_group": False,
+                        "position_x": _safe_float(src_sp.get("position_x"), 180.0) + 64.0,
+                        "position_y": _safe_float(src_sp.get("position_y"), 180.0),
+                        "url": str(chosen_sv.get("url") or "").strip(),
+                        "object_key": str(chosen_sv.get("object_key") or "").strip() or None,
+                        "mime_type": str(chosen_sv.get("mime_type") or "").strip(),
+                        "last_frame_url": str(chosen_sv.get("last_frame_url") or "").strip(),
+                        "text": str(chosen_sv.get("text") or "").strip(),
+                        "transcript": str(chosen_sv.get("transcript") or "").strip(),
+                        "prompt": str(chosen_sv.get("prompt") or "").strip(),
+                        "output": sv_out,
+                        "config": {
+                            **copy.deepcopy(dict(src_sp.get("config") or {})),
+                            "prompt": str(chosen_sv.get("prompt") or ""),
+                            "locked": False,
+                        },
+                        "orm_node": None,
+                        "auth_orm_node": src_sp.get("auth_orm_node") or src_sp.get("orm_node"),
+                    }
+                    _register_virtual_spec(sv_sp, ref=ref)
+            continue
+
+        if op_name == "set_active_version":
+            tsp_v = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            ver_num = _safe_int(raw_op.get("version"), 1)
+            if tsp_v is not None and not tsp_v["is_group"]:
+                if tsp_v.get("orm_node") is not None and (
+                    await _check_node_writable(tsp_v["orm_node"], deps) is not None
+                ):
+                    continue
+                versions_av = list((tsp_v.get("output") or {}).get("versions") or [])
+                chosen_av = next(
+                    (v for v in versions_av if _safe_int(v.get("version"), 0) == ver_num),
+                    None,
+                )
+                if isinstance(chosen_av, dict):
+                    upd_av = _clone_vspec(tsp_v)
+                    out_av = upd_av["output"]
+                    for k in VERSIONED_MEDIA_OUTPUT_KEYS:
+                        if k in chosen_av:
+                            out_av[k] = chosen_av[k]
+                        else:
+                            out_av.pop(k, None)
+                    out_av["active_version"] = ver_num
+                    upd_av["from_stage_b_ref"] = None
+                    upd_av["url"] = str(out_av.get("url") or "").strip()
+                    upd_av["object_key"] = str(out_av.get("object_key") or "").strip() or None
+                    upd_av["mime_type"] = str(out_av.get("mime_type") or "").strip()
+                    upd_av["last_frame_url"] = str(out_av.get("last_frame_url") or "").strip()
+                    upd_av["text"] = str(out_av.get("text") or "").strip()
+                    upd_av["transcript"] = str(out_av.get("transcript") or "").strip()
+                    if str(chosen_av.get("prompt") or "").strip():
+                        upd_av["config"]["prompt"] = str(chosen_av["prompt"])
+                        upd_av["prompt"] = str(chosen_av["prompt"]).strip()
+                    virtual_nodes[upd_av["id"]] = upd_av
+                    if upd_av.get("ref"):
+                        virtual_nodes[str(upd_av["ref"])] = upd_av
+            continue
+
+        if op_name == "update_node":
+            tsp_u = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            if tsp_u is not None and not tsp_u["is_group"]:
+                if tsp_u.get("orm_node") is not None and (
+                    await _check_node_writable(tsp_u["orm_node"], deps) is not None
+                ):
+                    continue
+                upd_u = _clone_vspec(tsp_u)
+                if raw_op.get("title") is not None:
+                    upd_u["title"] = str(raw_op["title"]).strip()[:200] or upd_u["title"]
+                    sim_aliases.id_to_title[upd_u["id"]] = upd_u["title"]
+                if raw_op.get("prompt") is not None:
+                    upd_u["config"]["prompt"] = str(raw_op["prompt"])
+                    upd_u["prompt"] = str(raw_op["prompt"]).strip()
+                if isinstance(raw_op.get("params"), dict):
+                    upd_u["config"]["params"] = {
+                        **dict(upd_u["config"].get("params") or {}),
+                        **dict(raw_op["params"]),
+                    }
+                new_txt_u = (
+                    raw_op.get("text")
+                    if raw_op.get("text") is not None
+                    else raw_op.get("content")
+                )
+                if new_txt_u is not None and upd_u["node_type"] == "text":
+                    upd_u["text"] = str(new_txt_u)
+                    upd_u["output"]["text"] = str(new_txt_u)
+                    upd_u["from_stage_b_ref"] = None
+                virtual_nodes[upd_u["id"]] = upd_u
+                if upd_u.get("ref"):
+                    virtual_nodes[str(upd_u["ref"])] = upd_u
+            continue
+
+        if op_name == "group":
+            raw_mems = _as_str_list(
+                raw_op.get("members") if "members" in raw_op else raw_op.get("targets")
+            )
+            regroup_sim = bool(raw_op.get("regroup", False))
+            grouped_owner: dict[str, str] = {}
+            for v_nd in list(virtual_nodes.values()):
+                if v_nd.get("is_group"):
+                    for mid in list((v_nd.get("config") or {}).get("member_node_ids") or []):
+                        grouped_owner[str(mid)] = str(v_nd["id"])
+            sim_mids: list[str] = []
+            for mtok in raw_mems:
+                msp = _sim_resolve_spec(mtok)
+                if msp is None or msp["is_group"]:
+                    continue
+                mid_s = str(msp["id"])
+                old_gid = grouped_owner.get(mid_s)
+                if old_gid is not None:
+                    if not regroup_sim:
+                        continue
+                    old_gsp = virtual_nodes.get(old_gid)
+                    if old_gsp is not None:
+                        if old_gsp.get("orm_node") is not None and (
+                            await _check_node_writable(old_gsp["orm_node"], deps) is not None
+                        ):
+                            continue
+                        upd_og = _clone_vspec(old_gsp)
+                        upd_og["config"]["member_node_ids"] = [
+                            m
+                            for m in list(upd_og["config"].get("member_node_ids") or [])
+                            if str(m) != mid_s
+                        ]
+                        virtual_nodes[old_gid] = upd_og
+                if mid_s not in sim_mids:
+                    sim_mids.append(mid_s)
+            if sim_mids:
+                ref = str(raw_op.get("ref") or "").strip() or None
+                g_title_sim = str(raw_op.get("title") or "新建组").strip()[:120]
+                grp_sp = {
+                    "id": f"virt_grp_{idx}",
                     "ref": ref,
-                    "node_type": mod,
-                    "title": str(raw_op.get("title") or mod),
-                    "is_group": False,
-                    "url": v_url,
-                    "object_key": v_key,
+                    "from_stage_b_ref": None,
+                    "node_type": "text",
+                    "title": g_title_sim,
+                    "is_group": True,
+                    "position_x": 0.0,
+                    "position_y": 0.0,
+                    "url": "",
+                    "object_key": None,
                     "mime_type": "",
                     "last_frame_url": "",
-                    "text": v_text,
+                    "text": "",
                     "transcript": "",
-                    "prompt": str(raw_op.get("prompt") or "").strip(),
-                    "output": {"url": v_url, "text": v_text},
-                    "config": {},
+                    "prompt": "",
+                    "output": {},
+                    "config": {"is_group": True, "member_node_ids": sim_mids},
                     "orm_node": None,
+                    "auth_orm_node": None,
                 }
+                _register_virtual_spec(grp_sp, ref=ref)
+            continue
+
+        if op_name == "update_group":
+            gsp = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            if gsp is not None and gsp["is_group"]:
+                if gsp.get("orm_node") is not None and (
+                    await _check_node_writable(gsp["orm_node"], deps) is not None
+                ):
+                    continue
+                upd_g = _clone_vspec(gsp)
+                cur_mids = [str(m) for m in list(upd_g["config"].get("member_node_ids") or [])]
+                if raw_op.get("title") is not None:
+                    upd_g["title"] = str(raw_op["title"]).strip()[:120]
+                    sim_aliases.id_to_title[upd_g["id"]] = upd_g["title"]
+                for tok in _as_str_list(raw_op.get("add_members")):
+                    msp = _sim_resolve_spec(tok)
+                    if msp and not msp["is_group"] and str(msp["id"]) not in cur_mids:
+                        cur_mids.append(str(msp["id"]))
+                rm_set = {
+                    str(msp["id"])
+                    for tok in _as_str_list(raw_op.get("remove_members"))
+                    if (msp := _sim_resolve_spec(tok)) is not None
+                }
+                if rm_set:
+                    cur_mids = [m for m in cur_mids if m not in rm_set]
+                upd_g["config"]["member_node_ids"] = cur_mids
+                virtual_nodes[upd_g["id"]] = upd_g
+                if upd_g.get("ref"):
+                    virtual_nodes[str(upd_g["ref"])] = upd_g
+            continue
+
+        if op_name == "ungroup":
+            gsp = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            if gsp is not None and gsp["is_group"]:
+                virtual_nodes.pop(str(gsp["id"]), None)
+                if gsp.get("ref"):
+                    virtual_nodes.pop(str(gsp["ref"]), None)
+            continue
+
+        if op_name == "move_nodes":
+            if str(raw_op.get("placement") or "").strip().lower() == "outside_group":
+                raw_mv_toks = _as_str_list(
+                    raw_op.get("targets") if "targets" in raw_op else raw_op.get("target")
+                )
+                detach_ids = {
+                    str(msp["id"])
+                    for tok in raw_mv_toks
+                    if (msp := _sim_resolve_spec(tok)) is not None and not msp["is_group"]
+                }
+                if detach_ids:
+                    for gk, gv in list(virtual_nodes.items()):
+                        if gv.get("is_group") and gk == str(gv["id"]):
+                            mids_g = [
+                                str(m) for m in list((gv.get("config") or {}).get("member_node_ids") or [])
+                            ]
+                            if any(m in detach_ids for m in mids_g):
+                                upd_gv = _clone_vspec(gv)
+                                upd_gv["config"]["member_node_ids"] = [
+                                    m for m in mids_g if m not in detach_ids
+                                ]
+                                virtual_nodes[gk] = upd_gv
+                                if upd_gv.get("ref"):
+                                    virtual_nodes[str(upd_gv["ref"])] = upd_gv
+            continue
+
+        if op_name == "connect":
+            src_c = _sim_resolve_spec(str(raw_op.get("source") or ""))
+            dst_c = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            if (
+                src_c is not None
+                and dst_c is not None
+                and not src_c["is_group"]
+                and not dst_c["is_group"]
+                and src_c["id"] != dst_c["id"]
+            ):
+                slot_c, slot_c_err = normalize_edge_slot(raw_op.get("slot"))
+                if not slot_c_err:
+                    dup_e = next(
+                        (
+                            e
+                            for e in sim_edges
+                            if e["source_node_id"] == src_c["id"]
+                            and e["target_node_id"] == dst_c["id"]
+                        ),
+                        None,
+                    )
+                    if dup_e is not None:
+                        if "slot" in raw_op:
+                            if slot_c:
+                                dup_e["edge_meta"]["slot"] = slot_c
+                            else:
+                                dup_e["edge_meta"].pop("slot", None)
+                    else:
+                        sim_edges.append(
+                            {
+                                "id": f"virt_edg_{idx}",
+                                "source_node_id": src_c["id"],
+                                "target_node_id": dst_c["id"],
+                                "edge_meta": {"slot": slot_c} if slot_c else {},
+                            }
+                        )
+            continue
+
+        if op_name == "disconnect":
+            eid_d = str(raw_op.get("edge_id") or "").strip()
+            if eid_d:
+                sim_edges = [e for e in sim_edges if e["id"] != eid_d]
+            else:
+                src_d = _sim_resolve_spec(str(raw_op.get("source") or ""))
+                dst_d = _sim_resolve_spec(str(raw_op.get("target") or ""))
+                if src_d is not None and dst_d is not None:
+                    sim_edges = [
+                        e
+                        for e in sim_edges
+                        if not (
+                            e["source_node_id"] == src_d["id"]
+                            and e["target_node_id"] == dst_d["id"]
+                        )
+                    ]
             continue
 
         if op_name not in MEDIA_STUDIO_OPS:
@@ -402,6 +990,10 @@ async def _stage_a_and_b_prepare_media(
             ):
                 staged_media[idx] = {"ok": False, "error": "目标视频节点尚未生成真实视频文件"}
                 continue
+            auth_err = await _verify_stage_a_spec_authorized(tspec)
+            if auth_err:
+                staged_media[idx] = {"ok": False, "error": auth_err, "refused": True}
+                continue
 
             sub_text = str(raw_op.get("subtitle_srt") or "").strip()
             sub_nid: str | None = None
@@ -419,11 +1011,16 @@ async def _stage_a_and_b_prepare_media(
                 staged_media[idx] = {"ok": False, "error": "burn_subtitles 需要提供字幕节点或 subtitle_srt"}
                 continue
 
+            job_tspec = _clone_vspec(tspec)
+            ref_vc_a = str(raw_op.get("ref") or "").strip() or None
+            refs_vc_a = _as_str_list(raw_op.get("refs"))
+            inplace_ref_vc = f"__inplace_{idx}" if not save_as_new else None
             stage_a_jobs[idx] = {
                 "op": "video_clip",
                 "mode": mode,
                 "save_as_new": save_as_new,
-                "target_spec": tspec,
+                "inplace_ref": inplace_ref_vc,
+                "target_spec": job_tspec,
                 "start_sec": max(0.0, _safe_float(raw_op.get("start_sec"), 0.0)),
                 "end_sec": _safe_float(raw_op.get("end_sec"), -1.0)
                 if raw_op.get("end_sec") is not None
@@ -433,28 +1030,47 @@ async def _stage_a_and_b_prepare_media(
                 "sub_text": sub_text,
                 "sub_stage_b_ref": sub_stage_b_ref,
                 "sub_node_id": sub_nid,
-                "ref": str(raw_op.get("ref") or "").strip() or None,
-                "refs": _as_str_list(raw_op.get("refs")),
+                "ref": ref_vc_a,
+                "refs": refs_vc_a,
             }
-            for r_tok in ([stage_a_jobs[idx]["ref"]] if stage_a_jobs[idx]["ref"] else []) + stage_a_jobs[idx]["refs"]:
-                if r_tok:
-                    virtual_nodes[r_tok] = {
-                        "id": f"virt_{idx}_{r_tok}",
-                        "from_stage_b_ref": r_tok,
-                        "node_type": "video",
-                        "title": tspec["title"],
-                        "is_group": False,
-                        "url": "",
-                        "object_key": None,
-                        "mime_type": "video/mp4",
-                        "last_frame_url": "",
-                        "text": "",
-                        "transcript": "",
-                        "prompt": "",
-                        "output": {},
-                        "config": {},
-                        "orm_node": None,
-                    }
+            if not save_as_new and inplace_ref_vc:
+                upd_inp = _clone_vspec(tspec)
+                upd_inp["from_stage_b_ref"] = inplace_ref_vc
+                upd_inp["url"] = ""
+                upd_inp["object_key"] = None
+                upd_inp["last_frame_url"] = ""
+                upd_inp["output"].pop("last_frame_url", None)
+                virtual_nodes[upd_inp["id"]] = upd_inp
+                if upd_inp.get("ref"):
+                    virtual_nodes[str(upd_inp["ref"])] = upd_inp
+                if ref_vc_a:
+                    sim_aliases.bind_ref(ref_vc_a, str(upd_inp["id"]))
+                    virtual_nodes[ref_vc_a] = upd_inp
+            else:
+                for r_tok in ([ref_vc_a] if ref_vc_a else []) + refs_vc_a:
+                    if r_tok:
+                        v_seg = {
+                            "id": f"virt_{idx}_{r_tok}",
+                            "ref": r_tok,
+                            "from_stage_b_ref": r_tok,
+                            "node_type": "video",
+                            "title": tspec["title"],
+                            "is_group": False,
+                            "position_x": _safe_float(tspec.get("position_x"), 180.0) + 64.0,
+                            "position_y": _safe_float(tspec.get("position_y"), 180.0),
+                            "url": "",
+                            "object_key": None,
+                            "mime_type": "video/mp4",
+                            "last_frame_url": "",
+                            "text": "",
+                            "transcript": "",
+                            "prompt": "",
+                            "output": {},
+                            "config": {},
+                            "orm_node": None,
+                            "auth_orm_node": None,
+                        }
+                        _register_virtual_spec(v_seg, ref=r_tok)
 
         elif op_name == "extract_video_frame":
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
@@ -466,32 +1082,46 @@ async def _stage_a_and_b_prepare_media(
             ):
                 staged_media[idx] = {"ok": False, "error": "目标视频节点尚未生成真实视频文件"}
                 continue
-            which_raw = str(raw_op.get("which") or "last").strip().lower()
-            which: Literal["first", "last", "timestamp"] = (
-                "first"
-                if which_raw == "first"
-                else ("timestamp" if which_raw == "timestamp" else "last")
-            )
             ts_sec = (
                 max(0.0, _safe_float(raw_op.get("timestamp_sec"), 0.0))
                 if raw_op.get("timestamp_sec") is not None
                 else None
             )
+            raw_which_val = raw_op.get("which")
+            has_explicit_which = raw_which_val is not None and bool(str(raw_which_val).strip())
+            if not has_explicit_which and ts_sec is not None:
+                which_raw = "timestamp"
+            else:
+                which_raw = str(raw_which_val or "last").strip().lower()
+            which: Literal["first", "last", "timestamp"] = (
+                "first"
+                if which_raw == "first"
+                else ("timestamp" if which_raw == "timestamp" else "last")
+            )
+            auth_err = await _verify_stage_a_spec_authorized(
+                tspec, check_last_frame=(which == "last" and ts_sec is None)
+            )
+            if auth_err:
+                staged_media[idx] = {"ok": False, "error": auth_err, "refused": True}
+                continue
             ref = str(raw_op.get("ref") or "").strip() or None
             stage_a_jobs[idx] = {
                 "op": "extract_video_frame",
-                "target_spec": tspec,
+                "target_spec": _clone_vspec(tspec),
                 "which": which,
                 "timestamp_sec": ts_sec,
                 "ref": ref,
             }
             if ref:
-                virtual_nodes[ref] = {
+                v_frm = {
                     "id": f"virt_{idx}_{ref}",
+                    "ref": ref,
                     "from_stage_b_ref": ref,
                     "node_type": "image",
                     "title": str(raw_op.get("title") or f"{tspec['title']} · 帧"),
                     "is_group": False,
+                    "position_x": _safe_float(tspec.get("position_x"), 180.0) + 64.0,
+                    "position_y": _safe_float(tspec.get("position_y"), 180.0),
                     "url": "",
                     "object_key": None,
                     "mime_type": "image/png",
@@ -502,7 +1132,9 @@ async def _stage_a_and_b_prepare_media(
                     "output": {},
                     "config": {},
                     "orm_node": None,
+                    "auth_orm_node": None,
                 }
+                _register_virtual_spec(v_frm, ref=ref)
 
         elif op_name == "audio_clip":
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
@@ -516,40 +1148,41 @@ async def _stage_a_and_b_prepare_media(
             if mode not in ("process", "extract_subtitles"):
                 staged_media[idx] = {"ok": False, "error": f"不支持的 audio_clip 模式: {mode}"}
                 continue
-            save_as_new = bool(raw_op.get("save_as_new", False))
+            save_as_new = True if mode == "extract_subtitles" else bool(raw_op.get("save_as_new", False))
             if mode == "process" and not save_as_new and tspec["orm_node"] is not None:
                 w_err = await _check_node_writable(tspec["orm_node"], deps)
                 if w_err:
                     staged_media[idx] = {"ok": False, "error": w_err, "refused": True}
                     continue
+            auth_err = await _verify_stage_a_spec_authorized(tspec)
+            if auth_err:
+                staged_media[idx] = {"ok": False, "error": auth_err, "refused": True}
+                continue
 
-            asr_text = ""
-            if mode == "extract_subtitles" and tspec["orm_node"] is not None:
-                from app.agents.perception import load_node_media
-
-                amedia = await load_node_media(
-                    tspec["orm_node"],
-                    deps.storage,
-                    db=db,
-                    requester_user_id=deps.requester_user_id,
-                )
-                asr_text = await _transcribe_via_volcengine_if_configured(
-                    db=db,
-                    requester_user_id=str(deps.requester_user_id or canvas.user_id or ""),
-                    audio_url=tspec["url"],
-                    aout=tspec["output"],
-                    media=amedia,
-                    storage=deps.storage,
-                )
+            eff_uid_asr = str(deps.requester_user_id or canvas.user_id or "").strip()
+            user_models_asr: Any = None
+            if mode == "extract_subtitles" and eff_uid_asr:
+                if not has_loaded_asr_models:
+                    has_loaded_asr_models = True
+                    try:
+                        cand_reg = await resolve_user_registry(db, eff_uid_asr)
+                        if cand_reg.settings.volcengine_ark_api_key:
+                            cached_asr_models = cand_reg
+                    except Exception:
+                        cached_asr_models = None
+                user_models_asr = cached_asr_models
 
             out_fmt_raw = str(raw_op.get("output_format") or "wav").strip().lower()
             out_fmt: Literal["mp3", "wav"] = "mp3" if out_fmt_raw == "mp3" else "wav"
             ref = str(raw_op.get("ref") or "").strip() or None
+            inplace_ref_ac = f"__inplace_{idx}" if (mode == "process" and not save_as_new) else None
+            job_tspec_ac = _clone_vspec(tspec)
             stage_a_jobs[idx] = {
                 "op": "audio_clip",
                 "mode": mode,
                 "save_as_new": save_as_new,
-                "target_spec": tspec,
+                "inplace_ref": inplace_ref_ac,
+                "target_spec": job_tspec_ac,
                 "start_sec": max(0.0, _safe_float(raw_op.get("start_sec"), 0.0)),
                 "end_sec": _safe_float(raw_op.get("end_sec"), -1.0)
                 if raw_op.get("end_sec") is not None
@@ -562,16 +1195,31 @@ async def _stage_a_and_b_prepare_media(
                 "normalize_loudness": bool(raw_op.get("normalize_loudness", False)),
                 "output_format": out_fmt,
                 "dialogue_hint": str(raw_op.get("dialogue_hint") or "").strip(),
-                "asr_text": asr_text,
+                "eff_uid": eff_uid_asr,
+                "user_models": user_models_asr,
                 "ref": ref,
             }
-            if ref:
-                virtual_nodes[ref] = {
+            if mode == "process" and not save_as_new and inplace_ref_ac:
+                upd_ac = _clone_vspec(tspec)
+                upd_ac["from_stage_b_ref"] = inplace_ref_ac
+                upd_ac["url"] = ""
+                upd_ac["object_key"] = None
+                virtual_nodes[upd_ac["id"]] = upd_ac
+                if upd_ac.get("ref"):
+                    virtual_nodes[str(upd_ac["ref"])] = upd_ac
+                if ref:
+                    sim_aliases.bind_ref(ref, str(upd_ac["id"]))
+                    virtual_nodes[ref] = upd_ac
+            elif ref:
+                v_aud = {
                     "id": f"virt_{idx}_{ref}",
+                    "ref": ref,
                     "from_stage_b_ref": ref,
                     "node_type": "text" if mode == "extract_subtitles" else "audio",
                     "title": tspec["title"],
                     "is_group": False,
+                    "position_x": _safe_float(tspec.get("position_x"), 180.0),
+                    "position_y": _safe_float(tspec.get("position_y"), 180.0) + 64.0,
                     "url": "",
                     "object_key": None,
                     "mime_type": "text/srt" if mode == "extract_subtitles" else f"audio/{out_fmt}",
@@ -582,7 +1230,9 @@ async def _stage_a_and_b_prepare_media(
                     "output": {},
                     "config": {},
                     "orm_node": None,
+                    "auth_orm_node": None,
                 }
+                _register_virtual_spec(v_aud, ref=ref)
 
         elif op_name == "image_process":
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
@@ -602,15 +1252,28 @@ async def _stage_a_and_b_prepare_media(
                 if w_err:
                     staged_media[idx] = {"ok": False, "error": w_err, "refused": True}
                     continue
+            auth_err = await _verify_stage_a_spec_authorized(tspec)
+            if auth_err:
+                staged_media[idx] = {"ok": False, "error": auth_err, "refused": True}
+                continue
             grid_str = str(raw_op.get("grid") or "2x2").strip()
+            rows_sg, cols_sg = 1, 1
             if mode_raw == "split_grid":
                 try:
-                    parse_grid_spec(grid_str)
+                    rows_sg, cols_sg = parse_grid_spec(grid_str)
                 except ValueError as exc:
                     staged_media[idx] = {"ok": False, "error": str(exc)}
                     continue
             ref = str(raw_op.get("ref") or "").strip() or None
             refs = _as_str_list(raw_op.get("refs"))
+            group_ref = str(raw_op.get("group_ref") or "").strip() or None
+            tile_refs_sg, eff_group_ref_sg = (
+                _resolve_split_grid_refs(ref, refs, group_ref)
+                if mode_raw == "split_grid"
+                else ([], None)
+            )
+            inplace_ref_ip = f"__inplace_{idx}" if not save_as_new else None
+            job_tspec_ip = _clone_vspec(tspec)
             stage_a_jobs[idx] = {
                 "op": "image_process",
                 "mode": mode_raw,
@@ -622,18 +1285,32 @@ async def _stage_a_and_b_prepare_media(
                 if isinstance(raw_op.get("target_size"), dict)
                 else None,
                 "save_as_new": save_as_new,
-                "target_spec": tspec,
+                "inplace_ref": inplace_ref_ip,
+                "target_spec": job_tspec_ip,
                 "ref": ref,
                 "refs": refs,
+                "group_ref": group_ref,
+                "tile_refs": tile_refs_sg,
+                "eff_group_ref": eff_group_ref_sg,
             }
-            for r_tok in ([ref] if ref else []) + refs:
-                if r_tok:
-                    virtual_nodes[r_tok] = {
-                        "id": f"virt_{idx}_{r_tok}",
-                        "from_stage_b_ref": r_tok,
+            if mode_raw == "split_grid":
+                total_sg_tiles = rows_sg * cols_sg
+                virt_tile_ids: list[str] = []
+                for t_i in range(total_sg_tiles):
+                    t_ref_tok = tile_refs_sg[t_i] if t_i < len(tile_refs_sg) else None
+                    stage_b_key = t_ref_tok or f"__sgtile_{idx}_{t_i}"
+                    v_tid = f"virt_{idx}_tile_{t_i}"
+                    virt_tile_ids.append(v_tid)
+                    r_i, c_i = divmod(t_i, cols_sg)
+                    v_tile = {
+                        "id": v_tid,
+                        "ref": t_ref_tok,
+                        "from_stage_b_ref": stage_b_key,
                         "node_type": "image",
-                        "title": tspec["title"],
+                        "title": f"{tspec['title']} · 分镜 #{t_i + 1}",
                         "is_group": False,
+                        "position_x": _safe_float(tspec.get("position_x"), 180.0) + 360.0 + c_i * 340.0,
+                        "position_y": _safe_float(tspec.get("position_y"), 180.0) + r_i * 280.0,
                         "url": "",
                         "object_key": None,
                         "mime_type": "image/png",
@@ -644,7 +1321,68 @@ async def _stage_a_and_b_prepare_media(
                         "output": {},
                         "config": {},
                         "orm_node": None,
+                        "auth_orm_node": None,
                     }
+                    _register_virtual_spec(v_tile, ref=t_ref_tok)
+                v_sg_grp = {
+                    "id": f"virt_grp_sg_{idx}",
+                    "ref": eff_group_ref_sg,
+                    "from_stage_b_ref": None,
+                    "node_type": "text",
+                    "title": str(raw_op.get("group_title") or f"{tspec['title']} · {grid_str} 切分镜组"),
+                    "is_group": True,
+                    "position_x": 0.0,
+                    "position_y": 0.0,
+                    "url": "",
+                    "object_key": None,
+                    "mime_type": "",
+                    "last_frame_url": "",
+                    "text": "",
+                    "transcript": "",
+                    "prompt": "",
+                    "output": {},
+                    "config": {"is_group": True, "member_node_ids": virt_tile_ids},
+                    "orm_node": None,
+                    "auth_orm_node": None,
+                }
+                _register_virtual_spec(v_sg_grp, ref=eff_group_ref_sg)
+            elif not save_as_new and inplace_ref_ip:
+                upd_ip = _clone_vspec(tspec)
+                upd_ip["from_stage_b_ref"] = inplace_ref_ip
+                upd_ip["url"] = ""
+                upd_ip["object_key"] = None
+                virtual_nodes[upd_ip["id"]] = upd_ip
+                if upd_ip.get("ref"):
+                    virtual_nodes[str(upd_ip["ref"])] = upd_ip
+                eff_ip_ref = ref or (refs[0] if refs else None)
+                if eff_ip_ref:
+                    sim_aliases.bind_ref(eff_ip_ref, str(upd_ip["id"]))
+                    virtual_nodes[eff_ip_ref] = upd_ip
+            else:
+                eff_ip_ref = ref or (refs[0] if refs else None)
+                if eff_ip_ref:
+                    v_img = {
+                        "id": f"virt_{idx}_{eff_ip_ref}",
+                        "ref": eff_ip_ref,
+                        "from_stage_b_ref": eff_ip_ref,
+                        "node_type": "image",
+                        "title": tspec["title"],
+                        "is_group": False,
+                        "position_x": _safe_float(tspec.get("position_x"), 180.0) + 64.0,
+                        "position_y": _safe_float(tspec.get("position_y"), 180.0),
+                        "url": "",
+                        "object_key": None,
+                        "mime_type": "image/png",
+                        "last_frame_url": "",
+                        "text": "",
+                        "transcript": "",
+                        "prompt": "",
+                        "output": {},
+                        "config": {},
+                        "orm_node": None,
+                        "auth_orm_node": None,
+                    }
+                    _register_virtual_spec(v_img, ref=eff_ip_ref)
 
         elif op_name == "export_rough_cut":
             raw_vid_tokens = _as_str_list(
@@ -661,31 +1399,30 @@ async def _stage_a_and_b_prepare_media(
                 vspec = _sim_resolve_spec(vtok)
                 if vspec is None:
                     continue
-                if vspec["is_group"] and vspec["orm_node"] is not None:
-                    grp_vnodes: list[CanvasNode] = []
-                    for mid in list((vspec["orm_node"].config or {}).get("member_node_ids") or []):
-                        mnd = sim_by_id.get(str(mid))
+                if vspec["is_group"]:
+                    grp_vspecs: list[dict[str, Any]] = []
+                    for mid in list((vspec.get("config") or {}).get("member_node_ids") or []):
+                        msp = _sim_resolve_spec(str(mid))
                         if (
-                            mnd is not None
-                            and not is_group_node(mnd)
-                            and mnd.node_type == "video"
-                            and str((mnd.output or {}).get("url") or "").strip()
-                            and not _is_svg_output(dict(mnd.output or {}))
+                            msp is not None
+                            and not msp["is_group"]
+                            and msp["node_type"] == "video"
+                            and (msp["url"] or msp.get("from_stage_b_ref"))
+                            and not _is_svg_output(dict(msp.get("output") or {}))
                         ):
-                            grp_vnodes.append(mnd)
-                    grp_vnodes = _sort_storyboard_video_nodes(grp_vnodes, stage_a_edges)
-                    for gm in grp_vnodes:
-                        if gm.id not in seen_vids:
-                            seen_vids.add(gm.id)
-                            mspec = _sim_resolve_spec(gm.id)
-                            if mspec:
-                                clip_specs.append(mspec)
-                elif vspec["node_type"] == "video" and vspec["id"] not in seen_vids:
+                            grp_vspecs.append(msp)
+                    grp_vspecs = _sort_storyboard_video_specs(grp_vspecs, sim_edges)
+                    for gm in grp_vspecs:
+                        gid_m = str(gm["id"])
+                        if gid_m not in seen_vids:
+                            seen_vids.add(gid_m)
+                            clip_specs.append(_clone_vspec(gm))
+                elif vspec["node_type"] == "video" and str(vspec["id"]) not in seen_vids:
                     if (vspec["url"] or vspec.get("from_stage_b_ref")) and not _is_svg_output(
                         vspec["output"]
                     ):
-                        seen_vids.add(vspec["id"])
-                        clip_specs.append(vspec)
+                        seen_vids.add(str(vspec["id"]))
+                        clip_specs.append(_clone_vspec(vspec))
 
             if not clip_specs:
                 staged_media[idx] = {
@@ -694,60 +1431,106 @@ async def _stage_a_and_b_prepare_media(
                 }
                 continue
 
+            clip_auth_err: str | None = None
+            for cspec_chk in clip_specs[:24]:
+                clip_auth_err = await _verify_stage_a_spec_authorized(cspec_chk)
+                if clip_auth_err:
+                    break
+            if clip_auth_err:
+                staged_media[idx] = {"ok": False, "error": clip_auth_err, "refused": True}
+                continue
+
             aud_tok = str(raw_op.get("audio_target") or "").strip()
             aud_spec: dict[str, Any] | None = None
             if aud_tok:
-                aud_spec = _sim_resolve_spec(aud_tok)
-                if aud_spec is None or aud_spec["node_type"] != "audio":
+                aud_resolved = _sim_resolve_spec(aud_tok)
+                if aud_resolved is None or aud_resolved["node_type"] != "audio":
                     staged_media[idx] = {
                         "ok": False,
                         "error": f"未找到有效的配音音频节点 ({aud_tok})",
                     }
                     continue
+                aud_auth_err = await _verify_stage_a_spec_authorized(aud_resolved)
+                if aud_auth_err:
+                    staged_media[idx] = {"ok": False, "error": aud_auth_err, "refused": True}
+                    continue
+                aud_spec = _clone_vspec(aud_resolved)
 
             bgm_tok = str(raw_op.get("bgm_target") or raw_op.get("bgm_node_id") or "").strip()
             bgm_spec: dict[str, Any] | None = None
             if bgm_tok:
-                bgm_spec = _sim_resolve_spec(bgm_tok)
-                if bgm_spec is None or bgm_spec["node_type"] != "audio":
+                bgm_resolved = _sim_resolve_spec(bgm_tok)
+                if bgm_resolved is None or bgm_resolved["node_type"] != "audio":
                     staged_media[idx] = {
                         "ok": False,
                         "error": f"未找到有效的 BGM 音频节点 ({bgm_tok})",
                     }
                     continue
+                bgm_auth_err = await _verify_stage_a_spec_authorized(bgm_resolved)
+                if bgm_auth_err:
+                    staged_media[idx] = {"ok": False, "error": bgm_auth_err, "refused": True}
+                    continue
+                bgm_spec = _clone_vspec(bgm_resolved)
             bgm_url = str(raw_op.get("bgm_url") or "").strip() or None
+            if bgm_url:
+                bgm_url_err = await _verify_stage_a_url_or_key_authorized(bgm_url, None, None)
+                if bgm_url_err:
+                    staged_media[idx] = {"ok": False, "error": bgm_url_err, "refused": True}
+                    continue
 
-            # Also pair individual per-shot TTS audio nodes connected to clip nodes when no global `audio_target`
+            # Pair per-shot TTS audio nodes when no global `audio_target` (skip `audio_drive` & `music`/`sfx`)
             per_clip_vo_specs: list[dict[str, Any] | None] = []
             bgm_id_excl = bgm_spec["id"] if bgm_spec else None
             for cspec in clip_specs[:24]:
                 paired: dict[str, Any] | None = None
-                if aud_spec is None and cspec.get("orm_node") is not None:
-                    cid = cspec["id"]
-                    for e in stage_a_edges:
+                if aud_spec is None:
+                    cid = str(cspec["id"])
+                    for e in sim_edges:
+                        e_slot, _ = normalize_edge_slot((e.get("edge_meta") or {}).get("slot"))
+                        if e_slot == "audio_drive":
+                            continue
                         nb_id = (
-                            e.source_node_id
-                            if e.target_node_id == cid
-                            else (e.target_node_id if e.source_node_id == cid else None)
+                            e["source_node_id"]
+                            if e["target_node_id"] == cid
+                            else (e["target_node_id"] if e["source_node_id"] == cid else None)
                         )
-                        if nb_id and nb_id != bgm_id_excl and nb_id in sim_by_id:
-                            nb = sim_by_id[nb_id]
-                            if nb.node_type == "audio" and str((nb.output or {}).get("url") or "").strip():
-                                paired = _sim_resolve_spec(nb.id)
-                                break
+                        if nb_id and nb_id != bgm_id_excl:
+                            nb_sp = _sim_resolve_spec(str(nb_id))
+                            if (
+                                nb_sp is not None
+                                and not nb_sp["is_group"]
+                                and nb_sp["node_type"] == "audio"
+                                and (nb_sp["url"] or nb_sp.get("from_stage_b_ref"))
+                            ):
+                                nb_purpose = (
+                                    str(
+                                        ((nb_sp.get("config") or {}).get("params") or {}).get(
+                                            "purpose"
+                                        )
+                                        or ""
+                                    )
+                                    .strip()
+                                    .lower()
+                                )
+                                if nb_purpose in ("music", "sfx"):
+                                    continue
+                                if await _verify_stage_a_spec_authorized(nb_sp) is None:
+                                    paired = _clone_vspec(nb_sp)
+                                    break
                 per_clip_vo_specs.append(paired)
 
             sub_tok = str(raw_op.get("subtitle_target") or "").strip()
             sub_spec: dict[str, Any] | None = None
             sub_text = str(raw_op.get("subtitle_srt") or "").strip()
             if sub_tok:
-                sub_spec = _sim_resolve_spec(sub_tok)
-                if sub_spec is None or sub_spec["is_group"]:
+                sub_resolved = _sim_resolve_spec(sub_tok)
+                if sub_resolved is None or sub_resolved["is_group"]:
                     staged_media[idx] = {
                         "ok": False,
                         "error": f"未找到有效的字幕节点 ({sub_tok})",
                     }
                     continue
+                sub_spec = _clone_vspec(sub_resolved)
                 if not sub_text:
                     sub_text = sub_spec["text"] or sub_spec["transcript"] or sub_spec["prompt"]
 
@@ -773,12 +1556,15 @@ async def _stage_a_and_b_prepare_media(
                 "ref": ref,
             }
             if ref:
-                virtual_nodes[ref] = {
+                v_rc = {
                     "id": f"virt_{idx}_{ref}",
+                    "ref": ref,
                     "from_stage_b_ref": ref,
                     "node_type": "video",
                     "title": str(raw_op.get("title") or "分镜粗剪成片"),
                     "is_group": False,
+                    "position_x": 360.0,
+                    "position_y": 180.0,
                     "url": "",
                     "object_key": None,
                     "mime_type": "video/mp4",
@@ -789,11 +1575,12 @@ async def _stage_a_and_b_prepare_media(
                     "output": {},
                     "config": {},
                     "orm_node": None,
+                    "auth_orm_node": None,
                 }
+                _register_virtual_spec(v_rc, ref=ref)
 
-    # Release DB read transaction before Stage B worker-thread FFmpeg/Pillow processing!
-    if not was_in_tx_at_entry and db.in_transaction():
-        await db.rollback()
+    # Always close clean PostgreSQL/SQLite read transaction BEFORE Stage B runs FFmpeg/Pillow/HTTP!
+    await _release_clean_read_tx()
 
     if not stage_a_jobs:
         return staged_media, all_uploaded_keys
@@ -813,556 +1600,732 @@ async def _stage_a_and_b_prepare_media(
         job = stage_a_jobs[idx]
         op_type = job["op"]
         op_uploaded_keys: list[str] = []
+        cancel_token = SubprocessCancelToken()
+        ctx_tok = activate_subprocess_cancel_token(cancel_token)
 
         try:
             with tempfile.TemporaryDirectory(prefix=f"lumen_stageb_{op_type}_") as tmp_str:
                 tmp_dir = Path(tmp_str)
+                try:
+                    if op_type == "video_clip":
+                        tspec = _hydrate_from_staged_ref(job["target_spec"])
+                        sub_ref_name = job.get("sub_stage_b_ref")
+                        sub_text_eff = job["sub_text"]
+                        if not sub_text_eff and sub_ref_name and sub_ref_name in staged_ref_outputs:
+                            sub_text_eff = str(staged_ref_outputs[sub_ref_name].get("text") or "")
 
-                if op_type == "video_clip":
-                    tspec = _hydrate_from_staged_ref(job["target_spec"])
-                    sub_ref_name = job.get("sub_stage_b_ref")
-                    sub_text_eff = job["sub_text"]
-                    if not sub_text_eff and sub_ref_name and sub_ref_name in staged_ref_outputs:
-                        sub_text_eff = str(staged_ref_outputs[sub_ref_name].get("text") or "")
-
-                    def _do_video_clip(
-                        tspec: dict[str, Any] = tspec,
-                        tmp_dir: Path = tmp_dir,
-                        job: dict[str, Any] = job,
-                        sub_text_eff: str = sub_text_eff,
-                    ) -> list[tuple[str, bytes, bytes | None, float]]:
-                        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                        src_path = load_studio_media_to_path_sync(
-                            tspec["url"],
-                            tmp_dir,
-                            filename_prefix="src_vid",
-                            default_ext=".mp4",
-                            storage=deps.storage,
-                            object_key=tspec.get("object_key"),
-                        )
-                        has_audio, total_dur = probe_video_stream_sync(ffmpeg_exe, src_path)
-                        eff_total = total_dur if total_dur > 0 else 5.0
-                        mode = job["mode"]
-                        clip_specs_run: list[tuple[float, float, str]] = []
-                        if mode == "split":
-                            raw_segs = job.get("segments")
-                            if raw_segs:
-                                for s_i, seg in enumerate(raw_segs[:8]):
-                                    if isinstance(seg, dict):
-                                        st = max(0.0, _safe_float(seg.get("start_sec"), 0.0))
-                                        ed = _safe_float(seg.get("end_sec"), eff_total)
-                                        if ed > st + 0.1:
-                                            stitle = (
-                                                str(seg.get("title") or "").strip()[:200]
-                                                or f"{tspec['title']} · 片段 {s_i + 1}"
-                                            )
-                                            clip_specs_run.append((st, min(eff_total, ed), stitle))
-                            if not clip_specs_run:
-                                sc = job["split_count"]
-                                seg_len = max(0.25, eff_total / sc)
-                                for s_i in range(sc):
-                                    st = round(s_i * seg_len, 3)
-                                    ed = eff_total if s_i == sc - 1 else round((s_i + 1) * seg_len, 3)
-                                    clip_specs_run.append(
-                                        (st, max(st + 0.2, ed), f"{tspec['title']} · 片段 {s_i + 1}")
-                                    )
-                        elif mode == "burn_subtitles":
-                            clip_specs_run.append((0.0, eff_total, f"{tspec['title']} · 字幕版"))
-                        else:
-                            st = min(job["start_sec"], max(0.0, eff_total - 0.2))
-                            ed_raw = job["end_sec"]
-                            ed = (
-                                min(eff_total, max(st + 0.2, float(ed_raw)))
-                                if (ed_raw is not None and ed_raw > 0)
-                                else eff_total
-                            )
-                            clip_specs_run.append((st, ed, f"{tspec['title']} · 裁剪"))
-
-                        return _run_video_clips_pipeline_sync(
-                            ffmpeg_exe=ffmpeg_exe,
-                            src_video_path=src_path,
-                            has_audio=has_audio,
-                            clip_specs=clip_specs_run,
-                            raw_subtitle_text=sub_text_eff if mode == "burn_subtitles" else (sub_text_eff or ""),
-                            work_dir=tmp_dir,
-                        )
-
-                    raw_clips = await asyncio.wait_for(
-                        asyncio.to_thread(_do_video_clip),
-                        timeout=STAGE_B_OP_TIMEOUT_SEC,
-                    )
-                    uploaded_segments: list[dict[str, Any]] = []
-                    for seg_idx, (seg_title, mp4_bytes, thumb_bytes, seg_dur) in enumerate(raw_clips):
-                        v_key = deps.storage.build_object_key(
-                            category=f"canvas/{deps.canvas_id}/video_clips",
-                            filename=f"clip_{seg_idx + 1}.mp4",
-                            content_type="video/mp4",
-                        )
-                        stored_v = await deps.storage.put_bytes(
-                            mp4_bytes, object_key=v_key, content_type="video/mp4"
-                        )
-                        op_uploaded_keys.append(stored_v.object_key)
-                        all_uploaded_keys.append(stored_v.object_key)
-                        thumb_url = stored_v.public_url
-                        if thumb_bytes:
-                            t_key = deps.storage.build_object_key(
-                                category=f"canvas/{deps.canvas_id}/video_clips",
-                                filename=f"clip_{seg_idx + 1}_thumb.png",
-                                content_type="image/png",
-                            )
-                            stored_t = await deps.storage.put_bytes(
-                                thumb_bytes, object_key=t_key, content_type="image/png"
-                            )
-                            op_uploaded_keys.append(stored_t.object_key)
-                            all_uploaded_keys.append(stored_t.object_key)
-                            thumb_url = stored_t.public_url
-                        uploaded_segments.append(
-                            {
-                                "title": seg_title,
-                                "stored": stored_v,
-                                "thumbnail_url": thumb_url,
-                                "duration": seg_dur,
-                            }
-                        )
-
-                    staged_media[idx] = {
-                        "ok": True,
-                        "mode": job["mode"],
-                        "save_as_new": job["save_as_new"],
-                        "segments": uploaded_segments,
-                        "sub_node_id": job["sub_node_id"],
-                        "uploaded_keys": op_uploaded_keys,
-                    }
-                    if job["ref"] and uploaded_segments:
-                        s0 = uploaded_segments[0]["stored"]
-                        staged_ref_outputs[job["ref"]] = {
-                            "url": s0.public_url,
-                            "object_key": s0.object_key,
-                        }
-                    for r_i, r_name in enumerate(job["refs"]):
-                        if r_i < len(uploaded_segments):
-                            si = uploaded_segments[r_i]["stored"]
-                            staged_ref_outputs[r_name] = {
-                                "url": si.public_url,
-                                "object_key": si.object_key,
-                            }
-
-                elif op_type == "extract_video_frame":
-                    tspec = _hydrate_from_staged_ref(job["target_spec"])
-                    which = job["which"]
-                    ts_sec = job["timestamp_sec"]
-                    fast_last_url = (
-                        tspec.get("last_frame_url") or ""
-                        if (which == "last" and ts_sec is None)
-                        else ""
-                    )
-
-                    def _do_extract_frame(
-                        fast_last_url: str = fast_last_url,
-                        tspec: dict[str, Any] = tspec,
-                        tmp_dir: Path = tmp_dir,
-                        which: str = which,
-                        ts_sec: float | None = ts_sec,
-                    ) -> tuple[bytes, int, int, str]:
-                        if fast_last_url:
-                            try:
-                                img_bytes, mime = load_studio_media_bytes_sync(
-                                    fast_last_url,
-                                    storage=deps.storage,
-                                )
-                                Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
-                                with Image.open(io.BytesIO(img_bytes)) as im:
-                                    w, h = im.width, im.height
-                                norm_mime = mime if mime.startswith("image/") else "image/png"
-                                return img_bytes, w, h, norm_mime
-                            except Exception:
-                                pass
-                        src_path = load_studio_media_to_path_sync(
-                            tspec["url"],
-                            tmp_dir,
-                            filename_prefix="src_vid",
-                            default_ext=".mp4",
-                            storage=deps.storage,
-                            object_key=tspec.get("object_key"),
-                        )
-                        png_bytes, w, h = extract_video_frame_sync(
-                            src_path,
-                            which=which,
-                            timestamp_sec=ts_sec,
-                        )
-                        return png_bytes, w, h, "image/png"
-
-                    frame_bytes, fw, fh, fmime = await asyncio.wait_for(
-                        asyncio.to_thread(_do_extract_frame),
-                        timeout=STAGE_B_OP_TIMEOUT_SEC,
-                    )
-                    ext = ".jpg" if fmime == "image/jpeg" else ".png"
-                    f_key = deps.storage.build_object_key(
-                        category=f"canvas/{deps.canvas_id}/frames",
-                        filename=f"frame_{which}{ext}",
-                        content_type=fmime,
-                    )
-                    stored_f = await deps.storage.put_bytes(
-                        frame_bytes, object_key=f_key, content_type=fmime
-                    )
-                    op_uploaded_keys.append(stored_f.object_key)
-                    all_uploaded_keys.append(stored_f.object_key)
-                    staged_media[idx] = {
-                        "ok": True,
-                        "stored": stored_f,
-                        "width": fw,
-                        "height": fh,
-                        "mime_type": fmime,
-                        "which": which,
-                        "timestamp_sec": ts_sec,
-                        "uploaded_keys": op_uploaded_keys,
-                    }
-                    if job["ref"]:
-                        staged_ref_outputs[job["ref"]] = {
-                            "url": stored_f.public_url,
-                            "object_key": stored_f.object_key,
-                        }
-
-                elif op_type == "audio_clip":
-                    tspec = _hydrate_from_staged_ref(job["target_spec"])
-                    if job["mode"] == "process":
-                        out_fmt = job["output_format"]
-
-                        def _do_audio_proc(
+                        def _do_video_clip(
                             tspec: dict[str, Any] = tspec,
                             tmp_dir: Path = tmp_dir,
                             job: dict[str, Any] = job,
-                            out_fmt: str = out_fmt,
-                        ) -> tuple[bytes, float]:
+                            sub_text_eff: str = sub_text_eff,
+                        ) -> list[tuple[str, bytes, bytes | None, float]]:
                             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                            in_path = load_studio_media_to_path_sync(
+                            src_path = load_studio_media_to_path_sync(
                                 tspec["url"],
                                 tmp_dir,
-                                filename_prefix="src_aud",
-                                default_ext=".wav",
+                                filename_prefix="src_vid",
+                                default_ext=".mp4",
                                 storage=deps.storage,
                                 object_key=tspec.get("object_key"),
                             )
-                            dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
-                            eff_total = dur if dur > 0 else 10.0
-                            st = min(job["start_sec"], max(0.0, eff_total - 0.2))
-                            ed_raw = job["end_sec"]
-                            ed = (
-                                min(eff_total, max(st + 0.2, float(ed_raw)))
-                                if (ed_raw is not None and ed_raw > 0)
-                                else eff_total
-                            )
-                            return _run_audio_process_sync(
+                            has_audio, total_dur = probe_video_stream_sync(ffmpeg_exe, src_path)
+                            eff_total = total_dur if total_dur > 0 else 5.0
+                            mode = job["mode"]
+                            clip_specs_run: list[tuple[float, float, str]] = []
+                            if mode == "split":
+                                raw_segs = job.get("segments")
+                                if raw_segs:
+                                    for s_i, seg in enumerate(raw_segs[:8]):
+                                        if isinstance(seg, dict):
+                                            st = max(0.0, _safe_float(seg.get("start_sec"), 0.0))
+                                            ed = _safe_float(seg.get("end_sec"), eff_total)
+                                            if ed > st + 0.1:
+                                                stitle = (
+                                                    str(seg.get("title") or "").strip()[:200]
+                                                    or f"{tspec['title']} · 片段 {s_i + 1}"
+                                                )
+                                                clip_specs_run.append((st, min(eff_total, ed), stitle))
+                                if not clip_specs_run:
+                                    sc = job["split_count"]
+                                    seg_len = max(0.25, eff_total / sc)
+                                    for s_i in range(sc):
+                                        st = round(s_i * seg_len, 3)
+                                        ed = eff_total if s_i == sc - 1 else round((s_i + 1) * seg_len, 3)
+                                        clip_specs_run.append(
+                                            (st, max(st + 0.2, ed), f"{tspec['title']} · 片段 {s_i + 1}")
+                                        )
+                            elif mode == "burn_subtitles":
+                                st = min(job["start_sec"], max(0.0, eff_total - 0.2))
+                                ed_raw = job["end_sec"]
+                                ed = (
+                                    min(eff_total, max(st + 0.2, float(ed_raw)))
+                                    if (ed_raw is not None and ed_raw > 0)
+                                    else eff_total
+                                )
+                                clip_specs_run.append((st, ed, f"{tspec['title']} · 字幕版"))
+                            else:
+                                st = min(job["start_sec"], max(0.0, eff_total - 0.2))
+                                ed_raw = job["end_sec"]
+                                ed = (
+                                    min(eff_total, max(st + 0.2, float(ed_raw)))
+                                    if (ed_raw is not None and ed_raw > 0)
+                                    else eff_total
+                                )
+                                clip_specs_run.append((st, ed, f"{tspec['title']} · 裁剪"))
+
+                            return _run_video_clips_pipeline_sync(
                                 ffmpeg_exe=ffmpeg_exe,
-                                in_path=in_path,
-                                start_sec=st,
-                                eff_end=ed,
-                                fade_in_sec=job["fade_in_sec"],
-                                fade_out_sec=job["fade_out_sec"],
-                                volume_gain_db=job["volume_gain_db"],
-                                normalize_loudness=job["normalize_loudness"],
-                                output_format=out_fmt,
+                                src_video_path=src_path,
+                                has_audio=has_audio,
+                                clip_specs=clip_specs_run,
+                                raw_subtitle_text=sub_text_eff if mode == "burn_subtitles" else (sub_text_eff or ""),
                                 work_dir=tmp_dir,
                             )
 
-                        aud_bytes, aud_dur = await asyncio.wait_for(
-                            asyncio.to_thread(_do_audio_proc),
+                        raw_clips = await asyncio.wait_for(
+                            asyncio.to_thread(_do_video_clip),
                             timeout=STAGE_B_OP_TIMEOUT_SEC,
                         )
-                        a_mime = "audio/mpeg" if out_fmt == "mp3" else "audio/wav"
-                        a_key = deps.storage.build_object_key(
-                            category=f"canvas/{deps.canvas_id}/audio_clips",
-                            filename=f"audio_clip.{out_fmt}",
-                            content_type=a_mime,
-                        )
-                        stored_a = await deps.storage.put_bytes(
-                            aud_bytes, object_key=a_key, content_type=a_mime
-                        )
-                        op_uploaded_keys.append(stored_a.object_key)
-                        all_uploaded_keys.append(stored_a.object_key)
+                        uploaded_segments: list[dict[str, Any]] = []
+                        for seg_idx, (seg_title, mp4_bytes, thumb_bytes, seg_dur) in enumerate(raw_clips):
+                            v_key = deps.storage.build_object_key(
+                                category=f"canvas/{deps.canvas_id}/video_clips",
+                                filename=f"clip_{seg_idx + 1}.mp4",
+                                content_type="video/mp4",
+                            )
+                            stored_v = await deps.storage.put_bytes(
+                                mp4_bytes, object_key=v_key, content_type="video/mp4"
+                            )
+                            op_uploaded_keys.append(stored_v.object_key)
+                            all_uploaded_keys.append(stored_v.object_key)
+                            thumb_url = stored_v.public_url
+                            if thumb_bytes:
+                                t_key = deps.storage.build_object_key(
+                                    category=f"canvas/{deps.canvas_id}/video_clips",
+                                    filename=f"clip_{seg_idx + 1}_thumb.png",
+                                    content_type="image/png",
+                                )
+                                stored_t = await deps.storage.put_bytes(
+                                    thumb_bytes, object_key=t_key, content_type="image/png"
+                                )
+                                op_uploaded_keys.append(stored_t.object_key)
+                                all_uploaded_keys.append(stored_t.object_key)
+                                thumb_url = stored_t.public_url
+                            uploaded_segments.append(
+                                {
+                                    "title": seg_title,
+                                    "stored": stored_v,
+                                    "thumbnail_url": thumb_url,
+                                    "duration": seg_dur,
+                                }
+                            )
+
                         staged_media[idx] = {
                             "ok": True,
-                            "mode": "process",
+                            "mode": job["mode"],
                             "save_as_new": job["save_as_new"],
-                            "stored": stored_a,
-                            "mime_type": a_mime,
-                            "duration": round(aud_dur, 2),
+                            "segments": uploaded_segments,
+                            "sub_node_id": job["sub_node_id"],
+                            "uploaded_keys": op_uploaded_keys,
+                        }
+                        if uploaded_segments:
+                            s0 = uploaded_segments[0]["stored"]
+                            s0_payload = {
+                                "url": s0.public_url,
+                                "object_key": s0.object_key,
+                                "last_frame_url": "",
+                            }
+                            if job.get("inplace_ref"):
+                                staged_ref_outputs[str(job["inplace_ref"])] = s0_payload
+                            if job["ref"]:
+                                staged_ref_outputs[job["ref"]] = s0_payload
+                        for r_i, r_name in enumerate(job["refs"]):
+                            if r_i < len(uploaded_segments):
+                                si = uploaded_segments[r_i]["stored"]
+                                staged_ref_outputs[r_name] = {
+                                    "url": si.public_url,
+                                    "object_key": si.object_key,
+                                    "last_frame_url": "",
+                                }
+
+                    elif op_type == "extract_video_frame":
+                        tspec = _hydrate_from_staged_ref(job["target_spec"])
+                        which = job["which"]
+                        ts_sec = job["timestamp_sec"]
+                        fast_last_url = (
+                            tspec.get("last_frame_url") or ""
+                            if (which == "last" and ts_sec is None)
+                            else ""
+                        )
+
+                        def _do_extract_frame(
+                            fast_last_url: str = fast_last_url,
+                            tspec: dict[str, Any] = tspec,
+                            tmp_dir: Path = tmp_dir,
+                            which: str = which,
+                            ts_sec: float | None = ts_sec,
+                        ) -> tuple[bytes, int, int, str]:
+                            if fast_last_url:
+                                try:
+                                    img_bytes, mime = load_studio_media_bytes_sync(
+                                        fast_last_url,
+                                        storage=deps.storage,
+                                    )
+                                    Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
+                                    with Image.open(io.BytesIO(img_bytes)) as im:
+                                        w, h = im.width, im.height
+                                    norm_mime = mime if mime.startswith("image/") else "image/png"
+                                    return img_bytes, w, h, norm_mime
+                                except Exception:
+                                    pass
+                            src_path = load_studio_media_to_path_sync(
+                                tspec["url"],
+                                tmp_dir,
+                                filename_prefix="src_vid",
+                                default_ext=".mp4",
+                                storage=deps.storage,
+                                object_key=tspec.get("object_key"),
+                            )
+                            png_bytes, w, h = extract_video_frame_sync(
+                                src_path,
+                                which=which,
+                                timestamp_sec=ts_sec,
+                            )
+                            return png_bytes, w, h, "image/png"
+
+                        frame_bytes, fw, fh, fmime = await asyncio.wait_for(
+                            asyncio.to_thread(_do_extract_frame),
+                            timeout=STAGE_B_OP_TIMEOUT_SEC,
+                        )
+                        ext = ".jpg" if fmime == "image/jpeg" else ".png"
+                        f_key = deps.storage.build_object_key(
+                            category=f"canvas/{deps.canvas_id}/frames",
+                            filename=f"frame_{which}{ext}",
+                            content_type=fmime,
+                        )
+                        stored_f = await deps.storage.put_bytes(
+                            frame_bytes, object_key=f_key, content_type=fmime
+                        )
+                        op_uploaded_keys.append(stored_f.object_key)
+                        all_uploaded_keys.append(stored_f.object_key)
+                        staged_media[idx] = {
+                            "ok": True,
+                            "stored": stored_f,
+                            "width": fw,
+                            "height": fh,
+                            "mime_type": fmime,
+                            "which": which,
+                            "timestamp_sec": ts_sec,
                             "uploaded_keys": op_uploaded_keys,
                         }
                         if job["ref"]:
                             staged_ref_outputs[job["ref"]] = {
+                                "url": stored_f.public_url,
+                                "object_key": stored_f.object_key,
+                            }
+
+                    elif op_type == "audio_clip":
+                        tspec = _hydrate_from_staged_ref(job["target_spec"])
+                        if job["mode"] == "process":
+                            out_fmt = job["output_format"]
+
+                            def _do_audio_proc(
+                                tspec: dict[str, Any] = tspec,
+                                tmp_dir: Path = tmp_dir,
+                                job: dict[str, Any] = job,
+                                out_fmt: str = out_fmt,
+                            ) -> tuple[bytes, float]:
+                                ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                                in_path = load_studio_media_to_path_sync(
+                                    tspec["url"],
+                                    tmp_dir,
+                                    filename_prefix="src_aud",
+                                    default_ext=".wav",
+                                    storage=deps.storage,
+                                    object_key=tspec.get("object_key"),
+                                )
+                                dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
+                                eff_total = dur if dur > 0 else 10.0
+                                st = min(job["start_sec"], max(0.0, eff_total - 0.2))
+                                ed_raw = job["end_sec"]
+                                ed = (
+                                    min(eff_total, max(st + 0.2, float(ed_raw)))
+                                    if (ed_raw is not None and ed_raw > 0)
+                                    else eff_total
+                                )
+                                return _run_audio_process_sync(
+                                    ffmpeg_exe=ffmpeg_exe,
+                                    in_path=in_path,
+                                    start_sec=st,
+                                    eff_end=ed,
+                                    fade_in_sec=job["fade_in_sec"],
+                                    fade_out_sec=job["fade_out_sec"],
+                                    volume_gain_db=job["volume_gain_db"],
+                                    normalize_loudness=job["normalize_loudness"],
+                                    output_format=out_fmt,
+                                    work_dir=tmp_dir,
+                                )
+
+                            aud_bytes, aud_dur = await asyncio.wait_for(
+                                asyncio.to_thread(_do_audio_proc),
+                                timeout=STAGE_B_OP_TIMEOUT_SEC,
+                            )
+                            a_mime = "audio/mpeg" if out_fmt == "mp3" else "audio/wav"
+                            a_key = deps.storage.build_object_key(
+                                category=f"canvas/{deps.canvas_id}/audio_clips",
+                                filename=f"audio_clip.{out_fmt}",
+                                content_type=a_mime,
+                            )
+                            stored_a = await deps.storage.put_bytes(
+                                aud_bytes, object_key=a_key, content_type=a_mime
+                            )
+                            op_uploaded_keys.append(stored_a.object_key)
+                            all_uploaded_keys.append(stored_a.object_key)
+                            staged_media[idx] = {
+                                "ok": True,
+                                "mode": "process",
+                                "save_as_new": job["save_as_new"],
+                                "stored": stored_a,
+                                "mime_type": a_mime,
+                                "duration": round(aud_dur, 2),
+                                "uploaded_keys": op_uploaded_keys,
+                            }
+                            a_payload = {
                                 "url": stored_a.public_url,
                                 "object_key": stored_a.object_key,
                             }
-                    else:
-                        # `extract_subtitles`
-                        def _do_sub_extract(
+                            if job.get("inplace_ref"):
+                                staged_ref_outputs[str(job["inplace_ref"])] = a_payload
+                            if job["ref"]:
+                                staged_ref_outputs[job["ref"]] = a_payload
+                        else:
+                            # `extract_subtitles` (lock-free Stage B media load + Volcengine ASR!)
+                            async def _run_sub_extract_stage_b(
+                                tspec: dict[str, Any] = tspec,
+                                tmp_dir: Path = tmp_dir,
+                                job: dict[str, Any] = job,
+                            ) -> tuple[str, float]:
+                                def _load_and_probe_aud() -> tuple[Path, float, bytes | None, str]:
+                                    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                                    in_path = load_studio_media_to_path_sync(
+                                        tspec["url"],
+                                        tmp_dir,
+                                        filename_prefix="src_aud_sub",
+                                        default_ext=".wav",
+                                        storage=deps.storage,
+                                        object_key=tspec.get("object_key"),
+                                    )
+                                    dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
+                                    eff_d = dur if dur > 0 else max(
+                                        3.0, _safe_float((tspec.get("output") or {}).get("duration"), 5.0)
+                                    )
+                                    f_sz = in_path.stat().st_size if in_path.is_file() else 0
+                                    raw_b = (
+                                        in_path.read_bytes()
+                                        if (0 < f_sz <= MAX_MEDIA_INLINE_BYTES)
+                                        else None
+                                    )
+                                    mime_g = (
+                                        str(tspec.get("mime_type") or "").strip()
+                                        or mimetypes.guess_type(in_path.name)[0]
+                                        or "audio/wav"
+                                    )
+                                    if not mime_g.startswith("audio/"):
+                                        mime_g = "audio/wav"
+                                    return in_path, eff_d, raw_b, mime_g
+
+                                in_path, eff_dur, raw_aud_bytes, aud_mime = await asyncio.to_thread(
+                                    _load_and_probe_aud
+                                )
+
+                                asr_txt = ""
+                                trans_fn = _audio_clip_mod._transcribe_via_volcengine_if_configured
+                                is_patched_fn = (
+                                    getattr(trans_fn, "__module__", "") != "app.services.audio_clip"
+                                )
+                                loaded_aud_media = LoadedMedia(
+                                    mime_type=aud_mime,
+                                    url=str(tspec.get("url") or ""),
+                                    size=len(raw_aud_bytes) if raw_aud_bytes else 0,
+                                    data=raw_aud_bytes,
+                                    local_path=in_path,
+                                )
+                                if is_patched_fn:
+                                    asr_txt = await trans_fn(
+                                        db=db,
+                                        requester_user_id=str(job.get("eff_uid") or ""),
+                                        audio_url=str(tspec.get("url") or ""),
+                                        aout=dict(tspec.get("output") or {}),
+                                        media=loaded_aud_media,
+                                        storage=deps.storage,
+                                    )
+                                    await _release_clean_read_tx()
+                                elif job.get("user_models") is not None:
+                                    try:
+                                        u_models = job["user_models"]
+                                        aud_llm, aud_id = u_models.resolve_llm(
+                                            u_models.default_spec("audio_understanding")
+                                        )
+                                        a_url = str(tspec.get("url") or "")
+                                        a_out_d = dict(tspec.get("output") or {})
+                                        is_ext_pub = _is_public_http_url(
+                                            a_url
+                                        ) and not _is_local_storage_backed(
+                                            a_out_d, a_url, deps.storage
+                                        )
+                                        audio_urls: list[str] = []
+                                        file_ids: list[dict[str, str]] = []
+                                        if is_ext_pub:
+                                            audio_urls = [a_url]
+                                        elif loaded_aud_media.data and aud_mime.startswith("audio/"):
+                                            audio_urls = [loaded_aud_media.to_data_uri()]
+                                        elif hasattr(aud_llm, "upload_media_file"):
+                                            fid = await aud_llm.upload_media_file(in_path)
+                                            file_ids = [{"type": "input_audio", "file_id": fid}]
+                                        if audio_urls or file_ids:
+                                            asr_res = await aud_llm.generate_text(
+                                                TextGenerationRequest(
+                                                    model_id=aud_id,
+                                                    prompt=(
+                                                        "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
+                                                        "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
+                                                    ),
+                                                    audio_urls=audio_urls,
+                                                    file_ids=file_ids,
+                                                    thinking_enabled=False,
+                                                )
+                                            )
+                                            cleaned_asr = (asr_res.text or "").strip()
+                                            if cleaned_asr not in (
+                                                "无",
+                                                "无人声",
+                                                "（无人声）",
+                                                "(无人声)",
+                                                "空",
+                                            ):
+                                                asr_txt = cleaned_asr
+                                    except Exception:
+                                        asr_txt = ""
+
+                                raw_txt = (
+                                    asr_txt
+                                    or job["dialogue_hint"]
+                                    or tspec["transcript"]
+                                    or (
+                                        tspec["text"]
+                                        if not _is_generic_upload_prompt(tspec["text"])
+                                        else ""
+                                    )
+                                    or (
+                                        tspec["prompt"]
+                                        if not _is_generic_upload_prompt(tspec["prompt"])
+                                        else ""
+                                    )
+                                ).strip()
+                                if not raw_txt:
+                                    raise ValueError(
+                                        "未能从音频识别出人声台词（若为纯器乐或未配置语音识别密钥，"
+                                        "可通过 dialogue_hint 传入台词文本生成时间轴 SRT）"
+                                    )
+                                srt = build_normalized_srt(raw_txt, eff_dur)
+                                return srt, eff_dur
+
+                            srt_text, sub_dur = await asyncio.wait_for(
+                                _run_sub_extract_stage_b(),
+                                timeout=STAGE_B_OP_TIMEOUT_SEC,
+                            )
+                            staged_media[idx] = {
+                                "ok": True,
+                                "mode": "extract_subtitles",
+                                "srt_text": srt_text,
+                                "duration": round(sub_dur, 2),
+                                "uploaded_keys": [],
+                            }
+                            if job["ref"]:
+                                staged_ref_outputs[job["ref"]] = {"text": srt_text}
+
+                    elif op_type == "image_process":
+                        tspec = _hydrate_from_staged_ref(job["target_spec"])
+                        im_mode = job["mode"]
+
+                        def _do_img_proc(
                             tspec: dict[str, Any] = tspec,
-                            tmp_dir: Path = tmp_dir,
+                            im_mode: str = im_mode,
                             job: dict[str, Any] = job,
-                        ) -> tuple[str, float]:
-                            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                            in_path = load_studio_media_to_path_sync(
+                        ) -> list[tuple[bytes, int, int, str]]:
+                            img_bytes, _ = load_studio_media_bytes_sync(
                                 tspec["url"],
-                                tmp_dir,
-                                filename_prefix="src_aud_sub",
-                                default_ext=".wav",
                                 storage=deps.storage,
                                 object_key=tspec.get("object_key"),
                             )
-                            dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
-                            eff_dur = dur if dur > 0 else max(
-                                3.0, _safe_float(tspec["output"].get("duration"), 5.0)
+                            return process_image_studio_sync(
+                                img_bytes,
+                                mode=im_mode,
+                                grid=job["grid"],
+                                crop_pct=job["crop_pct"],
+                                target_size=job["target_size"],
                             )
-                            raw_txt = (
-                                job["asr_text"]
-                                or job["dialogue_hint"]
-                                or tspec["transcript"]
-                                or (
-                                    tspec["text"]
-                                    if not _is_generic_upload_prompt(tspec["text"])
-                                    else ""
-                                )
-                                or (
-                                    tspec["prompt"]
-                                    if not _is_generic_upload_prompt(tspec["prompt"])
-                                    else ""
-                                )
-                            ).strip()
-                            if not raw_txt:
-                                raise ValueError(
-                                    "未能从音频识别出人声台词（若为纯器乐或未配置语音识别密钥，"
-                                    "可通过 dialogue_hint 传入台词文本生成时间轴 SRT）"
-                                )
-                            srt = build_normalized_srt(raw_txt, eff_dur)
-                            return srt, eff_dur
 
-                        srt_text, sub_dur = await asyncio.wait_for(
-                            asyncio.to_thread(_do_sub_extract),
+                        tiles = await asyncio.wait_for(
+                            asyncio.to_thread(_do_img_proc),
                             timeout=STAGE_B_OP_TIMEOUT_SEC,
                         )
+                        uploaded_tiles: list[dict[str, Any]] = []
+                        for t_i, (t_bytes, tw, th, tmime) in enumerate(tiles):
+                            t_key = deps.storage.build_object_key(
+                                category=f"canvas/{deps.canvas_id}/image_studio",
+                                filename=f"{im_mode}_{t_i + 1}.png",
+                                content_type=tmime,
+                            )
+                            stored_tile = await deps.storage.put_bytes(
+                                t_bytes, object_key=t_key, content_type=tmime
+                            )
+                            op_uploaded_keys.append(stored_tile.object_key)
+                            all_uploaded_keys.append(stored_tile.object_key)
+                            uploaded_tiles.append(
+                                {
+                                    "stored": stored_tile,
+                                    "width": tw,
+                                    "height": th,
+                                    "mime_type": tmime,
+                                }
+                            )
                         staged_media[idx] = {
                             "ok": True,
-                            "mode": "extract_subtitles",
-                            "srt_text": srt_text,
-                            "duration": round(sub_dur, 2),
-                            "uploaded_keys": [],
+                            "mode": im_mode,
+                            "grid": job["grid"],
+                            "save_as_new": job["save_as_new"],
+                            "tiles": uploaded_tiles,
+                            "uploaded_keys": op_uploaded_keys,
                         }
-                        if job["ref"]:
-                            staged_ref_outputs[job["ref"]] = {"text": srt_text}
-
-                elif op_type == "image_process":
-                    tspec = _hydrate_from_staged_ref(job["target_spec"])
-                    im_mode = job["mode"]
-
-                    def _do_img_proc(
-                        tspec: dict[str, Any] = tspec,
-                        im_mode: str = im_mode,
-                        job: dict[str, Any] = job,
-                    ) -> list[tuple[bytes, int, int, str]]:
-                        img_bytes, _ = load_studio_media_bytes_sync(
-                            tspec["url"],
-                            storage=deps.storage,
-                            object_key=tspec.get("object_key"),
-                        )
-                        return process_image_studio_sync(
-                            img_bytes,
-                            mode=im_mode,
-                            grid=job["grid"],
-                            crop_pct=job["crop_pct"],
-                            target_size=job["target_size"],
-                        )
-
-                    tiles = await asyncio.wait_for(
-                        asyncio.to_thread(_do_img_proc),
-                        timeout=STAGE_B_OP_TIMEOUT_SEC,
-                    )
-                    uploaded_tiles: list[dict[str, Any]] = []
-                    for t_i, (t_bytes, tw, th, tmime) in enumerate(tiles):
-                        t_key = deps.storage.build_object_key(
-                            category=f"canvas/{deps.canvas_id}/image_studio",
-                            filename=f"{im_mode}_{t_i + 1}.png",
-                            content_type=tmime,
-                        )
-                        stored_tile = await deps.storage.put_bytes(
-                            t_bytes, object_key=t_key, content_type=tmime
-                        )
-                        op_uploaded_keys.append(stored_tile.object_key)
-                        all_uploaded_keys.append(stored_tile.object_key)
-                        uploaded_tiles.append(
-                            {
-                                "stored": stored_tile,
-                                "width": tw,
-                                "height": th,
-                                "mime_type": tmime,
+                        if im_mode == "split_grid":
+                            tile_refs_b: list[str | None] = list(job.get("tile_refs") or [])
+                            for t_i, ut in enumerate(uploaded_tiles):
+                                sti = ut["stored"]
+                                t_payload = {
+                                    "url": sti.public_url,
+                                    "object_key": sti.object_key,
+                                }
+                                staged_ref_outputs[f"__sgtile_{idx}_{t_i}"] = t_payload
+                                if t_i < len(tile_refs_b) and tile_refs_b[t_i]:
+                                    staged_ref_outputs[str(tile_refs_b[t_i])] = t_payload
+                        elif uploaded_tiles:
+                            st0 = uploaded_tiles[0]["stored"]
+                            st0_payload = {
+                                "url": st0.public_url,
+                                "object_key": st0.object_key,
                             }
+                            if job.get("inplace_ref"):
+                                staged_ref_outputs[str(job["inplace_ref"])] = st0_payload
+                            if job["ref"]:
+                                staged_ref_outputs[job["ref"]] = st0_payload
+                            for r_i, r_name in enumerate(job["refs"]):
+                                if r_i < len(uploaded_tiles):
+                                    sti = uploaded_tiles[r_i]["stored"]
+                                    staged_ref_outputs[r_name] = {
+                                        "url": sti.public_url,
+                                        "object_key": sti.object_key,
+                                    }
+
+                    elif op_type == "export_rough_cut":
+                        hydrated_clips = [_hydrate_from_staged_ref(cs) for cs in job["clip_specs"]]
+                        hydrated_aud = (
+                            _hydrate_from_staged_ref(job["aud_spec"]) if job["aud_spec"] else None
                         )
-                    staged_media[idx] = {
-                        "ok": True,
-                        "mode": im_mode,
-                        "grid": job["grid"],
-                        "save_as_new": job["save_as_new"],
-                        "tiles": uploaded_tiles,
-                        "uploaded_keys": op_uploaded_keys,
-                    }
-                    if job["ref"] and uploaded_tiles:
-                        st0 = uploaded_tiles[0]["stored"]
-                        staged_ref_outputs[job["ref"]] = {
-                            "url": st0.public_url,
-                            "object_key": st0.object_key,
-                        }
-                    for r_i, r_name in enumerate(job["refs"]):
-                        if r_i < len(uploaded_tiles):
-                            sti = uploaded_tiles[r_i]["stored"]
-                            staged_ref_outputs[r_name] = {
-                                "url": sti.public_url,
-                                "object_key": sti.object_key,
-                            }
+                        hydrated_bgm = (
+                            _hydrate_from_staged_ref(job["bgm_spec"]) if job["bgm_spec"] else None
+                        )
+                        hydrated_per_vo = [
+                            (_hydrate_from_staged_ref(vs) if vs else None)
+                            for vs in job["per_clip_vo_specs"]
+                        ]
+                        sub_txt_rc = job["sub_text"]
+                        if not sub_txt_rc and job["sub_spec"]:
+                            hs = _hydrate_from_staged_ref(job["sub_spec"])
+                            sub_txt_rc = str(hs.get("text") or "")
 
-                elif op_type == "export_rough_cut":
-                    hydrated_clips = [_hydrate_from_staged_ref(cs) for cs in job["clip_specs"]]
-                    hydrated_aud = (
-                        _hydrate_from_staged_ref(job["aud_spec"]) if job["aud_spec"] else None
-                    )
-                    hydrated_bgm = (
-                        _hydrate_from_staged_ref(job["bgm_spec"]) if job["bgm_spec"] else None
-                    )
-                    hydrated_per_vo = [
-                        (_hydrate_from_staged_ref(vs) if vs else None)
-                        for vs in job["per_clip_vo_specs"]
-                    ]
-                    sub_txt_rc = job["sub_text"]
-                    if not sub_txt_rc and job["sub_spec"]:
-                        hs = _hydrate_from_staged_ref(job["sub_spec"])
-                        sub_txt_rc = str(hs.get("text") or "")
+                        rc_ratio_hints: list[str] = []
+                        rc_dim_hints: list[tuple[int, int]] = []
+                        for h_cs in hydrated_clips:
+                            h_out = dict(h_cs.get("output") or {})
+                            h_params = dict(((h_cs.get("config") or {}).get("params")) or {})
+                            r_h = str(h_out.get("ratio") or h_params.get("ratio") or "").strip()
+                            if r_h:
+                                rc_ratio_hints.append(r_h)
+                            ow_h = _safe_float(h_out.get("width"), 0.0)
+                            oh_h = _safe_float(h_out.get("height"), 0.0)
+                            if ow_h > 0 and oh_h > 0:
+                                rc_dim_hints.append((int(round(ow_h)), int(round(oh_h))))
 
-                    def _do_rough_cut(
-                        hydrated_clips: list[dict[str, Any]] = hydrated_clips,
-                        hydrated_per_vo: list[dict[str, Any] | None] = hydrated_per_vo,
-                        hydrated_aud: dict[str, Any] | None = hydrated_aud,
-                        hydrated_bgm: dict[str, Any] | None = hydrated_bgm,
-                        sub_txt_rc: str = sub_txt_rc,
-                        tmp_dir: Path = tmp_dir,
-                        job: dict[str, Any] = job,
-                    ) -> tuple[bytes, float, int, int, str]:
-                        c_paths: list[Path] = []
-                        for c_i, cs in enumerate(hydrated_clips):
-                            cp = load_studio_media_to_path_sync(
-                                cs["url"],
-                                tmp_dir,
-                                filename_prefix=f"rc_clip_{c_i:02d}",
-                                default_ext=".mp4",
-                                storage=deps.storage,
-                                object_key=cs.get("object_key"),
-                            )
-                            c_paths.append(cp)
-
-                        vo_paths: list[Path | None] = []
-                        for c_i, vs in enumerate(hydrated_per_vo):
-                            if vs and vs.get("url"):
-                                vp = load_studio_media_to_path_sync(
-                                    vs["url"],
+                        def _do_rough_cut(
+                            hydrated_clips: list[dict[str, Any]] = hydrated_clips,
+                            hydrated_per_vo: list[dict[str, Any] | None] = hydrated_per_vo,
+                            hydrated_aud: dict[str, Any] | None = hydrated_aud,
+                            hydrated_bgm: dict[str, Any] | None = hydrated_bgm,
+                            sub_txt_rc: str = sub_txt_rc,
+                            tmp_dir: Path = tmp_dir,
+                            job: dict[str, Any] = job,
+                            rc_ratio_hints: list[str] = rc_ratio_hints,
+                            rc_dim_hints: list[tuple[int, int]] = rc_dim_hints,
+                        ) -> tuple[bytes, float, int, int, str]:
+                            c_paths: list[Path] = []
+                            for c_i, cs in enumerate(hydrated_clips):
+                                cp = load_studio_media_to_path_sync(
+                                    cs["url"],
                                     tmp_dir,
-                                    filename_prefix=f"rc_cvo_{c_i:02d}",
+                                    filename_prefix=f"rc_clip_{c_i:02d}",
+                                    default_ext=".mp4",
+                                    storage=deps.storage,
+                                    object_key=cs.get("object_key"),
+                                )
+                                c_paths.append(cp)
+
+                            vo_paths: list[Path | None] = []
+                            for c_i, vs in enumerate(hydrated_per_vo):
+                                if vs and vs.get("url"):
+                                    vp = load_studio_media_to_path_sync(
+                                        vs["url"],
+                                        tmp_dir,
+                                        filename_prefix=f"rc_cvo_{c_i:02d}",
+                                        default_ext=".wav",
+                                        storage=deps.storage,
+                                        object_key=vs.get("object_key"),
+                                    )
+                                    vo_paths.append(vp)
+                                else:
+                                    vo_paths.append(None)
+
+                            a_path: Path | None = None
+                            if hydrated_aud and hydrated_aud.get("url"):
+                                a_path = load_studio_media_to_path_sync(
+                                    hydrated_aud["url"],
+                                    tmp_dir,
+                                    filename_prefix="rc_global_vo",
                                     default_ext=".wav",
                                     storage=deps.storage,
-                                    object_key=vs.get("object_key"),
+                                    object_key=hydrated_aud.get("object_key"),
                                 )
-                                vo_paths.append(vp)
-                            else:
-                                vo_paths.append(None)
 
-                        a_path: Path | None = None
-                        if hydrated_aud and hydrated_aud.get("url"):
-                            a_path = load_studio_media_to_path_sync(
-                                hydrated_aud["url"],
-                                tmp_dir,
-                                filename_prefix="rc_global_vo",
-                                default_ext=".wav",
-                                storage=deps.storage,
-                                object_key=hydrated_aud.get("object_key"),
+                            b_path: Path | None = None
+                            if hydrated_bgm and hydrated_bgm.get("url"):
+                                b_path = load_studio_media_to_path_sync(
+                                    hydrated_bgm["url"],
+                                    tmp_dir,
+                                    filename_prefix="rc_bgm_node",
+                                    default_ext=".mp3",
+                                    storage=deps.storage,
+                                    object_key=hydrated_bgm.get("object_key"),
+                                )
+                            elif job["bgm_url"]:
+                                b_path = load_studio_media_to_path_sync(
+                                    job["bgm_url"],
+                                    tmp_dir,
+                                    filename_prefix="rc_bgm_url",
+                                    default_ext=".mp3",
+                                    storage=deps.storage,
+                                )
+
+                            return render_rough_cut_media_sync(
+                                clip_paths=c_paths,
+                                audio_path=a_path,
+                                bgm_path=b_path,
+                                bgm_volume_db=job["bgm_volume_db"],
+                                raw_subtitle_text=sub_txt_rc,
+                                resolution=job["resolution"],
+                                ratio=job["ratio"],
+                                transition=job["transition"],
+                                work_dir=tmp_dir,
+                                clip_voiceover_paths=vo_paths,
+                                node_ratio_hints=rc_ratio_hints,
+                                node_dim_hints=rc_dim_hints,
                             )
 
-                        b_path: Path | None = None
-                        if hydrated_bgm and hydrated_bgm.get("url"):
-                            b_path = load_studio_media_to_path_sync(
-                                hydrated_bgm["url"],
-                                tmp_dir,
-                                filename_prefix="rc_bgm_node",
-                                default_ext=".mp3",
-                                storage=deps.storage,
-                                object_key=hydrated_bgm.get("object_key"),
-                            )
-                        elif job["bgm_url"]:
-                            b_path = load_studio_media_to_path_sync(
-                                job["bgm_url"],
-                                tmp_dir,
-                                filename_prefix="rc_bgm_url",
-                                default_ext=".mp3",
-                                storage=deps.storage,
-                            )
-
-                        return render_rough_cut_media_sync(
-                            clip_paths=c_paths,
-                            audio_path=a_path,
-                            bgm_path=b_path,
-                            bgm_volume_db=job["bgm_volume_db"],
-                            raw_subtitle_text=sub_txt_rc,
-                            resolution=job["resolution"],
-                            ratio=job["ratio"],
-                            transition=job["transition"],
-                            work_dir=tmp_dir,
-                            clip_voiceover_paths=vo_paths,
+                        rc_bytes, rc_dur, rc_w, rc_h, rc_ratio = await asyncio.wait_for(
+                            asyncio.to_thread(_do_rough_cut),
+                            timeout=STAGE_B_OP_TIMEOUT_SEC,
                         )
-
-                    rc_bytes, rc_dur, rc_w, rc_h, rc_ratio = await asyncio.wait_for(
-                        asyncio.to_thread(_do_rough_cut),
-                        timeout=STAGE_B_OP_TIMEOUT_SEC,
-                    )
-                    rc_key = deps.storage.build_object_key(
-                        category=f"canvas/{deps.canvas_id}/rough_cuts",
-                        filename="rough_cut.mp4",
-                        content_type="video/mp4",
-                    )
-                    stored_rc = await deps.storage.put_bytes(
-                        rc_bytes, object_key=rc_key, content_type="video/mp4"
-                    )
-                    op_uploaded_keys.append(stored_rc.object_key)
-                    all_uploaded_keys.append(stored_rc.object_key)
-                    staged_media[idx] = {
-                        "ok": True,
-                        "stored": stored_rc,
-                        "duration": round(rc_dur, 2),
-                        "width": rc_w,
-                        "height": rc_h,
-                        "ratio": rc_ratio,
-                        "resolution": job["resolution"],
-                        "clip_ids": [
-                            cs["id"]
-                            for cs in hydrated_clips
+                        rc_key = deps.storage.build_object_key(
+                            category=f"canvas/{deps.canvas_id}/rough_cuts",
+                            filename="rough_cut.mp4",
+                            content_type="video/mp4",
+                        )
+                        stored_rc = await deps.storage.put_bytes(
+                            rc_bytes, object_key=rc_key, content_type="video/mp4"
+                        )
+                        op_uploaded_keys.append(stored_rc.object_key)
+                        all_uploaded_keys.append(stored_rc.object_key)
+                        clip_tokens_rc = [
+                            str(cs["id"])
                             if not str(cs["id"]).startswith("virt_")
-                        ],
-                        "clip_count": len(hydrated_clips),
-                        "first_thumb": str(
-                            hydrated_clips[0]["output"].get("thumbnail_url")
-                            or stored_rc.public_url
-                        ),
-                        "aud_node_id": hydrated_aud["id"]
-                        if (hydrated_aud and not str(hydrated_aud["id"]).startswith("virt_"))
-                        else None,
-                        "bgm_node_id": hydrated_bgm["id"]
-                        if (hydrated_bgm and not str(hydrated_bgm["id"]).startswith("virt_"))
-                        else None,
-                        "sub_node_id": job["sub_spec"]["id"]
-                        if (job["sub_spec"] and not str(job["sub_spec"]["id"]).startswith("virt_"))
-                        else None,
-                        "uploaded_keys": op_uploaded_keys,
-                    }
-                    if job["ref"]:
-                        staged_ref_outputs[job["ref"]] = {
-                            "url": stored_rc.public_url,
-                            "object_key": stored_rc.object_key,
+                            else str(cs.get("ref") or cs.get("from_stage_b_ref") or "")
+                            for cs in hydrated_clips
+                        ]
+                        staged_media[idx] = {
+                            "ok": True,
+                            "stored": stored_rc,
+                            "duration": round(rc_dur, 2),
+                            "width": rc_w,
+                            "height": rc_h,
+                            "ratio": rc_ratio,
+                            "resolution": job["resolution"],
+                            "clip_ids": [
+                                cs["id"]
+                                for cs in hydrated_clips
+                                if not str(cs["id"]).startswith("virt_")
+                            ],
+                            "clip_tokens": clip_tokens_rc,
+                            "clip_count": len(hydrated_clips),
+                            "first_thumb": str(
+                                hydrated_clips[0]["output"].get("thumbnail_url")
+                                or stored_rc.public_url
+                            ),
+                            "aud_node_id": (
+                                str(hydrated_aud["id"])
+                                if not str(hydrated_aud["id"]).startswith("virt_")
+                                else str(
+                                    hydrated_aud.get("ref")
+                                    or hydrated_aud.get("from_stage_b_ref")
+                                    or ""
+                                )
+                            )
+                            if hydrated_aud
+                            else None,
+                            "bgm_node_id": (
+                                str(hydrated_bgm["id"])
+                                if not str(hydrated_bgm["id"]).startswith("virt_")
+                                else str(
+                                    hydrated_bgm.get("ref")
+                                    or hydrated_bgm.get("from_stage_b_ref")
+                                    or ""
+                                )
+                            )
+                            if hydrated_bgm
+                            else None,
+                            "sub_node_id": (
+                                str(job["sub_spec"]["id"])
+                                if not str(job["sub_spec"]["id"]).startswith("virt_")
+                                else str(
+                                    job["sub_spec"].get("ref")
+                                    or job["sub_spec"].get("from_stage_b_ref")
+                                    or ""
+                                )
+                            )
+                            if job["sub_spec"]
+                            else None,
+                            "uploaded_keys": op_uploaded_keys,
                         }
+                        if job["ref"]:
+                            staged_ref_outputs[job["ref"]] = {
+                                "url": stored_rc.public_url,
+                                "object_key": stored_rc.object_key,
+                            }
+                finally:
+                    # Kill & reap any timed-out child `ffmpeg` processes BEFORE `TemporaryDirectory` cleanup!
+                    if cancel_token.has_active_procs():
+                        await asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)
+                    else:
+                        cancel_token.cancel_and_kill_all(0.2)
 
         except (TimeoutError, subprocess.TimeoutExpired):
             await _cleanup_uploaded_keys(deps, op_uploaded_keys)
@@ -1373,6 +2336,8 @@ async def _stage_a_and_b_prepare_media(
         except Exception as exc:
             await _cleanup_uploaded_keys(deps, op_uploaded_keys)
             staged_media[idx] = {"ok": False, "error": str(exc)}
+        finally:
+            reset_subprocess_cancel_token(ctx_tok)
 
     return staged_media, all_uploaded_keys
 
@@ -1605,27 +2570,57 @@ async def execute_canvas_ops_batch(
         new_changeset_entries.append({"kind": "create_edge", "edge_id": ed.id})
         return ed
 
-    def _sync_slot_frame_url_if_ready(
+    stage_c_accessible_tids: set[str] | None = None
+    stage_c_loaded_tids = False
+
+    async def _get_stage_c_accessible_tids() -> set[str] | None:
+        nonlocal stage_c_accessible_tids, stage_c_loaded_tids
+        if not stage_c_loaded_tids:
+            stage_c_loaded_tids = True
+            if deps.requester_user_id:
+                from app.api.v1.teams import get_user_accessible_team_ids
+
+                stage_c_accessible_tids = await get_user_accessible_team_ids(
+                    db, deps.requester_user_id
+                )
+        return stage_c_accessible_tids
+
+    async def _clear_stale_slot_frame_url_if_matching(
         src_nd: CanvasNode,
         dst_nd: CanvasNode,
-        slot: str | None,
+        removed_slot: str | None,
     ) -> None:
-        if slot not in ("first_frame", "last_frame") or src_nd.node_type != "image":
+        if removed_slot not in ("first_frame", "last_frame"):
             return
-        src_url = str((src_nd.output or {}).get("url") or "").strip()
-        if not src_url or dict(dst_nd.config or {}).get("locked"):
+        if await _check_node_writable(dst_nd, deps) is not None:
             return
-        dst_before = _node_snapshot(dst_nd)
+        src_out = dict(src_nd.output or {})
+        cand_urls: set[str] = set()
+        for k_u in ("url", "last_frame_url", "thumbnail_url"):
+            u_val = str(src_out.get(k_u) or "").strip()
+            if u_val:
+                cand_urls.add(u_val)
+        for v_item in list(src_out.get("versions") or []):
+            if isinstance(v_item, dict):
+                for k_u in ("url", "last_frame_url", "thumbnail_url"):
+                    u_val = str(v_item.get(k_u) or "").strip()
+                    if u_val:
+                        cand_urls.add(u_val)
+        if not cand_urls:
+            return
         dcfg = dict(dst_nd.config or {})
         dparams = dict(dcfg.get("params") or {})
-        pkey = "first_frame_url" if slot == "first_frame" else "last_frame_url"
-        if dparams.get(pkey) == src_url:
+        pkey = "first_frame_url" if removed_slot == "first_frame" else "last_frame_url"
+        cur_val = str(dparams.get(pkey) or "").strip()
+        if not cur_val or cur_val not in cand_urls:
             return
-        dparams[pkey] = src_url
+        dst_before = _node_snapshot(dst_nd)
+        dparams.pop(pkey, None)
         dcfg["params"] = dparams
         dst_nd.config = dcfg
         flag_modified(dst_nd, "config")
         upserted_nodes[dst_nd.id] = dst_nd
+        _touch(dst_nd.id)
         new_changeset_entries.append(
             {
                 "kind": "update_node",
@@ -1634,6 +2629,17 @@ async def execute_canvas_ops_batch(
                 "before": dst_before,
             }
         )
+
+    batch_create_counts: dict[str, int] = defaultdict(int)
+    for pre_op in executable_ops:
+        if not isinstance(pre_op, dict):
+            continue
+        pre_name = str(pre_op.get("op") or pre_op.get("type") or "").strip().lower()
+        if pre_name == "create_node" and pre_op.get("attachment_index") is None:
+            pre_mod = str(pre_op.get("node_type") or pre_op.get("modality") or "text").strip().lower()
+            if pre_mod in VALID_MODALITIES:
+                batch_create_counts[pre_mod] += 1
+    batch_create_has_video = batch_create_counts.get("video", 0) > 0
 
     try:
         for idx, raw_op in enumerate(executable_ops):
@@ -1680,7 +2686,25 @@ async def execute_canvas_ops_batch(
                 text_str = str(raw_op.get("text") or raw_op.get("content") or "").strip()
                 raw_params = raw_op.get("params")
                 params_dict = dict(raw_params) if isinstance(raw_params, dict) else {}
-                model_str = str(raw_op.get("model") or "").strip() or None
+                raw_model_in = raw_op.get("model")
+                model_str, model_err = normalize_node_model_spec(modality, raw_model_in)
+                if model_err is not None:
+                    results_lines.append(f"#{idx + 1} create_node 失败: {model_err}")
+                    continue
+                is_auto_model = False
+                if model_str is None and modality in ("image", "video") and raw_op.get("attachment_index") is None:
+                    model_str = resolve_smart_default_node_model(
+                        modality,
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        title=title,
+                        prompt=prompt_str,
+                        params=params_dict,
+                        batch_modality_count=max(1, batch_create_counts.get(modality, 1)),
+                        batch_has_video=batch_create_has_video,
+                        has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
+                    )
+                    is_auto_model = True
                 card_color = raw_op.get("card_color") or raw_op.get("color")
                 raw_pin = (
                     raw_op.get("pin_colors")
@@ -1711,6 +2735,8 @@ async def execute_canvas_ops_batch(
                     "agent_color": badge["color"],
                     "agent_role": badge["role_label"],
                 }
+                if is_auto_model:
+                    cfg["model_source"] = "auto"
                 if raw_pin is not None:
                     norm_pins, _ = normalize_pin_colors(raw_pin)
                     if norm_pins:
@@ -1755,21 +2781,24 @@ async def execute_canvas_ops_batch(
                     ast_canvas = (
                         await db.get(Canvas, ast.canvas_id)
                         if (ast is not None and ast.canvas_id and ast.canvas_id != canvas.id)
-                        else None
+                        else (canvas if (ast is not None and ast.canvas_id == canvas.id) else None)
                     )
                     authorized_cids: set[str] = set()
                     if (
                         ast_canvas is not None
+                        and ast_canvas.id != canvas.id
                         and deps.requester_user_id
                         and await has_canvas_access(db, ast_canvas, deps.requester_user_id)
                     ):
                         authorized_cids.add(ast_canvas.id)
+                    acc_tids_c = await _get_stage_c_accessible_tids()
                     if ast is None or not _is_asset_authorized(
                         ast,
                         canvas=canvas,
                         requester_user_id=deps.requester_user_id,
                         asset_canvas=ast_canvas,
                         authorized_canvas_ids=authorized_cids,
+                        accessible_team_ids=acc_tids_c,
                     ):
                         results_lines.append(
                             f"#{idx + 1} create_node 失败: 素材不存在或无权访问 ({asset_id})"
@@ -1846,8 +2875,11 @@ async def execute_canvas_ops_batch(
                 new_changeset_entries.append(
                     {"kind": "create_node", "node_id": new_node.id, "title": new_node.title}
                 )
+                model_note = (
+                    f" [模型:{format_node_model_label(model_str)}]" if model_str else ""
+                )
                 results_lines.append(
-                    f"#{idx + 1} 已创建 {modality} 节点 {alias}「{title}」@({int(px)},{int(py)})"
+                    f"#{idx + 1} 已创建 {modality} 节点 {alias}「{title}」@({int(px)},{int(py)}){model_note}"
                 )
                 summary_tags.append(f"新建{title[:10]}")
 
@@ -1866,10 +2898,49 @@ async def execute_canvas_ops_batch(
                     target.title = str(raw_op["title"]).strip()[:200] or target.title
 
                 cfg = dict(target.config or {})
+                model_switch_note = ""
+                if "model" in raw_op:
+                    raw_upd_m = raw_op.get("model")
+                    if raw_upd_m is None or str(raw_upd_m).strip().lower() in ("", "none", "null", "default", "auto"):
+                        upd_prompt_s = str(
+                            raw_op.get("prompt")
+                            if raw_op.get("prompt") is not None
+                            else cfg.get("prompt") or ""
+                        )
+                        upd_params_d = (
+                            dict(raw_op["params"])
+                            if isinstance(raw_op.get("params"), dict)
+                            else dict(cfg.get("params") or {})
+                        )
+                        def_m = (
+                            resolve_smart_default_node_model(
+                                target.node_type,
+                                media_tier=getattr(deps, "media_tier", "auto"),
+                                user_text=deps.latest_user_text or deps.goal,
+                                title=target.title or "",
+                                prompt=upd_prompt_s,
+                                params=upd_params_d,
+                                has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
+                            )
+                            if target.node_type in ("image", "video")
+                            else get_default_node_model_spec(target.node_type)
+                        )
+                        cfg["model"] = def_m
+                        cfg["model_source"] = "auto"
+                        model_switch_note = f", 模型→{format_node_model_label(def_m)}"
+                    else:
+                        norm_upd_m, upd_m_err = normalize_node_model_spec(
+                            target.node_type, raw_upd_m
+                        )
+                        if upd_m_err is not None:
+                            results_lines.append(f"#{idx + 1} update_node 失败: {upd_m_err}")
+                            continue
+                        cfg["model"] = norm_upd_m
+                        cfg.pop("model_source", None)
+                        if norm_upd_m:
+                            model_switch_note = f", 模型→{format_node_model_label(norm_upd_m)}"
                 if raw_op.get("prompt") is not None:
                     cfg["prompt"] = str(raw_op["prompt"])
-                if raw_op.get("model") is not None:
-                    cfg["model"] = str(raw_op["model"]) or None
                 if isinstance(raw_op.get("params"), dict):
                     cfg["params"] = {**dict(cfg.get("params") or {}), **dict(raw_op["params"])}
                 if "card_color" in raw_op or "color" in raw_op:
@@ -1930,7 +3001,7 @@ async def execute_canvas_ops_batch(
                 )
                 al_t = deps.aliases.alias_of(target.id)
                 results_lines.append(
-                    f"#{idx + 1} 已更新节点 {al_t}「{target.title}」(v{target.version})"
+                    f"#{idx + 1} 已更新节点 {al_t}「{target.title}」(v{target.version}{model_switch_note})"
                 )
                 summary_tags.append("更新节点")
 
@@ -2023,9 +3094,18 @@ async def execute_canvas_ops_batch(
                     before = _node_snapshot(nd)
                     mw, mh = get_node_dimensions(nd)
                     if placement:
+                        eff_anchor = anchor_nd if t_idx == 0 else valid_targets[t_idx - 1]
+                        if (
+                            placement == "outside_group"
+                            and eff_anchor is None
+                            and not is_group_node(nd)
+                        ):
+                            eff_anchor = _find_containing_group(
+                                nd.id, all_nodes, removed_node_ids
+                            )
                         nx, ny = _compute_semantic_position(
                             placement=placement,
-                            anchor_node=anchor_nd if t_idx == 0 else valid_targets[t_idx - 1],
+                            anchor_node=eff_anchor,
                             nodes=[
                                 n
                                 for n in all_nodes
@@ -2068,6 +3148,19 @@ async def execute_canvas_ops_batch(
                                             "before": mbefore,
                                         }
                                     )
+                    elif placement == "outside_group":
+                        for g_cand in all_nodes:
+                            if g_cand.id in removed_node_ids or not is_group_node(g_cand):
+                                continue
+                            gcfg_mv = dict(g_cand.config or {})
+                            mids_mv = list(gcfg_mv.get("member_node_ids") or [])
+                            if nd.id in mids_mv:
+                                _record_group_before_once(g_cand)
+                                gcfg_mv["member_node_ids"] = [m for m in mids_mv if m != nd.id]
+                                g_cand.config = gcfg_mv
+                                flag_modified(g_cand, "config")
+                                upserted_nodes[g_cand.id] = g_cand
+                                affected_groups.add(g_cand.id)
                     else:
                         grp = _find_containing_group(nd.id, all_nodes, removed_node_ids)
                         if grp is not None:
@@ -2220,6 +3313,7 @@ async def execute_canvas_ops_batch(
                 if dup_edge is not None:
                     if has_slot_key:
                         before_meta = copy.deepcopy(dict(dup_edge.edge_meta or {}))
+                        prev_slot_dup, _ = normalize_edge_slot(before_meta.get("slot"))
                         updated_meta = dict(before_meta)
                         if slot_val:
                             updated_meta["slot"] = slot_val
@@ -2237,7 +3331,8 @@ async def execute_canvas_ops_batch(
                                 "before_edge_meta": before_meta,
                             }
                         )
-                        _sync_slot_frame_url_if_ready(src, dst, slot_val)
+                        if prev_slot_dup in ("first_frame", "last_frame") and slot_val != prev_slot_dup:
+                            await _clear_stale_slot_frame_url_if_matching(src, dst, prev_slot_dup)
                         slot_note = f"（槽位已更新为 {slot_val}）" if slot_val else "（已清除槽位）"
                         src_al = deps.aliases.alias_of(src.id)
                         dst_al = deps.aliases.alias_of(dst.id)
@@ -2265,7 +3360,6 @@ async def execute_canvas_ops_batch(
                 _touch(src.id)
                 _touch(dst.id)
                 new_changeset_entries.append({"kind": "create_edge", "edge_id": edge.id})
-                _sync_slot_frame_url_if_ready(src, dst, slot_val)
                 slot_suffix = f" [slot={slot_val}]" if slot_val else ""
                 results_lines.append(
                     f"#{idx + 1} 已连接 {deps.aliases.alias_of(src.id)} -> {deps.aliases.alias_of(dst.id)}{slot_suffix}"
@@ -2292,12 +3386,24 @@ async def execute_canvas_ops_batch(
                 if target_edge is None or target_edge.id in removed_edge_ids:
                     results_lines.append(f"#{idx + 1} disconnect 失败: 未找到对应连线")
                     continue
+                prev_slot_disc, _ = normalize_edge_slot((target_edge.edge_meta or {}).get("slot"))
+                src_disc = by_id.get(target_edge.source_node_id)
+                dst_disc = by_id.get(target_edge.target_node_id)
                 new_changeset_entries.append(
                     {"kind": "delete_edge", "before": _edge_snapshot(target_edge)}
                 )
                 removed_edge_ids.add(target_edge.id)
                 upserted_edges.pop(target_edge.id, None)
                 await db.delete(target_edge)
+                if (
+                    prev_slot_disc in ("first_frame", "last_frame")
+                    and src_disc is not None
+                    and dst_disc is not None
+                    and dst_disc.id not in removed_node_ids
+                ):
+                    await _clear_stale_slot_frame_url_if_matching(
+                        src_disc, dst_disc, prev_slot_disc
+                    )
                 results_lines.append(f"#{idx + 1} 已断开连线")
                 summary_tags.append("断线")
 
@@ -2529,12 +3635,32 @@ async def execute_canvas_ops_batch(
                         origin_x = grp.position_x + GROUP_PAD_X
                         origin_y = grp.position_y + GROUP_PAD_TOP
                 elif raw_targets:
+                    target_grps_lt: list[CanvasNode] = []
                     for tok in raw_targets:
                         nd = _resolve_node(tok)
-                        if nd and not is_group_node(nd) and nd.id not in seen_lt:
+                        if nd is None:
+                            continue
+                        if is_group_node(nd):
+                            if nd not in target_grps_lt:
+                                target_grps_lt.append(nd)
+                            for mid in list(dict(nd.config or {}).get("member_node_ids") or []):
+                                mnd = by_id.get(str(mid))
+                                if (
+                                    mnd is not None
+                                    and mnd.id not in removed_node_ids
+                                    and not is_group_node(mnd)
+                                    and mnd.id not in seen_lt
+                                ):
+                                    seen_lt.add(mnd.id)
+                                    target_nodes.append(mnd)
+                        elif nd.id not in seen_lt:
                             seen_lt.add(nd.id)
                             target_nodes.append(nd)
-                    if target_nodes:
+                    if len(target_grps_lt) == 1 and len(raw_targets) == 1:
+                        grp = target_grps_lt[0]
+                        origin_x = grp.position_x + GROUP_PAD_X
+                        origin_y = grp.position_y + GROUP_PAD_TOP
+                    elif target_nodes:
                         origin_x = min(n.position_x for n in target_nodes)
                         origin_y = min(n.position_y for n in target_nodes)
                 else:
@@ -2575,7 +3701,7 @@ async def execute_canvas_ops_batch(
                     and n.id not in m_set
                     and n.id not in affected_group_ids
                 ]
-                layout_grp_id = grp.id if (grp_tok and grp and is_group_node(grp)) else None
+                layout_grp_id = grp.id if (grp and is_group_node(grp)) else None
 
                 # Default to `"scenes"` macro layout when whole-canvas `auto_layout` runs with existing groups!
                 use_scenes_macro = mode == "scenes" or (
@@ -2605,7 +3731,7 @@ async def execute_canvas_ops_batch(
 
                 for g in existing_canvas_groups:
                     _record_group_before_once(g)
-                    _recompute_group_bounds(
+                    pushed_lt = _recompute_group_bounds(
                         g,
                         by_id,
                         push_apart=not use_scenes_macro,
@@ -2613,6 +3739,8 @@ async def execute_canvas_ops_batch(
                         on_before_push=_record_pushed_entity_before_once,
                     )
                     upserted_nodes[g.id] = g
+                    for pnd in pushed_lt:
+                        upserted_nodes[pnd.id] = pnd
 
                 new_changeset_entries.append(
                     {"kind": "layout", "before_positions": before_positions}
@@ -2644,23 +3772,21 @@ async def execute_canvas_ops_batch(
                     continue
                 before = _node_snapshot(target)
                 old_url = out.get("url")
-                for k in (
-                    "url",
-                    "thumbnail_url",
-                    "text",
-                    "mime_type",
-                    "model_id",
-                    "ratio",
-                    "resolution",
-                    "duration",
-                ):
+                for k in VERSIONED_MEDIA_OUTPUT_KEYS:
                     if k in chosen:
                         out[k] = chosen[k]
+                    else:
+                        out.pop(k, None)
                 out["active_version"] = ver_num
                 out["error"] = None
                 if out.get("url") != old_url:
                     out.pop("media_caption", None)
                     out.pop("media_caption_url", None)
+                if str(chosen.get("prompt") or "").strip():
+                    cfg_sv = dict(target.config or {})
+                    cfg_sv["prompt"] = str(chosen["prompt"])
+                    target.config = cfg_sv
+                    flag_modified(target, "config")
                 target.output = out
                 target.version = ver_num
                 target.status = "done"
@@ -2886,8 +4012,13 @@ async def execute_canvas_ops_batch(
                 results_lines.append(f"#{idx + 1} 已添加画布批注 ({cid})")
                 summary_tags.append("添加批注")
 
-            elif op_name == "resolve_comment":
+            elif op_name in ("resolve_comment", "reopen_comment"):
                 cid = str(raw_op.get("comment_id") or "").strip()
+                want_resolved = (
+                    False
+                    if op_name == "reopen_comment"
+                    else bool(raw_op.get("resolved", True))
+                )
                 c_settings = dict(canvas.settings or {})
                 comments = [
                     dict(c) for c in list(c_settings.get("comments") or []) if isinstance(c, dict)
@@ -2897,11 +4028,11 @@ async def execute_canvas_ops_batch(
                 for c in comments:
                     if c.get("id") == cid:
                         before_res = bool(c.get("resolved", False))
-                        c["resolved"] = True
+                        c["resolved"] = want_resolved
                         found = True
                         break
                 if not found:
-                    results_lines.append(f"#{idx + 1} resolve_comment 失败: 未找到批注 {cid}")
+                    results_lines.append(f"#{idx + 1} {op_name} 失败: 未找到批注 {cid}")
                     continue
                 c_settings["comments"] = comments
                 canvas.settings = c_settings
@@ -2911,12 +4042,16 @@ async def execute_canvas_ops_batch(
                     {
                         "kind": "comment",
                         "comment_id": cid,
-                        "action": "resolve",
+                        "action": "resolve" if want_resolved else "reopen",
                         "before_resolved": before_res,
                     }
                 )
-                results_lines.append(f"#{idx + 1} 已标记批注 {cid} 为已解决")
-                summary_tags.append("解决批注")
+                if want_resolved:
+                    results_lines.append(f"#{idx + 1} 已标记批注 {cid} 为已解决")
+                    summary_tags.append("解决批注")
+                else:
+                    results_lines.append(f"#{idx + 1} 已重新打开批注 {cid}")
+                    summary_tags.append("重开批注")
 
             elif op_name == "reply_comment":
                 cid = str(raw_op.get("comment_id") or "").strip()
@@ -2984,6 +4119,7 @@ async def execute_canvas_ops_batch(
                 if target is None or is_group_node(target):
                     results_lines.append(f"#{idx + 1} save_to_assets 失败: 未找到目标节点")
                     continue
+                cfg_sta = dict(target.config or {})
                 out = dict(target.output or {})
                 url = str(out.get("url") or "").strip()
                 txt_body = str(out.get("text") or "").strip()
@@ -3030,6 +4166,7 @@ async def execute_canvas_ops_batch(
                     file_size=file_sz,
                     meta={
                         "title": str(raw_op.get("title") or target.title or target.node_type),
+                        "prompt": str(cfg_sta.get("prompt") or out.get("prompt") or "")[:1000],
                         "user_id": deps.requester_user_id,
                         "space_type": canvas.space_type,
                         "team_id": canvas.team_id,
@@ -3047,6 +4184,7 @@ async def execute_canvas_ops_batch(
                 from app.agents.character_cards import (
                     match_character_cards_in_prompt,
                     merge_character_cards,
+                    resolve_character_card_live_urls,
                 )
                 from app.models.folder import CanvasFolder
 
@@ -3066,11 +4204,9 @@ async def execute_canvas_ops_batch(
                 else:
                     eff_space_type = "personal"
 
-                raw_targets = _as_str_list(
-                    raw_op.get("targets")
-                    if "targets" in raw_op
-                    else (raw_op.get("target") or raw_op.get("group"))
-                )
+                raw_targets = _as_str_list(raw_op.get("targets"))
+                if not raw_targets:
+                    raw_targets = _as_str_list(raw_op.get("target") or raw_op.get("group"))
                 if not raw_targets and deps.selected_node_ids:
                     raw_targets = list(deps.selected_node_ids)
 
@@ -3206,7 +4342,16 @@ async def execute_canvas_ops_batch(
                         if str(card.get("id") or "") in matched_ids or (
                             cname and f"@{cname}" in full_prompt_blob
                         ):
-                            bundled_cards.append(copy.deepcopy(card))
+                            card_copy = copy.deepcopy(card)
+                            live_urls = await resolve_character_card_live_urls(
+                                db, canvas.id, card_copy
+                            )
+                            if live_urls:
+                                card_copy["reference_image_urls"] = live_urls
+                                if not card_copy.get("avatar_url"):
+                                    card_copy["avatar_url"] = live_urls[0]
+                            card_copy["source_node_ids"] = []
+                            bundled_cards.append(card_copy)
 
                 graph_data: dict[str, Any] = {
                     "nodes": tpl_nodes_data,
@@ -3248,11 +4393,11 @@ async def execute_canvas_ops_batch(
                     MAX_CHARACTER_CARDS,
                     sanitize_character_cards,
                 )
-                from app.api.v1.teams import get_user_accessible_team_ids
+                from app.agents.context import score_search_relevance
 
                 tpl_id = str(raw_op.get("template_id") or "").strip()
                 tpl_query = str(raw_op.get("query") or "").strip()
-                accessible_tids = await get_user_accessible_team_ids(db, deps.requester_user_id)
+                accessible_tids = await _get_stage_c_accessible_tids()
                 tpl: WorkflowTemplate | None = None
                 if tpl_id:
                     cand = await db.get(WorkflowTemplate, tpl_id)
@@ -3264,21 +4409,90 @@ async def execute_canvas_ops_batch(
                     ):
                         tpl = cand
                 if tpl is None and tpl_query:
-                    candidates = list((await db.scalars(select(WorkflowTemplate))).all())
-                    tpl = next(
-                        (
-                            t
-                            for t in candidates
-                            if _is_template_authorized(
-                                t,
-                                canvas=canvas,
-                                requester_user_id=deps.requester_user_id,
-                                accessible_team_ids=accessible_tids,
+                    req_uid_tpl = str(deps.requester_user_id or "").strip()
+                    tpl_clauses: list[Any] = [WorkflowTemplate.space_type == "public"]
+                    if req_uid_tpl:
+                        tpl_clauses.append(WorkflowTemplate.user_id == req_uid_tpl)
+                    elif canvas.user_id:
+                        tpl_clauses.append(WorkflowTemplate.user_id == canvas.user_id)
+                    eff_tids_tpl = set(accessible_tids or ())
+                    if canvas.space_type == "team" and canvas.team_id:
+                        eff_tids_tpl.add(str(canvas.team_id))
+                    if eff_tids_tpl:
+                        tid_strs = [str(tid) for tid in eff_tids_tpl if tid]
+                        if is_pg:
+                            tpl_clauses.append(
+                                and_(
+                                    WorkflowTemplate.space_type == "team",
+                                    or_(
+                                        WorkflowTemplate.graph_data.op("->>")("team_id").is_(None),
+                                        WorkflowTemplate.graph_data.op("->>")("team_id").in_(
+                                            tid_strs
+                                        ),
+                                    ),
+                                )
                             )
-                            and tpl_query.lower() in f"{t.name} {t.description}".lower()
-                        ),
-                        None,
+                        else:
+                            sq_team_sub = [
+                                ~cast(WorkflowTemplate.graph_data, String).contains('"team_id"'),
+                                *[
+                                    cast(WorkflowTemplate.graph_data, String).contains(t_s)
+                                    for t_s in tid_strs
+                                ],
+                            ]
+                            tpl_clauses.append(
+                                and_(WorkflowTemplate.space_type == "team", or_(*sq_team_sub))
+                            )
+                    elif canvas.space_type == "team" and not canvas.team_id and canvas.user_id:
+                        tpl_clauses.append(
+                            and_(
+                                WorkflowTemplate.space_type == "team",
+                                WorkflowTemplate.user_id == canvas.user_id,
+                            )
+                        )
+                    candidates = list(
+                        (
+                            await db.scalars(
+                                select(WorkflowTemplate)
+                                .where(or_(*tpl_clauses))
+                                .order_by(WorkflowTemplate.created_at.desc())
+                                .limit(100)
+                            )
+                        ).all()
                     )
+                    best_tpl_score = 0
+                    for cand_t in candidates:
+                        if not _is_template_authorized(
+                            cand_t,
+                            canvas=canvas,
+                            requester_user_id=deps.requester_user_id,
+                            accessible_team_ids=accessible_tids,
+                        ):
+                            continue
+                        cand_gdata = (
+                            dict(cand_t.graph_data or {})
+                            if isinstance(cand_t.graph_data, dict)
+                            else {}
+                        )
+                        tpl_node_prompts = " ".join(
+                            f"{nd_i.get('title', '')} {nd_i.get('prompt', '')} "
+                            + (
+                                str((nd_i.get("config") or {}).get("prompt", ""))
+                                if isinstance(nd_i.get("config"), dict)
+                                else ""
+                            )
+                            for nd_i in list(cand_gdata.get("nodes") or [])
+                            if isinstance(nd_i, dict)
+                        )
+                        tpl_blob = (
+                            f"{cand_t.name or ''} {cand_t.description or ''} {tpl_node_prompts}"
+                        )
+                        rel_sc = score_search_relevance(
+                            tpl_query, tpl_blob, title_text=cand_t.name or ""
+                        )
+                        if rel_sc > best_tpl_score:
+                            best_tpl_score = rel_sc
+                            tpl = cand_t
                 if tpl is None:
                     results_lines.append(
                         f"#{idx + 1} apply_template 失败: 未找到匹配的可用工作流模板"
@@ -3422,6 +4636,24 @@ async def execute_canvas_ops_batch(
                             nd_cfg["model"] = str(model_val) or None
 
                     nd_out: dict[str, Any] = dict(tn.get("output") or {}) if not is_grp else {}
+                    if not is_grp and mod != "text":
+                        for stale_out_k in (
+                            "url",
+                            "thumbnail_url",
+                            "object_key",
+                            "asset_id",
+                            "first_frame_url",
+                            "last_frame_url",
+                            "spawned_subtitle_node_id",
+                            "versions",
+                            "active_version",
+                            "media_caption",
+                            "media_caption_url",
+                        ):
+                            nd_out.pop(stale_out_k, None)
+                    elif not is_grp and mod == "text":
+                        for stale_out_k in ("object_key", "asset_id", "spawned_subtitle_node_id"):
+                            nd_out.pop(stale_out_k, None)
                     top_url = str(tn.get("url") or "").strip()
                     top_text = str(tn.get("text") or "").strip()
                     if not is_grp:
@@ -3623,7 +4855,6 @@ async def execute_canvas_ops_batch(
                         edge_by_id[ed.id] = ed
                         upserted_edges[ed.id] = ed
                         new_changeset_entries.append({"kind": "create_edge", "edge_id": ed.id})
-                        _sync_slot_frame_url_if_ready(s_nd, d_nd, norm_te_slot)
 
                 # Merge bundled `@Character` cards if missing on current canvas (`#21`)
                 raw_bundled_cards = list(gdata.get("character_cards") or [])
@@ -4068,6 +5299,7 @@ async def execute_canvas_ops_batch(
                             "error": None,
                         }
                     )
+                    out.pop("last_frame_url", None)
                     out.pop("media_caption", None)
                     out.pop("media_caption_url", None)
                     target.output = out
@@ -4646,9 +5878,13 @@ async def execute_canvas_ops_batch(
                 tiles = list(s_res["tiles"])
                 ref_ip = str(raw_op.get("ref") or "").strip() or None
                 refs_ip = _as_str_list(raw_op.get("refs"))
+                group_ref_ip = str(raw_op.get("group_ref") or "").strip() or None
                 save_new_ip = bool(s_res["save_as_new"])
 
                 if im_mode == "split_grid":
+                    tile_refs_c, eff_group_ref_c = _resolve_split_grid_refs(
+                        ref_ip, refs_ip, group_ref_ip
+                    )
                     rows_g, cols_g = parse_grid_spec(str(s_res["grid"]))
                     t0_ratio = _infer_ratio_bucket(tiles[0]["width"], tiles[0]["height"])
                     tile_cw, tile_ch = _estimate_node_dimensions("image", {"ratio": t0_ratio})
@@ -4764,7 +6000,7 @@ async def execute_canvas_ops_batch(
                         await db.flush()
                         all_nodes.append(t_nd)
                         by_id[t_nd.id] = t_nd
-                        t_ref = refs_ip[t_i] if t_i < len(refs_ip) else None
+                        t_ref = tile_refs_c[t_i] if t_i < len(tile_refs_c) else None
                         al_t = deps.aliases.register_node(t_nd, ref=t_ref)
                         if t_ref:
                             deps.aliases.bind_ref(t_ref, t_nd.id)
@@ -4803,9 +6039,9 @@ async def execute_canvas_ops_batch(
                     await db.flush()
                     all_nodes.append(sg_grp)
                     by_id[sg_grp.id] = sg_grp
-                    al_sg_grp = deps.aliases.register_node(sg_grp, ref=ref_ip)
-                    if ref_ip:
-                        deps.aliases.bind_ref(ref_ip, sg_grp.id)
+                    al_sg_grp = deps.aliases.register_node(sg_grp, ref=eff_group_ref_c)
+                    if eff_group_ref_c:
+                        deps.aliases.bind_ref(eff_group_ref_c, sg_grp.id)
                     pushed_sg = _recompute_group_bounds(
                         sg_grp,
                         by_id,
@@ -5055,11 +6291,39 @@ async def execute_canvas_ops_batch(
                     str(raw_op.get("title") or "分镜粗剪成片").strip()[:200] or "分镜粗剪成片"
                 )
 
-                valid_clip_nodes = [
-                    by_id[cid]
-                    for cid in list(s_res.get("clip_ids") or [])
-                    if cid in by_id and cid not in removed_node_ids
-                ]
+                valid_clip_nodes: list[CanvasNode] = []
+                seen_valid_clip_ids: set[str] = set()
+                raw_clip_tokens = list(
+                    s_res.get("clip_tokens")
+                    if s_res.get("clip_tokens") is not None
+                    else (s_res.get("clip_ids") or [])
+                )
+                for ctok in raw_clip_tokens:
+                    ctok_s = str(ctok or "").strip()
+                    if not ctok_s:
+                        continue
+                    cnd = (
+                        by_id.get(ctok_s)
+                        if (ctok_s in by_id and ctok_s not in removed_node_ids)
+                        else _resolve_node(ctok_s)
+                    )
+                    if (
+                        cnd is not None
+                        and cnd.id not in removed_node_ids
+                        and cnd.id not in seen_valid_clip_ids
+                        and not is_group_node(cnd)
+                        and cnd.node_type == "video"
+                        and str((cnd.output or {}).get("url") or "").strip()
+                    ):
+                        seen_valid_clip_ids.add(cnd.id)
+                        valid_clip_nodes.append(cnd)
+
+                if len(valid_clip_nodes) < max(1, int(s_res.get("clip_count") or 1)):
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(
+                        f"#{idx + 1} export_rough_cut 失败: 部分源视频分镜节点不存在或无权访问"
+                    )
+                    continue
                 card_w, card_h = _estimate_node_dimensions("video", {"ratio": rc_ratio})
                 if valid_clip_nodes:
                     desired_x = (
@@ -5186,9 +6450,20 @@ async def execute_canvas_ops_batch(
 
                 src_edge_ids = [v.id for v in valid_clip_nodes]
                 for extra_key in ("aud_node_id", "bgm_node_id", "sub_node_id"):
-                    ex_id = s_res.get(extra_key)
-                    if ex_id and ex_id in by_id and ex_id not in removed_node_ids and ex_id not in src_edge_ids:
-                        src_edge_ids.append(ex_id)
+                    ex_tok = str(s_res.get(extra_key) or "").strip()
+                    if not ex_tok:
+                        continue
+                    ex_nd = (
+                        by_id.get(ex_tok)
+                        if (ex_tok in by_id and ex_tok not in removed_node_ids)
+                        else _resolve_node(ex_tok)
+                    )
+                    if (
+                        ex_nd is not None
+                        and ex_nd.id not in removed_node_ids
+                        and ex_nd.id not in src_edge_ids
+                    ):
+                        src_edge_ids.append(ex_nd.id)
                 for src_id in src_edge_ids:
                     _create_edge_internal(src_id, cut_node.id)
 

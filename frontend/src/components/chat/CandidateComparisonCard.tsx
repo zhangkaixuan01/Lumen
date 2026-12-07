@@ -84,16 +84,22 @@ export function CandidateComparisonCard({
     if (clickedNodeId) return clickedNodeId;
     const reply = (nextMessageContent ?? '').trim();
     if (!reply) return null;
+    const hasExplicitBracketTitle = /\[[^\]]+\]/.test(reply);
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const nd = candidates[idx];
-      const letter = String.fromCharCode(65 + idx);
       const title = (nd.data.title || '').trim();
       if (title && reply.includes(`[${title}]`)) {
         return nd.id;
       }
-      const letterRe = new RegExp(`方案\\s*${letter}(?![A-Za-z])`, 'i');
-      if (letterRe.test(reply)) {
-        return nd.id;
+    }
+    if (!hasExplicitBracketTitle) {
+      for (let idx = 0; idx < candidates.length; idx += 1) {
+        const nd = candidates[idx];
+        const letter = String.fromCharCode(65 + idx);
+        const letterRe = new RegExp(`方案\\s*${letter}(?![A-Za-z])`, 'i');
+        if (letterRe.test(reply)) {
+          return nd.id;
+        }
       }
     }
     return null;

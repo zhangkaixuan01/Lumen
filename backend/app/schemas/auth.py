@@ -72,6 +72,7 @@ class LoginRequest(BaseModel):
 class UserPreferencesUpdate(BaseModel):
     custom_instructions: str | None = Field(default=None, max_length=8000)
     generation_mode: str | None = Field(default=None, max_length=32)
+    media_tier: str | None = Field(default=None, max_length=32)
     learn_from_generations: bool | None = None
     ai_watermark: bool | None = None
     preferred_models: dict[str, str] | None = None

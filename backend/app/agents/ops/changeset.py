@@ -11,6 +11,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
 from app.agents.ops.serializers import (
+    VERSIONED_MEDIA_OUTPUT_KEYS,
     _edge_snapshot,
     _node_snapshot,
     _parse_iso_utc_ts,
@@ -507,19 +508,17 @@ async def revert_run_changeset(
                     None,
                 )
                 if chosen is not None:
-                    for k in (
-                        "url",
-                        "thumbnail_url",
-                        "text",
-                        "mime_type",
-                        "model_id",
-                        "ratio",
-                        "resolution",
-                    ):
+                    old_url = out.get("url")
+                    for k in VERSIONED_MEDIA_OUTPUT_KEYS:
                         if k in chosen:
                             out[k] = chosen[k]
+                        else:
+                            out.pop(k, None)
                     out["active_version"] = int(prev_ver)
                     out["error"] = None
+                    if out.get("url") != old_url:
+                        out.pop("media_caption", None)
+                        out.pop("media_caption_url", None)
                     nd.output = out
                     nd.version = int(prev_ver)
                     nd.status = "done"
@@ -529,9 +528,8 @@ async def revert_run_changeset(
             elif entry.get("before_status") == "idle":
                 nd.status = "idle"
                 out["active_version"] = 0
-                out.pop("url", None)
-                out.pop("thumbnail_url", None)
-                out.pop("text", None)
+                for k in VERSIONED_MEDIA_OUTPUT_KEYS:
+                    out.pop(k, None)
                 out.pop("media_caption", None)
                 out.pop("media_caption_url", None)
                 nd.output = out
@@ -695,10 +693,11 @@ async def revert_run_changeset(
             ]
             if action == "add":
                 comments = [c for c in comments if c.get("id") != cid]
-            elif action == "resolve":
+            elif action in ("resolve", "reopen"):
+                default_before = True if action == "reopen" else False
                 for c in comments:
                     if c.get("id") == cid:
-                        c["resolved"] = bool(entry.get("before_resolved", False))
+                        c["resolved"] = bool(entry.get("before_resolved", default_before))
             elif action == "reply":
                 reply_id = str(entry.get("reply_id") or "")
                 for c in comments:
