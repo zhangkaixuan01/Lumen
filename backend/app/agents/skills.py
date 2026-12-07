@@ -68,6 +68,11 @@ SKILL_CARDS: dict[str, str] = {
         "  - 在 `first_last` 模式下，`@角色名` 仅自动注入纯文本外貌特征（请先把角色画进首帧/尾帧关键帧图里）；\n"
         '  - 若需「多张角色参考图锁脸 + `audio_drive` 配音对口型」同时生效，必须使用 `video_mode="reference"`！\n'
         "- 视频后期工坊 `canvas_ops`：\n"
+        '  - 分镜拉片拆解与复刻骨架：`{op:"video_breakdown", target, max_shots?:8, '
+        'sensitivity?:"auto"|"fine"|"coarse", adaptation_hint?, '
+        "include_replication_skeleton?:true, connect_original_frame_to_replica?:false, "
+        "group_title?, ref?}`"
+        "（AI 语义切镜 + FFmpeg 磁吸精准抽首帧 + 拆解每镜景别运镜提示词，并一键铺设待出片复刻骨架！）\n"
         '  - 精准抽帧：`{op:"extract_video_frame", target, which:"last"|"first"|"timestamp", '
         "timestamp_sec?, ref?, title?, placement?}`"
         '（用 `which:"last"` 抽取上一镜真实尾帧作为下一镜 `slot:"first_frame"` 首帧，实现无缝接戏！）\n'

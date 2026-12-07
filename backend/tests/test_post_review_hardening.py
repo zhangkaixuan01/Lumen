@@ -1013,3 +1013,405 @@ async def test_smart_media_tier_routing_and_approval_task_model_override(
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+def _make_multiscene_cut_mp4(ffmpeg_exe: str, out_path: Path) -> None:
+    """Synthesize a 4.0s 16:9 MP4: 0.0-0.3s pitch black -> 0.3-2.0s bright red -> 2.0-4.0s bright blue."""
+    subprocess.run(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:r=25:d=0.32",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xE11D48:s=640x360:r=25:d=1.68",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0284C7:s=640x360:r=25:d=2.00",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0,format=yuv420p[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(out_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_breakdown_hybrid_magnetic_snap_anti_black_frame_and_apply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Seed 2.1 semantic breakdown + FFmpeg `scdet` magnetic snap + anti-black-frame + apply endpoint."""
+    import io
+    import json
+
+    from PIL import Image, ImageStat
+
+    import app.api.v1.nodes as nodes_api_mod
+    import app.services.video_breakdown as vb_mod
+    from app.providers import ModelRegistry
+    from app.providers.base import TextGenerationResult
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    mp4_path = tmp_path / "multiscene.mp4"
+    _make_multiscene_cut_mp4(ffmpeg_exe, mp4_path)
+
+    settings_obj = Settings(
+        storage_local_root=str(tmp_path / "storage"),
+        storage_public_base_url="http://testserver/static/storage",
+        volcengine_ark_api_key="ark_test_key",
+        deepseek_api_key="ds_test_key",
+    )
+    storage = LocalStorageProvider(settings_obj)
+    stored_vid = await storage.put_bytes(
+        mp4_path.read_bytes(),
+        object_key="canvas/cvs_vb/uploads/ref.mp4",
+        content_type="video/mp4",
+    )
+
+    class _FakeSeedVLMProvider:
+        provider_name = "volcengine"
+
+        async def generate_text(self, req: Any) -> TextGenerationResult:
+            # Deliberately return drifted cut at 1.68s (actual FFmpeg physical hard cut is at 2.00s!)
+            payload = {
+                "summary": {
+                    "pacing": "前2秒暖红强钩子切冷蓝特写",
+                    "visual_style": "高对比霓虹赛博冷暖撞色",
+                    "audio_bgm": "紧凑电子鼓点卡点",
+                    "full_dialogue": "第一镜开场，第二镜反转。",
+                },
+                "shots": [
+                    {
+                        "index": 1,
+                        "title": "暖红开场钩子",
+                        "start_sec": 0.0,
+                        "end_sec": 1.68,
+                        "cut_type": "hard",
+                        "shot_scale": "近景",
+                        "camera_angle": "平视",
+                        "camera_movement": "缓慢推镜",
+                        "action_desc": "暖红色背景主角抬头凝视镜头",
+                        "audio_dialogue": "第一镜开场",
+                        "image_prompt": "@林晚 近景平视构图，高饱和暖红霓虹主光，电影级胶片颗粒",
+                        "video_prompt": "承接首帧，@林晚 抬头凝视镜头，机位缓慢平稳推进",
+                    },
+                    {
+                        "index": 2,
+                        "title": "冷蓝反打特写",
+                        "start_sec": 1.68,
+                        "end_sec": 4.0,
+                        "cut_type": "hard",
+                        "shot_scale": "特写",
+                        "camera_angle": "低机位仰拍",
+                        "camera_movement": "固定机位",
+                        "action_desc": "冷蓝色光影特写产品金属细节",
+                        "audio_dialogue": "第二镜反转",
+                        "image_prompt": "磨砂银无线耳机微距特写，冷蓝边缘轮廓光，暗调高级摄影",
+                        "video_prompt": "固定机位微距特写，冷蓝流光掠过金属耳机表面",
+                    },
+                ],
+            }
+            return TextGenerationResult(
+                text=json.dumps(payload, ensure_ascii=False),
+                model_id=req.model_id,
+                provider="volcengine",
+            )
+
+    fake_reg = ModelRegistry(settings_obj)
+    fake_vlm = _FakeSeedVLMProvider()
+    monkeypatch.setattr(fake_reg, "resolve_vlm", lambda model_spec=None: (fake_vlm, "seed-2-1"))
+    monkeypatch.setattr(nodes_api_mod, "get_storage_provider", lambda: storage)
+
+    async def _fake_resolve_reg(_db: Any, _uid: str) -> ModelRegistry:
+        return fake_reg
+
+    monkeypatch.setattr(vb_mod, "resolve_user_registry", _fake_resolve_reg)
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _override_db() -> Any:
+        async with maker() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        async with maker() as db:
+            user = User(
+                id="usr_vb",
+                email="vb@example.com",
+                username="vb_user",
+                nickname="VB User",
+                password_hash=hash_password("pass123456"),
+            )
+            canvas = Canvas(id="cvs_vb", user_id="usr_vb", title="拉片测试画布")
+            vid_node = CanvasNode(
+                id="nod_ref_vid",
+                canvas_id="cvs_vb",
+                node_type="video",
+                title="参考爆款短片",
+                status="done",
+                execution_mode="manual",
+                position_x=100.0,
+                position_y=120.0,
+                width=336.0,
+                height=189.0,
+                config={
+                    "prompt": "",
+                    "locked": True,  # Even a locked reference video must allow downstream breakdown!
+                    "params": {"ratio": "16:9", "is_uploaded": True},
+                },
+                output={
+                    "url": stored_vid.public_url,
+                    "object_key": stored_vid.object_key,
+                    "mime_type": "video/mp4",
+                    "duration": 4.0,
+                    "ratio": "16:9",
+                },
+                version=1,
+            )
+            db.add_all([user, canvas, vid_node])
+            await db.commit()
+
+        token = create_access_token("usr_vb")
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            res_an = await client.post(
+                "/api/v1/nodes/nod_ref_vid/video-breakdown",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "max_shots": 6,
+                    "sensitivity": "auto",
+                    "adaptation_hint": "主角替换为 @林晚，产品替换为无线耳机",
+                },
+            )
+            assert res_an.status_code == 200, res_an.text
+            body = res_an.json()
+            assert body["engine"] == "seed_2_1_hybrid"
+            assert body["aspect_ratio"] == "16:9"
+            assert len(body["shots"]) == 2
+
+            # 1) Verify Magnetic Snapping snapped VLM's 1.68s boundary to FFmpeg's ~2.00s hard cut!
+            shot1, shot2 = body["shots"][0], body["shots"][1]
+            assert 1.92 <= shot1["end_sec"] <= 2.08
+            assert shot2["start_sec"] == shot1["end_sec"]
+
+            # 2) Verify Anti-Black-Frame Luminance Guard skipped 0.0-0.32s black fade-in!
+            s1_bytes = (storage.root / shot1["first_frame_object_key"]).read_bytes()
+            with Image.open(io.BytesIO(s1_bytes)) as im1:
+                lum1 = float(ImageStat.Stat(im1.convert("L")).mean[0])
+            assert lum1 > 35.0, f"Expected non-black crimson keyframe, got mean luminance {lum1}"
+
+            # 2b) Verify `analyze` did NOT prematurely pollute `Asset` table before `apply`,
+            # and verify cross-tenant `object_key` & `javascript:` XSS URLs are rejected!
+            assert shot1["first_frame_asset_id"] is None
+            res_idor = await client.post(
+                "/api/v1/nodes/nod_ref_vid/video-breakdown/apply",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "shots": [
+                        {
+                            **shot1,
+                            "first_frame_object_key": "users/victim_uid/secret.jpg",
+                        }
+                    ],
+                },
+            )
+            assert res_idor.status_code == 403
+            res_xss = await client.post(
+                "/api/v1/nodes/nod_ref_vid/video-breakdown/apply",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "shots": [
+                        {
+                            **shot1,
+                            "first_frame_object_key": None,
+                            "first_frame_url": "javascript:alert(1)",
+                        }
+                    ],
+                },
+            )
+            assert res_xss.status_code == 400
+
+            # 2c) Verify short-video `_normalize_and_snap_model_shots` never exceeds `total_duration`!
+            short_norm = vb_mod._normalize_and_snap_model_shots(
+                [
+                    {"start_sec": 0.0, "end_sec": 0.3},
+                    {"start_sec": 0.3, "end_sec": 0.6},
+                    {"start_sec": 0.6, "end_sec": 0.8},
+                ],
+                total_duration=0.8,
+                physical_cuts=[],
+                max_shots=8,
+            )
+            assert len(short_norm) == 1
+            assert short_norm[0]["start_sec"] == 0.0 and short_norm[0]["end_sec"] == 0.8
+
+            # 3) Apply breakdown with Replication Skeleton onto canvas!
+            res_ap = await client.post(
+                "/api/v1/nodes/nod_ref_vid/video-breakdown/apply",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "include_summary_card": True,
+                    "include_replication_skeleton": True,
+                    "connect_original_frame_to_replica": False,
+                    "extract_shot_clips": False,
+                    "aspect_ratio": body["aspect_ratio"],
+                    "summary": body["summary"],
+                    "shots": body["shots"],
+                },
+            )
+            assert res_ap.status_code == 200, res_ap.text
+            ap_data = res_ap.json()
+            # 1 Group + 1 Summary + 2 * (OrigFrame + Script + ReplicaFrame + ReplicaVideo) = 10 nodes
+            assert len(ap_data["nodes"]) == 10
+            idle_videos = [
+                n
+                for n in ap_data["nodes"]
+                if not (n.get("config") or {}).get("is_group")
+                and n["node_type"] == "video"
+                and n["status"] == "idle"
+            ]
+            assert len(idle_videos) == 2
+            ff_edges = [
+                e for e in ap_data["edges"] if (e.get("edge_meta") or {}).get("slot") == "first_frame"
+            ]
+            assert len(ff_edges) == 2
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_agent_canvas_ops_video_breakdown_and_undo_revert(tmp_path: Path) -> None:
+    """Verify Zone-1 docstring ceiling <= 2350 and Agent `op='video_breakdown'` + 1-click Undo rollback."""
+    from sqlalchemy import select
+
+    from app.providers import ModelRegistry
+
+    doc_len = len(canvas_ops.__doc__ or "")
+    assert doc_len <= 2350, f"Zone-1 canvas_ops docstring exceeded 2350 ceiling: {doc_len}"
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    mp4_path = tmp_path / "agent_vb.mp4"
+    _make_multiscene_cut_mp4(ffmpeg_exe, mp4_path)
+
+    settings_avb = Settings(
+        storage_local_root=str(tmp_path / "storage_agent_vb"),
+        storage_public_base_url="http://testserver/static/storage",
+        volcengine_ark_api_key="",
+        deepseek_api_key="",
+    )
+    storage = LocalStorageProvider(settings_avb)
+    stored_vid = await storage.put_bytes(
+        mp4_path.read_bytes(),
+        object_key="canvas/cvs_avb/uploads/src.mp4",
+        content_type="video/mp4",
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        async with maker() as db:
+            canvas = Canvas(id="cvs_avb", user_id="usr_avb", title="Agent 拉片回滚画布")
+            src_node = CanvasNode(
+                id="nod_avb_src",
+                canvas_id="cvs_avb",
+                node_type="video",
+                title="参考样片",
+                status="done",
+                execution_mode="manual",
+                position_x=120.0,
+                position_y=140.0,
+                width=336.0,
+                height=189.0,
+                config={"prompt": "", "params": {"ratio": "16:9", "is_uploaded": True}},
+                output={
+                    "url": stored_vid.public_url,
+                    "object_key": stored_vid.object_key,
+                    "mime_type": "video/mp4",
+                    "duration": 4.0,
+                    "ratio": "16:9",
+                },
+                version=1,
+            )
+            run = AgentRun(
+                id="run_avb_1",
+                canvas_id="cvs_avb",
+                status="completed",
+                goal="拉片拆解参考样片",
+                state={},
+            )
+            db.add_all([canvas, src_node, run])
+            await db.commit()
+
+            deps = AgentDeps(
+                canvas_id="cvs_avb",
+                db=db,
+                models=ModelRegistry(settings_avb),
+                storage=storage,
+                run_id="run_avb_1",
+                requester_user_id="usr_avb",
+                aliases=AliasRegistry([src_node]),
+            )
+            out_txt = await canvas_ops(
+                _dummy_ctx(deps),
+                ops=[
+                    {
+                        "op": "video_breakdown",
+                        "target": "nod_avb_src",
+                        "max_shots": 4,
+                        "include_replication_skeleton": True,
+                        "ref": "vb_grp",
+                    }
+                ],
+            )
+            assert "已完成视频分镜拉片" in out_txt
+            grp_id = deps.aliases.resolve("vb_grp")
+            assert grp_id is not None
+
+            nodes_after = list(
+                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == "cvs_avb"))).all()
+            )
+            # Source video + Group + Summary + 2 shots * 4 nodes = 11 nodes
+            assert len(nodes_after) >= 6
+
+            # Revert changeset -> should cleanly remove all breakdown nodes, group & edges!
+            run.state = {"changeset": list(deps.changeset)}
+            flag_modified(run, "state")
+            await db.commit()
+            rev = await revert_run_changeset(db=db, run=run)
+            assert rev["reverted"] > 0
+
+            nodes_reverted = list(
+                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == "cvs_avb"))).all()
+            )
+            edges_reverted = list(
+                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == "cvs_avb"))).all()
+            )
+            assert [n.id for n in nodes_reverted] == ["nod_avb_src"]
+            assert edges_reverted == []
+    finally:
+        await engine.dispose()

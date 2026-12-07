@@ -40,6 +40,7 @@ import {
   NodeBranchMenus,
   NodeFlowHandles,
   NodeSideBranchButtons,
+  NodeWireDragOverlay,
 } from '@/components/canvas/nodes/shared/NodeBranchingHandles';
 import { NodeHeaderBar, NodeLowDetailHeader } from '@/components/canvas/nodes/shared/NodeHeaderBar';
 import { NodePinColorMenu, TopBarIconBtn } from '@/components/canvas/nodes/shared/NodePinColorMenu';
@@ -55,8 +56,9 @@ import {
 } from '@/components/canvas/nodes/shared/NodeToolbarCommonActions';
 import { NodeUpstreamRefStrip } from '@/components/canvas/nodes/shared/NodeUpstreamRefStrip';
 import {
-  AUDIO_LEFT_CONTEXT_ITEMS,
+  AUDIO_MUSIC_LEFT_CONTEXT_ITEMS,
   AUDIO_RIGHT_GENERATE_ITEMS,
+  AUDIO_VOICE_LEFT_CONTEXT_ITEMS,
   isLowDetailSelector,
   resolveNodePinColors,
   useIsSingleSelected,
@@ -88,7 +90,6 @@ export type { AudioFormat, AudioPurpose };
 
 const AUDIO_CARD_WIDTH = 336;
 const AUDIO_CARD_HEIGHT = 196;
-const ALLOWED_AUDIO_REF_MODALITIES = AUDIO_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
 
 const WAVEFORM_BAR_HEIGHTS: readonly number[] = [
   26, 48, 34, 72, 54, 88, 42, 78, 94, 58, 38, 82, 64, 96, 50, 74, 44, 86, 62, 40, 70, 52, 36, 28,
@@ -238,7 +239,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     localPrompt,
     setLocalPrompt,
     promptInputRef,
-    allowedModalities: ALLOWED_AUDIO_REF_MODALITIES,
+    allowedModalities: purpose === 'voice' ? ['text', 'audio'] : ['text', 'image'],
   });
 
   const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
@@ -273,9 +274,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model) {
-      setSelectedModel(resolveCanonicalNodeModel('audio', data.model));
-    }
+    setSelectedModel(resolveCanonicalNodeModel('audio', data.model));
   }, [data.model]);
 
   useEffect(() => {
@@ -346,8 +345,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
-      const insideKey =
-        target.closest?.('[data-lumen-popover]')?.getAttribute('data-lumen-popover') ?? null;
+      const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
+      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
+      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'purpose') setPurposeMenuOpen(false);
       if (insideKey !== 'voice') setVoiceMenuOpen(false);
@@ -355,15 +356,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (insideKey !== 'at-ref') setAtMatch(null);
       if (insideKey !== 'pin') setPinMenuOpen(false);
       if (insideKey !== 'version') setVersionMenuOpen(false);
-      if (insideKey !== 'left-branch') setLeftBranchOpen(false);
-      if (insideKey !== 'right-branch') setRightBranchOpen(false);
+      if (insideKey !== 'left-branch' || !sameNodeBranch) setLeftBranchOpen(false);
+      if (insideKey !== 'right-branch' || !sameNodeBranch) setRightBranchOpen(false);
       setCtxMenuPos(null);
     };
     window.addEventListener('pointerdown', onDown, true);
     return () => {
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [anyMenuOpen, setAtMatch]);
+  }, [anyMenuOpen, id, setAtMatch]);
 
   const pinColors = resolveNodePinColors(data);
   const versions = data.output?.versions ?? [];
@@ -430,6 +431,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   ).trim();
 
   const upstreamRefs = useUpstreamNodeRefs(id, isSingleSelected);
+  const activeAudioLeftItems =
+    purpose === 'voice' ? AUDIO_VOICE_LEFT_CONTEXT_ITEMS : AUDIO_MUSIC_LEFT_CONTEXT_ITEMS;
+  const allowedAudioRefModalities = activeAudioLeftItems.map((it) => it.modality);
 
   const syncAudioParams = (
     patch: Partial<{
@@ -906,14 +910,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         setLeftBranchOpen={setLeftBranchOpen}
         rightBranchOpen={rightBranchOpen}
         setRightBranchOpen={setRightBranchOpen}
-        leftItems={AUDIO_LEFT_CONTEXT_ITEMS}
+        leftItems={activeAudioLeftItems}
         rightItems={AUDIO_RIGHT_GENERATE_ITEMS}
         hideLeftBranch={isUploadedAudio}
       />
 
       {/* Main Audio Card */}
       <div className="relative">
-        <NodeFlowHandles />
         <NodeSideBranchButtons
           nodeId={id}
           selected={selected}
@@ -922,9 +925,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           setLeftBranchOpen={setLeftBranchOpen}
           rightBranchOpen={rightBranchOpen}
           setRightBranchOpen={setRightBranchOpen}
-          hideLeftBranch={isUploadedAudio}
-          leftTitle="添加上下文（文本）"
-          rightTitle="引用该节点生成视频"
+          hideLeftBranch={
+            isUploadedAudio || Boolean(data.locked) || lockedByAgent || status === 'generating'
+          }
+          leftTitle={
+            purpose === 'voice'
+              ? '点击接入台词/音色克隆 · 拖拽手动连线'
+              : '点击接入文本/看图配乐 · 拖拽手动连线'
+          }
+          rightTitle="点击衍生下游 · 拖拽手动连线"
         />
 
         <div
@@ -984,6 +993,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             />
           )}
           <NodeRefPickOverlay state={refPick} />
+          <NodeWireDragOverlay nodeId={id} />
           {isWaitingApproval && <NodeCardWaitingOverlay hasContent={hasAudio} />}
 
           {hasAudio ? (
@@ -1306,7 +1316,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           <div>
             <NodeUpstreamRefStrip
               upstreamRefs={upstreamRefs}
-              emptyTextFallback="已连接的画布文本上下文"
+              emptyTextFallback="已连接的画布上下文"
               onAddRefClick={() => {
                 setModelMenuOpen(false);
                 setPurposeMenuOpen(false);
@@ -1315,14 +1325,18 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 startRefPickSession({
                   targetNodeId: id,
                   targetTitle: data.title || 'Audio',
-                  allowedModalities: ALLOWED_AUDIO_REF_MODALITIES,
+                  allowedModalities: allowedAudioRefModalities,
                   initialSelectedIds: upstreamRefs
-                    .filter((u) => ALLOWED_AUDIO_REF_MODALITIES.includes(u.modality))
+                    .filter((u) => allowedAudioRefModalities.includes(u.modality))
                     .map((u) => u.nodeId),
                 });
               }}
-              addButtonTitle="在画布中多选文本节点（歌词/旁白脚本）"
-              countLabel={upstreamRefs.length > 0 ? `参考文本 ${upstreamRefs.length} 项` : null}
+              addButtonTitle={
+                purpose === 'voice'
+                  ? '在画布中选择台词文本或参考音频（零样本音色克隆）'
+                  : '在画布中选择歌词/氛围文本或参考图片（看图配乐）'
+              }
+              countLabel={upstreamRefs.length > 0 ? `参考 ${upstreamRefs.length} 项` : null}
             />
 
             <div className="relative mb-2 flex items-start gap-2">

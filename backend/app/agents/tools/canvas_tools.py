@@ -171,7 +171,7 @@ scope?:"canvas"|"project", role_tag?, description?, negative_prompt?, voice_id?,
 reference_image_urls?:[]} / {op:"upsert_production_bible", ...}
         - export_rough_cut: {op:"export_rough_cut", ref?, video_targets?:[], group?, audio_target?, \
 bgm_target?, subtitle_target?, ratio?:"auto", transition?, resolution?:"720p"|"1080p", title?}
-        - 精修工坊操作: video_clip | extract_video_frame | audio_clip | image_process | \
+        - 精修工坊操作: video_breakdown | video_clip | extract_video_frame | audio_clip | image_process | \
 rename_canvas（model 可选ID同 generate；详细参数调 load_skill 查阅）
         """
     deps = ctx.deps

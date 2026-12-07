@@ -6,6 +6,7 @@ import {
   Captions,
   Check,
   ChevronDown,
+  Clapperboard,
   Film,
   ImagePlus,
   Info,
@@ -38,6 +39,7 @@ import {
   NodeBranchMenus,
   NodeFlowHandles,
   NodeSideBranchButtons,
+  NodeWireDragOverlay,
 } from '@/components/canvas/nodes/shared/NodeBranchingHandles';
 import { NodeHeaderBar, NodeLowDetailHeader } from '@/components/canvas/nodes/shared/NodeHeaderBar';
 import {
@@ -57,7 +59,6 @@ import {
 } from '@/components/canvas/nodes/shared/NodeToolbarCommonActions';
 import { NodeUpstreamRefStrip } from '@/components/canvas/nodes/shared/NodeUpstreamRefStrip';
 import {
-  DEFAULT_RIGHT_GENERATE_ITEMS,
   fitNaturalMediaDims,
   isLowDetailSelector,
   resolveNodePinColors,
@@ -65,6 +66,8 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
   VIDEO_LEFT_CONTEXT_ITEMS,
+  VIDEO_RIGHT_GENERATE_ITEMS,
+  VIDEO_SEEDANCE20_LEFT_CONTEXT_ITEMS,
 } from '@/components/canvas/nodes/shared/nodeConstants';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
@@ -292,6 +295,17 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const videoUrl = data.output?.url || '';
   const previewSrc = data.output?.thumbnail_url || videoUrl;
   const hasVideo = Boolean(previewSrc);
+  const versions = data.output?.versions ?? [];
+  const activeVersion = data.output?.active_version ?? versions.length;
+  const activeVerItem =
+    versions.find((v) => v.version === activeVersion) ?? versions[versions.length - 1];
+  const isUploadedVideo =
+    hasVideo &&
+    (Boolean(data.params?.is_uploaded) ||
+      Boolean(
+        activeVerItem?.prompt &&
+          /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
+      ));
   const refPick = useNodeRefPickState(id, 'video', hasVideo);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
 
@@ -314,6 +328,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       isSingleSelected &&
       !leftBranchOpen &&
       !rightBranchOpen &&
+      !isUploadedVideo &&
       !refPick.active,
     160,
   );
@@ -476,9 +491,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model) {
-      setSelectedModel(resolveCanonicalNodeModel('video', data.model));
-    }
+    setSelectedModel(resolveCanonicalNodeModel('video', data.model));
   }, [data.model]);
 
   useEffect(() => {
@@ -572,26 +585,26 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
-      const insideKey =
-        target.closest?.('[data-lumen-popover]')?.getAttribute('data-lumen-popover') ?? null;
+      const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
+      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
+      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'settings') setSettingsMenuOpen(false);
       if (insideKey !== 'at-ref') setAtMatch(null);
       if (insideKey !== 'pin') setPinMenuOpen(false);
       if (insideKey !== 'version') setVersionMenuOpen(false);
-      if (insideKey !== 'left-branch') setLeftBranchOpen(false);
-      if (insideKey !== 'right-branch') setRightBranchOpen(false);
+      if (insideKey !== 'left-branch' || !sameNodeBranch) setLeftBranchOpen(false);
+      if (insideKey !== 'right-branch' || !sameNodeBranch) setRightBranchOpen(false);
       setCtxMenuPos(null);
     };
     window.addEventListener('pointerdown', onDown, true);
     return () => {
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [anyMenuOpen, setAtMatch]);
+  }, [anyMenuOpen, id, setAtMatch]);
 
   const pinColors = resolveNodePinColors(data);
-  const versions = data.output?.versions ?? [];
-  const activeVersion = data.output?.active_version ?? versions.length;
   const isRealVideo =
     Boolean(videoUrl) &&
     (data.output?.mime_type?.startsWith('video/') || /\.(mp4|mov|webm)(\?|$)/i.test(videoUrl));
@@ -607,7 +620,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   // Auto-sync connected upstream image/slotted-video nodes into 首帧 / 尾帧, honoring edge.data?.slot first
   useEffect(() => {
-    if (videoMode !== 'first_last') return;
+    if (
+      videoMode !== 'first_last' ||
+      resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe) !== 'first_last'
+    ) {
+      return;
+    }
     void upstreamVideoFrameSig;
     const storeNodes = useCanvasStore.getState().nodes;
 
@@ -1440,6 +1458,18 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             </button>
             <button
               type="button"
+              disabled={lockedByAgent || isBusy}
+              onClick={() => {
+                setCtxMenuPos(null);
+                openVideoStudio(id, 'breakdown');
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
+            >
+              <Clapperboard className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
+              <span>分镜拉片与一键复刻</span>
+            </button>
+            <button
+              type="button"
               disabled={lockedByAgent}
               onClick={() => {
                 setCtxMenuPos(null);
@@ -1597,6 +1627,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
               {!lockedByAgent && (
                 <>
+                  <TopBarIconBtn
+                    label="分镜拉片"
+                    onClick={() => openVideoStudio(id, 'breakdown')}
+                  >
+                    <Clapperboard className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+
                   <TopBarIconBtn label="无损修剪" onClick={() => openVideoStudio(id, 'trim')}>
                     <Scissors className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </TopBarIconBtn>
@@ -1707,13 +1744,17 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         setLeftBranchOpen={setLeftBranchOpen}
         rightBranchOpen={rightBranchOpen}
         setRightBranchOpen={setRightBranchOpen}
-        leftItems={VIDEO_LEFT_CONTEXT_ITEMS}
-        rightItems={DEFAULT_RIGHT_GENERATE_ITEMS}
+        leftItems={
+          selectedModel.endsWith('doubao-seedance-2-0')
+            ? VIDEO_SEEDANCE20_LEFT_CONTEXT_ITEMS
+            : VIDEO_LEFT_CONTEXT_ITEMS
+        }
+        rightItems={VIDEO_RIGHT_GENERATE_ITEMS}
+        hideLeftBranch={isUploadedVideo}
       />
 
       {/* Main Video Card */}
       <div className="relative">
-        <NodeFlowHandles />
         <NodeSideBranchButtons
           nodeId={id}
           selected={selected}
@@ -1722,6 +1763,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           setLeftBranchOpen={setLeftBranchOpen}
           rightBranchOpen={rightBranchOpen}
           setRightBranchOpen={setRightBranchOpen}
+          hideLeftBranch={
+            isUploadedVideo || Boolean(data.locked) || lockedByAgent || status === 'generating'
+          }
         />
 
         <div
@@ -1782,6 +1826,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           )}
 
           <NodeRefPickOverlay state={refPick} />
+          <NodeWireDragOverlay nodeId={id} />
           {isWaitingApproval && <NodeCardWaitingOverlay hasContent={hasVideo} />}
 
           {hasVideo ? (

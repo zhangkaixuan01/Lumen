@@ -3,12 +3,16 @@ import { createPortal } from 'react-dom';
 import {
   Camera,
   Captions,
+  ChevronDown,
+  ChevronUp,
+  Clapperboard,
   Eraser,
   Film,
   ImagePlus,
   Loader2,
   Pause,
   Play,
+  RotateCcw,
   Scissors,
   Sparkles,
   Wand2,
@@ -17,22 +21,28 @@ import {
 import {
   Badge,
   Button,
+  Checkbox,
   Chip,
   IconButton,
   Input,
   SegmentedControl,
   type SegmentedOption,
   Slider,
+  Switch,
   Textarea,
 } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import {
+  analyzeVideoBreakdownApi,
+  applyVideoBreakdownApi,
   clipVideoNodeApi,
   executeNodeDirect,
   fetchCanvasDetail,
   type NodeVideoClipResponse,
   uploadAssetFile,
+  type VideoBreakdownAnalyzeResponse,
+  type VideoBreakdownShotItem,
 } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
@@ -47,11 +57,19 @@ import type { LumenMediaNode, LumenNode } from '@/types/canvas';
 const EMPTY_NODES: LumenNode[] = [];
 
 const VIDEO_TOOL_OPTIONS: SegmentedOption<VideoStudioTool>[] = [
+  { value: 'breakdown', label: '分镜拉片', icon: <Clapperboard className="h-3.5 w-3.5" /> },
   { value: 'trim', label: '剪辑与截帧', icon: <Scissors className="h-3.5 w-3.5" /> },
   { value: 'retake', label: '镜头重拍 / 延长', icon: <Camera className="h-3.5 w-3.5" /> },
   { value: 'replace', label: '视频替换', icon: <Wand2 className="h-3.5 w-3.5" /> },
   { value: 'erase', label: '视频移除', icon: <Eraser className="h-3.5 w-3.5" /> },
 ];
+
+function formatTimecode(sec: number): string {
+  const s = Math.max(0, Number(sec) || 0);
+  const mins = Math.floor(s / 60);
+  const rem = s - mins * 60;
+  return `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`;
+}
 
 function isSubtitleLikeNode(n: LumenMediaNode): boolean {
   const title = (n.data.title || '').trim();
@@ -84,6 +102,7 @@ export function VideoStudioModal() {
   const backdropPointerDownRef = useRef(false);
   const metadataLoadedNodeRef = useRef<string | null>(null);
   const previewStopAtRef = useRef<number | null>(null);
+  const bdReqSeqRef = useRef<number>(0);
 
   const [busy, setBusy] = useState(false);
   const [busyMessage, setBusyMessage] = useState('');
@@ -104,6 +123,20 @@ export function VideoStudioModal() {
   // Replace / Erase state
   const [targetDesc, setTargetDesc] = useState('');
   const [refImageNodeId, setRefImageNodeId] = useState<string>('');
+
+  // Shot Breakdown & Replication Workbench state
+  const [bdSensitivity, setBdSensitivity] = useState<'auto' | 'fine' | 'coarse'>('auto');
+  const [bdMaxShots, setBdMaxShots] = useState<number>(8);
+  const [bdAdaptationHint, setBdAdaptationHint] = useState<string>('');
+  const [bdResult, setBdResult] = useState<VideoBreakdownAnalyzeResponse | null>(null);
+  const [bdShots, setBdShots] = useState<VideoBreakdownShotItem[]>([]);
+  const [bdSelectedIndices, setBdSelectedIndices] = useState<number[]>([]);
+  const [bdExpandedIndex, setBdExpandedIndex] = useState<number | null>(null);
+  const [bdActiveShotIndex, setBdActiveShotIndex] = useState<number | null>(null);
+  const [bdIncludeSummaryCard, setBdIncludeSummaryCard] = useState<boolean>(true);
+  const [bdIncludeReplication, setBdIncludeReplication] = useState<boolean>(true);
+  const [bdConnectOrigFrame, setBdConnectOrigFrame] = useState<boolean>(false);
+  const [bdExtractClips, setBdExtractClips] = useState<boolean>(false);
 
   const node = nodes.find(
     (n): n is LumenMediaNode =>
@@ -151,6 +184,7 @@ export function VideoStudioModal() {
     backdropPointerDownRef.current = false;
     metadataLoadedNodeRef.current = null;
     previewStopAtRef.current = null;
+    bdReqSeqRef.current += 1;
     const curNode = useCanvasStore
       .getState()
       .nodes.find(
@@ -175,6 +209,18 @@ export function VideoStudioModal() {
     setExtendPrompt('');
     setTargetDesc('');
     setRefImageNodeId('');
+    setBdSensitivity('auto');
+    setBdMaxShots(8);
+    setBdAdaptationHint('');
+    setBdResult(null);
+    setBdShots([]);
+    setBdSelectedIndices([]);
+    setBdExpandedIndex(null);
+    setBdActiveShotIndex(null);
+    setBdIncludeSummaryCard(true);
+    setBdIncludeReplication(true);
+    setBdConnectOrigFrame(false);
+    setBdExtractClips(false);
   }, [open, nodeId]);
 
   const subtitleTextNodes = useMemo(() => {
@@ -499,6 +545,170 @@ export function VideoStudioModal() {
     });
   };
 
+  const handleSeekAndPlayShot = (shot: VideoBreakdownShotItem) => {
+    setBdActiveShotIndex(shot.index);
+    const vid = videoRef.current;
+    if (!vid || !isRealVideo) return;
+    const safeStart = Math.max(0, shot.start_sec);
+    const safeEnd = Math.max(safeStart + 0.25, shot.end_sec);
+    previewStopAtRef.current = safeEnd;
+    setPreviewingSegment(true);
+    try {
+      vid.currentTime = safeStart;
+    } catch {
+      // ignore unbuffered seek error
+    }
+    void vid.play().catch(() => {
+      previewStopAtRef.current = null;
+      setPreviewingSegment(false);
+    });
+  };
+
+  const handleAnalyzeVideoBreakdown = async () => {
+    if (!guardWritable() || busy) return;
+    if (!isRealVideo) {
+      showToast('请先上传或生成真实视频文件（MP4/MOV/WEBM）后再执行分镜拉片', 'warning');
+      return;
+    }
+    const reqSeq = ++bdReqSeqRef.current;
+    const reqNodeId = activeNode.id;
+    const reqCanvasId = useCanvasStore.getState().activeCanvasId;
+    setBusy(true);
+    setBusyMessage('AI 导演语义切镜与 FFmpeg 毫秒级磁吸抽帧中...');
+    try {
+      const res = await analyzeVideoBreakdownApi(reqNodeId, {
+        max_shots: bdMaxShots,
+        sensitivity: bdSensitivity,
+        adaptation_hint: bdAdaptationHint.trim() || null,
+      });
+      if (
+        bdReqSeqRef.current !== reqSeq ||
+        useCanvasStore.getState().activeCanvasId !== reqCanvasId ||
+        useRuntimeStore.getState().videoStudioNodeId !== reqNodeId
+      ) {
+        return;
+      }
+      setBdResult(res);
+      setBdShots(res.shots);
+      setBdSelectedIndices(res.shots.map((s) => s.index));
+      setBdExpandedIndex(res.shots[0]?.index ?? null);
+      setBdActiveShotIndex(res.shots[0]?.index ?? null);
+      showToast(`已拆解出 ${res.shots.length} 个分镜并提取高清首帧`, 'success');
+    } catch (err) {
+      if (bdReqSeqRef.current !== reqSeq) return;
+      const msg = err instanceof Error ? err.message : '视频分镜拉片拆解失败';
+      showToast(msg, 'warning');
+      setComposerBanner({ kind: 'error', text: msg });
+    } finally {
+      if (bdReqSeqRef.current === reqSeq) {
+        setBusy(false);
+        setBusyMessage('');
+      }
+    }
+  };
+
+  const handleUpdateBdShot = (
+    shotIndex: number,
+    patch: Partial<Pick<VideoBreakdownShotItem, 'title' | 'image_prompt' | 'video_prompt'>>,
+  ) => {
+    setBdShots((prev) =>
+      prev.map((s) => (s.index === shotIndex ? { ...s, ...patch } : s)),
+    );
+  };
+
+  const handleToggleSelectBdShot = (shotIndex: number) => {
+    setBdSelectedIndices((prev) =>
+      prev.includes(shotIndex)
+        ? prev.filter((idx) => idx !== shotIndex)
+        : [...prev, shotIndex].sort((a, b) => a - b),
+    );
+  };
+
+  const chosenBdShots = bdShots.filter((s) => bdSelectedIndices.includes(s.index));
+
+  const handleApplyVideoBreakdown = async () => {
+    if (!guardWritable() || busy || !bdResult) return;
+    if (chosenBdShots.length === 0) {
+      showToast('请至少勾选 1 个要铺入画布的分镜', 'warning');
+      return;
+    }
+    const reqSeq = ++bdReqSeqRef.current;
+    const reqNodeId = activeNode.id;
+    const reqCanvasId = useCanvasStore.getState().activeCanvasId;
+    setBusy(true);
+    setBusyMessage(
+      bdExtractClips
+        ? `正在无损切分 ${chosenBdShots.length} 段原片并铺入分镜拉片工作流...`
+        : `正在将 ${chosenBdShots.length} 组首帧、拉片脚本与复刻骨架铺入画布...`,
+    );
+    try {
+      const res = await applyVideoBreakdownApi(reqNodeId, {
+        include_summary_card: bdIncludeSummaryCard,
+        include_replication_skeleton: bdIncludeReplication,
+        connect_original_frame_to_replica: bdIncludeReplication && bdConnectOrigFrame,
+        extract_shot_clips: bdExtractClips,
+        aspect_ratio: bdResult.aspect_ratio || specRatio || '16:9',
+        summary: bdResult.summary,
+        shots: chosenBdShots.map((s, idx) => ({
+          index: idx + 1,
+          title: s.title.trim() || `镜头 ${idx + 1}`,
+          start_sec: s.start_sec,
+          end_sec: s.end_sec,
+          first_frame_url: s.first_frame_url,
+          thumbnail_url: s.thumbnail_url,
+          first_frame_object_key: s.first_frame_object_key,
+          thumbnail_object_key: s.thumbnail_object_key ?? null,
+          first_frame_asset_id: s.first_frame_asset_id ?? null,
+          shot_scale: s.shot_scale,
+          camera_angle: s.camera_angle,
+          camera_movement: s.camera_movement,
+          action_desc: s.action_desc,
+          audio_dialogue: s.audio_dialogue,
+          image_prompt: s.image_prompt,
+          video_prompt: s.video_prompt,
+        })),
+      });
+      if (useCanvasStore.getState().activeCanvasId !== reqCanvasId) {
+        return;
+      }
+
+      upsertServerNodesAndEdges(res.nodes ?? [], res.edges ?? []);
+
+      const createdIds = res.created_node_ids ?? [];
+      if (useRuntimeStore.getState().videoStudioNodeId === reqNodeId) {
+        openVideoStudio(null);
+      }
+
+      if (createdIds.length > 0) {
+        const idSet = new Set(createdIds);
+        runWithoutTemporalHistory(() => {
+          useCanvasStore.setState((s) => ({
+            nodes: s.nodes.map((n) => ({ ...n, selected: idSet.has(n.id) })),
+          }));
+        });
+        pulseFlashingNodes(createdIds);
+        pulseHighlightNode(res.group_id || createdIds[0]);
+        requestViewportFocus({ nodeIds: createdIds, highlight: true, ts: Date.now() });
+      }
+
+      const msg = bdIncludeReplication
+        ? `已铺入 ${chosenBdShots.length} 镜拉片首帧、脚本与待生成复刻骨架`
+        : `已铺入 ${chosenBdShots.length} 镜拉片首帧与拆解脚本`;
+      showToast(msg, 'success');
+      setComposerBanner({ kind: 'delivered', agentText: msg });
+    } catch (err) {
+      if (bdReqSeqRef.current !== reqSeq) return;
+      const msg = err instanceof Error ? err.message : '铺入分镜拉片失败';
+      showToast(msg, 'warning');
+      setComposerBanner({ kind: 'error', text: msg });
+    } finally {
+      if (bdReqSeqRef.current === reqSeq) {
+        setBusy(false);
+        setBusyMessage('');
+      }
+    }
+  };
+
   const syncVideoDurationElement = (el: HTMLVideoElement) => {
     const rawDur = el.duration;
     if (Number.isFinite(rawDur) && rawDur > 0) {
@@ -552,9 +762,9 @@ export function VideoStudioModal() {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-24px)] w-full max-w-4xl flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
-          presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
-        }`}
+        className={`flex max-h-[calc(100dvh-24px)] w-full flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform,max-width] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+          activeTool === 'breakdown' ? 'max-w-5xl' : 'max-w-4xl'
+        } ${presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'}`}
       >
         {/* Top Header Bar */}
         <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line px-4">
@@ -595,7 +805,13 @@ export function VideoStudioModal() {
         </header>
 
         {/* Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 md:grid-cols-[minmax(0,1fr)_332px] md:overflow-hidden">
+        <div
+          className={`grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 md:overflow-hidden ${
+            activeTool === 'breakdown'
+              ? 'md:grid-cols-[minmax(0,1fr)_436px]'
+              : 'md:grid-cols-[minmax(0,1fr)_332px]'
+          }`}
+        >
           {/* Media Preview Well — dark studio backdrop preserved; NEVER unmount <video ref={videoRef}> when busy */}
           <div className="flex min-h-0 min-w-0 flex-col items-center justify-center overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] p-4 [color-scheme:dark]">
             {isRealVideo ? (
@@ -610,7 +826,10 @@ export function VideoStudioModal() {
                   if (stopAt !== null && e.currentTarget.currentTime >= stopAt) {
                     e.currentTarget.pause();
                     try {
-                      e.currentTarget.currentTime = inSec;
+                      e.currentTarget.currentTime =
+                        activeTool === 'breakdown'
+                          ? (bdShots.find((s) => s.index === bdActiveShotIndex)?.start_sec ?? 0)
+                          : inSec;
                     } catch {
                       // ignore seek error
                     }
@@ -636,6 +855,42 @@ export function VideoStudioModal() {
                 alt={activeNode.data.title}
                 className="max-h-[42dvh] max-w-full rounded-[8px] object-contain"
               />
+            )}
+
+            {/* Interactive Shot Scrubber Strip when in Breakdown mode */}
+            {activeTool === 'breakdown' && bdShots.length > 0 && (
+              <div className="mt-3 w-full space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-white/60">
+                  <span>点击任意镜头色块可直接跳转预演该镜原片：</span>
+                  <span className="tabular-nums text-white/75">共 {bdShots.length} 镜</span>
+                </div>
+                <div className="flex h-7 w-full gap-1 overflow-hidden rounded-[8px] border border-white/12 bg-white/[0.04] p-1">
+                  {bdShots.map((shot) => {
+                    const isAct = bdActiveShotIndex === shot.index;
+                    const isSel = bdSelectedIndices.includes(shot.index);
+                    const weight = Math.max(0.4, shot.duration_sec);
+                    return (
+                      <button
+                        key={shot.index}
+                        type="button"
+                        disabled={busy}
+                        style={{ flexGrow: weight, flexBasis: 0 }}
+                        title={`镜${String(shot.index).padStart(2, '0')} · ${shot.title} (${formatTimecode(shot.start_sec)} - ${formatTimecode(shot.end_sec)})`}
+                        onClick={() => handleSeekAndPlayShot(shot)}
+                        className={`flex min-w-[28px] items-center justify-center truncate rounded-[5px] px-1 text-[10px] font-medium tabular-nums transition-colors cursor-pointer ${
+                          isAct
+                            ? 'bg-accent text-accent-fg shadow-2xs'
+                            : isSel
+                              ? 'bg-white/16 text-white/90 hover:bg-white/25'
+                              : 'bg-white/[0.05] text-white/40 hover:bg-white/12'
+                        }`}
+                      >
+                        镜{String(shot.index).padStart(2, '0')}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
 
             {/* Quick Frame Capture Bar */}
@@ -668,6 +923,380 @@ export function VideoStudioModal() {
 
           {/* Right Inspector Panel */}
           <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-4 pt-4 pb-0 md:overflow-y-auto">
+            {activeTool === 'breakdown' && !bdResult && (
+              <div className="space-y-3.5">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[14px] font-semibold text-fg">
+                      AI 导演分镜拉片与一键复刻
+                    </span>
+                    <Badge tone="accent">语义切镜 + 磁吸抽帧</Badge>
+                  </div>
+                  <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
+                    先由多模态模型理解视听转场过滤花字伪切点，再经 FFmpeg 毫秒级磁吸避开黑帧抽出高清首帧、视听脚本与复刻提示词。
+                  </p>
+                </div>
+
+                <div className="space-y-2.5 rounded-[12px] border border-line bg-elevated p-3">
+                  <div className="space-y-1.5">
+                    <span className="block text-[12px] font-medium text-fg">切镜灵敏度</span>
+                    <SegmentedControl
+                      size="sm"
+                      fullWidth
+                      value={bdSensitivity}
+                      onChange={(v) => {
+                        if (!busy) setBdSensitivity(v);
+                      }}
+                      options={[
+                        { value: 'auto', label: '智能均衡' },
+                        { value: 'fine', label: '精细多镜' },
+                        { value: 'coarse', label: '精简长镜' },
+                      ]}
+                    />
+                  </div>
+
+                  <div className="space-y-1 pt-1">
+                    <div className="flex items-center justify-between text-[12px]">
+                      <span className="font-medium text-fg">最大拆解镜头数</span>
+                      <span className="font-mono text-fg tabular-nums">{bdMaxShots} 镜</span>
+                    </div>
+                    <Slider
+                      min={3}
+                      max={14}
+                      step={1}
+                      disabled={busy}
+                      value={bdMaxShots}
+                      onChange={setBdMaxShots}
+                      ariaLabel="最大拆解镜头数"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 rounded-[12px] border border-line bg-elevated p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-fg">
+                      复刻改编方向（选填，支持 @角色名）
+                    </span>
+                    <span className="text-[11px] text-fg-faint">留空则按原片反推</span>
+                  </div>
+                  <Textarea
+                    rows={3}
+                    disabled={busy}
+                    value={bdAdaptationHint}
+                    onChange={(e) => setBdAdaptationHint(e.target.value)}
+                    placeholder="例如：将原片模特替换为 @林晚，手中产品替换为磨砂银无线耳机，保持原片机位构图、卡点节奏与冷暖光影对比..."
+                    className="resize-none text-[12px]"
+                  />
+                </div>
+
+                <div className="rounded-[10px] border border-line bg-control/50 px-3 py-2.5 text-[11px] leading-relaxed text-fg-muted">
+                  拆解完成后可逐镜点击预演核对、微调反推提示词，并自选仅铺入「首帧 + 拉片脚本」或同步铺设待出片的「复刻首帧 → 复刻视频」骨架。
+                </div>
+              </div>
+            )}
+
+            {activeTool === 'breakdown' && bdResult && (
+              <div className="space-y-3">
+                {/* Breakdown Result Top Strip */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="text-[13px] font-semibold text-fg">拉片拆解清单</span>
+                    <Badge tone="accent">
+                      {bdResult.engine === 'seed_2_1_hybrid'
+                        ? 'Seed 2.1 视听磁吸'
+                        : bdResult.engine === 'deepseek_vision_hybrid'
+                          ? '视觉混合拉片'
+                          : 'FFmpeg 物理切镜'}
+                    </Badge>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => {
+                      previewStopAtRef.current = null;
+                      setPreviewingSegment(false);
+                      setBdResult(null);
+                      setBdShots([]);
+                      setBdSelectedIndices([]);
+                      setBdExpandedIndex(null);
+                      setBdActiveShotIndex(null);
+                    }}
+                    icon={<RotateCcw className="h-3 w-3" />}
+                    className="h-7 px-2 text-[11px]"
+                  >
+                    重新配置
+                  </Button>
+                </div>
+
+                {/* Global Cinematography Summary Card */}
+                {(bdResult.summary.pacing ||
+                  bdResult.summary.visual_style ||
+                  bdResult.summary.audio_bgm) && (
+                  <div className="space-y-1 rounded-[10px] border border-line bg-elevated p-2.5 text-[11px] leading-relaxed">
+                    {bdResult.summary.pacing && (
+                      <div>
+                        <span className="font-semibold text-fg">节奏钩子：</span>
+                        <span className="text-fg-muted">{bdResult.summary.pacing}</span>
+                      </div>
+                    )}
+                    {bdResult.summary.visual_style && (
+                      <div>
+                        <span className="font-semibold text-fg">光影色调：</span>
+                        <span className="text-fg-muted">{bdResult.summary.visual_style}</span>
+                      </div>
+                    )}
+                    {bdResult.summary.audio_bgm && (
+                      <div>
+                        <span className="font-semibold text-fg">声音设计：</span>
+                        <span className="text-fg-muted">{bdResult.summary.audio_bgm}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Select All / Shot Counter Bar */}
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-fg-muted tabular-nums">
+                    已勾选 {chosenBdShots.length} / {bdShots.length} 镜铺入画布
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setBdSelectedIndices(
+                        chosenBdShots.length === bdShots.length
+                          ? []
+                          : bdShots.map((s) => s.index),
+                      )
+                    }
+                    className="font-medium text-accent hover:underline cursor-pointer"
+                  >
+                    {chosenBdShots.length === bdShots.length ? '取消全选' : '全选所有镜头'}
+                  </button>
+                </div>
+
+                {/* Per-Shot Interactive Cards */}
+                <div className="space-y-2">
+                  {bdShots.map((shot) => {
+                    const isChecked = bdSelectedIndices.includes(shot.index);
+                    const isExpanded = bdExpandedIndex === shot.index;
+                    const isPlayingThis = bdActiveShotIndex === shot.index;
+                    return (
+                      <div
+                        key={shot.index}
+                        className={`rounded-[11px] border p-2.5 transition-colors ${
+                          isPlayingThis
+                            ? 'border-accent/60 bg-elevated shadow-lm-sm'
+                            : 'border-line bg-elevated/80 hover:border-line-strong'
+                        } ${!isChecked ? 'opacity-55' : ''}`}
+                      >
+                        <div className="flex items-start gap-2.5">
+                          {/* Extracted Crisp First-Frame Thumbnail (click to seek & play) */}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleSeekAndPlayShot(shot)}
+                            title="点击在左侧播放器定位预演该镜头"
+                            className="group/thumb relative h-[60px] w-[92px] shrink-0 overflow-hidden rounded-[7px] border border-line bg-black cursor-pointer"
+                          >
+                            <img
+                              src={shot.thumbnail_url || shot.first_frame_url}
+                              alt={shot.title}
+                              className="h-full w-full object-cover"
+                            />
+                            <span className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity group-hover/thumb:opacity-100">
+                              <Play className="h-4 w-4 fill-white text-white" />
+                            </span>
+                            <span className="absolute bottom-1 left-1 rounded-[4px] bg-black/75 px-1 py-0.5 font-mono text-[9px] text-white tabular-nums">
+                              {shot.duration_sec.toFixed(1)}s
+                            </span>
+                          </button>
+
+                          {/* Right Metadata & Title */}
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <Checkbox
+                                  checked={isChecked}
+                                  disabled={busy}
+                                  onChange={() => handleToggleSelectBdShot(shot.index)}
+                                />
+                                <span className="shrink-0 font-mono text-[11px] font-semibold text-accent tabular-nums">
+                                  镜{String(shot.index).padStart(2, '0')}
+                                </span>
+                                <input
+                                  type="text"
+                                  disabled={busy}
+                                  value={shot.title}
+                                  onChange={(e) =>
+                                    handleUpdateBdShot(shot.index, { title: e.target.value })
+                                  }
+                                  className="min-w-0 flex-1 truncate rounded-[5px] border border-transparent bg-transparent px-1 py-0.5 text-[12px] font-semibold text-fg outline-none hover:border-line focus:border-accent focus:bg-control"
+                                />
+                              </div>
+                              <span className="shrink-0 font-mono text-[10px] text-fg-faint tabular-nums">
+                                {formatTimecode(shot.start_sec)}–{formatTimecode(shot.end_sec)}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                              <span className="rounded-[4px] border border-line bg-control px-1.5 py-0.5 text-fg-muted">
+                                {shot.shot_scale}
+                              </span>
+                              <span className="rounded-[4px] border border-line bg-control px-1.5 py-0.5 text-fg-muted">
+                                {shot.camera_angle}
+                              </span>
+                              <span className="rounded-[4px] border border-line bg-control px-1.5 py-0.5 text-fg-muted">
+                                {shot.camera_movement}
+                              </span>
+                              {shot.cut_type === 'soft' && (
+                                <span className="rounded-[4px] border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-accent">
+                                  叠化/节拍
+                                </span>
+                              )}
+                            </div>
+
+                            {shot.action_desc && (
+                              <p className="line-clamp-2 text-[11px] leading-snug text-fg-muted">
+                                {shot.action_desc}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Toggle Editable Reverse Prompts */}
+                        <div className="mt-2 flex items-center justify-between border-t border-line/60 pt-1.5 text-[11px]">
+                          <span className="truncate text-fg-faint">
+                            {shot.audio_dialogue ? `🎙 ${shot.audio_dialogue}` : '含反推首帧生图词 + 动态运镜词'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              setBdExpandedIndex(isExpanded ? null : shot.index)
+                            }
+                            className="inline-flex shrink-0 items-center gap-0.5 font-medium text-fg-muted hover:text-fg cursor-pointer"
+                          >
+                            <span>{isExpanded ? '收起复刻词' : '微调复刻词'}</span>
+                            {isExpanded ? (
+                              <ChevronUp className="h-3 w-3" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
+                          </button>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="mt-2 space-y-2 border-t border-line pt-2">
+                            <div className="space-y-1">
+                              <span className="block text-[11px] font-medium text-fg-muted">
+                                复刻首帧生图词（Seedream）
+                              </span>
+                              <Textarea
+                                rows={2}
+                                disabled={busy}
+                                value={shot.image_prompt}
+                                onChange={(e) =>
+                                  handleUpdateBdShot(shot.index, {
+                                    image_prompt: e.target.value,
+                                  })
+                                }
+                                className="resize-none text-[11px]"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <span className="block text-[11px] font-medium text-fg-muted">
+                                复刻动态运镜词（Seedance）
+                              </span>
+                              <Textarea
+                                rows={2}
+                                disabled={busy}
+                                value={shot.video_prompt}
+                                onChange={(e) =>
+                                  handleUpdateBdShot(shot.index, {
+                                    video_prompt: e.target.value,
+                                  })
+                                }
+                                className="resize-none text-[11px]"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Canvas Materialization Switches */}
+                <div className="space-y-2 rounded-[11px] border border-line bg-elevated p-3">
+                  <div className="text-[12px] font-semibold text-fg">铺入画布结构配置</div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[12px] text-fg-muted">生成全片视听总纲卡</span>
+                    <Switch
+                      size="sm"
+                      disabled={busy}
+                      checked={bdIncludeSummaryCard}
+                      onChange={setBdIncludeSummaryCard}
+                      ariaLabel="生成全片视听总纲卡"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium text-fg">
+                        同步铺设「复刻首帧 → 复刻镜头」待出片骨架
+                      </div>
+                      <div className="text-[10px] text-fg-faint">
+                        预填反推提示词并自动连好首帧槽位，不立即扣费生成
+                      </div>
+                    </div>
+                    <Switch
+                      size="sm"
+                      disabled={busy}
+                      checked={bdIncludeReplication}
+                      onChange={setBdIncludeReplication}
+                      ariaLabel="同步铺设复刻流水线骨架"
+                    />
+                  </div>
+
+                  {bdIncludeReplication && (
+                    <div className="flex items-center justify-between gap-3 border-t border-line/60 pt-2">
+                      <div className="min-w-0">
+                        <div className="text-[12px] text-fg-muted">
+                          将原片首帧连入复刻首帧作为构图参考
+                        </div>
+                        <div className="text-[10px] text-fg-faint">
+                          同主体复刻可开启；换主角/换产品时建议关闭以免原片人脸串色
+                        </div>
+                      </div>
+                      <Switch
+                        size="sm"
+                        disabled={busy}
+                        checked={bdConnectOrigFrame}
+                        onChange={setBdConnectOrigFrame}
+                        ariaLabel="将原片首帧连入复刻首帧作为构图参考"
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-3 border-t border-line/60 pt-2">
+                    <span className="text-[12px] text-fg-muted">
+                      同时无损切出每镜独立原片视频片段
+                    </span>
+                    <Switch
+                      size="sm"
+                      disabled={busy}
+                      checked={bdExtractClips}
+                      onChange={setBdExtractClips}
+                      ariaLabel="同时无损切出每镜独立原片视频片段"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
             {activeTool === 'trim' && (
               <div className="space-y-3">
                 <div>
@@ -933,6 +1562,32 @@ export function VideoStudioModal() {
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
                   <span>{busyMessage}</span>
                 </div>
+              )}
+
+              {activeTool === 'breakdown' && !bdResult && (
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!canEditActiveCanvas || !isRealVideo}
+                  onClick={() => void handleAnalyzeVideoBreakdown()}
+                  icon={<Clapperboard className="h-3.5 w-3.5" />}
+                  className="w-full"
+                >
+                  开始智能拉片拆解
+                </Button>
+              )}
+
+              {activeTool === 'breakdown' && bdResult && (
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!canEditActiveCanvas || chosenBdShots.length === 0}
+                  onClick={() => void handleApplyVideoBreakdown()}
+                  icon={<Sparkles className="h-3.5 w-3.5" />}
+                  className="w-full tabular-nums"
+                >
+                  一键铺入画布（已选 {chosenBdShots.length} 镜）
+                </Button>
               )}
 
               {activeTool === 'trim' && (

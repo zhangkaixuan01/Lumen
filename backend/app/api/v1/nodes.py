@@ -42,6 +42,13 @@ from app.schemas.execution import (
     NodeVideoClipRequest,
 )
 from app.services.audio_clip import execute_node_audio_clip
+from app.services.video_breakdown import (
+    VideoBreakdownAnalyzeRequest,
+    VideoBreakdownAnalyzeResponse,
+    VideoBreakdownApplyRequest,
+    analyze_node_video_breakdown,
+    apply_video_breakdown_to_canvas,
+)
 from app.services.video_clip import execute_node_video_clip
 from app.storage import get_storage_provider
 
@@ -422,5 +429,46 @@ async def clip_audio_node_endpoint(
         node=node,
         payload=payload,
         requester_user_id=current_user.id,
+        storage=get_storage_provider(),
+    )
+
+
+@router.post(
+    "/{node_id}/video-breakdown",
+    response_model=VideoBreakdownAnalyzeResponse,
+)
+async def analyze_video_breakdown_endpoint(
+    node_id: str,
+    payload: VideoBreakdownAnalyzeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> VideoBreakdownAnalyzeResponse:
+    node = await get_editable_node(db, node_id, current_user.id)
+    if is_group_node(node) or node.node_type != "video":
+        raise HTTPException(status_code=400, detail="仅视频节点支持分镜拉片拆解")
+    return await analyze_node_video_breakdown(
+        db=db,
+        node=node,
+        requester_user_id=current_user.id,
+        payload=payload,
+        storage=get_storage_provider(),
+    )
+
+
+@router.post("/{node_id}/video-breakdown/apply")
+async def apply_video_breakdown_endpoint(
+    node_id: str,
+    payload: VideoBreakdownApplyRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    node = await get_editable_node(db, node_id, current_user.id)
+    if is_group_node(node) or node.node_type != "video":
+        raise HTTPException(status_code=400, detail="仅视频节点支持铺入分镜拉片")
+    return await apply_video_breakdown_to_canvas(
+        db=db,
+        node=node,
+        requester_user_id=current_user.id,
+        payload=payload,
         storage=get_storage_provider(),
     )

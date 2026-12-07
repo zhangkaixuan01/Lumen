@@ -120,6 +120,10 @@ class ModelRegistry:
             raise ValueError(f"Unknown LLM provider {provider_name!r}. Registered: {list(self._llm)}")
         return provider, model_id
 
+    def resolve_vlm(self, spec: str | None = None) -> tuple[LLMProvider, str]:
+        """Resolve the native multimodal VLM (defaults to `settings.default_vlm_model`, e.g. Seed 2.1 Pro)."""
+        return self.resolve_llm((spec or "").strip() or self.default_spec("vlm"))
+
     def resolve_image(self, spec: str | None = None) -> tuple[ImageGenProvider, str]:
         eff_spec = (spec or "").strip()
         if eff_spec and ":" not in eff_spec:

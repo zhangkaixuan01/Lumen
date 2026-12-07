@@ -41,6 +41,20 @@ export interface RefPickSession {
   onConfirmIds?: (selectedIds: string[]) => void;
 }
 
+export interface WireDragNodeEligibility {
+  ok: boolean;
+  reason?: string;
+  resolvedSlot?: 'first_frame' | 'last_frame' | 'reference' | 'audio_drive' | 'video_ref';
+  adaptationNotice?: string;
+}
+
+export interface WireDragSession {
+  anchorNodeId: string;
+  handleType: 'source' | 'target';
+  excludeEdgeId?: string;
+  eligibilityByNodeId: Record<string, WireDragNodeEligibility>;
+}
+
 export interface NodeRuntimeInfo {
   status: NodeStatus;
   progress: number;
@@ -131,7 +145,7 @@ export type ImageStudioTool =
   | 'annotate'
   | 'angle'
   | 'resize';
-export type VideoStudioTool = 'trim' | 'retake' | 'replace' | 'erase';
+export type VideoStudioTool = 'trim' | 'breakdown' | 'retake' | 'replace' | 'erase';
 export type AudioStudioTool = 'trim' | 'subtitles';
 export type SettingsSection = 'profile' | 'preferences' | 'memory' | 'providers';
 
@@ -580,6 +594,8 @@ interface RuntimeStoreState {
 
   // Interactive canvas reference-picking mode (multi-select eligible upstream nodes on canvas)
   refPickSession: RefPickSession | null;
+  // Live manual edge drag / reconnect compatibility session (precomputed O(1) traffic-light map)
+  wireDragSession: WireDragSession | null;
 
   composerExpandTick: number;
   addMenuTick: number;
@@ -717,6 +733,7 @@ interface RuntimeStoreState {
   }) => void;
   toggleRefPickSource: (sourceNodeId: string) => void;
   cancelRefPickSession: () => void;
+  setWireDragSession: (session: WireDragSession | null) => void;
 
   triggerComposerExpand: () => void;
   triggerAddMenu: () => void;
@@ -903,6 +920,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   composerRefNodeIds: [],
   composerMentionLinkedNodeIds: [],
   refPickSession: null,
+  wireDragSession: null,
 
   composerExpandTick: 0,
   addMenuTick: 0,
@@ -2038,6 +2056,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     }),
 
   cancelRefPickSession: () => set({ refPickSession: null }),
+  setWireDragSession: (session) => set({ wireDragSession: session }),
 
   triggerComposerExpand: () => set((s) => ({ composerExpandTick: s.composerExpandTick + 1 })),
   triggerAddMenu: () => set((s) => ({ addMenuTick: s.addMenuTick + 1 })),
@@ -2582,6 +2601,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       composerRefNodeIds: [],
       composerMentionLinkedNodeIds: [],
       refPickSession: null,
+      wireDragSession: null,
       storyboardOpen: false,
       storyboardInitialNodeIds: [],
       commentsModalOpen: false,

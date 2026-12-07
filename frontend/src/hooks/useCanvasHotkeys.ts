@@ -1,9 +1,75 @@
 import { useEffect } from 'react';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
-import { updateCanvasNodeApi, uploadAssetFile } from '@/lib/api';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import {
+  createCanvasEdgeApi,
+  createCanvasNodeApi,
+  deleteCanvasEdgeApi,
+  deleteCanvasNodeApi,
+  updateCanvasEdgeApi,
+  updateCanvasNodeApi,
+  uploadAssetFile,
+} from '@/lib/api';
+import { enqueueNodeMutation, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { NodeModality } from '@/types/canvas';
+import type { LumenNode, NodeModality } from '@/types/canvas';
+
+let temporalGraphSyncChain: Promise<void> = Promise.resolve();
+
+function enqueueTemporalGraphSync(task: () => Promise<void>): void {
+  temporalGraphSyncChain = temporalGraphSyncChain
+    .catch(() => {})
+    .then(task)
+    .catch(() => {});
+}
+
+function buildNodeCreatePayloadFromLumen(n: LumenNode) {
+  if (n.type === 'groupNode') {
+    return {
+      id: n.id,
+      node_type: 'text' as NodeModality,
+      title: n.data.title || '新建组',
+      status: 'idle' as const,
+      execution_mode: 'manual' as const,
+      position_x: n.position.x,
+      position_y: n.position.y,
+      width: Number(n.style?.width ?? 560),
+      height: Number(n.style?.height ?? 340),
+      config: {
+        is_group: true,
+        group_color: n.data.color ?? 'slate',
+        member_node_ids: n.data.memberNodeIds ?? [],
+      },
+      output: {},
+    };
+  }
+  const d = n.data;
+  const hasOutput = Boolean(
+    d.output && (d.output.url || d.output.thumbnail_url || d.output.text),
+  );
+  return {
+    id: n.id,
+    node_type: d.modality,
+    title: d.title || d.modality,
+    status: (hasOutput ? 'done' : 'idle') as 'done' | 'idle',
+    execution_mode: d.executionMode ?? 'manual',
+    position_x: n.position.x,
+    position_y: n.position.y,
+    ...(d.cardWidth ? { width: d.cardWidth } : {}),
+    ...(d.cardHeight ? { height: d.cardHeight } : {}),
+    config: {
+      prompt: d.prompt ?? '',
+      model: d.model ?? null,
+      params: d.params ?? {},
+      pin_color: d.pinColor ?? null,
+      pin_colors: d.pinColors ?? [],
+      card_color: d.cardColor ?? 'default',
+      locked: Boolean(d.locked),
+      agent_name: d.agentName,
+      agent_color: d.agentColor,
+    },
+    output: (d.output as Record<string, unknown> | undefined) ?? {},
+  };
+}
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -131,46 +197,173 @@ export function useCanvasHotkeys(opts: {
       if (runtime.refPickSession) return;
       if (isEditableElement(e.target)) return;
 
-      // Undo / Redo via zundo temporal store
-      if (mod && e.key.toLowerCase() === 'z') {
-        if (!canvas.canEditActiveCanvas) return;
-        e.preventDefault();
+      const runTemporalHistoryStep = (mode: 'undo' | 'redo') => {
+        const beforeCanvas = useCanvasStore.getState();
         const prevNodes = new Map(
-          canvas.nodes.map((n) => [
+          beforeCanvas.nodes.map((n) => [
             n.id,
             {
               x: n.position.x,
               y: n.position.y,
               w: n.type === 'groupNode' ? Number(n.style?.width ?? 0) : undefined,
               h: n.type === 'groupNode' ? Number(n.style?.height ?? 0) : undefined,
+              model: n.type === 'mediaNode' ? n.data.model : undefined,
+              paramsJson:
+                n.type === 'mediaNode' ? JSON.stringify(n.data.params ?? {}) : undefined,
             },
           ]),
         );
+        const prevEdges = new Map(
+          beforeCanvas.edges.map((ed) => [
+            ed.id,
+            {
+              source: ed.source,
+              target: ed.target,
+              sourceHandle: ed.sourceHandle ?? null,
+              targetHandle: ed.targetHandle ?? null,
+              metaJson: JSON.stringify(ed.data ?? {}),
+            },
+          ]),
+        );
+
         const temporalState = useCanvasStore.temporal.getState();
-        if (e.shiftKey) {
+        if (mode === 'redo') {
           temporalState.redo();
         } else {
           temporalState.undo();
         }
+
         const afterState = useCanvasStore.getState();
-        if (afterState.activeCanvasId) {
-          const cid = afterState.activeCanvasId;
-          for (const n of afterState.nodes) {
-            const prev = prevNodes.get(n.id);
-            if (!prev) continue;
-            const gw = n.type === 'groupNode' ? Number(n.style?.width ?? 0) : undefined;
-            const gh = n.type === 'groupNode' ? Number(n.style?.height ?? 0) : undefined;
-            const posChanged = prev.x !== n.position.x || prev.y !== n.position.y;
-            const sizeChanged = n.type === 'groupNode' && (prev.w !== gw || prev.h !== gh);
-            if (posChanged || sizeChanged) {
-              updateCanvasNodeApi(cid, n.id, {
-                position_x: n.position.x,
-                position_y: n.position.y,
-                ...(sizeChanged && gw && gh ? { width: gw, height: gh } : {}),
-              }).catch(() => {});
-            }
+        const cid = afterState.activeCanvasId;
+        if (!cid) return;
+
+        const afterNodeIds = new Set(afterState.nodes.map((n) => n.id));
+        const removedNodeIds: string[] = [];
+        for (const [oldNid] of prevNodes) {
+          if (!afterNodeIds.has(oldNid)) {
+            removedNodeIds.push(oldNid);
           }
         }
+        const createdNodesSnapshot = afterState.nodes.filter((n) => !prevNodes.has(n.id));
+
+        for (const n of afterState.nodes) {
+          const prev = prevNodes.get(n.id);
+          if (!prev) continue;
+          const gw = n.type === 'groupNode' ? Number(n.style?.width ?? 0) : undefined;
+          const gh = n.type === 'groupNode' ? Number(n.style?.height ?? 0) : undefined;
+          const posChanged = prev.x !== n.position.x || prev.y !== n.position.y;
+          const sizeChanged = n.type === 'groupNode' && (prev.w !== gw || prev.h !== gh);
+          const nextParamsJson =
+            n.type === 'mediaNode' ? JSON.stringify(n.data.params ?? {}) : undefined;
+          const cfgChanged =
+            n.type === 'mediaNode' &&
+            (prev.model !== n.data.model || prev.paramsJson !== nextParamsJson);
+          if (posChanged || sizeChanged || cfgChanged) {
+            const patchPayload = {
+              ...(posChanged ? { position_x: n.position.x, position_y: n.position.y } : {}),
+              ...(sizeChanged && gw && gh ? { width: gw, height: gh } : {}),
+              ...(cfgChanged && n.type === 'mediaNode'
+                ? {
+                    config: {
+                      prompt: n.data.prompt,
+                      model: n.data.model ?? null,
+                      params: n.data.params ?? {},
+                      pin_color: n.data.pinColor ?? null,
+                      pin_colors: n.data.pinColors ?? [],
+                      card_color: n.data.cardColor ?? 'default',
+                      locked: Boolean(n.data.locked),
+                      agent_name: n.data.agentName,
+                      agent_color: n.data.agentColor,
+                    },
+                  }
+                : {}),
+            };
+            void enqueueNodeMutation(n.id, () => updateCanvasNodeApi(cid, n.id, patchPayload));
+          }
+        }
+
+        // Serialize node create/delete + edge delete/create/update strictly in causal order
+        const afterEdgeIds = new Set(afterState.edges.map((ed) => ed.id));
+        const removedEdgeIds: string[] = [];
+        for (const [oldId] of prevEdges) {
+          if (!afterEdgeIds.has(oldId)) {
+            removedEdgeIds.push(oldId);
+          }
+        }
+        const edgesSnapshot = afterState.edges
+          .filter((ed) => afterNodeIds.has(ed.source) && afterNodeIds.has(ed.target))
+          .map((ed) => ({
+            id: ed.id,
+            source: ed.source,
+            target: ed.target,
+            sourceHandle: ed.sourceHandle ?? null,
+            targetHandle: ed.targetHandle ?? null,
+            slot: ed.data?.slot ?? null,
+            curMeta:
+              ed.data && typeof ed.data === 'object'
+                ? { ...(ed.data as Record<string, unknown>) }
+                : {},
+            curMetaJson: JSON.stringify(ed.data ?? {}),
+            prevEd: prevEdges.get(ed.id),
+          }));
+
+        enqueueTemporalGraphSync(async () => {
+          // 1. Delete removed edges first
+          for (const oldEdgeId of removedEdgeIds) {
+            await deleteCanvasEdgeApi(cid, oldEdgeId).catch(() => {});
+          }
+          // 2. Delete removed nodes (`force=true`)
+          for (const oldNid of removedNodeIds) {
+            await deleteCanvasNodeApi(cid, oldNid, true).catch(() => {});
+          }
+          // 3. Recreate restored nodes BEFORE restoring edges referencing them
+          for (const newNd of createdNodesSnapshot) {
+            await createCanvasNodeApi(cid, buildNodeCreatePayloadFromLumen(newNd)).catch(() => {});
+          }
+          // 4. Create / update restored or modified edges
+          for (const item of edgesSnapshot) {
+            if (!item.prevEd) {
+              await createCanvasEdgeApi(cid, {
+                id: item.id,
+                source_node_id: item.source,
+                target_node_id: item.target,
+                source_handle: item.sourceHandle,
+                target_handle: item.targetHandle,
+                ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
+              }).catch(() => {});
+            } else {
+              const endpointDiff =
+                item.prevEd.source !== item.source || item.prevEd.target !== item.target;
+              const handleDiff =
+                item.prevEd.sourceHandle !== item.sourceHandle ||
+                item.prevEd.targetHandle !== item.targetHandle;
+              if (endpointDiff) {
+                await deleteCanvasEdgeApi(cid, item.id).catch(() => {});
+                await createCanvasEdgeApi(cid, {
+                  id: item.id,
+                  source_node_id: item.source,
+                  target_node_id: item.target,
+                  source_handle: item.sourceHandle,
+                  target_handle: item.targetHandle,
+                  ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
+                }).catch(() => {});
+              } else if (handleDiff || item.prevEd.metaJson !== item.curMetaJson) {
+                await updateCanvasEdgeApi(cid, item.id, {
+                  source_handle: item.sourceHandle,
+                  target_handle: item.targetHandle,
+                  edge_meta: { ...item.curMeta, slot: item.slot },
+                }).catch(() => {});
+              }
+            }
+          }
+        });
+      };
+
+      // Undo / Redo via zundo temporal store
+      if (mod && e.key.toLowerCase() === 'z') {
+        if (!canvas.canEditActiveCanvas) return;
+        e.preventDefault();
+        runTemporalHistoryStep(e.shiftKey ? 'redo' : 'undo');
         return;
       }
 
@@ -178,7 +371,7 @@ export function useCanvasHotkeys(opts: {
       if (mod && e.key.toLowerCase() === 'y') {
         if (!canvas.canEditActiveCanvas) return;
         e.preventDefault();
-        useCanvasStore.temporal.getState().redo();
+        runTemporalHistoryStep('redo');
         return;
       }
 

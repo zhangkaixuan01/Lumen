@@ -42,7 +42,7 @@ export interface BranchMenuItem {
   Icon: typeof AlignLeft;
 }
 
-export const TEXT_IMAGE_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
+export const IMAGE_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
   {
     modality: 'text',
     title: '文本参考',
@@ -54,6 +54,45 @@ export const TEXT_IMAGE_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
     title: '图片参考',
     desc: '角色造型、构图与画风参考',
     Icon: ImageIcon,
+  },
+];
+
+export const TEXT_IMAGE_LEFT_CONTEXT_ITEMS = IMAGE_LEFT_CONTEXT_ITEMS;
+
+export const TEXT_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
+  ...IMAGE_LEFT_CONTEXT_ITEMS,
+  {
+    modality: 'video',
+    title: '视频参考',
+    desc: '视频内容理解与分镜拆解',
+    Icon: SquarePlay,
+  },
+  {
+    modality: 'audio',
+    title: '音频参考',
+    desc: '语音/配乐理解与台词提炼',
+    Icon: AudioLines,
+  },
+];
+
+export const VIDEO_SEEDANCE20_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
+  {
+    modality: 'text',
+    title: '文本参考',
+    desc: '镜头调度描述与台词脚本',
+    Icon: AlignLeft,
+  },
+  {
+    modality: 'image',
+    title: '图片参考',
+    desc: '首尾关键帧画面',
+    Icon: ImageIcon,
+  },
+  {
+    modality: 'video',
+    title: '上镜尾帧续拍',
+    desc: '提取上一段视频尾帧作为首尾帧',
+    Icon: SquarePlay,
   },
 ];
 
@@ -93,6 +132,26 @@ export const AUDIO_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
   },
 ];
 
+export const AUDIO_MUSIC_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
+  ...AUDIO_LEFT_CONTEXT_ITEMS,
+  {
+    modality: 'image',
+    title: '看图配乐参考',
+    desc: '依据画面光影与情绪生成配乐',
+    Icon: ImageIcon,
+  },
+];
+
+export const AUDIO_VOICE_LEFT_CONTEXT_ITEMS: BranchMenuItem[] = [
+  ...AUDIO_LEFT_CONTEXT_ITEMS,
+  {
+    modality: 'audio',
+    title: '音色克隆参考',
+    desc: '复刻参考人声音色与语调',
+    Icon: AudioLines,
+  },
+];
+
 export const DEFAULT_RIGHT_GENERATE_ITEMS: BranchMenuItem[] = [
   {
     modality: 'text',
@@ -120,12 +179,39 @@ export const DEFAULT_RIGHT_GENERATE_ITEMS: BranchMenuItem[] = [
   },
 ];
 
+export const VIDEO_RIGHT_GENERATE_ITEMS: BranchMenuItem[] = [
+  {
+    modality: 'video',
+    title: '续拍 / 参考视频',
+    desc: '尾帧接戏或参考运镜生成下一镜',
+    Icon: SquarePlay,
+  },
+  {
+    modality: 'text',
+    title: '衍生文本解析',
+    desc: '多模态审片、提炼剧情与分镜脚本',
+    Icon: AlignLeft,
+  },
+];
+
 export const AUDIO_RIGHT_GENERATE_ITEMS: BranchMenuItem[] = [
   {
     modality: 'video',
-    title: '衍生视频',
+    title: '衍生音驱视频',
     desc: '结合当前音频生成音画同步镜头',
     Icon: SquarePlay,
+  },
+  {
+    modality: 'audio',
+    title: '衍生克隆配音',
+    desc: '克隆当前音色合成新台词',
+    Icon: AudioLines,
+  },
+  {
+    modality: 'text',
+    title: '衍生文本解析',
+    desc: '听音转写与音频内容提炼',
+    Icon: AlignLeft,
   },
 ];
 

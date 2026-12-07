@@ -79,6 +79,7 @@ STAGE_B_OP_TIMEOUT_SEC = 90.0
 MEDIA_STUDIO_OPS = frozenset(
     {
         "video_clip",
+        "video_breakdown",
         "extract_video_frame",
         "audio_clip",
         "image_process",
@@ -1579,6 +1580,58 @@ async def _stage_a_and_b_prepare_media(
                 }
                 _register_virtual_spec(v_rc, ref=ref)
 
+        elif op_name == "video_breakdown":
+            tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            if tspec is None or tspec["is_group"] or tspec["node_type"] != "video":
+                staged_media[idx] = {"ok": False, "error": "未找到目标视频节点"}
+                continue
+            if (not tspec["url"] and not tspec.get("from_stage_b_ref")) or is_svg_video_output(
+                dict(tspec.get("output") or {})
+            ):
+                staged_media[idx] = {"ok": False, "error": "目标视频节点尚未生成或上传真实视频文件"}
+                continue
+            auth_err = await _verify_stage_a_spec_authorized(tspec)
+            if auth_err:
+                staged_media[idx] = {"ok": False, "error": auth_err, "refused": True}
+                continue
+            sens_raw = str(raw_op.get("sensitivity") or "auto").strip().lower()
+            sens_val: Literal["auto", "fine", "coarse"] = (
+                "fine" if sens_raw == "fine" else ("coarse" if sens_raw == "coarse" else "auto")
+            )
+            max_shots_vb = max(2, min(16, _safe_int(raw_op.get("max_shots"), 8)))
+            ref = str(raw_op.get("ref") or "").strip() or None
+            stage_a_jobs[idx] = {
+                "op": "video_breakdown",
+                "target_spec": _clone_vspec(tspec),
+                "max_shots": max_shots_vb,
+                "sensitivity": sens_val,
+                "adaptation_hint": str(raw_op.get("adaptation_hint") or "").strip()[:600] or None,
+                "ref": ref,
+            }
+            if ref:
+                v_vb_grp = {
+                    "id": f"virt_grp_vb_{idx}",
+                    "ref": ref,
+                    "from_stage_b_ref": None,
+                    "node_type": "text",
+                    "title": str(raw_op.get("group_title") or f"分镜拉片 · {tspec['title']}"),
+                    "is_group": True,
+                    "position_x": _safe_float(tspec.get("position_x"), 180.0) + 420.0,
+                    "position_y": _safe_float(tspec.get("position_y"), 180.0),
+                    "url": "",
+                    "object_key": None,
+                    "mime_type": "",
+                    "last_frame_url": "",
+                    "text": "",
+                    "transcript": "",
+                    "prompt": "",
+                    "output": {},
+                    "config": {"is_group": True, "member_node_ids": []},
+                    "orm_node": None,
+                    "auth_orm_node": None,
+                }
+                _register_virtual_spec(v_vb_grp, ref=ref)
+
     # Always close clean PostgreSQL/SQLite read transaction BEFORE Stage B runs FFmpeg/Pillow/HTTP!
     await _release_clean_read_tx()
 
@@ -2320,6 +2373,66 @@ async def _stage_a_and_b_prepare_media(
                                 "url": stored_rc.public_url,
                                 "object_key": stored_rc.object_key,
                             }
+
+                    elif op_type == "video_breakdown":
+                        from app.services.video_breakdown import (
+                            VideoBreakdownAnalyzeRequest,
+                            run_video_breakdown_pipeline_lockfree,
+                        )
+
+                        tspec_vb = _hydrate_from_staged_ref(job["target_spec"])
+                        async def _do_video_breakdown(
+                            tspec_vb: dict[str, Any] = tspec_vb,
+                            tmp_dir: Path = tmp_dir,
+                            job: dict[str, Any] = job,
+                            op_uploaded_keys: list[str] = op_uploaded_keys,
+                        ) -> dict[str, Any]:
+                            src_path_vb = await asyncio.to_thread(
+                                load_studio_media_to_path_sync,
+                                tspec_vb["url"],
+                                tmp_dir,
+                                filename_prefix="src_vb",
+                                default_ext=".mp4",
+                                storage=deps.storage,
+                                object_key=tspec_vb.get("object_key"),
+                            )
+                            vout_vb = dict(tspec_vb.get("output") or {})
+                            fb_ratio_vb = str(
+                                vout_vb.get("ratio")
+                                or ((tspec_vb.get("config") or {}).get("params") or {}).get("ratio")
+                                or "16:9"
+                            )
+                            vb_req = VideoBreakdownAnalyzeRequest(
+                                max_shots=job["max_shots"],
+                                sensitivity=job["sensitivity"],
+                                adaptation_hint=job["adaptation_hint"],
+                            )
+                            return await run_video_breakdown_pipeline_lockfree(
+                                canvas_id=deps.canvas_id,
+                                raw_url=str(tspec_vb["url"] or ""),
+                                vout=vout_vb,
+                                fallback_ratio=fb_ratio_vb,
+                                src_video_path=src_path_vb,
+                                src_mime_type=str(tspec_vb.get("mime_type") or "video/mp4"),
+                                src_video_bytes=None,
+                                payload=vb_req,
+                                models=deps.models,
+                                store=deps.storage,
+                                work_dir=tmp_dir,
+                                uploaded_keys_out=op_uploaded_keys,
+                                total_budget_sec=STAGE_B_OP_TIMEOUT_SEC - 6.0,
+                            )
+
+                        vb_res = await asyncio.wait_for(
+                            _do_video_breakdown(),
+                            timeout=STAGE_B_OP_TIMEOUT_SEC,
+                        )
+                        all_uploaded_keys.extend(op_uploaded_keys)
+                        staged_media[idx] = {
+                            "ok": True,
+                            **vb_res,
+                            "uploaded_keys": op_uploaded_keys,
+                        }
                 finally:
                     # Kill & reap any timed-out child `ffmpeg` processes BEFORE `TemporaryDirectory` cleanup!
                     if cancel_token.has_active_procs():
@@ -4127,7 +4240,22 @@ async def execute_canvas_ops_batch(
                     results_lines.append(f"#{idx + 1} save_to_assets 失败: 节点暂无可保存的内容")
                     continue
                 storage_provider_name = "local"
-                obj_key = str(out.get("object_key") or f"node/{target.id}")
+                raw_out_obj_key = str(out.get("object_key") or "").strip()
+                if raw_out_obj_key:
+                    from app.agents.perception import _is_local_object_key_authorized
+
+                    key_ok = await _is_local_object_key_authorized(
+                        raw_out_obj_key,
+                        node=target,
+                        db=db,
+                        requester_user_id=deps.requester_user_id,
+                    )
+                    if not key_ok:
+                        results_lines.append(
+                            f"#{idx + 1} save_to_assets 拒绝: 无权绑定目标节点的本地存储对象"
+                        )
+                        continue
+                obj_key = raw_out_obj_key or f"node/{target.id}"
                 pub_url = url
                 mime_val = str(
                     out.get("mime_type")
@@ -6472,6 +6600,155 @@ async def execute_canvas_ops_batch(
                     f"（{rc_clip_cnt} 镜 · {rc_ratio} · {rc_dur}s）"
                 )
                 summary_tags.append("合成粗剪成片")
+
+            elif op_name == "video_breakdown":
+                from app.services.video_breakdown import (
+                    VideoBreakdownApplyRequest,
+                    VideoBreakdownShotApplyItem,
+                    apply_video_breakdown_to_canvas,
+                )
+
+                s_res = staged_media.get(idx)
+                if not s_res or not s_res.get("ok"):
+                    err_msg = (s_res or {}).get("error") or "分镜拉片预处理失败"
+                    tag = "拒绝" if (s_res or {}).get("refused") else "失败"
+                    results_lines.append(f"#{idx + 1} video_breakdown {tag}: {err_msg}")
+                    continue
+
+                target = _resolve_node(str(raw_op.get("target") or ""))
+                if target is None or is_group_node(target) or target.node_type != "video":
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(f"#{idx + 1} video_breakdown 失败: 目标视频节点不存在")
+                    continue
+
+                eff_uid_vb_c = str(deps.requester_user_id or canvas.user_id or "")
+                apply_shots: list[VideoBreakdownShotApplyItem] = []
+                for st_item in list(s_res.get("staged_shots") or []):
+                    stored_img = st_item["stored_img"]
+                    stored_thumb = st_item["stored_thumb"]
+                    s_idx = int(st_item["index"])
+                    s_title = str(st_item["title"])
+                    ast = Asset(
+                        id=generate_id("ast"),
+                        canvas_id=deps.canvas_id,
+                        media_type="image",
+                        storage_provider=stored_img.provider,
+                        object_key=stored_img.object_key,
+                        public_url=stored_img.public_url,
+                        thumbnail_url=stored_thumb.public_url,
+                        mime_type="image/jpeg",
+                        file_size=stored_img.size,
+                        meta={
+                            "user_id": eff_uid_vb_c,
+                            "source_node_id": target.id,
+                            "title": f"镜{s_idx:02d} · {s_title} (原片首帧)",
+                            "saved": False,
+                        },
+                    )
+                    db.add(ast)
+                    await db.flush()
+                    apply_shots.append(
+                        VideoBreakdownShotApplyItem(
+                            index=s_idx,
+                            title=s_title,
+                            start_sec=float(st_item["start_sec"]),
+                            end_sec=float(st_item["end_sec"]),
+                            first_frame_url=stored_img.public_url,
+                            thumbnail_url=stored_thumb.public_url,
+                            first_frame_object_key=stored_img.object_key,
+                            first_frame_asset_id=ast.id,
+                            shot_scale=st_item["shot_scale"],
+                            camera_angle=st_item["camera_angle"],
+                            camera_movement=st_item["camera_movement"],
+                            action_desc=st_item["action_desc"],
+                            audio_dialogue=st_item["audio_dialogue"],
+                            image_prompt=st_item["image_prompt"],
+                            video_prompt=st_item["video_prompt"],
+                        )
+                    )
+
+                def _flag_bool(val: Any, default: bool) -> bool:
+                    if val is None:
+                        return default
+                    if isinstance(val, bool):
+                        return val
+                    if isinstance(val, str):
+                        return val.strip().lower() not in ("false", "0", "no", "off", "")
+                    return bool(val)
+
+                inc_rep = _flag_bool(raw_op.get("include_replication_skeleton"), True)
+                inc_sum = _flag_bool(raw_op.get("include_summary_card"), True)
+                conn_orig = _flag_bool(raw_op.get("connect_original_frame_to_replica"), False)
+                grp_title_vb = str(raw_op.get("group_title") or "").strip()[:160] or None
+                ref_vb = str(raw_op.get("ref") or "").strip() or None
+
+                orm_out = await apply_video_breakdown_to_canvas(
+                    db=db,
+                    node=target,
+                    requester_user_id=eff_uid_vb_c,
+                    payload=VideoBreakdownApplyRequest(
+                        group_title=grp_title_vb,
+                        include_summary_card=inc_sum,
+                        include_replication_skeleton=inc_rep,
+                        connect_original_frame_to_replica=conn_orig,
+                        extract_shot_clips=False,
+                        aspect_ratio=str(s_res.get("aspect_ratio") or "16:9"),
+                        summary=s_res.get("summary"),
+                        shots=apply_shots,
+                    ),
+                    storage=deps.storage,
+                    publish_sse=False,
+                    commit=False,
+                    existing_nodes_override=[n for n in all_nodes if n.id not in removed_node_ids],
+                    return_orm=True,
+                )
+
+                vb_grp: CanvasNode = orm_out["group_node"]
+                vb_members: list[CanvasNode] = list(orm_out["member_nodes"])
+                vb_edges: list[CanvasEdge] = list(orm_out["orm_edges"])
+
+                for m_nd in vb_members:
+                    all_nodes.append(m_nd)
+                    by_id[m_nd.id] = m_nd
+                    deps.aliases.register_node(m_nd)
+                    upserted_nodes[m_nd.id] = m_nd
+                    _touch(m_nd.id)
+                    new_changeset_entries.append(
+                        {"kind": "create_node", "node_id": m_nd.id, "title": m_nd.title}
+                    )
+
+                all_nodes.append(vb_grp)
+                by_id[vb_grp.id] = vb_grp
+                al_vb_grp = deps.aliases.register_node(vb_grp, ref=ref_vb)
+                if ref_vb:
+                    deps.aliases.bind_ref(ref_vb, vb_grp.id)
+                upserted_nodes[vb_grp.id] = vb_grp
+                _touch(vb_grp.id)
+                new_changeset_entries.append(
+                    {"kind": "create_group", "node_id": vb_grp.id, "title": vb_grp.title}
+                )
+
+                for ed_vb in vb_edges:
+                    all_edges.append(ed_vb)
+                    edge_by_id[ed_vb.id] = ed_vb
+                    upserted_edges[ed_vb.id] = ed_vb
+                    new_changeset_entries.append({"kind": "create_edge", "edge_id": ed_vb.id})
+
+                rep_aliases = [
+                    deps.aliases.alias_of(m.id)
+                    for m in vb_members
+                    if m.status == "idle"
+                ]
+                rep_note = (
+                    f"，待生成复刻骨架：{', '.join(rep_aliases)}"
+                    if rep_aliases
+                    else ""
+                )
+                results_lines.append(
+                    f"#{idx + 1} 已完成视频分镜拉片并铺入分组 {al_vb_grp}「{vb_grp.title}」"
+                    f"（共 {len(apply_shots)} 镜 · 画幅 {s_res.get('aspect_ratio')}{rep_note}）"
+                )
+                summary_tags.append("视频分镜拉片")
 
             else:
                 results_lines.append(f"#{idx + 1} 未知操作类型: {op_name}")

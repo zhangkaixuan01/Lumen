@@ -14,23 +14,31 @@ import { createPortal } from 'react-dom';
 import {
   Background,
   BackgroundVariant,
+  type Connection,
+  type FinalConnectionState,
+  type IsValidConnection,
   MiniMap,
+  type OnConnectEnd,
+  type OnConnectStart,
+  type OnNodeDrag,
+  type OnReconnect,
   Panel,
   PanOnScrollMode,
   ReactFlow,
   ReactFlowProvider,
+  type SelectionDragHandler,
   SelectionMode,
   useReactFlow,
   useStore,
-  type OnNodeDrag,
-  type SelectionDragHandler,
 } from '@xyflow/react';
 import {
+  AlertCircle,
   Check,
   ClipboardPaste,
   Compass,
   Eye,
   Image as ImageIcon,
+  Link2,
   MessageCircle,
   MoreHorizontal,
   Music,
@@ -66,15 +74,24 @@ import {
 } from '@/lib/api';
 import { getAvatarGradient } from '@/lib/avatar';
 import { getClientId } from '@/lib/clientId';
+import {
+  type DropCreateCandidate,
+  getCompatibleDropCreateCandidates,
+  validateCanvasConnection,
+} from '@/lib/connectionValidator';
 import { layoutGraphWithElk } from '@/lib/elkLayout';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { CanvasCommentItem, LumenNode } from '@/types/canvas';
+import {
+  useRuntimeStore,
+  type WireDragNodeEligibility,
+  type WireDragSession,
+} from '@/store/useRuntimeStore';
+import type { CanvasCommentItem, LumenEdge, LumenNode } from '@/types/canvas';
 
 const AssetLibraryDrawer = lazy(() =>
   import('@/components/overlays').then((m) => ({
@@ -167,6 +184,169 @@ export function normalizeCanvasShiftWheel(e: ReactWheelEvent<HTMLElement>) {
   }
 }
 
+function getPointerClientCoords(
+  event: globalThis.MouseEvent | TouchEvent | MouseEvent,
+): { x: number; y: number } | null {
+  if ('changedTouches' in event && event.changedTouches && event.changedTouches.length > 0) {
+    const t = event.changedTouches[0]!;
+    return { x: t.clientX, y: t.clientY };
+  }
+  if ('touches' in event && event.touches && event.touches.length > 0) {
+    const t = event.touches[0]!;
+    return { x: t.clientX, y: t.clientY };
+  }
+  if ('clientX' in event && typeof event.clientX === 'number') {
+    return { x: event.clientX, y: event.clientY };
+  }
+  return null;
+}
+
+function findMediaNodeIdAtScreenPoint(clientX: number, clientY: number): string | null {
+  if (typeof document === 'undefined' || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    return null;
+  }
+  const stack = document.elementsFromPoint(clientX, clientY);
+  const nodes = useCanvasStore.getState().nodes;
+  for (const el of stack) {
+    const htmlEl = el as HTMLElement;
+    // Do NOT pierce through floating toolbars, chrome panels, modals, or popovers onto occluded nodes underneath!
+    if (
+      htmlEl.closest?.(
+        '.react-flow__node-toolbar, .react-flow__panel, [data-canvas-popover], [data-lumen-popover], [aria-modal="true"], header, aside',
+      )
+    ) {
+      return null;
+    }
+    const wrapper = htmlEl.closest?.('.react-flow__node[data-id]');
+    if (!wrapper) continue;
+    const nid = wrapper.getAttribute('data-id');
+    if (!nid) continue;
+    const found = nodes.find((n) => n.id === nid && !n.hidden);
+    if (found && found.type === 'mediaNode') {
+      return nid;
+    }
+  }
+  return null;
+}
+
+function buildPrecomputedWireDragSession(
+  anchorNodeId: string,
+  handleType: 'source' | 'target',
+  excludeEdgeId?: string,
+): WireDragSession {
+  const { nodes, edges } = useCanvasStore.getState();
+  const nodeRuntime = useRuntimeStore.getState().nodeRuntime;
+  const eligibilityByNodeId: Record<string, WireDragNodeEligibility> = {};
+  for (const nd of nodes) {
+    if (nd.hidden || nd.type !== 'mediaNode' || nd.id === anchorNodeId) continue;
+    const res = validateCanvasConnection({
+      sourceId: handleType === 'source' ? anchorNodeId : nd.id,
+      targetId: handleType === 'source' ? nd.id : anchorNodeId,
+      nodes,
+      edges,
+      excludeEdgeId,
+      nodeRuntimeById: nodeRuntime,
+    });
+    eligibilityByNodeId[nd.id] = {
+      ok: res.ok,
+      reason: res.reason,
+      resolvedSlot: res.resolvedSlot,
+      adaptationNotice: res.adaptationNotice,
+    };
+  }
+  return {
+    anchorNodeId,
+    handleType,
+    excludeEdgeId,
+    eligibilityByNodeId,
+  };
+}
+
+const WIRE_CURSOR_SLOT_LABELS: Record<string, string> = {
+  first_frame: '首帧',
+  last_frame: '尾帧',
+  reference: '参考',
+  audio_drive: '音驱',
+  video_ref: '视频参考',
+};
+
+const WireDragCursorFeedback = memo(function WireDragCursorFeedback() {
+  const session = useRuntimeStore((s) => s.wireDragSession);
+  const [hoverState, setHoverState] = useState<{
+    x: number;
+    y: number;
+    hoveredNodeId: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!session) {
+      setHoverState(null);
+      return;
+    }
+    const onMove = (ev: PointerEvent) => {
+      const hid = findMediaNodeIdAtScreenPoint(ev.clientX, ev.clientY);
+      setHoverState({
+        x: ev.clientX,
+        y: ev.clientY,
+        hoveredNodeId: hid && hid !== session.anchorNodeId ? hid : null,
+      });
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    return () => window.removeEventListener('pointermove', onMove);
+  }, [session]);
+
+  if (!session || !hoverState || !hoverState.hoveredNodeId || typeof document === 'undefined') {
+    return null;
+  }
+
+  const el = session.eligibilityByNodeId[hoverState.hoveredNodeId];
+  if (!el) return null;
+
+  const slotText = el.resolvedSlot ? WIRE_CURSOR_SLOT_LABELS[el.resolvedSlot] : '';
+
+  return createPortal(
+    <>
+      <style>
+        {el.ok
+          ? `.react-flow__connection-path { stroke: var(--lm-accent) !important; stroke-width: 2.25px !important; }`
+          : `.react-flow__connection-path { stroke: var(--lm-danger) !important; stroke-width: 2px !important; stroke-dasharray: 5 4 !important; }`}
+      </style>
+      <div
+        style={{
+          zIndex: LAYERS.CONTEXT_PORTAL,
+          left: Math.min(window.innerWidth - 290, hoverState.x + 14),
+          top: Math.min(window.innerHeight - 56, hoverState.y + 14),
+        }}
+        className={`pointer-events-none fixed flex max-w-[276px] items-center gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-[11px] font-medium shadow-lm-lg backdrop-blur-md ${
+          el.ok
+            ? 'border-accent/45 bg-elevated/96 text-fg'
+            : 'border-danger/45 bg-elevated/96 text-danger'
+        }`}
+      >
+        {el.ok ? (
+          <>
+            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2.25} />
+            <span className=" leading-snug">
+              {session.handleType === 'target'
+                ? '松手接入为上游输入'
+                : slotText
+                  ? `松手连接 · 绑定${slotText}`
+                  : '松手建立连接'}
+              {el.adaptationNotice ? `（${el.adaptationNotice}）` : ''}
+            </span>
+          </>
+        ) : (
+          <>
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" strokeWidth={2} />
+            <span className="leading-snug">{el.reason || '当前两节点不支持连接'}</span>
+          </>
+        )}
+      </div>
+    </>,
+    document.body,
+  );
+});
+
 interface FlowStageProps {
   stageRef: { readonly current: HTMLElement | null };
   canEdit: boolean;
@@ -175,6 +355,21 @@ interface FlowStageProps {
   resolvedTheme: 'light' | 'dark';
   isDark: boolean;
   minimapVisible: boolean;
+  isValidConnection: IsValidConnection<LumenEdge>;
+  onConnectStart: OnConnectStart;
+  onConnectEnd: OnConnectEnd;
+  onReconnect: OnReconnect<LumenEdge>;
+  onReconnectStart: (
+    event: MouseEvent,
+    edge: LumenEdge,
+    handleType: 'source' | 'target',
+  ) => void;
+  onReconnectEnd: (
+    event: globalThis.MouseEvent | TouchEvent,
+    edge: LumenEdge,
+    handleType: 'source' | 'target',
+    connectionState: FinalConnectionState,
+  ) => void;
   onPaneClick: (e: MouseEvent) => void;
   onPaneContextMenu: (e: MouseEvent | globalThis.MouseEvent) => void;
   onNodeDragStart: OnNodeDrag<LumenNode>;
@@ -315,6 +510,12 @@ const FlowStage = memo(function FlowStage({
   resolvedTheme,
   isDark,
   minimapVisible,
+  isValidConnection,
+  onConnectStart,
+  onConnectEnd,
+  onReconnect,
+  onReconnectStart,
+  onReconnectEnd,
   onPaneClick,
   onPaneContextMenu,
   onNodeDragStart,
@@ -391,6 +592,17 @@ const FlowStage = memo(function FlowStage({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
+        connectOnClick={false}
+        connectionDragThreshold={6}
+        isValidConnection={isValidConnection}
+        connectionRadius={32}
+        onConnectStart={onConnectStart}
+        onConnectEnd={onConnectEnd}
+        edgesReconnectable={canEdit && !canvasInteractiveLocked && !isRefPicking}
+        reconnectRadius={22}
+        onReconnect={onReconnect}
+        onReconnectStart={onReconnectStart}
+        onReconnectEnd={onReconnectEnd}
         onPaneClick={onPaneClick}
         onPaneContextMenu={onPaneContextMenu}
         onMoveStart={(e) => {
@@ -539,6 +751,23 @@ function CanvasInner() {
     flowY: number;
   } | null>(null);
 
+  // Drop-wire-on-empty-canvas Quick Create & Auto-Connect Menu
+  const [wireDropMenu, setWireDropMenu] = useState<{
+    screenX: number;
+    screenY: number;
+    flowX: number;
+    flowY: number;
+    anchorNodeId: string;
+    anchorTitle: string;
+    direction: 'downstream' | 'upstream';
+    candidates: DropCreateCandidate[];
+  } | null>(null);
+  const connectStartScreenRef = useRef<{ x: number; y: number } | null>(null);
+  const pendingDragArmCleanupRef = useRef<(() => void) | null>(null);
+  const lastWireDropOpenedAtRef = useRef<number>(0);
+  const reconnectHandledRef = useRef<boolean>(false);
+  const reconnectingEdgeIdRef = useRef<string | null>(null);
+
   // Comment / Annotation draft pin & active discussion popover
   const [draftPin, setDraftPin] = useState<{
     flowX: number;
@@ -556,6 +785,7 @@ function CanvasInner() {
   useEffect(() => {
     if (!canEditActiveCanvas) {
       setPaneMenu(null);
+      setWireDropMenu(null);
       setDraftPin(null);
       setDraftPinText('');
       setEditingCommentId(null);
@@ -680,9 +910,10 @@ function CanvasInner() {
   }, [refPickSession, handleConfirmRefPick]);
 
   useEscapeLayer(
-    Boolean(paneMenu || draftPin),
+    Boolean(paneMenu || wireDropMenu || draftPin),
     () => {
       setPaneMenu(null);
+      setWireDropMenu(null);
       setDraftPin(null);
       return true;
     },
@@ -698,13 +929,14 @@ function CanvasInner() {
     LAYERS.CANVAS_FLOATING,
   );
 
-  // Close blank-canvas context menu / draft pin / active comment popover when clicking anywhere outside
+  // Close blank-canvas context menu / wire drop menu / draft pin / active comment popover when clicking anywhere outside
   useEffect(() => {
-    if (!paneMenu && !draftPin && !activeCommentId) return;
+    if (!paneMenu && !wireDropMenu && !draftPin && !activeCommentId) return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target?.closest('[data-canvas-popover="true"]')) {
         setPaneMenu(null);
+        setWireDropMenu(null);
         setDraftPin(null);
         setActiveCommentId(null);
       }
@@ -713,7 +945,7 @@ function CanvasInner() {
     return () => {
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [paneMenu, draftPin, activeCommentId]);
+  }, [paneMenu, wireDropMenu, draftPin, activeCommentId]);
 
   const getViewportCenter = useCallback(() => {
     const rect =
@@ -879,25 +1111,32 @@ function CanvasInner() {
   useEffect(() => {
     if (!viewportFocusRequest) return;
     const targetIds = viewportFocusRequest.nodeIds;
+    let raf2 = 0;
 
-    const raf = window.requestAnimationFrame(() => {
-      if (targetIds && targetIds.length > 0) {
-        const curNodes = useCanvasStore.getState().nodes;
-        const existingIds = targetIds.filter((id) => curNodes.some((n) => n.id === id));
-        if (existingIds.length > 0) {
-          void fitView({
-            nodes: existingIds.map((id) => ({ id })),
-            padding: 0.28,
-            maxZoom: DEFAULT_CANVAS_ZOOM,
-            duration: 420,
-          });
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        if (targetIds && targetIds.length > 0) {
+          const curNodes = useCanvasStore.getState().nodes;
+          const existingIds = targetIds.filter((id) => curNodes.some((n) => n.id === id));
+          if (existingIds.length > 0) {
+            void fitView({
+              nodes: existingIds.map((id) => ({ id })),
+              includeHiddenNodes: true,
+              padding: 0.28,
+              maxZoom: DEFAULT_CANVAS_ZOOM,
+              duration: 420,
+            });
+          }
         }
-      }
-      if (useRuntimeStore.getState().viewportFocusRequest === viewportFocusRequest) {
-        requestViewportFocus(null);
-      }
+        if (useRuntimeStore.getState().viewportFocusRequest === viewportFocusRequest) {
+          requestViewportFocus(null);
+        }
+      });
     });
-    return () => window.cancelAnimationFrame(raf);
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
   }, [viewportFocusRequest, requestViewportFocus, fitView]);
 
   // Auto-dismiss ignored viewport suggestion pill after 16s
@@ -944,9 +1183,216 @@ function CanvasInner() {
     );
   }, [setGraph, fitView]);
 
+  const isValidCanvasConnection: IsValidConnection<LumenEdge> = useCallback((edgeOrConn) => {
+    const srcId = edgeOrConn.source;
+    const tgtId = edgeOrConn.target;
+    if (!srcId || !tgtId || srcId === tgtId) return false;
+    const sess = useRuntimeStore.getState().wireDragSession;
+    if (sess) {
+      if (sess.handleType === 'source' && sess.anchorNodeId === srcId) {
+        return Boolean(sess.eligibilityByNodeId[tgtId]?.ok);
+      }
+      if (sess.handleType === 'target' && sess.anchorNodeId === tgtId) {
+        return Boolean(sess.eligibilityByNodeId[srcId]?.ok);
+      }
+    }
+    const { nodes: curNodes, edges: curEdges } = useCanvasStore.getState();
+    return validateCanvasConnection({
+      sourceId: srcId,
+      targetId: tgtId,
+      nodes: curNodes,
+      edges: curEdges,
+      excludeEdgeId: sess?.excludeEdgeId,
+      nodeRuntimeById: useRuntimeStore.getState().nodeRuntime,
+    }).ok;
+  }, []);
+
+  const handleConnectStart: OnConnectStart = useCallback(
+    (event, params) => {
+      // `@xyflow/react` invokes `onConnectStart` right after `onReconnectStart`; skip during edge reconnect!
+      if (reconnectingEdgeIdRef.current) return;
+      markCanvasInteraction();
+      pendingDragArmCleanupRef.current?.();
+      pendingDragArmCleanupRef.current = null;
+      const startCoords = getPointerClientCoords(event);
+      connectStartScreenRef.current = startCoords;
+      if (
+        !params.nodeId ||
+        (params.handleType !== 'source' && params.handleType !== 'target')
+      ) {
+        return;
+      }
+      const anchorId = params.nodeId;
+      const hType = params.handleType;
+      // Only activate wire-drag traffic-light session once pointer actually drags >= 6px
+      // so a quick click on `+` opens the branch menu cleanly with zero canvas flash!
+      const onArmMove = (ev: PointerEvent) => {
+        if (
+          !startCoords ||
+          Math.hypot(ev.clientX - startCoords.x, ev.clientY - startCoords.y) >= 6
+        ) {
+          window.removeEventListener('pointermove', onArmMove);
+          pendingDragArmCleanupRef.current = null;
+          setPaneMenu(null);
+          setWireDropMenu(null);
+          useRuntimeStore
+            .getState()
+            .setWireDragSession(buildPrecomputedWireDragSession(anchorId, hType));
+        }
+      };
+      window.addEventListener('pointermove', onArmMove, { passive: true });
+      pendingDragArmCleanupRef.current = () => {
+        window.removeEventListener('pointermove', onArmMove);
+      };
+    },
+    [markCanvasInteraction],
+  );
+
+  const handleConnectEnd: OnConnectEnd = useCallback(
+    (event, connectionState) => {
+      pendingDragArmCleanupRef.current?.();
+      pendingDragArmCleanupRef.current = null;
+      if (reconnectingEdgeIdRef.current) {
+        connectStartScreenRef.current = null;
+        return;
+      }
+      const sess = useRuntimeStore.getState().wireDragSession;
+      useRuntimeStore.getState().setWireDragSession(null);
+      const startPt = connectStartScreenRef.current;
+      connectStartScreenRef.current = null;
+
+      // If pointer moved < 6px, `sess` was never armed (user simply clicked `+` to open branch menu)
+      if (!sess || !useCanvasStore.getState().canEditActiveCanvas) return;
+      // If React Flow already snapped onto a valid Handle, `onConnect` already ran
+      if (connectionState.isValid && connectionState.toNode) return;
+
+      const coords = getPointerClientCoords(event);
+      if (!coords) return;
+
+      // 1. Whole-card magnetic snap: dropping anywhere onto a MediaNode card body connects (or shows specific incompat toast!)
+      const hitMediaNodeId = findMediaNodeIdAtScreenPoint(coords.x, coords.y);
+      if (hitMediaNodeId) {
+        if (hitMediaNodeId === sess.anchorNodeId) return;
+        const conn: Connection =
+          sess.handleType === 'source'
+            ? {
+                source: sess.anchorNodeId,
+                target: hitMediaNodeId,
+                sourceHandle: null,
+                targetHandle: null,
+              }
+            : {
+                source: hitMediaNodeId,
+                target: sess.anchorNodeId,
+                sourceHandle: null,
+                targetHandle: null,
+              };
+        useCanvasStore.getState().onConnect(conn);
+        return;
+      }
+
+      // 2. Dropped onto empty canvas (require >= 24px intentional drag): open compatible quick-create & auto-connect menu
+      if (startPt && Math.hypot(coords.x - startPt.x, coords.y - startPt.y) < 24) {
+        return;
+      }
+      const anchorNode = useCanvasStore
+        .getState()
+        .nodes.find((n) => n.id === sess.anchorNodeId);
+      if (!anchorNode || anchorNode.type !== 'mediaNode') return;
+
+      const direction = sess.handleType === 'source' ? 'downstream' : 'upstream';
+      const candidates = getCompatibleDropCreateCandidates(anchorNode, direction);
+      if (candidates.length === 0) return;
+
+      const flowPos = screenToFlowPosition({ x: coords.x, y: coords.y });
+      lastWireDropOpenedAtRef.current = performance.now();
+      setWireDropMenu({
+        screenX: coords.x,
+        screenY: coords.y,
+        flowX: flowPos.x,
+        flowY: flowPos.y,
+        anchorNodeId: anchorNode.id,
+        anchorTitle: anchorNode.data.title || anchorNode.data.modality,
+        direction,
+        candidates,
+      });
+    },
+    [screenToFlowPosition],
+  );
+
+  const handleReconnectStart = useCallback(
+    (_event: MouseEvent, edge: LumenEdge, handleType: 'source' | 'target') => {
+      markCanvasInteraction();
+      pendingDragArmCleanupRef.current?.();
+      pendingDragArmCleanupRef.current = null;
+      reconnectingEdgeIdRef.current = edge.id;
+      reconnectHandledRef.current = false;
+      setPaneMenu(null);
+      setWireDropMenu(null);
+      // In `@xyflow/react` v12 `EdgeUpdateAnchors`, `handleType` is ALREADY `oppositeHandle.type`
+      // (i.e. `'source'` when dragging the target arrowhead while `edge.source` stays fixed!).
+      const fixedAnchorId = handleType === 'source' ? edge.source : edge.target;
+      const fixedHandleType: 'source' | 'target' = handleType === 'source' ? 'source' : 'target';
+      useRuntimeStore
+        .getState()
+        .setWireDragSession(
+          buildPrecomputedWireDragSession(fixedAnchorId, fixedHandleType, edge.id),
+        );
+    },
+    [markCanvasInteraction],
+  );
+
+  const handleReconnect: OnReconnect<LumenEdge> = useCallback((oldEdge, newConnection) => {
+    reconnectHandledRef.current = true;
+    useCanvasStore.getState().reconnectEdge(oldEdge, newConnection);
+  }, []);
+
+  const handleReconnectEnd = useCallback(
+    (
+      event: globalThis.MouseEvent | TouchEvent,
+      edge: LumenEdge,
+      handleType: 'source' | 'target',
+    ) => {
+      reconnectingEdgeIdRef.current = null;
+      useRuntimeStore.getState().setWireDragSession(null);
+      if (reconnectHandledRef.current) {
+        reconnectHandledRef.current = false;
+        return;
+      }
+      const coords = getPointerClientCoords(event);
+      if (!coords) return;
+      const hitMediaNodeId = findMediaNodeIdAtScreenPoint(coords.x, coords.y);
+      const fixedAnchorId = handleType === 'source' ? edge.source : edge.target;
+      if (hitMediaNodeId && hitMediaNodeId !== fixedAnchorId) {
+        const nextConn: Connection =
+          handleType === 'source'
+            ? {
+                source: edge.source,
+                target: hitMediaNodeId,
+                sourceHandle: edge.sourceHandle ?? null,
+                targetHandle: null,
+              }
+            : {
+                source: hitMediaNodeId,
+                target: edge.target,
+                sourceHandle: null,
+                targetHandle: edge.targetHandle ?? null,
+              };
+        if (nextConn.source === edge.source && nextConn.target === edge.target) {
+          return;
+        }
+        useCanvasStore.getState().reconnectEdge(edge, nextConn);
+      }
+    },
+    [],
+  );
+
   const handlePaneClick = useCallback(
     (e: MouseEvent) => {
       setPaneMenu(null);
+      if (performance.now() - lastWireDropOpenedAtRef.current > 180) {
+        setWireDropMenu(null);
+      }
       setActiveCommentId(null);
       const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
       const rt = useRuntimeStore.getState();
@@ -1433,6 +1879,12 @@ function CanvasInner() {
         resolvedTheme={resolvedTheme}
         isDark={isDark}
         minimapVisible={minimapVisible}
+        isValidConnection={isValidCanvasConnection}
+        onConnectStart={handleConnectStart}
+        onConnectEnd={handleConnectEnd}
+        onReconnect={handleReconnect}
+        onReconnectStart={handleReconnectStart}
+        onReconnectEnd={handleReconnectEnd}
         onPaneClick={handlePaneClick}
         onPaneContextMenu={handlePaneContextMenu}
         onNodeDragStart={handleNodeDragStart}
@@ -1442,6 +1894,8 @@ function CanvasInner() {
         onSelectionContextMenu={handleSelectionContextMenu}
         onNodeEditorFocusChange={handleNodeEditorFocusChange}
       />
+
+      <WireDragCursorFeedback />
 
       {/* Saved Comment Pins & Threaded Discussion Popover (shifted to left-16 clearing CanvasCreationRail) */}
       {savedComments.length > 0 && (
@@ -1593,6 +2047,112 @@ function CanvasInner() {
           )}
         </div>
       )}
+
+      {/* Drop-Wire-on-Empty-Canvas Compatible Create & Auto-Connect Popover */}
+      {canEditActiveCanvas &&
+        wireDropMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            data-canvas-popover="true"
+            style={{
+              zIndex: LAYERS.CONTEXT_PORTAL,
+              left: clampFixedLeftToStage(wireDropMenu.screenX, 244),
+              top: clampFixedTopToStage(
+                wireDropMenu.screenY,
+                56 + wireDropMenu.candidates.length * 48,
+              ),
+            }}
+            className="lumen-anim-popover-tl fixed w-[244px] rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[12px] text-fg shadow-lm-lg"
+          >
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] font-medium text-fg-faint select-none">
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <Link2 className="h-3 w-3 shrink-0 text-accent" />
+                <span className="truncate">
+                  {wireDropMenu.direction === 'downstream'
+                    ? `由「${wireDropMenu.anchorTitle}」衍生并连接`
+                    : `新建上游并连入「${wireDropMenu.anchorTitle}」`}
+                </span>
+              </span>
+            </div>
+            <div className="space-y-0.5">
+              {wireDropMenu.candidates.map((cand, idx) => {
+                const CandIcon =
+                  cand.modality === 'text'
+                    ? Type
+                    : cand.modality === 'image'
+                      ? ImageIcon
+                      : cand.modality === 'video'
+                        ? Video
+                        : Music;
+                const dotColor =
+                  cand.modality === 'text'
+                    ? 'var(--lm-mod-text)'
+                    : cand.modality === 'image'
+                      ? 'var(--lm-mod-image)'
+                      : cand.modality === 'video'
+                        ? 'var(--lm-mod-video)'
+                        : 'var(--lm-mod-audio)';
+                return (
+                  <button
+                    key={`${cand.modality}_${cand.edgeSlot ?? idx}`}
+                    type="button"
+                    onClick={() => {
+                      const menu = wireDropMenu;
+                      setWireDropMenu(null);
+                      const spawnX =
+                        menu.direction === 'downstream' ? menu.flowX : menu.flowX - 260;
+                      const spawnY = menu.flowY - 90;
+                      const newId = addNode(
+                        cand.modality,
+                        { x: Math.round(spawnX), y: Math.round(spawnY) },
+                        cand.initialPatch,
+                      );
+                      if (newId) {
+                        runWithoutTemporalHistory(() => {
+                          onConnectEdge(
+                            menu.direction === 'downstream'
+                              ? {
+                                  source: menu.anchorNodeId,
+                                  target: newId,
+                                  sourceHandle: null,
+                                  targetHandle: null,
+                                }
+                              : {
+                                  source: newId,
+                                  target: menu.anchorNodeId,
+                                  sourceHandle: null,
+                                  targetHandle: null,
+                                },
+                            cand.edgeSlot ? { slot: cand.edgeSlot } : undefined,
+                          );
+                        });
+                      }
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-hover cursor-pointer"
+                  >
+                    <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                      <CandIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span
+                        style={{ backgroundColor: dotColor }}
+                        className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
+                      />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[12px] font-medium leading-snug text-fg">
+                        {cand.label}
+                      </span>
+                      <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
+                        {cand.desc}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* Blank-Canvas Right-Click Context Menu (portaled to document.body, clamped to stage bounds) */}
       {canEditActiveCanvas &&

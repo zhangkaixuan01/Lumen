@@ -271,3 +271,108 @@ export async function clipAudioNodeApi(
   if (!res.ok) throw new Error(await parseErrorMessage(res, '音频无损剪辑处理失败'));
   return res.json();
 }
+
+export interface VideoBreakdownSummary {
+  pacing: string;
+  visual_style: string;
+  audio_bgm: string;
+  full_dialogue: string;
+}
+
+export interface VideoBreakdownShotItem {
+  index: number;
+  title: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  cut_type: 'hard' | 'soft';
+  first_frame_url: string;
+  thumbnail_url: string;
+  first_frame_object_key: string;
+  thumbnail_object_key?: string;
+  first_frame_asset_id?: string | null;
+  shot_scale: string;
+  camera_angle: string;
+  camera_movement: string;
+  action_desc: string;
+  audio_dialogue: string;
+  image_prompt: string;
+  video_prompt: string;
+}
+
+export interface VideoBreakdownAnalyzePayload {
+  max_shots?: number;
+  sensitivity?: 'auto' | 'fine' | 'coarse';
+  adaptation_hint?: string | null;
+}
+
+export interface VideoBreakdownAnalyzeResponse {
+  source_node_id: string;
+  source_title: string;
+  duration_seconds: number;
+  aspect_ratio: string;
+  engine: 'seed_2_1_hybrid' | 'deepseek_vision_hybrid' | 'ffmpeg_heuristic';
+  summary: VideoBreakdownSummary;
+  shots: VideoBreakdownShotItem[];
+}
+
+export interface VideoBreakdownApplyPayload {
+  group_title?: string | null;
+  include_summary_card?: boolean;
+  include_replication_skeleton?: boolean;
+  connect_original_frame_to_replica?: boolean;
+  extract_shot_clips?: boolean;
+  aspect_ratio?: string;
+  summary?: VideoBreakdownSummary | null;
+  shots: Array<{
+    index: number;
+    title: string;
+    start_sec: number;
+    end_sec: number;
+    first_frame_url: string;
+    thumbnail_url?: string | null;
+    first_frame_object_key?: string | null;
+    thumbnail_object_key?: string | null;
+    first_frame_asset_id?: string | null;
+    shot_scale: string;
+    camera_angle: string;
+    camera_movement: string;
+    action_desc: string;
+    audio_dialogue: string;
+    image_prompt: string;
+    video_prompt: string;
+  }>;
+}
+
+export interface VideoBreakdownApplyResponse {
+  group_id: string;
+  created_node_ids: string[];
+  nodes: Record<string, unknown>[];
+  edges: Record<string, unknown>[];
+}
+
+export async function analyzeVideoBreakdownApi(
+  nodeId: string,
+  payload: VideoBreakdownAnalyzePayload,
+): Promise<VideoBreakdownAnalyzeResponse> {
+  const res = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/video-breakdown`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '视频分镜拉片解析失败'));
+  return res.json();
+}
+
+export async function applyVideoBreakdownApi(
+  nodeId: string,
+  payload: VideoBreakdownApplyPayload,
+): Promise<VideoBreakdownApplyResponse> {
+  const res = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/video-breakdown/apply`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '铺入分镜拉片画布节点失败'));
+  return res.json();
+}

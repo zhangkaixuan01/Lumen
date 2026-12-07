@@ -37,6 +37,7 @@ import {
   NodeBranchMenus,
   NodeFlowHandles,
   NodeSideBranchButtons,
+  NodeWireDragOverlay,
 } from '@/components/canvas/nodes/shared/NodeBranchingHandles';
 import { NodeHeaderBar, NodeLowDetailHeader } from '@/components/canvas/nodes/shared/NodeHeaderBar';
 import { NodePinColorMenu, TopBarIconBtn } from '@/components/canvas/nodes/shared/NodePinColorMenu';
@@ -54,7 +55,7 @@ import {
   DEFAULT_RIGHT_GENERATE_ITEMS,
   isLowDetailSelector,
   resolveNodePinColors,
-  TEXT_IMAGE_LEFT_CONTEXT_ITEMS,
+  TEXT_LEFT_CONTEXT_ITEMS,
   useIsSingleSelected,
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
@@ -123,7 +124,7 @@ const CARD_SURFACE_STYLES: Record<
 
 const DEFAULT_TEXT_WIDTH = 248;
 const DEFAULT_TEXT_HEIGHT = 278;
-const ALLOWED_TEXT_REF_MODALITIES = TEXT_IMAGE_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
+const ALLOWED_TEXT_REF_MODALITIES = TEXT_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
 
 function ModelAccentIcon({ accent }: { accent: LlmModelMeta['accent'] }) {
   if (accent === 'zap') {
@@ -279,9 +280,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model) {
-      setSelectedModel(resolveCanonicalNodeModel('text', data.model));
-    }
+    setSelectedModel(resolveCanonicalNodeModel('text', data.model));
   }, [data.model]);
 
   useEffect(() => {
@@ -335,23 +334,25 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
-      const insideKey =
-        target.closest?.('[data-lumen-popover]')?.getAttribute('data-lumen-popover') ?? null;
+      const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
+      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
+      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'card-color') setCardColorOpen(false);
       if (insideKey !== 'pin') setPinMenuOpen(false);
       if (insideKey !== 'version') setVersionMenuOpen(false);
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'thinking') setThinkingMenuOpen(false);
       if (insideKey !== 'at-ref') setAtMatch(null);
-      if (insideKey !== 'left-branch') setLeftBranchOpen(false);
-      if (insideKey !== 'right-branch') setRightBranchOpen(false);
+      if (insideKey !== 'left-branch' || !sameNodeBranch) setLeftBranchOpen(false);
+      if (insideKey !== 'right-branch' || !sameNodeBranch) setRightBranchOpen(false);
       setCtxMenuPos(null);
     };
     window.addEventListener('pointerdown', onDown, true);
     return () => {
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [anyMenuOpen, setAtMatch]);
+  }, [anyMenuOpen, id, setAtMatch]);
 
   const isLocked = Boolean(data.locked);
   const canMutateNode = canEditActiveCanvas && !isLocked && !lockedByAgent;
@@ -946,13 +947,12 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         setLeftBranchOpen={setLeftBranchOpen}
         rightBranchOpen={rightBranchOpen}
         setRightBranchOpen={setRightBranchOpen}
-        leftItems={TEXT_IMAGE_LEFT_CONTEXT_ITEMS}
+        leftItems={TEXT_LEFT_CONTEXT_ITEMS}
         rightItems={DEFAULT_RIGHT_GENERATE_ITEMS}
       />
 
       {/* Main Text Card */}
       <div className="relative">
-        <NodeFlowHandles />
         <NodeSideBranchButtons
           nodeId={id}
           selected={selected}
@@ -961,6 +961,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           setLeftBranchOpen={setLeftBranchOpen}
           rightBranchOpen={rightBranchOpen}
           setRightBranchOpen={setRightBranchOpen}
+          hideLeftBranch={isLocked || lockedByAgent || status === 'generating'}
         />
 
         <div
@@ -1020,6 +1021,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
             />
           )}
           <NodeRefPickOverlay state={refPick} />
+          <NodeWireDragOverlay nodeId={id} />
           {isWaitingApproval && <NodeCardWaitingOverlay hasContent={hasContent} />}
 
           {hasContent ? (
@@ -1148,6 +1150,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           <div>
             <NodeUpstreamRefStrip
               upstreamRefs={upstreamRefs}
+              allowVideoThumb
               emptyTextFallback="已连接的画布上下文节点"
               onAddRefClick={() => {
                 setModelMenuOpen(false);
@@ -1161,7 +1164,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                     .map((u) => u.nodeId),
                 });
               }}
-              addButtonTitle="在画布中多选文本/图片节点作为输入参考"
+              addButtonTitle="在画布中多选文本/图片/视频/音频节点作为输入参考"
               countLabel={upstreamRefs.length > 0 ? `参考 ${upstreamRefs.length} 项` : null}
             />
 

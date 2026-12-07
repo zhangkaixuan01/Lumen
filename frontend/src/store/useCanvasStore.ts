@@ -31,11 +31,17 @@ import {
   type RuntimeSnapshotResponse,
   updateCanvasApi,
   updateCanvasCharacterCards,
+  updateCanvasEdgeApi,
   updateCanvasNodeApi,
   updateCanvasThreadApi,
   updateFolderCharacterCards,
   updateFolderSettingsApi,
 } from '@/lib/api';
+import {
+  type ConnectionValidationResult,
+  type EdgeSlotKind,
+  validateCanvasConnection,
+} from '@/lib/connectionValidator';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -369,7 +375,9 @@ interface CanvasStoreState {
 
   onNodesChange: (changes: NodeChange<LumenNode>[]) => void;
   onEdgesChange: (changes: EdgeChange<LumenEdge>[]) => void;
-  onConnect: (connection: Connection, edgeMeta?: Record<string, unknown>) => void;
+  onConnect: (connection: Connection, edgeMeta?: Record<string, unknown>) => boolean;
+  reconnectEdge: (oldEdge: LumenEdge, newConnection: Connection) => boolean;
+  updateEdgeSlot: (edgeId: string, nextSlot: EdgeSlotKind) => boolean;
   persistNodePosition: (nodeId: string, x: number, y: number) => void;
   persistNodeSize: (
     nodeId: string,
@@ -478,7 +486,7 @@ export function bumpCanvasSettingsSeq(
   }
 }
 
-function enqueueNodeMutation(nodeId: string, task: () => Promise<unknown>): Promise<void> {
+export function enqueueNodeMutation(nodeId: string, task: () => Promise<unknown>): Promise<void> {
   const prev = nodePatchQueue.get(nodeId) ?? Promise.resolve();
   const next = prev
     .catch(() => {})
@@ -1960,48 +1968,546 @@ export const useCanvasStore = create<CanvasStoreState>()(
       },
 
       onConnect: (connection, edgeMeta) => {
-        if (!get().canEditActiveCanvas) return;
-        if (!connection.source || !connection.target || connection.source === connection.target) {
-          return;
+        if (!get().canEditActiveCanvas) return false;
+        if (!connection.source || !connection.target) {
+          return false;
         }
-        const normSourceHandle = connection.sourceHandle ?? null;
-        const normTargetHandle = connection.targetHandle ?? null;
-        const alreadyExists = get().edges.some(
-          (e) =>
-            e.source === connection.source &&
-            e.target === connection.target &&
-            (e.sourceHandle ?? null) === normSourceHandle &&
-            (e.targetHandle ?? null) === normTargetHandle,
-        );
-        if (alreadyExists) {
-          return;
+        const srcId = connection.source;
+        const tgtId = connection.target;
+        const requestedSlot =
+          typeof edgeMeta?.slot === 'string' && edgeMeta.slot
+            ? (edgeMeta.slot as EdgeSlotKind)
+            : undefined;
+        const check: ConnectionValidationResult = validateCanvasConnection({
+          sourceId: srcId,
+          targetId: tgtId,
+          nodes: get().nodes,
+          edges: get().edges,
+          requestedSlot,
+          nodeRuntimeById: useRuntimeStore.getState().nodeRuntime,
+        });
+        if (!check.ok) {
+          useRuntimeStore
+            .getState()
+            .showToast(check.reason || '当前两节点不支持直接连接', 'warning');
+          return false;
         }
+
+        const persistNodeCfgSnapshot = (canvasId: string, nodeId: string) => {
+          const committed = get().nodes.find((n) => n.id === nodeId);
+          if (!canvasId || !committed || committed.type !== 'mediaNode') return;
+          const d = committed.data;
+          void enqueueNodeMutation(nodeId, () =>
+            updateCanvasNodeApi(canvasId, nodeId, {
+              config: {
+                prompt: d.prompt,
+                model: d.model ?? null,
+                params: d.params ?? {},
+                pin_color: d.pinColor ?? null,
+                pin_colors: d.pinColors ?? [],
+                card_color: d.cardColor ?? 'default',
+                locked: Boolean(d.locked),
+                agent_name: d.agentName,
+                agent_color: d.agentColor,
+              },
+            }),
+          );
+        };
+
         const edgeId = makeId('edg');
-        const cleanMeta =
-          edgeMeta && typeof edgeMeta === 'object' ? { ...edgeMeta } : undefined;
+        const nextMeta: Record<string, unknown> =
+          edgeMeta && typeof edgeMeta === 'object' ? { ...edgeMeta } : {};
+        if (check.resolvedSlot) {
+          nextMeta.slot = check.resolvedSlot;
+        } else {
+          delete nextMeta.slot;
+        }
+
+        const reSlotSet = new Set(check.reSlotEdgeIdsToReference ?? []);
+        const reSlotVidSet = new Set(check.reSlotEdgeIdsToVideoRef ?? []);
+        const reSlottedEdgesPayload: { id: string; meta: Record<string, unknown> }[] = [];
+        let targetNodeMutated = false;
+
         set((state) => {
+          if (reSlotSet.size > 0 || reSlotVidSet.size > 0) {
+            for (const ed of state.edges) {
+              if (reSlotSet.has(ed.id) || reSlotVidSet.has(ed.id)) {
+                const nextSl: EdgeSlotKind = reSlotVidSet.has(ed.id) ? 'video_ref' : 'reference';
+                const updatedData: LumenEdgeData = { ...(ed.data ?? {}), slot: nextSl };
+                ed.data = updatedData;
+                reSlottedEdgesPayload.push({
+                  id: ed.id,
+                  meta: { ...(updatedData as Record<string, unknown>) },
+                });
+              }
+            }
+          }
+          if (
+            check.targetModelPatch ||
+            (check.targetParamsPatch && Object.keys(check.targetParamsPatch).length > 0)
+          ) {
+            const targetNd = state.nodes.find((n) => n.id === tgtId);
+            if (targetNd && targetNd.type === 'mediaNode') {
+              if (check.targetModelPatch) {
+                targetNd.data.model = check.targetModelPatch;
+                targetNodeMutated = true;
+              }
+              if (check.targetParamsPatch) {
+                const nextParams: Record<string, unknown> = {
+                  ...(targetNd.data.params ?? {}),
+                };
+                for (const [pk, pv] of Object.entries(check.targetParamsPatch)) {
+                  if (pv === null || pv === undefined) {
+                    if (pk in nextParams) {
+                      delete nextParams[pk];
+                      targetNodeMutated = true;
+                    }
+                  } else if (nextParams[pk] !== pv) {
+                    nextParams[pk] = pv;
+                    targetNodeMutated = true;
+                  }
+                }
+                targetNd.data.params = nextParams;
+              }
+            }
+          }
           state.edges = addEdge(
             {
               ...connection,
+              source: srcId,
+              target: tgtId,
               id: edgeId,
               type: 'scissorEdge',
               animated: false,
-              data: (cleanMeta ?? {}) as LumenEdgeData,
+              data: { ...nextMeta } as LumenEdgeData,
             },
             state.edges,
           );
         });
+
+        if (check.adaptationNotice) {
+          useRuntimeStore.getState().showToast(check.adaptationNotice, 'info');
+        }
+
         const canvasId = get().activeCanvasId;
         if (canvasId) {
-          createCanvasEdgeApi(canvasId, {
-            id: edgeId,
-            source_node_id: connection.source,
-            target_node_id: connection.target,
-            source_handle: connection.sourceHandle ?? null,
-            target_handle: connection.targetHandle ?? null,
-            ...(cleanMeta && Object.keys(cleanMeta).length > 0 ? { edge_meta: cleanMeta } : {}),
-          }).catch(() => {});
+          if (targetNodeMutated) {
+            persistNodeCfgSnapshot(canvasId, tgtId);
+          }
+          for (const item of reSlottedEdgesPayload) {
+            updateCanvasEdgeApi(canvasId, item.id, { edge_meta: item.meta }).catch(() => {});
+          }
+          void flushPendingNodeMutations([srcId, tgtId])
+            .then(() =>
+              createCanvasEdgeApi(canvasId, {
+                id: edgeId,
+                source_node_id: srcId,
+                target_node_id: tgtId,
+                source_handle: connection.sourceHandle ?? null,
+                target_handle: connection.targetHandle ?? null,
+                ...(Object.keys(nextMeta).length > 0 ? { edge_meta: nextMeta } : {}),
+              }),
+            )
+            .catch(() => {});
         }
+        return true;
+      },
+
+      reconnectEdge: (oldEdge, newConnection) => {
+        if (!get().canEditActiveCanvas) return false;
+        const newSrcId = newConnection.source;
+        const newTgtId = newConnection.target;
+        if (!newSrcId || !newTgtId) return false;
+        const endpointSame = newSrcId === oldEdge.source && newTgtId === oldEdge.target;
+        const handleSame =
+          (newConnection.sourceHandle ?? null) === (oldEdge.sourceHandle ?? null) &&
+          (newConnection.targetHandle ?? null) === (oldEdge.targetHandle ?? null);
+        if (endpointSame && handleSame) {
+          return true;
+        }
+
+        const persistNodeCfgSnapshot = (canvasId: string, nodeId: string) => {
+          const committed = get().nodes.find((n) => n.id === nodeId);
+          if (!canvasId || !committed || committed.type !== 'mediaNode') return;
+          const d = committed.data;
+          void enqueueNodeMutation(nodeId, () =>
+            updateCanvasNodeApi(canvasId, nodeId, {
+              config: {
+                prompt: d.prompt,
+                model: d.model ?? null,
+                params: d.params ?? {},
+                pin_color: d.pinColor ?? null,
+                pin_colors: d.pinColors ?? [],
+                card_color: d.cardColor ?? 'default',
+                locked: Boolean(d.locked),
+                agent_name: d.agentName,
+                agent_color: d.agentColor,
+              },
+            }),
+          );
+        };
+
+        if (endpointSame) {
+          set((state) => {
+            const idx = state.edges.findIndex((e) => e.id === oldEdge.id);
+            if (idx >= 0) {
+              state.edges[idx] = {
+                ...state.edges[idx],
+                sourceHandle: newConnection.sourceHandle ?? undefined,
+                targetHandle: newConnection.targetHandle ?? undefined,
+              };
+            }
+          });
+          const canvasId = get().activeCanvasId;
+          if (canvasId) {
+            updateCanvasEdgeApi(canvasId, oldEdge.id, {
+              source_handle: newConnection.sourceHandle ?? null,
+              target_handle: newConnection.targetHandle ?? null,
+            }).catch(() => {});
+          }
+          return true;
+        }
+
+        const check = validateCanvasConnection({
+          sourceId: newSrcId,
+          targetId: newTgtId,
+          nodes: get().nodes,
+          edges: get().edges,
+          excludeEdgeId: oldEdge.id,
+          nodeRuntimeById: useRuntimeStore.getState().nodeRuntime,
+        });
+        if (!check.ok) {
+          useRuntimeStore
+            .getState()
+            .showToast(check.reason || '无法将连线重连到该节点', 'warning');
+          return false;
+        }
+
+        const newEdgeId = makeId('edg');
+        const prevSlot = oldEdge.data?.slot;
+        const nextMeta: Record<string, unknown> = {
+          ...((oldEdge.data as Record<string, unknown> | undefined) ?? {}),
+        };
+        if (check.resolvedSlot) {
+          nextMeta.slot = check.resolvedSlot;
+        } else {
+          delete nextMeta.slot;
+        }
+        const reSlotSet = new Set(check.reSlotEdgeIdsToReference ?? []);
+        const reSlotVidSet = new Set(check.reSlotEdgeIdsToVideoRef ?? []);
+        const reSlottedEdgesPayload: { id: string; meta: Record<string, unknown> }[] = [];
+        let oldTargetMutated = false;
+        let newTargetMutated = false;
+
+        set((state) => {
+          if (
+            (oldEdge.target !== newTgtId ||
+              oldEdge.source !== newSrcId ||
+              prevSlot !== check.resolvedSlot) &&
+            (prevSlot === 'first_frame' || prevSlot === 'last_frame')
+          ) {
+            const oldSrcNd = state.nodes.find((n) => n.id === oldEdge.source);
+            const oldTgtNd = state.nodes.find((n) => n.id === oldEdge.target);
+            if (
+              oldTgtNd &&
+              oldTgtNd.type === 'mediaNode' &&
+              oldTgtNd.data.modality === 'video' &&
+              !oldTgtNd.data.locked
+            ) {
+              const pKey = prevSlot === 'first_frame' ? 'first_frame_url' : 'last_frame_url';
+              const curUrl = oldTgtNd.data.params?.[pKey];
+              const srcOut =
+                oldSrcNd && oldSrcNd.type === 'mediaNode' ? oldSrcNd.data.output : undefined;
+              const candUrls = new Set(
+                [srcOut?.url, srcOut?.last_frame_url, srcOut?.thumbnail_url].filter(Boolean),
+              );
+              if (typeof curUrl === 'string' && (!candUrls.size || candUrls.has(curUrl))) {
+                const cleaned = { ...(oldTgtNd.data.params ?? {}) };
+                delete cleaned[pKey];
+                oldTgtNd.data.params = cleaned;
+                if (oldEdge.target === newTgtId) {
+                  newTargetMutated = true;
+                } else {
+                  oldTargetMutated = true;
+                }
+              }
+            }
+          }
+
+          if (reSlotSet.size > 0 || reSlotVidSet.size > 0) {
+            for (const ed of state.edges) {
+              if (reSlotSet.has(ed.id) || reSlotVidSet.has(ed.id)) {
+                const nextSl: EdgeSlotKind = reSlotVidSet.has(ed.id) ? 'video_ref' : 'reference';
+                const updatedData: LumenEdgeData = { ...(ed.data ?? {}), slot: nextSl };
+                ed.data = updatedData;
+                reSlottedEdgesPayload.push({
+                  id: ed.id,
+                  meta: { ...(updatedData as Record<string, unknown>) },
+                });
+              }
+            }
+          }
+
+          if (
+            check.targetModelPatch ||
+            (check.targetParamsPatch && Object.keys(check.targetParamsPatch).length > 0)
+          ) {
+            const targetNd = state.nodes.find((n) => n.id === newTgtId);
+            if (targetNd && targetNd.type === 'mediaNode') {
+              if (check.targetModelPatch) {
+                targetNd.data.model = check.targetModelPatch;
+                newTargetMutated = true;
+              }
+              if (check.targetParamsPatch) {
+                const nextParams: Record<string, unknown> = {
+                  ...(targetNd.data.params ?? {}),
+                };
+                for (const [pk, pv] of Object.entries(check.targetParamsPatch)) {
+                  if (pv === null || pv === undefined) {
+                    if (pk in nextParams) {
+                      delete nextParams[pk];
+                      newTargetMutated = true;
+                    }
+                  } else if (nextParams[pk] !== pv) {
+                    nextParams[pk] = pv;
+                    newTargetMutated = true;
+                  }
+                }
+                targetNd.data.params = nextParams;
+              }
+            }
+          }
+
+          const idx = state.edges.findIndex((e) => e.id === oldEdge.id);
+          if (idx >= 0) {
+            state.edges[idx] = {
+              id: newEdgeId,
+              type: 'scissorEdge',
+              animated: false,
+              source: newSrcId,
+              target: newTgtId,
+              sourceHandle: newConnection.sourceHandle ?? undefined,
+              targetHandle: newConnection.targetHandle ?? undefined,
+              data: { ...nextMeta } as LumenEdgeData,
+            };
+          }
+        });
+
+        if (check.adaptationNotice) {
+          useRuntimeStore.getState().showToast(check.adaptationNotice, 'info');
+        }
+
+        const canvasId = get().activeCanvasId;
+        if (canvasId) {
+          deleteCanvasEdgeApi(canvasId, oldEdge.id).catch(() => {});
+          if (oldTargetMutated) {
+            persistNodeCfgSnapshot(canvasId, oldEdge.target);
+          }
+          if (newTargetMutated) {
+            persistNodeCfgSnapshot(canvasId, newTgtId);
+          }
+          for (const item of reSlottedEdgesPayload) {
+            updateCanvasEdgeApi(canvasId, item.id, { edge_meta: item.meta }).catch(() => {});
+          }
+          void flushPendingNodeMutations([newSrcId, newTgtId])
+            .then(() =>
+              createCanvasEdgeApi(canvasId, {
+                id: newEdgeId,
+                source_node_id: newSrcId,
+                target_node_id: newTgtId,
+                source_handle: newConnection.sourceHandle ?? null,
+                target_handle: newConnection.targetHandle ?? null,
+                ...(Object.keys(nextMeta).length > 0 ? { edge_meta: nextMeta } : {}),
+              }),
+            )
+            .catch(() => {});
+        }
+        return true;
+      },
+
+      updateEdgeSlot: (edgeId, nextSlot) => {
+        if (!get().canEditActiveCanvas) return false;
+        const curEdges = get().edges;
+        const edge = curEdges.find((e) => e.id === edgeId);
+        if (!edge) return false;
+        const prevSlot = edge.data?.slot;
+        if (prevSlot === nextSlot) return true;
+
+        const persistNodeCfgSnapshot = (canvasId: string, nodeId: string) => {
+          const committed = get().nodes.find((n) => n.id === nodeId);
+          if (!canvasId || !committed || committed.type !== 'mediaNode') return;
+          const d = committed.data;
+          void enqueueNodeMutation(nodeId, () =>
+            updateCanvasNodeApi(canvasId, nodeId, {
+              config: {
+                prompt: d.prompt,
+                model: d.model ?? null,
+                params: d.params ?? {},
+                pin_color: d.pinColor ?? null,
+                pin_colors: d.pinColors ?? [],
+                card_color: d.cardColor ?? 'default',
+                locked: Boolean(d.locked),
+                agent_name: d.agentName,
+                agent_color: d.agentColor,
+              },
+            }),
+          );
+        };
+
+        // One-click swap when switching `first_frame <-> last_frame` and a sibling edge holds `nextSlot`
+        if (
+          (nextSlot === 'first_frame' || nextSlot === 'last_frame') &&
+          (prevSlot === 'first_frame' || prevSlot === 'last_frame')
+        ) {
+          const otherEdge = curEdges.find(
+            (e) => e.id !== edgeId && e.target === edge.target && e.data?.slot === nextSlot,
+          );
+          if (otherEdge) {
+            const tgtNode = get().nodes.find((n) => n.id === edge.target);
+            const rtStatus = useRuntimeStore.getState().nodeRuntime[edge.target]?.status;
+            if (
+              tgtNode &&
+              tgtNode.type === 'mediaNode' &&
+              (tgtNode.data.locked || rtStatus === 'generating')
+            ) {
+              useRuntimeStore
+                .getState()
+                .showToast('目标视频节点已锁定或正在生成中，无法互换首尾帧', 'warning');
+              return false;
+            }
+            let e1Meta: Record<string, unknown> = {};
+            let e2Meta: Record<string, unknown> = {};
+            set((state) => {
+              const e1 = state.edges.find((e) => e.id === edgeId);
+              const e2 = state.edges.find((e) => e.id === otherEdge.id);
+              if (e1 && e2) {
+                e1.data = { ...(e1.data ?? {}), slot: nextSlot };
+                e2.data = { ...(e2.data ?? {}), slot: prevSlot };
+                e1Meta = { ...(e1.data as Record<string, unknown>) };
+                e2Meta = { ...(e2.data as Record<string, unknown>) };
+              }
+              const tNd = state.nodes.find((n) => n.id === edge.target);
+              if (tNd && tNd.type === 'mediaNode' && tNd.data.modality === 'video') {
+                const nextP: Record<string, unknown> = {
+                  ...(tNd.data.params ?? {}),
+                  video_mode: 'first_last',
+                };
+                for (const [srcNodeId, sl] of [
+                  [edge.source, nextSlot],
+                  [otherEdge.source, prevSlot],
+                ] as const) {
+                  const sNd = state.nodes.find((n) => n.id === srcNodeId);
+                  const sUrl =
+                    sNd && sNd.type === 'mediaNode'
+                      ? sNd.data.output?.url || sNd.data.output?.thumbnail_url || ''
+                      : '';
+                  const pKey = sl === 'first_frame' ? 'first_frame_url' : 'last_frame_url';
+                  if (sUrl) nextP[pKey] = sUrl;
+                  else delete nextP[pKey];
+                }
+                tNd.data.params = nextP;
+              }
+            });
+            const canvasId = get().activeCanvasId;
+            if (canvasId) {
+              updateCanvasEdgeApi(canvasId, edgeId, { edge_meta: e1Meta }).catch(() => {});
+              updateCanvasEdgeApi(canvasId, otherEdge.id, { edge_meta: e2Meta }).catch(() => {});
+              persistNodeCfgSnapshot(canvasId, edge.target);
+            }
+            useRuntimeStore.getState().showToast('已互换首帧与尾帧', 'info');
+            return true;
+          }
+        }
+
+        const check = validateCanvasConnection({
+          sourceId: edge.source,
+          targetId: edge.target,
+          nodes: get().nodes,
+          edges: curEdges,
+          requestedSlot: nextSlot,
+          excludeEdgeId: edgeId,
+          nodeRuntimeById: useRuntimeStore.getState().nodeRuntime,
+        });
+        if (!check.ok) {
+          useRuntimeStore
+            .getState()
+            .showToast(check.reason || '无法切换该连线槽位', 'warning');
+          return false;
+        }
+
+        const resolvedSlot = check.resolvedSlot ?? nextSlot;
+        const reSlotSet = new Set(check.reSlotEdgeIdsToReference ?? []);
+        const reSlotVidSet = new Set(check.reSlotEdgeIdsToVideoRef ?? []);
+        const reSlottedEdgesPayload: { id: string; meta: Record<string, unknown> }[] = [];
+        let persistedMeta: Record<string, unknown> = {};
+        let targetNodeMutated = false;
+
+        set((state) => {
+          if (reSlotSet.size > 0 || reSlotVidSet.size > 0) {
+            for (const ed of state.edges) {
+              if (reSlotSet.has(ed.id) || reSlotVidSet.has(ed.id)) {
+                const nextSl: EdgeSlotKind = reSlotVidSet.has(ed.id) ? 'video_ref' : 'reference';
+                const updatedData: LumenEdgeData = { ...(ed.data ?? {}), slot: nextSl };
+                ed.data = updatedData;
+                reSlottedEdgesPayload.push({
+                  id: ed.id,
+                  meta: { ...(updatedData as Record<string, unknown>) },
+                });
+              }
+            }
+          }
+          const targetEdge = state.edges.find((e) => e.id === edgeId);
+          if (targetEdge) {
+            const merged = { ...(targetEdge.data ?? {}), slot: resolvedSlot };
+            targetEdge.data = merged;
+            persistedMeta = { ...(merged as Record<string, unknown>) };
+          }
+          if (
+            check.targetModelPatch ||
+            (check.targetParamsPatch && Object.keys(check.targetParamsPatch).length > 0)
+          ) {
+            const tNd = state.nodes.find((n) => n.id === edge.target);
+            if (tNd && tNd.type === 'mediaNode') {
+              if (check.targetModelPatch) {
+                tNd.data.model = check.targetModelPatch;
+                targetNodeMutated = true;
+              }
+              if (check.targetParamsPatch) {
+                const nextParams: Record<string, unknown> = {
+                  ...(tNd.data.params ?? {}),
+                };
+                for (const [pk, pv] of Object.entries(check.targetParamsPatch)) {
+                  if (pv === null || pv === undefined) {
+                    if (pk in nextParams) {
+                      delete nextParams[pk];
+                      targetNodeMutated = true;
+                    }
+                  } else if (nextParams[pk] !== pv) {
+                    nextParams[pk] = pv;
+                    targetNodeMutated = true;
+                  }
+                }
+                tNd.data.params = nextParams;
+              }
+            }
+          }
+        });
+
+        if (check.adaptationNotice) {
+          useRuntimeStore.getState().showToast(check.adaptationNotice, 'info');
+        }
+
+        const canvasId = get().activeCanvasId;
+        if (canvasId) {
+          updateCanvasEdgeApi(canvasId, edgeId, { edge_meta: persistedMeta }).catch(() => {});
+          for (const item of reSlottedEdgesPayload) {
+            updateCanvasEdgeApi(canvasId, item.id, { edge_meta: item.meta }).catch(() => {});
+          }
+          if (targetNodeMutated) {
+            persistNodeCfgSnapshot(canvasId, edge.target);
+          }
+        }
+        return true;
       },
 
       persistNodePosition: (nodeId, x, y) => {
@@ -2138,25 +2644,31 @@ export const useCanvasStore = create<CanvasStoreState>()(
           src.data.modality === 'image'
         ) {
           const imgUrl = src.data.output?.url || src.data.output?.thumbnail_url;
-          if (imgUrl) {
-            initialPatch = {
-              params: {
-                video_mode: 'first_last',
-                first_frame_url: imgUrl,
-              },
-            };
+          initialPatch = {
+            params: {
+              video_mode: 'first_last',
+              ...(imgUrl ? { first_frame_url: imgUrl } : {}),
+            },
+          };
+        } else if (modality === 'audio' && src && src.type === 'mediaNode') {
+          if (src.data.modality === 'audio') {
+            initialPatch = { params: { purpose: 'voice' } };
+          } else if (src.data.modality === 'image') {
+            initialPatch = { params: { purpose: 'music' } };
           }
         }
         const newNodeId = get().addNode(modality, pos, initialPatch);
-        get().onConnect(
-          {
-            source: sourceNodeId,
-            target: newNodeId,
-            sourceHandle: null,
-            targetHandle: null,
-          },
-          edgeMeta,
-        );
+        runWithoutTemporalHistory(() => {
+          get().onConnect(
+            {
+              source: sourceNodeId,
+              target: newNodeId,
+              sourceHandle: null,
+              targetHandle: null,
+            },
+            edgeMeta,
+          );
+        });
         return newNodeId;
       },
 
@@ -2170,11 +2682,13 @@ export const useCanvasStore = create<CanvasStoreState>()(
           : { x: 120, y: 200 };
         const pos = findNonOverlappingPosition(rawPos, curNodes);
         const newNodeId = get().addNode(modality, pos);
-        get().onConnect({
-          source: newNodeId,
-          target: targetNodeId,
-          sourceHandle: null,
-          targetHandle: null,
+        runWithoutTemporalHistory(() => {
+          get().onConnect({
+            source: newNodeId,
+            target: targetNodeId,
+            sourceHandle: null,
+            targetHandle: null,
+          });
         });
         return newNodeId;
       },
@@ -2758,12 +3272,74 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       removeEdge: (edgeId) => {
         if (!get().canEditActiveCanvas) return;
+        const existingEdge = get().edges.find((e) => e.id === edgeId);
+        if (!existingEdge) return;
+        const existingDst = get().nodes.find((n) => n.id === existingEdge.target);
+        const dstStatus = useRuntimeStore.getState().nodeRuntime[existingEdge.target]?.status;
+        if (
+          existingDst &&
+          existingDst.type === 'mediaNode' &&
+          (existingDst.data.locked || dstStatus === 'generating')
+        ) {
+          useRuntimeStore
+            .getState()
+            .showToast('目标节点已锁定或正在生成中，无法断开输入连线', 'warning');
+          return;
+        }
+        let mutatedTargetNodeId: string | null = null;
         set((state) => {
+          const targetEdge = state.edges.find((e) => e.id === edgeId);
+          const oldSlot = targetEdge?.data?.slot;
+          if (targetEdge && (oldSlot === 'first_frame' || oldSlot === 'last_frame')) {
+            const srcNd = state.nodes.find((n) => n.id === targetEdge.source);
+            const dstNd = state.nodes.find((n) => n.id === targetEdge.target);
+            if (
+              dstNd &&
+              dstNd.type === 'mediaNode' &&
+              dstNd.data.modality === 'video' &&
+              !dstNd.data.locked
+            ) {
+              const pKey = oldSlot === 'first_frame' ? 'first_frame_url' : 'last_frame_url';
+              const curVal = dstNd.data.params?.[pKey];
+              const srcOut = srcNd && srcNd.type === 'mediaNode' ? srcNd.data.output : undefined;
+              const candUrls = new Set(
+                [srcOut?.url, srcOut?.last_frame_url, srcOut?.thumbnail_url].filter(Boolean),
+              );
+              if (typeof curVal === 'string' && (!candUrls.size || candUrls.has(curVal))) {
+                const nextP = { ...(dstNd.data.params ?? {}) };
+                delete nextP[pKey];
+                dstNd.data.params = nextP;
+                mutatedTargetNodeId = dstNd.id;
+              }
+            }
+          }
           state.edges = state.edges.filter((e) => e.id !== edgeId);
         });
         const canvasId = get().activeCanvasId;
         if (canvasId) {
           deleteCanvasEdgeApi(canvasId, edgeId).catch(() => {});
+          if (mutatedTargetNodeId) {
+            const targetId = mutatedTargetNodeId;
+            const committed = get().nodes.find((n) => n.id === targetId);
+            if (committed && committed.type === 'mediaNode') {
+              const d = committed.data;
+              void enqueueNodeMutation(targetId, () =>
+                updateCanvasNodeApi(canvasId, targetId, {
+                  config: {
+                    prompt: d.prompt,
+                    model: d.model,
+                    params: d.params ?? {},
+                    pin_color: d.pinColor ?? null,
+                    pin_colors: d.pinColors ?? [],
+                    card_color: d.cardColor ?? 'default',
+                    locked: Boolean(d.locked),
+                    agent_name: d.agentName,
+                    agent_color: d.agentColor,
+                  },
+                }),
+              );
+            }
+          }
         }
       },
 

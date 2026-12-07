@@ -33,6 +33,7 @@ import {
   NodeBranchMenus,
   NodeFlowHandles,
   NodeSideBranchButtons,
+  NodeWireDragOverlay,
 } from '@/components/canvas/nodes/shared/NodeBranchingHandles';
 import { NodeHeaderBar, NodeLowDetailHeader } from '@/components/canvas/nodes/shared/NodeHeaderBar';
 import {
@@ -54,6 +55,7 @@ import { NodeUpstreamRefStrip } from '@/components/canvas/nodes/shared/NodeUpstr
 import {
   DEFAULT_RIGHT_GENERATE_ITEMS,
   fitNaturalMediaDims,
+  IMAGE_LEFT_CONTEXT_ITEMS,
   isLowDetailSelector,
   resolveNodePinColors,
   TEXT_IMAGE_LEFT_CONTEXT_ITEMS,
@@ -218,9 +220,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.prompt]);
 
   useEffect(() => {
-    if (data.model) {
-      setSelectedModel(resolveCanonicalNodeModel('image', data.model));
-    }
+    setSelectedModel(resolveCanonicalNodeModel('image', data.model));
   }, [data.model]);
 
   useEffect(() => {
@@ -274,22 +274,24 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
-      const insideKey =
-        target.closest?.('[data-lumen-popover]')?.getAttribute('data-lumen-popover') ?? null;
+      const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
+      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
+      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'ratio') setRatioMenuOpen(false);
       if (insideKey !== 'at-ref') setAtMatch(null);
       if (insideKey !== 'pin') setPinMenuOpen(false);
       if (insideKey !== 'version') setVersionMenuOpen(false);
-      if (insideKey !== 'left-branch') setLeftBranchOpen(false);
-      if (insideKey !== 'right-branch') setRightBranchOpen(false);
+      if (insideKey !== 'left-branch' || !sameNodeBranch) setLeftBranchOpen(false);
+      if (insideKey !== 'right-branch' || !sameNodeBranch) setRightBranchOpen(false);
       setCtxMenuPos(null);
     };
     window.addEventListener('pointerdown', onDown, true);
     return () => {
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [anyMenuOpen, setAtMatch]);
+  }, [anyMenuOpen, id, setAtMatch]);
 
   const pinColors = resolveNodePinColors(data);
   const versions = data.output?.versions ?? [];
@@ -871,14 +873,13 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         setLeftBranchOpen={setLeftBranchOpen}
         rightBranchOpen={rightBranchOpen}
         setRightBranchOpen={setRightBranchOpen}
-        leftItems={TEXT_IMAGE_LEFT_CONTEXT_ITEMS}
+        leftItems={IMAGE_LEFT_CONTEXT_ITEMS}
         rightItems={DEFAULT_RIGHT_GENERATE_ITEMS}
         hideLeftBranch={isUploadedImage}
       />
 
       {/* Main Image Card */}
       <div className="relative">
-        <NodeFlowHandles />
         <NodeSideBranchButtons
           nodeId={id}
           selected={selected}
@@ -887,7 +888,9 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           setLeftBranchOpen={setLeftBranchOpen}
           rightBranchOpen={rightBranchOpen}
           setRightBranchOpen={setRightBranchOpen}
-          hideLeftBranch={isUploadedImage}
+          hideLeftBranch={
+            isUploadedImage || Boolean(data.locked) || lockedByAgent || status === 'generating'
+          }
         />
 
         <div
@@ -947,6 +950,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             />
           )}
           <NodeRefPickOverlay state={refPick} />
+          <NodeWireDragOverlay nodeId={id} />
           {isWaitingApproval && <NodeCardWaitingOverlay hasContent={hasContent} />}
 
           {hasContent ? (
