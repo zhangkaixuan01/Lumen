@@ -14,6 +14,7 @@ import {
   MapPin,
   Mic,
   PanelRightOpen,
+  Paperclip,
   PenTool,
   RotateCcw,
   Sparkles,
@@ -60,6 +61,7 @@ import {
   spliceAtMention,
   stripSingleMentionTokenFromText,
 } from '@/components/common/AtMentionMenu';
+import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import {
   applySlashDirectorCommand,
@@ -83,11 +85,14 @@ import { useAuthStore } from '@/store/useAuthStore';
 import {
   flushPendingNodeMutations,
   mergeActiveCharacterCards,
-  runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
+import {
+  placeAgentCursorForSend,
+  resolveThreadIdForRun,
+  useRuntimeStore,
+} from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
   CharacterCardItem,
@@ -162,6 +167,7 @@ interface ComposerRefItem {
   modality: NodeModality;
   isGroup?: boolean;
   thumb: string;
+  poster?: string;
   textPreview: string;
 }
 
@@ -189,22 +195,13 @@ function RefThumbCard({
         className={`flex items-center justify-center overflow-hidden rounded-[8px] border border-line bg-control ${sizeClass}`}
       >
         {hasVisualThumb ? (
-          item.modality === 'video' && !item.thumb.match(/\.(png|jpe?g|webp|gif|svg)(\?|$)/i) ? (
-            <video
-              src={item.thumb}
-              muted
-              playsInline
-              preload="metadata"
-              className="h-full w-full object-cover select-none"
-            />
-          ) : (
-            <img
-              src={item.thumb}
-              alt={item.title}
-              draggable={false}
-              className="h-full w-full object-cover select-none"
-            />
-          )
+          <MediaThumbPreview
+            url={item.thumb}
+            poster={item.poster}
+            modality={item.modality}
+            alt={item.title}
+            className="h-full w-full object-cover select-none"
+          />
         ) : (
           <RIcon className="h-3.5 w-3.5 text-fg-muted" />
         )}
@@ -229,21 +226,13 @@ function RefThumbCard({
       >
         {hasVisualThumb ? (
           <div className="relative w-[196px] overflow-hidden rounded-[10px] border border-line-strong bg-elevated shadow-lm-lg">
-            {item.modality === 'video' && !item.thumb.match(/\.(png|jpe?g|webp|gif|svg)(\?|$)/i) ? (
-              <video
-                src={item.thumb}
-                muted
-                playsInline
-                preload="metadata"
-                className="max-h-[136px] w-full object-cover"
-              />
-            ) : (
-              <img
-                src={item.thumb}
-                alt={item.title}
-                className="max-h-[136px] w-full object-cover"
-              />
-            )}
+            <MediaThumbPreview
+              url={item.thumb}
+              poster={item.poster}
+              modality={item.modality}
+              alt={item.title}
+              className="max-h-[136px] w-full object-cover"
+            />
             <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent px-2.5 pt-5 pb-1.5 text-center">
               <span className="block truncate text-[12px] font-medium text-white">
                 @{item.title}
@@ -352,11 +341,16 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
   const composerMentionLinkedNodeIds = useRuntimeStore((s) => s.composerMentionLinkedNodeIds);
+  const excludedSelectedIds = useRuntimeStore((s) => s.excludedSelectedIds);
   const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
   const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
   const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
   const addComposerMentionLinkedNode = useRuntimeStore((s) => s.addComposerMentionLinkedNode);
   const removeComposerMentionLinkedNode = useRuntimeStore((s) => s.removeComposerMentionLinkedNode);
+  const excludeSelectedNodeId = useRuntimeStore((s) => s.excludeSelectedNodeId);
+  const includeSelectedNodeId = useRuntimeStore((s) => s.includeSelectedNodeId);
+  const clearExcludedSelectedIds = useRuntimeStore((s) => s.clearExcludedSelectedIds);
+  const pruneExcludedSelectedIds = useRuntimeStore((s) => s.pruneExcludedSelectedIds);
   const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
   const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
@@ -388,6 +382,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
@@ -503,7 +498,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     };
   }, [expanded, atMatch, modelPopoverOpen, thinkingPopoverOpen, mediaTierPopoverOpen, dictating]);
 
-  const { nodesById, nodesByTitle, allMentionableNodes, refItems } = useMemo(() => {
+  const { nodesById, nodesByTitle, allMentionableNodes, selectedCanvasIds, refItems } = useMemo(() => {
     void nodeCatalogSig;
     const allNodes = useCanvasStore.getState().nodes;
     const byId = new Map<string, LumenNode>();
@@ -521,7 +516,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       }
     }
 
-    const orderedIds = Array.from(new Set([...composerRefNodeIds, ...selectedIds]));
+    const excludedSet = new Set(excludedSelectedIds);
+    const activeSelectedIds = selectedIds.filter((id) => !excludedSet.has(id));
+    const orderedIds = Array.from(new Set([...composerRefNodeIds, ...activeSelectedIds]));
     const items: ComposerRefItem[] = [];
     for (const nid of orderedIds) {
       const nd = byId.get(nid);
@@ -536,11 +533,20 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           textPreview: `包含 ${(nd.data.memberNodeIds ?? []).length} 个节点`,
         });
       } else {
+        const mediaUrl = nd.data.output?.url || '';
+        const rawThumb = nd.data.output?.thumbnail_url || '';
+        const previewUrl =
+          nd.data.modality === 'video' ? mediaUrl || rawThumb : rawThumb || mediaUrl;
+        const videoPoster =
+          nd.data.modality === 'video' && rawThumb && rawThumb !== mediaUrl
+            ? rawThumb
+            : undefined;
         items.push({
           id: nd.id,
           title: nd.data.title || nd.data.modality,
           modality: nd.data.modality,
-          thumb: nd.data.output?.thumbnail_url || nd.data.output?.url || '',
+          thumb: previewUrl,
+          poster: videoPoster,
           textPreview: String(nd.data.output?.text || nd.data.prompt || ''),
         });
       }
@@ -550,9 +556,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       nodesById: byId,
       nodesByTitle: byTitle,
       allMentionableNodes: mentionable,
+      selectedCanvasIds: selectedIds,
       refItems: items,
     };
-  }, [nodeCatalogSig, composerRefNodeIds]);
+  }, [nodeCatalogSig, composerRefNodeIds, excludedSelectedIds]);
+
+  useEffect(() => {
+    pruneExcludedSelectedIds(selectedCanvasIds);
+  }, [pruneExcludedSelectedIds, selectedCanvasIds]);
 
   const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
   const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
@@ -623,13 +634,19 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     [threads],
   );
 
-  // Resolve whichever thread actually owns the active stream / active run
+  const validActiveThreadId = useMemo(
+    () =>
+      activeThreadId && threads.some((th) => th.id === activeThreadId) ? activeThreadId : '',
+    [activeThreadId, threads],
+  );
+
+  // Resolve whichever thread actually owns the active stream / active run; when idle, respect activeThreadId!
   const effectiveRunThreadId = useMemo(() => {
     if (
-      activeThreadId &&
-      (activeRunsByThread[activeThreadId] || streamingByThread[activeThreadId])
+      validActiveThreadId &&
+      (activeRunsByThread[validActiveThreadId] || streamingByThread[validActiveThreadId])
     ) {
-      return activeThreadId;
+      return validActiveThreadId;
     }
     if (
       receptionThread &&
@@ -645,8 +662,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     if (streamEntries.length > 0) {
       return streamEntries[streamEntries.length - 1][0];
     }
-    return receptionThread?.id ?? '';
-  }, [activeRunsByThread, activeThreadId, receptionThread, streamingByThread]);
+    return validActiveThreadId || receptionThread?.id || '';
+  }, [activeRunsByThread, receptionThread, streamingByThread, validActiveThreadId]);
 
   const activeStream = effectiveRunThreadId ? streamingByThread[effectiveRunThreadId] : undefined;
   const receptionRunInfo = effectiveRunThreadId
@@ -657,15 +674,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     receptionRunInfo?.status || activeRunStatus || (activeStream ? 'running' : null);
 
   const liveDismissKey = effectiveRunId || effectiveRunThreadId || '__live__';
-  const isLiveRunBusy =
-    !dismissedLiveKeys[liveDismissKey] &&
-    Boolean(
-      activeStream ||
-        (effectiveRunId &&
-          (effectiveRunStatus === 'running' ||
-            effectiveRunStatus === 'planning' ||
-            effectiveRunStatus === 'waiting_generation')),
-    );
+  const hasActualLiveRun = Boolean(
+    activeStream ||
+      (effectiveRunId &&
+        (effectiveRunStatus === 'running' ||
+          effectiveRunStatus === 'planning' ||
+          effectiveRunStatus === 'waiting_generation')),
+  );
+  const showFloatingProgressPill = hasActualLiveRun && !dismissedLiveKeys[liveDismissKey];
 
   const pendingDeleteConfirms = useMemo(
     () => pendingConfirmations.filter((c) => c.status === 'pending'),
@@ -687,7 +703,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   }, [composerBanner, taskBoard]);
 
   const liveProgressText = useMemo(() => {
-    if (!isLiveRunBusy) return '';
+    if (!hasActualLiveRun) return '';
     if (effectiveRunStatus === 'waiting_generation' || activeStream?.waitingGeneration) {
       const titles =
         activeStream?.waitingGeneration?.titles ??
@@ -725,7 +741,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       return composerBanner.agentText;
     }
     return '正在理解需求并规划画布步骤…';
-  }, [activeStream, composerBanner, effectiveRunStatus, isLiveRunBusy]);
+  }, [activeStream, composerBanner, effectiveRunStatus, hasActualLiveRun]);
 
   // Bi-directional sync: if user deletes `@Title` from draft text, remove auto-linked ref chip
   useEffect(() => {
@@ -796,15 +812,18 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           setComposerDraft(nextDraft);
         }
       }
-      runWithoutTemporalHistory(() => {
-        useCanvasStore.setState((s) => ({
-          nodes: s.nodes.map((n) =>
-            n.id === nodeId && n.selected ? { ...n, selected: false } : n,
-          ),
-        }));
-      });
+      if (selectedCanvasIds.includes(nodeId)) {
+        excludeSelectedNodeId(nodeId);
+      }
     },
-    [nodesById, removeComposerMentionLinkedNode, removeComposerRefNode, setComposerDraft],
+    [
+      excludeSelectedNodeId,
+      nodesById,
+      removeComposerMentionLinkedNode,
+      removeComposerRefNode,
+      selectedCanvasIds,
+      setComposerDraft,
+    ],
   );
 
   const handleSelectMentionNode = useCallback(
@@ -837,6 +856,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         setComposerRefNodes([...composerRefNodeIds, nd.id]);
       }
       addComposerMentionLinkedNode(nd.id);
+      includeSelectedNodeId(nd.id);
       setAtMatch(null);
       setAtActiveIdx(0);
       requestAnimationFrame(() => {
@@ -852,6 +872,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       atMatch,
       composerDraft,
       composerRefNodeIds,
+      includeSelectedNodeId,
       setComposerRefNodes,
       setText,
     ],
@@ -918,25 +939,33 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       explicitAnchor?: { x: number; y: number } | null;
       explicitCharacterIds?: string[];
       explicitAnnotations?: Record<string, unknown>[];
+      explicitThreadId?: string;
     },
-  ) => {
+  ): Promise<boolean> => {
     if (dictating) stopDictation({ discardPending: true });
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
-      return;
+      return false;
     }
-    const clean = rawMessage.trim();
-    if (!clean || !activeCanvasId) return;
+    const selIds = opts?.explicitNodeIds ?? refItems.map((r) => r.id);
+    const trimmedRaw = rawMessage.trim();
+    const clean =
+      trimmedRaw ||
+      (selIds.length === 1
+        ? `基于参考素材「${nodesById.get(selIds[0])?.data.title || '参考素材'}」进行画布分析与创作`
+        : selIds.length > 1
+          ? `基于所选 ${selIds.length} 个参考素材进行画布分析与创作`
+          : '');
+    if (!clean || !activeCanvasId) return false;
 
     if (clean === '停下' || clean === '停止' || clean.toLowerCase() === 'stop') {
       if (effectiveRunId && effectiveRunId !== 'pending') {
         await stopReceptionRunApi(activeCanvasId, effectiveRunId).catch(() => {});
       }
       setText('');
-      return;
+      return true;
     }
 
-    const selIds = opts?.explicitNodeIds ?? refItems.map((r) => r.id);
     const anchor = opts?.explicitAnchor !== undefined ? opts.explicitAnchor : pointAnchor;
     const canvasSnap = useCanvasStore.getState();
     const latestCharacterCards = mergeActiveCharacterCards(
@@ -960,15 +989,27 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           explicitAnchor: anchor,
           explicitCharacterIds: referencedCharacterIds,
           explicitAnnotations: rawAnnotations,
-        }),
+          explicitThreadId: opts?.explicitThreadId,
+        }).then(() => undefined),
       );
       showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
       openSettingsModal(true, 'providers');
-      return;
+      return false;
     }
 
-    const receptionThreadId = receptionThread?.id ?? '';
-    const targetThreadId = effectiveRunThreadId || receptionThreadId;
+    const targetThreadId = opts?.explicitThreadId || validActiveThreadId || receptionThread?.id || '';
+    const rtBeforeSend = useRuntimeStore.getState();
+    const targetRunState = targetThreadId ? rtBeforeSend.activeRunsByThread[targetThreadId] : undefined;
+    const targetHasLiveRun = Boolean(
+      targetThreadId &&
+        (rtBeforeSend.streamingByThread[targetThreadId] ||
+          (targetRunState?.status &&
+            targetRunState.status !== 'completed' &&
+            targetRunState.status !== 'failed' &&
+            targetRunState.status !== 'cancelled' &&
+            targetRunState.status !== 'stopped')),
+    );
+
     const tempMsgId = `msg_u_${Date.now()}`;
     if (targetThreadId) {
       clearThreadSuggestions(targetThreadId);
@@ -984,10 +1025,16 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           : {}),
         createdAt: new Date().toISOString(),
       });
-      if (!isLiveRunBusy) {
+      if (!targetHasLiveRun) {
         startThreadStreaming(targetThreadId, 'pending');
       }
     }
+
+    placeAgentCursorForSend({
+      pointAnchor: anchor,
+      nodeIds: selIds,
+      fallbackPos: getViewportCenter(),
+    });
 
     setLastSubmittedPrompt({
       text: clean,
@@ -996,10 +1043,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
       ...(rawAnnotations ? { rawAnnotations } : {}),
     });
-    dismissFloatingAgentCard();
     mentionLinkedNodesRef.current.clear();
     mentionedCharacterIdsRef.current.clear();
-    clearComposerRefNodes();
+    if (!opts?.explicitNodeIds) {
+      clearComposerRefNodes();
+      clearExcludedSelectedIds();
+    }
 
     setText('');
     setAtMatch(null);
@@ -1022,6 +1071,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
       });
       const resolvedTid = res.thread_id || targetThreadId;
+      dismissFloatingAgentCard();
       if (res.thread_title && res.thread_id) {
         updateThreadTitle(res.thread_id, res.thread_title);
       }
@@ -1040,9 +1090,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }
         setActiveRun(res.run_id, res.status, resolvedTid || undefined);
       }
+      return true;
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
-      if (targetThreadId && !isLiveRunBusy) {
+      if (targetThreadId && !targetHasLiveRun) {
         clearThreadStreaming(targetThreadId);
       }
       setLastFailedText(clean);
@@ -1059,6 +1110,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           createdAt: new Date().toISOString(),
         });
       }
+      return false;
     }
   };
 
@@ -1194,11 +1246,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    const targetTid = effectiveRunThreadId || receptionThread?.id || undefined;
+    const targetTid = effectiveRunThreadId || validActiveThreadId || receptionThread?.id || undefined;
     const targetRid = effectiveRunId && effectiveRunId !== 'pending' ? effectiveRunId : null;
+    const rt = useRuntimeStore.getState();
     setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }));
     if (targetTid) {
       clearThreadStreaming(targetTid);
+      rt.clearQueuedSteers(targetTid);
       if (targetRid) {
         appendThreadMessage(targetTid, {
           id: `msg_stop_${targetRid}`,
@@ -1210,6 +1264,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       }
     } else {
       clearThreadStreaming();
+      rt.clearQueuedSteers();
     }
     if (targetRid) {
       for (const [tid, st] of Object.entries(useRuntimeStore.getState().streamingByThread)) {
@@ -1218,6 +1273,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }
       }
     }
+    rt.clearActiveRunAnnotations(targetRid || undefined);
+    rt.setAgentCursor(null);
     setActiveRun(targetRid, 'cancelled', targetTid);
     if (!activeCanvasId || !targetRid || stoppingRun) return;
     setStoppingRun(true);
@@ -1236,12 +1293,39 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       return;
     }
     if (!activeCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
+    if (opts?.approvedTaskIds && opts.approvedTaskIds.length === 0) {
+      await handleRejectWaitingRun(runId);
+      return;
+    }
+    const targetTid = resolveThreadIdForRun(runId, validActiveThreadId || receptionThread?.id);
     setApprovingRunId(runId);
     try {
-      await approveRunGenerationsApi(activeCanvasId, runId, opts);
+      const res = await approveRunGenerationsApi(activeCanvasId, runId, opts);
+      const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
-      setActiveRun(runId, 'waiting_generation', receptionThread?.id);
-      setComposerBanner({ kind: 'delivered', agentText: '已确认，正在启动全部生成…' });
+      for (const tk of rt.taskBoard) {
+        if (tk.runId === runId && tk.awaitingApproval) {
+          rt.updateTaskBoardItem(tk.id, { awaitingApproval: false });
+        }
+      }
+      const nextStatus = res?.status === 'running' ? 'running' : 'waiting_generation';
+      setDismissedLiveKeys((prev) => {
+        if (!prev[runId]) return prev;
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+      setActiveRun(runId, nextStatus, targetTid);
+      if (nextStatus === 'running' && targetTid) {
+        startThreadStreaming(targetTid, runId);
+      }
+      setComposerBanner({
+        kind: 'delivered',
+        agentText:
+          opts?.skippedTaskIds && opts.skippedTaskIds.length > 0
+            ? `已批准 ${opts.approvedTaskIds?.length ?? 0} 项生成，跳过 ${opts.skippedTaskIds.length} 项`
+            : '已确认，正在启动全部生成…',
+      });
     } catch (err) {
       showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
     } finally {
@@ -1255,12 +1339,31 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       return;
     }
     if (!activeCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
+    const targetTid = resolveThreadIdForRun(runId, validActiveThreadId || receptionThread?.id);
     setRejectingRunId(runId);
     try {
       await rejectRunGenerationsApi(activeCanvasId, runId);
+      const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
-      setActiveRun(null, 'completed', receptionThread?.id);
-      setComposerBanner(null);
+      for (const tk of rt.taskBoard) {
+        if (tk.runId === runId && tk.awaitingApproval) {
+          rt.updateTaskBoardItem(tk.id, { awaitingApproval: false });
+        }
+      }
+      setDismissedLiveKeys((prev) => {
+        if (!prev[runId]) return prev;
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+      setActiveRun(runId, 'running', targetTid);
+      if (targetTid) {
+        startThreadStreaming(targetTid, runId);
+      }
+      setComposerBanner({
+        kind: 'delivered',
+        agentText: '已跳过本轮媒体生成，Agent 正在整理说明…',
+      });
       showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
@@ -1302,11 +1405,34 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       return;
     }
     if (!activeCanvasId || !runId || revertingRunId) return;
+    if (hasActualLiveRun) {
+      showToast('任务正在运行中，请先停止后再撤销', 'warning');
+      return;
+    }
     setRevertingRunId(runId);
     try {
       const res = await revertReceptionRunApi(activeCanvasId, runId);
+      const skippedList = res.skipped ?? [];
+      const skippedSummary =
+        skippedList.length > 0
+          ? skippedList.map((s) => `${s.title || s.node_id}: ${s.reason}`).join('、')
+          : '';
+      if (res.reverted === 0) {
+        showToast(
+          skippedSummary
+            ? `未能撤销任何变更（跳过 ${skippedList.length} 项：${skippedSummary}）`
+            : '没有可撤销的画布变更',
+          'warning',
+        );
+        return;
+      }
       markRunMessagesReverted(runId);
-      showToast(`已撤销 ${res.reverted} 项画布变更`, 'success');
+      showToast(
+        skippedSummary
+          ? `已撤销 ${res.reverted} 项画布变更；跳过 ${skippedList.length} 项（${skippedSummary}）`
+          : `已撤销 ${res.reverted} 项画布变更`,
+        skippedList.length > 0 ? 'warning' : 'success',
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
     } finally {
@@ -1350,7 +1476,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   };
 
   const hasRefs = refItems.length > 0 || Boolean(pointAnchor);
-  const canSend = composerDraft.trim().length > 0;
+  const canSend = uploadingCount === 0 && (composerDraft.trim().length > 0 || refItems.length > 0);
+  const floatingHasInteractivePrompt = Boolean(
+    floatingAgentCard?.clientActions?.some(
+      (a) => a.action === 'ask_specs' || a.action === 'compare_candidates',
+    ),
+  );
 
   const activeModelOpt =
     AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
@@ -1422,6 +1553,20 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       style={{ zIndex: LAYERS.CANVAS_FLOATING }}
       className="pointer-events-none absolute inset-x-0 bottom-5 @max-[1180px]/stage:bottom-14 flex max-h-[calc(100dvh-68px)] @max-[1180px]/stage:max-h-[calc(100dvh-104px)] flex-col items-center justify-end gap-2 px-4"
     >
+      <input
+        ref={fileUploadInputRef}
+        type="file"
+        multiple
+        accept="image/*,video/*,audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length > 0) {
+            void uploadFilesAndBindRefs(picked, true);
+          }
+          e.target.value = '';
+        }}
+      />
       {/* 0. Non-intrusive Viewport Suggestion Pill (stacked cleanly above floating cards & composer) */}
       {viewportSuggestion && canvasToolMode !== 'annotate' && (
         <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 py-1.5 pr-2 pl-3 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
@@ -1456,7 +1601,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
       {/* 1. Floating Agent Cards & Progress Stack (when Right Agent Panel is closed) */}
       {!receptionOpen && canvasToolMode !== 'annotate' && (
-        <div className="flex min-h-0 w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col items-center gap-2">
+        <div
+          data-bottom-composer-stack="true"
+          className="flex min-h-0 w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col items-center gap-2"
+        >
           <FloatingDeleteConfirmationCards
             confirmations={pendingDeleteConfirms}
             confirmingRequestId={confirmingRequestId}
@@ -1476,13 +1624,20 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
               approvingRunId={approvingRunId}
               rejectingRunId={rejectingRunId}
               readOnly={!canEditActiveCanvas}
-              onOpenDrawer={() => setReceptionOpen(true)}
+              onOpenDrawer={() => {
+                const targetTid = resolveThreadIdForRun(
+                  approvalRunId,
+                  validActiveThreadId || receptionThread?.id,
+                );
+                if (targetTid) setActiveThreadId(targetTid);
+                setReceptionOpen(true);
+              }}
               onApprove={(rid, opts) => void handleApproveWaitingRun(rid, opts)}
               onReject={(rid) => void handleRejectWaitingRun(rid)}
             />
           )}
 
-          {isLiveRunBusy && !approvalRunId && (
+          {showFloatingProgressPill && !approvalRunId && (
             <FloatingRunProgressPill
               stepCount={activeStream?.steps.length ?? 0}
               liveProgressText={liveProgressText}
@@ -1499,7 +1654,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             />
           )}
 
-          {(!isLiveRunBusy || effectiveRunStatus === 'waiting_generation') &&
+          {(!hasActualLiveRun ||
+            effectiveRunStatus === 'waiting_generation' ||
+            floatingHasInteractivePrompt) &&
             !approvalRunId &&
             floatingAgentCard && (
               <FloatingAgentReplyCard
@@ -1508,7 +1665,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                 downloadingActionKey={downloadingActionKey}
                 nodesById={nodesById}
                 nodesByTitle={nodesByTitle}
-                isRunBusy={isLiveRunBusy}
+                isRunBusy={hasActualLiveRun}
                 readOnly={!canEditActiveCanvas}
                 onFocusNode={onFocusNode}
                 onPreviewNode={(nodeId) => {
@@ -1518,21 +1675,31 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                     openFullscreenNode(nodeId);
                   }
                 }}
-                onSendPrompt={(promptText, explicitNodeIds) => {
+                onSendPrompt={async (promptText, explicitNodeIds) => {
                   if (!useCanvasStore.getState().canEditActiveCanvas) {
                     showToast('当前画布为只读浏览模式', 'warning');
-                    return;
+                    return false;
                   }
-                  setFloatingAgentCard((prev) =>
-                    prev ? { ...prev, suggestions: undefined } : null,
-                  );
-                  void submitTaskToReception(
-                    promptText,
-                    explicitNodeIds ? { explicitNodeIds } : undefined,
-                  );
+                  const ok = await submitTaskToReception(promptText, {
+                    ...(explicitNodeIds ? { explicitNodeIds } : {}),
+                    ...(floatingAgentCard.threadId
+                      ? { explicitThreadId: floatingAgentCard.threadId }
+                      : {}),
+                  });
+                  if (ok) {
+                    setFloatingAgentCard((prev) =>
+                      prev ? { ...prev, suggestions: undefined } : null,
+                    );
+                  }
+                  return ok;
                 }}
                 onRevertRun={(rid) => void handleRevertFloatingRun(rid)}
-                onOpenDrawer={() => setReceptionOpen(true)}
+                onOpenDrawer={() => {
+                  if (floatingAgentCard.threadId) {
+                    setActiveThreadId(floatingAgentCard.threadId);
+                  }
+                  setReceptionOpen(true);
+                }}
                 onDismiss={dismissFloatingAgentCard}
                 onClientAction={(act, key) => void handleClientAction(act, key)}
                 onSelectSuggestion={(sug) => {
@@ -1543,7 +1710,11 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                   setFloatingAgentCard((prev) =>
                     prev ? { ...prev, suggestions: undefined } : null,
                   );
-                  void submitTaskToReception(sug);
+                  void submitTaskToReception(sug, {
+                    ...(floatingAgentCard.threadId
+                      ? { explicitThreadId: floatingAgentCard.threadId }
+                      : {}),
+                  });
                 }}
               />
             )}
@@ -1771,6 +1942,16 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                   onClick={(e) => e.stopPropagation()}
                   className="flex shrink-0 items-center gap-1"
                 >
+                  <Tooltip label="上传参考素材">
+                    <IconButton
+                      size="sm"
+                      aria-label="上传参考素材"
+                      onClick={() => fileUploadInputRef.current?.click()}
+                    >
+                      <Paperclip className="h-3.5 w-3.5" />
+                    </IconButton>
+                  </Tooltip>
+
                   <Tooltip label="框选批注" shortcut="A">
                     <IconButton
                       size="sm"
@@ -2179,6 +2360,16 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
+                    <Tooltip label="上传参考素材">
+                      <IconButton
+                        size="sm"
+                        aria-label="上传参考素材"
+                        onClick={() => fileUploadInputRef.current?.click()}
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </Tooltip>
+
                     <Tooltip label="框选批注" shortcut="A">
                       <IconButton
                         size="sm"
@@ -2216,7 +2407,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                       </button>
                     </Tooltip>
 
-                    {isLiveRunBusy && effectiveRunId && effectiveRunId !== 'pending' && !canSend ? (
+                    {hasActualLiveRun && effectiveRunId && effectiveRunId !== 'pending' && (
                       <Tooltip label="停止">
                         <button
                           type="button"
@@ -2228,11 +2419,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                           <Square className="h-3 w-3 fill-current" />
                         </button>
                       </Tooltip>
-                    ) : (
+                    )}
+
+                    {(!hasActualLiveRun || composerDraft.trim().length > 0) && (
                       <button
                         type="button"
                         disabled={!canSend}
-                        title="发送 (Enter)"
+                        title={hasActualLiveRun ? '发送插话（将在下一步处理）' : '发送 (Enter)'}
                         aria-label="发送"
                         onClick={(e) => {
                           e.stopPropagation();

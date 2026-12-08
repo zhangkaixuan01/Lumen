@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import inspect as py_inspect
 import re
 from collections.abc import Sequence
@@ -170,9 +171,10 @@ card_color?, pin_color?}
 scope?:"canvas"|"project", role_tag?, description?, negative_prompt?, voice_id?, source_nodes?:[], \
 reference_image_urls?:[]} / {op:"upsert_production_bible", ...}
         - export_rough_cut: {op:"export_rough_cut", ref?, video_targets?:[], group?, audio_target?, \
-bgm_target?, subtitle_target?, ratio?:"auto", transition?, resolution?:"720p"|"1080p", title?}
-        - 精修工坊操作: video_breakdown | video_clip | extract_video_frame | audio_clip | image_process | \
-rename_canvas（model 可选ID同 generate；详细参数调 load_skill 查阅）
+bgm_target?, subtitle_target?, clip_audio_mode?:"duck"|"keep"|"mute", ratio?:"auto", transition?, \
+resolution?:"720p"|"1080p", title?}
+        - 精修工坊操作: video_breakdown | video_clip | extract_video_frame | extend_video | audio_clip | \
+image_process | image_studio_prompt | rename_canvas（model 可选ID同 generate；详细参数调 load_skill 查阅）
         """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -189,19 +191,27 @@ rename_canvas（model 可选ID同 generate；详细参数调 load_skill 查阅�
                 tool_call_id=tc_id,
             )
             if not res.get("ok"):
+                err_preview = str(res.get("error") or res.get("results_text") or "")[:36]
                 await emit_step(
                     deps,
                     tool="canvas_ops",
-                    summary=f"画布操作未生效：{str(res.get('error') or '')[:32]}",
+                    summary=f"画布操作未生效：{err_preview}",
                     status="error",
                     tool_call_id=tc_id,
                 )
-                return f"画布操作失败：{res.get('error', '未知错误')}"
+                steer = await _drain_steers_suffix(deps)
+                err_body = (
+                    str(res.get("results_text") or "").strip()
+                    or f"画布操作失败：{res.get('error', '未知错误')}"
+                )
+                return err_body + steer
+            step_status = "warning" if int(res.get("failed_count") or 0) > 0 else "done"
             await emit_step(
                 deps,
                 tool="canvas_ops",
                 summary=str(res.get("summary") or "画布操作"),
                 node_ids=list(res.get("node_ids") or []),
+                status=step_status,
                 cursor_pos=res.get("cursor_pos"),
                 tool_call_id=tc_id,
             )
@@ -331,7 +341,31 @@ async def inspect(
             )
 
         if not resolved_nodes:
-            return _with_reminder("未找到对应的画布节点或分组。")
+            tok_hint_q = " ".join(_as_str_list(targets)[:2]).strip().lower()
+            scored_cands: list[tuple[float, str, str]] = []
+            for cid_k, c_al in deps.aliases.id_to_alias.items():
+                c_title = str(deps.aliases.id_to_title.get(cid_k) or "").strip()
+                t_low = c_title.lower()
+                a_low = c_al.lower()
+                sc = max(
+                    difflib.SequenceMatcher(None, tok_hint_q, t_low).ratio()
+                    if (tok_hint_q and t_low)
+                    else 0.0,
+                    difflib.SequenceMatcher(None, tok_hint_q, a_low).ratio()
+                    if tok_hint_q
+                    else 0.0,
+                )
+                if tok_hint_q and t_low and (tok_hint_q in t_low or t_low in tok_hint_q):
+                    sc += 0.35
+                scored_cands.append((sc, c_al, c_title))
+            scored_cands.sort(key=lambda item: (-item[0], item[1]))
+            cand_sfx = ""
+            if scored_cands:
+                top_c = [
+                    f"[{al}]「{ti}」" if ti else f"[{al}]" for _, al, ti in scored_cands[:3]
+                ]
+                cand_sfx = f"（相近候选：{'、'.join(top_c)}）"
+            return _with_reminder(f"未找到对应的画布节点或分组。{cand_sfx}")
 
         touched = [n.id for n in resolved_nodes]
         eff_explicit_cids = [
@@ -955,7 +989,13 @@ async def ui_action(
     - download_zip / open_preview / open_settings: 在消息下方附带可点击的动作按钮
     """
     deps = ctx.deps
-    _check_loop_breaker(deps, "ui_action", {"kind": kind})
+    breaker = _check_loop_breaker(
+        deps,
+        "ui_action",
+        {"kind": kind, "targets": targets, "options": options, "label": label},
+    )
+    if breaker:
+        return breaker
     resolved_ids = [
         nid
         for tok in _as_str_list(targets)

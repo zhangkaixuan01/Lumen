@@ -244,6 +244,100 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
             assert boot_body["canvas"]["id"] == tc_sss["id"]
             assert len(boot_body["canvas"]["nodes"]) == 1
             assert isinstance(boot_body["runtime"]["threads"], list)
+
+            # 8. Batch delete for Assets (Library vs History) & Workflow Templates
+            png_bytes = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+                b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            up1 = (
+                await client.post(
+                    "/api/v1/assets/upload",
+                    files={"file": ("a1.png", png_bytes, "image/png")},
+                    data={"space_type": "personal"},
+                    headers=headers,
+                )
+            ).json()
+            up2 = (
+                await client.post(
+                    "/api/v1/assets/upload",
+                    files={"file": ("a2.png", png_bytes, "image/png")},
+                    data={"space_type": "personal"},
+                    headers=headers,
+                )
+            ).json()
+
+            saved_before = (
+                await client.get("/api/v1/assets?saved_only=true&space_type=personal", headers=headers)
+            ).json()
+            assert {up1["id"], up2["id"]}.issubset({a["id"] for a in saved_before})
+
+            # Batch delete from library (`scope=library`) removes from saved library, keeps in history
+            del_lib = await client.post(
+                "/api/v1/assets/batch-delete",
+                json={"asset_ids": [up1["id"], up2["id"]], "scope": "library"},
+                headers=headers,
+            )
+            assert del_lib.status_code == 200
+            assert del_lib.json()["deleted_count"] == 2
+
+            saved_after = (
+                await client.get("/api/v1/assets?saved_only=true&space_type=personal", headers=headers)
+            ).json()
+            assert {up1["id"], up2["id"]}.isdisjoint({a["id"] for a in saved_after})
+
+            hist_before = (await client.get("/api/v1/assets", headers=headers)).json()
+            assert {up1["id"], up2["id"]}.issubset({a["id"] for a in hist_before})
+
+            # Batch delete from history (`scope=history`) hides from generation history
+            del_hist = await client.post(
+                "/api/v1/assets/batch-delete",
+                json={"asset_ids": [up1["id"], up2["id"]], "scope": "history"},
+                headers=headers,
+            )
+            assert del_hist.status_code == 200
+            assert del_hist.json()["deleted_count"] == 2
+
+            hist_after = (await client.get("/api/v1/assets", headers=headers)).json()
+            assert {up1["id"], up2["id"]}.isdisjoint({a["id"] for a in hist_after})
+
+            # Batch delete custom workflow templates
+            tpl1 = (
+                await client.post(
+                    "/api/v1/library/templates",
+                    json={
+                        "name": "测试模板 A",
+                        "space_type": "personal",
+                        "graph_data": {"nodes": [], "edges": []},
+                    },
+                    headers=headers,
+                )
+            ).json()
+            tpl2 = (
+                await client.post(
+                    "/api/v1/library/templates",
+                    json={
+                        "name": "测试模板 B",
+                        "space_type": "personal",
+                        "graph_data": {"nodes": [], "edges": []},
+                    },
+                    headers=headers,
+                )
+            ).json()
+
+            del_tpl = await client.post(
+                "/api/v1/library/templates/batch-delete",
+                json={"template_ids": [tpl1["id"], tpl2["id"]]},
+                headers=headers,
+            )
+            assert del_tpl.status_code == 200
+            assert del_tpl.json()["deleted_count"] == 2
+
+            mine_tpls = (
+                await client.get("/api/v1/library/templates?scope=mine", headers=headers)
+            ).json()
+            assert {tpl1["id"], tpl2["id"]}.isdisjoint({t["id"] for t in mine_tpls})
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()

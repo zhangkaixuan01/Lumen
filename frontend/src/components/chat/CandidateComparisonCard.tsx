@@ -5,10 +5,10 @@ import {
   Crosshair,
   Music,
   Play,
+  RotateCcw,
 } from 'lucide-react';
 import { MODALITY_DOT_COLORS } from '@/components/chat/chatHelpers';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
   LumenMediaNode,
@@ -31,7 +31,10 @@ export interface CandidateComparisonCardProps {
   nextMessageContent?: string | null;
   onFocusNode: (nodeId: string) => void;
   onPreviewNode: (nodeId: string) => void;
-  onSendPrompt: (prompt: string, selectedNodeIds?: string[]) => void;
+  onSendPrompt: (
+    prompt: string,
+    selectedNodeIds?: string[],
+  ) => Promise<boolean | void> | boolean | void;
 }
 
 export function CandidateComparisonCard({
@@ -45,6 +48,8 @@ export function CandidateComparisonCard({
   onSendPrompt,
 }: CandidateComparisonCardProps) {
   const [clickedNodeId, setClickedNodeId] = useState<string | null>(null);
+  const [tweakNote, setTweakNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const prevNextMsgRef = useRef(nextMessageContent);
 
   useEffect(() => {
@@ -57,25 +62,46 @@ export function CandidateComparisonCard({
   }, [nextMessageContent]);
 
   const candidates = useMemo(() => {
-    const list: LumenMediaNode[] = [];
+    const list: { node: LumenMediaNode; originalIndex: number }[] = [];
     const seen = new Set<string>();
-    const collect = (nid: string) => {
-      if (!nid || seen.has(nid) || list.length >= 6) return;
+    let slotIndex = 0;
+
+    for (const nid of action.nodeIds ?? []) {
+      if (list.length >= 6) break;
+      if (!nid || seen.has(nid)) {
+        slotIndex += 1;
+        continue;
+      }
       seen.add(nid);
       const nd = nodesById.get(nid);
-      if (!nd) return;
+      if (!nd) {
+        // Preserve original slot index even when an unselected candidate node was deleted
+        slotIndex += 1;
+        continue;
+      }
       if (nd.type === 'mediaNode') {
-        list.push(nd);
+        list.push({ node: nd, originalIndex: slotIndex });
+        slotIndex += 1;
       } else if (nd.type === 'groupNode') {
-        for (const memberId of nd.data.memberNodeIds ?? []) {
-          collect(memberId);
-          if (list.length >= 6) break;
+        const members = nd.data.memberNodeIds ?? [];
+        if (members.length === 0) {
+          slotIndex += 1;
+        } else {
+          for (const memberId of members) {
+            if (list.length >= 6) break;
+            if (!memberId || seen.has(memberId)) {
+              slotIndex += 1;
+              continue;
+            }
+            seen.add(memberId);
+            const mNode = nodesById.get(memberId);
+            if (mNode && mNode.type === 'mediaNode') {
+              list.push({ node: mNode, originalIndex: slotIndex });
+            }
+            slotIndex += 1;
+          }
         }
       }
-    };
-    for (const nid of action.nodeIds ?? []) {
-      collect(nid);
-      if (list.length >= 6) break;
     }
     return list;
   }, [action.nodeIds, nodesById]);
@@ -85,17 +111,15 @@ export function CandidateComparisonCard({
     const reply = (nextMessageContent ?? '').trim();
     if (!reply) return null;
     const hasExplicitBracketTitle = /\[[^\]]+\]/.test(reply);
-    for (let idx = 0; idx < candidates.length; idx += 1) {
-      const nd = candidates[idx];
+    for (const { node: nd } of candidates) {
       const title = (nd.data.title || '').trim();
       if (title && reply.includes(`[${title}]`)) {
         return nd.id;
       }
     }
     if (!hasExplicitBracketTitle) {
-      for (let idx = 0; idx < candidates.length; idx += 1) {
-        const nd = candidates[idx];
-        const letter = String.fromCharCode(65 + idx);
+      for (const { node: nd, originalIndex } of candidates) {
+        const letter = String.fromCharCode(65 + originalIndex);
         const letterRe = new RegExp(`方案\\s*${letter}(?![A-Za-z])`, 'i');
         if (letterRe.test(reply)) {
           return nd.id;
@@ -140,17 +164,21 @@ export function CandidateComparisonCard({
 
       {/* Container-Responsive Comparison Grid */}
       <div className="grid grid-cols-1 gap-2.5 @[360px]/copilot:grid-cols-2">
-        {candidates.map((nd, idx) => {
-          const letter = String.fromCharCode(65 + idx);
+        {candidates.map(({ node: nd, originalIndex }) => {
+          const letter = String.fromCharCode(65 + originalIndex);
           const modality = nd.data.modality;
           const dotColor = MODALITY_DOT_COLORS[modality];
           const mediaUrl = nd.data.output?.url || '';
-          const thumbUrl = nd.data.output?.thumbnail_url || mediaUrl;
+          const rawThumb = nd.data.output?.thumbnail_url || '';
+          const previewUrl =
+            modality === 'video' ? mediaUrl || rawThumb : rawThumb || mediaUrl;
+          const videoPoster =
+            modality === 'video' && rawThumb && rawThumb !== mediaUrl ? rawThumb : undefined;
           const textExcerpt = (nd.data.output?.text || nd.data.prompt || '').trim();
-          const optionNote = (action.options?.[idx] || nd.data.prompt || '').trim();
+          const optionNote = (action.options?.[originalIndex] || nd.data.prompt || '').trim();
           const isSelectedCard = settledChoice === nd.id;
           const isOtherDimmed = Boolean(settledChoice && !isSelectedCard);
-          const ctaDisabled = readOnly || isRunBusy || Boolean(settledChoice);
+          const ctaDisabled = readOnly || isRunBusy || submitting || Boolean(settledChoice);
 
           return (
             <div
@@ -166,10 +194,12 @@ export function CandidateComparisonCard({
                 onClick={() => onPreviewNode(nd.id)}
                 className="relative h-32 overflow-hidden bg-canvas cursor-pointer"
               >
-                {(modality === 'image' || modality === 'video') && thumbUrl ? (
+                {(modality === 'image' || modality === 'video') && previewUrl ? (
                   <>
                     <MediaThumbPreview
-                      url={modality === 'video' && mediaUrl ? mediaUrl : thumbUrl}
+                      url={previewUrl}
+                      poster={videoPoster}
+                      modality={modality}
                       alt={nd.data.title}
                       className="h-full w-full object-cover transition-transform duration-200 group-hover/cand:scale-[1.025]"
                     />
@@ -269,15 +299,21 @@ export function CandidateComparisonCard({
                   }
                   onClick={() => {
                     if (ctaDisabled) return;
-                    const providerStatus = useRuntimeStore.getState().providerStatus;
-                    if (!(providerStatus.loaded && !providerStatus.deepseekEnabled)) {
-                      setClickedNodeId(nd.id);
-                    }
+                    const cleanTweak = tweakNote.trim();
+                    const prompt = cleanTweak
+                      ? `我选定方案 ${letter} [${nd.data.title}]，请以此版为准继续推进下一步，并按以下微调意见优化：${cleanTweak}`
+                      : `我选定方案 ${letter} [${nd.data.title}]，请以此版为准继续推进下一步`;
                     onFocusNode(nd.id);
-                    onSendPrompt(
-                      `我选定方案 ${letter} [${nd.data.title}]，请以此版为准继续推进下一步`,
-                      [nd.id],
-                    );
+                    setSubmitting(true);
+                    void Promise.resolve(onSendPrompt(prompt, [nd.id]))
+                      .then((res) => {
+                        if (res !== false) {
+                          setClickedNodeId(nd.id);
+                          setTweakNote('');
+                        }
+                      })
+                      .catch(() => {})
+                      .finally(() => setSubmitting(false));
                   }}
                   className={`inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-full text-[12px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
                     isSelectedCard
@@ -293,6 +329,44 @@ export function CandidateComparisonCard({
           );
         })}
       </div>
+
+      {/* Optional Lightweight Director Tweak Input + Retry Direction */}
+      {!settledChoice && !readOnly && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          <input
+            type="text"
+            value={tweakNote}
+            disabled={isRunBusy || submitting}
+            onChange={(e) => setTweakNote(e.target.value)}
+            placeholder="附一句微调意见，如「保留构图，光影更暖」…"
+            className="h-7 min-w-[160px] flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[11px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-50"
+          />
+          <button
+            type="button"
+            disabled={isRunBusy || submitting}
+            onClick={() => {
+              const cleanTweak = tweakNote.trim();
+              const allIds = candidates.map((c) => c.node.id);
+              const retryPrompt = cleanTweak
+                ? `这几版候选都不太满意，请换个方向重新生成候选方案，参考方向：${cleanTweak}`
+                : '这几版候选都不太满意，请换个风格/构图方向重新生成几版候选方案';
+              setSubmitting(true);
+              void Promise.resolve(onSendPrompt(retryPrompt, allIds))
+                .then((res) => {
+                  if (res !== false) {
+                    setTweakNote('');
+                  }
+                })
+                .catch(() => {})
+                .finally(() => setSubmitting(false));
+            }}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+            <span>换方向重抽</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

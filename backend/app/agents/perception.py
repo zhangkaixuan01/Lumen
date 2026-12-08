@@ -41,6 +41,7 @@ from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.providers import ModelRegistry, TextGenerationRequest
 from app.storage import StorageProvider
+from app.storage.base import StorageObjectTooLargeError
 from app.storage.local import LocalStorageProvider
 
 DEEPSEEK_SUPPORTED_IMAGE_MIMES = frozenset(
@@ -67,8 +68,10 @@ DEFAULT_GENERIC_TITLES = frozenset(
 
 MAX_IMAGE_INLINE_BYTES = 15 * 1024 * 1024  # 15 MB
 MAX_MEDIA_INLINE_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_MEDIA_DISK_BYTES = 200 * 1024 * 1024  # 200 MB streaming temp-file cap for large videos
 MAX_DEEPSEEK_VISION_BYTES = 2 * 1024 * 1024  # 2 MiB target per normalized vision image
 MAX_FLASH_INLINE_IMAGES = 8
+MEDIA_UNREADABLE_NOTICE = "[媒体加载失败或当前格式不支持直接视觉审看，无法查看画面细节，请勿猜测]"
 
 IMAGE_PERCEPTION_PROMPT = (
     "请客观、详尽地解析这张参考图，供后续导演/设计 Agent 使用，包含：\n"
@@ -102,12 +105,22 @@ class LoadedMedia:
     size: int
     data: bytes | None = None
     local_path: Path | None = None
+    is_temp_file: bool = False
 
     def to_data_uri(self) -> str:
         if not self.data:
             raise ValueError("Media bytes are not loaded in memory.")
         encoded = base64.b64encode(self.data).decode("ascii")
         return f"data:{self.mime_type};base64,{encoded}"
+
+    def cleanup(self) -> None:
+        if self.is_temp_file and self.local_path is not None:
+            try:
+                self.local_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self.local_path = None
+            self.is_temp_file = False
 
 
 @dataclass
@@ -255,6 +268,56 @@ def _extract_local_object_key(
     return explicit
 
 
+def _extract_storage_object_key(
+    out: dict[str, Any],
+    url: str,
+    storage: StorageProvider | None = None,
+) -> str:
+    """Extract an object key belonging to `storage` (local filesystem OR private S3/TOS/OSS bucket)."""
+    if storage is None:
+        return ""
+    if isinstance(storage, LocalStorageProvider):
+        return _extract_local_object_key(out, url, storage)
+
+    clean_u = (url or "").strip()
+    clean_no_q = clean_u.split("?", 1)[0]
+    candidate_prefixes: list[str] = []
+    for attr in ("cdn_domain", "public_base_url"):
+        val = str(getattr(storage, attr, "") or "").strip().rstrip("/")
+        if val:
+            candidate_prefixes.append(val + "/")
+
+    endpoint_url = str(getattr(storage, "endpoint_url", "") or "").strip().rstrip("/")
+    bucket = str(getattr(storage, "bucket", "") or getattr(storage, "bucket_name", "") or "").strip()
+    raw_endpoint = str(getattr(storage, "endpoint", "") or "").strip()
+    endpoint = re.sub(r"^https?://", "", raw_endpoint, flags=re.IGNORECASE).rstrip("/")
+    region = str(getattr(storage, "region", "") or "").strip()
+    if endpoint_url and bucket:
+        candidate_prefixes.append(f"{endpoint_url}/{bucket}/")
+    if bucket and endpoint:
+        candidate_prefixes.append(f"https://{bucket}.{endpoint}/")
+        candidate_prefixes.append(f"http://{bucket}.{endpoint}/")
+    if bucket and region:
+        candidate_prefixes.append(f"https://{bucket}.s3.{region}.amazonaws.com/")
+
+    for prefix in candidate_prefixes:
+        if clean_no_q.startswith(prefix):
+            rel = clean_no_q[len(prefix) :].lstrip("/")
+            if rel:
+                return rel
+
+    explicit = str(out.get("object_key") or "").strip().lstrip("/")
+    if explicit:
+        try:
+            pub_u = storage.get_public_url(explicit).split("?", 1)[0]
+            if not clean_no_q or clean_no_q == pub_u or clean_no_q.endswith("/" + explicit):
+                return explicit
+        except Exception:
+            if not clean_no_q:
+                return explicit
+    return ""
+
+
 def _is_local_storage_backed(
     out: dict[str, Any],
     url: str,
@@ -325,6 +388,13 @@ async def _is_local_object_key_authorized(
                 return True
             node_canvas = await db.get(Canvas, node.canvas_id)
             target_canvas = await db.get(Canvas, target_cid)
+            if (
+                node_canvas is not None
+                and target_canvas is not None
+                and node_canvas.folder_id
+                and target_canvas.folder_id == node_canvas.folder_id
+            ):
+                return True
             if node_canvas is not None and node_canvas.user_id:
                 return await has_canvas_access(db, target_canvas, node_canvas.user_id)
             return False
@@ -332,13 +402,34 @@ async def _is_local_object_key_authorized(
     return True
 
 
+def _guess_temp_suffix(mime: str, url: str) -> str:
+    clean_path = url.split("?", 1)[0]
+    ext = Path(clean_path).suffix.lower()
+    if ext and re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+        return ext
+    guessed = mimetypes.guess_extension((mime or "").split(";", 1)[0].strip().lower()) or ".bin"
+    return guessed if re.fullmatch(r"\.[a-z0-9]{1,8}", guessed) else ".bin"
+
+
+def _write_bytes_to_temp_file_sync(raw: bytes, suffix: str) -> Path:
+    tf = tempfile.NamedTemporaryFile(prefix="lumen_media_", suffix=suffix, delete=False)
+    try:
+        tf.write(raw)
+        tf.flush()
+    finally:
+        tf.close()
+    return Path(tf.name)
+
+
 async def _safe_fetch_http_media(
     url: str,
     *,
     hint_mime: str,
     max_inline_bytes: int,
+    allow_temp_file: bool = False,
+    max_disk_bytes: int = MAX_MEDIA_DISK_BYTES,
 ) -> LoadedMedia | None:
-    """Stream-download HTTP(S) media with strict SSRF checks on every redirect and bounded RAM usage."""
+    """Stream-download HTTP(S) media with strict SSRF checks on every redirect and bounded RAM/disk usage."""
     current_url = url
     async with httpx.AsyncClient(timeout=25.0, follow_redirects=False, trust_env=False) as client:
         for _hop in range(4):
@@ -354,23 +445,112 @@ async def _safe_fetch_http_media(
                 resp.raise_for_status()
                 ctype = resp.headers.get("content-type", hint_mime)
                 clen_raw = resp.headers.get("content-length")
-                if clen_raw and clen_raw.isdigit() and int(clen_raw) > max_inline_bytes:
+                clen = int(clen_raw) if (clen_raw and clen_raw.isdigit()) else None
+
+                if clen is not None and clen > max_inline_bytes:
                     mime = _detect_mime_type(None, hint_mime=ctype, url=current_url)
-                    return LoadedMedia(mime_type=mime, url=current_url, size=int(clen_raw), data=None)
+                    if not allow_temp_file or clen > max_disk_bytes:
+                        return LoadedMedia(mime_type=mime, url=current_url, size=clen, data=None)
+                    suffix = _guess_temp_suffix(mime, current_url)
+                    tf = tempfile.NamedTemporaryFile(
+                        prefix="lumen_media_", suffix=suffix, delete=False
+                    )
+                    tmp_path = Path(tf.name)
+                    total_disk = 0
+                    head_bytes = b""
+                    try:
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            if not head_bytes:
+                                head_bytes = chunk[:512]
+                            total_disk += len(chunk)
+                            if total_disk > max_disk_bytes:
+                                tf.close()
+                                tmp_path.unlink(missing_ok=True)
+                                return LoadedMedia(
+                                    mime_type=mime, url=current_url, size=total_disk, data=None
+                                )
+                            await asyncio.to_thread(tf.write, chunk)
+                        tf.close()
+                        det_mime = _detect_mime_type(head_bytes or None, hint_mime=ctype, url=current_url)
+                        return LoadedMedia(
+                            mime_type=det_mime,
+                            url=current_url,
+                            size=total_disk,
+                            data=None,
+                            local_path=tmp_path,
+                            is_temp_file=True,
+                        )
+                    except Exception:
+                        try:
+                            tf.close()
+                        except Exception:
+                            pass
+                        tmp_path.unlink(missing_ok=True)
+                        return None
 
                 chunks: list[bytes] = []
                 total = 0
                 exceeded = False
-                async for chunk in resp.aiter_bytes(chunk_size=65536):
-                    total += len(chunk)
-                    if total > max_inline_bytes:
-                        exceeded = True
-                        break
-                    chunks.append(chunk)
+                tmp_fp: Any = None
+                tmp_path_spill: Path | None = None
+                head_sample = b""
+                try:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        if not head_sample:
+                            head_sample = chunk[:512]
+                        total += len(chunk)
+                        if tmp_fp is not None:
+                            if total > max_disk_bytes:
+                                tmp_fp.close()
+                                tmp_fp = None
+                                if tmp_path_spill is not None:
+                                    tmp_path_spill.unlink(missing_ok=True)
+                                    tmp_path_spill = None
+                                exceeded = True
+                                break
+                            await asyncio.to_thread(tmp_fp.write, chunk)
+                            continue
+                        if total > max_inline_bytes:
+                            if allow_temp_file and total <= max_disk_bytes:
+                                mime_hint = _detect_mime_type(
+                                    head_sample or None, hint_mime=ctype, url=current_url
+                                )
+                                suffix = _guess_temp_suffix(mime_hint, current_url)
+                                tmp_fp = tempfile.NamedTemporaryFile(
+                                    prefix="lumen_media_", suffix=suffix, delete=False
+                                )
+                                tmp_path_spill = Path(tmp_fp.name)
+                                buffered = b"".join(chunks) + chunk
+                                chunks.clear()
+                                await asyncio.to_thread(tmp_fp.write, buffered)
+                                continue
+                            exceeded = True
+                            break
+                        chunks.append(chunk)
+                except Exception:
+                    if tmp_fp is not None:
+                        try:
+                            tmp_fp.close()
+                        except Exception:
+                            pass
+                    if tmp_path_spill is not None:
+                        tmp_path_spill.unlink(missing_ok=True)
+                    raise
+
+                if tmp_fp is not None and tmp_path_spill is not None:
+                    tmp_fp.close()
+                    mime = _detect_mime_type(head_sample or None, hint_mime=ctype, url=current_url)
+                    return LoadedMedia(
+                        mime_type=mime,
+                        url=current_url,
+                        size=total,
+                        data=None,
+                        local_path=tmp_path_spill,
+                        is_temp_file=True,
+                    )
 
                 if exceeded:
-                    head = b"".join(chunks[:1])
-                    mime = _detect_mime_type(head or None, hint_mime=ctype, url=current_url)
+                    mime = _detect_mime_type(head_sample or None, hint_mime=ctype, url=current_url)
                     return LoadedMedia(mime_type=mime, url=current_url, size=total, data=None)
 
                 raw = b"".join(chunks)
@@ -433,8 +613,9 @@ async def load_node_media(
     db: AsyncSession | None = None,
     requester_user_id: str | None = None,
     preauthorized_keys: set[str] | None = None,
+    allow_temp_file: bool = False,
 ) -> LoadedMedia | None:
-    """Load media bytes (or local file handle for large videos) from data URI, StorageProvider, or HTTP."""
+    """Load media bytes (or local file handle for large videos) from data URI, StorageProvider SDK, or HTTP."""
     out = dict(node.output or {})
     url = (target_url or str(out.get("url") or "")).strip()
     if not url:
@@ -477,10 +658,57 @@ async def load_node_media(
                     data=None,
                     local_path=candidate,
                 )
+    elif storage is not None:
+        obj_key = _extract_storage_object_key(out if target_url is None else {}, url, storage)
+        if obj_key:
+            norm_key = obj_key.replace("\\", "/").lstrip("/")
+            is_preauth = preauthorized_keys is not None and norm_key in preauthorized_keys
+            if not is_preauth and not await _is_local_object_key_authorized(
+                obj_key, node=node, db=db, requester_user_id=requester_user_id
+            ):
+                return None
+            sdk_limit = MAX_MEDIA_DISK_BYTES if allow_temp_file else max_inline_bytes
+            try:
+                try:
+                    raw_sdk = await storage.get_bytes(norm_key, max_bytes=sdk_limit)
+                except TypeError:
+                    raw_sdk = await storage.get_bytes(norm_key)
+            except StorageObjectTooLargeError as exc:
+                mime = _detect_mime_type(None, hint_mime=hint_mime, url=url)
+                return LoadedMedia(
+                    mime_type=mime,
+                    url=url,
+                    size=int(exc.actual_size or (sdk_limit + 1)),
+                    data=None,
+                )
+            except Exception:
+                raw_sdk = None
+            if raw_sdk:
+                size = len(raw_sdk)
+                mime = _detect_mime_type(raw_sdk[:512], hint_mime=hint_mime, url=url)
+                if size <= max_inline_bytes:
+                    return LoadedMedia(mime_type=mime, url=url, size=size, data=raw_sdk)
+                if allow_temp_file and size <= MAX_MEDIA_DISK_BYTES:
+                    suffix = _guess_temp_suffix(mime, url)
+                    tmp_path = await asyncio.to_thread(_write_bytes_to_temp_file_sync, raw_sdk, suffix)
+                    return LoadedMedia(
+                        mime_type=mime,
+                        url=url,
+                        size=size,
+                        data=None,
+                        local_path=tmp_path,
+                        is_temp_file=True,
+                    )
+                return LoadedMedia(mime_type=mime, url=url, size=size, data=None)
 
     if url.startswith(("http://", "https://")):
         try:
-            return await _safe_fetch_http_media(url, hint_mime=hint_mime, max_inline_bytes=max_inline_bytes)
+            return await _safe_fetch_http_media(
+                url,
+                hint_mime=hint_mime,
+                max_inline_bytes=max_inline_bytes,
+                allow_temp_file=allow_temp_file,
+            )
         except Exception:
             return None
 
@@ -496,8 +724,9 @@ async def _load_Standalone_url_media(
     db: AsyncSession | None = None,
     requester_user_id: str | None = None,
     preauthorized_keys: set[str] | None = None,
+    allow_temp_file: bool = False,
 ) -> LoadedMedia | None:
-    """Load an image/media URL (from `crop_url` or `@Character` ref) supporting data URIs, local storage & safe HTTP."""
+    """Load an image/media URL (from `crop_url` or `@Character` ref) supporting data URIs, storage SDK & safe HTTP."""
     clean_u = (url or "").strip()
     if not clean_u:
         return None
@@ -512,9 +741,10 @@ async def _load_Standalone_url_media(
             db=db,
             requester_user_id=requester_user_id,
             preauthorized_keys=preauthorized_keys,
+            allow_temp_file=allow_temp_file,
         )
-    if isinstance(storage, LocalStorageProvider):
-        obj_key = _extract_local_object_key({}, clean_u, storage)
+    if storage is not None:
+        obj_key = _extract_storage_object_key({}, clean_u, storage)
         if obj_key:
             norm_k = obj_key.replace("\\", "/").lstrip("/")
             if ".." in norm_k.split("/"):
@@ -532,33 +762,61 @@ async def _load_Standalone_url_media(
                 target_cvs = await db.get(Canvas, cid)
                 if not await has_canvas_access(db, target_cvs, requester_user_id):
                     return None
-            cand = (storage.root / norm_k).resolve()
-            try:
-                cand.relative_to(storage.root)
-            except ValueError:
-                cand = None  # type: ignore[assignment]
-            if cand is not None and cand.is_file():
-                sz = cand.stat().st_size
-                if sz <= max_inline_bytes:
-                    raw_b = await asyncio.to_thread(cand.read_bytes)
+            if isinstance(storage, LocalStorageProvider):
+                cand = (storage.root / norm_k).resolve()
+                try:
+                    cand.relative_to(storage.root)
+                except ValueError:
+                    cand = None  # type: ignore[assignment]
+                if cand is not None and cand.is_file():
+                    sz = cand.stat().st_size
+                    if sz <= max_inline_bytes:
+                        raw_b = await asyncio.to_thread(cand.read_bytes)
+                        return LoadedMedia(
+                            mime_type=_detect_mime_type(raw_b, url=clean_u),
+                            url=clean_u,
+                            size=sz,
+                            data=raw_b,
+                            local_path=cand,
+                        )
                     return LoadedMedia(
-                        mime_type=_detect_mime_type(raw_b, url=clean_u),
+                        mime_type=_detect_mime_type(None, url=clean_u),
                         url=clean_u,
                         size=sz,
-                        data=raw_b,
+                        data=None,
                         local_path=cand,
                     )
-                return LoadedMedia(
-                    mime_type=_detect_mime_type(None, url=clean_u),
-                    url=clean_u,
-                    size=sz,
-                    data=None,
-                    local_path=cand,
-                )
+            else:
+                try:
+                    raw_sdk = await storage.get_bytes(norm_k)
+                except Exception:
+                    raw_sdk = None
+                if raw_sdk:
+                    sz = len(raw_sdk)
+                    mime = _detect_mime_type(raw_sdk[:512], url=clean_u)
+                    if sz <= max_inline_bytes:
+                        return LoadedMedia(mime_type=mime, url=clean_u, size=sz, data=raw_sdk)
+                    if allow_temp_file and sz <= MAX_MEDIA_DISK_BYTES:
+                        suffix = _guess_temp_suffix(mime, clean_u)
+                        tmp_path = await asyncio.to_thread(
+                            _write_bytes_to_temp_file_sync, raw_sdk, suffix
+                        )
+                        return LoadedMedia(
+                            mime_type=mime,
+                            url=clean_u,
+                            size=sz,
+                            data=None,
+                            local_path=tmp_path,
+                            is_temp_file=True,
+                        )
+                    return LoadedMedia(mime_type=mime, url=clean_u, size=sz, data=None)
     if clean_u.startswith(("http://", "https://")):
         try:
             return await _safe_fetch_http_media(
-                clean_u, hint_mime="", max_inline_bytes=max_inline_bytes
+                clean_u,
+                hint_mime="",
+                max_inline_bytes=max_inline_bytes,
+                allow_temp_file=allow_temp_file,
             )
         except Exception:
             return None
@@ -574,52 +832,27 @@ def extract_mentioned_character_ref_urls(
     """Extract `@Character` reference image URLs mentioned in `text` or `explicit_character_ids`."""
     if not character_cards:
         return []
-    explicit_set = {
+    explicit_list = [
         str(cid).strip() for cid in (explicit_character_ids or ()) if str(cid or "").strip()
-    }
-    if not text and not explicit_set:
-        return []
-    valid_cards = [
-        c
-        for c in character_cards
-        if isinstance(c, dict)
-        and (str(c.get("name") or "").strip() or str(c.get("id") or "").strip())
     ]
-    valid_cards.sort(
-        key=lambda c: (
-            0 if str(c.get("id") or "").strip() in explicit_set else 1,
-            -len(str(c.get("name") or "").strip()),
-        )
+    if not text and not explicit_list:
+        return []
+    from app.agents.character_cards import match_character_cards_in_prompt
+
+    matched_cards = match_character_cards_in_prompt(
+        text or "",
+        character_cards,
+        explicit_ids=explicit_list or None,
     )
-    text_low = (text or "").lower()
     ref_urls: list[str] = []
-    for card in valid_cards:
-        cid = str(card.get("id") or "").strip()
-        cname = str(card.get("name") or "").strip().lstrip("@").strip()
-        cname_low = cname.lower()
-        esc_name = re.escape(cname_low) if cname_low else ""
-        has_explicit_delim = bool(
-            cname_low
-            and (
-                bool(re.search(rf"@{esc_name}(?![0-9a-z_])", text_low))
-                or f"[{cname_low}]" in text_low
-                or f"「{cname_low}」" in text_low
-                or f"【{cname_low}】" in text_low
-            )
-        )
-        has_bare_prose_hit = bool(
-            len(cname) >= 3
-            and esc_name
-            and re.search(rf"(?<![0-9a-z_]){esc_name}(?![0-9a-z_])", text_low)
-        )
-        if (cid and cid in explicit_set) or has_explicit_delim or has_bare_prose_hit:
-            for u in list(card.get("reference_image_urls") or []):
-                us = str(u or "").strip()
-                if us and us not in ref_urls:
-                    ref_urls.append(us)
-            av = str(card.get("avatar_url") or "").strip()
-            if av and av not in ref_urls:
-                ref_urls.append(av)
+    for card in matched_cards:
+        for u in list(card.get("reference_image_urls") or []):
+            us = str(u or "").strip()
+            if us and us not in ref_urls:
+                ref_urls.append(us)
+        av = str(card.get("avatar_url") or "").strip()
+        if av and av not in ref_urls:
+            ref_urls.append(av)
     return ref_urls[:4]
 
 
@@ -653,9 +886,6 @@ async def answer_visual_question_with_vlm(
             return None
         if u.startswith("data:image/"):
             return u
-        is_ext = _is_public_http_url(u) and not _is_local_storage_backed({}, u, storage)
-        if is_ext and _detect_mime_type(None, url=u) in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(u) <= 8192:
-            return u
         loaded = await _load_Standalone_url_media(
             u,
             storage,
@@ -666,7 +896,8 @@ async def answer_visual_question_with_vlm(
             preauthorized_keys=preauthorized_keys,
         )
         if loaded and loaded.data and (
-            loaded.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES or loaded.mime_type.startswith("image/")
+            loaded.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES
+            or (loaded.mime_type.startswith("image/") and loaded.mime_type != "image/svg+xml")
         ):
             nb, nm, _, _ = _normalize_image_for_deepseek_vision(loaded.data, loaded.mime_type)
             if nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
@@ -839,10 +1070,15 @@ async def _perceive_single_node(
     bypass_cache = bool(clean_question)
     can_persist_caption = (not is_historical_version) and (not bypass_cache)
 
-    hint_mime = _detect_mime_type(None, hint_mime=str(out.get("mime_type") or ""), url=url)
-    is_public = _is_public_http_url(url)
     is_local_backed = _is_local_storage_backed(out, url, storage)
-    is_external_public = is_public and not is_local_backed
+    is_storage_backed = is_local_backed or bool(
+        _extract_storage_object_key(out if target_url is None else {}, url, storage)
+    )
+    is_external_public = (
+        bool(url.startswith(("http://", "https://")))
+        and not is_storage_backed
+        and await _is_safe_download_url(url)
+    )
 
     raw_orig_out = dict(node.output or {})
     cached_caption = (
@@ -873,34 +1109,8 @@ async def _perceive_single_node(
             if vlm_ans:
                 return f"针对「{clean_question[:80]}」的画面核查：{vlm_ans}", None, False, (0, 0)
 
-        if (
-            not bypass_cache
-            and is_external_public
-            and hint_mime in DEEPSEEK_SUPPORTED_IMAGE_MIMES
-            and len(url) <= 8192
-        ):
-            if agent_supports_vision:
-                return (cached_caption or None), ImageUrl(url=url), False, (0, 0)
-            if cached_caption:
-                return cached_caption, None, False, (0, 0)
-            if models.settings.deepseek_api_key:
-                try:
-                    flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-                    res = await flash_llm.generate_text(
-                        TextGenerationRequest(
-                            model_id=flash_id,
-                            prompt=IMAGE_PERCEPTION_PROMPT,
-                            image_urls=[url],
-                            params={"reasoning_effort": "low"},
-                        )
-                    )
-                    if res.text.strip():
-                        if can_persist_caption:
-                            _save_caption_on_node(node, url, res.text)
-                        return res.text.strip(), None, can_persist_caption, (0, 0)
-                except Exception:
-                    pass
-            return None, None, False, (0, 0)
+        if not agent_supports_vision and cached_caption and not bypass_cache:
+            return cached_caption, None, False, (0, 0)
 
         media = await load_node_media(
             node,
@@ -914,7 +1124,8 @@ async def _perceive_single_node(
         binary_img: BinaryContent | ImageUrl | None = None
         img_dims = (0, 0)
         if media and media.data and (
-            media.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES or media.mime_type.startswith("image/")
+            media.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES
+            or (media.mime_type.startswith("image/") and media.mime_type != "image/svg+xml")
         ):
             norm_bytes, norm_mime, tw, th = _normalize_image_for_deepseek_vision(
                 media.data, media.mime_type
@@ -932,25 +1143,23 @@ async def _perceive_single_node(
                 )
                 binary_img = BinaryContent(data=norm_bytes, media_type=norm_mime)
                 img_dims = (tw, th)
-        elif (
-            bypass_cache
-            and agent_supports_vision
-            and is_external_public
-            and hint_mime in DEEPSEEK_SUPPORTED_IMAGE_MIMES
-            and len(url) <= 8192
-        ):
-            binary_img = ImageUrl(url=url)
 
         if agent_supports_vision:
+            if binary_img is None:
+                if cached_caption and not bypass_cache:
+                    return (
+                        f"{MEDIA_UNREADABLE_NOTICE}（历史摘要仅供参考：{cached_caption}）",
+                        None,
+                        False,
+                        (0, 0),
+                    )
+                return MEDIA_UNREADABLE_NOTICE, None, False, (0, 0)
             q_note = (
                 f"请直接结合高清原图核查问题：{clean_question}"
                 if bypass_cache
                 else (cached_caption or None)
             )
             return q_note, binary_img, False, img_dims
-
-        if cached_caption:
-            return cached_caption, None, False, (0, 0)
 
         if (
             media
@@ -975,7 +1184,7 @@ async def _perceive_single_node(
                         return res.text.strip(), None, can_persist_caption, (0, 0)
                 except Exception:
                     pass
-        return None, None, False, (0, 0)
+        return MEDIA_UNREADABLE_NOTICE, None, False, (0, 0)
 
     # 2. Video Node
     if node.node_type == "video":
@@ -990,64 +1199,69 @@ async def _perceive_single_node(
                 db=db,
                 requester_user_id=requester_user_id,
                 preauthorized_keys=preauthorized_keys,
+                allow_temp_file=True,
             )
-            if (
-                v_media_vis is not None
-                and v_media_vis.mime_type != "image/svg+xml"
-                and (v_media_vis.local_path is not None or v_media_vis.data)
-            ):
-                vis_sheet_bytes: bytes | None = None
-                probed_dur: float | None = None
-                try:
-                    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                    if v_media_vis.local_path is not None and v_media_vis.local_path.is_file():
-                        tl_info = await asyncio.to_thread(
-                            probe_media_timeline_sync, v_media_vis.local_path, ffmpeg_exe
-                        )
-                        probed_dur = tl_info.get("duration_sec")
-                        vis_sheet_bytes = await asyncio.to_thread(
-                            _build_video_contact_sheet_sync, v_media_vis.local_path, ffmpeg_exe
-                        )
-                    elif v_media_vis.data:
-                        raw_vid_b = v_media_vis.data
+            try:
+                if (
+                    v_media_vis is not None
+                    and v_media_vis.mime_type != "image/svg+xml"
+                    and (v_media_vis.local_path is not None or v_media_vis.data)
+                ):
+                    vis_sheet_bytes: bytes | None = None
+                    probed_dur: float | None = None
+                    try:
+                        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                        if v_media_vis.local_path is not None and v_media_vis.local_path.is_file():
+                            tl_info = await asyncio.to_thread(
+                                probe_media_timeline_sync, v_media_vis.local_path, ffmpeg_exe
+                            )
+                            probed_dur = tl_info.get("duration_sec")
+                            vis_sheet_bytes = await asyncio.to_thread(
+                                _build_video_contact_sheet_sync, v_media_vis.local_path, ffmpeg_exe
+                            )
+                        elif v_media_vis.data:
+                            raw_vid_b = v_media_vis.data
 
-                        def _extract_vis_sheet_and_dur() -> tuple[bytes | None, float | None]:
-                            with tempfile.TemporaryDirectory(prefix="lumen_vcs_") as td:
-                                vp = Path(td) / "clip.mp4"
-                                vp.write_bytes(raw_vid_b)
-                                tl = probe_media_timeline_sync(vp, ffmpeg_exe)
-                                return _build_video_contact_sheet_sync(vp, ffmpeg_exe), tl.get(
-                                    "duration_sec"
-                                )
+                            def _extract_vis_sheet_and_dur() -> tuple[bytes | None, float | None]:
+                                with tempfile.TemporaryDirectory(prefix="lumen_vcs_") as td:
+                                    vp = Path(td) / "clip.mp4"
+                                    vp.write_bytes(raw_vid_b)
+                                    tl = probe_media_timeline_sync(vp, ffmpeg_exe)
+                                    return _build_video_contact_sheet_sync(vp, ffmpeg_exe), tl.get(
+                                        "duration_sec"
+                                    )
 
-                        vis_sheet_bytes, probed_dur = await asyncio.to_thread(
-                            _extract_vis_sheet_and_dur
-                        )
-                except Exception:
-                    vis_sheet_bytes = None
+                            vis_sheet_bytes, probed_dur = await asyncio.to_thread(
+                                _extract_vis_sheet_and_dur
+                            )
+                    except Exception:
+                        vis_sheet_bytes = None
 
-                if vis_sheet_bytes:
-                    norm_b, norm_m, tw, th = _normalize_image_for_deepseek_vision(
-                        vis_sheet_bytes, "image/png"
-                    )
-                    if (
-                        norm_m in DEEPSEEK_SUPPORTED_IMAGE_MIMES
-                        and len(norm_b) <= MAX_DEEPSEEK_VISION_BYTES
-                    ):
-                        eff_dur = probed_dur or out.get("duration") or cfg_params.get("duration")
-                        dur_tag = f"时长:{eff_dur}s · " if eff_dur else ""
-                        if bypass_cache:
-                            meta_note = f"（{dur_tag}已提取视频首/中/尾三帧胶片条，请核查：{clean_question}）"
-                        elif cached_caption:
-                            meta_note = f"（{dur_tag}视频首/中/尾三帧胶片条）{cached_caption}"
-                        else:
-                            meta_note = f"（{dur_tag}已提取视频首/中/尾三帧胶片条供视觉审片）"
-                        return (
-                            meta_note,
-                            BinaryContent(data=norm_b, media_type=norm_m),
-                            False,
-                            (tw, th),
+                    if vis_sheet_bytes:
+                        norm_b, norm_m, tw, th = _normalize_image_for_deepseek_vision(
+                            vis_sheet_bytes, "image/png"
                         )
+                        if (
+                            norm_m in DEEPSEEK_SUPPORTED_IMAGE_MIMES
+                            and len(norm_b) <= MAX_DEEPSEEK_VISION_BYTES
+                        ):
+                            eff_dur = probed_dur or out.get("duration") or cfg_params.get("duration")
+                            dur_tag = f"时长:{eff_dur}s · " if eff_dur else ""
+                            if bypass_cache:
+                                meta_note = f"（{dur_tag}已提取视频首/中/尾三帧胶片条，请核查：{clean_question}）"
+                            elif cached_caption:
+                                meta_note = f"（{dur_tag}视频首/中/尾三帧胶片条）{cached_caption}"
+                            else:
+                                meta_note = f"（{dur_tag}已提取视频首/中/尾三帧胶片条供视觉审片）"
+                            return (
+                                meta_note,
+                                BinaryContent(data=norm_b, media_type=norm_m),
+                                False,
+                                (tw, th),
+                            )
+            finally:
+                if v_media_vis is not None:
+                    v_media_vis.cleanup()
 
         if bypass_cache and not agent_supports_vision:
             kf_sheet = await build_video_keyframes_sheet(
@@ -1083,6 +1297,7 @@ async def _perceive_single_node(
             return cached_caption, None, False, (0, 0)
 
         if models.settings.volcengine_ark_api_key:
+            ark_media: LoadedMedia | None = None
             try:
                 vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
                 video_urls: list[str] = []
@@ -1090,7 +1305,7 @@ async def _perceive_single_node(
                 if is_external_public:
                     video_urls = [url]
                 else:
-                    media = await load_node_media(
+                    ark_media = await load_node_media(
                         node,
                         storage,
                         target_url=url,
@@ -1098,12 +1313,13 @@ async def _perceive_single_node(
                         db=db,
                         requester_user_id=requester_user_id,
                         preauthorized_keys=preauthorized_keys,
+                        allow_temp_file=True,
                     )
-                    if media and media.data and media.mime_type.startswith("video/"):
-                        video_urls = [media.to_data_uri()]
-                    elif media and media.local_path and hasattr(vlm_provider, "upload_media_file"):
+                    if ark_media and ark_media.data and ark_media.mime_type.startswith("video/"):
+                        video_urls = [ark_media.to_data_uri()]
+                    elif ark_media and ark_media.local_path and hasattr(vlm_provider, "upload_media_file"):
                         fid = await vlm_provider.upload_media_file(  # type: ignore[attr-defined]
-                            media.local_path, video_model_id=vlm_id, video_fps=0.5
+                            ark_media.local_path, video_model_id=vlm_id, video_fps=0.5
                         )
                         file_ids = [{"type": "input_video", "file_id": fid}]
 
@@ -1124,6 +1340,9 @@ async def _perceive_single_node(
                         return res.text.strip(), None, can_persist_caption, (0, 0)
             except Exception:
                 pass
+            finally:
+                if ark_media is not None:
+                    ark_media.cleanup()
 
         # Fallback #1: 3-frame FFmpeg contact sheet (`#1 start / #2 mid / #3 end`) for non-vision models
         if models.settings.deepseek_api_key and not agent_supports_vision:
@@ -1135,93 +1354,73 @@ async def _perceive_single_node(
                 db=db,
                 requester_user_id=requester_user_id,
                 preauthorized_keys=preauthorized_keys,
+                allow_temp_file=True,
             )
-            if (
-                v_media is not None
-                and v_media.mime_type != "image/svg+xml"
-                and (v_media.local_path is not None or v_media.data)
-            ):
-                sheet_bytes: bytes | None = None
-                try:
-                    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                    if v_media.local_path is not None and v_media.local_path.is_file():
-                        sheet_bytes = await asyncio.to_thread(
-                            _build_video_contact_sheet_sync, v_media.local_path, ffmpeg_exe
-                        )
-                    elif v_media.data:
-                        raw_vid_bytes = v_media.data
-
-                        def _write_and_extract_sheet() -> bytes | None:
-                            with tempfile.TemporaryDirectory(prefix="lumen_vcs_") as td:
-                                vp = Path(td) / "clip.mp4"
-                                vp.write_bytes(raw_vid_bytes)
-                                return _build_video_contact_sheet_sync(vp, ffmpeg_exe)
-
-                        sheet_bytes = await asyncio.to_thread(_write_and_extract_sheet)
-                except Exception:
-                    sheet_bytes = None
-
-                if sheet_bytes:
-                    norm_b, norm_m, tw, th = _normalize_image_for_deepseek_vision(
-                        sheet_bytes, "image/png"
-                    )
-                    if (
-                        norm_m in DEEPSEEK_SUPPORTED_IMAGE_MIMES
-                        and len(norm_b) <= MAX_DEEPSEEK_VISION_BYTES
-                    ):
-                        sheet_media = LoadedMedia(
-                            mime_type=norm_m,
-                            url=url,
-                            size=len(norm_b),
-                            data=norm_b,
-                        )
-                        try:
-                            flash_llm, flash_id = models.resolve_agent_llm(
-                                "deepseek:deepseek-flash"
+            try:
+                if (
+                    v_media is not None
+                    and v_media.mime_type != "image/svg+xml"
+                    and (v_media.local_path is not None or v_media.data)
+                ):
+                    sheet_bytes: bytes | None = None
+                    try:
+                        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                        if v_media.local_path is not None and v_media.local_path.is_file():
+                            sheet_bytes = await asyncio.to_thread(
+                                _build_video_contact_sheet_sync, v_media.local_path, ffmpeg_exe
                             )
-                            res = await flash_llm.generate_text(
-                                TextGenerationRequest(
-                                    model_id=flash_id,
-                                    prompt=VIDEO_CONTACT_SHEET_PROMPT,
-                                    image_urls=[sheet_media.to_data_uri()],
-                                    params={"reasoning_effort": "low"},
+                        elif v_media.data:
+                            raw_vid_bytes = v_media.data
+
+                            def _write_and_extract_sheet() -> bytes | None:
+                                with tempfile.TemporaryDirectory(prefix="lumen_vcs_") as td:
+                                    vp = Path(td) / "clip.mp4"
+                                    vp.write_bytes(raw_vid_bytes)
+                                    return _build_video_contact_sheet_sync(vp, ffmpeg_exe)
+
+                            sheet_bytes = await asyncio.to_thread(_write_and_extract_sheet)
+                    except Exception:
+                        sheet_bytes = None
+
+                    if sheet_bytes:
+                        norm_b, norm_m, tw, th = _normalize_image_for_deepseek_vision(
+                            sheet_bytes, "image/png"
+                        )
+                        if (
+                            norm_m in DEEPSEEK_SUPPORTED_IMAGE_MIMES
+                            and len(norm_b) <= MAX_DEEPSEEK_VISION_BYTES
+                        ):
+                            sheet_media = LoadedMedia(
+                                mime_type=norm_m,
+                                url=url,
+                                size=len(norm_b),
+                                data=norm_b,
+                            )
+                            try:
+                                flash_llm, flash_id = models.resolve_agent_llm(
+                                    "deepseek:deepseek-flash"
                                 )
-                            )
-                            if res.text.strip():
-                                cap_txt = f"（视频三帧胶片解析）{res.text.strip()}"
-                                if can_persist_caption:
-                                    _save_caption_on_node(node, url, cap_txt)
-                                return cap_txt, None, can_persist_caption, (0, 0)
-                        except Exception:
-                            pass
+                                res = await flash_llm.generate_text(
+                                    TextGenerationRequest(
+                                        model_id=flash_id,
+                                        prompt=VIDEO_CONTACT_SHEET_PROMPT,
+                                        image_urls=[sheet_media.to_data_uri()],
+                                        params={"reasoning_effort": "low"},
+                                    )
+                                )
+                                if res.text.strip():
+                                    cap_txt = f"（视频三帧胶片解析）{res.text.strip()}"
+                                    if can_persist_caption:
+                                        _save_caption_on_node(node, url, cap_txt)
+                                    return cap_txt, None, can_persist_caption, (0, 0)
+                            except Exception:
+                                pass
+            finally:
+                if v_media is not None:
+                    v_media.cleanup()
 
         thumb_url = str(out.get("thumbnail_url") or "").strip()
         if thumb_url and thumb_url != url and (models.settings.deepseek_api_key or agent_supports_vision):
-            thumb_mime = _detect_mime_type(None, url=thumb_url)
-            thumb_is_external_public = _is_public_http_url(thumb_url) and not _is_local_storage_backed(
-                {}, thumb_url, storage
-            )
-            if thumb_is_external_public and thumb_mime in DEEPSEEK_SUPPORTED_IMAGE_MIMES:
-                if agent_supports_vision:
-                    return (cached_caption or None), ImageUrl(url=thumb_url), False, (0, 0)
-                try:
-                    flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-                    res = await flash_llm.generate_text(
-                        TextGenerationRequest(
-                            model_id=flash_id,
-                            prompt=IMAGE_PERCEPTION_PROMPT,
-                            image_urls=[thumb_url],
-                            params={"reasoning_effort": "low"},
-                        )
-                    )
-                    if res.text.strip():
-                        cap_txt = f"（视频封面帧解析）{res.text.strip()}"
-                        if can_persist_caption:
-                            _save_caption_on_node(node, url, cap_txt)
-                        return cap_txt, None, can_persist_caption, (0, 0)
-                except Exception:
-                    pass
-
             thumb_media = await load_node_media(
                 node,
                 storage,
@@ -1233,7 +1432,10 @@ async def _perceive_single_node(
             )
             if thumb_media and thumb_media.data and (
                 thumb_media.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES
-                or thumb_media.mime_type.startswith("image/")
+                or (
+                    thumb_media.mime_type.startswith("image/")
+                    and thumb_media.mime_type != "image/svg+xml"
+                )
             ):
                 norm_b, norm_m, tw, th = _normalize_image_for_deepseek_vision(
                     thumb_media.data, thumb_media.mime_type
@@ -1283,7 +1485,7 @@ async def _perceive_single_node(
                 False,
                 (0, 0),
             )
-        return None, None, False, (0, 0)
+        return MEDIA_UNREADABLE_NOTICE, None, False, (0, 0)
 
     # 3. Audio Node
     if node.node_type == "audio":
@@ -1300,144 +1502,150 @@ async def _perceive_single_node(
                 dur_sec = None
 
         aud_media: LoadedMedia | None = None
-        if dur_sec is None:
-            aud_media = await load_node_media(
-                node,
-                storage,
-                target_url=url,
-                max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
-                db=db,
-                requester_user_id=requester_user_id,
-                preauthorized_keys=preauthorized_keys,
-            )
-            if aud_media is not None and (aud_media.local_path is not None or aud_media.data):
+        try:
+            if dur_sec is None:
+                aud_media = await load_node_media(
+                    node,
+                    storage,
+                    target_url=url,
+                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                    preauthorized_keys=preauthorized_keys,
+                    allow_temp_file=True,
+                )
+                if aud_media is not None and (aud_media.local_path is not None or aud_media.data):
+                    try:
+                        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                        if aud_media.local_path is not None and aud_media.local_path.is_file():
+                            dur_sec = await asyncio.to_thread(
+                                probe_audio_duration_sync, aud_media.local_path, ffmpeg_exe
+                            )
+                        elif aud_media.data:
+                            raw_aud_b = aud_media.data
+
+                            def _probe_aud_bytes() -> float | None:
+                                with tempfile.TemporaryDirectory(prefix="lumen_aud_") as td:
+                                    ap = Path(td) / "clip.audio"
+                                    ap.write_bytes(raw_aud_b)
+                                    return probe_audio_duration_sync(ap, ffmpeg_exe)
+
+                            dur_sec = await asyncio.to_thread(_probe_aud_bytes)
+                    except Exception:
+                        dur_sec = None
+                if dur_sec is None and raw_dur is not None:
+                    try:
+                        ms_val = float(raw_dur)
+                        if ms_val > 300:
+                            dur_sec = round(ms_val / 1000.0, 2)
+                    except (TypeError, ValueError):
+                        pass
+
+            meta_bits: list[str] = []
+            if purpose:
+                meta_bits.append(f"用途:{purpose}")
+            if dur_sec is not None and dur_sec > 0:
+                meta_bits.append(f"真实时长:{dur_sec:.2f}s")
+
+            spoken_text = str(out.get("transcript") or out.get("text") or "").strip()
+            if cached_caption and not bypass_cache:
+                parts_c = [*meta_bits]
+                if not is_music_or_sfx and spoken_text and spoken_text[:40] not in cached_caption:
+                    parts_c.append(f"台词:{spoken_text[:300]}")
+                parts_c.append(cached_caption)
+                return " | ".join(parts_c), None, False, (0, 0)
+
+            # For pure TTS `voice` nodes that already carry explicit spoken transcript (and no custom question),
+            # include real duration + transcript without wasting acoustic VLM calls; NEVER short-circuit music/sfx!
+            if (
+                not is_music_or_sfx
+                and spoken_text
+                and not bypass_cache
+                and not _is_generic_upload_summary(node)
+            ):
+                return (
+                    " | ".join([*meta_bits, f"音频台词/文本：{spoken_text[:500]}"]),
+                    None,
+                    False,
+                    (0, 0),
+                )
+
+            if models.settings.volcengine_ark_api_key:
                 try:
-                    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                    if aud_media.local_path is not None and aud_media.local_path.is_file():
-                        dur_sec = await asyncio.to_thread(
-                            probe_audio_duration_sync, aud_media.local_path, ffmpeg_exe
+                    aud_llm, aud_id = models.resolve_llm(models.default_spec("audio_understanding"))
+                    audio_urls: list[str] = []
+                    file_ids = []
+                    if is_external_public:
+                        audio_urls = [url]
+                    else:
+                        if aud_media is None:
+                            aud_media = await load_node_media(
+                                node,
+                                storage,
+                                target_url=url,
+                                max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                                db=db,
+                                requester_user_id=requester_user_id,
+                                preauthorized_keys=preauthorized_keys,
+                                allow_temp_file=True,
+                            )
+                        if aud_media and aud_media.data and aud_media.mime_type.startswith("audio/"):
+                            audio_urls = [aud_media.to_data_uri()]
+                        elif aud_media and aud_media.local_path and hasattr(aud_llm, "upload_media_file"):
+                            fid = await aud_llm.upload_media_file(aud_media.local_path)  # type: ignore[attr-defined]
+                            file_ids = [{"type": "input_audio", "file_id": fid}]
+
+                    if audio_urls or file_ids:
+                        aud_prompt = (
+                            f"听觉核查问题：{clean_question}\n{AUDIO_PERCEPTION_PROMPT}"
+                            if bypass_cache
+                            else AUDIO_PERCEPTION_PROMPT
                         )
-                    elif aud_media.data:
-                        raw_aud_b = aud_media.data
-
-                        def _probe_aud_bytes() -> float | None:
-                            with tempfile.TemporaryDirectory(prefix="lumen_aud_") as td:
-                                ap = Path(td) / "clip.audio"
-                                ap.write_bytes(raw_aud_b)
-                                return probe_audio_duration_sync(ap, ffmpeg_exe)
-
-                        dur_sec = await asyncio.to_thread(_probe_aud_bytes)
+                        res = await aud_llm.generate_text(
+                            TextGenerationRequest(
+                                model_id=aud_id,
+                                prompt=aud_prompt,
+                                audio_urls=audio_urls,
+                                file_ids=file_ids,
+                                thinking_enabled=False,
+                            )
+                        )
+                        if res.text.strip():
+                            ac_txt = res.text.strip()
+                            if can_persist_caption:
+                                _save_caption_on_node(node, url, ac_txt)
+                            out_parts = [*meta_bits]
+                            if not is_music_or_sfx and spoken_text and spoken_text[:40] not in ac_txt:
+                                out_parts.append(f"台词:{spoken_text[:300]}")
+                            out_parts.append(ac_txt)
+                            return " | ".join(out_parts), None, can_persist_caption, (0, 0)
                 except Exception:
-                    dur_sec = None
-            if dur_sec is None and raw_dur is not None:
-                try:
-                    ms_val = float(raw_dur)
-                    if ms_val > 300:
-                        dur_sec = round(ms_val / 1000.0, 2)
-                except (TypeError, ValueError):
                     pass
 
-        meta_bits: list[str] = []
-        if purpose:
-            meta_bits.append(f"用途:{purpose}")
-        if dur_sec is not None and dur_sec > 0:
-            meta_bits.append(f"真实时长:{dur_sec:.2f}s")
+            if not is_music_or_sfx and spoken_text:
+                return (
+                    " | ".join([*meta_bits, f"音频台词/文本：{spoken_text[:500]}"]),
+                    None,
+                    False,
+                    (0, 0),
+                )
+            if is_music_or_sfx and spoken_text:
+                meta_bits.append(f"生成描述:{spoken_text[:200]}")
 
-        spoken_text = str(out.get("transcript") or out.get("text") or "").strip()
-        if cached_caption and not bypass_cache:
-            parts_c = [*meta_bits]
-            if not is_music_or_sfx and spoken_text and spoken_text[:40] not in cached_caption:
-                parts_c.append(f"台词:{spoken_text[:300]}")
-            parts_c.append(cached_caption)
-            return " | ".join(parts_c), None, False, (0, 0)
-
-        # For pure TTS `voice` nodes that already carry explicit spoken transcript (and no custom question),
-        # include real duration + transcript without wasting acoustic VLM calls; NEVER short-circuit music/sfx!
-        if (
-            not is_music_or_sfx
-            and spoken_text
-            and not bypass_cache
-            and not _is_generic_upload_summary(node)
-        ):
-            return (
-                " | ".join([*meta_bits, f"音频台词/文本：{spoken_text[:500]}"]),
-                None,
-                False,
-                (0, 0),
-            )
-
-        if models.settings.volcengine_ark_api_key:
-            try:
-                aud_llm, aud_id = models.resolve_llm(models.default_spec("audio_understanding"))
-                audio_urls: list[str] = []
-                file_ids = []
-                if is_external_public:
-                    audio_urls = [url]
-                else:
-                    if aud_media is None:
-                        aud_media = await load_node_media(
-                            node,
-                            storage,
-                            target_url=url,
-                            max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
-                            db=db,
-                            requester_user_id=requester_user_id,
-                            preauthorized_keys=preauthorized_keys,
-                        )
-                    if aud_media and aud_media.data and aud_media.mime_type.startswith("audio/"):
-                        audio_urls = [aud_media.to_data_uri()]
-                    elif aud_media and aud_media.local_path and hasattr(aud_llm, "upload_media_file"):
-                        fid = await aud_llm.upload_media_file(aud_media.local_path)  # type: ignore[attr-defined]
-                        file_ids = [{"type": "input_audio", "file_id": fid}]
-
-                if audio_urls or file_ids:
-                    aud_prompt = (
-                        f"听觉核查问题：{clean_question}\n{AUDIO_PERCEPTION_PROMPT}"
-                        if bypass_cache
-                        else AUDIO_PERCEPTION_PROMPT
-                    )
-                    res = await aud_llm.generate_text(
-                        TextGenerationRequest(
-                            model_id=aud_id,
-                            prompt=aud_prompt,
-                            audio_urls=audio_urls,
-                            file_ids=file_ids,
-                            thinking_enabled=False,
-                        )
-                    )
-                    if res.text.strip():
-                        ac_txt = res.text.strip()
-                        if can_persist_caption:
-                            _save_caption_on_node(node, url, ac_txt)
-                        out_parts = [*meta_bits]
-                        if not is_music_or_sfx and spoken_text and spoken_text[:40] not in ac_txt:
-                            out_parts.append(f"台词:{spoken_text[:300]}")
-                        out_parts.append(ac_txt)
-                        return " | ".join(out_parts), None, can_persist_caption, (0, 0)
-            except Exception:
-                pass
-
-        if not is_music_or_sfx and spoken_text:
-            return (
-                " | ".join([*meta_bits, f"音频台词/文本：{spoken_text[:500]}"]),
-                None,
-                False,
-                (0, 0),
-            )
-        if is_music_or_sfx and spoken_text:
-            meta_bits.append(f"生成描述:{spoken_text[:200]}")
-
-        if not models.settings.volcengine_ark_api_key:
-            fallback_notice = (
-                "（未配置火山方舟多模态 Key，暂无法直接听写该音频文件；请依据标题或向用户确认，勿凭空猜测音频内容）"
-            )
-            return (
-                " | ".join([*meta_bits, fallback_notice]) if meta_bits else fallback_notice,
-                None,
-                False,
-                (0, 0),
-            )
-        return (" | ".join(meta_bits) if meta_bits else None), None, False, (0, 0)
+            if not models.settings.volcengine_ark_api_key:
+                fallback_notice = (
+                    "（未配置火山方舟多模态 Key，暂无法直接听写该音频文件；请依据标题或向用户确认，勿凭空猜测音频内容）"
+                )
+                return (
+                    " | ".join([*meta_bits, fallback_notice]) if meta_bits else fallback_notice,
+                    None,
+                    False,
+                    (0, 0),
+                )
+            return (" | ".join(meta_bits) if meta_bits else None), None, False, (0, 0)
+        finally:
+            if aud_media is not None:
+                aud_media.cleanup()
 
     return None, None, False, (0, 0)
 
@@ -1549,8 +1757,11 @@ async def probe_node_media_timeline(
         max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
         db=db,
         requester_user_id=requester_user_id,
+        allow_temp_file=True,
     )
     if media is None or (media.local_path is None and not media.data):
+        if media is not None:
+            media.cleanup()
         return {
             "duration_sec": None,
             "has_video": False,
@@ -1576,6 +1787,8 @@ async def probe_node_media_timeline(
             return await asyncio.to_thread(_probe_tmp)
     except Exception:
         pass
+    finally:
+        media.cleanup()
     return {
         "duration_sec": None,
         "has_video": False,
@@ -1773,24 +1986,30 @@ async def build_video_keyframes_sheet(
         db=db,
         requester_user_id=requester_user_id,
         preauthorized_keys=preauthorized_keys,
+        allow_temp_file=True,
     )
-    if v_media is None or v_media.mime_type == "image/svg+xml":
+    if v_media is None:
         return None
-    if v_media.local_path is not None and v_media.local_path.is_file():
-        return await asyncio.to_thread(
-            _build_video_keyframes_sheet_sync, v_media.local_path, ffmpeg_exe, num_frames
-        )
-    if v_media.data:
-        raw_b = v_media.data
+    try:
+        if v_media.mime_type == "image/svg+xml":
+            return None
+        if v_media.local_path is not None and v_media.local_path.is_file():
+            return await asyncio.to_thread(
+                _build_video_keyframes_sheet_sync, v_media.local_path, ffmpeg_exe, num_frames
+            )
+        if v_media.data:
+            raw_b = v_media.data
 
-        def _write_and_build() -> bytes | None:
-            with tempfile.TemporaryDirectory(prefix="lumen_kfs_") as td:
-                vp = Path(td) / "clip.mp4"
-                vp.write_bytes(raw_b)
-                return _build_video_keyframes_sheet_sync(vp, ffmpeg_exe, num_frames)
+            def _write_and_build() -> bytes | None:
+                with tempfile.TemporaryDirectory(prefix="lumen_kfs_") as td:
+                    vp = Path(td) / "clip.mp4"
+                    vp.write_bytes(raw_b)
+                    return _build_video_keyframes_sheet_sync(vp, ffmpeg_exe, num_frames)
 
-        return await asyncio.to_thread(_write_and_build)
-    return None
+            return await asyncio.to_thread(_write_and_build)
+        return None
+    finally:
+        v_media.cleanup()
 
 
 _REVIEW_FALLBACK_KEYWORDS: tuple[str, ...] = (
@@ -1995,7 +2214,112 @@ def select_referenced_media_nodes(
         if len(uploaded_candidates) <= 2:
             picked.extend(uploaded_candidates)
 
-    return picked[:MAX_FLASH_INLINE_IMAGES]
+    return picked[:16]
+
+
+def _safe_norm_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val if val is not None else default)
+        return f if (f == f and abs(f) != float("inf")) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _synthesize_annotation_crop_bytes(
+    img_bytes: bytes,
+    ann: dict[str, Any],
+) -> tuple[bytes, str, int, int, str] | None:
+    """Auto-crop a Circle-to-Agent `region_norm` / `bbox_norm` / `point_norm` zoom via Pillow when `crop_url` is absent."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            w, h = im.size
+            if w <= 0 or h <= 0:
+                return None
+
+            reg = ann.get("region_norm") or ann.get("bbox_norm") or ann.get("rect_norm")
+            pnorm = ann.get("point_norm")
+            loc_hint = ""
+
+            if isinstance(reg, dict) and any(k in reg for k in ("x", "y", "w", "h", "x0", "y0", "x1", "y1")):
+                if "x0" in reg or "x1" in reg:
+                    x0 = _safe_norm_float(reg.get("x0", 0.0))
+                    y0 = _safe_norm_float(reg.get("y0", 0.0))
+                    x1 = _safe_norm_float(reg.get("x1", 1.0), 1.0)
+                    y1 = _safe_norm_float(reg.get("y1", 1.0), 1.0)
+                    if max(x0, y0, x1, y1) > 1.0:
+                        x0, y0, x1, y1 = x0 / 100.0, y0 / 100.0, x1 / 100.0, y1 / 100.0
+                else:
+                    rx = _safe_norm_float(reg.get("x", 0.0))
+                    ry = _safe_norm_float(reg.get("y", 0.0))
+                    rw = _safe_norm_float(reg.get("w", 0.0))
+                    rh = _safe_norm_float(reg.get("h", 0.0))
+                    if max(rx, ry, rw, rh) > 1.0:
+                        rx, ry, rw, rh = rx / 100.0, ry / 100.0, rw / 100.0, rh / 100.0
+                    x0, y0, x1, y1 = rx, ry, rx + rw, ry + rh
+
+                x0 = max(0.0, min(1.0, x0))
+                y0 = max(0.0, min(1.0, y0))
+                x1 = max(x0, min(1.0, x1))
+                y1 = max(y0, min(1.0, y1))
+                if (x1 - x0) <= 1e-4 or (y1 - y0) <= 1e-4:
+                    return None
+                loc_hint = (
+                    f"圈选区约左起 {int(round(x0 * 100))}%~{int(round(x1 * 100))}%, "
+                    f"上起 {int(round(y0 * 100))}%~{int(round(y1 * 100))}%"
+                )
+                pad_x = max(0.04, (x1 - x0) * 0.12)
+                pad_y = max(0.04, (y1 - y0) * 0.12)
+                cx0 = max(0, int(round((x0 - pad_x) * w)))
+                cy0 = max(0, int(round((y0 - pad_y) * h)))
+                cx1 = min(w, int(round((x1 + pad_x) * w)))
+                cy1 = min(h, int(round((y1 + pad_y) * h)))
+            elif isinstance(pnorm, dict) and any(k in pnorm for k in ("x_pct", "y_pct", "x", "y")):
+                if "x_pct" in pnorm or "y_pct" in pnorm:
+                    px = _safe_norm_float(pnorm.get("x_pct", pnorm.get("x", 50.0)), 50.0) / 100.0
+                    py = _safe_norm_float(pnorm.get("y_pct", pnorm.get("y", 50.0)), 50.0) / 100.0
+                else:
+                    raw_px = _safe_norm_float(pnorm.get("x", 0.5), 0.5)
+                    raw_py = _safe_norm_float(pnorm.get("y", 0.5), 0.5)
+                    if raw_px > 1.0 or raw_py > 1.0:
+                        px, py = raw_px / 100.0, raw_py / 100.0
+                    else:
+                        px, py = raw_px, raw_py
+                px = max(0.0, min(1.0, px))
+                py = max(0.0, min(1.0, py))
+                loc_hint = f"点选中心约左起 {int(round(px * 100))}%, 上起 {int(round(py * 100))}%"
+                box_w = max(min(w, 128), int(round(w * 0.36)))
+                box_h = max(min(h, 128), int(round(h * 0.36)))
+                center_x = int(round(px * w))
+                center_y = int(round(py * h))
+                cx0 = max(0, min(w - box_w, center_x - box_w // 2))
+                cy0 = max(0, min(h - box_h, center_y - box_h // 2))
+                cx1 = min(w, cx0 + box_w)
+                cy1 = min(h, cy0 + box_h)
+            else:
+                return None
+
+            min_side = min(16, w, h)
+            if cx1 - cx0 < min_side:
+                mid_x = (cx0 + cx1) // 2
+                cx0 = max(0, min(w - min_side, mid_x - min_side // 2))
+                cx1 = min(w, cx0 + min_side)
+            if cy1 - cy0 < min_side:
+                mid_y = (cy0 + cy1) // 2
+                cy0 = max(0, min(h - min_side, mid_y - min_side // 2))
+                cy1 = min(h, cy0 + min_side)
+            if cx1 <= cx0 or cy1 <= cy0:
+                return None
+
+            cropped = im.crop((cx0, cy0, cx1, cy1))
+            buf = io.BytesIO()
+            cropped.save(buf, format="PNG")
+            cnb, cnm, ctw, cth = _normalize_image_for_deepseek_vision(buf.getvalue(), "image/png")
+            if cnm not in DEEPSEEK_SUPPORTED_IMAGE_MIMES or len(cnb) > MAX_DEEPSEEK_VISION_BYTES:
+                return None
+            return cnb, cnm, ctw, cth, loc_hint
+    except Exception:
+        return None
 
 
 async def perceive_media_nodes_for_agent(
@@ -2012,9 +2336,11 @@ async def perceive_media_nodes_for_agent(
     question: str | None = None,
     character_cards: Sequence[dict[str, Any]] | None = None,
     explicit_character_ids: Sequence[str] | None = None,
+    attachments: Sequence[dict[str, Any]] | None = None,
+    review_mode: bool = False,
     deps: Any = None,
 ) -> PerceptionBundle:
-    """Run multimodal perception + DB caching across referenced media nodes & spatial `crop_url` zooms."""
+    """Run multimodal perception + DB caching with 3-tier slot priority (Attachments/Crops -> @Character -> Nodes)."""
     eff_anns = (
         list(spatial_annotations)
         if spatial_annotations is not None
@@ -2035,13 +2361,19 @@ async def perceive_media_nodes_for_agent(
         if str(cid or "").strip()
     ]
     explicit_cid_set = set(eff_explicit_cids)
+    eff_attachments = (
+        list(attachments)
+        if attachments is not None
+        else list(getattr(deps, "attachments", None) or [])
+    )
+    mention_text = (question or "").strip() or str(getattr(deps, "latest_user_text", "") or "").strip()
 
     # Hydrate live `source_node_ids` for character cards when `db` and `canvas_id` are available
     inferred_canvas_id = (
         (nodes[0].canvas_id if nodes else "")
         or str(getattr(deps, "canvas_id", "") or "").strip()
     )
-    if eff_cards and db is not None and inferred_canvas_id and (question or explicit_cid_set):
+    if eff_cards and db is not None and inferred_canvas_id and (mention_text or explicit_cid_set):
         try:
             from app.agents.character_cards import resolve_character_card_live_urls
 
@@ -2076,7 +2408,14 @@ async def perceive_media_nodes_for_agent(
     is_initial_turn_perception = deps is None and version is None and question is None
     crop_anns: list[dict[str, Any]] = []
     for a in eff_anns:
-        if not isinstance(a, dict) or not str(a.get("crop_url") or "").strip():
+        if not isinstance(a, dict):
+            continue
+        has_crop_url = bool(str(a.get("crop_url") or "").strip())
+        has_region_or_point = isinstance(
+            a.get("region_norm") or a.get("bbox_norm") or a.get("rect_norm") or a.get("point_norm"),
+            dict,
+        )
+        if not has_crop_url and not has_region_or_point:
             continue
         raw_tid = str(a.get("target_node_id") or a.get("node_id") or "").strip()
         resolved_tid = (
@@ -2096,12 +2435,25 @@ async def perceive_media_nodes_for_agent(
             if bound_ids:
                 if bound_ids & target_node_ids_set:
                     crop_anns.append(a)
-            elif is_initial_turn_perception:
+            elif is_initial_turn_perception and has_crop_url:
                 crop_anns.append(a)
         else:
             crop_anns.append(a)
 
-    candidate_nodes: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
+    att_node_ids: set[str] = set()
+    att_urls: set[str] = set()
+    for att_item in eff_attachments:
+        if not isinstance(att_item, dict):
+            continue
+        aid = str(att_item.get("node_id") or "").strip()
+        if aid:
+            att_node_ids.add(aid)
+        au = str(att_item.get("url") or att_item.get("public_url") or "").strip()
+        if au:
+            att_urls.add(au)
+
+    priority1_candidates: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
+    priority3_candidates: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
     missing_version_lines: list[str] = []
     for n in nodes:
         if n.node_type not in ("image", "video", "audio"):
@@ -2114,41 +2466,114 @@ async def perceive_media_nodes_for_agent(
                     f"- {ref_tok}「{n.title or '未命名'}」：未找到历史版本 v{version} 的可用媒体文件"
                 )
             continue
-        candidate_nodes.append((n, v_url, eff_meta, is_hist))
-        if len(candidate_nodes) >= MAX_FLASH_INLINE_IMAGES:
-            break
+        is_att_node = (
+            str(n.id or "").startswith("att_")
+            or n.id in att_node_ids
+            or v_url in att_urls
+        )
+        if is_att_node:
+            priority1_candidates.append((n, v_url, eff_meta, is_hist))
+        else:
+            priority3_candidates.append((n, v_url, eff_meta, is_hist))
 
-    if not candidate_nodes and not crop_anns and not missing_version_lines:
+    char_ref_urls: list[str] = []
+    if eff_cards and (mention_text or eff_explicit_cids):
+        char_ref_urls = extract_mentioned_character_ref_urls(
+            mention_text, eff_cards, explicit_character_ids=eff_explicit_cids
+        )[:2]
+
+    if (
+        not priority1_candidates
+        and not priority3_candidates
+        and not crop_anns
+        and not char_ref_urls
+        and not missing_version_lines
+    ):
         return PerceptionBundle()
 
     llm_provider, model_id = models.resolve_agent_llm(agent_model_spec)
     agent_supports_vision = llm_provider.provider_name == "deepseek" and model_id == "deepseek-flash"
 
-    # Pre-authorize local `object_key`s sequentially before `gather` to avoid concurrent AsyncSession reads!
-    authorized_entries: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
+    # Pre-authorize storage `object_key`s sequentially before `gather` to avoid concurrent AsyncSession reads!
     preauthorized_by_node: dict[str, set[str]] = {}
     node_by_id: dict[str, CanvasNode] = {n.id: n for n in nodes}
-    for n, v_url, eff_meta, is_hist in candidate_nodes:
-        obj_key = _extract_local_object_key(eff_meta if not is_hist else {}, v_url, storage)
-        node_keys: set[str] = set()
-        if obj_key:
-            if not await _is_local_object_key_authorized(
-                obj_key, node=n, db=db, requester_user_id=requester_user_id
-            ):
-                continue
-            node_keys.add(obj_key.replace("\\", "/").lstrip("/"))
-        thumb_url = str(eff_meta.get("thumbnail_url") or "").strip()
-        if thumb_url:
-            thumb_key = _extract_local_object_key({}, thumb_url, storage)
-            if thumb_key and await _is_local_object_key_authorized(
-                thumb_key, node=n, db=db, requester_user_id=requester_user_id
-            ):
-                node_keys.add(thumb_key.replace("\\", "/").lstrip("/"))
-        preauthorized_by_node[n.id] = node_keys
-        authorized_entries.append((n, v_url, eff_meta, is_hist))
 
-    outcomes = (
-        await asyncio.gather(
+    async def _authorize_entries(
+        entries: list[tuple[CanvasNode, str, dict[str, Any], bool]],
+    ) -> list[tuple[CanvasNode, str, dict[str, Any], bool]]:
+        authorized: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
+        for n, v_url, eff_meta, is_hist in entries:
+            obj_key = _extract_storage_object_key(eff_meta if not is_hist else {}, v_url, storage)
+            node_keys: set[str] = set()
+            if obj_key:
+                if not await _is_local_object_key_authorized(
+                    obj_key, node=n, db=db, requester_user_id=requester_user_id
+                ):
+                    continue
+                node_keys.add(obj_key.replace("\\", "/").lstrip("/"))
+            thumb_url = str(eff_meta.get("thumbnail_url") or "").strip()
+            if thumb_url:
+                thumb_key = _extract_storage_object_key({}, thumb_url, storage)
+                if thumb_key and await _is_local_object_key_authorized(
+                    thumb_key, node=n, db=db, requester_user_id=requester_user_id
+                ):
+                    node_keys.add(thumb_key.replace("\\", "/").lstrip("/"))
+            preauthorized_by_node[n.id] = node_keys
+            authorized.append((n, v_url, eff_meta, is_hist))
+        return authorized
+
+    auth_p1 = await _authorize_entries(priority1_candidates)
+    auth_p3 = await _authorize_entries(priority3_candidates)
+
+    lines: list[str] = list(missing_version_lines)
+    binary_images: list[BinaryContent | ImageUrl] = []
+    mutated: list[CanvasNode] = []
+    label_map = {"image": "图像", "video": "视频", "audio": "音频"}
+    attached_urls: set[str] = set()
+
+    def _record_node_outcome(
+        node: CanvasNode,
+        v_url: str,
+        caption: str | None,
+        bin_img: BinaryContent | ImageUrl | None,
+        changed: bool,
+        dims: tuple[int, int],
+    ) -> None:
+        kind_label = label_map.get(node.node_type, node.node_type)
+        ref_tok = aliases.alias_of(node.id) if aliases is not None else node.id
+        ver_tag = f" [v{version}]" if version is not None else ""
+        if changed:
+            mutated.append(node)
+        anchor_badge = " [角色定妆参考锚点]" if node.id in explicit_anchor_node_ids else ""
+        if bin_img is not None and len(binary_images) < MAX_FLASH_INLINE_IMAGES:
+            binary_images.append(bin_img)
+            attached_urls.add(v_url)
+            tw, th = dims
+            dim_note = ""
+            if tw > 0 and th > 0:
+                vis_tokens = deepseek_image_tokens(tw, th)
+                dim_note = f" ({tw}x{th}, ~{vis_tokens} vision tokens)"
+            lines.append(
+                f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」："
+                f"已直接附带高清视觉输入{dim_note}"
+                + (f"；补充解析：<media_caption>{caption}</media_caption>" if caption else "")
+            )
+        elif caption:
+            lines.append(
+                f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」"
+                f"内容解析：<media_caption>{caption}</media_caption>"
+            )
+        else:
+            lines.append(
+                f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」："
+                f"{MEDIA_UNREADABLE_NOTICE}"
+            )
+
+    # ------------------------------------------------------------------
+    # PRIORITY 1A: Current-turn uploaded attachments
+    # ------------------------------------------------------------------
+    if auth_p1:
+        p1_outcomes = await asyncio.gather(
             *[
                 _perceive_single_node(
                     n,
@@ -2165,81 +2590,20 @@ async def perceive_media_nodes_for_agent(
                     character_cards=eff_cards,
                     explicit_character_ids=eff_explicit_cids,
                 )
-                for n, v_url, eff_meta, is_hist in authorized_entries
+                for n, v_url, eff_meta, is_hist in auth_p1
             ]
         )
-        if authorized_entries
-        else []
-    )
+        for (node, v_url, _eff_meta, _is_hist), (caption, bin_img, changed, dims) in zip(
+            auth_p1, p1_outcomes, strict=False
+        ):
+            _record_node_outcome(node, v_url, caption, bin_img, changed, dims)
 
-    lines: list[str] = list(missing_version_lines)
-    binary_images: list[BinaryContent | ImageUrl] = []
-    mutated: list[CanvasNode] = []
-    label_map = {"image": "图像", "video": "视频", "audio": "音频"}
-
-    for (node, _v_url, _eff_meta, _is_hist), (caption, bin_img, changed, dims) in zip(
-        authorized_entries, outcomes, strict=False
-    ):
-        kind_label = label_map.get(node.node_type, node.node_type)
-        ref_tok = aliases.alias_of(node.id) if aliases is not None else node.id
-        ver_tag = f" [v{version}]" if version is not None else ""
-        if changed:
-            mutated.append(node)
-        anchor_badge = " [角色定妆参考锚点]" if node.id in explicit_anchor_node_ids else ""
-        if bin_img is not None and len(binary_images) < MAX_FLASH_INLINE_IMAGES:
-            binary_images.append(bin_img)
-            tw, th = dims
-            dim_note = ""
-            if tw > 0 and th > 0:
-                vis_tokens = deepseek_image_tokens(tw, th)
-                dim_note = f" ({tw}x{th}, ~{vis_tokens} vision tokens)"
-            lines.append(
-                f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」："
-                f"已直接附带高清视觉输入{dim_note}"
-                + (f"；补充解析：<media_caption>{caption}</media_caption>" if caption else "")
-            )
-        elif caption:
-            lines.append(
-                f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」"
-                f"内容解析：<media_caption>{caption}</media_caption>"
-            )
-
-    # `@Character` reference image injection for vision models on `question` or `explicit_character_ids`
-    if (
-        (question or eff_explicit_cids)
-        and agent_supports_vision
-        and eff_cards
-        and len(binary_images) < MAX_FLASH_INLINE_IMAGES
-    ):
-        already_perceived_urls = {v_u for _, v_u, _, _ in authorized_entries}
-        for ref_u in extract_mentioned_character_ref_urls(
-            question or "", eff_cards, explicit_character_ids=eff_explicit_cids
-        )[:2]:
-            if not question and ref_u in already_perceived_urls:
-                continue
-            if len(binary_images) >= MAX_FLASH_INLINE_IMAGES:
-                break
-            ref_loaded = await _load_Standalone_url_media(
-                ref_u,
-                storage,
-                max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
-                db=db,
-                requester_user_id=requester_user_id,
-            )
-            if ref_loaded and ref_loaded.data and ref_loaded.mime_type.startswith("image/"):
-                rnb, rnm, rtw, rth = _normalize_image_for_deepseek_vision(
-                    ref_loaded.data, ref_loaded.mime_type
-                )
-                if rnm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(rnb) <= MAX_DEEPSEEK_VISION_BYTES:
-                    binary_images.append(BinaryContent(data=rnb, media_type=rnm))
-                    lines.append(f"- [角色标准定妆参考锚点图] 已附带用于对比核查 ({rtw}x{rth})")
-
-    # `crop_url` Local High-Res Zoom (`#05`): inject dedicated zoom BinaryContent alongside full image
-    # (or send both full image + crop to VLM Q&A for `v4-pro`)!
+    # ------------------------------------------------------------------
+    # PRIORITY 1B: Circle-to-Agent crop regions (`crop_url` OR Pillow auto-crop)
+    # ------------------------------------------------------------------
+    cached_node_img_bytes: dict[str, bytes] = {}
     for crop_ann in crop_anns[:4]:
         crop_u = str(crop_ann.get("crop_url") or "").strip()
-        if not crop_u:
-            continue
         raw_ann_nid = str(crop_ann.get("target_node_id") or crop_ann.get("node_id") or "").strip()
         ann_nid = (
             (aliases.resolve(raw_ann_nid) or raw_ann_nid)
@@ -2259,32 +2623,77 @@ async def perceive_media_nodes_for_agent(
         ann_note = str(
             crop_ann.get("note") or crop_ann.get("comment") or crop_ann.get("label") or ""
         ).strip()
-        crop_media = await _load_Standalone_url_media(
-            crop_u,
-            storage,
-            node=ann_nd,
-            max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
-            db=db,
-            requester_user_id=requester_user_id,
-            preauthorized_keys=preauthorized_by_node.get(ann_nid),
-        )
-        if crop_media is None or not crop_media.data or not crop_media.mime_type.startswith("image/"):
-            continue
-        cnb, cnm, ctw, cth = _normalize_image_for_deepseek_vision(
-            crop_media.data, crop_media.mime_type
-        )
-        if cnm not in DEEPSEEK_SUPPORTED_IMAGE_MIMES or len(cnb) > MAX_DEEPSEEK_VISION_BYTES:
+
+        cnb: bytes | None = None
+        cnm = ""
+        ctw = 0
+        cth = 0
+        auto_loc_hint = ""
+        source_crop_url = crop_u
+
+        if crop_u:
+            crop_media = await _load_Standalone_url_media(
+                crop_u,
+                storage,
+                node=ann_nd,
+                max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
+                db=db,
+                requester_user_id=requester_user_id,
+                preauthorized_keys=preauthorized_by_node.get(ann_nid),
+            )
+            if (
+                crop_media is not None
+                and crop_media.data
+                and crop_media.mime_type.startswith("image/")
+                and crop_media.mime_type != "image/svg+xml"
+            ):
+                nb, nm, tw, th = _normalize_image_for_deepseek_vision(
+                    crop_media.data, crop_media.mime_type
+                )
+                if nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
+                    cnb, cnm, ctw, cth = nb, nm, tw, th
+        elif ann_nd is not None and ann_nd.node_type == "image":
+            raw_full = cached_node_img_bytes.get(ann_nd.id)
+            if raw_full is None:
+                full_media = await load_node_media(
+                    ann_nd,
+                    storage,
+                    max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                    preauthorized_keys=preauthorized_by_node.get(ann_nd.id),
+                )
+                if (
+                    full_media is not None
+                    and full_media.data
+                    and full_media.mime_type.startswith("image/")
+                    and full_media.mime_type != "image/svg+xml"
+                ):
+                    raw_full = full_media.data
+                    cached_node_img_bytes[ann_nd.id] = raw_full
+                    source_crop_url = full_media.url
+            if raw_full:
+                synth = await asyncio.to_thread(
+                    _synthesize_annotation_crop_bytes, raw_full, crop_ann
+                )
+                if synth is not None:
+                    cnb, cnm, ctw, cth, auto_loc_hint = synth
+
+        if cnb is None:
             continue
 
+        note_parts = [p for p in (auto_loc_hint, ann_note[:120]) if p]
+        note_sfx = f"（{'；'.join(note_parts)}）" if note_parts else ""
         if agent_supports_vision:
             if len(binary_images) < MAX_FLASH_INLINE_IMAGES:
                 binary_images.append(BinaryContent(data=cnb, media_type=cnm))
-                note_sfx = f"（圈选标注说明：{ann_note[:120]}）" if ann_note else ""
                 lines.append(
                     f"- [局部圈选高清放大图: 节点 {ref_lbl}]{note_sfx}：已附带局部放大原图 ({ctw}x{cth})"
                 )
         else:
-            crop_uri = LoadedMedia(mime_type=cnm, url=crop_u, size=len(cnb), data=cnb).to_data_uri()
+            crop_uri = LoadedMedia(
+                mime_type=cnm, url=source_crop_url or "data:crop", size=len(cnb), data=cnb
+            ).to_data_uri()
             full_u = str((ann_nd.output or {}).get("url") or "").strip() if ann_nd is not None else ""
             pair_imgs = [full_u, crop_uri] if full_u else [crop_uri]
             crop_q = (
@@ -2305,9 +2714,148 @@ async def perceive_media_nodes_for_agent(
             )
             if vlm_crop_ans:
                 lines.append(
-                    f"- [局部圈选高清放大图: 节点 {ref_lbl}] 局部细节解析："
+                    f"- [局部圈选高清放大图: 节点 {ref_lbl}]{note_sfx} 局部细节解析："
                     f"<media_caption>{vlm_crop_ans}</media_caption>"
                 )
+
+    # ------------------------------------------------------------------
+    # PRIORITY 2: `@Character` anchor images (up to 2)
+    # ------------------------------------------------------------------
+    if (
+        char_ref_urls
+        and agent_supports_vision
+        and len(binary_images) < MAX_FLASH_INLINE_IMAGES
+    ):
+        p3_urls = {v_u for _, v_u, _, _ in auth_p3}
+        char_injected = 0
+        for ref_u in char_ref_urls:
+            if char_injected >= 2 or len(binary_images) >= MAX_FLASH_INLINE_IMAGES:
+                break
+            if ref_u in attached_urls:
+                continue
+            # If the anchor image is ALREADY in `auth_p3` and fits in remaining slots, let Priority 3 attach it once with node alias
+            if not question and ref_u in p3_urls and (len(binary_images) + len(auth_p3) <= MAX_FLASH_INLINE_IMAGES):
+                continue
+            ref_loaded = await _load_Standalone_url_media(
+                ref_u,
+                storage,
+                max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
+                db=db,
+                requester_user_id=requester_user_id,
+            )
+            if (
+                ref_loaded
+                and ref_loaded.data
+                and ref_loaded.mime_type.startswith("image/")
+                and ref_loaded.mime_type != "image/svg+xml"
+            ):
+                rnb, rnm, rtw, rth = _normalize_image_for_deepseek_vision(
+                    ref_loaded.data, ref_loaded.mime_type
+                )
+                if rnm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(rnb) <= MAX_DEEPSEEK_VISION_BYTES:
+                    binary_images.append(BinaryContent(data=rnb, media_type=rnm))
+                    attached_urls.add(ref_u)
+                    char_injected += 1
+                    lines.append(f"- [角色标准定妆参考锚点图] 已附带用于对比核查 ({rtw}x{rth})")
+
+    # ------------------------------------------------------------------
+    # PRIORITY 3: Selected / referenced canvas nodes + explicit overflow handling
+    # ------------------------------------------------------------------
+    if auth_p3:
+        if agent_supports_vision:
+            remaining_slots = max(0, MAX_FLASH_INLINE_IMAGES - len(binary_images))
+            primary_p3: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
+            overflow_p3: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
+            visual_used = 0
+            for entry in auth_p3:
+                nd = entry[0]
+                if nd.node_type == "audio":
+                    primary_p3.append(entry)
+                elif visual_used < remaining_slots:
+                    primary_p3.append(entry)
+                    visual_used += 1
+                else:
+                    overflow_p3.append(entry)
+        else:
+            primary_p3 = auth_p3[:MAX_FLASH_INLINE_IMAGES]
+            overflow_p3 = auth_p3[MAX_FLASH_INLINE_IMAGES:]
+
+        if primary_p3:
+            p3_outcomes = await asyncio.gather(
+                *[
+                    _perceive_single_node(
+                        n,
+                        models=models,
+                        storage=storage,
+                        agent_supports_vision=agent_supports_vision,
+                        db=None,
+                        requester_user_id=requester_user_id,
+                        preauthorized_keys=preauthorized_by_node.get(n.id),
+                        target_url=v_url,
+                        effective_meta=eff_meta,
+                        is_historical_version=is_hist,
+                        question=question,
+                        character_cards=eff_cards,
+                        explicit_character_ids=eff_explicit_cids,
+                    )
+                    for n, v_url, eff_meta, is_hist in primary_p3
+                ]
+            )
+            for (node, v_url, _eff_meta, _is_hist), (caption, bin_img, changed, dims) in zip(
+                primary_p3, p3_outcomes, strict=False
+            ):
+                _record_node_outcome(node, v_url, caption, bin_img, changed, dims)
+
+        if overflow_p3:
+            overflow_labels: list[str] = []
+            for ov_n, _ov_url, _ov_meta, _ov_hist in overflow_p3:
+                ov_tok = aliases.alias_of(ov_n.id) if aliases is not None else ov_n.id
+                overflow_labels.append(f"{ov_tok}「{ov_n.title or '未命名'}」")
+
+            if question or review_mode:
+                ov_question = (
+                    (question or "").strip()
+                    or "请简洁审阅画面主体、构图光影、角色一致性与是否存在明显视觉瑕疵（80字以内）。"
+                )
+                ov_batch = overflow_p3[:6]
+                ov_outcomes = await asyncio.gather(
+                    *[
+                        _perceive_single_node(
+                            n,
+                            models=models,
+                            storage=storage,
+                            agent_supports_vision=False,
+                            db=None,
+                            requester_user_id=requester_user_id,
+                            preauthorized_keys=preauthorized_by_node.get(n.id),
+                            target_url=v_url,
+                            effective_meta=eff_meta,
+                            is_historical_version=is_hist,
+                            question=ov_question,
+                            character_cards=eff_cards,
+                            explicit_character_ids=eff_explicit_cids,
+                        )
+                        for n, v_url, eff_meta, is_hist in ov_batch
+                    ]
+                )
+                for (ov_node, _ov_u, _ov_m, _ov_h), (ov_cap, _ov_bin, ov_changed, _ov_dims) in zip(
+                    ov_batch, ov_outcomes, strict=False
+                ):
+                    if ov_changed:
+                        mutated.append(ov_node)
+                    ov_tok = aliases.alias_of(ov_node.id) if aliases is not None else ov_node.id
+                    ov_kind = label_map.get(ov_node.node_type, ov_node.node_type)
+                    if ov_cap:
+                        lines.append(
+                            f"- {ov_tok} ({ov_kind})「{ov_node.title or '未命名'}」"
+                            f"[超出视觉直传上限，文字审片摘要]：<media_caption>{ov_cap}</media_caption>"
+                        )
+
+            lines.append(
+                f"- [视觉槽位上限提示] 本轮最多直传 {MAX_FLASH_INLINE_IMAGES} 张图像，"
+                f"另有 {len(overflow_p3)} 个节点未附带高清原图（{'、'.join(overflow_labels)}）。"
+                "如需逐一高清核查画面细节，请分批调用 inspect(targets=[...], detail='image')，切勿凭空猜测未附带画面的细节。"
+            )
 
     if mutated:
         await db.commit()

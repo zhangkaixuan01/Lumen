@@ -180,16 +180,30 @@ class AliasRegistry:
     ) -> str | None:
         if not token:
             return None
-        clean = token.strip().lstrip("@").strip("[]")
+        raw_clean = token.strip()
+        clean = (
+            raw_clean.strip("[]「」【】\"'“”‘’")
+            .lstrip("@")
+            .strip("[]「」【】\"'“”‘’")
+            .strip()
+        )
         if not clean:
             return None
-        if clean in self.ref_to_id:
-            return self.ref_to_id[clean]
-        if clean in self.alias_to_id:
-            return self.alias_to_id[clean]
-        if clean in self.id_to_alias:
-            return clean
+        for cand in (clean, raw_clean) if raw_clean != clean else (clean,):
+            if cand in self.ref_to_id:
+                return self.ref_to_id[cand]
+            if cand in self.alias_to_id:
+                return self.alias_to_id[cand]
+            if cand in self.id_to_alias:
+                return cand
         matches = [nid for nid, title in self.id_to_title.items() if title == clean]
+        if not matches and raw_clean != clean:
+            matches = [nid for nid, title in self.id_to_title.items() if title == raw_clean]
+        if not matches:
+            clean_low = clean.lower()
+            matches = [
+                nid for nid, title in self.id_to_title.items() if title.lower() == clean_low
+            ]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -251,10 +265,22 @@ def sanitize_reply_aliases_with_links(
             nid = raw_id
             title = registry.id_to_title.get(nid)
             if not title:
-                seg = src[last_end:s]
+                wrap_s, wrap_e = s, e
+                while (
+                    wrap_s > last_end
+                    and src[wrap_s - 1] == "["
+                    and wrap_e < len(src)
+                    and src[wrap_e] == "]"
+                ):
+                    wrap_s -= 1
+                    wrap_e += 1
+                seg = src[last_end:wrap_s]
                 out_parts.append(seg)
                 cur_len += len(seg)
-                last_end = e
+                fallback_lbl = "该节点"
+                out_parts.append(fallback_lbl)
+                cur_len += len(fallback_lbl)
+                last_end = wrap_e
                 continue
         else:
             tok = alias_tok or ""

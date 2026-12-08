@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 
 from app.core.config import Settings
-from app.storage.base import StorageProvider, StoredObject
+from app.storage.base import StorageObjectTooLargeError, StorageProvider, StoredObject
 
 
 class LocalStorageProvider(StorageProvider):
@@ -59,6 +59,22 @@ class LocalStorageProvider(StorageProvider):
         target = self._resolve_safe_path(object_key)
         if target.is_file():
             await asyncio.to_thread(target.unlink)
+
+    async def get_bytes(self, object_key: str, *, max_bytes: int | None = None) -> bytes | None:
+        try:
+            target = self._resolve_safe_path(object_key)
+        except ValueError:
+            return None
+        if not target.is_file():
+            return None
+        if max_bytes is not None:
+            size = (await asyncio.to_thread(target.stat)).st_size
+            if size > max_bytes:
+                raise StorageObjectTooLargeError(
+                    f"Local object {object_key} ({size} bytes) exceeds limit ({max_bytes} bytes).",
+                    actual_size=size,
+                )
+        return await asyncio.to_thread(target.read_bytes)
 
     def get_public_url(self, object_key: str) -> str:
         clean_key = object_key.lstrip("/")

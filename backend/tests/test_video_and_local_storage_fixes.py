@@ -28,7 +28,9 @@ from app.storage.local import LocalStorageProvider
 
 
 @pytest.mark.asyncio
-async def test_public_ip_local_storage_reads_disk_for_deepseek_and_volcengine(tmp_path) -> None:
+async def test_public_ip_local_storage_reads_disk_for_deepseek_and_volcengine(
+    tmp_path, monkeypatch
+) -> None:
     db_file = tmp_path / "pub_ip_local.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
     async with engine.begin() as conn:
@@ -79,7 +81,14 @@ async def test_public_ip_local_storage_reads_disk_for_deepseek_and_volcengine(tm
             db.add_all([local_img_node, oss_img_node])
             await db.commit()
 
-            # 1. DeepSeek vision MUST receive inline BinaryContent for local-storage URLs on a public IP
+            # 1. DeepSeek vision MUST receive inline BinaryContent for local-storage URLs on a public IP,
+            #    and safely fail-closed (no unverified raw ImageUrl) on unreachable external URLs
+            import app.agents.perception as _perc
+
+            async def _fake_unreachable_cdn(*args: Any, **kwargs: Any) -> _perc.LoadedMedia | None:
+                return None
+
+            monkeypatch.setattr(_perc, "_safe_fetch_http_media", _fake_unreachable_cdn)
             bundle = await perceive_media_nodes_for_agent(
                 db=db,
                 nodes=[local_img_node, oss_img_node],
@@ -88,9 +97,9 @@ async def test_public_ip_local_storage_reads_disk_for_deepseek_and_volcengine(tm
                 agent_model_spec="deepseek:deepseek-flash",
                 requester_user_id=user.id,
             )
-            assert len(bundle.binary_images) == 2
+            assert len(bundle.binary_images) == 1
             assert isinstance(bundle.binary_images[0], BinaryContent)
-            assert isinstance(bundle.binary_images[1], ImageUrl)
+            assert _perc.MEDIA_UNREADABLE_NOTICE in bundle.context_block
 
             # 2. Volcengine frame/reference encoder MUST convert public-IP local storage URLs to data: URI
             encoded = await _encode_url_for_cloud_provider(

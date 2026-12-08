@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import re
 from typing import Any
 
+import httpx
 from arq import Retry
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,11 +15,13 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
 from app.core.events import CanvasEvent
+from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import get_arq_pool
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
-from app.orchestration.direct_runner import execute_node_directly
+from app.models.thread import Message
+from app.orchestration.direct_runner import ExecutionCancelledError, execute_node_directly
 from app.orchestration.lease import (
     USER_CONCURRENCY_LIMITS,
     _recompute_task_costs_ssot,
@@ -24,6 +29,90 @@ from app.orchestration.lease import (
 )
 from app.providers import ModelRegistry
 from app.storage import StorageProvider, get_storage_provider
+
+_NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|402|403|404|422)\b")
+_TRANSIENT_STATUS_RE = re.compile(r"\b(?:408|429|500|502|503|504)\b")
+MAX_TRANSIENT_GENERATION_RETRIES = 2
+
+
+def _is_transient_generation_error(exc: Exception) -> bool:
+    """Detect transient cloud/network/storage failures safe for ARQ in-place retry."""
+    if isinstance(exc, ValueError):
+        return False
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int):
+        if status_code in (400, 401, 402, 403, 404, 422):
+            return False
+        if status_code in (408, 429, 500, 502, 503, 504):
+            return True
+
+    msg = str(exc)
+    low = msg.lower()
+    non_retryable_keywords = (
+        "invalid_api_key",
+        "unauthorized",
+        "forbidden",
+        "insufficient",
+        "balance",
+        "policy",
+        "safety",
+        "moderation",
+        "sensitive",
+        "content_filter",
+        "审核",
+        "违规",
+        "余额不足",
+        "密钥",
+        "未配置",
+        "预算不足",
+        "不支持",
+    )
+    if any(k in low for k in non_retryable_keywords) or _NON_RETRYABLE_STATUS_RE.search(low):
+        return False
+
+    if isinstance(
+        exc,
+        (
+            httpx.ReadTimeout,
+            httpx.ConnectTimeout,
+            httpx.WriteTimeout,
+            httpx.PoolTimeout,
+            httpx.RemoteProtocolError,
+            httpx.ConnectError,
+            httpx.ReadError,
+            TimeoutError,
+            ConnectionError,
+        ),
+    ):
+        return True
+
+    if _TRANSIENT_STATUS_RE.search(low):
+        return True
+
+    transient_keywords = (
+        "readtimeout",
+        "connecttimeout",
+        "remoteprotocolerror",
+        "timed out",
+        "timeout",
+        "too many requests",
+        "rate limit",
+        "ratelimit",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "connection reset",
+        "connection aborted",
+        "server disconnected",
+        "temporarily unavailable",
+        "overloaded",
+        "transient",
+        "mirror_from_url",
+        "broken pipe",
+    )
+    return any(k in low for k in transient_keywords)
 
 
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
@@ -155,12 +244,20 @@ async def _cascade_cancel_dependents_and_sync_cost(
         cost_obj.generation_cny = gen_cny
         cost_obj.reserved_cny = res_cny
         st["cost"] = cost_obj.to_dict()
-        if prune_cancelled_changeset and bad_ids and st.get("changeset"):
-            st["changeset"] = [
-                cs
-                for cs in list(st.get("changeset") or [])
-                if not (cs.get("kind") == "generate" and cs.get("task_id") in bad_ids)
+        if prune_cancelled_changeset and bad_ids:
+            if st.get("changeset"):
+                st["changeset"] = [
+                    cs
+                    for cs in list(st.get("changeset") or [])
+                    if not (
+                        cs.get("kind") in ("generate", "create_edge")
+                        and cs.get("task_id") in bad_ids
+                    )
+                ]
+            prev_pruned = [
+                str(t) for t in list(st.get("pruned_changeset_task_ids") or []) if str(t or "").strip()
             ]
+            st["pruned_changeset_task_ids"] = list(dict.fromkeys([*prev_pruned, *bad_ids]))[-256:]
         node_updates: list[tuple[str, str, int]] = []
         if completed_node_update is not None:
             node_updates.append(completed_node_update)
@@ -185,6 +282,36 @@ async def _cascade_cancel_dependents_and_sync_cost(
         flag_modified(parent_run, "state")
         cost_payload = cost_obj.to_dict()
         parent_tid = parent_run.thread_id
+
+        # For Rule-#8 fire-and-forget `completed` runs, sync updated cost back to the run's last assistant Message!
+        if parent_run.status == "completed" and parent_run.thread_id:
+            recent_asst = list(
+                (
+                    await db.scalars(
+                        select(Message)
+                        .where(
+                            Message.thread_id == parent_run.thread_id,
+                            Message.sender_role == "assistant",
+                        )
+                        .order_by(Message.created_at.desc(), Message.id.desc())
+                        .limit(20)
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            matching_msgs = [
+                m for m in recent_asst if (m.metadata_json or {}).get("run_id") == run_id
+            ]
+            target_msg = next(
+                (m for m in matching_msgs if not (m.metadata_json or {}).get("interim_steer_reply")),
+                matching_msgs[0] if matching_msgs else None,
+            )
+            if target_msg is not None:
+                m_meta = dict(target_msg.metadata_json or {})
+                m_meta["cost_cny"] = cost_payload["spent_cny"]
+                m_meta["cost_breakdown"] = cost_payload["breakdown"]
+                target_msg.metadata_json = m_meta
+                flag_modified(target_msg, "metadata_json")
 
     await db.commit()
 
@@ -425,25 +552,141 @@ async def execute_generation_task(
             else None
         )
 
+        # If user upgraded model/params in UI while queued, recompute estimate & verify budget before execution!
+        recomputed_est, _ = estimate_generation_cost_cny(node.node_type, model_spec, params_to_run)
+        old_est = float(payload.get("estimated_cny") or 0.0)
+        if abs(recomputed_est - old_est) > 1e-6 or model_spec != payload.get("model_spec"):
+            if recomputed_est > old_est + 1e-6:
+                parent_run_chk = await db.scalar(
+                    select(AgentRun)
+                    .where(AgentRun.id == run_id)
+                    .execution_options(populate_existing=True)
+                )
+                if parent_run_chk is not None:
+                    cost_chk = RunCostTracker.from_dict((parent_run_chk.state or {}).get("cost"))
+                    gen_chk, res_chk = await _recompute_task_costs_ssot(db, run_id)
+                    cost_chk.generation_cny = gen_chk
+                    cost_chk.reserved_cny = res_chk
+                    delta_est = recomputed_est - old_est
+                    if not cost_chk.can_spend(delta_est):
+                        rem_cny = cost_chk.remaining_cny or 0.0
+                        budget_err = (
+                            f"节点模型或参数升级后预估费用（约 ¥{recomputed_est:.2f}）"
+                            f"超出单次剩余预算（约 ¥{rem_cny:.2f}），已自动取消执行"
+                        )
+                        task.status = "failed"
+                        task.progress = 0
+                        task.error_message = budget_err
+                        node.status = "failed"
+                        node.output = {**dict(node.output or {}), "error": budget_err}
+                        flag_modified(node, "output")
+                        await _cascade_cancel_dependents_and_sync_cost(
+                            db,
+                            run_id=run_id,
+                            canvas_id=task.canvas_id,
+                            failed_or_cancelled_ids={task.id},
+                            reason_prefix=f"前置任务「{task.title}」超出预算上限",
+                        )
+                        await _safe_publish(
+                            task.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=task.canvas_id,
+                                run_id=run_id,
+                                node_id=node.id,
+                                data={"status": "failed", "progress": 0, "error": budget_err},
+                            ),
+                        )
+                        await _safe_publish(
+                            task.canvas_id,
+                            CanvasEvent(
+                                type="task.item.updated",
+                                canvas_id=task.canvas_id,
+                                run_id=run_id,
+                                node_id=task.target_node_id,
+                                data={
+                                    "task_id": task.id,
+                                    "status": "failed",
+                                    "progress": 0,
+                                    "error": budget_err,
+                                    "agent_name": payload.get("agent_name", "Agent"),
+                                },
+                            ),
+                        )
+                        await _try_wake_run_if_ready(run_id)
+                        return {"status": "failed", "task_id": task_id}
+            payload["estimated_cny"] = recomputed_est
+            payload["model_spec"] = model_spec
+            task.result_payload = payload
+            flag_modified(task, "result_payload")
+            await db.commit()
+
         succeeded = False
         completed_upd: tuple[str, str, int] | None = None
         extra_node_upds: list[tuple[str, str, int]] = []
         extra_sub_cs: list[dict[str, Any]] = []
         try:
-            output = await execute_node_directly(
-                db=db,
-                node=node,
-                prompt=prompt_to_run,
-                models=reg,
-                storage=store,
-                model_spec=model_spec,
-                params=params_to_run,
-                execution_mode="agent",
-                requester_user_id=req_uid,
-                allow_sandbox=allow_sandbox,
-                inject_upstream_text=True,
-                ephemeral_inpaint=ephemeral_inpaint,
+            exec_kwargs: dict[str, Any] = {
+                "db": db,
+                "node": node,
+                "prompt": prompt_to_run,
+                "models": reg,
+                "storage": store,
+                "model_spec": model_spec,
+                "params": params_to_run,
+                "execution_mode": "agent",
+                "requester_user_id": req_uid,
+                "allow_sandbox": allow_sandbox,
+                "inject_upstream_text": True,
+                "ephemeral_inpaint": ephemeral_inpaint,
+            }
+            try:
+                exec_params = inspect.signature(execute_node_directly).parameters
+                if "run_id" in exec_params:
+                    exec_kwargs["run_id"] = run_id
+                if "task_id" in exec_params:
+                    exec_kwargs["task_id"] = task_id
+            except (TypeError, ValueError):
+                pass
+            output = await execute_node_directly(**exec_kwargs)
+            task = (
+                await db.scalar(
+                    select(TaskItem)
+                    .where(TaskItem.id == task_id)
+                    .execution_options(populate_existing=True)
+                )
+                or task
             )
+            # Re-check cancellation (both Redis flag and DB status) BEFORE committing task completion/cost!
+            if await _ar.is_run_cancelled(run_id) or task.status == "cancelled":
+                task.status = "cancelled"
+                task.progress = 0
+                task.error_message = task.error_message or "任务已手动停止"
+                await _cascade_cancel_dependents_and_sync_cost(
+                    db,
+                    run_id=run_id,
+                    canvas_id=task.canvas_id,
+                    failed_or_cancelled_ids={task.id},
+                    reason_prefix=task.error_message or "任务已手动停止",
+                    prune_cancelled_changeset=True,
+                )
+                await _safe_publish(
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=task.target_node_id,
+                        data={
+                            "task_id": task.id,
+                            "status": "cancelled",
+                            "progress": 0,
+                            "error": task.error_message or "任务已手动停止",
+                            "agent_name": payload.get("agent_name", "Agent"),
+                        },
+                    ),
+                )
+                return {"status": "cancelled", "task_id": task_id}
             sub_grp_before = (
                 output.pop("_updated_subtitle_group_before", None)
                 if isinstance(output, dict)
@@ -453,14 +696,6 @@ async def execute_generation_task(
                 output.pop("_updated_layer_group_before", None)
                 if isinstance(output, dict)
                 else None
-            )
-            task = (
-                await db.scalar(
-                    select(TaskItem)
-                    .where(TaskItem.id == task_id)
-                    .execution_options(populate_existing=True)
-                )
-                or task
             )
             node = (
                 await db.scalar(
@@ -594,6 +829,44 @@ async def execute_generation_task(
                 )
             await _try_wake_run_if_ready(run_id)
             raise
+        except ExecutionCancelledError as exc:
+            await db.rollback()
+            task = (
+                await db.scalar(
+                    select(TaskItem)
+                    .where(TaskItem.id == task_id)
+                    .execution_options(populate_existing=True)
+                )
+                or task
+            )
+            task.status = "cancelled"
+            task.progress = 0
+            task.error_message = task.error_message or str(exc) or "任务已取消"
+            await _cascade_cancel_dependents_and_sync_cost(
+                db,
+                run_id=run_id,
+                canvas_id=task.canvas_id,
+                failed_or_cancelled_ids={task.id},
+                reason_prefix=task.error_message,
+                prune_cancelled_changeset=True,
+            )
+            await _safe_publish(
+                task.canvas_id,
+                CanvasEvent(
+                    type="task.item.updated",
+                    canvas_id=task.canvas_id,
+                    run_id=run_id,
+                    node_id=task.target_node_id,
+                    data={
+                        "task_id": task.id,
+                        "status": "cancelled",
+                        "progress": 0,
+                        "error": task.error_message,
+                        "agent_name": payload.get("agent_name", "Agent"),
+                    },
+                ),
+            )
+            return {"status": "cancelled", "task_id": task_id}
         except Exception as exc:
             await db.rollback()
             task = (
@@ -604,6 +877,7 @@ async def execute_generation_task(
                 )
                 or task
             )
+            payload = {**dict(task.result_payload or {}), **payload}
             lock_retries = int(payload.get("lock_retries") or 0)
             if "currently locked by another running task" in str(exc) and lock_retries < 5:
                 payload["lock_retries"] = lock_retries + 1
@@ -613,6 +887,62 @@ async def execute_generation_task(
                 flag_modified(task, "result_payload")
                 await db.commit()
                 raise Retry(defer=4) from exc
+
+            transient_retries = int(payload.get("transient_retries") or 0)
+            if (
+                _is_transient_generation_error(exc)
+                and transient_retries < MAX_TRANSIENT_GENERATION_RETRIES
+                and not await _ar.is_run_cancelled(run_id)
+            ):
+                defer_sec = 3 * (2**transient_retries)
+                payload["transient_retries"] = transient_retries + 1
+                task.status = "ready"
+                task.progress = 0
+                task.error_message = None
+                task.result_payload = payload
+                flag_modified(task, "result_payload")
+                node_retry = await db.get(CanvasNode, node.id)
+                if node_retry is not None and node_retry.status in ("failed", "generating"):
+                    node_retry.status = "queued"
+                    out_retry = dict(node_retry.output or {})
+                    out_retry.pop("error", None)
+                    node_retry.output = out_retry
+                    flag_modified(node_retry, "output")
+                await db.commit()
+                await _safe_publish(
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=node.id,
+                        data={
+                            "status": "queued",
+                            "progress": 5,
+                            "message": (
+                                f"云端服务瞬态波动，将在 {defer_sec}s 后自动重试"
+                                f"（第 {transient_retries + 1}/{MAX_TRANSIENT_GENERATION_RETRIES} 次）..."
+                            ),
+                        },
+                    ),
+                )
+                await _safe_publish(
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=task.target_node_id,
+                        data={
+                            "task_id": task.id,
+                            "status": "ready",
+                            "progress": 0,
+                            "error": None,
+                            "agent_name": payload.get("agent_name", "Agent"),
+                        },
+                    ),
+                )
+                raise Retry(defer=defer_sec) from exc
 
             task.status = "failed"
             task.error_message = str(exc)

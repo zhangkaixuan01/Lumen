@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import uuid
 from typing import Any
 
 from sqlalchemy import select
@@ -25,8 +26,20 @@ from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
-from app.models.task import AgentRun
+from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message
+
+
+def new_changeset_entry_id() -> str:
+    """Return a short unique identifier (`uuid4().hex[:12]`) for changeset entries."""
+    return uuid.uuid4().hex[:12]
+
+
+def ensure_changeset_entry_id(entry: dict[str, Any]) -> dict[str, Any]:
+    """Attach a unique `entry_id` if missing while preserving backward compatibility."""
+    if not entry.get("entry_id"):
+        entry["entry_id"] = new_changeset_entry_id()
+    return entry
 
 _CANVAS_LOCK_KINDS = frozenset(
     {
@@ -189,7 +202,8 @@ async def execute_confirmed_delete(
             ]
             changeset.append(
                 {
-                    "kind": "delete_node",
+                    "entry_id": new_changeset_entry_id(),
+                    "kind": "delete_group" if is_group_node(nd) else "delete_node",
                     "node_id": nd.id,
                     "title": nd.title,
                     "before": _node_snapshot(nd),
@@ -209,6 +223,7 @@ async def execute_confirmed_delete(
                             recorded_grp_before.add(g.id)
                             changeset.append(
                                 {
+                                    "entry_id": new_changeset_entry_id(),
                                     "kind": "update_group",
                                     "node_id": g.id,
                                     "title": g.title,
@@ -335,8 +350,60 @@ async def revert_run_changeset(
     if state.get("reverted"):
         return {"run_id": locked_run.id, "reverted": 0, "skipped": []}
 
+    # Cancel any lingering non-terminal TaskItems for this run & release their Redis node locks BEFORE reverting!
+    lingering_tasks = list(
+        (
+            await db.scalars(
+                select(TaskItem)
+                .where(
+                    TaskItem.run_id == locked_run.id,
+                    TaskItem.status.in_(("pending", "ready", "running")),
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    cancelled_task_notifications: list[tuple[str, str | None]] = []
+    lingering_node_ids: set[str] = set()
+    if lingering_tasks:
+        from app.core.redis import get_redis, node_lock_key, set_run_cancelled
+
+        try:
+            await set_run_cancelled(locked_run.id)
+        except Exception:
+            pass
+
+        for lt in lingering_tasks:
+            was_running = lt.status == "running"
+            lt.status = "cancelled"
+            lt.progress = 0
+            lt.error_message = "任务已随撤销取消"
+            cancelled_task_notifications.append((lt.id, lt.target_node_id))
+            if lt.target_node_id:
+                lingering_node_ids.add(lt.target_node_id)
+                # Keep active `running` node locks intact until the in-flight worker sees cancellation
+                # and exits cleanly; only clear queued/pending locks immediately.
+                if not was_running:
+                    try:
+                        await get_redis().delete(node_lock_key(lt.target_node_id))
+                    except Exception:
+                        pass
+
     changeset: list[dict[str, Any]] = list(state.get("changeset") or [])
     if not changeset:
+        if lingering_tasks:
+            await db.commit()
+            for ctid, cnid in cancelled_task_notifications:
+                await _safe_publish(
+                    locked_run.canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=locked_run.canvas_id,
+                        run_id=locked_run.id,
+                        node_id=cnid,
+                        data={"task_id": ctid, "status": "cancelled", "progress": 0},
+                    ),
+                )
         return {"run_id": locked_run.id, "reverted": 0, "skipped": []}
 
     touches_canvas_settings = any(
@@ -379,6 +446,9 @@ async def revert_run_changeset(
     conflicted_node_ids: set[str] = set()
     skipped_recorded: set[str] = set()
     for nid, (expected_ver, expected_ts) in latest_expected.items():
+        if nid in lingering_node_ids:
+            # Node timestamp/status changed because this run's own lingering task entered `generating`
+            continue
         nd = await db.scalar(
             select(CanvasNode).where(CanvasNode.id == nid).execution_options(populate_existing=True)
         )
@@ -406,6 +476,7 @@ async def revert_run_changeset(
     reverted_comments: list[dict[str, Any]] | None = None
     has_reverted_bible = False
     reverted_bible_val: dict[str, Any] | None = None
+    reverted_folder_bibles: dict[str, dict[str, Any] | None] = {}
     reverted_canvas_cards: list[dict[str, Any]] | None = None
     reverted_folder_cards: dict[str, list[dict[str, Any]]] = {}
 
@@ -500,8 +571,25 @@ async def revert_run_changeset(
             if nd.id in conflicted_node_ids:
                 _record_skip(nd)
                 continue
+            restored_any = False
+            before_cfg = entry.get("before_config")
+            if isinstance(before_cfg, dict):
+                nd.config = copy.deepcopy(before_cfg)
+                flag_modified(nd, "config")
+                restored_any = True
+
             out = dict(nd.output or {})
             versions = list(out.get("versions") or [])
+            before_vlen = entry.get("before_versions_len")
+            if before_vlen is not None:
+                try:
+                    vlen_int = max(0, int(before_vlen))
+                    if len(versions) > vlen_int:
+                        versions = versions[:vlen_int]
+                        out["versions"] = versions
+                except (TypeError, ValueError):
+                    pass
+
             if prev_ver is not None and int(prev_ver) > 0:
                 chosen = next(
                     (v for v in versions if _safe_int(v.get("version"), 0) == int(prev_ver)),
@@ -514,6 +602,7 @@ async def revert_run_changeset(
                             out[k] = chosen[k]
                         else:
                             out.pop(k, None)
+                    out["versions"] = versions
                     out["active_version"] = int(prev_ver)
                     out["error"] = None
                     if out.get("url") != old_url:
@@ -523,18 +612,22 @@ async def revert_run_changeset(
                     nd.version = int(prev_ver)
                     nd.status = "done"
                     flag_modified(nd, "output")
-                    upserted_nodes[nd.id] = nd
-                    reverted_count += 1
+                    restored_any = True
             elif entry.get("before_status") == "idle":
                 nd.status = "idle"
+                nd.version = 1
                 out["active_version"] = 0
+                out["versions"] = versions if before_vlen is not None else []
                 for k in VERSIONED_MEDIA_OUTPUT_KEYS:
                     out.pop(k, None)
                 out.pop("media_caption", None)
                 out.pop("media_caption_url", None)
+                out.pop("error", None)
                 nd.output = out
                 nd.summary = ""
                 flag_modified(nd, "output")
+                restored_any = True
+            if restored_any:
                 upserted_nodes[nd.id] = nd
                 reverted_count += 1
 
@@ -717,20 +810,74 @@ async def revert_run_changeset(
             reverted_comments = comments
             reverted_count += 1
 
-        elif kind == "upsert_production_bible" and canvas is not None:
-            c_settings = dict(canvas.settings or {})
+        elif kind == "upsert_production_bible":
+            expected_after_ts = str(entry.get("after_updated_at") or "").strip()
             before_bible = entry.get("before_bible")
-            if isinstance(before_bible, dict):
-                restored_bible = copy.deepcopy(before_bible)
-                c_settings["production_bible"] = restored_bible
-                reverted_bible_val = restored_bible
-            else:
-                c_settings.pop("production_bible", None)
-                reverted_bible_val = None
-            canvas.settings = c_settings
-            flag_modified(canvas, "settings")
-            has_reverted_bible = True
-            reverted_count += 1
+            if entry.get("scope") == "folder" and entry.get("folder_id"):
+                fld_id = str(entry["folder_id"])
+                fld_stmt = (
+                    select(CanvasFolder)
+                    .where(CanvasFolder.id == fld_id)
+                    .execution_options(populate_existing=True)
+                )
+                if is_pg:
+                    fld_stmt = fld_stmt.with_for_update()
+                fld = await db.scalar(fld_stmt)
+                if fld is not None:
+                    f_settings = dict(fld.settings or {})
+                    cur_f_bible = f_settings.get("production_bible")
+                    cur_f_ts = (
+                        str(cur_f_bible.get("updated_at") or "").strip()
+                        if isinstance(cur_f_bible, dict)
+                        else ""
+                    )
+                    if expected_after_ts and cur_f_ts and cur_f_ts != expected_after_ts:
+                        skipped.append(
+                            {
+                                "node_id": f"production_bible:{fld.id}",
+                                "title": "项目创作圣经 ProductionBible",
+                                "reason": "之后被手动修改过，已跳过",
+                            }
+                        )
+                        continue
+                    if isinstance(before_bible, dict):
+                        restored_f_bible = copy.deepcopy(before_bible)
+                        f_settings["production_bible"] = restored_f_bible
+                        reverted_folder_bibles[fld.id] = restored_f_bible
+                    else:
+                        f_settings.pop("production_bible", None)
+                        reverted_folder_bibles[fld.id] = None
+                    fld.settings = f_settings
+                    flag_modified(fld, "settings")
+                    reverted_count += 1
+            elif canvas is not None:
+                c_settings = dict(canvas.settings or {})
+                cur_c_bible = c_settings.get("production_bible")
+                cur_c_ts = (
+                    str(cur_c_bible.get("updated_at") or "").strip()
+                    if isinstance(cur_c_bible, dict)
+                    else ""
+                )
+                if expected_after_ts and cur_c_ts and cur_c_ts != expected_after_ts:
+                    skipped.append(
+                        {
+                            "node_id": f"production_bible:{canvas.id}",
+                            "title": "创作圣经 ProductionBible",
+                            "reason": "之后被手动修改过，已跳过",
+                        }
+                    )
+                    continue
+                if isinstance(before_bible, dict):
+                    restored_bible = copy.deepcopy(before_bible)
+                    c_settings["production_bible"] = restored_bible
+                    reverted_bible_val = restored_bible
+                else:
+                    c_settings.pop("production_bible", None)
+                    reverted_bible_val = None
+                canvas.settings = c_settings
+                flag_modified(canvas, "settings")
+                has_reverted_bible = True
+                reverted_count += 1
 
         elif kind == "save_template":
             tpl_id = str(entry.get("template_id") or "")
@@ -810,12 +957,24 @@ async def revert_run_changeset(
                 flag_modified(tm, "metadata_json")
 
     sibling_cids_by_folder: dict[str, list[str]] = {}
-    for fld_id in reverted_folder_cards:
+    for fld_id in set(reverted_folder_cards.keys()) | set(reverted_folder_bibles.keys()):
         sibling_cids_by_folder[fld_id] = list(
             (await db.scalars(select(Canvas.id).where(Canvas.folder_id == fld_id))).all()
         )
 
     await db.commit()
+
+    for ctid, cnid in cancelled_task_notifications:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                node_id=cnid,
+                data={"task_id": ctid, "status": "cancelled", "progress": 0},
+            ),
+        )
 
     if reverted_comments is not None:
         await _safe_publish(
@@ -843,6 +1002,27 @@ async def revert_run_changeset(
                 },
             ),
         )
+
+    for fld_id, f_bible in reverted_folder_bibles.items():
+        targets = list(
+            dict.fromkeys([locked_run.canvas_id, *sibling_cids_by_folder.get(fld_id, [])])
+        )
+        for target_cid in targets:
+            await _safe_publish(
+                target_cid,
+                CanvasEvent(
+                    type="canvas.settings.updated",
+                    canvas_id=target_cid,
+                    run_id=locked_run.id,
+                    thread_id=locked_run.thread_id if target_cid == locked_run.canvas_id else None,
+                    data={
+                        "scope": "folder",
+                        "folder_id": fld_id,
+                        "production_bible": f_bible,
+                        "settings": {"production_bible": f_bible},
+                    },
+                ),
+            )
 
     if reverted_canvas_cards is not None:
         await _safe_publish(

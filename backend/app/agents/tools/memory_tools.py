@@ -48,6 +48,8 @@ _SCOPE_NOUN: dict[str, str] = {
     "canvas": "画布记忆",
 }
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
 
 async def save_memory(
     ctx: RunContext[AgentDeps],
@@ -62,10 +64,27 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     norm_scope: MemoryScope = scope if scope in ("canvas", "project", "user") else "canvas"
+    call_sig = (norm_scope, str(text or ""), str(category or ""), str(replaces or ""))
+    sig_cache: dict[str, tuple[str, str, str, str]] = getattr(deps, "_save_memory_call_sigs", None)
+    if sig_cache is None:
+        sig_cache = {}
+        setattr(deps, "_save_memory_call_sigs", sig_cache)
+    if tc_id and tc_id in deps.executed_tool_calls:
+        prev_sig = sig_cache.get(tc_id)
+        if prev_sig is None or prev_sig == call_sig:
+            return deps.executed_tool_calls[tc_id]
+    breaker = _check_loop_breaker(
+        deps,
+        "save_memory",
+        {"text": text, "scope": norm_scope, "category": category, "replaces": replaces},
+    )
+    if breaker:
+        return breaker
 
     def _record_result(result_msg: str) -> str:
         if tc_id:
             deps.executed_tool_calls[tc_id] = result_msg
+            sig_cache[tc_id] = call_sig
         return result_msg
 
     user_txt_lower = (deps.latest_user_text or "").lower()
@@ -84,8 +103,14 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
         return _record_result("当前会话缺少关联用户身份，无法写入个人全局记忆（请改用 scope='canvas'）。")
 
     cleaned_check = re.sub(r"\s+", " ", (text or "").strip())
-    if len(cleaned_check) < 3:
-        return _record_result("记忆内容过短，未保存。")
+    stripped_meaningful = re.sub(
+        r"[\s，。！？、：；,.!?:;\"'“”‘’（）()\[\]【】]+", "", cleaned_check
+    )
+    min_len = 2 if _CJK_CHAR_RE.search(cleaned_check) else 3
+    if len(cleaned_check) < 2 or not stripped_meaningful:
+        return _record_result("记忆内容过短（至少需要 2 个有效字符），未保存。")
+    if len(cleaned_check) < min_len:
+        return _record_result("记忆内容过短（非中文记忆至少需要 3 个字符），未保存。")
 
     allow_reenable = bool((replaces and replaces.strip()) or has_explicit_remember)
     async with deps.op_lock:
@@ -129,6 +154,20 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
 
     eff_scope = str(res.get("effective_scope") or norm_scope)
     saved = res["memory"]
+    proj_mems = getattr(deps, "project_memories", None)
+    if isinstance(proj_mems, list):
+        if replaces and replaces.strip():
+            rep_id = replaces.strip()
+            proj_mems[:] = [
+                m
+                for m in proj_mems
+                if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
+            ]
+        saved_id = str(saved.get("id") or "")
+        if not any(
+            isinstance(m, dict) and str(m.get("id") or "") == saved_id for m in proj_mems
+        ):
+            proj_mems.append(dict(saved))
     step_prefix = _SCOPE_STEP_VERB.get(eff_scope, "记录画布记忆")
     await emit_step(
         deps,

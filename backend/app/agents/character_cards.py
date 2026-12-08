@@ -7,10 +7,10 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.models.base import generate_id
-from app.models.canvas import CanvasNode
+from app.models.canvas import Canvas, CanvasNode
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,68 @@ MAX_CARD_SOURCE_NODES = 8
 ALLOWED_PRODUCTION_BIBLE_RATIOS = frozenset(
     {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "2:3", "3:2", "4:5"}
 )
+
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_SNAKE_CASE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+_GENERIC_TWO_CHAR_CJK_WORDS = frozenset(
+    {
+        "主角",
+        "人物",
+        "角色",
+        "女孩",
+        "男孩",
+        "男生",
+        "女生",
+        "女人",
+        "男人",
+        "老人",
+        "孩子",
+        "少年",
+        "少女",
+        "背景",
+        "镜头",
+        "画面",
+        "视频",
+        "图片",
+        "音频",
+        "音乐",
+        "风格",
+        "文字",
+        "标题",
+        "场景",
+        "特写",
+        "全景",
+        "中景",
+        "近景",
+        "远景",
+        "配音",
+        "旁白",
+        "字幕",
+    }
+)
+_BIBLE_SKIP_EXTRA_KEYS = frozenset(
+    {
+        "default_ratio",
+        "aspect_ratio",
+        "ratio",
+        "visual_style",
+        "art_style",
+        "style",
+        "negative_constraints",
+        "negative_prompt",
+        "forbidden",
+        "taboos",
+        "audio_pacing",
+        "sound",
+        "music_style",
+        "updated_at",
+        "created_at",
+        "updated_by",
+        "version",
+        "id",
+    }
+)
+MAX_BIBLE_EXTRA_FIELDS = 24
 
 VOICE_PRESET_MAP: dict[str, str] = {
     "zh_female_warm": "zh_female_cancan_mars_bigtts",
@@ -209,6 +271,33 @@ async def resolve_character_card_live_urls(
         ).all()
     )
     by_id = {n.id: n for n in rows}
+    missing_nids = [sid for sid in src_nids if sid not in by_id]
+    if missing_nids:
+        cur_canvas = await db.get(Canvas, canvas_id)
+        if cur_canvas is not None:
+            scope_clauses = []
+            if cur_canvas.folder_id:
+                scope_clauses.append(Canvas.folder_id == cur_canvas.folder_id)
+            if cur_canvas.space_type != "team" and cur_canvas.user_id:
+                scope_clauses.append(
+                    (Canvas.user_id == cur_canvas.user_id) & (Canvas.space_type != "team")
+                )
+            if scope_clauses:
+                sibling_rows = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode)
+                            .join(Canvas, CanvasNode.canvas_id == Canvas.id)
+                            .where(
+                                CanvasNode.id.in_(missing_nids),
+                                or_(*scope_clauses),
+                            )
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                for nd in sibling_rows:
+                    by_id.setdefault(nd.id, nd)
     for sid in src_nids:
         nd = by_id.get(sid)
         if nd is None:
@@ -227,18 +316,69 @@ async def resolve_character_card_live_urls(
     return urls
 
 
+def _stringify_bible_value(raw_val: Any, max_len: int) -> str:
+    if raw_val is None or raw_val == "" or raw_val == [] or raw_val == {}:
+        return ""
+    if isinstance(raw_val, (list, tuple)):
+        joined = "、".join(str(x).strip() for x in raw_val if str(x or "").strip())
+        return joined.strip()[:max_len]
+    if isinstance(raw_val, dict):
+        joined = "；".join(
+            f"{sk}:{sv}" for sk, sv in raw_val.items() if sv not in (None, "", [], {})
+        )
+        return joined.strip()[:max_len]
+    return str(raw_val).strip()[:max_len]
+
+
 def sanitize_production_bible(raw: Any) -> dict[str, Any] | None:
-    """Validate & truncate canvas-level `ProductionBible` specification."""
+    """Validate & truncate canvas/project `ProductionBible`, mapping LLM synonyms and preserving extra director fields."""
     if not isinstance(raw, dict):
         return None
-    raw_ratio = str(raw.get("default_ratio") or "").strip().replace("：", ":")
+    raw_ratio_val = (
+        raw.get("default_ratio")
+        if raw.get("default_ratio") not in (None, "")
+        else (
+            raw.get("aspect_ratio")
+            if raw.get("aspect_ratio") not in (None, "")
+            else raw.get("ratio")
+        )
+    )
+    raw_ratio = str(raw_ratio_val or "").strip().replace("：", ":")
     default_ratio: str | None = (
         raw_ratio if raw_ratio in ALLOWED_PRODUCTION_BIBLE_RATIOS else None
     )
-    visual_style = str(raw.get("visual_style") or "").strip()[:600]
-    negative_constraints = str(raw.get("negative_constraints") or "").strip()[:600]
-    audio_pacing = str(raw.get("audio_pacing") or "").strip()[:400]
-    if not any((default_ratio, visual_style, negative_constraints, audio_pacing)):
+
+    visual_style = (
+        _stringify_bible_value(raw.get("visual_style"), 600)
+        or _stringify_bible_value(raw.get("art_style"), 600)
+        or _stringify_bible_value(raw.get("style"), 600)
+    )
+    negative_constraints = (
+        _stringify_bible_value(raw.get("negative_constraints"), 600)
+        or _stringify_bible_value(raw.get("negative_prompt"), 600)
+        or _stringify_bible_value(raw.get("forbidden"), 600)
+        or _stringify_bible_value(raw.get("taboos"), 600)
+    )
+    audio_pacing = (
+        _stringify_bible_value(raw.get("audio_pacing"), 400)
+        or _stringify_bible_value(raw.get("sound"), 400)
+        or _stringify_bible_value(raw.get("music_style"), 400)
+    )
+
+    extra_fields: dict[str, str] = {}
+    for raw_k, raw_v in raw.items():
+        k_norm = str(raw_k or "").strip().lower()
+        if not k_norm or k_norm in _BIBLE_SKIP_EXTRA_KEYS:
+            continue
+        if not _SNAKE_CASE_KEY_RE.match(k_norm):
+            continue
+        val_str = _stringify_bible_value(raw_v, 400)
+        if val_str:
+            extra_fields[k_norm] = val_str
+            if len(extra_fields) >= MAX_BIBLE_EXTRA_FIELDS:
+                break
+
+    if not any((default_ratio, visual_style, negative_constraints, audio_pacing)) and not extra_fields:
         return None
     updated_at = str(raw.get("updated_at") or "").strip()[:64] or datetime.now(UTC).isoformat()
     return {
@@ -246,8 +386,36 @@ def sanitize_production_bible(raw: Any) -> dict[str, Any] | None:
         "visual_style": visual_style,
         "negative_constraints": negative_constraints,
         "audio_pacing": audio_pacing,
+        **extra_fields,
         "updated_at": updated_at,
     }
+
+
+def merge_production_bible(
+    folder_bible: Any,
+    canvas_bible: Any,
+) -> dict[str, Any] | None:
+    """Merge project (`folder`) and `canvas` ProductionBibles; non-empty canvas fields override folder fields."""
+    f_pb = sanitize_production_bible(folder_bible)
+    c_pb = sanitize_production_bible(canvas_bible)
+    if f_pb is None and c_pb is None:
+        return None
+    if f_pb is None:
+        return dict(c_pb or {})
+    if c_pb is None:
+        return dict(f_pb)
+
+    merged = dict(f_pb)
+    for k, v in c_pb.items():
+        if k == "updated_at":
+            continue
+        if v not in (None, ""):
+            merged[k] = v
+
+    f_ts = str(f_pb.get("updated_at") or "")
+    c_ts = str(c_pb.get("updated_at") or "")
+    merged["updated_at"] = max(f_ts, c_ts) if (f_ts and c_ts) else (c_ts or f_ts)
+    return sanitize_production_bible(merged)
 
 
 def match_character_cards_in_prompt(
@@ -257,39 +425,75 @@ def match_character_cards_in_prompt(
     *,
     explicit_card_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Match cards by `explicit_card_ids` / `explicit_ids`, explicit delimiters, or safe `len >= 3` mention."""
+    """Match cards longest-first with a claimed span mask so `@林晚父亲` never false-triggers `@林晚`."""
     if not cards:
         return []
     combined_explicit = [*(explicit_ids or []), *(explicit_card_ids or [])]
-    explicit_set = {str(cid).strip() for cid in combined_explicit if str(cid or "").strip()}
+    explicit_order: dict[str, int] = {}
+    for raw_cid in combined_explicit:
+        cid_s = str(raw_cid or "").strip()
+        if cid_s and cid_s not in explicit_order:
+            explicit_order[cid_s] = len(explicit_order)
     text_low = (prompt or "").lower()
 
-    matched: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    for card in cards:
+    indexed_cards: list[tuple[int, dict[str, Any], str, str, str]] = []
+    for orig_idx, card in enumerate(cards):
         if not isinstance(card, dict):
             continue
         cid = str(card.get("id") or "").strip()
         clean_name = str(card.get("name") or "").strip().lstrip("@").strip()
         if not clean_name:
             continue
-        name_low = clean_name.lower()
-        esc_name = re.escape(name_low)
-        has_explicit_delim = (
-            bool(re.search(rf"@{esc_name}(?![0-9a-z_])", text_low))
-            or f"[{name_low}]" in text_low
-            or f"「{name_low}」" in text_low
-            or f"【{name_low}】" in text_low
-        )
-        has_long_name_hit = len(clean_name) > 2 and bool(
-            re.search(rf"(?<![0-9a-z_]){esc_name}(?![0-9a-z_])", text_low)
-        )
-        is_hit = bool(cid and cid in explicit_set) or has_explicit_delim or has_long_name_hit
+        indexed_cards.append((orig_idx, card, cid, clean_name, clean_name.lower()))
+
+    # Sort descending by `len(clean_name)` so longer names claim overlapping spans first!
+    indexed_cards.sort(key=lambda item: (-len(item[3]), item[0]))
+
+    claimed = [False] * len(text_low)
+    matched_entries: list[tuple[int, int, str, dict[str, Any]]] = []
+    seen_keys: set[str] = set()
+
+    for orig_idx, card, cid, clean_name, name_low in indexed_cards:
+        is_explicit = bool(cid and cid in explicit_order)
+        text_hit = False
+
+        if text_low:
+            esc_name = re.escape(name_low)
+            delim_patterns = (
+                rf"@{esc_name}(?![0-9a-z_])",
+                rf"\[{esc_name}\]",
+                rf"「{esc_name}」",
+                rf"【{esc_name}】",
+            )
+            for pat in delim_patterns:
+                for m in re.finditer(pat, text_low):
+                    s, e = m.start(), m.end()
+                    if not any(claimed[s:e]):
+                        for k in range(s, e):
+                            claimed[k] = True
+                        text_hit = True
+
+            allow_bare = len(clean_name) > 2 or (
+                len(clean_name) == 2
+                and bool(_CJK_CHAR_RE.search(clean_name))
+                and clean_name not in _GENERIC_TWO_CHAR_CJK_WORDS
+            )
+            if allow_bare:
+                for m in re.finditer(rf"(?<![0-9a-z_]){esc_name}(?![0-9a-z_])", text_low):
+                    s, e = m.start(), m.end()
+                    if not any(claimed[s:e]):
+                        for k in range(s, e):
+                            claimed[k] = True
+                        text_hit = True
+
         dedup_key = cid or name_low
-        if is_hit and dedup_key not in seen_keys:
+        if (is_explicit or text_hit) and dedup_key not in seen_keys:
             seen_keys.add(dedup_key)
-            matched.append(card)
-    return matched
+            explicit_rank = explicit_order.get(cid, len(explicit_order))
+            matched_entries.append((explicit_rank, orig_idx, dedup_key, card))
+
+    matched_entries.sort(key=lambda item: (item[0], item[1]))
+    return [item[3] for item in matched_entries]
 
 
 def render_character_cards_blackboard(character_cards: list[dict[str, Any]] | None) -> str:

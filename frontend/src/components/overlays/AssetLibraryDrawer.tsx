@@ -19,6 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  batchDeleteAssetsApi,
+  batchDeleteTemplatesApi,
   createAssetFolderApi,
   deleteAssetApi,
   deleteAssetFolderApi,
@@ -59,6 +61,17 @@ import type {
 } from '@/types/canvas';
 
 type TemplateScopeFilter = 'all' | 'mine' | 'team';
+
+type PendingLibraryAction =
+  | {
+      kind: 'template' | 'asset' | 'history_item' | 'asset_folder' | 'move_asset_team';
+      id: string;
+      name: string;
+    }
+  | {
+      kind: 'batch_assets' | 'batch_history' | 'batch_templates';
+      ids: string[];
+    };
 
 const MODALITY_SHORT: Record<NodeModality, string> = {
   image: '图',
@@ -123,6 +136,7 @@ export function AssetLibraryDrawer({
   const applyWorkflowTemplate = useCanvasStore((s) => s.applyWorkflowTemplate);
 
   const isAuthenticated = useAuthStore((s) => Boolean(s.token && s.user));
+  const currentUserId = useAuthStore((s) => s.user?.id ?? null);
   const activeTeamId = useTeamStore((s) => s.activeTeamId);
   const teams = useTeamStore((s) => s.teams);
   const loadTeams = useTeamStore((s) => s.loadTeams);
@@ -137,25 +151,22 @@ export function AssetLibraryDrawer({
   const [newFolderName, setNewFolderName] = useState('');
   const [addingFolder, setAddingFolder] = useState(false);
 
-  // Assets & History state
+  // Assets, History & Templates state
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [historyProjectScope, setHistoryProjectScope] = useState<'current' | 'all'>('all');
-  const [multiSelectMode, setMultiSelectMode] = useState(false);
-  const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
-
-  // Templates state
   const [templates, setTemplates] = useState<WorkflowTemplateItem[]>([]);
   const [templateScope, setTemplateScope] = useState<TemplateScopeFilter>('all');
 
+  // Unified Multi-Select & Batch Action state across all 3 tabs
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
+  const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>([]);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+
   const [loading, setLoading] = useState(false);
-  const [pendingLibraryAction, setPendingLibraryAction] = useState<
-    | {
-        kind: 'template' | 'asset' | 'asset_folder' | 'move_asset_team';
-        id: string;
-        name: string;
-      }
-    | null
-  >(null);
+  const [pendingLibraryAction, setPendingLibraryAction] = useState<PendingLibraryAction | null>(
+    null,
+  );
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const newFolderWrapRef = useRef<HTMLDivElement | null>(null);
   const creatingFolderRef = useRef(false);
@@ -171,6 +182,12 @@ export function AssetLibraryDrawer({
         setNewFolderName('');
         return true;
       }
+      if (multiSelectMode) {
+        setMultiSelectMode(false);
+        setSelectedAssetIds([]);
+        setSelectedTemplateIds([]);
+        return true;
+      }
       setAssetDrawerOpen(false);
       return true;
     },
@@ -182,6 +199,9 @@ export function AssetLibraryDrawer({
       setAddingFolder(false);
       setNewFolderName('');
       setPendingLibraryAction(null);
+      setMultiSelectMode(false);
+      setSelectedAssetIds([]);
+      setSelectedTemplateIds([]);
       return;
     }
     const onDown = (e: PointerEvent) => {
@@ -267,6 +287,8 @@ export function AssetLibraryDrawer({
 
   useEffect(() => {
     if (!assetDrawerOpen) return;
+    setSelectedAssetIds([]);
+    setSelectedTemplateIds([]);
     void reloadCurrentTab();
   }, [
     assetDrawerOpen,
@@ -292,6 +314,58 @@ export function AssetLibraryDrawer({
       );
     });
   }, [searchKw, templates]);
+
+  const isTemplateDeletable = (tpl: WorkflowTemplateItem): boolean =>
+    tpl.space_type !== 'public' &&
+    Boolean(tpl.user_id && currentUserId && tpl.user_id === currentUserId);
+
+  const selectableAssetIds = useMemo(
+    () =>
+      activeTab === 'assets'
+        ? assets.filter((a) => a.can_delete !== false).map((a) => a.id)
+        : assets.map((a) => a.id),
+    [activeTab, assets],
+  );
+
+  const selectableTemplateIds = useMemo(
+    () => filteredTemplates.filter(isTemplateDeletable).map((t) => t.id),
+    [filteredTemplates, currentUserId],
+  );
+
+  const deletableSelectedAssetIds = useMemo(() => {
+    const deletableSet = new Set(assets.filter((a) => a.can_delete !== false).map((a) => a.id));
+    return selectedAssetIds.filter((id) => deletableSet.has(id));
+  }, [assets, selectedAssetIds]);
+
+  const activeSelectableIds =
+    activeTab === 'templates' ? selectableTemplateIds : selectableAssetIds;
+  const activeSelectedIds =
+    activeTab === 'templates' ? selectedTemplateIds : selectedAssetIds;
+  const allCurrentSelected =
+    activeSelectableIds.length > 0 &&
+    activeSelectableIds.every((id) => activeSelectedIds.includes(id));
+
+  const toggleMultiSelectMode = () => {
+    setMultiSelectMode((v) => !v);
+    setSelectedAssetIds([]);
+    setSelectedTemplateIds([]);
+  };
+
+  const handleToggleSelectAll = () => {
+    if (activeTab === 'templates') {
+      if (allCurrentSelected) {
+        setSelectedTemplateIds([]);
+      } else {
+        setSelectedTemplateIds(selectableTemplateIds);
+      }
+    } else {
+      if (allCurrentSelected) {
+        setSelectedAssetIds([]);
+      } else {
+        setSelectedAssetIds(selectableAssetIds);
+      }
+    }
+  };
 
   const drawerPresence = usePresence(assetDrawerOpen, 200);
 
@@ -365,7 +439,7 @@ export function AssetLibraryDrawer({
     setNodeRuntime(nid, { status: 'done', progress: 100 });
   };
 
-  const handleBatchApplyHistory = () => {
+  const handleBatchApplyToCanvas = () => {
     if (!canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式，申请编辑权限后可添加素材到画布', 'warning');
       return;
@@ -382,16 +456,20 @@ export function AssetLibraryDrawer({
     setSelectedAssetIds([]);
     setComposerBanner({
       kind: 'delivered',
-      agentText: `已将 ${picked.length} 项历史内容放回当前画布`,
+      agentText:
+        activeTab === 'history'
+          ? `已将 ${picked.length} 项历史内容放回当前画布`
+          : `已将 ${picked.length} 项素材添加到当前画布`,
     });
   };
 
-  const handleBatchDownloadHistory = async () => {
+  const handleBatchDownloadAssets = async () => {
     if (selectedAssetIds.length === 0) return;
     try {
       await downloadBatchZipApi({
         asset_ids: selectedAssetIds,
-        zipFilename: 'lumen_history_batch.zip',
+        zipFilename:
+          activeTab === 'history' ? 'lumen_history_batch.zip' : 'lumen_assets_batch.zip',
       });
     } catch (err) {
       setComposerBanner({
@@ -420,6 +498,50 @@ export function AssetLibraryDrawer({
   };
 
   const leftPx = (sidebarCollapsed ? 0 : sidebarWidth) + (canEditActiveCanvas ? 64 : 12);
+
+  const confirmDialogTitle = (() => {
+    if (!pendingLibraryAction) return '确认删除';
+    switch (pendingLibraryAction.kind) {
+      case 'move_asset_team':
+        return '转移至团队素材库';
+      case 'template':
+        return '删除模板';
+      case 'batch_templates':
+        return '批量删除模板';
+      case 'asset_folder':
+        return '删除目录';
+      case 'history_item':
+        return '删除生成历史';
+      case 'batch_history':
+        return '批量删除生成历史';
+      case 'batch_assets':
+        return '批量删除素材';
+      default:
+        return '删除素材';
+    }
+  })();
+
+  const confirmDialogDesc = (() => {
+    if (!pendingLibraryAction) return '';
+    switch (pendingLibraryAction.kind) {
+      case 'move_asset_team':
+        return `确定要将素材「${pendingLibraryAction.name}」转移至团队素材库吗？转移后将对团队成员共享可见。`;
+      case 'template':
+        return `确定要删除自定义模板「${pendingLibraryAction.name}」吗？删除后将无法恢复。`;
+      case 'batch_templates':
+        return `确定要批量删除已选中的 ${pendingLibraryAction.ids.length} 个工作流模板吗？删除后将无法恢复。`;
+      case 'asset_folder':
+        return `确定要删除目录「${pendingLibraryAction.name}」吗？目录内的素材不会被删除，仍可在「全部目录」中查看。`;
+      case 'history_item':
+        return `确定要从生成历史中删除「${pendingLibraryAction.name}」吗？画布中已存在的节点不会受影响。`;
+      case 'batch_history':
+        return `确定要批量删除已选中的 ${pendingLibraryAction.ids.length} 条生成历史记录吗？画布中已存在的节点与已收藏到素材库的素材不会受影响。`;
+      case 'batch_assets':
+        return `确定要从素材库中批量删除已选中的 ${pendingLibraryAction.ids.length} 项素材吗？删除后将无法恢复。`;
+      case 'asset':
+        return `确定要从素材库中删除「${pendingLibraryAction.name}」吗？删除后将无法恢复。`;
+    }
+  })();
 
   return createPortal(
     <div
@@ -458,6 +580,7 @@ export function AssetLibraryDrawer({
           onChange={(next) => {
             setMultiSelectMode(false);
             setSelectedAssetIds([]);
+            setSelectedTemplateIds([]);
             setAddingFolder(false);
             setNewFolderName('');
             openLibraryDrawer(true, next);
@@ -499,6 +622,7 @@ export function AssetLibraryDrawer({
               setActiveFolder(null);
               setAddingFolder(false);
               setNewFolderName('');
+              setSelectedAssetIds([]);
             }}
             options={[
               { value: 'personal', label: '个人空间' },
@@ -540,22 +664,33 @@ export function AssetLibraryDrawer({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: 'all', label: '全部' },
-                { id: 'mine', label: '我的' },
-                { id: 'team', label: '团队' },
-              ] as { id: TemplateScopeFilter; label: string }[]
-            ).map((sc) => (
-              <Chip
-                key={sc.id}
-                active={templateScope === sc.id}
-                onClick={() => setTemplateScope(sc.id)}
-              >
-                {sc.label}
-              </Chip>
-            ))}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: '全部' },
+                  { id: 'mine', label: '我的' },
+                  { id: 'team', label: '团队' },
+                ] as { id: TemplateScopeFilter; label: string }[]
+              ).map((sc) => (
+                <Chip
+                  key={sc.id}
+                  active={templateScope === sc.id}
+                  onClick={() => setTemplateScope(sc.id)}
+                >
+                  {sc.label}
+                </Chip>
+              ))}
+            </div>
+
+            <Button
+              variant={multiSelectMode ? 'secondary' : 'ghost'}
+              size="sm"
+              icon={<CheckSquare className="h-3 w-3" />}
+              onClick={toggleMultiSelectMode}
+            >
+              {multiSelectMode ? '取消多选' : '选择多项'}
+            </Button>
           </div>
         </div>
       )}
@@ -612,10 +747,7 @@ export function AssetLibraryDrawer({
                 variant={multiSelectMode ? 'secondary' : 'ghost'}
                 size="sm"
                 icon={<CheckSquare className="h-3 w-3" />}
-                onClick={() => {
-                  setMultiSelectMode((v) => !v);
-                  setSelectedAssetIds([]);
-                }}
+                onClick={toggleMultiSelectMode}
               >
                 {multiSelectMode ? '取消多选' : '选择多项'}
               </Button>
@@ -623,128 +755,139 @@ export function AssetLibraryDrawer({
           )}
 
           {activeTab === 'assets' && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Chip active={activeFolder === null} onClick={() => setActiveFolder(null)}>
-                全部目录
-              </Chip>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                <Chip active={activeFolder === null} onClick={() => setActiveFolder(null)}>
+                  全部目录
+                </Chip>
 
-              {folders.map((fld) => {
-                const isSelected = activeFolder === fld;
-                return (
-                  <div
-                    key={fld}
-                    className={`group/fld inline-flex h-[26px] items-center gap-1 rounded-[6px] border pr-1 pl-2 text-[12px] font-medium transition-colors ${
-                      isSelected
-                        ? 'border-accent/40 bg-accent-soft text-accent'
-                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setActiveFolder(fld)}
-                      className="inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Folder className="h-3 w-3 shrink-0" />
-                      <span className="max-w-[104px] truncate">{fld}</span>
-                    </button>
-                    <button
-                      type="button"
-                      title={`删除目录「${fld}」`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPendingLibraryAction({
-                          kind: 'asset_folder',
-                          id: fld,
-                          name: fld,
-                        });
-                      }}
-                      className={`flex h-4 w-4 items-center justify-center rounded-[4px] transition-colors cursor-pointer ${
+                {folders.map((fld) => {
+                  const isSelected = activeFolder === fld;
+                  return (
+                    <div
+                      key={fld}
+                      className={`group/fld inline-flex h-[26px] items-center gap-1 rounded-[6px] border pr-1 pl-2 text-[12px] font-medium transition-colors ${
                         isSelected
-                          ? 'text-accent/80 hover:bg-accent/15 hover:text-accent'
-                          : 'text-fg-faint opacity-70 group-hover/fld:opacity-100 hover:bg-danger/12 hover:text-danger'
+                          ? 'border-accent/40 bg-accent-soft text-accent'
+                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
                       }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setActiveFolder(fld)}
+                        className="inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Folder className="h-3 w-3 shrink-0" />
+                        <span className="max-w-[104px] truncate">{fld}</span>
+                      </button>
+                      <button
+                        type="button"
+                        title={`删除目录「${fld}」`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPendingLibraryAction({
+                            kind: 'asset_folder',
+                            id: fld,
+                            name: fld,
+                          });
+                        }}
+                        className={`flex h-4 w-4 items-center justify-center rounded-[4px] transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'text-accent/80 hover:bg-accent/15 hover:text-accent'
+                            : 'text-fg-faint opacity-70 group-hover/fld:opacity-100 hover:bg-danger/12 hover:text-danger'
+                        }`}
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {addingFolder ? (
+                  <div
+                    ref={newFolderWrapRef}
+                    className="inline-flex h-[26px] items-center gap-1 rounded-[6px] border border-accent bg-panel pr-1 pl-2"
+                  >
+                    <input
+                      type="text"
+                      autoFocus
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value)}
+                      onBlur={() => {
+                        if (cancellingFolderRef.current) {
+                          cancellingFolderRef.current = false;
+                          return;
+                        }
+                        if (creatingFolderRef.current) return;
+                        setAddingFolder(false);
+                        setNewFolderName('');
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void submitNewFolder();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cancellingFolderRef.current = true;
+                          setAddingFolder(false);
+                          setNewFolderName('');
+                        }
+                      }}
+                      placeholder="目录名..."
+                      className="w-20 bg-transparent text-[11px] text-fg placeholder:text-fg-faint outline-none"
+                    />
+                    {newFolderName.trim() && (
+                      <button
+                        type="button"
+                        title="确认创建"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          void submitNewFolder();
+                        }}
+                        className="flex h-4 w-4 items-center justify-center rounded-[4px] text-accent hover:bg-accent-soft cursor-pointer"
+                      >
+                        <Check className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      title="取消"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        cancellingFolderRef.current = true;
+                        setNewFolderName('');
+                        setAddingFolder(false);
+                      }}
+                      className="flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                     >
                       <X className="h-2.5 w-2.5" />
                     </button>
                   </div>
-                );
-              })}
-
-              {addingFolder ? (
-                <div
-                  ref={newFolderWrapRef}
-                  className="inline-flex h-[26px] items-center gap-1 rounded-[6px] border border-accent bg-panel pr-1 pl-2"
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.target.value)}
-                    onBlur={() => {
-                      if (cancellingFolderRef.current) {
-                        cancellingFolderRef.current = false;
-                        return;
-                      }
-                      if (creatingFolderRef.current) return;
-                      setAddingFolder(false);
-                      setNewFolderName('');
+                ) : (
+                  <Chip
+                    onClick={() => {
+                      cancellingFolderRef.current = false;
+                      setAddingFolder(true);
                     }}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        void submitNewFolder();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        cancellingFolderRef.current = true;
-                        setAddingFolder(false);
-                        setNewFolderName('');
-                      }
-                    }}
-                    placeholder="目录名..."
-                    className="w-20 bg-transparent text-[11px] text-fg placeholder:text-fg-faint outline-none"
-                  />
-                  {newFolderName.trim() && (
-                    <button
-                      type="button"
-                      title="确认创建"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        void submitNewFolder();
-                      }}
-                      className="flex h-4 w-4 items-center justify-center rounded-[4px] text-accent hover:bg-accent-soft cursor-pointer"
-                    >
-                      <Check className="h-2.5 w-2.5" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    title="取消"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      cancellingFolderRef.current = true;
-                      setNewFolderName('');
-                      setAddingFolder(false);
-                    }}
-                    className="flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                    className="px-2"
                   >
-                    <X className="h-2.5 w-2.5" />
-                  </button>
-                </div>
-              ) : (
-                <Chip
-                  onClick={() => {
-                    cancellingFolderRef.current = false;
-                    setAddingFolder(true);
-                  }}
-                  className="px-2"
-                >
-                  <FolderPlus className="h-3 w-3" />
-                  <span>新目录</span>
-                </Chip>
-              )}
+                    <FolderPlus className="h-3 w-3" />
+                    <span>新目录</span>
+                  </Chip>
+                )}
+              </div>
+
+              <Button
+                variant={multiSelectMode ? 'secondary' : 'ghost'}
+                size="sm"
+                icon={<CheckSquare className="h-3 w-3" />}
+                onClick={toggleMultiSelectMode}
+              >
+                {multiSelectMode ? '取消多选' : '选择多项'}
+              </Button>
             </div>
           )}
 
@@ -808,10 +951,8 @@ export function AssetLibraryDrawer({
           ) : (
             <div className="space-y-2">
               {filteredTemplates.map((tpl) => {
-                const currentUserId = useAuthStore.getState().user?.id;
-                const canDeleteTpl =
-                  tpl.space_type !== 'public' &&
-                  (!tpl.user_id || !currentUserId || tpl.user_id === currentUserId);
+                const canDeleteTpl = isTemplateDeletable(tpl);
+                const checked = selectedTemplateIds.includes(tpl.id);
                 const nodeCount = tpl.graph_data?.nodes?.length ?? 0;
                 const edgeCount = tpl.graph_data?.edges?.length ?? 0;
                 const modalitySummary = summarizeTemplateModalities(tpl.graph_data?.nodes);
@@ -823,82 +964,122 @@ export function AssetLibraryDrawer({
                 return (
                   <div
                     key={tpl.id}
-                    className="rounded-[10px] border border-line bg-panel p-3 transition-colors hover:border-line-strong"
+                    onClick={() => {
+                      if (!multiSelectMode) return;
+                      if (!canDeleteTpl) {
+                        showToast('内置公共模板或他人创建的团队模板无法删除', 'warning');
+                        return;
+                      }
+                      setSelectedTemplateIds((prev) =>
+                        prev.includes(tpl.id)
+                          ? prev.filter((x) => x !== tpl.id)
+                          : [...prev, tpl.id],
+                      );
+                    }}
+                    className={`rounded-[10px] border bg-panel p-3 transition-colors ${
+                      multiSelectMode
+                        ? canDeleteTpl
+                          ? checked
+                            ? 'border-accent ring-2 ring-accent-ring cursor-pointer'
+                            : 'border-line hover:border-line-strong cursor-pointer'
+                          : 'border-line opacity-60 cursor-not-allowed'
+                        : 'border-line hover:border-line-strong'
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
-                          {groupColorDot && (
-                            <span
-                              style={{ backgroundColor: groupColorDot }}
-                              className="inline-block h-2 w-2 shrink-0 rounded-full"
-                            />
-                          )}
-                          <span className="truncate">{tpl.name}</span>
-                        </div>
-
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                          {tpl.space_type === 'team' ? (
-                            <Badge tone="info">
-                              <Users className="h-2.5 w-2.5" />
-                              <span>团队共享</span>
-                            </Badge>
-                          ) : (
-                            <Badge tone="neutral">我的模板</Badge>
-                          )}
-
-                          <Badge tone="neutral">
-                            {nodeCount} 节点{edgeCount > 0 ? ` · ${edgeCount} 连线` : ''}
-                          </Badge>
-
-                          {modalitySummary && <Badge tone="neutral">{modalitySummary}</Badge>}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1">
-                        {canDeleteTpl && (
-                          <IconButton
-                            size="xs"
-                            tone="danger"
-                            title="删除自定义模板"
-                            onClick={() =>
-                              setPendingLibraryAction({
-                                kind: 'template',
-                                id: tpl.id,
-                                name: tpl.name,
-                              })
-                            }
+                      <div className="flex min-w-0 flex-1 items-start gap-2">
+                        {multiSelectMode && (
+                          <span
+                            className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                              checked
+                                ? 'border-accent bg-accent text-white'
+                                : canDeleteTpl
+                                  ? 'border-line-strong bg-control'
+                                  : 'border-line bg-control/50'
+                            }`}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </IconButton>
+                            {checked && <Check className="h-3 w-3" strokeWidth={2.5} />}
+                          </span>
                         )}
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          disabled={!canEditActiveCanvas}
-                          title={
-                            !canEditActiveCanvas
-                              ? '当前画布为只读浏览模式，申请编辑权限后可应用模板'
-                              : '应用此工作流模板到当前画布'
-                          }
-                          onClick={() => {
-                            if (!canEditActiveCanvas) {
-                              showToast(
-                                '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布',
-                                'warning',
-                              );
-                              return;
-                            }
-                            applyWorkflowTemplate(tpl, getViewportCenter());
-                            setComposerBanner({
-                              kind: 'delivered',
-                              agentText: `已将模板「${tpl.name}」作为节点组添加到画布`,
-                            });
-                          }}
-                        >
-                          应用
-                        </Button>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
+                            {groupColorDot && (
+                              <span
+                                style={{ backgroundColor: groupColorDot }}
+                                className="inline-block h-2 w-2 shrink-0 rounded-full"
+                              />
+                            )}
+                            <span className="truncate">{tpl.name}</span>
+                          </div>
+
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                            {tpl.space_type === 'team' ? (
+                              <Badge tone="info">
+                                <Users className="h-2.5 w-2.5" />
+                                <span>团队共享</span>
+                              </Badge>
+                            ) : tpl.space_type === 'public' ? (
+                              <Badge tone="neutral">官方模板</Badge>
+                            ) : (
+                              <Badge tone="neutral">我的模板</Badge>
+                            )}
+
+                            <Badge tone="neutral">
+                              {nodeCount} 节点{edgeCount > 0 ? ` · ${edgeCount} 连线` : ''}
+                            </Badge>
+
+                            {modalitySummary && <Badge tone="neutral">{modalitySummary}</Badge>}
+                          </div>
+                        </div>
                       </div>
+
+                      {!multiSelectMode && (
+                        <div className="flex shrink-0 items-center gap-1">
+                          {canDeleteTpl && (
+                            <IconButton
+                              size="xs"
+                              tone="danger"
+                              title="删除自定义模板"
+                              onClick={() =>
+                                setPendingLibraryAction({
+                                  kind: 'template',
+                                  id: tpl.id,
+                                  name: tpl.name,
+                                })
+                              }
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </IconButton>
+                          )}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={!canEditActiveCanvas}
+                            title={
+                              !canEditActiveCanvas
+                                ? '当前画布为只读浏览模式，申请编辑权限后可应用模板'
+                                : '应用此工作流模板到当前画布'
+                            }
+                            onClick={() => {
+                              if (!canEditActiveCanvas) {
+                                showToast(
+                                  '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布',
+                                  'warning',
+                                );
+                                return;
+                              }
+                              applyWorkflowTemplate(tpl, getViewportCenter());
+                              setComposerBanner({
+                                kind: 'delivered',
+                                agentText: `已将模板「${tpl.name}」作为节点组添加到画布`,
+                              });
+                            }}
+                          >
+                            应用
+                          </Button>
+                        </div>
+                      )}
                     </div>
                     {tpl.description && (
                       <p className="mt-2 text-[12px] leading-relaxed text-fg-muted">
@@ -931,17 +1112,25 @@ export function AssetLibraryDrawer({
           <div className="grid grid-cols-2 gap-2.5">
             {assets.map((ast) => {
               const checked = selectedAssetIds.includes(ast.id);
+              const canSelectThis =
+                activeTab === 'history' || ast.can_delete !== false;
               const modDot = MODALITY_DOT_VAR[ast.media_type] || 'var(--lm-mod-image)';
               return (
                 <div
                   key={ast.id}
                   title={
-                    !multiSelectMode && !canEditActiveCanvas
-                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
-                      : undefined
+                    multiSelectMode && !canSelectThis
+                      ? '仅素材创建者可删除该团队共享素材'
+                      : !multiSelectMode && !canEditActiveCanvas
+                        ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                        : undefined
                   }
                   onClick={() => {
                     if (multiSelectMode) {
+                      if (!canSelectThis) {
+                        showToast('仅素材创建者可删除该团队共享素材', 'warning');
+                        return;
+                      }
                       setSelectedAssetIds((prev) =>
                         prev.includes(ast.id)
                           ? prev.filter((x) => x !== ast.id)
@@ -951,10 +1140,12 @@ export function AssetLibraryDrawer({
                       insertAssetOntoCanvas(ast);
                     }
                   }}
-                  className={`group relative flex flex-col overflow-hidden rounded-[10px] border bg-panel text-left transition-colors cursor-pointer ${
-                    checked
-                      ? 'border-accent ring-2 ring-accent-ring'
-                      : 'border-line hover:border-line-strong'
+                  className={`group relative flex flex-col overflow-hidden rounded-[10px] border bg-panel text-left transition-colors ${
+                    multiSelectMode && !canSelectThis
+                      ? 'border-line opacity-60 cursor-not-allowed'
+                      : checked
+                        ? 'border-accent ring-2 ring-accent-ring cursor-pointer'
+                        : 'border-line hover:border-line-strong cursor-pointer'
                   }`}
                 >
                   {ast.media_type === 'image' || ast.media_type === 'video' ? (
@@ -976,6 +1167,18 @@ export function AssetLibraryDrawer({
                     </div>
                   )}
 
+                  {multiSelectMode && canSelectThis && (
+                    <span
+                      className={`pointer-events-none absolute top-2 left-2 inline-flex h-5 w-5 items-center justify-center rounded-full border shadow-lm-sm transition-colors ${
+                        checked
+                          ? 'border-accent bg-accent text-white'
+                          : 'border-white/75 bg-black/38 text-transparent backdrop-blur-xs'
+                      }`}
+                    >
+                      <Check className="h-3 w-3" strokeWidth={2.6} />
+                    </span>
+                  )}
+
                   <div className="flex items-center gap-1.5 px-2.5 py-2">
                     <span
                       style={{ backgroundColor: modDot }}
@@ -984,9 +1187,6 @@ export function AssetLibraryDrawer({
                     <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">
                       {ast.title}
                     </span>
-                    {multiSelectMode && checked && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-accent" />
-                    )}
                   </div>
 
                   {activeTab === 'assets' && !multiSelectMode && (
@@ -1025,14 +1225,38 @@ export function AssetLibraryDrawer({
                           <Users className="h-3 w-3" />
                         </button>
                       )}
+                      {ast.can_delete !== false && (
+                        <button
+                          type="button"
+                          title="删除素材"
+                          onClick={() =>
+                            setPendingLibraryAction({
+                              kind: 'asset',
+                              id: ast.id,
+                              name: ast.title || '未命名素材',
+                            })
+                          }
+                          className="rounded-[6px] p-1 text-danger hover:bg-danger/12 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {activeTab === 'history' && !multiSelectMode && ast.can_delete !== false && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute top-1.5 right-1.5 hidden items-center gap-0.5 rounded-[8px] border border-line-strong bg-elevated/92 p-0.5 text-fg shadow-lm-sm backdrop-blur-sm group-hover:flex"
+                    >
                       <button
                         type="button"
-                        title="删除素材"
+                        title="删除历史记录"
                         onClick={() =>
                           setPendingLibraryAction({
-                            kind: 'asset',
+                            kind: 'history_item',
                             id: ast.id,
-                            name: ast.title || '未命名素材',
+                            name: ast.title || '未命名记录',
                           })
                         }
                         className="rounded-[6px] p-1 text-danger hover:bg-danger/12 cursor-pointer"
@@ -1048,34 +1272,112 @@ export function AssetLibraryDrawer({
         )}
       </div>
 
-      {/* Multi-Select Batch Footer for History */}
-      {multiSelectMode && selectedAssetIds.length > 0 && (
+      {/* Unified Multi-Select Batch Action Footer across Assets / Templates / History */}
+      {multiSelectMode && (
         <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-2.5">
-          <span className="text-[12px] text-fg-muted tabular-nums">
-            已选 {selectedAssetIds.length} 项
-          </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <Button
-              variant="secondary"
+              variant="ghost"
               size="sm"
-              icon={<Download className="h-3 w-3" />}
-              onClick={() => void handleBatchDownloadHistory()}
+              disabled={activeSelectableIds.length === 0}
+              onClick={handleToggleSelectAll}
+              className="px-2"
             >
-              下载
+              {allCurrentSelected ? '取消全选' : '全选'}
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!canEditActiveCanvas}
-              title={
-                !canEditActiveCanvas
-                  ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
-                  : undefined
-              }
-              onClick={handleBatchApplyHistory}
-            >
-              应用到画布
-            </Button>
+            <span className="truncate text-[12px] text-fg-muted tabular-nums">
+              已选 {activeSelectedIds.length}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {activeTab === 'templates' ? (
+              <Button
+                variant="danger"
+                size="sm"
+                loading={batchDeleting}
+                disabled={selectedTemplateIds.length === 0}
+                icon={<Trash2 className="h-3 w-3" />}
+                onClick={() =>
+                  setPendingLibraryAction({
+                    kind: 'batch_templates',
+                    ids: [...selectedTemplateIds],
+                  })
+                }
+              >
+                批量删除
+              </Button>
+            ) : activeTab === 'assets' ? (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={selectedAssetIds.length === 0}
+                  icon={<Download className="h-3 w-3" />}
+                  onClick={() => void handleBatchDownloadAssets()}
+                >
+                  下载
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  loading={batchDeleting}
+                  disabled={deletableSelectedAssetIds.length === 0}
+                  icon={<Trash2 className="h-3 w-3" />}
+                  onClick={() =>
+                    setPendingLibraryAction({
+                      kind: 'batch_assets',
+                      ids: [...deletableSelectedAssetIds],
+                    })
+                  }
+                >
+                  批量删除
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={selectedAssetIds.length === 0}
+                  icon={<Download className="h-3 w-3" />}
+                  onClick={() => void handleBatchDownloadAssets()}
+                  className="px-2.5"
+                >
+                  下载
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!canEditActiveCanvas || selectedAssetIds.length === 0}
+                  title={
+                    !canEditActiveCanvas
+                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                      : undefined
+                  }
+                  onClick={handleBatchApplyToCanvas}
+                  className="px-2.5"
+                >
+                  上画布
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  loading={batchDeleting}
+                  disabled={deletableSelectedAssetIds.length === 0}
+                  icon={<Trash2 className="h-3 w-3" />}
+                  onClick={() =>
+                    setPendingLibraryAction({
+                      kind: 'batch_history',
+                      ids: [...deletableSelectedAssetIds],
+                    })
+                  }
+                  className="px-2.5"
+                >
+                  删除
+                </Button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1086,24 +1388,8 @@ export function AssetLibraryDrawer({
         confirmLabel={
           pendingLibraryAction?.kind === 'move_asset_team' ? '确认转移' : '确认删除'
         }
-        title={
-          pendingLibraryAction?.kind === 'move_asset_team'
-            ? '转移至团队素材库'
-            : pendingLibraryAction?.kind === 'template'
-              ? '删除模板'
-              : pendingLibraryAction?.kind === 'asset_folder'
-                ? '删除目录'
-                : '删除素材'
-        }
-        description={
-          pendingLibraryAction?.kind === 'move_asset_team'
-            ? `确定要将素材「${pendingLibraryAction.name}」转移至团队素材库吗？转移后将对团队成员共享可见。`
-            : pendingLibraryAction?.kind === 'template'
-              ? `确定要删除自定义模板「${pendingLibraryAction.name}」吗？删除后将无法恢复。`
-              : pendingLibraryAction?.kind === 'asset_folder'
-                ? `确定要删除目录「${pendingLibraryAction.name}」吗？目录内的素材不会被删除，仍可在「全部目录」中查看。`
-                : `确定要从素材库中删除「${pendingLibraryAction?.name ?? ''}」吗？删除后将无法恢复。`
-        }
+        title={confirmDialogTitle}
+        description={confirmDialogDesc}
         onCancel={() => setPendingLibraryAction(null)}
         onConfirm={() => {
           const target = pendingLibraryAction;
@@ -1137,6 +1423,21 @@ export function AssetLibraryDrawer({
                   .getState()
                   .showToast(err instanceof Error ? err.message : '删除模板失败', 'warning');
               });
+          } else if (target.kind === 'batch_templates') {
+            setBatchDeleting(true);
+            void batchDeleteTemplatesApi(target.ids)
+              .then(async (res) => {
+                setSelectedTemplateIds([]);
+                setMultiSelectMode(false);
+                showToast(`已删除 ${res.deleted_count} 个模板`, 'success');
+                await reloadCurrentTab();
+              })
+              .catch((err) => {
+                showToast(err instanceof Error ? err.message : '批量删除模板失败', 'warning');
+              })
+              .finally(() => {
+                setBatchDeleting(false);
+              });
           } else if (target.kind === 'asset_folder') {
             void deleteAssetFolderApi(target.id, spaceScope)
               .then((res) => {
@@ -1152,8 +1453,37 @@ export function AssetLibraryDrawer({
                   .getState()
                   .showToast(err instanceof Error ? err.message : '删除目录失败', 'warning');
               });
-          } else {
-            void deleteAssetApi(target.id)
+          } else if (target.kind === 'history_item') {
+            void deleteAssetApi(target.id, 'history')
+              .then(() => reloadCurrentTab())
+              .catch((err) => {
+                useRuntimeStore
+                  .getState()
+                  .showToast(err instanceof Error ? err.message : '删除历史记录失败', 'warning');
+              });
+          } else if (target.kind === 'batch_assets' || target.kind === 'batch_history') {
+            const scope = target.kind === 'batch_history' ? 'history' : 'library';
+            setBatchDeleting(true);
+            void batchDeleteAssetsApi(target.ids, scope)
+              .then(async (res) => {
+                setSelectedAssetIds([]);
+                setMultiSelectMode(false);
+                showToast(
+                  scope === 'history'
+                    ? `已删除 ${res.deleted_count} 条生成历史`
+                    : `已删除 ${res.deleted_count} 项素材`,
+                  'success',
+                );
+                await reloadCurrentTab();
+              })
+              .catch((err) => {
+                showToast(err instanceof Error ? err.message : '批量删除失败', 'warning');
+              })
+              .finally(() => {
+                setBatchDeleting(false);
+              });
+          } else if (target.kind === 'asset') {
+            void deleteAssetApi(target.id, 'library')
               .then(() => reloadCurrentTab())
               .catch((err) => {
                 useRuntimeStore

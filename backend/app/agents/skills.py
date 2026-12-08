@@ -5,8 +5,8 @@ from __future__ import annotations
 SKILL_INDEX_LINES = (
     "可用按需参数规范卡（仅在涉及以下精细生成/后期工坊/排版任务前调用 "
     "`load_skill(name)` 查阅，日常简单任务无需调用）：\n"
-    "- `image_edit`: 图像生成、组图连出(sequential)、网格切图/裁剪缩放(image_process)与局部精修规范\n"
-    "- `video_motion`: 视频首尾帧/音驱口型/参考槽位互斥铁律、抽帧(extract_video_frame)与剪辑烧录(video_clip)规范\n"
+    "- `image_edit`: 图像生成、组图连出(sequential)、网格切图/裁剪/多角度/重打光/智能消除(image_process/multi_angle/relight/erase)规范\n"
+    "- `video_motion`: 视频首尾帧/音驱口型/参考槽位互斥铁律、抽帧(extract_video_frame)、续写(extend_video)与剪辑烧录(video_clip)规范\n"
     "- `audio_voice`: 旁白配音、看图配乐(Seed Audio 1.0)、音频裁剪淡入淡出与字幕提取(audio_clip)规范\n"
     "- `storyboard`: 制片圣经(upsert_production_bible)、角色锚点、多轨转场粗剪(export_rough_cut)与存模板规范\n"
     "- `layout`: 多模式专业排版(storyboard/ab_compare/moodboard/scenes)、审片钉色与批注回复规范"
@@ -30,11 +30,16 @@ SKILL_CARDS: dict[str, str] = {
         '  - **Seedream 5.5 组图超能力**：`sequential_image_generation: "auto"`'
         "（在提示词中写清「生成一组 4~8 张连贯的角色三视图/表情包/分镜套图」，"
         "可一次直出画风光影完全锁定的多格或连贯套图！）\n"
-        "- 画布图像工坊 `canvas_ops` (`image_process`)：\n"
+        "- `generate` 项级绑定：单个 `items` 元素支持传 `character_ids: [card_id, ...]` 显式锁定本镜出镜角色锚点。\n"
+        "- 画布图像工坊 `canvas_ops` (`image_process` 与视觉工坊操作)：\n"
         '  - 宫格切图：`{op:"image_process", target, mode:"split_grid", grid:"2x2"|"3x3"|"4x4", refs?}`'
         "（将九宫格/四宫格设定表或分镜表无损切分为独立子图节点，直接用作各镜头首帧或参考图！）\n"
-        '  - 局部裁剪：`{op:"image_process", target, mode:"crop", crop_pct:{x,y,w,h}, ref?, title?}`\n'
-        '  - 尺寸缩放：`{op:"image_process", target, mode:"resize", target_size:{w,h}, ref?, title?}`\n'
+        '  - 局部裁剪：`{op:"image_process", target, mode:"crop", crop_pct:{x,y,w,h}, save_as_new?, ref?, title?}`\n'
+        '  - 尺寸缩放：`{op:"image_process", target, mode:"resize", target_size:{w,h}, save_as_new?, ref?, title?}`\n'
+        '  - 多角度/重打光/智能消除/抠图：`{op:"multi_angle", target, angle?|yaw_deg?|pitch_deg?|shot_scale?, prompt?, ref?}`（保持主体换机位视角）、'
+        '`{op:"relight", target, lighting?|light_style?|direction?|warmth?, prompt?, ref?}`（保留构图重塑光影色温）、'
+        '`{op:"erase", target, mask_url?|mask_bbox_pct?|region_norm?, prompt?, ref?}`（无痕消除画面杂物/水印）、'
+        '`{op:"cutout", target, prompt?, ref?}`（透明底主主体抠图）。\n'
         '- 参考图修图/融合：用 `connect` (`{op:"connect", source, target, slot:"reference"}`) '
         "将参考图连到目标图节点，提示词写清「保留原图主体五官与构图结构，仅将背景/光影替换为……」。\n"
         '- 定向审图：用 `inspect(targets=[...], detail="image", version=N, '
@@ -76,9 +81,13 @@ SKILL_CARDS: dict[str, str] = {
         '  - 精准抽帧：`{op:"extract_video_frame", target, which:"last"|"first"|"timestamp", '
         "timestamp_sec?, ref?, title?, placement?}`"
         '（用 `which:"last"` 抽取上一镜真实尾帧作为下一镜 `slot:"first_frame"` 首帧，实现无缝接戏！）\n'
+        '  - 视频续写：`{op:"extend_video", target, prompt?, duration?, ratio?, ref?, title?}`'
+        "（自动抽尾帧创建图片节点并派生下一段 `video_mode=\"first_last\"` + `slot=\"first_frame\"` 续写视频节点；"
+        "切勿再对其叠加 `reference` 或 `audio_drive` 连线！）\n"
         '  - 剪辑与烧录字幕：`{op:"video_clip", target, mode:"trim"|"split"|"burn_subtitles", '
         "start_sec?, end_sec?, split_count?, subtitle_target?, save_as_new?, ref?, title?}`"
-        "（切除尾帧崩坏拖尾、按段切分镜头，或将 SRT 字幕硬烧录进视频画面）\n"
+        "（`save_as_new:true` 派生新节点保留原片；可切除尾帧崩坏拖尾、分段或烧录 SRT 字幕）\n"
+        "- `generate` 项级绑定：可传 `character_ids: [card_id, ...]` 显式指定该镜锁脸角色（`first_last` 下仅注文本特征）。\n"
         '- 视频审片：用 `inspect(targets=[...], detail="keyframes")` 查看 4~6 帧时间戳胶片，'
         '用 `detail="timeline"` 核查真实时长与音轨。'
     ),
@@ -101,7 +110,7 @@ SKILL_CARDS: dict[str, str] = {
         "底层自动识别画面光影冷暖、场景张力与情绪氛围生成契合画面的原生配乐！\n"
         "- 音频后期工坊 `canvas_ops` (`audio_clip`)：\n"
         '  - 裁剪与响度均衡：`{op:"audio_clip", target, mode:"process", start_sec?, end_sec?, '
-        "fade_in_sec?, fade_out_sec?, volume_gain_db?, normalize_loudness?, ref?, title?}`\n"
+        "fade_in_sec?, fade_out_sec?, volume_gain_db?, normalize_loudness?, save_as_new?, ref?, title?}`\n"
         '  - 补提时间轴字幕：`{op:"audio_clip", target, mode:"extract_subtitles", ref?, title?}`'
         "（为已有配音/上传人声提取 SRT 字幕节点）\n"
         "- 配音提示词直接写干净的口播台词正文，勿混入导演旁注；"
@@ -110,22 +119,24 @@ SKILL_CARDS: dict[str, str] = {
     "storyboard": (
         "【Skill · storyboard 全片制片圣经、多镜头串联与多轨粗剪规范】\n"
         "- **立项第一步：固化全片制片圣经 (`upsert_production_bible`)**：\n"
-        '  - 调用 `canvas_ops([{op:"upsert_production_bible", default_ratio:"9:16", '
-        'visual_style:"...", negative_constraints:"...", audio_pacing:"..."}])`，'
+        '  - 调用 `canvas_ops([{op:"upsert_production_bible", scope?:"canvas"|"project", '
+        'default_ratio:"9:16", visual_style:"...", negative_constraints:"...", audio_pacing:"..."}])`'
+        '（跨集/多画布项目传 `scope:"project"` 共享至项目文件夹）；'
         "圣经常驻黑板 Zone 4，确保全片多镜色调、镜头语言与审美禁区前后如一。\n"
         "- **角色/资产锚点固化 (`upsert_character_card`)**：\n"
         '  - 先用 Seedream（可开启 `sequential_image_generation:"auto"` 出三视图设定表）生成核心定妆图，'
         '满意后调用 `canvas_ops([{op:"upsert_character_card", name:"角色名", scope:"project"|"canvas", '
         "source_node_ids:[定妆图别名], description:..., negative_prompt:..., voice_id:...}])`；"
-        "后续提示词写 `@角色名` 自动注入锁脸参考与绑定音色。\n"
+        "后续提示词写 `@角色名` 或在 `generate` 单项传 `character_ids:[...]` 自动注入锁脸参考与绑定音色。\n"
         "- **文本分镜与无缝接戏**：\n"
         '  - 文本分镜节点由 `create_node(..., node_type:"text", text=...)` 写明景别、动作、运镜、台词与时长；\n'
         '  - 连续动作长镜头可用 `extract_video_frame(which="last")` 抽上一镜尾帧连入下一镜 `slot="first_frame"`。\n'
         "- **升级版多轨转场粗剪 (`export_rough_cut`)**：\n"
         '  - `{op:"export_rough_cut", ref?, video_targets:[...], group?, audio_target?, bgm_target?, '
-        'bgm_volume_db?:-12.0, subtitle_target?, ratio?:"auto"|"16:9"|"9:16"|"1:1", '
-        'transition?:"cut"|"fade", resolution?:"720p"|"1080p", title?}`\n'
-        '  - 支持人声主音轨 (`audio_target`) + 背景配乐轨 (`bgm_target` 自动压限混音) + `ratio:"auto"` 自适应画幅！\n'
+        'bgm_volume_db?:-12.0, clip_audio_mode?:"duck"|"keep"|"mute", subtitle_target?, '
+        'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"cut"|"fade", resolution?:"720p"|"1080p", title?}`\n'
+        '  - `clip_audio_mode` 控制视频片段原声去留（默认 `"duck"` 遇配音自动避让，有独立配音替声时常用 `"mute"`，保留完整环境声用 `"keep"`）；'
+        '支持人声主音轨 (`audio_target`) + 背景配乐轨 (`bgm_target` 自动压限混音) + `ratio:"auto"` 自适应画幅！\n'
         "- **沉淀工作流模板 (`save_template`)**：\n"
         '  - `{op:"save_template", name:"模板名称", description:"...", targets?:[...], group?}` '
         "将成熟管线保存为可复用模板。"
@@ -134,7 +145,8 @@ SKILL_CARDS: dict[str, str] = {
         "【Skill · layout 画布空间排版、审片标记与协作批注规范】\n"
         "- 分组规范：同一场次/方案的 2 个及以上节点优先用 `group` 打组并起清晰中文组名"
         "（如「第一场 · 雨夜街头」「方案 A · 胶片暖调」），组色可选 `slate | blue | emerald | amber | violet | rose`；"
-        "分组不可嵌套，支持 `regroup: true` 显式重组。\n"
+        '分组不可嵌套，跨组重组传 `{op:"group", targets:[...], regroup:true}`，'
+        '新建或放置独立汇总节点避开包围组时传 `outside_group: true`。\n'
         "- 专业排版模式 `auto_layout`：\n"
         '  - `{op:"auto_layout", mode:"flow" | "grid" | "row" | '
         '"storyboard" | "ab_compare" | "moodboard" | "scenes", targets?:[], group?}`\n'

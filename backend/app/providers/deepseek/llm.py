@@ -393,6 +393,45 @@ class DeepSeekLLMProvider(LLMProvider):
         """Build PydanticAI `OpenAIResponsesModel` targeting `https://api.deepseek.com/responses`."""
         return OpenAIResponsesModel(model_id, provider=self._pydantic_provider)
 
+    async def _summarize_images_with_flash(self, image_urls: list[str]) -> str:
+        """Best-effort visual caption fallback via `deepseek-flash` when a text-only model receives `image_urls`."""
+        valid_urls = [str(u).strip() for u in image_urls[:4] if str(u or "").strip()]
+        if not valid_urls:
+            return ""
+        try:
+            flash_content: list[dict[str, Any]] = [
+                {"type": "input_image", "image_url": u} for u in valid_urls
+            ]
+            flash_content.append(
+                {
+                    "type": "input_text",
+                    "text": (
+                        "请简明、客观地描述以上参考图的核心主体、外貌特征、构图景别、色彩光影、艺术风格及画面内可见文字，"
+                        "供后续文本推理模型使用。控制在 260 字以内，直接输出描述正文。"
+                    ),
+                }
+            )
+            flash_resp = await self._client.responses.create(
+                model="deepseek-flash",
+                input=[{"role": "user", "content": flash_content}],  # type: ignore[arg-type]
+                reasoning={"effort": "none"},  # type: ignore[arg-type]
+                max_output_tokens=512,
+            )
+            parts: list[str] = []
+            for item in getattr(flash_resp, "output", None) or []:
+                if getattr(item, "type", None) == "message":
+                    for part in getattr(item, "content", None) or []:
+                        if getattr(part, "type", None) == "output_text" and getattr(
+                            part, "text", None
+                        ):
+                            parts.append(str(part.text))
+            summary = "\n".join(p for p in parts if p).strip() or str(
+                getattr(flash_resp, "output_text", "") or ""
+            ).strip()
+            return summary[:1200]
+        except Exception:
+            return ""
+
     async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
         """Execute direct text/reasoning request over DeepSeek's official `/responses` endpoint."""
         if not self.settings.deepseek_api_key:
@@ -426,11 +465,16 @@ class DeepSeekLLMProvider(LLMProvider):
         ):
             extra_params["max_output_tokens"] = req.params["max_tokens"]
 
+        effective_prompt = req.prompt
         user_content: list[dict[str, Any]] = []
         if "flash" in req.model_id.lower():
             for image_url in req.image_urls:
                 user_content.append({"type": "input_image", "image_url": image_url})
-        user_content.append({"type": "input_text", "text": req.prompt})
+        elif req.image_urls:
+            vision_summary = await self._summarize_images_with_flash(req.image_urls)
+            if vision_summary:
+                effective_prompt = f"[上游参考图视觉摘要]\n{vision_summary}\n\n{req.prompt}"
+        user_content.append({"type": "input_text", "text": effective_prompt})
 
         response = await self._client.responses.create(
             model=req.model_id,

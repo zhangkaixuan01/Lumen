@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   AlertCircle,
   Archive,
@@ -40,7 +40,7 @@ import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { LAYERS } from '@/lib/layers';
-import type { SettingsSection } from '@/store/useRuntimeStore';
+import { type SettingsSection, useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
   LumenNode,
@@ -86,7 +86,7 @@ export interface ChatMessageCardProps {
     text: string,
     explicitNodeIds?: string[],
     opts?: SendPromptOptions,
-  ) => void;
+  ) => Promise<boolean | void> | boolean | void;
   onRevertRun: (runId: string) => void;
   onOpenSettings: (section: SettingsSection) => void;
   onClientAction: (act: AgentClientAction, key: string) => void;
@@ -125,6 +125,17 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   onClientAction,
 }: ChatMessageCardProps) {
   const [compactionOpen, setCompactionOpen] = useState(false);
+
+  useEffect(() => {
+    const rawAnns = m.rawAnnotations;
+    if (!rawAnns || rawAnns.length === 0) return;
+    return () => {
+      const store = useRuntimeStore.getState();
+      if (store.hoveredAnnotations === rawAnns) {
+        store.setHoveredAnnotations(null);
+      }
+    };
+  }, [m.rawAnnotations]);
 
   const showTimeSep =
     !prevMessage ||
@@ -238,12 +249,21 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       </button>
                     );
                   }
-                  const thumb = rn.data.output?.thumbnail_url || rn.data.output?.url || '';
+                  const mediaUrl = rn.data.output?.url || '';
+                  const rawThumb = rn.data.output?.thumbnail_url || '';
+                  const previewUrl =
+                    rn.data.modality === 'video'
+                      ? mediaUrl || rawThumb
+                      : rawThumb || mediaUrl;
+                  const videoPoster =
+                    rn.data.modality === 'video' && rawThumb && rawThumb !== mediaUrl
+                      ? rawThumb
+                      : undefined;
                   const RIcon = MODALITY_ICONS[rn.data.modality];
                   const dotColor = MODALITY_DOT_COLORS[rn.data.modality];
                   const hasImg =
                     (rn.data.modality === 'image' || rn.data.modality === 'video') &&
-                    Boolean(thumb);
+                    Boolean(previewUrl);
                   return (
                     <button
                       key={rn.id}
@@ -254,7 +274,9 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     >
                       {hasImg ? (
                         <MediaThumbPreview
-                          url={thumb}
+                          url={previewUrl}
+                          poster={videoPoster}
+                          modality={rn.data.modality}
                           alt={rn.data.title}
                           className="h-full w-full object-cover"
                         />
@@ -269,13 +291,27 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   );
                 })}
                 {fallbackAttachments.map((att, aIdx) => {
-                  const thumb = att.thumbnail_url || att.url || '';
+                  const rawAttUrl = att.url || '';
+                  const rawAttThumb = att.thumbnail_url || '';
                   const mime = (att.mime_type || '').toLowerCase();
+                  const attModality = mime.startsWith('video/')
+                    ? 'video'
+                    : mime.startsWith('image/')
+                      ? 'image'
+                      : undefined;
+                  const previewUrl =
+                    attModality === 'video'
+                      ? rawAttUrl || rawAttThumb
+                      : rawAttThumb || rawAttUrl;
+                  const videoPoster =
+                    attModality === 'video' && rawAttThumb && rawAttThumb !== rawAttUrl
+                      ? rawAttThumb
+                      : undefined;
                   const isVisual =
-                    Boolean(thumb) &&
+                    Boolean(previewUrl) &&
                     (mime.startsWith('image/') ||
                       mime.startsWith('video/') ||
-                      (!mime && Boolean(thumb)));
+                      (!mime && Boolean(previewUrl)));
                   const AttIcon = mime.startsWith('video/')
                     ? MODALITY_ICONS.video
                     : mime.startsWith('audio/')
@@ -291,7 +327,9 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     >
                       {isVisual ? (
                         <MediaThumbPreview
-                          url={thumb}
+                          url={previewUrl}
+                          poster={videoPoster}
+                          modality={attModality}
                           alt={att.name || '附件'}
                           className="h-full w-full object-cover"
                         />
@@ -314,7 +352,28 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             </div>
 
             {inferredMarks > 0 && (
-              <span className="inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-fg-muted tabular-nums">
+              <span
+                onMouseEnter={() => {
+                  if (m.rawAnnotations && m.rawAnnotations.length > 0) {
+                    useRuntimeStore.getState().setHoveredAnnotations(m.rawAnnotations);
+                  }
+                }}
+                onMouseLeave={() => {
+                  if (m.rawAnnotations && m.rawAnnotations.length > 0) {
+                    useRuntimeStore.getState().setHoveredAnnotations(null);
+                  }
+                }}
+                title={
+                  m.rawAnnotations && m.rawAnnotations.length > 0
+                    ? '悬停可在画布上重放本次批注位置'
+                    : undefined
+                }
+                className={`inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-fg-muted tabular-nums ${
+                  m.rawAnnotations && m.rawAnnotations.length > 0
+                    ? 'transition-colors hover:border-accent/45 hover:text-fg'
+                    : ''
+                }`}
+              >
                 <SquareDashedMousePointer className="h-3 w-3 text-accent" strokeWidth={1.75} />
                 <span>{inferredMarks} 处标记</span>
               </span>
@@ -535,14 +594,14 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               ) : !readOnly ? (
                 <button
                   type="button"
-                  disabled={isRevertingThis}
+                  disabled={isRevertingThis || isRunBusy || Boolean(m.runId && activeRunId === m.runId)}
                   onClick={() => onRevertRun(m.runId!)}
                   title={
-                    isRunBusy && activeRunId === m.runId
+                    isRunBusy || Boolean(m.runId && activeRunId === m.runId)
                       ? '运行中无法撤销，请先停止'
                       : '撤销本次任务对画布的所有更改'
                   }
-                  className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:opacity-50 cursor-pointer"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                 >
                   {isRevertingThis ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -563,38 +622,68 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               <div className="space-y-2.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
                 {m.steps && m.steps.length > 0 && (
                   <div className="space-y-1.5">
-                    {m.steps.map((st, sIdx) => (
-                      <div
-                        key={`${m.id}_st_${st.step}_${sIdx}`}
-                        className="flex items-start justify-between gap-2 text-[12px]"
-                      >
-                        <div className="flex min-w-0 items-start gap-2">
-                          {st.status === 'error' ? (
-                            <AlertCircle
-                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
-                              strokeWidth={1.75}
-                            />
-                          ) : (
-                            <Check
-                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
-                              strokeWidth={2}
-                            />
+                    {m.steps.map((st, sIdx) => {
+                      const uniqueStepNodeIds = Array.from(
+                        new Set((st.nodeIds ?? []).filter(Boolean)),
+                      );
+                      return (
+                        <div
+                          key={`${m.id}_st_${st.step}_${sIdx}`}
+                          className="flex flex-col gap-1 text-[12px]"
+                        >
+                          <div className="flex min-w-0 items-start gap-2">
+                            {st.status === 'error' ? (
+                              <AlertCircle
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
+                                strokeWidth={1.75}
+                              />
+                            ) : (
+                              <Check
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
+                                strokeWidth={2}
+                              />
+                            )}
+                            <span className="min-w-0 leading-relaxed text-fg-muted">
+                              {st.summary}
+                            </span>
+                          </div>
+                          {uniqueStepNodeIds.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 pl-5.5">
+                              {uniqueStepNodeIds.slice(0, 6).map((nid) => {
+                                const nd = nodesById.get(nid);
+                                const chipTitle = nd?.data.title?.trim() || '定位节点';
+                                const dotColor =
+                                  nd?.type === 'mediaNode'
+                                    ? MODALITY_DOT_COLORS[nd.data.modality]
+                                    : undefined;
+                                return (
+                                  <button
+                                    key={`${m.id}_st_${st.step}_${nid}`}
+                                    type="button"
+                                    title={`定位到：${chipTitle}`}
+                                    onClick={() => onFocusNode(nid)}
+                                    className="inline-flex max-w-[144px] items-center gap-1 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                                  >
+                                    {dotColor && (
+                                      <span
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                        style={{ backgroundColor: dotColor }}
+                                      />
+                                    )}
+                                    <span className="truncate">{chipTitle}</span>
+                                  </button>
+                                );
+                              })}
+                              {uniqueStepNodeIds.length > 6 && (
+                                <span className="px-1 text-[11px] text-fg-faint tabular-nums">
+                                  +{uniqueStepNodeIds.length - 6}
+                                </span>
+                              )}
+                            </div>
                           )}
-                          <span className="min-w-0 leading-relaxed text-fg-muted">
-                            {st.summary}
-                          </span>
                         </div>
-                        {st.nodeIds.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => onFocusNode(st.nodeIds[0])}
-                            className="shrink-0 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
-                          >
-                            定位
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 

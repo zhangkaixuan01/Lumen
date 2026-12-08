@@ -86,6 +86,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  placeAgentCursorForSend,
   useRuntimeStore,
   type WireDragNodeEligibility,
   type WireDragSession,
@@ -538,6 +539,252 @@ export const ZoomVarSync = memo(function ZoomVarSync({
   return null;
 });
 
+function parseGhostPoint(raw: unknown): { x: number; y: number } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.x === 'number' && Number.isFinite(r.x) && typeof r.y === 'number' && Number.isFinite(r.y)) {
+    return { x: r.x, y: r.y };
+  }
+  return null;
+}
+
+function parseGhostBbox(
+  raw: unknown,
+): { x: number; y: number; w: number; h: number } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.x === 'number' &&
+    Number.isFinite(r.x) &&
+    typeof r.y === 'number' &&
+    Number.isFinite(r.y) &&
+    typeof r.w === 'number' &&
+    Number.isFinite(r.w) &&
+    r.w > 0 &&
+    typeof r.h === 'number' &&
+    Number.isFinite(r.h) &&
+    r.h > 0
+  ) {
+    return { x: r.x, y: r.y, w: r.w, h: r.h };
+  }
+  return null;
+}
+
+function computeGhostArrowPoly(
+  start: { x: number; y: number },
+  end: { x: number; y: number },
+  headSize: number,
+): string {
+  const angle = Math.atan2(end.y - start.y, end.x - start.x);
+  const spread = Math.PI / 6;
+  const x1 = end.x;
+  const y1 = end.y;
+  const x2 = x1 - Math.cos(angle - spread) * headSize;
+  const y2 = y1 - Math.sin(angle - spread) * headSize;
+  const x3 = x1 - Math.cos(angle + spread) * headSize;
+  const y3 = y1 - Math.sin(angle + spread) * headSize;
+  return `${x1.toFixed(1)},${y1.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)} ${x3.toFixed(1)},${y3.toFixed(1)}`;
+}
+
+/**
+ * Lightweight 35%-opacity Ghost Replay overlay of Circle-to-Agent annotations while a run
+ * executes or when hovering a user message's `N 处标记` badge.
+ */
+const AnnotationGhostOverlay = memo(function AnnotationGhostOverlay() {
+  const hoveredAnnotations = useRuntimeStore((s) => s.hoveredAnnotations);
+  const activeRunAnnotations = useRuntimeStore((s) => s.activeRunAnnotations);
+  const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
+  const items =
+    canvasToolMode === 'annotate'
+      ? null
+      : hoveredAnnotations && hoveredAnnotations.length > 0
+        ? hoveredAnnotations
+        : activeRunAnnotations?.items && activeRunAnnotations.items.length > 0
+          ? activeRunAnnotations.items
+          : null;
+  const transform = useStore((s) => (items ? s.transform : IDLE_TRANSFORM));
+
+  if (!items || items.length === 0) return null;
+
+  const [tx, ty, zoom] = transform;
+  const invZoom = 1 / Math.max(0.15, zoom);
+
+  return (
+    <div
+      aria-hidden="true"
+      style={{ zIndex: LAYERS.CANVAS_FLOATING - 1 }}
+      className="pointer-events-none absolute inset-0 overflow-visible opacity-35 transition-opacity duration-200"
+    >
+      <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
+        <g transform={`translate(${tx}, ${ty}) scale(${zoom})`}>
+          {items.map((raw, idx) => {
+            const num = typeof raw.index === 'number' ? raw.index : idx + 1;
+            const kind = typeof raw.kind === 'string' ? raw.kind : 'point';
+            const color =
+              typeof raw.color === 'string' && raw.color.trim() ? raw.color.trim() : '#F97316';
+            const bbox = parseGhostBbox(raw.bbox);
+            const start = parseGhostPoint(raw.start);
+            const end = parseGhostPoint(raw.end);
+            const anchor =
+              parseGhostPoint(raw.point_anchor) ??
+              (typeof raw.x === 'number' && typeof raw.y === 'number'
+                ? { x: raw.x, y: raw.y }
+                : null);
+
+            const badgeR = 11 * invZoom;
+            const badgeFont = 11 * invZoom;
+
+            if (kind === 'arrow' && start && end) {
+              const headSize = 14 * invZoom;
+              const poly = computeGhostArrowPoly(start, end, headSize);
+              return (
+                <g key={`ghost_ann_${idx}`}>
+                  <line
+                    x1={start.x}
+                    y1={start.y}
+                    x2={end.x}
+                    y2={end.y}
+                    stroke={color}
+                    strokeWidth={3.2 * invZoom}
+                    strokeLinecap="round"
+                    strokeDasharray={`${8 * invZoom} ${5 * invZoom}`}
+                  />
+                  <polygon points={poly} fill={color} />
+                  <circle
+                    cx={start.x}
+                    cy={start.y}
+                    r={badgeR}
+                    fill={color}
+                    stroke="#FFFFFF"
+                    strokeWidth={1.6 * invZoom}
+                  />
+                  <text
+                    x={start.x}
+                    y={start.y + badgeFont * 0.36}
+                    textAnchor="middle"
+                    fill="#FFFFFF"
+                    fontSize={badgeFont}
+                    fontWeight="700"
+                  >
+                    {num}
+                  </text>
+                </g>
+              );
+            }
+
+            if (bbox) {
+              return (
+                <g key={`ghost_ann_${idx}`}>
+                  <rect
+                    x={bbox.x}
+                    y={bbox.y}
+                    width={bbox.w}
+                    height={bbox.h}
+                    rx={12 * invZoom}
+                    fill={color}
+                    fillOpacity={0.22}
+                    stroke={color}
+                    strokeWidth={2.5 * invZoom}
+                    strokeDasharray={`${8 * invZoom} ${5 * invZoom}`}
+                  />
+                  <circle
+                    cx={bbox.x}
+                    cy={bbox.y}
+                    r={badgeR}
+                    fill={color}
+                    stroke="#FFFFFF"
+                    strokeWidth={1.6 * invZoom}
+                  />
+                  <text
+                    x={bbox.x}
+                    y={bbox.y + badgeFont * 0.36}
+                    textAnchor="middle"
+                    fill="#FFFFFF"
+                    fontSize={badgeFont}
+                    fontWeight="700"
+                  >
+                    {num}
+                  </text>
+                </g>
+              );
+            }
+
+            if (anchor) {
+              return (
+                <g key={`ghost_ann_${idx}`}>
+                  <circle
+                    cx={anchor.x}
+                    cy={anchor.y}
+                    r={18 * invZoom}
+                    fill={color}
+                    fillOpacity={0.18}
+                    stroke={color}
+                    strokeWidth={2 * invZoom}
+                    strokeDasharray={`${5 * invZoom} ${4 * invZoom}`}
+                  />
+                  <circle
+                    cx={anchor.x}
+                    cy={anchor.y}
+                    r={badgeR}
+                    fill={color}
+                    stroke="#FFFFFF"
+                    strokeWidth={1.6 * invZoom}
+                  />
+                  <text
+                    x={anchor.x}
+                    y={anchor.y + badgeFont * 0.36}
+                    textAnchor="middle"
+                    fill="#FFFFFF"
+                    fontSize={badgeFont}
+                    fontWeight="700"
+                  >
+                    {num}
+                  </text>
+                </g>
+              );
+            }
+
+            return null;
+          })}
+        </g>
+      </svg>
+    </div>
+  );
+});
+
+function computePureCanvasBottomClearancePx(stageEl: HTMLElement | null): number {
+  if (useCanvasStore.getState().receptionOpen) return 0;
+  const rt = useRuntimeStore.getState();
+  const hasWaitingApproval =
+    rt.activeRunStatus === 'waiting_approval' ||
+    rt.composerBanner?.kind === 'waiting_approval' ||
+    Object.values(rt.activeRunsByThread).some((r) => r.status === 'waiting_approval');
+  const hasLivePill =
+    Object.keys(rt.streamingByThread).length > 0 ||
+    Object.values(rt.activeRunsByThread).some(
+      (r) =>
+        r.status === 'running' ||
+        r.status === 'planning' ||
+        r.status === 'waiting_generation',
+    );
+  const hasPendingDeletes = rt.pendingConfirmations.some((c) => c.status === 'pending');
+  const hasTallFloatingCard =
+    Boolean(rt.floatingAgentCard) ||
+    (hasWaitingApproval && !rt.waitingApprovalMinimized) ||
+    hasPendingDeletes;
+  if (!hasTallFloatingCard && !hasLivePill) return 0;
+
+  const stageH = stageEl?.getBoundingClientRect().height || window.innerHeight;
+  const stackEl =
+    typeof document !== 'undefined'
+      ? document.querySelector<HTMLElement>('[data-bottom-composer-stack="true"]')
+      : null;
+  const measuredStackH = stackEl ? Math.round(stackEl.getBoundingClientRect().height) : 0;
+  const targetPx =
+    measuredStackH > 0 ? measuredStackH + 96 : hasTallFloatingCard ? 280 : 156;
+  return Math.min(Math.round(stageH * 0.56), Math.max(140, targetPx));
+}
+
 /**
  * Subtle Agent Cursor rendered in ReactFlow flow coordinates and glided smoothly
  * over 280ms in flow space while staying zero-lag during viewport pan/zoom.
@@ -761,6 +1008,7 @@ const FlowStage = memo(function FlowStage({
         proOptions={{ hideAttribution: true }}
       >
         <ZoomVarSync stageRef={stageRef} />
+        <AnnotationGhostOverlay />
         <AgentCursorOverlay />
         <Background
           variant={BackgroundVariant.Dots}
@@ -1098,7 +1346,9 @@ function CanvasInner() {
           ? Number(target.style?.height ?? 340)
           : (target.data.cardHeight ?? 240));
       useRuntimeStore.getState().pulseHighlightNode(nodeId);
-      void setCenter(target.position.x + w / 2, target.position.y + h / 2, {
+      const bottomPadPx = computePureCanvasBottomClearancePx(stageRef.current);
+      const shiftFlowY = bottomPadPx > 0 ? (bottomPadPx * 0.45) / DEFAULT_CANVAS_ZOOM : 0;
+      void setCenter(target.position.x + w / 2, target.position.y + h / 2 + shiftFlowY, {
         zoom: DEFAULT_CANVAS_ZOOM,
         duration: 340,
       });
@@ -1239,10 +1489,14 @@ function CanvasInner() {
           const curNodes = useCanvasStore.getState().nodes;
           const existingIds = targetIds.filter((id) => curNodes.some((n) => n.id === id));
           if (existingIds.length > 0) {
+            const bottomPadPx = computePureCanvasBottomClearancePx(stageRef.current);
             void fitView({
               nodes: existingIds.map((id) => ({ id })),
               includeHiddenNodes: true,
-              padding: 0.28,
+              padding:
+                bottomPadPx > 0
+                  ? { top: '12%', right: '14%', left: '14%', bottom: `${bottomPadPx}px` }
+                  : 0.28,
               maxZoom: DEFAULT_CANVAS_ZOOM,
               duration: 420,
             });
@@ -1760,10 +2014,16 @@ function CanvasInner() {
         .nodes.filter((n) => n.selected)
         .map((n) => n.id);
       try {
+        const curThreadId = useCanvasStore.getState().activeThreadId || undefined;
+        placeAgentCursorForSend({
+          pointAnchor: { x: draftPin.flowX, y: draftPin.flowY },
+          nodeIds: selIds,
+        });
         const res = await triggerReceptionRun(
           activeCanvasId,
           clean || '请按照我在画布上标注的位置生成对应内容',
           {
+            threadId: curThreadId,
             selectedNodeIds: selIds,
             pointAnchor: { x: draftPin.flowX, y: draftPin.flowY },
             annotations: [pinItem as unknown as Record<string, unknown>],

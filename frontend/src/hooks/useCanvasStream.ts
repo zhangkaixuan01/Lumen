@@ -16,6 +16,7 @@ import {
   dedupeClientActions,
   isRunTerminated,
   markRunTerminated,
+  unmarkRunTerminated,
   parseAgentStep,
   parseChangesetSummary,
   parseClientAction,
@@ -159,31 +160,34 @@ function mapRawTaskBoardItem(
     rawModality === 'audio'
       ? rawModality
       : undefined;
-  return {
+  const item: TaskBoardItem = {
     id: String(t.id ?? t.task_id ?? ''),
-    runId:
-      (typeof t.run_id === 'string' && t.run_id ? t.run_id : fallbackRunId) ?? undefined,
     title: String(t.title ?? ''),
-    agentColor: t.agent_color as string | undefined,
-    threadId:
-      (typeof t.thread_id === 'string' && t.thread_id ? t.thread_id : fallbackThreadId) ??
-      undefined,
-    targetNodeId: t.target_node_id as string | undefined,
     status: (t.status as TaskBoardItem['status']) ?? 'pending',
     progress: Number(t.progress ?? 0),
     awaitingApproval:
       t.awaiting_approval !== undefined
         ? Boolean(t.awaiting_approval)
         : defaultAwaitingApproval,
-    estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
-    modality,
-    modelSpec: typeof t.model_spec === 'string' && t.model_spec ? t.model_spec : undefined,
-    params:
-      typeof t.params === 'object' && t.params !== null
-        ? (t.params as Record<string, unknown>)
-        : undefined,
-    dependsOn: Array.isArray(t.depends_on) ? t.depends_on.map(String) : undefined,
   };
+  const resolvedRunId =
+    typeof t.run_id === 'string' && t.run_id ? t.run_id : (fallbackRunId ?? undefined);
+  if (resolvedRunId) item.runId = resolvedRunId;
+  if (typeof t.agent_color === 'string' && t.agent_color) item.agentColor = t.agent_color;
+  const resolvedThreadId =
+    typeof t.thread_id === 'string' && t.thread_id ? t.thread_id : (fallbackThreadId ?? undefined);
+  if (resolvedThreadId) item.threadId = resolvedThreadId;
+  if (typeof t.target_node_id === 'string' && t.target_node_id) {
+    item.targetNodeId = t.target_node_id;
+  }
+  if (typeof t.estimated_cny === 'number') item.estimatedCny = t.estimated_cny;
+  if (modality) item.modality = modality;
+  if (typeof t.model_spec === 'string' && t.model_spec) item.modelSpec = t.model_spec;
+  if (typeof t.params === 'object' && t.params !== null) {
+    item.params = t.params as Record<string, unknown>;
+  }
+  if (Array.isArray(t.depends_on)) item.dependsOn = t.depends_on.map(String);
+  return item;
 }
 
 export function useCanvasStream(canvasId: string) {
@@ -355,6 +359,17 @@ export function useCanvasStream(canvasId: string) {
             runtime.appendStreamingText(threadId, runId, delta, newSegment);
           }
           wakeUpFromWaitingGeneration(runtime, threadId, runId);
+        } else if (evt.type === 'reception.message.reset_step') {
+          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          const runId = resolveEventRunId(evt, threadId, runtime);
+          if (isRunTerminated(runId)) return;
+          if (threadId) {
+            const textLen =
+              typeof evt.data.text_len === 'number' ? evt.data.text_len : undefined;
+            const thinkingLen =
+              typeof evt.data.thinking_len === 'number' ? evt.data.thinking_len : undefined;
+            runtime.resetStreamingStep(threadId, runId, textLen, thinkingLen);
+          }
         } else if (evt.type === 'agent.step') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const runId = resolveEventRunId(evt, threadId, runtime);
@@ -508,6 +523,24 @@ export function useCanvasStream(canvasId: string) {
               runId: runId || null,
             });
           }
+        } else if (evt.type === 'run.steer.consumed') {
+          const threadId = resolveEventThreadId(
+            evt.thread_id ?? (typeof evt.data.thread_id === 'string' ? evt.data.thread_id : null),
+            canvasStore,
+            evt.run_id,
+            runtime,
+          );
+          const runId = resolveEventRunId(evt, threadId, runtime);
+          const rawIds = Array.isArray(evt.data.message_ids)
+            ? evt.data.message_ids.map(String).filter(Boolean)
+            : typeof evt.data.message_id === 'string' && evt.data.message_id
+              ? [evt.data.message_id]
+              : undefined;
+          runtime.consumeQueuedSteers({
+            runId: runId || null,
+            threadId: threadId || null,
+            messageIds: rawIds,
+          });
         } else if (evt.type === 'run.steer.removed') {
           const threadId = resolveEventThreadId(
             evt.thread_id ?? (typeof evt.data.thread_id === 'string' ? evt.data.thread_id : null),
@@ -662,10 +695,11 @@ export function useCanvasStream(canvasId: string) {
             runtime.clearThreadStreaming(threadId);
           }
 
-          runtime.clearQueuedSteers(threadId || undefined);
           if (isInterim && !isError) {
             runtime.setActiveRun(runId || null, 'waiting_generation', threadId || undefined);
           } else {
+            runtime.clearQueuedSteers(threadId || undefined);
+            runtime.clearActiveRunAnnotations(runId || undefined);
             if (runId) {
               markRunTerminated(runId);
             }
@@ -764,6 +798,13 @@ export function useCanvasStream(canvasId: string) {
             message: '',
             lockedByAgent: false,
           });
+        } else if (evt.type === 'run.started' && evt.run_id) {
+          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          if (threadId) {
+            unmarkRunTerminated(evt.run_id);
+            runtime.setActiveRun(evt.run_id, 'running', threadId);
+            runtime.startThreadStreaming(threadId, evt.run_id);
+          }
         } else if (evt.type === 'run.waiting_approval' && evt.run_id) {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const rawApprovalTasks = Array.isArray(evt.data.tasks)
@@ -847,7 +888,7 @@ export function useCanvasStream(canvasId: string) {
             markRunTerminated(completedRunId);
           }
           runtime.clearQueuedSteers(threadId || undefined);
-          runtime.setAgentCursor(null);
+          runtime.clearActiveRunAnnotations(completedRunId || undefined);
           runtime.setActiveRun(completedRunId || null, 'completed', threadId || undefined);
           runtime.setWaitingApprovalMinimized(false);
 
@@ -905,7 +946,7 @@ export function useCanvasStream(canvasId: string) {
           }
           runtime.setActiveRun(evtRunId || null, 'failed', threadId || undefined);
           runtime.clearQueuedSteers(threadId || undefined);
-          runtime.setAgentCursor(null);
+          runtime.clearActiveRunAnnotations(evtRunId || undefined);
           runtime.setWaitingApprovalMinimized(false);
           if (threadId) {
             const existingMsgs = useRuntimeStore.getState().messagesByThread[threadId] ?? [];
@@ -953,7 +994,7 @@ export function useCanvasStream(canvasId: string) {
           }
           runtime.setActiveRun(rawStopRunId || null, 'cancelled', threadId || undefined);
           runtime.clearQueuedSteers(threadId || undefined);
-          runtime.setAgentCursor(null);
+          runtime.clearActiveRunAnnotations(rawStopRunId || undefined);
           if (threadId) {
             runtime.clearThreadStreaming(threadId);
             runtime.appendThreadMessage(threadId, {
@@ -1272,6 +1313,9 @@ export function useCanvasStream(canvasId: string) {
         }
       },
       initialLastEventId,
+      (evId) => {
+        useRuntimeStore.getState().setLatestStreamId(evId);
+      },
     );
 
     return unsubscribe;

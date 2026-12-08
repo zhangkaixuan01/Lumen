@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import difflib
 import heapq
 import io
 import mimetypes
@@ -11,6 +12,7 @@ import re
 import subprocess
 import tempfile
 from collections import defaultdict, deque
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry, is_group_node
 from app.agents.deps import AgentDeps
+from app.agents.ops.changeset import new_changeset_entry_id
+from app.agents.ops.connection_validator import validate_agent_connection
 from app.agents.ops.serializers import (
     MODALITY_BADGES,
     VALID_GROUP_COLORS,
@@ -40,6 +44,7 @@ from app.agents.ops.serializers import (
     _safe_float,
     _safe_int,
     _safe_publish,
+    enforce_economy_tier_model_guard,
     format_node_model_label,
     get_default_node_model_spec,
     normalize_edge_slot,
@@ -81,11 +86,14 @@ MEDIA_STUDIO_OPS = frozenset(
         "video_clip",
         "video_breakdown",
         "extract_video_frame",
+        "extend_video",
         "audio_clip",
         "image_process",
         "export_rough_cut",
     }
 )
+IMAGE_STUDIO_PROMPT_MODES = frozenset({"multi_angle", "relight", "erase", "cutout"})
+VALID_IMAGE_PROCESS_MODES = ("split_grid", "crop", "resize", "relight", "multi_angle", "erase", "cutout")
 CANVAS_SETTINGS_OPS = frozenset(
     {
         "add_comment",
@@ -144,45 +152,279 @@ async def _cleanup_uploaded_keys(deps: AgentDeps, keys: list[str]) -> None:
             pass
 
 
+def _format_missing_node_hint(
+    token: str | None,
+    nodes: Sequence[CanvasNode],
+    removed_ids: set[str],
+    aliases: AliasRegistry,
+    *,
+    want_group: bool | None = None,
+) -> str:
+    """Return top-3 fuzzy `[alias]「title」` candidates for a missing node/group token."""
+    tok_low = str(token or "").strip().lower()
+    scored: list[tuple[float, str, str]] = []
+    for nd in nodes:
+        if nd.id in removed_ids:
+            continue
+        is_grp = is_group_node(nd)
+        if want_group is True and not is_grp:
+            continue
+        if want_group is False and is_grp:
+            continue
+        al = aliases.alias_of(nd.id)
+        title = str(nd.title or "").strip()
+        t_low = title.lower()
+        a_low = al.lower()
+        score = max(
+            difflib.SequenceMatcher(None, tok_low, t_low).ratio() if (tok_low and t_low) else 0.0,
+            difflib.SequenceMatcher(None, tok_low, a_low).ratio() if tok_low else 0.0,
+        )
+        if tok_low and t_low and (tok_low in t_low or t_low in tok_low):
+            score += 0.35
+        scored.append((score, al, title))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    top = [f"[{al}]「{ti}」" if ti else f"[{al}]" for _, al, ti in scored[:3]]
+    return f"（相近候选：{'、'.join(top)}）"
+
+
+def _build_image_studio_prompt_spec(
+    mode: str,
+    target: CanvasNode,
+    raw_op: dict[str, Any],
+) -> tuple[str, str, dict[str, Any]]:
+    """Build `(node_title, prompt, params_patch)` for studio-grade `multi_angle`, `relight`, `erase`, `cutout`."""
+    base_title = str(target.title or "图片").strip()[:120]
+    base_prompt = str((target.config or {}).get("prompt") or base_title).strip()
+    extra = str(raw_op.get("prompt") or raw_op.get("extra_prompt") or "").strip()
+    t_out = dict(target.output or {})
+    t_params = dict((target.config or {}).get("params") or {})
+    inherited_ratio = str(
+        raw_op.get("ratio")
+        or (
+            (raw_op.get("params") or {}).get("ratio")
+            if isinstance(raw_op.get("params"), dict)
+            else ""
+        )
+    ).strip() or str(t_out.get("ratio") or t_params.get("ratio") or "").strip()
+    params_patch: dict[str, Any] = {}
+    if inherited_ratio:
+        params_patch["ratio"] = inherited_ratio
+    if isinstance(raw_op.get("params"), dict):
+        params_patch.update(dict(raw_op["params"]))
+
+    if mode == "multi_angle":
+        angle_explicit = str(raw_op.get("angle") or raw_op.get("camera_angle") or "").strip()
+        has_explicit_yaw = raw_op.get("yaw_deg") is not None or raw_op.get("yaw") is not None
+        raw_pitch = raw_op.get("pitch_deg", raw_op.get("pitch"))
+        scale_map = {
+            "extreme_close_up": "极特写",
+            "ecu": "极特写",
+            "close_up": "特写",
+            "cu": "特写",
+            "medium_close_up": "近景",
+            "mcu": "近景",
+            "medium": "中景",
+            "ms": "中景",
+            "wide": "广角全景",
+            "full": "全景",
+            "long_shot": "远景",
+        }
+        raw_scale = str(raw_op.get("shot_scale") or raw_op.get("shot_zoom") or "中景").strip()
+        scale_lbl = scale_map.get(raw_scale.lower(), raw_scale or "中景")
+        extra_s = f"，{extra}" if extra else ""
+
+        if angle_explicit and not has_explicit_yaw and raw_pitch is None:
+            title = str(raw_op.get("title") or f"{base_title} · {angle_explicit}")[:200]
+            prompt = (
+                f"{base_prompt} · [多角度重拍：{angle_explicit}，{scale_lbl}景别，"
+                f"严格保持参考图人物五官、服装、材质与光影风格完全一致{extra_s}]"
+            )
+            return title, prompt, params_patch
+
+        yaw = _safe_float(raw_op.get("yaw_deg", raw_op.get("yaw")), 35.0)
+        yaw = max(-180.0, min(180.0, yaw))
+        if abs(yaw) < 1.0:
+            yaw_lbl = "正面 0°"
+        elif abs(abs(yaw) - 180.0) < 5.0:
+            yaw_lbl = "背面 180°"
+        elif yaw > 0:
+            yaw_lbl = f"向右旋转 {int(round(yaw))}°"
+        else:
+            yaw_lbl = f"向左旋转 {int(round(abs(yaw)))}°"
+
+        pitch_map = {
+            "high": "俯拍",
+            "high_angle": "俯拍",
+            "bird_eye": "鸟瞰俯拍",
+            "low": "仰拍",
+            "low_angle": "仰拍",
+            "eye": "平视",
+            "eye_level": "平视",
+            "俯拍": "俯拍",
+            "平视": "平视",
+            "仰拍": "仰拍",
+        }
+        if isinstance(raw_pitch, str) and raw_pitch.strip().lower() in pitch_map:
+            pitch_lbl = pitch_map[raw_pitch.strip().lower()]
+        elif raw_pitch is not None:
+            p_deg = max(-90.0, min(90.0, _safe_float(raw_pitch, 0.0)))
+            if p_deg >= 15.0:
+                pitch_lbl = f"俯拍 +{int(round(p_deg))}°"
+            elif p_deg <= -15.0:
+                pitch_lbl = f"仰拍 {int(round(p_deg))}°"
+            else:
+                pitch_lbl = "平视 0°"
+        else:
+            pitch_lbl = "平视"
+
+        angle_note = f"{angle_explicit}，" if angle_explicit else ""
+        title = str(raw_op.get("title") or f"{base_title} · {yaw_lbl}{pitch_lbl}")[:200]
+        prompt = (
+            f"{base_prompt} · [多角度重拍：{angle_note}机位水平{yaw_lbl}，{pitch_lbl}视角，{scale_lbl}景别，"
+            f"严格保持参考图人物五官、服装、材质与光影风格完全一致{extra_s}]"
+        )
+        return title, prompt, params_patch
+
+    if mode == "relight":
+        lighting_alias = str(raw_op.get("lighting") or raw_op.get("light_style") or "").strip()
+        has_explicit_coords = (
+            raw_op.get("light_x") is not None
+            or raw_op.get("lightX") is not None
+            or raw_op.get("light_y") is not None
+            or raw_op.get("lightY") is not None
+        )
+        lx = max(0.0, min(1.0, _safe_float(raw_op.get("light_x", raw_op.get("lightX")), 0.3)))
+        ly = max(0.0, min(1.0, _safe_float(raw_op.get("light_y", raw_op.get("lightY")), 0.25)))
+        warmth = max(-100.0, min(100.0, _safe_float(raw_op.get("warmth"), 25.0)))
+        rim = max(0.0, min(100.0, _safe_float(raw_op.get("rim_light", raw_op.get("rimLight")), 35.0)))
+        dir_explicit = str(raw_op.get("direction") or raw_op.get("light_direction") or "").strip()
+        dir_desc = dir_explicit or (
+            f"{'左侧' if lx < 0.4 else ('右侧' if lx > 0.6 else '正面')}"
+            f"{'顶光' if ly < 0.4 else ('底光' if ly > 0.7 else '柔光')}"
+        )
+        temp_desc = (
+            lighting_alias
+            or ("暖金色调" if warmth > 15 else ("清冷蓝调" if warmth < -15 else "自然中性色温"))
+        )
+        title = str(raw_op.get("title") or f"{base_title} · AI重打光")[:200]
+        extra_s = f"，{extra}" if extra else ""
+        if lighting_alias and not dir_explicit and not has_explicit_coords:
+            light_spec = f"{lighting_alias}"
+            if raw_op.get("rim_light") is not None or raw_op.get("rimLight") is not None:
+                light_spec += f"，轮廓光强度 {int(round(rim))}%"
+        else:
+            light_spec = f"{dir_desc}，{temp_desc}，轮廓光强度 {int(round(rim))}%"
+        prompt = (
+            f"{base_prompt} · [AI 重新打光：{light_spec}，"
+            f"保留参考图构图、人物五官与主体材质结构不变，仅重塑画面光影层次与明暗反射{extra_s}]"
+        )
+        return title, prompt, params_patch
+
+    if mode == "erase":
+        erase_desc = (
+            str(raw_op.get("erase_target") or raw_op.get("description") or extra or "").strip()
+            or "涂抹/指定区域的多余元素"
+        )
+        title = str(raw_op.get("title") or f"{base_title} · 智能擦除")[:200]
+        prompt = (
+            f"{base_prompt} · [智能擦除：精准移除{erase_desc}，并用周围背景环境纹理自然无缝修补，"
+            "严格保持画面其余主体与构图细节完全不变]"
+        )
+        if str(raw_op.get("mask_url") or "").strip():
+            params_patch["mask_url"] = str(raw_op["mask_url"]).strip()
+        if isinstance(raw_op.get("mask_bbox_pct"), dict):
+            params_patch["mask_bbox_pct"] = dict(raw_op["mask_bbox_pct"])
+        elif raw_op.get("region_norm") is not None:
+            rn = raw_op.get("region_norm")
+            if isinstance(rn, dict):
+                if "w" in rn or "h" in rn:
+                    bx = _safe_float(rn.get("x"), 0.0)
+                    by = _safe_float(rn.get("y"), 0.0)
+                    bw = _safe_float(rn.get("w"), 0.0)
+                    bh = _safe_float(rn.get("h"), 0.0)
+                    scale = 100.0 if max(bx, by, bw, bh) <= 1.0 else 1.0
+                    params_patch["mask_bbox_pct"] = {
+                        "x": round(max(0.0, min(100.0, bx * scale)), 2),
+                        "y": round(max(0.0, min(100.0, by * scale)), 2),
+                        "w": round(max(0.0, min(100.0, bw * scale)), 2),
+                        "h": round(max(0.0, min(100.0, bh * scale)), 2),
+                    }
+                elif ("x0" in rn and "x1" in rn) or ("x1" in rn and "x2" in rn):
+                    if "x2" in rn:
+                        rx0, ry0 = _safe_float(rn.get("x1"), 0.0), _safe_float(rn.get("y1"), 0.0)
+                        rx1, ry1 = _safe_float(rn.get("x2"), 1.0), _safe_float(rn.get("y2"), 1.0)
+                    else:
+                        rx0, ry0 = _safe_float(rn.get("x0"), 0.0), _safe_float(rn.get("y0"), 0.0)
+                        rx1, ry1 = _safe_float(rn.get("x1"), 1.0), _safe_float(rn.get("y1"), 1.0)
+                    scale = 100.0 if max(rx0, ry0, rx1, ry1) <= 1.0 else 1.0
+                    x0_p = round(max(0.0, min(100.0, rx0 * scale)), 2)
+                    y0_p = round(max(0.0, min(100.0, ry0 * scale)), 2)
+                    x1_p = round(max(x0_p, min(100.0, rx1 * scale)), 2)
+                    y1_p = round(max(y0_p, min(100.0, ry1 * scale)), 2)
+                    params_patch["mask_bbox_pct"] = {
+                        "x": x0_p,
+                        "y": y0_p,
+                        "w": round(x1_p - x0_p, 2),
+                        "h": round(y1_p - y0_p, 2),
+                    }
+            elif isinstance(rn, (list, tuple)) and len(rn) == 4:
+                a, b, c, d = (_safe_float(v, 0.0) for v in rn)
+                scale = 100.0 if max(a, b, c, d) <= 1.0 else 1.0
+                x0_p = round(max(0.0, min(100.0, a * scale)), 2)
+                y0_p = round(max(0.0, min(100.0, b * scale)), 2)
+                x1_p = round(max(x0_p, min(100.0, c * scale)), 2)
+                y1_p = round(max(y0_p, min(100.0, d * scale)), 2)
+                params_patch["mask_bbox_pct"] = {
+                    "x": x0_p,
+                    "y": y0_p,
+                    "w": round(x1_p - x0_p, 2),
+                    "h": round(y1_p - y0_p, 2),
+                }
+        return title, prompt, params_patch
+
+    # `cutout`
+    title = str(raw_op.get("title") or f"{base_title} · 透明抠图")[:200]
+    prompt = extra or "保留参考图主体完整轮廓、细节与发丝边缘，精准去除背景输出纯透明底 PNG"
+    params_patch["transparent_bg"] = True
+    params_patch["background"] = "transparent"
+    return title, prompt, params_patch
+
+
 def _sanitize_production_bible_merge(
     prev_bible: dict[str, Any] | None,
     raw_op: dict[str, Any],
 ) -> dict[str, Any]:
-    """Merge & sanitize `{default_ratio, visual_style, negative_constraints, audio_pacing, updated_at}`."""
-    merged: dict[str, Any] = {}
-    base = prev_bible if isinstance(prev_bible, dict) else {}
-    for k in ("default_ratio", "visual_style", "negative_constraints", "audio_pacing"):
-        if k in base and base[k] is not None:
-            merged[k] = str(base[k]).strip()
+    """Merge & sanitize canvas/project `ProductionBible` via `sanitize_production_bible` (preserving expanded director fields)."""
+    from app.agents.character_cards import sanitize_production_bible
 
-    raw_ratio = raw_op.get("default_ratio", raw_op.get("ratio"))
-    if raw_ratio is not None:
-        r_str = str(raw_ratio).strip()
-        if r_str in VALID_BIBLE_RATIOS:
-            merged["default_ratio"] = r_str
-        elif not r_str:
-            merged.pop("default_ratio", None)
-
-    if "visual_style" in raw_op and raw_op.get("visual_style") is not None:
-        merged["visual_style"] = re.sub(r"\s+", " ", str(raw_op["visual_style"]).strip())[:600]
-
-    if "negative_constraints" in raw_op and raw_op.get("negative_constraints") is not None:
-        nc_val = raw_op["negative_constraints"]
-        if isinstance(nc_val, (list, tuple)):
-            nc_str = "；".join(str(x).strip() for x in nc_val if str(x).strip())
+    candidate: dict[str, Any] = copy.deepcopy(prev_bible) if isinstance(prev_bible, dict) else {}
+    for k, v in raw_op.items():
+        if k in ("op", "type", "scope") or v is None:
+            continue
+        if k == "negative_constraints" and isinstance(v, (list, tuple)):
+            candidate[k] = "；".join(str(x).strip() for x in v if str(x or "").strip())
+        elif k in ("ratio", "aspect_ratio") and "default_ratio" not in raw_op:
+            candidate["default_ratio"] = v
         else:
-            nc_str = str(nc_val).strip()
-        merged["negative_constraints"] = re.sub(r"\s+", " ", nc_str)[:600]
+            candidate[k] = v
 
-    if "audio_pacing" in raw_op and raw_op.get("audio_pacing") is not None:
-        merged["audio_pacing"] = re.sub(r"\s+", " ", str(raw_op["audio_pacing"]).strip())[:400]
-
-    merged.setdefault("default_ratio", "16:9")
-    merged.setdefault("visual_style", "")
-    merged.setdefault("negative_constraints", "")
-    merged.setdefault("audio_pacing", "")
-    merged["updated_at"] = datetime.now(UTC).isoformat()
-    return merged
+    now_iso = datetime.now(UTC).isoformat()
+    candidate["updated_at"] = now_iso
+    sanitized = sanitize_production_bible(candidate)
+    if sanitized is None:
+        return {
+            "default_ratio": "16:9",
+            "visual_style": "",
+            "negative_constraints": "",
+            "audio_pacing": "",
+            "updated_at": now_iso,
+        }
+    if not sanitized.get("default_ratio"):
+        sanitized["default_ratio"] = "16:9"
+    sanitized["updated_at"] = now_iso
+    return sanitized
 
 
 def _sort_storyboard_video_nodes(
@@ -422,7 +664,10 @@ async def _stage_a_and_b_prepare_media(
             "id": nd.id,
             "ref": None,
             "from_stage_b_ref": None,
+            "source_op_idx": None,
+            "source_sub_idx": 0,
             "node_type": nd.node_type,
+            "status": str(nd.status or "idle"),
             "title": nd.title or nd.node_type,
             "is_group": is_group_node(nd),
             "position_x": float(nd.position_x),
@@ -493,7 +738,7 @@ async def _stage_a_and_b_prepare_media(
         tok = str(token).strip()
         if tok in virtual_nodes:
             return virtual_nodes[tok]
-        nid = sim_aliases.resolve(tok)
+        nid = sim_aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None)
         if nid and nid in virtual_nodes:
             return virtual_nodes[nid]
         return None
@@ -636,7 +881,10 @@ async def _stage_a_and_b_prepare_media(
                 "id": f"virt_{idx}",
                 "ref": ref,
                 "from_stage_b_ref": None,
+                "source_op_idx": idx,
+                "source_sub_idx": 0,
                 "node_type": mod,
+                "status": "done" if (v_url or (mod == "text" and v_text)) else "idle",
                 "title": str(raw_op.get("title") or mod),
                 "is_group": False,
                 "position_x": 180.0 + idx * 40.0,
@@ -667,6 +915,8 @@ async def _stage_a_and_b_prepare_media(
                 ref = str(raw_op.get("ref") or "").strip() or None
                 dup_sp = _clone_vspec(src_sp)
                 dup_sp["id"] = f"virt_{idx}"
+                dup_sp["source_op_idx"] = idx
+                dup_sp["source_sub_idx"] = 0
                 dup_sp["title"] = str(raw_op.get("title") or f"{src_sp['title']} 副本")[:200]
                 dup_sp["orm_node"] = None
                 dup_sp["config"]["locked"] = False
@@ -693,6 +943,8 @@ async def _stage_a_and_b_prepare_media(
                         "id": f"virt_{idx}",
                         "ref": ref,
                         "from_stage_b_ref": None,
+                        "source_op_idx": idx,
+                        "source_sub_idx": 0,
                         "node_type": src_sp["node_type"],
                         "title": str(raw_op.get("title") or f"{src_sp['title']} v{ver_num}")[:200],
                         "is_group": False,
@@ -887,29 +1139,76 @@ async def _stage_a_and_b_prepare_media(
             continue
 
         if op_name == "move_nodes":
-            if str(raw_op.get("placement") or "").strip().lower() == "outside_group":
-                raw_mv_toks = _as_str_list(
-                    raw_op.get("targets") if "targets" in raw_op else raw_op.get("target")
-                )
-                detach_ids = {
-                    str(msp["id"])
-                    for tok in raw_mv_toks
-                    if (msp := _sim_resolve_spec(tok)) is not None and not msp["is_group"]
-                }
-                if detach_ids:
-                    for gk, gv in list(virtual_nodes.items()):
-                        if gv.get("is_group") and gk == str(gv["id"]):
-                            mids_g = [
-                                str(m) for m in list((gv.get("config") or {}).get("member_node_ids") or [])
+            mv_pl = str(raw_op.get("placement") or "").strip().lower()
+            mv_anc_tok = raw_op.get("anchor") or raw_op.get("anchor_ref") or raw_op.get("group")
+            mv_anc_sp = _sim_resolve_spec(str(mv_anc_tok)) if mv_anc_tok else None
+            raw_mv_toks = _as_str_list(
+                raw_op.get("targets") if "targets" in raw_op else raw_op.get("target")
+            )
+            mv_ids = [
+                str(msp["id"])
+                for tok in raw_mv_toks
+                if (msp := _sim_resolve_spec(tok)) is not None and not msp["is_group"]
+            ]
+            if mv_ids and mv_pl == "in_group" and mv_anc_sp is not None and mv_anc_sp.get("is_group"):
+                tgt_gid = str(mv_anc_sp["id"])
+                mv_id_set = set(mv_ids)
+                for gk, gv in list(virtual_nodes.items()):
+                    if gv.get("is_group") and gk == str(gv["id"]) and gk != tgt_gid:
+                        mids_g = [
+                            str(m)
+                            for m in list((gv.get("config") or {}).get("member_node_ids") or [])
+                        ]
+                        if any(m in mv_id_set for m in mids_g):
+                            upd_gv = _clone_vspec(gv)
+                            upd_gv["config"]["member_node_ids"] = [
+                                m for m in mids_g if m not in mv_id_set
                             ]
-                            if any(m in detach_ids for m in mids_g):
-                                upd_gv = _clone_vspec(gv)
-                                upd_gv["config"]["member_node_ids"] = [
-                                    m for m in mids_g if m not in detach_ids
-                                ]
-                                virtual_nodes[gk] = upd_gv
-                                if upd_gv.get("ref"):
-                                    virtual_nodes[str(upd_gv["ref"])] = upd_gv
+                            virtual_nodes[gk] = upd_gv
+                            if upd_gv.get("ref"):
+                                virtual_nodes[str(upd_gv["ref"])] = upd_gv
+                upd_tgt = _clone_vspec(virtual_nodes[tgt_gid])
+                cur_t_mids = [
+                    str(m) for m in list((upd_tgt.get("config") or {}).get("member_node_ids") or [])
+                ]
+                for mid_a in mv_ids:
+                    if mid_a not in cur_t_mids:
+                        cur_t_mids.append(mid_a)
+                upd_tgt["config"]["member_node_ids"] = cur_t_mids
+                virtual_nodes[tgt_gid] = upd_tgt
+                if upd_tgt.get("ref"):
+                    virtual_nodes[str(upd_tgt["ref"])] = upd_tgt
+            elif mv_ids and (mv_pl == "outside_group" or mv_anc_sp is not None):
+                anc_gid: str | None = None
+                if mv_anc_sp is not None:
+                    if mv_anc_sp.get("is_group"):
+                        anc_gid = str(mv_anc_sp["id"])
+                    else:
+                        for gk, gv in virtual_nodes.items():
+                            if gv.get("is_group") and gk == str(gv["id"]):
+                                if str(mv_anc_sp["id"]) in [
+                                    str(m)
+                                    for m in list((gv.get("config") or {}).get("member_node_ids") or [])
+                                ]:
+                                    anc_gid = gk
+                                    break
+                detach_ids = set(mv_ids)
+                for gk, gv in list(virtual_nodes.items()):
+                    if gv.get("is_group") and gk == str(gv["id"]):
+                        if mv_pl != "outside_group" and anc_gid is not None and gk == anc_gid:
+                            continue
+                        mids_g = [
+                            str(m)
+                            for m in list((gv.get("config") or {}).get("member_node_ids") or [])
+                        ]
+                        if any(m in detach_ids for m in mids_g):
+                            upd_gv = _clone_vspec(gv)
+                            upd_gv["config"]["member_node_ids"] = [
+                                m for m in mids_g if m not in detach_ids
+                            ]
+                            virtual_nodes[gk] = upd_gv
+                            if upd_gv.get("ref"):
+                                virtual_nodes[str(upd_gv["ref"])] = upd_gv
             continue
 
         if op_name == "connect":
@@ -966,6 +1265,36 @@ async def _stage_a_and_b_prepare_media(
                             and e["target_node_id"] == dst_d["id"]
                         )
                     ]
+            continue
+
+        if op_name in ("image_studio_prompt", "multi_angle", "relight", "erase", "cutout"):
+            ref_isp = str(raw_op.get("ref") or "").strip() or None
+            if ref_isp:
+                v_isp = {
+                    "id": f"virt_{idx}_{ref_isp}",
+                    "ref": ref_isp,
+                    "from_stage_b_ref": None,
+                    "source_op_idx": idx,
+                    "source_sub_idx": 0,
+                    "node_type": "image",
+                    "status": "idle",
+                    "title": str(raw_op.get("title") or op_name),
+                    "is_group": False,
+                    "position_x": 240.0 + idx * 40.0,
+                    "position_y": 180.0,
+                    "url": "",
+                    "object_key": None,
+                    "mime_type": "image/png",
+                    "last_frame_url": "",
+                    "text": "",
+                    "transcript": "",
+                    "prompt": str(raw_op.get("prompt") or ""),
+                    "output": {},
+                    "config": {},
+                    "orm_node": None,
+                    "auth_orm_node": None,
+                }
+                _register_virtual_spec(v_isp, ref=ref_isp)
             continue
 
         if op_name not in MEDIA_STUDIO_OPS:
@@ -1048,13 +1377,16 @@ async def _stage_a_and_b_prepare_media(
                     sim_aliases.bind_ref(ref_vc_a, str(upd_inp["id"]))
                     virtual_nodes[ref_vc_a] = upd_inp
             else:
-                for r_tok in ([ref_vc_a] if ref_vc_a else []) + refs_vc_a:
+                for seg_i, r_tok in enumerate(([ref_vc_a] if ref_vc_a else []) + refs_vc_a):
                     if r_tok:
                         v_seg = {
                             "id": f"virt_{idx}_{r_tok}",
                             "ref": r_tok,
                             "from_stage_b_ref": r_tok,
+                            "source_op_idx": idx,
+                            "source_sub_idx": seg_i,
                             "node_type": "video",
+                            "status": "done",
                             "title": tspec["title"],
                             "is_group": False,
                             "position_x": _safe_float(tspec.get("position_x"), 180.0) + 64.0,
@@ -1118,7 +1450,10 @@ async def _stage_a_and_b_prepare_media(
                     "id": f"virt_{idx}_{ref}",
                     "ref": ref,
                     "from_stage_b_ref": ref,
+                    "source_op_idx": idx,
+                    "source_sub_idx": 0,
                     "node_type": "image",
+                    "status": "done",
                     "title": str(raw_op.get("title") or f"{tspec['title']} · 帧"),
                     "is_group": False,
                     "position_x": _safe_float(tspec.get("position_x"), 180.0) + 64.0,
@@ -1136,6 +1471,84 @@ async def _stage_a_and_b_prepare_media(
                     "auth_orm_node": None,
                 }
                 _register_virtual_spec(v_frm, ref=ref)
+
+        elif op_name == "extend_video":
+            tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
+            if tspec is None or tspec["is_group"] or tspec["node_type"] != "video":
+                staged_media[idx] = {"ok": False, "error": "未找到目标视频节点"}
+                continue
+            if (not tspec["url"] and not tspec.get("from_stage_b_ref")) or is_svg_video_output(
+                tspec["output"]
+            ):
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": "目标视频节点尚未生成真实视频文件（若仍在生成中请先调用 await_generations()）",
+                }
+                continue
+            auth_err = await _verify_stage_a_spec_authorized(tspec, check_last_frame=True)
+            if auth_err:
+                staged_media[idx] = {"ok": False, "error": auth_err, "refused": True}
+                continue
+            ref_ev = str(raw_op.get("ref") or "").strip() or None
+            frame_ref_ev = str(raw_op.get("frame_ref") or "").strip() or None
+            stage_a_jobs[idx] = {
+                "op": "extend_video",
+                "target_spec": _clone_vspec(tspec),
+                "ref": ref_ev,
+                "frame_ref": frame_ref_ev,
+            }
+            if frame_ref_ev:
+                v_ev_frm = {
+                    "id": f"virt_{idx}_{frame_ref_ev}",
+                    "ref": frame_ref_ev,
+                    "from_stage_b_ref": frame_ref_ev,
+                    "source_op_idx": idx,
+                    "source_sub_idx": 0,
+                    "node_type": "image",
+                    "status": "done",
+                    "title": str(raw_op.get("frame_title") or f"{tspec['title']} · 尾帧"),
+                    "is_group": False,
+                    "position_x": _safe_float(tspec.get("position_x"), 180.0) + 64.0,
+                    "position_y": _safe_float(tspec.get("position_y"), 180.0),
+                    "url": "",
+                    "object_key": None,
+                    "mime_type": "image/png",
+                    "last_frame_url": "",
+                    "text": "",
+                    "transcript": "",
+                    "prompt": "",
+                    "output": {},
+                    "config": {},
+                    "orm_node": None,
+                    "auth_orm_node": None,
+                }
+                _register_virtual_spec(v_ev_frm, ref=frame_ref_ev)
+            if ref_ev:
+                v_ev_vid = {
+                    "id": f"virt_{idx}_{ref_ev}",
+                    "ref": ref_ev,
+                    "from_stage_b_ref": None,
+                    "source_op_idx": idx,
+                    "source_sub_idx": 1,
+                    "node_type": "video",
+                    "status": "idle",
+                    "title": str(raw_op.get("title") or f"{tspec['title']} · 续拍"),
+                    "is_group": False,
+                    "position_x": _safe_float(tspec.get("position_x"), 180.0) + 420.0,
+                    "position_y": _safe_float(tspec.get("position_y"), 180.0),
+                    "url": "",
+                    "object_key": None,
+                    "mime_type": "video/mp4",
+                    "last_frame_url": "",
+                    "text": "",
+                    "transcript": "",
+                    "prompt": str(raw_op.get("prompt") or ""),
+                    "output": {},
+                    "config": {"params": {"video_mode": "first_last"}},
+                    "orm_node": None,
+                    "auth_orm_node": None,
+                }
+                _register_virtual_spec(v_ev_vid, ref=ref_ev)
 
         elif op_name == "audio_clip":
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
@@ -1216,7 +1629,10 @@ async def _stage_a_and_b_prepare_media(
                     "id": f"virt_{idx}_{ref}",
                     "ref": ref,
                     "from_stage_b_ref": ref,
+                    "source_op_idx": idx,
+                    "source_sub_idx": 0,
                     "node_type": "text" if mode == "extract_subtitles" else "audio",
+                    "status": "done",
                     "title": tspec["title"],
                     "is_group": False,
                     "position_x": _safe_float(tspec.get("position_x"), 180.0),
@@ -1240,14 +1656,64 @@ async def _stage_a_and_b_prepare_media(
             if tspec is None or tspec["is_group"] or tspec["node_type"] != "image":
                 staged_media[idx] = {"ok": False, "error": "未找到目标图片节点"}
                 continue
+            mode_raw = str(raw_op.get("mode") or "split_grid").strip().lower()
+            if mode_raw not in VALID_IMAGE_PROCESS_MODES:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": (
+                        f"不支持的 image_process 模式: {mode_raw}；"
+                        "有效模式为: split_grid（宫格切图）、crop（裁剪）、resize（缩放）、"
+                        "relight（2D/AI重打光）、multi_angle（多角度重拍）、erase（智能擦除）、cutout（透明抠图）。"
+                        "如需风格迁移或大幅改图，请使用 create_node + connect(slot='reference') + generate。"
+                    ),
+                }
+                continue
+            is_prompt_studio_mode = (
+                mode_raw in ("multi_angle", "erase", "cutout")
+                or (
+                    mode_raw == "relight"
+                    and bool(raw_op.get("ai_relight", not bool(raw_op.get("deterministic", False))))
+                )
+            )
+            if is_prompt_studio_mode:
+                ref_ps = str(raw_op.get("ref") or "").strip() or None
+                staged_media[idx] = {
+                    "ok": True,
+                    "mode": mode_raw,
+                    "is_prompt_studio": True,
+                    "uploaded_keys": [],
+                }
+                if ref_ps:
+                    v_ps = {
+                        "id": f"virt_{idx}_{ref_ps}",
+                        "ref": ref_ps,
+                        "from_stage_b_ref": None,
+                        "source_op_idx": idx,
+                        "source_sub_idx": 0,
+                        "node_type": "image",
+                        "status": "idle",
+                        "title": str(raw_op.get("title") or f"{tspec['title']} · {mode_raw}"),
+                        "is_group": False,
+                        "position_x": _safe_float(tspec.get("position_x"), 180.0) + 64.0,
+                        "position_y": _safe_float(tspec.get("position_y"), 180.0),
+                        "url": "",
+                        "object_key": None,
+                        "mime_type": "image/png",
+                        "last_frame_url": "",
+                        "text": "",
+                        "transcript": "",
+                        "prompt": str(raw_op.get("prompt") or ""),
+                        "output": {},
+                        "config": {},
+                        "orm_node": None,
+                        "auth_orm_node": None,
+                    }
+                    _register_virtual_spec(v_ps, ref=ref_ps)
+                continue
             if not tspec["url"] and not tspec.get("from_stage_b_ref"):
                 staged_media[idx] = {"ok": False, "error": "目标图片节点尚未生成图片文件"}
                 continue
-            mode_raw = str(raw_op.get("mode") or "split_grid").strip().lower()
-            if mode_raw not in ("split_grid", "crop", "resize"):
-                staged_media[idx] = {"ok": False, "error": f"不支持的 image_process 模式: {mode_raw}"}
-                continue
-            save_as_new = True if mode_raw == "split_grid" else bool(raw_op.get("save_as_new", False))
+            save_as_new = True if mode_raw in ("split_grid", "relight") else bool(raw_op.get("save_as_new", False))
             if not save_as_new and tspec["orm_node"] is not None:
                 w_err = await _check_node_writable(tspec["orm_node"], deps)
                 if w_err:
@@ -1275,6 +1741,17 @@ async def _stage_a_and_b_prepare_media(
             )
             inplace_ref_ip = f"__inplace_{idx}" if not save_as_new else None
             job_tspec_ip = _clone_vspec(tspec)
+            relight_opts_a = (
+                {
+                    "light_x": raw_op.get("light_x", raw_op.get("lightX", 0.3)),
+                    "light_y": raw_op.get("light_y", raw_op.get("lightY", 0.25)),
+                    "brightness": raw_op.get("brightness", 1.08),
+                    "warmth": raw_op.get("warmth", 25.0),
+                    "rim_light": raw_op.get("rim_light", raw_op.get("rimLight", 35.0)),
+                }
+                if mode_raw == "relight"
+                else None
+            )
             stage_a_jobs[idx] = {
                 "op": "image_process",
                 "mode": mode_raw,
@@ -1285,6 +1762,7 @@ async def _stage_a_and_b_prepare_media(
                 "target_size": dict(raw_op["target_size"])
                 if isinstance(raw_op.get("target_size"), dict)
                 else None,
+                "relight_opts": relight_opts_a,
                 "save_as_new": save_as_new,
                 "inplace_ref": inplace_ref_ip,
                 "target_spec": job_tspec_ip,
@@ -1396,6 +1874,7 @@ async def _stage_a_and_b_prepare_media(
 
             clip_specs: list[dict[str, Any]] = []
             seen_vids: set[str] = set()
+            in_flight_vids: list[str] = []
             for vtok in raw_vid_tokens:
                 vspec = _sim_resolve_spec(vtok)
                 if vspec is None:
@@ -1404,14 +1883,20 @@ async def _stage_a_and_b_prepare_media(
                     grp_vspecs: list[dict[str, Any]] = []
                     for mid in list((vspec.get("config") or {}).get("member_node_ids") or []):
                         msp = _sim_resolve_spec(str(mid))
-                        if (
-                            msp is not None
-                            and not msp["is_group"]
-                            and msp["node_type"] == "video"
-                            and (msp["url"] or msp.get("from_stage_b_ref"))
-                            and not _is_svg_output(dict(msp.get("output") or {}))
+                        if msp is None or msp["is_group"] or msp["node_type"] != "video":
+                            continue
+                        if (msp["url"] or msp.get("from_stage_b_ref")) and not _is_svg_output(
+                            dict(msp.get("output") or {})
                         ):
                             grp_vspecs.append(msp)
+                        elif str(msp.get("status") or "").lower() in (
+                            "pending",
+                            "queued",
+                            "generating",
+                            "needs_review",
+                        ):
+                            m_al = sim_aliases.alias_of(str(msp["id"]))
+                            in_flight_vids.append(f"{m_al}「{msp.get('title', '')}」({msp.get('status')})")
                     grp_vspecs = _sort_storyboard_video_specs(grp_vspecs, sim_edges)
                     for gm in grp_vspecs:
                         gid_m = str(gm["id"])
@@ -1424,11 +1909,26 @@ async def _stage_a_and_b_prepare_media(
                     ):
                         seen_vids.add(str(vspec["id"]))
                         clip_specs.append(_clone_vspec(vspec))
+                    elif str(vspec.get("status") or "").lower() in (
+                        "pending",
+                        "queued",
+                        "generating",
+                        "needs_review",
+                    ):
+                        v_al = sim_aliases.alias_of(str(vspec["id"]))
+                        in_flight_vids.append(f"{v_al}「{vspec.get('title', '')}」({vspec.get('status')})")
 
             if not clip_specs:
+                if in_flight_vids:
+                    err_rc = (
+                        f"目标视频仍在生成中（{'、'.join(in_flight_vids[:6])}），"
+                        "请先调用 await_generations() 等待生成完成后再执行 export_rough_cut"
+                    )
+                else:
+                    err_rc = "未找到可合成的已生成视频分镜节点"
                 staged_media[idx] = {
                     "ok": False,
-                    "error": "未找到可合成的已生成视频分镜节点",
+                    "error": err_rc,
                 }
                 continue
 
@@ -1539,6 +2039,10 @@ async def _stage_a_and_b_prepare_media(
             cut_res: Literal["720p", "1080p"] = "1080p" if res_str == "1080p" else "720p"
             trans_str = str(raw_op.get("transition") or "cut").strip().lower()
             cut_trans: Literal["cut", "fade"] = "fade" if trans_str == "fade" else "cut"
+            cam_raw = str(raw_op.get("clip_audio_mode") or "duck").strip().lower()
+            clip_aud_mode: Literal["keep", "duck", "mute"] = (
+                "keep" if cam_raw == "keep" else ("mute" if cam_raw == "mute" else "duck")
+            )
             ref = str(raw_op.get("ref") or "").strip() or None
 
             stage_a_jobs[idx] = {
@@ -1554,6 +2058,7 @@ async def _stage_a_and_b_prepare_media(
                 "resolution": cut_res,
                 "ratio": str(raw_op.get("ratio") or "auto").strip() or "auto",
                 "transition": cut_trans,
+                "clip_audio_mode": clip_aud_mode,
                 "ref": ref,
             }
             if ref:
@@ -1561,7 +2066,10 @@ async def _stage_a_and_b_prepare_media(
                     "id": f"virt_{idx}_{ref}",
                     "ref": ref,
                     "from_stage_b_ref": ref,
+                    "source_op_idx": idx,
+                    "source_sub_idx": 0,
                     "node_type": "video",
+                    "status": "done",
                     "title": str(raw_op.get("title") or "分镜粗剪成片"),
                     "is_group": False,
                     "position_x": 360.0,
@@ -1802,10 +2310,10 @@ async def _stage_a_and_b_prepare_media(
                                     "last_frame_url": "",
                                 }
 
-                    elif op_type == "extract_video_frame":
+                    elif op_type in ("extract_video_frame", "extend_video"):
                         tspec = _hydrate_from_staged_ref(job["target_spec"])
-                        which = job["which"]
-                        ts_sec = job["timestamp_sec"]
+                        which = "last" if op_type == "extend_video" else job["which"]
+                        ts_sec = None if op_type == "extend_video" else job["timestamp_sec"]
                         fast_last_url = (
                             tspec.get("last_frame_url") or ""
                             if (which == "last" and ts_sec is None)
@@ -1872,8 +2380,11 @@ async def _stage_a_and_b_prepare_media(
                             "timestamp_sec": ts_sec,
                             "uploaded_keys": op_uploaded_keys,
                         }
-                        if job["ref"]:
-                            staged_ref_outputs[job["ref"]] = {
+                        frame_ref_b = (
+                            job.get("frame_ref") if op_type == "extend_video" else job.get("ref")
+                        )
+                        if frame_ref_b:
+                            staged_ref_outputs[str(frame_ref_b)] = {
                                 "url": stored_f.public_url,
                                 "object_key": stored_f.object_key,
                             }
@@ -1992,99 +2503,138 @@ async def _stage_a_and_b_prepare_media(
                                     _load_and_probe_aud
                                 )
 
-                                asr_txt = ""
-                                trans_fn = _audio_clip_mod._transcribe_via_volcengine_if_configured
-                                is_patched_fn = (
-                                    getattr(trans_fn, "__module__", "") != "app.services.audio_clip"
-                                )
-                                loaded_aud_media = LoadedMedia(
-                                    mime_type=aud_mime,
-                                    url=str(tspec.get("url") or ""),
-                                    size=len(raw_aud_bytes) if raw_aud_bytes else 0,
-                                    data=raw_aud_bytes,
-                                    local_path=in_path,
-                                )
-                                if is_patched_fn:
-                                    asr_txt = await trans_fn(
-                                        db=db,
-                                        requester_user_id=str(job.get("eff_uid") or ""),
-                                        audio_url=str(tspec.get("url") or ""),
-                                        aout=dict(tspec.get("output") or {}),
-                                        media=loaded_aud_media,
-                                        storage=deps.storage,
-                                    )
-                                    await _release_clean_read_tx()
-                                elif job.get("user_models") is not None:
-                                    try:
-                                        u_models = job["user_models"]
-                                        aud_llm, aud_id = u_models.resolve_llm(
-                                            u_models.default_spec("audio_understanding")
-                                        )
-                                        a_url = str(tspec.get("url") or "")
-                                        a_out_d = dict(tspec.get("output") or {})
-                                        is_ext_pub = _is_public_http_url(
-                                            a_url
-                                        ) and not _is_local_storage_backed(
-                                            a_out_d, a_url, deps.storage
-                                        )
-                                        audio_urls: list[str] = []
-                                        file_ids: list[dict[str, str]] = []
-                                        if is_ext_pub:
-                                            audio_urls = [a_url]
-                                        elif loaded_aud_media.data and aud_mime.startswith("audio/"):
-                                            audio_urls = [loaded_aud_media.to_data_uri()]
-                                        elif hasattr(aud_llm, "upload_media_file"):
-                                            fid = await aud_llm.upload_media_file(in_path)
-                                            file_ids = [{"type": "input_audio", "file_id": fid}]
-                                        if audio_urls or file_ids:
-                                            asr_res = await aud_llm.generate_text(
-                                                TextGenerationRequest(
-                                                    model_id=aud_id,
-                                                    prompt=(
-                                                        "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
-                                                        "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
-                                                    ),
-                                                    audio_urls=audio_urls,
-                                                    file_ids=file_ids,
-                                                    thinking_enabled=False,
-                                                )
-                                            )
-                                            cleaned_asr = (asr_res.text or "").strip()
-                                            if cleaned_asr not in (
-                                                "无",
-                                                "无人声",
-                                                "（无人声）",
-                                                "(无人声)",
-                                                "空",
-                                            ):
-                                                asr_txt = cleaned_asr
-                                    except Exception:
-                                        asr_txt = ""
-
-                                raw_txt = (
-                                    asr_txt
-                                    or job["dialogue_hint"]
+                                # Zero-cost TTS alignment first: reuse clean hint/transcript/TTS prompt before calling multimodal LLM!
+                                aud_purpose_b = str(
+                                    ((tspec.get("config") or {}).get("params") or {}).get("purpose")
+                                    or ""
+                                ).strip().lower()
+                                is_voice_or_default = aud_purpose_b not in ("music", "sfx")
+                                local_clean_txt = (
+                                    job["dialogue_hint"]
                                     or tspec["transcript"]
                                     or (
                                         tspec["text"]
-                                        if not _is_generic_upload_prompt(tspec["text"])
+                                        if is_voice_or_default
+                                        and not _is_generic_upload_prompt(tspec["text"])
                                         else ""
                                     )
                                     or (
                                         tspec["prompt"]
-                                        if not _is_generic_upload_prompt(tspec["prompt"])
+                                        if is_voice_or_default
+                                        and not _is_generic_upload_prompt(tspec["prompt"])
                                         else ""
                                     )
                                 ).strip()
+
+                                asr_txt = ""
+                                asr_cost_cny = 0.0
+                                if not local_clean_txt:
+                                    trans_fn = _audio_clip_mod._transcribe_via_volcengine_if_configured
+                                    is_patched_fn = (
+                                        getattr(trans_fn, "__module__", "")
+                                        != "app.services.audio_clip"
+                                    )
+                                    loaded_aud_media = LoadedMedia(
+                                        mime_type=aud_mime,
+                                        url=str(tspec.get("url") or ""),
+                                        size=len(raw_aud_bytes) if raw_aud_bytes else 0,
+                                        data=raw_aud_bytes,
+                                        local_path=in_path,
+                                    )
+                                    if is_patched_fn:
+                                        asr_txt = await trans_fn(
+                                            db=db,
+                                            requester_user_id=str(job.get("eff_uid") or ""),
+                                            audio_url=str(tspec.get("url") or ""),
+                                            aout=dict(tspec.get("output") or {}),
+                                            media=loaded_aud_media,
+                                            storage=deps.storage,
+                                        )
+                                        await _release_clean_read_tx()
+                                    elif job.get("user_models") is not None:
+                                        try:
+                                            u_models = job["user_models"]
+                                            aud_llm, aud_id = u_models.resolve_llm(
+                                                u_models.default_spec("audio_understanding")
+                                            )
+                                            a_url = str(tspec.get("url") or "")
+                                            a_out_d = dict(tspec.get("output") or {})
+                                            is_ext_pub = _is_public_http_url(
+                                                a_url
+                                            ) and not _is_local_storage_backed(
+                                                a_out_d, a_url, deps.storage
+                                            )
+                                            audio_urls: list[str] = []
+                                            file_ids: list[dict[str, str]] = []
+                                            if is_ext_pub:
+                                                audio_urls = [a_url]
+                                            elif loaded_aud_media.data and aud_mime.startswith("audio/"):
+                                                audio_urls = [loaded_aud_media.to_data_uri()]
+                                            elif hasattr(aud_llm, "upload_media_file"):
+                                                fid = await aud_llm.upload_media_file(in_path)
+                                                file_ids = [{"type": "input_audio", "file_id": fid}]
+                                            if audio_urls or file_ids:
+                                                asr_res = await aud_llm.generate_text(
+                                                    TextGenerationRequest(
+                                                        model_id=aud_id,
+                                                        prompt=(
+                                                            "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
+                                                            "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
+                                                        ),
+                                                        audio_urls=audio_urls,
+                                                        file_ids=file_ids,
+                                                        thinking_enabled=False,
+                                                    )
+                                                )
+                                                u_d = dict(getattr(asr_res, "usage", None) or {})
+                                                in_t = int(
+                                                    u_d.get("prompt_tokens")
+                                                    or u_d.get("input_tokens")
+                                                    or 0
+                                                )
+                                                out_t = int(
+                                                    u_d.get("completion_tokens")
+                                                    or u_d.get("output_tokens")
+                                                    or 0
+                                                )
+                                                if in_t > 0 or out_t > 0:
+                                                    asr_cost_cny = round(
+                                                        max(
+                                                            0.005,
+                                                            (in_t / 1_000_000.0) * 0.8
+                                                            + (out_t / 1_000_000.0) * 2.0,
+                                                        ),
+                                                        6,
+                                                    )
+                                                else:
+                                                    asr_cost_cny = 0.02
+                                                cleaned_asr = (asr_res.text or "").strip()
+                                                if cleaned_asr not in (
+                                                    "无",
+                                                    "无人声",
+                                                    "（无人声）",
+                                                    "(无人声)",
+                                                    "空",
+                                                ):
+                                                    asr_txt = cleaned_asr
+                                        except Exception:
+                                            asr_txt = ""
+
+                                if asr_cost_cny > 0:
+                                    deps.cost.tools_cny = round(
+                                        deps.cost.tools_cny + asr_cost_cny, 6
+                                    )
+
+                                raw_txt = (local_clean_txt or asr_txt).strip()
                                 if not raw_txt:
                                     raise ValueError(
                                         "未能从音频识别出人声台词（若为纯器乐或未配置语音识别密钥，"
                                         "可通过 dialogue_hint 传入台词文本生成时间轴 SRT）"
                                     )
                                 srt = build_normalized_srt(raw_txt, eff_dur)
-                                return srt, eff_dur
+                                return srt, eff_dur, asr_cost_cny
 
-                            srt_text, sub_dur = await asyncio.wait_for(
+                            srt_text, sub_dur, sub_llm_cost = await asyncio.wait_for(
                                 _run_sub_extract_stage_b(),
                                 timeout=STAGE_B_OP_TIMEOUT_SEC,
                             )
@@ -2093,6 +2643,7 @@ async def _stage_a_and_b_prepare_media(
                                 "mode": "extract_subtitles",
                                 "srt_text": srt_text,
                                 "duration": round(sub_dur, 2),
+                                "llm_cost_cny": sub_llm_cost,
                                 "uploaded_keys": [],
                             }
                             if job["ref"]:
@@ -2118,6 +2669,7 @@ async def _stage_a_and_b_prepare_media(
                                 grid=job["grid"],
                                 crop_pct=job["crop_pct"],
                                 target_size=job["target_size"],
+                                relight_opts=job.get("relight_opts"),
                             )
 
                         tiles = await asyncio.wait_for(
@@ -2289,6 +2841,7 @@ async def _stage_a_and_b_prepare_media(
                                 ratio=job["ratio"],
                                 transition=job["transition"],
                                 work_dir=tmp_dir,
+                                clip_audio_mode=job.get("clip_audio_mode", "duck"),
                                 clip_voiceover_paths=vo_paths,
                                 node_ratio_hints=rc_ratio_hints,
                                 node_dim_hints=rc_dim_hints,
@@ -2308,12 +2861,30 @@ async def _stage_a_and_b_prepare_media(
                         )
                         op_uploaded_keys.append(stored_rc.object_key)
                         all_uploaded_keys.append(stored_rc.object_key)
-                        clip_tokens_rc = [
-                            str(cs["id"])
-                            if not str(cs["id"]).startswith("virt_")
-                            else str(cs.get("ref") or cs.get("from_stage_b_ref") or "")
-                            for cs in hydrated_clips
-                        ]
+
+                        def _spec_stage_c_ref(sp_obj: dict[str, Any] | None) -> tuple[str, tuple[int, int] | None]:
+                            if not sp_obj:
+                                return "", None
+                            sp_id = str(sp_obj.get("id") or "")
+                            if not sp_id.startswith("virt_"):
+                                return sp_id, None
+                            tok_c = str(sp_obj.get("ref") or sp_obj.get("from_stage_b_ref") or "")
+                            if tok_c.startswith("__"):
+                                tok_c = str(sp_obj.get("ref") or "")
+                            op_idx_s = sp_obj.get("source_op_idx")
+                            sub_idx_s = int(sp_obj.get("source_sub_idx") or 0)
+                            op_ref = (int(op_idx_s), sub_idx_s) if op_idx_s is not None else None
+                            return tok_c, op_ref
+
+                        clip_tokens_rc: list[str] = []
+                        clip_op_refs_rc: list[tuple[int, int] | None] = []
+                        for cs in hydrated_clips:
+                            ct_val, cop_val = _spec_stage_c_ref(cs)
+                            clip_tokens_rc.append(ct_val)
+                            clip_op_refs_rc.append(cop_val)
+                        aud_tok_rc, aud_op_ref_rc = _spec_stage_c_ref(hydrated_aud)
+                        bgm_tok_rc, bgm_op_ref_rc = _spec_stage_c_ref(hydrated_bgm)
+                        sub_tok_rc, sub_op_ref_rc = _spec_stage_c_ref(job["sub_spec"])
                         staged_media[idx] = {
                             "ok": True,
                             "stored": stored_rc,
@@ -2328,44 +2899,18 @@ async def _stage_a_and_b_prepare_media(
                                 if not str(cs["id"]).startswith("virt_")
                             ],
                             "clip_tokens": clip_tokens_rc,
+                            "clip_op_refs": clip_op_refs_rc,
                             "clip_count": len(hydrated_clips),
                             "first_thumb": str(
                                 hydrated_clips[0]["output"].get("thumbnail_url")
                                 or stored_rc.public_url
                             ),
-                            "aud_node_id": (
-                                str(hydrated_aud["id"])
-                                if not str(hydrated_aud["id"]).startswith("virt_")
-                                else str(
-                                    hydrated_aud.get("ref")
-                                    or hydrated_aud.get("from_stage_b_ref")
-                                    or ""
-                                )
-                            )
-                            if hydrated_aud
-                            else None,
-                            "bgm_node_id": (
-                                str(hydrated_bgm["id"])
-                                if not str(hydrated_bgm["id"]).startswith("virt_")
-                                else str(
-                                    hydrated_bgm.get("ref")
-                                    or hydrated_bgm.get("from_stage_b_ref")
-                                    or ""
-                                )
-                            )
-                            if hydrated_bgm
-                            else None,
-                            "sub_node_id": (
-                                str(job["sub_spec"]["id"])
-                                if not str(job["sub_spec"]["id"]).startswith("virt_")
-                                else str(
-                                    job["sub_spec"].get("ref")
-                                    or job["sub_spec"].get("from_stage_b_ref")
-                                    or ""
-                                )
-                            )
-                            if job["sub_spec"]
-                            else None,
+                            "aud_node_id": aud_tok_rc or None,
+                            "aud_op_ref": aud_op_ref_rc,
+                            "bgm_node_id": bgm_tok_rc or None,
+                            "bgm_op_ref": bgm_op_ref_rc,
+                            "sub_node_id": sub_tok_rc or None,
+                            "sub_op_ref": sub_op_ref_rc,
                             "uploaded_keys": op_uploaded_keys,
                         }
                         if job["ref"]:
@@ -2552,13 +3097,42 @@ async def execute_canvas_ops_batch(
     renamed_canvas_title: str | None = None
     deferred_sse_events: list[tuple[str, CanvasEvent]] = []
     unused_stage_b_keys: list[str] = []
+    stage_c_created_ids_by_op: dict[int, list[str]] = defaultdict(list)
+    touched_character_cards = False
+    folder_bible_ratio_loaded = False
+    folder_bible_ratio_cache: str | None = None
+
+    def _record_op_node(op_idx: int, nid: str) -> None:
+        if nid not in stage_c_created_ids_by_op[op_idx]:
+            stage_c_created_ids_by_op[op_idx].append(nid)
+
+    async def _get_bible_default_ratio() -> str | None:
+        nonlocal folder_bible_ratio_loaded, folder_bible_ratio_cache
+        c_pb = (canvas.settings or {}).get("production_bible")
+        if isinstance(c_pb, dict):
+            r_c = str(c_pb.get("default_ratio") or "").strip()
+            if r_c:
+                return r_c
+        if canvas.folder_id:
+            if not folder_bible_ratio_loaded:
+                folder_bible_ratio_loaded = True
+                from app.models.folder import CanvasFolder
+
+                fld_pb = await db.get(CanvasFolder, canvas.folder_id)
+                if fld_pb is not None:
+                    f_pb = (fld_pb.settings or {}).get("production_bible")
+                    if isinstance(f_pb, dict):
+                        r_f = str(f_pb.get("default_ratio") or "").strip()
+                        folder_bible_ratio_cache = r_f or None
+            return folder_bible_ratio_cache
+        return None
 
     def _touch(nid: str) -> None:
         if nid not in touched_node_ids:
             touched_node_ids.append(nid)
 
     def _resolve_node(token: str | None) -> CanvasNode | None:
-        nid = deps.aliases.resolve(token)
+        nid = deps.aliases.resolve(token, preferred_ids=deps.selected_node_ids or None)
         if not nid or nid in removed_node_ids:
             return None
         return by_id.get(nid)
@@ -2805,6 +3379,16 @@ async def execute_canvas_ops_batch(
                     results_lines.append(f"#{idx + 1} create_node 失败: {model_err}")
                     continue
                 is_auto_model = False
+                if model_str is not None and modality in ("image", "video"):
+                    model_str, was_guarded = enforce_economy_tier_model_guard(
+                        modality,
+                        model_str,
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        params=params_dict,
+                    )
+                    if was_guarded:
+                        is_auto_model = True
                 if model_str is None and modality in ("image", "video") and raw_op.get("attachment_index") is None:
                     model_str = resolve_smart_default_node_model(
                         modality,
@@ -2816,6 +3400,7 @@ async def execute_canvas_ops_batch(
                         batch_modality_count=max(1, batch_create_counts.get(modality, 1)),
                         batch_has_video=batch_create_has_video,
                         has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
+                        remaining_budget_cny=deps.cost.remaining_cny,
                     )
                     is_auto_model = True
                 card_color = raw_op.get("card_color") or raw_op.get("color")
@@ -2824,7 +3409,15 @@ async def execute_canvas_ops_batch(
                     if "pin_colors" in raw_op
                     else raw_op.get("pin_color")
                 )
-                est_w, est_h = _estimate_node_dimensions(modality, params_dict, text_str)
+                bible_ratio_cn: str | None = None
+                if (
+                    modality in ("image", "video")
+                    and not str(params_dict.get("ratio") or params_dict.get("aspect_ratio") or "").strip()
+                ):
+                    bible_ratio_cn = await _get_bible_default_ratio()
+                est_w, est_h = _estimate_node_dimensions(
+                    modality, params_dict, text_str, default_ratio=bible_ratio_cn
+                )
 
                 active_nodes_now = [n for n in all_nodes if n.id not in removed_node_ids]
                 px, py = _compute_semantic_position(
@@ -2979,6 +3572,7 @@ async def execute_canvas_ops_batch(
                 await db.flush()
                 all_nodes.append(new_node)
                 by_id[new_node.id] = new_node
+                _record_op_node(idx, new_node.id)
                 alias = deps.aliases.register_node(new_node, ref=ref)
                 upserted_nodes[new_node.id] = new_node
                 _touch(new_node.id)
@@ -2999,7 +3593,14 @@ async def execute_canvas_ops_batch(
             elif op_name == "update_node":
                 target = _resolve_node(str(raw_op.get("target") or ""))
                 if target is None or is_group_node(target):
-                    results_lines.append(f"#{idx + 1} update_node 失败: 未找到目标节点")
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(f"#{idx + 1} update_node 失败: 未找到目标节点{hint}")
                     continue
                 err = await _check_node_writable(target, deps)
                 if err:
@@ -3034,6 +3635,8 @@ async def execute_canvas_ops_batch(
                                 prompt=upd_prompt_s,
                                 params=upd_params_d,
                                 has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
+                                is_refining_existing_output=_node_has_content(target),
+                                remaining_budget_cny=deps.cost.remaining_cny,
                             )
                             if target.node_type in ("image", "video")
                             else get_default_node_model_spec(target.node_type)
@@ -3048,8 +3651,24 @@ async def execute_canvas_ops_batch(
                         if upd_m_err is not None:
                             results_lines.append(f"#{idx + 1} update_node 失败: {upd_m_err}")
                             continue
+                        was_upd_guarded = False
+                        eff_upd_params = {
+                            **dict(cfg.get("params") or {}),
+                            **(dict(raw_op["params"]) if isinstance(raw_op.get("params"), dict) else {}),
+                        }
+                        if norm_upd_m is not None and target.node_type in ("image", "video"):
+                            norm_upd_m, was_upd_guarded = enforce_economy_tier_model_guard(
+                                target.node_type,
+                                norm_upd_m,
+                                media_tier=getattr(deps, "media_tier", "auto"),
+                                user_text=deps.latest_user_text or deps.goal,
+                                params=eff_upd_params,
+                            )
                         cfg["model"] = norm_upd_m
-                        cfg.pop("model_source", None)
+                        if was_upd_guarded:
+                            cfg["model_source"] = "auto"
+                        else:
+                            cfg.pop("model_source", None)
                         if norm_upd_m:
                             model_switch_note = f", 模型→{format_node_model_label(norm_upd_m)}"
                 if raw_op.get("prompt") is not None:
@@ -3121,7 +3740,14 @@ async def execute_canvas_ops_batch(
             elif op_name == "duplicate_node":
                 src = _resolve_node(str(raw_op.get("target") or ""))
                 if src is None or is_group_node(src):
-                    results_lines.append(f"#{idx + 1} duplicate_node 失败: 未找到目标节点")
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(f"#{idx + 1} duplicate_node 失败: 未找到目标节点{hint}")
                     continue
                 ref = str(raw_op.get("ref") or "").strip() or None
                 placement_dup = str(raw_op.get("placement") or "right_of").strip().lower()
@@ -3166,6 +3792,7 @@ async def execute_canvas_ops_batch(
                 await db.flush()
                 all_nodes.append(dup)
                 by_id[dup.id] = dup
+                _record_op_node(idx, dup.id)
                 alias = deps.aliases.register_node(dup, ref=ref)
                 upserted_nodes[dup.id] = dup
                 _touch(dup.id)
@@ -3188,10 +3815,21 @@ async def execute_canvas_ops_batch(
                         seen_mv.add(nd.id)
                         valid_targets.append(nd)
                 if not valid_targets:
-                    results_lines.append(f"#{idx + 1} move_nodes 失败: 未找到目标节点")
+                    hint = _format_missing_node_hint(
+                        raw_targets[0] if raw_targets else None,
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=None,
+                    )
+                    results_lines.append(f"#{idx + 1} move_nodes 失败: 未找到目标节点{hint}")
                     continue
                 placement = str(raw_op.get("placement") or "").strip().lower() or None
-                anchor_tok = raw_op.get("anchor") or raw_op.get("anchor_ref")
+                anchor_tok = (
+                    raw_op.get("anchor") or raw_op.get("anchor_ref") or raw_op.get("group")
+                )
+                if not placement and raw_op.get("group"):
+                    placement = "in_group"
                 anchor_nd = _resolve_node(str(anchor_tok)) if anchor_tok else None
                 dx = _safe_float(raw_op.get("dx"), 0.0)
                 dy = _safe_float(raw_op.get("dy"), 0.0)
@@ -3207,7 +3845,14 @@ async def execute_canvas_ops_batch(
                     before = _node_snapshot(nd)
                     mw, mh = get_node_dimensions(nd)
                     if placement:
-                        eff_anchor = anchor_nd if t_idx == 0 else valid_targets[t_idx - 1]
+                        if (
+                            placement == "in_group"
+                            and anchor_nd is not None
+                            and is_group_node(anchor_nd)
+                        ):
+                            eff_anchor = anchor_nd
+                        else:
+                            eff_anchor = anchor_nd if t_idx == 0 else valid_targets[t_idx - 1]
                         if (
                             placement == "outside_group"
                             and eff_anchor is None
@@ -3261,23 +3906,75 @@ async def execute_canvas_ops_batch(
                                             "before": mbefore,
                                         }
                                     )
-                    elif placement == "outside_group":
-                        for g_cand in all_nodes:
-                            if g_cand.id in removed_node_ids or not is_group_node(g_cand):
-                                continue
-                            gcfg_mv = dict(g_cand.config or {})
-                            mids_mv = list(gcfg_mv.get("member_node_ids") or [])
-                            if nd.id in mids_mv:
-                                _record_group_before_once(g_cand)
-                                gcfg_mv["member_node_ids"] = [m for m in mids_mv if m != nd.id]
-                                g_cand.config = gcfg_mv
-                                flag_modified(g_cand, "config")
-                                upserted_nodes[g_cand.id] = g_cand
-                                affected_groups.add(g_cand.id)
+                    elif (
+                        placement == "in_group"
+                        and anchor_nd is not None
+                        and is_group_node(anchor_nd)
+                    ):
+                        old_grp_mv = _find_containing_group(nd.id, all_nodes, removed_node_ids)
+                        if (
+                            old_grp_mv is not None
+                            and old_grp_mv.id != anchor_nd.id
+                            and await _check_node_writable(old_grp_mv, deps) is None
+                        ):
+                            _record_group_before_once(old_grp_mv)
+                            og_cfg_mv = dict(old_grp_mv.config or {})
+                            og_cfg_mv["member_node_ids"] = [
+                                m for m in list(og_cfg_mv.get("member_node_ids") or []) if m != nd.id
+                            ]
+                            old_grp_mv.config = og_cfg_mv
+                            flag_modified(old_grp_mv, "config")
+                            upserted_nodes[old_grp_mv.id] = old_grp_mv
+                            affected_groups.add(old_grp_mv.id)
+                        if await _check_node_writable(anchor_nd, deps) is None:
+                            _record_group_before_once(anchor_nd)
+                            tg_cfg_mv = dict(anchor_nd.config or {})
+                            tg_mids = list(tg_cfg_mv.get("member_node_ids") or [])
+                            if nd.id not in tg_mids:
+                                tg_mids.append(nd.id)
+                                tg_cfg_mv["member_node_ids"] = tg_mids
+                                anchor_nd.config = tg_cfg_mv
+                                flag_modified(anchor_nd, "config")
+                            upserted_nodes[anchor_nd.id] = anchor_nd
+                            affected_groups.add(anchor_nd.id)
                     else:
-                        grp = _find_containing_group(nd.id, all_nodes, removed_node_ids)
-                        if grp is not None:
-                            affected_groups.add(grp.id)
+                        old_grp_mv = _find_containing_group(nd.id, all_nodes, removed_node_ids)
+                        should_detach = False
+                        if old_grp_mv is not None:
+                            if placement == "outside_group":
+                                should_detach = True
+                            elif anchor_nd is not None:
+                                if is_group_node(anchor_nd):
+                                    # Anchoring a grouped node relative to another group or outside its own group detaches it
+                                    if anchor_nd.id != old_grp_mv.id or placement in (
+                                        "right_of",
+                                        "left_of",
+                                        "above",
+                                        "below",
+                                        "outside_group",
+                                    ):
+                                        should_detach = True
+                                else:
+                                    anchor_grp = _find_containing_group(
+                                        anchor_nd.id, all_nodes, removed_node_ids
+                                    )
+                                    if anchor_grp is None or anchor_grp.id != old_grp_mv.id:
+                                        should_detach = True
+                        if should_detach and old_grp_mv is not None:
+                            if await _check_node_writable(old_grp_mv, deps) is None:
+                                _record_group_before_once(old_grp_mv)
+                                gcfg_mv = dict(old_grp_mv.config or {})
+                                gcfg_mv["member_node_ids"] = [
+                                    m
+                                    for m in list(gcfg_mv.get("member_node_ids") or [])
+                                    if m != nd.id
+                                ]
+                                old_grp_mv.config = gcfg_mv
+                                flag_modified(old_grp_mv, "config")
+                                upserted_nodes[old_grp_mv.id] = old_grp_mv
+                                affected_groups.add(old_grp_mv.id)
+                        elif old_grp_mv is not None:
+                            affected_groups.add(old_grp_mv.id)
 
                 for gid in affected_groups:
                     grp = by_id.get(gid)
@@ -3305,8 +4002,9 @@ async def execute_canvas_ops_batch(
                         continue
                     if is_group_node(nd):
                         seen_del.add(nd.id)
-                        immediate_nodes.append(nd)
                         if delete_members:
+                            grp_confirm_members: list[CanvasNode] = []
+                            grp_empty_members: list[CanvasNode] = []
                             for mid in list(dict(nd.config or {}).get("member_node_ids") or []):
                                 mnd = by_id.get(mid)
                                 if mnd is None or mnd.id in seen_del or mnd.id in removed_node_ids:
@@ -3317,9 +4015,19 @@ async def execute_canvas_ops_batch(
                                     continue
                                 seen_del.add(mnd.id)
                                 if _node_has_content(mnd):
-                                    confirm_nodes.append(mnd)
+                                    grp_confirm_members.append(mnd)
                                 else:
-                                    immediate_nodes.append(mnd)
+                                    grp_empty_members.append(mnd)
+                            if grp_confirm_members:
+                                # Keep outer group AND all its members intact until the user confirms!
+                                confirm_nodes.append(nd)
+                                confirm_nodes.extend(grp_confirm_members)
+                                confirm_nodes.extend(grp_empty_members)
+                            else:
+                                immediate_nodes.append(nd)
+                                immediate_nodes.extend(grp_empty_members)
+                        else:
+                            immediate_nodes.append(nd)
                     else:
                         seen_del.add(nd.id)
                         if _node_has_content(nd):
@@ -3327,6 +4035,7 @@ async def execute_canvas_ops_batch(
                         else:
                             immediate_nodes.append(nd)
 
+                immediate_node_ids = {n.id for n in immediate_nodes}
                 affected_groups_del: set[str] = set()
                 for nd in immediate_nodes:
                     attached_edges = [
@@ -3349,7 +4058,7 @@ async def execute_canvas_ops_batch(
                         upserted_edges.pop(e.id, None)
                         await db.delete(e)
                     grp = _find_containing_group(nd.id, all_nodes, removed_node_ids)
-                    if grp is not None and grp.id not in seen_del and grp.id not in removed_node_ids:
+                    if grp is not None and grp.id not in immediate_node_ids and grp.id not in removed_node_ids:
                         _record_group_before_once(grp)
                         gcfg = dict(grp.config or {})
                         gcfg["member_node_ids"] = [
@@ -3401,7 +4110,17 @@ async def execute_canvas_ops_batch(
                 src = _resolve_node(str(raw_op.get("source") or ""))
                 dst = _resolve_node(str(raw_op.get("target") or ""))
                 if src is None or dst is None or is_group_node(src) or is_group_node(dst):
-                    results_lines.append(f"#{idx + 1} connect 失败: 源或目标节点不存在或为分组")
+                    missing_tok = (
+                        str(raw_op.get("source") or "")
+                        if (src is None or is_group_node(src))
+                        else str(raw_op.get("target") or "")
+                    )
+                    hint = _format_missing_node_hint(
+                        missing_tok, all_nodes, removed_node_ids, deps.aliases, want_group=False
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} connect 失败: 源或目标节点不存在或为分组{hint}"
+                    )
                     continue
                 if src.id == dst.id:
                     results_lines.append(f"#{idx + 1} connect 失败: 禁止节点自环连线")
@@ -3423,41 +4142,95 @@ async def execute_canvas_ops_batch(
                     ),
                     None,
                 )
-                if dup_edge is not None:
-                    if has_slot_key:
-                        before_meta = copy.deepcopy(dict(dup_edge.edge_meta or {}))
-                        prev_slot_dup, _ = normalize_edge_slot(before_meta.get("slot"))
-                        updated_meta = dict(before_meta)
-                        if slot_val:
-                            updated_meta["slot"] = slot_val
-                        else:
-                            updated_meta.pop("slot", None)
-                        dup_edge.edge_meta = updated_meta
-                        flag_modified(dup_edge, "edge_meta")
-                        upserted_edges[dup_edge.id] = dup_edge
-                        _touch(src.id)
+                if dup_edge is not None and not has_slot_key:
+                    results_lines.append(f"#{idx + 1} 连线已存在，跳过重复连接")
+                    continue
+
+                val_res = validate_agent_connection(
+                    source=src,
+                    target=dst,
+                    all_nodes=all_nodes,
+                    all_edges=all_edges,
+                    requested_slot=slot_val,
+                    exclude_edge_id=dup_edge.id if dup_edge is not None else None,
+                    removed_node_ids=removed_node_ids,
+                    removed_edge_ids=removed_edge_ids,
+                )
+                if not val_res.ok:
+                    results_lines.append(f"#{idx + 1} connect 失败: {val_res.reason}")
+                    continue
+
+                # Replace any superseded unique-slot (`first_frame` / `last_frame`) edge cleanly
+                for rep_eid in val_res.replace_edge_ids:
+                    rep_edge = edge_by_id.get(rep_eid)
+                    if rep_edge is None or rep_edge.id in removed_edge_ids:
+                        continue
+                    rep_slot, _ = normalize_edge_slot((rep_edge.edge_meta or {}).get("slot"))
+                    rep_src = by_id.get(rep_edge.source_node_id)
+                    new_changeset_entries.append(
+                        {"kind": "delete_edge", "before": _edge_snapshot(rep_edge)}
+                    )
+                    removed_edge_ids.add(rep_edge.id)
+                    upserted_edges.pop(rep_edge.id, None)
+                    await db.delete(rep_edge)
+                    if rep_slot in ("first_frame", "last_frame") and rep_src is not None:
+                        await _clear_stale_slot_frame_url_if_matching(rep_src, dst, rep_slot)
+
+                # Auto-upgrade text-only downstream model when connecting multimodal input
+                if val_res.upgrade_target_model:
+                    if await _check_node_writable(dst, deps) is None:
+                        dst_before_up = _node_snapshot(dst)
+                        dcfg_up = dict(dst.config or {})
+                        dcfg_up["model"] = val_res.upgrade_target_model
+                        dcfg_up["model_source"] = "auto"
+                        dst.config = dcfg_up
+                        flag_modified(dst, "config")
+                        upserted_nodes[dst.id] = dst
                         _touch(dst.id)
                         new_changeset_entries.append(
                             {
-                                "kind": "update_edge",
-                                "edge_id": dup_edge.id,
-                                "before_edge_meta": before_meta,
+                                "kind": "update_node",
+                                "node_id": dst.id,
+                                "title": dst.title,
+                                "before": dst_before_up,
                             }
                         )
-                        if prev_slot_dup in ("first_frame", "last_frame") and slot_val != prev_slot_dup:
-                            await _clear_stale_slot_frame_url_if_matching(src, dst, prev_slot_dup)
-                        slot_note = f"（槽位已更新为 {slot_val}）" if slot_val else "（已清除槽位）"
-                        src_al = deps.aliases.alias_of(src.id)
-                        dst_al = deps.aliases.alias_of(dst.id)
-                        results_lines.append(
-                            f"#{idx + 1} 已更新连线 {src_al} -> {dst_al}{slot_note}"
-                        )
-                        summary_tags.append("更新连线槽位")
+
+                notice_suffix = f"（{val_res.notice}）" if val_res.notice else ""
+
+                if dup_edge is not None:
+                    before_meta = copy.deepcopy(dict(dup_edge.edge_meta or {}))
+                    prev_slot_dup, _ = normalize_edge_slot(before_meta.get("slot"))
+                    updated_meta = dict(before_meta)
+                    if slot_val:
+                        updated_meta["slot"] = slot_val
                     else:
-                        results_lines.append(f"#{idx + 1} 连线已存在，跳过重复连接")
+                        updated_meta.pop("slot", None)
+                    dup_edge.edge_meta = updated_meta
+                    flag_modified(dup_edge, "edge_meta")
+                    upserted_edges[dup_edge.id] = dup_edge
+                    _touch(src.id)
+                    _touch(dst.id)
+                    new_changeset_entries.append(
+                        {
+                            "kind": "update_edge",
+                            "edge_id": dup_edge.id,
+                            "before_edge_meta": before_meta,
+                        }
+                    )
+                    if prev_slot_dup in ("first_frame", "last_frame") and slot_val != prev_slot_dup:
+                        await _clear_stale_slot_frame_url_if_matching(src, dst, prev_slot_dup)
+                    slot_note = f"（槽位已更新为 {slot_val}）" if slot_val else "（已清除槽位）"
+                    src_al = deps.aliases.alias_of(src.id)
+                    dst_al = deps.aliases.alias_of(dst.id)
+                    results_lines.append(
+                        f"#{idx + 1} 已更新连线 {src_al} -> {dst_al}{slot_note}{notice_suffix}"
+                    )
+                    summary_tags.append("更新连线槽位")
                     continue
 
-                edge_meta_new = {"slot": slot_val} if slot_val else {}
+                eff_slot = slot_val if has_slot_key else val_res.resolved_slot
+                edge_meta_new = {"slot": eff_slot} if eff_slot else {}
                 edge = CanvasEdge(
                     id=generate_id("edg"),
                     canvas_id=deps.canvas_id,
@@ -3473,9 +4246,9 @@ async def execute_canvas_ops_batch(
                 _touch(src.id)
                 _touch(dst.id)
                 new_changeset_entries.append({"kind": "create_edge", "edge_id": edge.id})
-                slot_suffix = f" [slot={slot_val}]" if slot_val else ""
+                slot_suffix = f" [slot={eff_slot}]" if eff_slot else ""
                 results_lines.append(
-                    f"#{idx + 1} 已连接 {deps.aliases.alias_of(src.id)} -> {deps.aliases.alias_of(dst.id)}{slot_suffix}"
+                    f"#{idx + 1} 已连接 {deps.aliases.alias_of(src.id)} -> {deps.aliases.alias_of(dst.id)}{slot_suffix}{notice_suffix}"
                 )
                 summary_tags.append("连线")
 
@@ -3541,7 +4314,9 @@ async def execute_canvas_ops_batch(
                     old_grp = already_grouped_map.get(nd.id)
                     if old_grp is not None:
                         if not regroup:
-                            results_lines.append(f"#{idx + 1} 跳过已在其他组内的节点「{nd.title}」")
+                            results_lines.append(
+                                f"#{idx + 1} 跳过已在其他组内的节点「{nd.title}」（如需跨组重组，请传 regroup=true）"
+                            )
                             continue
                         if await _check_node_writable(old_grp, deps) is not None:
                             results_lines.append(f"#{idx + 1} 跳过锁定组内的节点「{nd.title}」")
@@ -3649,7 +4424,14 @@ async def execute_canvas_ops_batch(
             elif op_name == "ungroup":
                 grp = _resolve_node(str(raw_op.get("target") or ""))
                 if grp is None or not is_group_node(grp):
-                    results_lines.append(f"#{idx + 1} ungroup 失败: 未找到目标分组")
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=True,
+                    )
+                    results_lines.append(f"#{idx + 1} ungroup 失败: 未找到目标分组{hint}")
                     continue
                 err = await _check_node_writable(grp, deps)
                 if err:
@@ -3672,7 +4454,14 @@ async def execute_canvas_ops_batch(
             elif op_name == "update_group":
                 grp = _resolve_node(str(raw_op.get("target") or ""))
                 if grp is None or not is_group_node(grp):
-                    results_lines.append(f"#{idx + 1} update_group 失败: 未找到目标分组")
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=True,
+                    )
+                    results_lines.append(f"#{idx + 1} update_group 失败: 未找到目标分组{hint}")
                     continue
                 err = await _check_node_writable(grp, deps)
                 if err:
@@ -3688,26 +4477,52 @@ async def execute_canvas_ops_batch(
                 if raw_op.get("color") is not None and str(raw_op["color"]) in VALID_GROUP_COLORS:
                     gcfg["group_color"] = str(raw_op["color"])
 
-                other_grouped: set[str] = set()
+                regroup_ug = bool(raw_op.get("regroup", False))
+                other_grouped_map: dict[str, CanvasNode] = {}
                 for nd in all_nodes:
                     if nd.id not in removed_node_ids and nd.id != grp.id and is_group_node(nd):
-                        other_grouped.update(
-                            list(dict(nd.config or {}).get("member_node_ids") or [])
-                        )
+                        for mid in list(dict(nd.config or {}).get("member_node_ids") or []):
+                            other_grouped_map[str(mid)] = nd
 
+                skipped_grouped_titles: list[str] = []
+                touched_old_groups: set[str] = set()
                 for tok in _as_str_list(raw_op.get("add_members")):
                     m = _resolve_node(tok)
-                    if (
-                        m
-                        and not is_group_node(m)
-                        and m.id not in members
-                        and m.id not in other_grouped
-                    ):
-                        members.append(m.id)
+                    if not m or is_group_node(m) or m.id in members:
+                        continue
+                    old_g = other_grouped_map.get(m.id)
+                    if old_g is not None:
+                        if not regroup_ug:
+                            skipped_grouped_titles.append(f"{deps.aliases.alias_of(m.id)}「{m.title}」")
+                            continue
+                        if await _check_node_writable(old_g, deps) is not None:
+                            skipped_grouped_titles.append(
+                                f"{deps.aliases.alias_of(m.id)}「{m.title}」(原组锁定)"
+                            )
+                            continue
+                        _record_group_before_once(old_g)
+                        og_cfg = dict(old_g.config or {})
+                        og_cfg["member_node_ids"] = [
+                            x for x in list(og_cfg.get("member_node_ids") or []) if x != m.id
+                        ]
+                        old_g.config = og_cfg
+                        flag_modified(old_g, "config")
+                        upserted_nodes[old_g.id] = old_g
+                        touched_old_groups.add(old_g.id)
+                    members.append(m.id)
+
+                for og_id in touched_old_groups:
+                    og_nd = by_id.get(og_id)
+                    if og_nd is not None and og_nd.id not in removed_node_ids:
+                        _recompute_group_bounds(
+                            og_nd, by_id, push_apart=False, removed_ids=removed_node_ids
+                        )
+                        upserted_nodes[og_nd.id] = og_nd
+
                 rm_ids = {
                     nid
                     for tok in _as_str_list(raw_op.get("remove_members"))
-                    if (nid := deps.aliases.resolve(tok))
+                    if (nid := deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None))
                 }
                 if rm_ids:
                     members = [m for m in members if m not in rm_ids]
@@ -3717,8 +4532,14 @@ async def execute_canvas_ops_batch(
                 _sync_group_bounds(grp, push_apart=True)
                 deps.aliases.register_node(grp)
                 _touch(grp.id)
+                skip_warn = (
+                    f"；⚠️ 以下节点已在其他组内被跳过：{'、'.join(skipped_grouped_titles)}"
+                    "（如需跨组移入，请传 regroup=true）"
+                    if skipped_grouped_titles
+                    else ""
+                )
                 results_lines.append(
-                    f"#{idx + 1} 已更新分组「{grp.title}」（现含 {len(members)} 个节点）"
+                    f"#{idx + 1} 已更新分组「{grp.title}」（现含 {len(members)} 个节点）{skip_warn}"
                 )
                 summary_tags.append("更新分组")
 
@@ -3867,7 +4688,16 @@ async def execute_canvas_ops_batch(
                 target = _resolve_node(str(raw_op.get("target") or ""))
                 ver_num = _safe_int(raw_op.get("version"), 1)
                 if target is None or is_group_node(target):
-                    results_lines.append(f"#{idx + 1} set_active_version 失败: 未找到目标节点")
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} set_active_version 失败: 未找到目标节点{hint}"
+                    )
                     continue
                 err = await _check_node_writable(target, deps)
                 if err:
@@ -3925,7 +4755,14 @@ async def execute_canvas_ops_batch(
                 target = _resolve_node(str(raw_op.get("target") or ""))
                 ver_num = _safe_int(raw_op.get("version"), 1)
                 if target is None or is_group_node(target):
-                    results_lines.append(f"#{idx + 1} split_version 失败: 未找到目标节点")
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(f"#{idx + 1} split_version 失败: 未找到目标节点{hint}")
                     continue
                 versions = list(dict(target.output or {}).get("versions") or [])
                 chosen = next(
@@ -3971,6 +4808,7 @@ async def execute_canvas_ops_batch(
                 await db.flush()
                 all_nodes.append(new_nd)
                 by_id[new_nd.id] = new_nd
+                _record_op_node(idx, new_nd.id)
                 alias = deps.aliases.register_node(new_nd, ref=ref)
                 upserted_nodes[new_nd.id] = new_nd
                 _touch(new_nd.id)
@@ -4026,7 +4864,14 @@ async def execute_canvas_ops_batch(
                     if nd is not None and not is_group_node(nd) and nd not in pin_nodes:
                         pin_nodes.append(nd)
                 if not pin_nodes:
-                    results_lines.append(f"#{idx + 1} pin 失败: 未找到目标节点")
+                    hint = _format_missing_node_hint(
+                        raw_targets[0] if raw_targets else None,
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(f"#{idx + 1} pin 失败: 未找到目标节点{hint}")
                     continue
 
                 raw_color_input = (
@@ -4063,6 +4908,7 @@ async def execute_canvas_ops_batch(
                     target.config = cfg
                     flag_modified(target, "config")
                     upserted_nodes[target.id] = target
+                    _record_op_node(idx, target.id)
                     _touch(target.id)
                     updated_pins += 1
                     new_changeset_entries.append(
@@ -4230,7 +5076,14 @@ async def execute_canvas_ops_batch(
             elif op_name == "save_to_assets":
                 target = _resolve_node(str(raw_op.get("target") or ""))
                 if target is None or is_group_node(target):
-                    results_lines.append(f"#{idx + 1} save_to_assets 失败: 未找到目标节点")
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(f"#{idx + 1} save_to_assets 失败: 未找到目标节点{hint}")
                     continue
                 cfg_sta = dict(target.config or {})
                 out = dict(target.output or {})
@@ -5017,6 +5870,7 @@ async def execute_canvas_ops_batch(
                         canvas.settings = c_settings
                         flag_modified(canvas, "settings")
                         merged_bundled_count = len(cards_to_add)
+                        touched_character_cards = True
                         for added_c in cards_to_add:
                             added_saved = next(
                                 (
@@ -5074,46 +5928,153 @@ async def execute_canvas_ops_batch(
                 summary_tags.append("重命名画布")
 
             elif op_name == "upsert_production_bible":
-                c_settings = dict(canvas.settings or {})
-                raw_prev_bible = c_settings.get("production_bible")
-                prev_bible = (
-                    copy.deepcopy(raw_prev_bible) if isinstance(raw_prev_bible, dict) else None
-                )
-                merged_bible = _sanitize_production_bible_merge(prev_bible, raw_op)
-                c_settings["production_bible"] = merged_bible
-                canvas.settings = c_settings
-                flag_modified(canvas, "settings")
-                deferred_sse_events = [
-                    ev_pair
-                    for ev_pair in deferred_sse_events
-                    if ev_pair[1].type != "canvas.settings.updated"
-                ]
-                deferred_sse_events.append(
-                    (
-                        deps.canvas_id,
-                        CanvasEvent(
-                            type="canvas.settings.updated",
-                            canvas_id=deps.canvas_id,
-                            run_id=deps.run_id or None,
-                            thread_id=deps.thread_id,
-                            data={
-                                "production_bible": merged_bible,
-                                "settings": {"production_bible": merged_bible},
-                            },
-                        ),
+                from app.api.deps import resolve_folder_access
+                from app.models.folder import CanvasFolder
+
+                req_pb_scope = str(raw_op.get("scope") or "canvas").strip().lower()
+                pb_is_folder = False
+                pb_folder: CanvasFolder | None = None
+                if req_pb_scope in ("project", "folder") and canvas.folder_id:
+                    fld_pb_stmt = (
+                        select(CanvasFolder)
+                        .where(CanvasFolder.id == canvas.folder_id)
+                        .execution_options(populate_existing=True)
                     )
-                )
-                new_changeset_entries.append(
-                    {
-                        "kind": "upsert_production_bible",
-                        "before_bible": prev_bible,
-                    }
-                )
-                results_lines.append(
-                    f"#{idx + 1} 已更新画布创作圣经 ProductionBible"
-                    f"（默认画幅 {merged_bible.get('default_ratio')}）"
-                )
-                summary_tags.append("更新创作圣经")
+                    if is_pg:
+                        fld_pb_stmt = fld_pb_stmt.with_for_update()
+                    fld_pb_cand = await db.scalar(fld_pb_stmt)
+                    if fld_pb_cand is not None:
+                        if deps.requester_user_id:
+                            can_edit_pb_fld, _ = await resolve_folder_access(
+                                db, fld_pb_cand, deps.requester_user_id
+                            )
+                        else:
+                            can_edit_pb_fld = True
+                        if can_edit_pb_fld:
+                            pb_is_folder = True
+                            pb_folder = fld_pb_cand
+
+                if pb_is_folder and pb_folder is not None:
+                    f_pb_settings = dict(pb_folder.settings or {})
+                    raw_prev_bible = f_pb_settings.get("production_bible")
+                    prev_bible = (
+                        copy.deepcopy(raw_prev_bible)
+                        if isinstance(raw_prev_bible, dict)
+                        else None
+                    )
+                    merged_bible = _sanitize_production_bible_merge(prev_bible, raw_op)
+                    f_pb_settings["production_bible"] = merged_bible
+                    pb_folder.settings = f_pb_settings
+                    pb_folder.updated_at = datetime.now(UTC)
+                    flag_modified(pb_folder, "settings")
+                    folder_bible_ratio_loaded = True
+                    folder_bible_ratio_cache = str(merged_bible.get("default_ratio") or "").strip() or None
+                    sibling_pb_cids = list(
+                        (
+                            await db.scalars(
+                                select(Canvas.id).where(Canvas.folder_id == pb_folder.id)
+                            )
+                        ).all()
+                    )
+                    from app.agents.character_cards import merge_production_bible
+
+                    cur_canvas_pb = (canvas.settings or {}).get("production_bible")
+                    for cid_pb in list(dict.fromkeys([deps.canvas_id, *sibling_pb_cids])):
+                        eff_pb_payload = (
+                            merge_production_bible(merged_bible, cur_canvas_pb)
+                            if cid_pb == deps.canvas_id
+                            else merged_bible
+                        )
+                        deferred_sse_events.append(
+                            (
+                                cid_pb,
+                                CanvasEvent(
+                                    type="canvas.settings.updated",
+                                    canvas_id=cid_pb,
+                                    run_id=deps.run_id or None,
+                                    thread_id=deps.thread_id if cid_pb == deps.canvas_id else None,
+                                    data={
+                                        "scope": "folder",
+                                        "folder_id": pb_folder.id,
+                                        "production_bible": eff_pb_payload,
+                                        "settings": {"production_bible": eff_pb_payload},
+                                    },
+                                ),
+                            )
+                        )
+                    new_changeset_entries.append(
+                        {
+                            "kind": "upsert_production_bible",
+                            "scope": "folder",
+                            "folder_id": pb_folder.id,
+                            "before_bible": prev_bible,
+                            "after_updated_at": str(merged_bible.get("updated_at") or ""),
+                        }
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} 已更新项目级创作圣经 ProductionBible"
+                        f"（默认画幅 {merged_bible.get('default_ratio')}）"
+                    )
+                    summary_tags.append("更新创作圣经")
+                else:
+                    c_settings = dict(canvas.settings or {})
+                    raw_prev_bible = c_settings.get("production_bible")
+                    prev_bible = (
+                        copy.deepcopy(raw_prev_bible)
+                        if isinstance(raw_prev_bible, dict)
+                        else None
+                    )
+                    merged_bible = _sanitize_production_bible_merge(prev_bible, raw_op)
+                    c_settings["production_bible"] = merged_bible
+                    canvas.settings = c_settings
+                    flag_modified(canvas, "settings")
+                    deferred_sse_events = [
+                        ev_pair
+                        for ev_pair in deferred_sse_events
+                        if ev_pair[1].type != "canvas.settings.updated"
+                    ]
+                    from app.agents.character_cards import merge_production_bible
+
+                    eff_canvas_pb = merged_bible
+                    if canvas.folder_id:
+                        fld_for_pb = await db.get(CanvasFolder, canvas.folder_id)
+                        if fld_for_pb is not None:
+                            eff_canvas_pb = (
+                                merge_production_bible(
+                                    (fld_for_pb.settings or {}).get("production_bible"),
+                                    merged_bible,
+                                )
+                                or merged_bible
+                            )
+                    deferred_sse_events.append(
+                        (
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="canvas.settings.updated",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                thread_id=deps.thread_id,
+                                data={
+                                    "production_bible": eff_canvas_pb,
+                                    "settings": {"production_bible": eff_canvas_pb},
+                                },
+                            ),
+                        )
+                    )
+                    new_changeset_entries.append(
+                        {
+                            "kind": "upsert_production_bible",
+                            "scope": "canvas",
+                            "folder_id": None,
+                            "before_bible": prev_bible,
+                            "after_updated_at": str(merged_bible.get("updated_at") or ""),
+                        }
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} 已更新画布创作圣经 ProductionBible"
+                        f"（默认画幅 {merged_bible.get('default_ratio')}）"
+                    )
+                    summary_tags.append("更新创作圣经")
 
             elif op_name == "upsert_character_card":
                 from app.agents.character_cards import MAX_CHARACTER_CARDS, sanitize_character_cards
@@ -5317,6 +6278,7 @@ async def execute_canvas_ops_batch(
                         )
                     )
 
+                touched_character_cards = True
                 new_changeset_entries.append(
                     {
                         "kind": "upsert_character_card",
@@ -5440,6 +6402,7 @@ async def execute_canvas_ops_batch(
                     if sub_nid_vc and sub_nid_vc in by_id and sub_nid_vc not in removed_node_ids:
                         _create_edge_internal(sub_nid_vc, target.id)
                     upserted_nodes[target.id] = target
+                    _record_op_node(idx, target.id)
                     _touch(target.id)
                     new_changeset_entries.append(
                         {
@@ -5543,6 +6506,7 @@ async def execute_canvas_ops_batch(
                         await db.flush()
                         all_nodes.append(seg_nd)
                         by_id[seg_nd.id] = seg_nd
+                        _record_op_node(idx, seg_nd.id)
                         seg_ref = (
                             refs_vc[s_i]
                             if s_i < len(refs_vc)
@@ -5683,6 +6647,7 @@ async def execute_canvas_ops_batch(
                 await db.flush()
                 all_nodes.append(frame_nd)
                 by_id[frame_nd.id] = frame_nd
+                _record_op_node(idx, frame_nd.id)
                 al_f = deps.aliases.register_node(frame_nd, ref=ref_f)
                 if ref_f:
                     deps.aliases.bind_ref(ref_f, frame_nd.id)
@@ -5697,6 +6662,255 @@ async def execute_canvas_ops_batch(
                     f"#{idx + 1} 已提取视频{which_label}为图片节点 {al_f}「{frame_title}」({fw}x{fh})"
                 )
                 summary_tags.append("视频抽帧")
+
+            elif op_name == "extend_video":
+                s_res = staged_media.get(idx)
+                if not s_res or not s_res.get("ok"):
+                    err_msg = (s_res or {}).get("error") or "视频续拍尾帧预处理失败"
+                    results_lines.append(f"#{idx + 1} extend_video 失败: {err_msg}")
+                    continue
+
+                target = _resolve_node(str(raw_op.get("target") or ""))
+                if target is None or is_group_node(target) or target.node_type != "video":
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(f"#{idx + 1} extend_video 失败: 目标视频节点不存在{hint}")
+                    continue
+
+                stored_f = s_res["stored"]
+                fw, fh = int(s_res["width"]), int(s_res["height"])
+                fmime = str(s_res["mime_type"])
+                ref_ev = str(raw_op.get("ref") or "").strip() or None
+                frame_ref_ev = str(raw_op.get("frame_ref") or "").strip() or None
+                placement_ev = str(raw_op.get("placement") or "right_of").strip().lower()
+
+                frame_title = (
+                    str(raw_op.get("frame_title") or "").strip()[:200]
+                    or f"{target.title} · 续拍尾帧"
+                )
+                frame_ratio = _infer_ratio_bucket(fw, fh)
+                t_out_ev = dict(target.output or {})
+                t_params_ev = dict((target.config or {}).get("params") or {})
+                vid_ratio = str(
+                    raw_op.get("ratio")
+                    or (
+                        (raw_op.get("params") or {}).get("ratio")
+                        if isinstance(raw_op.get("params"), dict)
+                        else ""
+                    )
+                ).strip() or str(t_out_ev.get("ratio") or t_params_ev.get("ratio") or frame_ratio)
+
+                f_cw, f_ch = _estimate_node_dimensions("image", {"ratio": frame_ratio})
+                fpx, fpy = _compute_semantic_position(
+                    placement=placement_ev,
+                    anchor_node=target,
+                    nodes=[n for n in all_nodes if n.id not in removed_node_ids],
+                    selected_ids=[],
+                    point_anchor=None,
+                    viewport_rect=deps.viewport_rect,
+                    node_w=f_cw,
+                    node_h=f_ch,
+                )
+                frame_nid = generate_id("nod")
+                ast_ev = Asset(
+                    id=generate_id("ast"),
+                    canvas_id=deps.canvas_id,
+                    media_type="image",
+                    storage_provider=stored_f.provider,
+                    object_key=stored_f.object_key,
+                    public_url=stored_f.public_url,
+                    thumbnail_url=stored_f.public_url,
+                    mime_type=fmime,
+                    file_size=stored_f.size,
+                    meta={
+                        "user_id": deps.requester_user_id or canvas.user_id,
+                        "source_node_id": frame_nid,
+                        "title": frame_title,
+                        "saved": False,
+                    },
+                )
+                db.add(ast_ev)
+
+                badge_img = MODALITY_BADGES["image"]
+                now_iso = datetime.now(UTC).isoformat()
+                base_f_out = {
+                    "url": stored_f.public_url,
+                    "thumbnail_url": stored_f.public_url,
+                    "object_key": stored_f.object_key,
+                    "asset_id": ast_ev.id,
+                    "mime_type": fmime,
+                    "size_bytes": stored_f.size,
+                    "width": fw,
+                    "height": fh,
+                    "ratio": frame_ratio,
+                }
+                frame_nd = CanvasNode(
+                    id=frame_nid,
+                    canvas_id=deps.canvas_id,
+                    node_type="image",
+                    title=frame_title,
+                    status="done",
+                    execution_mode="agent",
+                    position_x=fpx,
+                    position_y=fpy,
+                    width=f_cw,
+                    height=f_ch,
+                    config={
+                        "prompt": frame_title,
+                        "params": {"ratio": frame_ratio},
+                        "model": None,
+                        "locked": False,
+                        "agent_name": badge_img["name"],
+                        "agent_color": badge_img["color"],
+                        "agent_role": badge_img["role_label"],
+                    },
+                    output={
+                        **base_f_out,
+                        "active_version": 1,
+                        "versions": [
+                            {
+                                "version": 1,
+                                "prompt": frame_title,
+                                "created_at": now_iso,
+                                **base_f_out,
+                            }
+                        ],
+                        "error": None,
+                    },
+                    summary=f"续拍尾帧 ({fw}x{fh})"[:110],
+                    version=1,
+                )
+                db.add(frame_nd)
+                await db.flush()
+                all_nodes.append(frame_nd)
+                by_id[frame_nd.id] = frame_nd
+                _record_op_node(idx, frame_nd.id)
+                al_ef = deps.aliases.register_node(frame_nd, ref=frame_ref_ev)
+                if frame_ref_ev:
+                    deps.aliases.bind_ref(frame_ref_ev, frame_nd.id)
+                upserted_nodes[frame_nd.id] = frame_nd
+                _touch(frame_nd.id)
+                _create_edge_internal(target.id, frame_nd.id)
+                _auto_enroll_derived_node(target, frame_nd, placement_ev)
+                new_changeset_entries.append(
+                    {"kind": "create_node", "node_id": frame_nd.id, "title": frame_nd.title}
+                )
+
+                # Create downstream video node wired via `slot="first_frame"`
+                vid_title = (
+                    str(raw_op.get("title") or "").strip()[:200]
+                    or f"{target.title} · 续拍"
+                )
+                vid_prompt = (
+                    str(raw_op.get("prompt") or "").strip()
+                    or f"无缝承接「{target.title}」尾帧画面继续推进动作与镜头"
+                )
+                vid_params = dict(raw_op.get("params") or {}) if isinstance(raw_op.get("params"), dict) else {}
+                vid_params.setdefault("ratio", vid_ratio)
+                if t_params_ev.get("resolution") and "resolution" not in vid_params:
+                    vid_params["resolution"] = t_params_ev["resolution"]
+                if raw_op.get("duration") is not None and "duration" not in vid_params:
+                    vid_params["duration"] = raw_op.get("duration")
+                vid_params["video_mode"] = "first_last"
+                vid_params["first_frame_url"] = stored_f.public_url
+
+                raw_ev_m = raw_op.get("model") or (target.config or {}).get("model")
+                vid_model, vid_m_err = normalize_node_model_spec("video", raw_ev_m)
+                if vid_m_err is not None:
+                    vid_model = None
+                ev_is_auto = False
+                if vid_model is not None:
+                    vid_model, ev_guarded = enforce_economy_tier_model_guard(
+                        "video",
+                        vid_model,
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        params=vid_params,
+                    )
+                    if ev_guarded:
+                        ev_is_auto = True
+                if vid_model is None:
+                    vid_model = resolve_smart_default_node_model(
+                        "video",
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        title=vid_title,
+                        prompt=vid_prompt,
+                        params=vid_params,
+                        has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
+                        remaining_budget_cny=deps.cost.remaining_cny,
+                    )
+                    ev_is_auto = True
+
+                v_cw, v_ch = _estimate_node_dimensions("video", vid_params)
+                vpx, vpy = _compute_semantic_position(
+                    placement="right_of",
+                    anchor_node=frame_nd,
+                    nodes=[n for n in all_nodes if n.id not in removed_node_ids],
+                    selected_ids=[],
+                    point_anchor=None,
+                    viewport_rect=deps.viewport_rect,
+                    node_w=v_cw,
+                    node_h=v_ch,
+                )
+                badge_vid = MODALITY_BADGES["video"]
+                vid_cfg: dict[str, Any] = {
+                    "prompt": vid_prompt,
+                    "params": vid_params,
+                    "model": vid_model,
+                    "locked": False,
+                    "agent_name": badge_vid["name"],
+                    "agent_color": badge_vid["color"],
+                    "agent_role": badge_vid["role_label"],
+                }
+                if ev_is_auto:
+                    vid_cfg["model_source"] = "auto"
+
+                vid_nd = CanvasNode(
+                    id=generate_id("nod"),
+                    canvas_id=deps.canvas_id,
+                    node_type="video",
+                    title=vid_title,
+                    status="idle",
+                    execution_mode="agent",
+                    position_x=vpx,
+                    position_y=vpy,
+                    width=v_cw,
+                    height=v_ch,
+                    config=vid_cfg,
+                    output={},
+                    summary="",
+                    version=1,
+                )
+                db.add(vid_nd)
+                await db.flush()
+                all_nodes.append(vid_nd)
+                by_id[vid_nd.id] = vid_nd
+                _record_op_node(idx, vid_nd.id)
+                al_ev = deps.aliases.register_node(vid_nd, ref=ref_ev)
+                if ref_ev:
+                    deps.aliases.bind_ref(ref_ev, vid_nd.id)
+                upserted_nodes[vid_nd.id] = vid_nd
+                _touch(vid_nd.id)
+                _create_edge_internal(
+                    frame_nd.id, vid_nd.id, edge_meta={"slot": "first_frame"}
+                )
+                _auto_enroll_derived_node(frame_nd, vid_nd, placement_ev)
+                new_changeset_entries.append(
+                    {"kind": "create_node", "node_id": vid_nd.id, "title": vid_nd.title}
+                )
+                results_lines.append(
+                    f"#{idx + 1} 已搭建视频续拍链路：尾帧 {al_ef}「{frame_title}」"
+                    f" --[first_frame]--> 续拍视频 {al_ev}「{vid_title}」"
+                    f"（可立即调用 generate(target='{al_ev}') 启动续拍生成）"
+                )
+                summary_tags.append("视频续拍")
 
             elif op_name == "audio_clip":
                 s_res = staged_media.get(idx)
@@ -5777,6 +6991,7 @@ async def execute_canvas_ops_batch(
                     await db.flush()
                     all_nodes.append(sub_nd)
                     by_id[sub_nd.id] = sub_nd
+                    _record_op_node(idx, sub_nd.id)
                     al_sub = deps.aliases.register_node(sub_nd, ref=ref_ac)
                     if ref_ac:
                         deps.aliases.bind_ref(ref_ac, sub_nd.id)
@@ -5875,6 +7090,7 @@ async def execute_canvas_ops_batch(
                         flag_modified(target, "output")
                         if ref_ac:
                             deps.aliases.bind_ref(ref_ac, target.id)
+                        _record_op_node(idx, target.id)
                         upserted_nodes[target.id] = target
                         _touch(target.id)
                         new_changeset_entries.append(
@@ -5971,6 +7187,7 @@ async def execute_canvas_ops_batch(
                         await db.flush()
                         all_nodes.append(aud_nd)
                         by_id[aud_nd.id] = aud_nd
+                        _record_op_node(idx, aud_nd.id)
                         al_new_a = deps.aliases.register_node(aud_nd, ref=ref_ac)
                         if ref_ac:
                             deps.aliases.bind_ref(ref_ac, aud_nd.id)
@@ -5985,6 +7202,145 @@ async def execute_canvas_ops_batch(
                             f"#{idx + 1} 已派生音频剪辑节点 {al_new_a}「{a_title}」({a_dur}s)"
                         )
                     summary_tags.append("音频剪辑")
+
+            elif op_name in ("image_studio_prompt", "multi_angle", "relight", "erase", "cutout") or (
+                op_name == "image_process"
+                and isinstance(staged_media.get(idx), dict)
+                and bool(staged_media[idx].get("is_prompt_studio"))
+            ):
+                if op_name == "image_studio_prompt":
+                    eff_ps_mode = str(raw_op.get("mode") or "multi_angle").strip().lower()
+                elif op_name == "image_process":
+                    eff_ps_mode = str((staged_media.get(idx) or {}).get("mode") or "multi_angle").strip().lower()
+                else:
+                    eff_ps_mode = op_name
+                if eff_ps_mode not in IMAGE_STUDIO_PROMPT_MODES:
+                    results_lines.append(
+                        f"#{idx + 1} {op_name} 失败: 不支持的图像工坊提示模式 {eff_ps_mode}，"
+                        f"合法模式为: {', '.join(sorted(IMAGE_STUDIO_PROMPT_MODES))}"
+                    )
+                    continue
+                target = _resolve_node(str(raw_op.get("target") or ""))
+                if target is None or is_group_node(target) or target.node_type != "image":
+                    hint = _format_missing_node_hint(
+                        raw_op.get("target"),
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(f"#{idx + 1} {op_name} 失败: 未找到目标图片节点{hint}")
+                    continue
+
+                studio_title, studio_prompt, studio_params = _build_image_studio_prompt_spec(
+                    eff_ps_mode, target, raw_op
+                )
+                ref_ps = str(raw_op.get("ref") or "").strip() or None
+                placement_ps = str(raw_op.get("placement") or "right_of").strip().lower()
+
+                raw_ps_m = raw_op.get("model")
+                ps_model, ps_m_err = normalize_node_model_spec("image", raw_ps_m)
+                if ps_m_err is not None:
+                    results_lines.append(f"#{idx + 1} {op_name} 失败: {ps_m_err}")
+                    continue
+                ps_is_auto = False
+                if ps_model is not None:
+                    ps_model, ps_guarded = enforce_economy_tier_model_guard(
+                        "image",
+                        ps_model,
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        params=studio_params,
+                    )
+                    if ps_guarded:
+                        ps_is_auto = True
+                if ps_model is None:
+                    ps_model = resolve_smart_default_node_model(
+                        "image",
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        title=studio_title,
+                        prompt=studio_prompt,
+                        params=studio_params,
+                        has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
+                        is_refining_existing_output=True,
+                        remaining_budget_cny=deps.cost.remaining_cny,
+                    )
+                    ps_is_auto = True
+
+                bible_ratio_ps = (
+                    None
+                    if str(studio_params.get("ratio") or "").strip()
+                    else await _get_bible_default_ratio()
+                )
+                ps_w, ps_h = _estimate_node_dimensions(
+                    "image", studio_params, default_ratio=bible_ratio_ps
+                )
+                px_ps, py_ps = _compute_semantic_position(
+                    placement=placement_ps,
+                    anchor_node=target,
+                    nodes=[n for n in all_nodes if n.id not in removed_node_ids],
+                    selected_ids=[],
+                    point_anchor=None,
+                    viewport_rect=deps.viewport_rect,
+                    node_w=ps_w,
+                    node_h=ps_h,
+                )
+                badge_img = MODALITY_BADGES["image"]
+                ps_cfg: dict[str, Any] = {
+                    "prompt": studio_prompt,
+                    "params": studio_params,
+                    "model": ps_model,
+                    "locked": False,
+                    "agent_name": badge_img["name"],
+                    "agent_color": badge_img["color"],
+                    "agent_role": badge_img["role_label"],
+                }
+                if ps_is_auto:
+                    ps_cfg["model_source"] = "auto"
+
+                ps_nd = CanvasNode(
+                    id=generate_id("nod"),
+                    canvas_id=deps.canvas_id,
+                    node_type="image",
+                    title=studio_title,
+                    status="idle",
+                    execution_mode="agent",
+                    position_x=px_ps,
+                    position_y=py_ps,
+                    width=ps_w,
+                    height=ps_h,
+                    config=ps_cfg,
+                    output={},
+                    summary="",
+                    version=1,
+                )
+                db.add(ps_nd)
+                await db.flush()
+                all_nodes.append(ps_nd)
+                by_id[ps_nd.id] = ps_nd
+                _record_op_node(idx, ps_nd.id)
+                al_ps = deps.aliases.register_node(ps_nd, ref=ref_ps)
+                if ref_ps:
+                    deps.aliases.bind_ref(ref_ps, ps_nd.id)
+                upserted_nodes[ps_nd.id] = ps_nd
+                _touch(ps_nd.id)
+                _create_edge_internal(target.id, ps_nd.id, edge_meta={"slot": "reference"})
+                _auto_enroll_derived_node(target, ps_nd, placement_ps)
+                new_changeset_entries.append(
+                    {"kind": "create_node", "node_id": ps_nd.id, "title": ps_nd.title}
+                )
+                mode_cn = {
+                    "multi_angle": "多角度重拍",
+                    "relight": "AI 重打光",
+                    "erase": "智能擦除",
+                    "cutout": "透明抠图",
+                }.get(eff_ps_mode, eff_ps_mode)
+                results_lines.append(
+                    f"#{idx + 1} 已创建图像工坊[{mode_cn}]节点 {al_ps}「{studio_title}」"
+                    f"并关联原图参考线（可立即调用 generate(target='{al_ps}') 执行生成）"
+                )
+                summary_tags.append(mode_cn)
 
             elif op_name == "image_process":
                 from app.services.image_studio import parse_grid_spec
@@ -6128,6 +7484,7 @@ async def execute_canvas_ops_batch(
                         await db.flush()
                         all_nodes.append(t_nd)
                         by_id[t_nd.id] = t_nd
+                        _record_op_node(idx, t_nd.id)
                         t_ref = tile_refs_c[t_i] if t_i < len(tile_refs_c) else None
                         al_t = deps.aliases.register_node(t_nd, ref=t_ref)
                         if t_ref:
@@ -6280,6 +7637,7 @@ async def execute_canvas_ops_batch(
                         flag_modified(target, "output")
                         if eff_ref:
                             deps.aliases.bind_ref(eff_ref, target.id)
+                        _record_op_node(idx, target.id)
                         upserted_nodes[target.id] = target
                         _touch(target.id)
                         parent_g = _find_containing_group(target.id, all_nodes, removed_node_ids)
@@ -6312,9 +7670,14 @@ async def execute_canvas_ops_batch(
                             node_h=card_h,
                         )
                         new_iid = generate_id("nod")
+                        mode_title_suffix = {
+                            "crop": "裁切",
+                            "resize": "缩放",
+                            "relight": "重打光",
+                        }.get(im_mode, im_mode)
                         new_ititle = (
                             str(raw_op.get("title") or "").strip()[:200]
-                            or f"{target.title} · {'裁切' if im_mode == 'crop' else '缩放'}"
+                            or f"{target.title} · {mode_title_suffix}"
                         )
                         ast = Asset(
                             id=generate_id("ast"),
@@ -6386,6 +7749,7 @@ async def execute_canvas_ops_batch(
                         await db.flush()
                         all_nodes.append(img_nd)
                         by_id[img_nd.id] = img_nd
+                        _record_op_node(idx, img_nd.id)
                         al_new_i = deps.aliases.register_node(img_nd, ref=eff_ref)
                         if eff_ref:
                             deps.aliases.bind_ref(eff_ref, img_nd.id)
@@ -6426,15 +7790,31 @@ async def execute_canvas_ops_batch(
                     if s_res.get("clip_tokens") is not None
                     else (s_res.get("clip_ids") or [])
                 )
-                for ctok in raw_clip_tokens:
-                    ctok_s = str(ctok or "").strip()
-                    if not ctok_s:
-                        continue
-                    cnd = (
-                        by_id.get(ctok_s)
-                        if (ctok_s in by_id and ctok_s not in removed_node_ids)
-                        else _resolve_node(ctok_s)
-                    )
+                clip_op_refs = list(s_res.get("clip_op_refs") or [])
+
+                def _resolve_stage_c_media_ref(
+                    tok: str | None, op_ref: tuple[int, int] | None
+                ) -> CanvasNode | None:
+                    tok_s = str(tok or "").strip()
+                    nd_found: CanvasNode | None = None
+                    if tok_s:
+                        nd_found = (
+                            by_id.get(tok_s)
+                            if (tok_s in by_id and tok_s not in removed_node_ids)
+                            else _resolve_node(tok_s)
+                        )
+                    if nd_found is None and op_ref is not None:
+                        src_op_i, src_sub_i = op_ref
+                        created_ids_i = stage_c_created_ids_by_op.get(src_op_i) or []
+                        if 0 <= src_sub_i < len(created_ids_i):
+                            cand_nid = created_ids_i[src_sub_i]
+                            if cand_nid not in removed_node_ids:
+                                nd_found = by_id.get(cand_nid)
+                    return nd_found
+
+                for i_ct, ctok in enumerate(raw_clip_tokens):
+                    op_ref_i = clip_op_refs[i_ct] if i_ct < len(clip_op_refs) else None
+                    cnd = _resolve_stage_c_media_ref(str(ctok or ""), op_ref_i)
                     if (
                         cnd is not None
                         and cnd.id not in removed_node_ids
@@ -6445,6 +7825,37 @@ async def execute_canvas_ops_batch(
                     ):
                         seen_valid_clip_ids.add(cnd.id)
                         valid_clip_nodes.append(cnd)
+
+                # Fallback: if clips came from a virtual/Stage-C group whose members had no explicit `ref`
+                if len(valid_clip_nodes) < max(1, int(s_res.get("clip_count") or 1)):
+                    grp_cands_rc: list[str] = []
+                    if raw_op.get("group"):
+                        grp_cands_rc.append(str(raw_op.get("group")))
+                    grp_cands_rc.extend(
+                        _as_str_list(
+                            raw_op.get("video_targets")
+                            if "video_targets" in raw_op
+                            else raw_op.get("targets")
+                        )
+                    )
+                    for gtok_rc in grp_cands_rc:
+                        gnd_rc = _resolve_node(gtok_rc)
+                        if gnd_rc is not None and is_group_node(gnd_rc):
+                            m_vids: list[CanvasNode] = []
+                            for mid_rc in list(dict(gnd_rc.config or {}).get("member_node_ids") or []):
+                                mnd_rc = by_id.get(str(mid_rc))
+                                if (
+                                    mnd_rc is not None
+                                    and mnd_rc.id not in removed_node_ids
+                                    and mnd_rc.id not in seen_valid_clip_ids
+                                    and not is_group_node(mnd_rc)
+                                    and mnd_rc.node_type == "video"
+                                    and str((mnd_rc.output or {}).get("url") or "").strip()
+                                ):
+                                    m_vids.append(mnd_rc)
+                            for mnd_rc in _sort_storyboard_video_nodes(m_vids):
+                                seen_valid_clip_ids.add(mnd_rc.id)
+                                valid_clip_nodes.append(mnd_rc)
 
                 if len(valid_clip_nodes) < max(1, int(s_res.get("clip_count") or 1)):
                     unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
@@ -6567,6 +7978,7 @@ async def execute_canvas_ops_batch(
 
                 all_nodes.append(cut_node)
                 by_id[cut_node.id] = cut_node
+                _record_op_node(idx, cut_node.id)
                 al = deps.aliases.register_node(cut_node, ref=ref_rc)
                 if ref_rc:
                     deps.aliases.bind_ref(ref_rc, cut_node.id)
@@ -6577,14 +7989,13 @@ async def execute_canvas_ops_batch(
                 )
 
                 src_edge_ids = [v.id for v in valid_clip_nodes]
-                for extra_key in ("aud_node_id", "bgm_node_id", "sub_node_id"):
-                    ex_tok = str(s_res.get(extra_key) or "").strip()
-                    if not ex_tok:
-                        continue
-                    ex_nd = (
-                        by_id.get(ex_tok)
-                        if (ex_tok in by_id and ex_tok not in removed_node_ids)
-                        else _resolve_node(ex_tok)
+                for extra_key, extra_op_key in (
+                    ("aud_node_id", "aud_op_ref"),
+                    ("bgm_node_id", "bgm_op_ref"),
+                    ("sub_node_id", "sub_op_ref"),
+                ):
+                    ex_nd = _resolve_stage_c_media_ref(
+                        s_res.get(extra_key), s_res.get(extra_op_key)
                     )
                     if (
                         ex_nd is not None
@@ -6781,11 +8192,43 @@ async def execute_canvas_ops_batch(
     if unused_stage_b_keys:
         await _cleanup_uploaded_keys(deps, unused_stage_b_keys)
 
+    if touched_character_cards:
+        try:
+            from app.agents.character_cards import merge_character_cards
+            from app.models.folder import CanvasFolder
+
+            refreshed_folder_cards: list[dict[str, Any]] = []
+            if canvas.folder_id:
+                rfld = await db.get(CanvasFolder, canvas.folder_id)
+                if rfld is not None:
+                    refreshed_folder_cards = [
+                        dict(c)
+                        for c in list((rfld.settings or {}).get("character_cards") or [])
+                        if isinstance(c, dict)
+                    ]
+            refreshed_canvas_cards = [
+                dict(c)
+                for c in list((canvas.settings or {}).get("character_cards") or [])
+                if isinstance(c, dict)
+            ]
+            deps.character_cards = merge_character_cards(
+                refreshed_folder_cards, refreshed_canvas_cards
+            )
+        except Exception:
+            pass
+
+    if any(float((sm or {}).get("llm_cost_cny") or 0.0) > 0 for sm in staged_media.values()):
+        from app.agents.tools.common import _emit_cost
+
+        await _emit_cost(deps)
+
     for sse_cid, sse_ev in deferred_sse_events:
         await _safe_publish(sse_cid, sse_ev)
 
-    # Record post-commit `updated_at` & `version` on ALL touched changeset entries (including layout!)
+    # Record unique `entry_id` + post-commit `updated_at` & `version` on ALL touched changeset entries
     for entry in new_changeset_entries:
+        if not entry.get("entry_id"):
+            entry["entry_id"] = new_changeset_entry_id()
         nid = entry.get("node_id")
         if nid and nid in by_id and nid not in removed_node_ids:
             nd = by_id[nid]
@@ -6868,8 +8311,34 @@ async def execute_canvas_ops_batch(
         if first_nd is not None:
             cursor_pos = {"x": float(first_nd.position_x), "y": float(first_nd.position_y)}
 
+    succeeded_count = 0
+    failed_count = 0
+    first_error = ""
+    for op_i in range(len(executable_ops)):
+        prefix = f"#{op_i + 1} "
+        op_lines = [ln for ln in results_lines if ln.startswith(prefix)]
+        has_ok_line = any(
+            ln.startswith(f"{prefix}已") or ln.startswith(f"{prefix}连线已存在")
+            for ln in op_lines
+        )
+        err_lines = [
+            ln
+            for ln in op_lines
+            if ("失败:" in ln or "拒绝:" in ln or "未知操作类型:" in ln)
+        ]
+        if has_ok_line:
+            succeeded_count += 1
+        elif err_lines:
+            failed_count += 1
+            if not first_error:
+                first_error = err_lines[0]
+
+    all_failed = succeeded_count == 0 and failed_count > 0
     return {
-        "ok": True,
+        "ok": not all_failed,
+        **({"error": first_error} if all_failed else {}),
+        "succeeded_count": succeeded_count,
+        "failed_count": failed_count,
         "summary": compact_summary,
         "node_ids": touched_node_ids,
         "cursor_pos": cursor_pos,

@@ -27,7 +27,13 @@ from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.services.audio_clip import probe_audio_duration_sync
-from app.services.image_studio import load_studio_media_to_path_sync, run_ffmpeg_killable
+from app.services.image_studio import (
+    SubprocessCancelToken,
+    activate_subprocess_cancel_token,
+    load_studio_media_to_path_sync,
+    reset_subprocess_cancel_token,
+    run_ffmpeg_killable,
+)
 from app.services.video_clip import (
     SUBTITLE_FORCE_STYLE,
     build_normalized_srt,
@@ -85,6 +91,7 @@ class RoughCutExportRequest(BaseModel):
     resolution: Literal["720p", "1080p"] = "720p"
     ratio: str = "auto"
     transition: Literal["cut", "fade"] = "cut"
+    clip_audio_mode: Literal["keep", "duck", "mute"] = "duck"
     save_to_canvas: bool = True
     title: str = Field(default="分镜粗剪成片", max_length=200)
 
@@ -173,6 +180,7 @@ def _run_ffmpeg_pipeline_sync(
     bgm_path: Path | None = None,
     bgm_volume_db: float = -12.0,
     transition: Literal["cut", "fade"] = "cut",
+    clip_audio_mode: Literal["keep", "duck", "mute"] = "duck",
     clip_voiceover_paths: list[Path | None] | None = None,
 ) -> tuple[bytes, float]:
     """Normalize clips (with freeze-frame narration protection), concat, and mix VO + ducked BGM."""
@@ -250,9 +258,10 @@ def _run_ffmpeg_pipeline_sync(
         norm_path = work_dir / f"norm_{idx:03d}.mp4"
         if c_vo_path is not None:
             # Mix or attach per-shot voiceover directly onto this clip (padded cleanly to `target_seg_dur`)
-            if has_audio:
+            if has_audio and clip_audio_mode != "mute":
+                clip_vol_filter = "volume=-14dB," if clip_audio_mode == "duck" else ""
                 fc = (
-                    f"[0:a]apad=whole_dur={target_seg_dur:.3f}[ca];"
+                    f"[0:a]{clip_vol_filter}apad=whole_dur={target_seg_dur:.3f}[ca];"
                     f"[1:a]apad=whole_dur={target_seg_dur:.3f}[va];"
                     f"[ca][va]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
                     f"atrim=0:{target_seg_dur:.3f},asetpts=PTS-STARTPTS[aout]"
@@ -465,6 +474,20 @@ def _run_ffmpeg_pipeline_sync(
 
         if has_vo_track and not has_bgm_track:
             assert audio_path is not None
+            if clip_audio_mode == "mute":
+                vo_only_fc = (
+                    f"[1:a]apad=whole_dur={timeline_dur:.3f},"
+                    f"atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS[aout]"
+                )
+            elif clip_audio_mode == "duck":
+                vo_only_fc = (
+                    "[0:a]volume=-14dB[ca];"
+                    "[ca][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
+                )
+            else:
+                vo_only_fc = (
+                    "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
+                )
             mix_cmd = [
                 ffmpeg_exe,
                 "-y",
@@ -474,7 +497,7 @@ def _run_ffmpeg_pipeline_sync(
                 "-i",
                 str(audio_path),
                 "-filter_complex",
-                "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]",
+                vo_only_fc,
                 "-map",
                 "0:v:0",
                 "-map",
@@ -587,9 +610,36 @@ def _run_ffmpeg_pipeline_sync(
                 f"afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}"
             )
             base_trim_db = min(-4.0, clamped_bgm_db + 5.0)
+            if clip_audio_mode == "mute":
+                fg_stage = (
+                    f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},"
+                    "asetpts=PTS-STARTPTS,asplit=2[vo_sc][fg];"
+                )
+                fallback_mix_expr = (
+                    "[1:a][bgm]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
+                )
+            elif clip_audio_mode == "duck":
+                fg_stage = (
+                    f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},"
+                    "asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_main];"
+                    "[0:a]volume=-14dB[ca];"
+                    "[ca][vo_main]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[fg];"
+                )
+                fallback_mix_expr = (
+                    "[0:a]volume=-14dB[ca];"
+                    "[ca][1:a][bgm]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0[aout]"
+                )
+            else:
+                fg_stage = (
+                    f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},"
+                    "asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_main];"
+                    "[0:a][vo_main]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[fg];"
+                )
+                fallback_mix_expr = (
+                    "[0:a][1:a][bgm]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0[aout]"
+                )
             duck_fc = (
-                f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_main];"
-                "[0:a][vo_main]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[fg];"
+                f"{fg_stage}"
                 f"{bgm_prep},volume={base_trim_db:.1f}dB[bgm_pre];"
                 "[bgm_pre][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=35:release=350[bgm_duck];"
                 "[fg][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
@@ -626,10 +676,7 @@ def _run_ffmpeg_pipeline_sync(
                 timeout=180,
             )
             if sc_res.returncode != 0 or not final_path.is_file():
-                fallback_fc = (
-                    f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];"
-                    "[0:a][1:a][bgm]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0[aout]"
-                )
+                fallback_fc = f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];{fallback_mix_expr}"
                 mres = run_ffmpeg_killable(
                     [
                         ffmpeg_exe,
@@ -728,6 +775,7 @@ def render_rough_cut_media_sync(
     ratio: str,
     transition: Literal["cut", "fade"],
     work_dir: Path,
+    clip_audio_mode: Literal["keep", "duck", "mute"] = "duck",
     clip_voiceover_paths: list[Path | None] | None = None,
     node_ratio_hints: list[str] | None = None,
     node_dim_hints: list[tuple[int, int]] | None = None,
@@ -765,6 +813,7 @@ def render_rough_cut_media_sync(
         bgm_path=bgm_path,
         bgm_volume_db=bgm_volume_db,
         transition=transition,
+        clip_audio_mode=clip_audio_mode,
         clip_voiceover_paths=clip_voiceover_paths,
     )
     if raw_subtitle_text.strip():
@@ -855,129 +904,143 @@ async def export_storyboard_rough_cut(
         subtitle_srt=payload.subtitle_srt,
     )
 
-    with tempfile.TemporaryDirectory(prefix="lumen_rough_cut_") as tmpdir_str:
-        tmpdir = Path(tmpdir_str)
-        clip_paths: list[Path] = []
-
-        for idx, vnode in enumerate(video_nodes):
-            media = await load_node_media(
-                vnode,
-                store,
-                max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                db=db,
-                requester_user_id=requester_user_id,
-            )
-            if media is None or (media.local_path is None and not media.data):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"无法读取视频节点「{vnode.title or vnode.id}」的媒体文件",
-                )
-            if media.mime_type == "image/svg+xml":
-                raise HTTPException(status_code=400, detail=UNGENERATED_VIDEO_DETAIL)
-
-            if media.local_path is not None and media.local_path.is_file():
-                clip_paths.append(media.local_path)
-            else:
-                assert media.data is not None
-                ext = mimetypes.guess_extension(media.mime_type) or ".mp4"
-                tmp_clip = tmpdir / f"src_clip_{idx:03d}{ext}"
-                await asyncio.to_thread(tmp_clip.write_bytes, media.data)
-                clip_paths.append(tmp_clip)
-
-        audio_path: Path | None = None
-        if audio_node is not None:
-            amedia = await load_node_media(
-                audio_node,
-                store,
-                max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                db=db,
-                requester_user_id=requester_user_id,
-            )
-            if amedia is None or (amedia.local_path is None and not amedia.data):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"无法读取音频节点「{audio_node.title or audio_node.id}」的音频文件",
-                )
-            if amedia.local_path is not None and amedia.local_path.is_file():
-                audio_path = amedia.local_path
-            else:
-                assert amedia.data is not None
-                a_ext = mimetypes.guess_extension(amedia.mime_type) or ".wav"
-                tmp_aud = tmpdir / f"src_audio{a_ext}"
-                await asyncio.to_thread(tmp_aud.write_bytes, amedia.data)
-                audio_path = tmp_aud
-
-        bgm_path: Path | None = None
-        if bgm_node is not None:
-            bmedia = await load_node_media(
-                bgm_node,
-                store,
-                max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                db=db,
-                requester_user_id=requester_user_id,
-            )
-            if bmedia is None or (bmedia.local_path is None and not bmedia.data):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"无法读取 BGM 节点「{bgm_node.title or bgm_node.id}」的音频文件",
-                )
-            if bmedia.local_path is not None and bmedia.local_path.is_file():
-                bgm_path = bmedia.local_path
-            else:
-                assert bmedia.data is not None
-                b_ext = mimetypes.guess_extension(bmedia.mime_type) or ".mp3"
-                tmp_bgm = tmpdir / f"src_bgm{b_ext}"
-                await asyncio.to_thread(tmp_bgm.write_bytes, bmedia.data)
-                bgm_path = tmp_bgm
-        elif eff_bgm_url and str(eff_bgm_url).strip():
+    cancel_token = SubprocessCancelToken()
+    ctx_tok = activate_subprocess_cancel_token(cancel_token)
+    try:
+        with tempfile.TemporaryDirectory(prefix="lumen_rough_cut_") as tmpdir_str:
             try:
-                bgm_path = await asyncio.to_thread(
-                    load_studio_media_to_path_sync,
-                    str(eff_bgm_url).strip(),
-                    tmpdir,
-                    filename_prefix="src_bgm_url",
-                    default_ext=".mp3",
-                    storage=store,
-                    max_bytes=ROUGH_CUT_MAX_BYTES,
-                )
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"无法加载 BGM 链接：{exc}") from exc
+                tmpdir = Path(tmpdir_str)
+                clip_paths: list[Path] = []
 
-        node_ratio_hints: list[str] = []
-        node_dim_hints: list[tuple[int, int]] = []
-        for vn in video_nodes:
-            v_out = dict(vn.output or {})
-            v_params = dict((vn.config or {}).get("params") or {})
-            r_hint = str(v_out.get("ratio") or v_params.get("ratio") or "").strip()
-            if r_hint:
-                node_ratio_hints.append(r_hint)
-            try:
-                ow = float(v_out.get("width") or 0)
-                oh = float(v_out.get("height") or 0)
-            except (TypeError, ValueError):
-                ow, oh = 0.0, 0.0
-            if ow > 0 and oh > 0:
-                node_dim_hints.append((int(round(ow)), int(round(oh))))
+                for idx, vnode in enumerate(video_nodes):
+                    media = await load_node_media(
+                        vnode,
+                        store,
+                        max_inline_bytes=ROUGH_CUT_MAX_BYTES,
+                        db=db,
+                        requester_user_id=requester_user_id,
+                    )
+                    if media is None or (media.local_path is None and not media.data):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"无法读取视频节点「{vnode.title or vnode.id}」的媒体文件",
+                        )
+                    if media.mime_type == "image/svg+xml":
+                        raise HTTPException(status_code=400, detail=UNGENERATED_VIDEO_DETAIL)
 
-        try:
-            final_bytes, total_dur, target_w, target_h, resolved_ratio = await asyncio.to_thread(
-                render_rough_cut_media_sync,
-                clip_paths=clip_paths,
-                audio_path=audio_path,
-                bgm_path=bgm_path,
-                bgm_volume_db=eff_bgm_vol_db,
-                raw_subtitle_text=raw_sub_text,
-                resolution=payload.resolution,
-                ratio=payload.ratio,
-                transition=payload.transition,
-                work_dir=tmpdir,
-                node_ratio_hints=node_ratio_hints,
-                node_dim_hints=node_dim_hints,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise HTTPException(status_code=504, detail="分镜粗剪合成超时，请减少片段数后重试") from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    if media.local_path is not None and media.local_path.is_file():
+                        clip_paths.append(media.local_path)
+                    else:
+                        assert media.data is not None
+                        ext = mimetypes.guess_extension(media.mime_type) or ".mp4"
+                        tmp_clip = tmpdir / f"src_clip_{idx:03d}{ext}"
+                        await asyncio.to_thread(tmp_clip.write_bytes, media.data)
+                        clip_paths.append(tmp_clip)
+
+                audio_path: Path | None = None
+                if audio_node is not None:
+                    amedia = await load_node_media(
+                        audio_node,
+                        store,
+                        max_inline_bytes=ROUGH_CUT_MAX_BYTES,
+                        db=db,
+                        requester_user_id=requester_user_id,
+                    )
+                    if amedia is None or (amedia.local_path is None and not amedia.data):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"无法读取音频节点「{audio_node.title or audio_node.id}」的音频文件",
+                        )
+                    if amedia.local_path is not None and amedia.local_path.is_file():
+                        audio_path = amedia.local_path
+                    else:
+                        assert amedia.data is not None
+                        a_ext = mimetypes.guess_extension(amedia.mime_type) or ".wav"
+                        tmp_aud = tmpdir / f"src_audio{a_ext}"
+                        await asyncio.to_thread(tmp_aud.write_bytes, amedia.data)
+                        audio_path = tmp_aud
+
+                bgm_path: Path | None = None
+                if bgm_node is not None:
+                    bmedia = await load_node_media(
+                        bgm_node,
+                        store,
+                        max_inline_bytes=ROUGH_CUT_MAX_BYTES,
+                        db=db,
+                        requester_user_id=requester_user_id,
+                    )
+                    if bmedia is None or (bmedia.local_path is None and not bmedia.data):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"无法读取 BGM 节点「{bgm_node.title or bgm_node.id}」的音频文件",
+                        )
+                    if bmedia.local_path is not None and bmedia.local_path.is_file():
+                        bgm_path = bmedia.local_path
+                    else:
+                        assert bmedia.data is not None
+                        b_ext = mimetypes.guess_extension(bmedia.mime_type) or ".mp3"
+                        tmp_bgm = tmpdir / f"src_bgm{b_ext}"
+                        await asyncio.to_thread(tmp_bgm.write_bytes, bmedia.data)
+                        bgm_path = tmp_bgm
+                elif eff_bgm_url and str(eff_bgm_url).strip():
+                    try:
+                        bgm_path = await asyncio.to_thread(
+                            load_studio_media_to_path_sync,
+                            str(eff_bgm_url).strip(),
+                            tmpdir,
+                            filename_prefix="src_bgm_url",
+                            default_ext=".mp3",
+                            storage=store,
+                            max_bytes=ROUGH_CUT_MAX_BYTES,
+                        )
+                    except Exception as exc:
+                        raise HTTPException(status_code=400, detail=f"无法加载 BGM 链接：{exc}") from exc
+
+                node_ratio_hints: list[str] = []
+                node_dim_hints: list[tuple[int, int]] = []
+                for vn in video_nodes:
+                    v_out = dict(vn.output or {})
+                    v_params = dict((vn.config or {}).get("params") or {})
+                    r_hint = str(v_out.get("ratio") or v_params.get("ratio") or "").strip()
+                    if r_hint:
+                        node_ratio_hints.append(r_hint)
+                    try:
+                        ow = float(v_out.get("width") or 0)
+                        oh = float(v_out.get("height") or 0)
+                    except (TypeError, ValueError):
+                        ow, oh = 0.0, 0.0
+                    if ow > 0 and oh > 0:
+                        node_dim_hints.append((int(round(ow)), int(round(oh))))
+
+                try:
+                    final_bytes, total_dur, target_w, target_h, resolved_ratio = await asyncio.to_thread(
+                        render_rough_cut_media_sync,
+                        clip_paths=clip_paths,
+                        audio_path=audio_path,
+                        bgm_path=bgm_path,
+                        bgm_volume_db=eff_bgm_vol_db,
+                        raw_subtitle_text=raw_sub_text,
+                        resolution=payload.resolution,
+                        ratio=payload.ratio,
+                        transition=payload.transition,
+                        work_dir=tmpdir,
+                        clip_audio_mode=payload.clip_audio_mode,
+                        node_ratio_hints=node_ratio_hints,
+                        node_dim_hints=node_dim_hints,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise HTTPException(
+                        status_code=504, detail="分镜粗剪合成超时，请减少片段数后重试"
+                    ) from exc
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                if cancel_token.has_active_procs():
+                    await asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)
+                else:
+                    cancel_token.cancel_and_kill_all(0.2)
+    finally:
+        reset_subprocess_cancel_token(ctx_tok)
 
     obj_key = store.build_object_key(
         category=f"canvas/{canvas_id}/rough_cuts",

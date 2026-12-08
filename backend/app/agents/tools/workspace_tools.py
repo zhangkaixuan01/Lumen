@@ -641,27 +641,36 @@ async def search_workspace(
             )
 
         hist_hits = await search_thread_history(
-            db, deps.thread_id, query, limit=safe_off + 8
+            db, deps.thread_id, query, limit=safe_off + 9
         )
+        has_more_hist = len(hist_hits) > safe_off + 8
+        page_hist = hist_hits[safe_off : safe_off + 8]
+        shown_count = len(page_hist)
         await emit_step(
             deps,
             tool="search_workspace",
-            summary=f"检索历史记忆「{query}」命中 {len(hist_hits)} 条",
+            summary=f"检索历史记忆「{query}」命中 {len(hist_hits) - (1 if has_more_hist else 0)}{'+' if has_more_hist else ''} 条",
             tool_call_id=tc_id,
         )
         if not hist_hits:
             return _with_reminder(f"历史对话中未找到与「{query}」相关的记录。")
-        page_hist = hist_hits[safe_off : safe_off + 8]
         if not page_hist:
             return _with_reminder(
                 f"历史原始对话共命中 {len(hist_hits)} 条（offset={safe_off} 已超出末尾）。"
             )
         lines = [f"- [{h['time']} {h['role']}]: {h['content']}" for h in page_hist]
-        end_hist = safe_off + len(page_hist)
-        return _with_reminder(
-            f"历史原始对话共命中 {len(hist_hits)} 条（当前展示 {safe_off}..{end_hist}）：\n"
-            + "\n".join(lines)
-        )
+        end_hist = safe_off + shown_count
+        if has_more_hist:
+            header = (
+                f"历史原始对话已展示 {safe_off}..{end_hist}"
+                f"（还有更多匹配记录，可传 offset={end_hist} 继续翻页）：\n"
+            )
+        else:
+            header = (
+                f"历史原始对话共命中 {len(hist_hits)} 条"
+                f"（当前展示 {safe_off}..{end_hist}，已全部展示）：\n"
+            )
+        return _with_reminder(header + "\n".join(lines))
 
 
 async def load_skill(

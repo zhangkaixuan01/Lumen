@@ -23,6 +23,12 @@ from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
+from app.services.image_studio import (
+    SubprocessCancelToken,
+    activate_subprocess_cancel_token,
+    reset_subprocess_cancel_token,
+    run_ffmpeg_killable,
+)
 from app.storage import StorageProvider, get_storage_provider
 
 VIDEO_CLIP_MAX_BYTES = 150 * 1024 * 1024
@@ -39,6 +45,9 @@ _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _HMS_DOT_RE = re.compile(r"(\d{2}:\d{2}:\d{2})[.,](\d{1,3})")
 _MS_ARROW_RE = re.compile(
     r"(?<![:\d])(\d{2}:\d{2})[.,](\d{1,3})(\s*-->\s*)(?:(\d{2}:\d{2}:\d{2})|(\d{2}:\d{2}))[.,](\d{1,3})"
+)
+_SRT_TIMELINE_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
 
 
@@ -70,12 +79,8 @@ def is_svg_video_output(out: dict[str, Any]) -> bool:
 
 def probe_video_stream_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float]:
     """Return `(has_audio_stream, duration_seconds)` by inspecting `ffmpeg -i` stderr."""
-    proc = subprocess.run(
+    proc = run_ffmpeg_killable(
         [ffmpeg_exe, "-hide_banner", "-i", str(clip_path)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=30,
     )
     stderr = proc.stderr or ""
@@ -96,8 +101,16 @@ def _format_srt_timestamp(sec: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d},{ms:03d}"
 
 
-def build_normalized_srt(raw_text: str, total_duration: float) -> str:
-    """Normalize existing SRT timestamps or auto-convert plain dialogue lines into UTF-8 SRT."""
+def build_normalized_srt(
+    raw_text: str,
+    total_duration: float,
+    *,
+    clip_start_sec: float = 0.0,
+    clip_end_sec: float | None = None,
+) -> str:
+    """Normalize existing SRT timestamps (shifting by `-clip_start_sec` and dropping out-of-window cues
+    when trimming) or auto-convert plain dialogue lines into UTF-8 SRT.
+    """
     txt = (raw_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
     txt = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", txt)
     txt = re.sub(r"\s*```$", "", txt).strip()
@@ -131,6 +144,14 @@ def build_normalized_srt(raw_text: str, total_duration: float) -> str:
         )
         blocks = [b.strip() for b in re.split(r"\n\s*\n", joined) if b.strip()]
         normalized_blocks: list[str] = []
+        has_window = clip_start_sec > 0.0 or clip_end_sec is not None
+        win_st = max(0.0, float(clip_start_sec or 0.0))
+        win_ed = (
+            float(clip_end_sec)
+            if clip_end_sec is not None
+            else (win_st + max(0.2, float(total_duration or 0.0)))
+        )
+        win_dur = max(0.2, win_ed - win_st)
         cue_idx = 1
         for blk in blocks:
             b_lines = [x.strip() for x in blk.splitlines() if x.strip()]
@@ -143,10 +164,37 @@ def build_normalized_srt(raw_text: str, total_duration: float) -> str:
             body_lines = b_lines[arrow_pos + 1 :]
             if not body_lines:
                 continue
+            if has_window:
+                tm = _SRT_TIMELINE_RE.search(ts_line)
+                if tm is not None:
+                    ms1 = tm.group(4).ljust(3, "0")[:3]
+                    ms2 = tm.group(8).ljust(3, "0")[:3]
+                    c_start = (
+                        int(tm.group(1)) * 3600
+                        + int(tm.group(2)) * 60
+                        + int(tm.group(3))
+                        + int(ms1) / 1000.0
+                    )
+                    c_end = (
+                        int(tm.group(5)) * 3600
+                        + int(tm.group(6)) * 60
+                        + int(tm.group(7))
+                        + int(ms2) / 1000.0
+                    )
+                    if c_end <= win_st + 1e-3 or c_start >= win_ed - 1e-3:
+                        continue
+                    shifted_st = max(0.0, c_start - win_st)
+                    shifted_ed = min(win_dur, c_end - win_st)
+                    if shifted_ed <= shifted_st + 0.02:
+                        continue
+                    ts_line = f"{_format_srt_timestamp(shifted_st)} --> {_format_srt_timestamp(shifted_ed)}"
             normalized_blocks.append("\n".join([str(cue_idx), ts_line, *body_lines]))
             cue_idx += 1
         if normalized_blocks:
             return "\n\n".join(normalized_blocks) + "\n"
+        if has_window:
+            # All timed cues fell outside `[win_st, win_ed]`; return empty SRT rather than re-segmenting!
+            return ""
 
     # Plain prose / dialogue lines -> auto-segment across `total_duration`
     raw_clauses = [
@@ -217,7 +265,7 @@ async def resolve_subtitle_text_and_node(
 
 def _extract_thumbnail_png_sync(ffmpeg_exe: str, video_path: Path, out_png: Path) -> bytes | None:
     for seek_ts in ("0.08", "0.00"):
-        res = subprocess.run(
+        res = run_ffmpeg_killable(
             [
                 ffmpeg_exe,
                 "-y",
@@ -232,7 +280,7 @@ def _extract_thumbnail_png_sync(ffmpeg_exe: str, video_path: Path, out_png: Path
                 "scale=480:-2",
                 str(out_png),
             ],
-            capture_output=True,
+            text=False,
             timeout=20,
         )
         if res.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:
@@ -258,7 +306,12 @@ def _run_video_clips_pipeline_sync(
 
         vf_parts = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"]
         if raw_subtitle_text.strip():
-            srt_body = build_normalized_srt(raw_subtitle_text, seg_dur)
+            srt_body = build_normalized_srt(
+                raw_subtitle_text,
+                seg_dur,
+                clip_start_sec=st_sec,
+                clip_end_sec=ed_sec,
+            )
             if srt_body.strip():
                 (seg_dir / "subs.srt").write_text(srt_body, encoding="utf-8")
                 vf_parts.append(SUBTITLE_FORCE_STYLE)
@@ -289,13 +342,9 @@ def _run_video_clips_pipeline_sync(
             "+faststart",
             str(out_mp4.resolve()),
         ]
-        proc = subprocess.run(
+        proc = run_ffmpeg_killable(
             cmd,
             cwd=str(seg_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=180,
         )
         if proc.returncode != 0 or not out_mp4.is_file():
@@ -357,79 +406,97 @@ async def execute_node_video_clip(
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     base_node_title = (node.title or "视频").strip()[:140]
 
-    with tempfile.TemporaryDirectory(prefix="lumen_video_clip_") as tmpdir_str:
-        tmpdir = Path(tmpdir_str)
-        if media.local_path is not None and media.local_path.is_file():
-            src_path = media.local_path
-        else:
-            assert media.data is not None
-            ext = mimetypes.guess_extension(media.mime_type) or ".mp4"
-            src_path = tmpdir / f"source{ext}"
-            await asyncio.to_thread(src_path.write_bytes, media.data)
+    cancel_token = SubprocessCancelToken()
+    ctx_tok = activate_subprocess_cancel_token(cancel_token)
+    try:
+        with tempfile.TemporaryDirectory(prefix="lumen_video_clip_") as tmpdir_str:
+            try:
+                tmpdir = Path(tmpdir_str)
+                if media.local_path is not None and media.local_path.is_file():
+                    src_path = media.local_path
+                else:
+                    assert media.data is not None
+                    ext = mimetypes.guess_extension(media.mime_type) or ".mp4"
+                    src_path = tmpdir / f"source{ext}"
+                    await asyncio.to_thread(src_path.write_bytes, media.data)
 
-        has_audio, probed_total_dur = await asyncio.to_thread(
-            probe_video_stream_sync, ffmpeg_exe, src_path
-        )
-        total_dur = (
-            probed_total_dur
-            if probed_total_dur > 0
-            else max(1.0, float(vout.get("duration") or 5.0))
-        )
-
-        clip_specs: list[tuple[float, float, str]] = []
-        if payload.mode in ("trim", "burn_subtitles"):
-            st = max(0.0, float(payload.start_sec or 0.0))
-            ed = float(payload.end_sec) if payload.end_sec is not None else total_dur
-            if probed_total_dur > 0:
-                ed = min(ed, probed_total_dur)
-            if ed - st < 0.2:
-                raise HTTPException(
-                    status_code=400,
-                    detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
+                has_audio, probed_total_dur = await asyncio.to_thread(
+                    probe_video_stream_sync, ffmpeg_exe, src_path
                 )
-            suffix = "字幕成片" if payload.mode == "burn_subtitles" else "截取片段"
-            clip_specs.append((st, ed, f"{base_node_title} · {suffix}"[:200]))
-        else:
-            if payload.segments:
-                for idx, seg in enumerate(payload.segments):
-                    st = max(0.0, float(seg.start_sec))
-                    ed = float(seg.end_sec)
+                total_dur = (
+                    probed_total_dur
+                    if probed_total_dur > 0
+                    else max(1.0, float(vout.get("duration") or 5.0))
+                )
+
+                clip_specs: list[tuple[float, float, str]] = []
+                if payload.mode in ("trim", "burn_subtitles"):
+                    st = max(0.0, float(payload.start_sec or 0.0))
+                    ed = float(payload.end_sec) if payload.end_sec is not None else total_dur
                     if probed_total_dur > 0:
                         ed = min(ed, probed_total_dur)
                     if ed - st < 0.2:
                         raise HTTPException(
                             status_code=400,
-                            detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
+                            detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
                         )
-                    seg_t = (seg.title or "").strip()[:200] or f"{base_node_title} · 片段 {idx + 1}"
-                    clip_specs.append((st, ed, seg_t[:200]))
-            else:
-                n_parts = int(payload.split_count)
-                if total_dur < n_parts * 0.2:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="原视频时长过短，无法拆分为指定段数",
-                    )
-                step = total_dur / n_parts
-                for idx in range(n_parts):
-                    st = round(idx * step, 3)
-                    ed = round(total_dur if idx == n_parts - 1 else (idx + 1) * step, 3)
-                    clip_specs.append((st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200]))
+                    suffix = "字幕成片" if payload.mode == "burn_subtitles" else "截取片段"
+                    clip_specs.append((st, ed, f"{base_node_title} · {suffix}"[:200]))
+                else:
+                    if payload.segments:
+                        for idx, seg in enumerate(payload.segments):
+                            st = max(0.0, float(seg.start_sec))
+                            ed = float(seg.end_sec)
+                            if probed_total_dur > 0:
+                                ed = min(ed, probed_total_dur)
+                            if ed - st < 0.2:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
+                                )
+                            seg_t = (
+                                (seg.title or "").strip()[:200]
+                                or f"{base_node_title} · 片段 {idx + 1}"
+                            )
+                            clip_specs.append((st, ed, seg_t[:200]))
+                    else:
+                        n_parts = int(payload.split_count)
+                        if total_dur < n_parts * 0.2:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="原视频时长过短，无法拆分为指定段数",
+                            )
+                        step = total_dur / n_parts
+                        for idx in range(n_parts):
+                            st = round(idx * step, 3)
+                            ed = round(total_dur if idx == n_parts - 1 else (idx + 1) * step, 3)
+                            clip_specs.append(
+                                (st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200])
+                            )
 
-        try:
-            rendered_clips = await asyncio.to_thread(
-                _run_video_clips_pipeline_sync,
-                ffmpeg_exe=ffmpeg_exe,
-                src_video_path=src_path,
-                has_audio=has_audio,
-                clip_specs=clip_specs,
-                raw_subtitle_text=raw_sub_text,
-                work_dir=tmpdir,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise HTTPException(status_code=504, detail="视频剪辑处理超时，请缩短片段后重试") from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+                try:
+                    rendered_clips = await asyncio.to_thread(
+                        _run_video_clips_pipeline_sync,
+                        ffmpeg_exe=ffmpeg_exe,
+                        src_video_path=src_path,
+                        has_audio=has_audio,
+                        clip_specs=clip_specs,
+                        raw_subtitle_text=raw_sub_text,
+                        work_dir=tmpdir,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise HTTPException(
+                        status_code=504, detail="视频剪辑处理超时，请缩短片段后重试"
+                    ) from exc
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                if cancel_token.has_active_procs():
+                    await asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)
+                else:
+                    cancel_token.cancel_and_kill_all(0.2)
+    finally:
+        reset_subprocess_cancel_token(ctx_tok)
 
     canvas_id = node.canvas_id
     created_nodes: list[CanvasNode] = []

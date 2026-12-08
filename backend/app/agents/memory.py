@@ -25,11 +25,20 @@ MemoryScope = Literal["canvas", "project", "user"]
 MemoryCategory = Literal["style", "character", "workflow", "constraint", "general"]
 VALID_MEMORY_CATEGORIES = frozenset({"style", "character", "workflow", "constraint", "general"})
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _CJK_NEGATION_TOKENS = (
-    "不",
-    "别",
-    "禁",
-    "勿",
+    "不要",
+    "别用",
+    "禁止",
+    "切忌",
+    "避免",
+    "不能",
+    "不可",
+    "禁用",
+    "无需",
+    "绝不",
+    "勿用",
+    "不用",
     "去掉",
     "取消",
     "改用",
@@ -144,6 +153,93 @@ def _has_enabled_duplicate(
     return False
 
 
+def remove_memory_id_from_list(
+    raw_memories: list[dict[str, Any]] | None,
+    target_id: str | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Remove a memory item by `target_id` from a list; returns `(filtered_list, removed)`."""
+    clean_tid = (target_id or "").strip()
+    items = [m for m in (raw_memories or []) if isinstance(m, dict)]
+    if not clean_tid:
+        return items, False
+    filtered = [m for m in items if str(m.get("id") or "").strip() != clean_tid]
+    return filtered, len(filtered) != len(items)
+
+
+async def remove_memory_id_across_scopes(
+    db: AsyncSession,
+    *,
+    replaces_id: str | None,
+    exclude_scope: MemoryScope | None = None,
+    canvas: Canvas | None = None,
+    requester_user_id: str | None = None,
+) -> list[MemoryScope]:
+    """Cross-scope cleanup for `replaces_id`: remove stale memory ID from `user` / `project` / `canvas`."""
+    clean_rep = (replaces_id or "").strip()
+    if not clean_rep:
+        return []
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+    cleaned_scopes: list[MemoryScope] = []
+
+    if exclude_scope != "user" and requester_user_id:
+        u_stmt = (
+            select(User)
+            .where(User.id == requester_user_id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            u_stmt = u_stmt.with_for_update()
+        user = await db.scalar(u_stmt)
+        if user is not None:
+            u_prefs = dict(user.preferences or {})
+            next_mems, removed = remove_memory_id_from_list(u_prefs.get("memories"), clean_rep)
+            if removed:
+                u_prefs["memories"] = next_mems
+                user.preferences = u_prefs
+                flag_modified(user, "preferences")
+                cleaned_scopes.append("user")
+
+    if exclude_scope != "project" and canvas is not None and canvas.folder_id:
+        f_stmt = (
+            select(CanvasFolder)
+            .where(CanvasFolder.id == canvas.folder_id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            f_stmt = f_stmt.with_for_update()
+        folder = await db.scalar(f_stmt)
+        if folder is not None:
+            f_settings = dict(folder.settings or {})
+            next_mems, removed = remove_memory_id_from_list(f_settings.get("memories"), clean_rep)
+            if removed:
+                f_settings["memories"] = next_mems
+                folder.settings = f_settings
+                flag_modified(folder, "settings")
+                cleaned_scopes.append("project")
+
+    if exclude_scope != "canvas" and canvas is not None:
+        c_stmt = (
+            select(Canvas)
+            .where(Canvas.id == canvas.id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            c_stmt = c_stmt.with_for_update()
+        fresh_canvas = await db.scalar(c_stmt)
+        if fresh_canvas is not None:
+            c_settings = dict(fresh_canvas.settings or {})
+            next_mems, removed = remove_memory_id_from_list(c_settings.get("memories"), clean_rep)
+            if removed:
+                c_settings["memories"] = next_mems
+                fresh_canvas.settings = c_settings
+                flag_modified(fresh_canvas, "settings")
+                cleaned_scopes.append("canvas")
+
+    if cleaned_scopes:
+        await db.commit()
+    return cleaned_scopes
+
+
 def _apply_memory_mutation(
     raw_memories: list[dict[str, Any]],
     *,
@@ -157,11 +253,7 @@ def _apply_memory_mutation(
     """Apply `replaces_id`, enabled-dup skip, and pause-respecting disabled re-enable.
     Returns `(status, updated_memories, saved_item)` where `status` is `'saved' | 'duplicate' | 'paused_duplicate'`.
     """
-    memories = [
-        m
-        for m in raw_memories
-        if isinstance(m, dict) and (not clean_rep or str(m.get("id") or "") != clean_rep)
-    ]
+    memories, _ = remove_memory_id_from_list(raw_memories, clean_rep)
     if _has_enabled_duplicate(memories, norm_new, raw_new=cleaned):
         return "duplicate", memories, None
 
@@ -224,7 +316,8 @@ async def persist_scoped_memory(
     if not memory_text:
         return None
     cleaned = re.sub(r"\s+", " ", memory_text.strip())[:160]
-    if len(cleaned) < 3:
+    min_len = 2 if _CJK_CHAR_RE.search(cleaned) else 3
+    if len(cleaned) < min_len:
         return None
 
     norm_new = _normalize_mem_key(cleaned)
@@ -240,6 +333,7 @@ async def persist_scoped_memory(
     fallback_note = False
     folder_id_val: str | None = canvas.folder_id if canvas is not None else None
     saved_item: dict[str, Any] | None = None
+    replaced_in_target = False
 
     if req_scope == "user":
         if not requester_user_id:
@@ -256,8 +350,11 @@ async def persist_scoped_memory(
             raise ValueError(f"User {requester_user_id} not found")
 
         u_prefs = dict(user.preferences or {})
+        raw_u_mems = list(u_prefs.get("memories") or [])
+        if clean_rep:
+            _, replaced_in_target = remove_memory_id_from_list(raw_u_mems, clean_rep)
         mut_status, memories, saved_item = _apply_memory_mutation(
-            list(u_prefs.get("memories") or []),
+            raw_u_mems,
             cleaned=cleaned,
             norm_new=norm_new,
             norm_cat=norm_cat,
@@ -299,8 +396,11 @@ async def persist_scoped_memory(
                 effective_scope = "project"
                 folder_id_val = folder.id
                 f_settings = dict(folder.settings or {})
+                raw_f_mems = list(f_settings.get("memories") or [])
+                if clean_rep:
+                    _, replaced_in_target = remove_memory_id_from_list(raw_f_mems, clean_rep)
                 mut_status, memories, saved_item = _apply_memory_mutation(
-                    list(f_settings.get("memories") or []),
+                    raw_f_mems,
                     cleaned=cleaned,
                     norm_new=norm_new,
                     norm_cat=norm_cat,
@@ -335,8 +435,11 @@ async def persist_scoped_memory(
         fresh_canvas = (await db.scalar(c_stmt)) or canvas
         folder_id_val = fresh_canvas.folder_id
         c_settings = dict(fresh_canvas.settings or {})
+        raw_c_mems = list(c_settings.get("memories") or [])
+        if clean_rep:
+            _, replaced_in_target = remove_memory_id_from_list(raw_c_mems, clean_rep)
         mut_status, memories, saved_item = _apply_memory_mutation(
-            list(c_settings.get("memories") or []),
+            raw_c_mems,
             cleaned=cleaned,
             norm_new=norm_new,
             norm_cat=norm_cat,
@@ -356,6 +459,15 @@ async def persist_scoped_memory(
 
     if saved_item is None:
         return None
+
+    if clean_rep and not replaced_in_target:
+        await remove_memory_id_across_scopes(
+            db,
+            replaces_id=clean_rep,
+            exclude_scope=effective_scope,
+            canvas=canvas,
+            requester_user_id=requester_user_id,
+        )
 
     if canvas is not None:
         try:

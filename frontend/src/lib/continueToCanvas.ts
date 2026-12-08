@@ -7,7 +7,7 @@ import {
   usePreferencesStore,
 } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { NodeModality } from '@/types/canvas';
+import type { MessageAttachmentItem, NodeModality } from '@/types/canvas';
 
 interface PromptContinuationPayload {
   prompt: string;
@@ -55,8 +55,13 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     seedStarterNode: false,
   });
 
+  // Connect SSE from the beginning of the brand-new canvas stream instead of "$"
+  useRuntimeStore.getState().setLatestStreamId('0-0');
+
   // Upload any pasted/dropped files onto the newly created canvas and bind them as selected refs
   const uploadedNodeIds: string[] = [];
+  const wireAttachments: Record<string, unknown>[] = [];
+  const failedFileNames: string[] = [];
   let lastUploadError = '';
   if (payload.uploadedFiles && payload.uploadedFiles.length > 0) {
     for (let i = 0; i < payload.uploadedFiles.length; i += 1) {
@@ -91,11 +96,28 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         if (newId) {
           setNodeRuntime(newId, { status: 'done', progress: 100 });
           uploadedNodeIds.push(newId);
+          wireAttachments.push({
+            id: asset.id,
+            name: file.name,
+            url: asset.url,
+            thumbnail_url: asset.thumbnail_url || asset.url,
+            mime_type: file.type,
+            node_id: newId,
+          });
         }
       } catch (err) {
+        failedFileNames.push(file.name);
         lastUploadError = err instanceof Error ? err.message : '参考素材上传失败，请重新上传后再试';
       }
     }
+  }
+
+  if (
+    payload.attachedName &&
+    !wireAttachments.some((att) => att.name === payload.attachedName) &&
+    uploadedNodeIds.length === 0
+  ) {
+    wireAttachments.push({ name: payload.attachedName });
   }
 
   // Preserve the user's explicit Home composer choice for this newly started conversation
@@ -129,6 +151,14 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     return;
   }
 
+  if (failedFileNames.length > 0) {
+    const partialWarn =
+      failedFileNames.length === 1
+        ? `「${failedFileNames[0]}」上传失败${lastUploadError ? `：${lastUploadError}` : ''}，已跳过该文件`
+        : `${failedFileNames.length} 个参考素材上传失败（${failedFileNames.slice(0, 2).join('、')}${failedFileNames.length > 2 ? ' 等' : ''}），已跳过失败文件`;
+    useRuntimeStore.getState().showToast(partialWarn, 'warning');
+  }
+
   if (finalPrompt) {
     useCanvasStore.getState().setReceptionOpen(true, { persist: false });
     const receptionThreadId = created.threads[0]?.id ?? '';
@@ -139,10 +169,25 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         role: 'user',
         content: finalPrompt,
         selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
+        attachments:
+          wireAttachments.length > 0
+            ? (wireAttachments as unknown as MessageAttachmentItem[])
+            : undefined,
         createdAt: new Date().toISOString(),
       });
       startThreadStreaming(receptionThreadId, 'pending');
     }
+
+    const firstUploadedNode = uploadedNodeIds[0]
+      ? useCanvasStore.getState().nodes.find((n) => n.id === uploadedNodeIds[0])
+      : undefined;
+    useRuntimeStore.getState().setAgentCursor({
+      x: firstUploadedNode ? firstUploadedNode.position.x + 16 : 240,
+      y: firstUploadedNode ? firstUploadedNode.position.y - 14 : 180,
+      label: '正在审视与构思…',
+      color: '#F59E0B',
+      updatedAt: Date.now(),
+    });
 
     setLastSubmittedPrompt({
       text: finalPrompt,
@@ -160,15 +205,15 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       if (uploadedNodeIds.length > 0) {
         await flushPendingNodeMutations(uploadedNodeIds);
       }
+      if (!useRuntimeStore.getState().latestStreamId) {
+        useRuntimeStore.getState().setLatestStreamId('0-0');
+      }
       const res = await triggerReceptionRun(created.id, finalPrompt, {
         model: payload.modelId,
         thinkingEffort: payload.thinkingEffort,
         webSearch: payload.webSearch,
         selectedNodeIds: uploadedNodeIds,
-        attachments:
-          payload.attachedName && uploadedNodeIds.length === 0
-            ? [{ name: payload.attachedName }]
-            : [],
+        attachments: wireAttachments,
       });
       const targetTid = res.thread_id || receptionThreadId;
       if (res.thread_title && targetTid) {

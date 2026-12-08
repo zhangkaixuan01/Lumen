@@ -104,6 +104,7 @@ class AgentDeps:
     # Live context inputs
     selected_node_ids: list[str] = field(default_factory=list)
     explicit_character_ids: list[str] = field(default_factory=list)
+    character_cards: list[dict[str, Any]] = field(default_factory=list)
     point_anchor: dict[str, float] | None = None
     spatial_annotations: list[dict[str, Any]] = field(default_factory=list)
     attachments: list[dict[str, Any]] = field(default_factory=list)
@@ -113,6 +114,7 @@ class AgentDeps:
     # Mutable state persisted across steps / suspend-resume
     aliases: AliasRegistry = field(default_factory=AliasRegistry)
     changeset: list[dict[str, Any]] = field(default_factory=list)
+    removed_changeset_task_ids: set[str] = field(default_factory=set)
     executed_tool_calls: dict[str, str] = field(default_factory=dict)  # tool_call_id -> result (idempotency)
     steps: list[dict[str, Any]] = field(default_factory=list)
     pending_confirmations: list[dict[str, Any]] = field(default_factory=list)

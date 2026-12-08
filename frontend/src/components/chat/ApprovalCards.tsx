@@ -172,6 +172,7 @@ export function InlineWaitingApprovalBanner({
   if (pendingTasks.length === 0) {
     return (
       <div
+        data-approval-banner="true"
         className={`flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] ${className}`}
       >
         <span className="font-medium text-fg">智能模式暂停：确认继续生成后续节点？</span>
@@ -312,6 +313,7 @@ export function InlineWaitingApprovalBanner({
 
   return (
     <div
+      data-approval-banner="true"
       className={`rounded-[10px] border border-warn/35 bg-warn/8 p-3 text-[12px] ${className}`}
     >
       <div className="mb-2 flex items-center justify-between gap-2">
@@ -902,14 +904,50 @@ export function FloatingWaitingApprovalCard({
     return items;
   }, [canvasNodes, floatingTaskModels, runAwaitingTasks]);
 
+  const { lockedTaskIds, cascadedSkipIds, approvedFloatingItems, skippedFloatingItems } = useMemo(() => {
+    const locked = new Set<string>();
+    for (const it of floatingPricing) {
+      if (it.locked) locked.add(it.task.id);
+    }
+    const cascaded = new Set<string>();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const it of floatingPricing) {
+        if (locked.has(it.task.id) || cascaded.has(it.task.id)) continue;
+        const deps = it.task.dependsOn ?? [];
+        if (deps.some((depId) => locked.has(depId) || cascaded.has(depId))) {
+          cascaded.add(it.task.id);
+          changed = true;
+        }
+      }
+    }
+    const approved = floatingPricing.filter(
+      (it) => !locked.has(it.task.id) && !cascaded.has(it.task.id),
+    );
+    const skipped = floatingPricing.filter(
+      (it) => locked.has(it.task.id) || cascaded.has(it.task.id),
+    );
+    return {
+      lockedTaskIds: locked,
+      cascadedSkipIds: cascaded,
+      approvedFloatingItems: approved,
+      skippedFloatingItems: skipped,
+    };
+  }, [floatingPricing]);
+
   const totalEstCny = useMemo(
-    () => floatingPricing.reduce((sum, it) => sum + it.estimatedCny, 0),
-    [floatingPricing],
+    () => approvedFloatingItems.reduce((sum, it) => sum + it.estimatedCny, 0),
+    [approvedFloatingItems],
   );
-  const hasPrice = floatingPricing.some((it) => it.estimatedCny > 0);
-  const itemCount = Math.max(1, runAwaitingTasks.length || approvalTitles.length);
-  const switchableFloating = floatingPricing.filter(
-    (it) => !it.locked && (it.modality === 'image' || it.modality === 'video'),
+  const hasPrice = approvedFloatingItems.some((it) => it.estimatedCny > 0);
+  const itemCount =
+    floatingPricing.length > 0
+      ? approvedFloatingItems.length
+      : Math.max(1, approvalTitles.length);
+  const allExcludedByLock = floatingPricing.length > 0 && approvedFloatingItems.length === 0;
+  const switchableFloating = approvedFloatingItems.filter(
+    (it) => it.modality === 'image' || it.modality === 'video',
   );
   const floatingAnyNotFlash = switchableFloating.some(
     (it) => !isFlashNodeModel(it.modality, it.modelSpec),
@@ -967,6 +1005,7 @@ export function FloatingWaitingApprovalCard({
           <HelpCircle className="h-4 w-4 shrink-0 text-warn" strokeWidth={1.75} />
           <span className="truncate text-[13px] font-semibold text-fg tabular-nums">
             智能模式待确认（{itemCount} 项生成节点已就绪
+            {skippedFloatingItems.length > 0 ? ` · ${skippedFloatingItems.length} 项锁定跳过` : ''}
             {hasPrice ? ` · 约 ¥${formatCostCny(totalEstCny)}` : ''}）
           </span>
         </div>
@@ -983,6 +1022,8 @@ export function FloatingWaitingApprovalCard({
       {floatingPricing.length > 0 ? (
         <div className="mt-2 flex flex-wrap gap-1.5">
           {floatingPricing.slice(0, 5).map((it) => {
+            const isLockedOrCascaded =
+              lockedTaskIds.has(it.task.id) || cascadedSkipIds.has(it.task.id);
             const shortLbl =
               it.modality === 'image' || it.modality === 'video'
                 ? getShortNodeModelLabel(it.modality, it.modelSpec)
@@ -991,10 +1032,17 @@ export function FloatingWaitingApprovalCard({
             return (
               <span
                 key={it.task.id}
-                className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/10 px-2 py-0.5 text-[12px] font-medium text-fg tabular-nums"
+                className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[12px] font-medium tabular-nums ${
+                  isLockedOrCascaded
+                    ? 'border-line bg-control/70 text-fg-faint line-through'
+                    : 'border-warn/25 bg-warn/10 text-fg'
+                }`}
               >
+                {lockedTaskIds.has(it.task.id) && (
+                  <Lock className="h-2.5 w-2.5 shrink-0 no-underline" strokeWidth={1.75} />
+                )}
                 <span>{it.task.title}</span>
-                {shortLbl && (
+                {shortLbl && !isLockedOrCascaded && (
                   <span
                     className={`rounded-[4px] px-1 py-0.2 text-[10px] ${
                       isFl ? 'bg-ok/15 text-ok' : 'bg-control text-fg-muted'
@@ -1003,7 +1051,7 @@ export function FloatingWaitingApprovalCard({
                     {shortLbl}
                   </span>
                 )}
-                {it.estimatedCny > 0 && (
+                {it.estimatedCny > 0 && !isLockedOrCascaded && (
                   <span className="font-mono text-[11px] text-fg-muted">
                     · ¥{formatCostCny(it.estimatedCny)}
                   </span>
@@ -1091,28 +1139,50 @@ export function FloatingWaitingApprovalCard({
               type="button"
               disabled={approvingRunId === approvalRunId || rejectingRunId === approvalRunId}
               onClick={() => {
+                if (allExcludedByLock) {
+                  onReject(approvalRunId);
+                  return;
+                }
                 const taskModelsPayload: Record<string, string> = {};
                 for (const it of switchableFloating) {
                   if (it.modelSpec) {
                     taskModelsPayload[it.task.id] = it.modelSpec;
                   }
                 }
-                onApprove(
-                  approvalRunId,
-                  Object.keys(taskModelsPayload).length > 0
-                    ? { taskModels: taskModelsPayload }
-                    : undefined,
-                );
+                const approveOpts: SelectiveApproveOptions | undefined =
+                  floatingPricing.length > 0
+                    ? {
+                        approvedTaskIds: approvedFloatingItems.map((it) => it.task.id),
+                        skippedTaskIds: skippedFloatingItems.map((it) => it.task.id),
+                        ...(Object.keys(taskModelsPayload).length > 0
+                          ? { taskModels: taskModelsPayload }
+                          : {}),
+                      }
+                    : Object.keys(taskModelsPayload).length > 0
+                      ? { taskModels: taskModelsPayload }
+                      : undefined;
+                onApprove(approvalRunId, approveOpts);
               }}
               className="lm-press inline-flex h-8 items-center gap-1 rounded-full bg-cta px-4 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-50 cursor-pointer tabular-nums"
             >
-              {approvingRunId === approvalRunId && <Loader2 className="h-3 w-3 animate-spin" />}
+              {(approvingRunId === approvalRunId ||
+                (allExcludedByLock && rejectingRunId === approvalRunId)) && (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              )}
               <span>
-                {approvingRunId === approvalRunId
-                  ? '启动中...'
-                  : hasPrice
-                    ? `全部生成 (约 ¥${formatCostCny(totalEstCny)})`
-                    : '全部生成'}
+                {allExcludedByLock
+                  ? rejectingRunId === approvalRunId
+                    ? '跳过中...'
+                    : '全部跳过'
+                  : approvingRunId === approvalRunId
+                    ? '启动中...'
+                    : hasPrice
+                      ? skippedFloatingItems.length > 0
+                        ? `批准可用 (${itemCount} · 约 ¥${formatCostCny(totalEstCny)})`
+                        : `全部生成 (约 ¥${formatCostCny(totalEstCny)})`
+                      : skippedFloatingItems.length > 0
+                        ? `批准可用 (${itemCount})`
+                        : '全部生成'}
               </span>
             </button>
           </div>

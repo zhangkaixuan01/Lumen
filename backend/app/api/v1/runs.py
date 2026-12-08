@@ -660,7 +660,11 @@ async def stop_reception_run(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
 
-    run = await db.get(AgentRun, run_id)
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+    r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+    if is_pg:
+        r_stmt = r_stmt.with_for_update()
+    run = await db.scalar(r_stmt)
     if run is None or run.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Run not found")
     if not await can_manage_canvas(db, canvas, current_user.id):
@@ -695,7 +699,9 @@ async def stop_reception_run(
                 reset_nodes.append(nd)
 
     st = dict(run.state or {})
+    st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
     st["queued_steers"] = []
+    st["waiting_approval_task_ids"] = []
     cost_obj = RunCostTracker.from_dict(st.get("cost"))
     gen_cny, res_cny = await _recompute_task_costs_ssot(db, run_id)
     cost_obj.generation_cny = gen_cny
@@ -796,14 +802,15 @@ async def reject_reception_run_approval(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await get_editable_canvas(
+    canvas = await get_editable_canvas(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
 
     run = await db.get(AgentRun, run_id)
     if run is None or run.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Run not found")
-    _require_run_requester(run, current_user)
+    if not await can_manage_canvas(db, canvas, current_user.id):
+        _require_run_requester(run, current_user)
 
     rejected_ids = await reject_run_pending_generations(
         db=db, run=run, requester_user_id=current_user.id

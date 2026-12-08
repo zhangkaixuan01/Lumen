@@ -154,6 +154,7 @@ export interface AssetItem {
   folder?: string | null;
   space_type?: SpaceType;
   saved?: boolean;
+  can_delete?: boolean;
   created_at?: string;
 }
 
@@ -579,6 +580,7 @@ export type EventType =
   | 'node.output'
   | 'reception.thinking.delta'
   | 'reception.message.delta'
+  | 'reception.message.reset_step'
   | 'reception.message.done'
   | 'thread.compacted'
   | 'agent.step'
@@ -588,10 +590,12 @@ export type EventType =
   | 'agent.confirm.resolved'
   | 'task.plan.created'
   | 'task.item.updated'
+  | 'run.started'
   | 'run.waiting_approval'
   | 'run.waiting_generation'
   | 'run.cost'
   | 'run.steer.queued'
+  | 'run.steer.consumed'
   | 'run.steer.removed'
   | 'run.completed'
   | 'run.failed'

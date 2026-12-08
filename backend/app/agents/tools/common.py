@@ -238,7 +238,9 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
 
         txt = str(s.get("content") or "").strip()
         if txt:
-            deps.latest_user_text = f"{deps.latest_user_text}\n{txt}".strip()[-4000:]
+            from app.agents.ops.serializers import append_user_turn_text
+
+            deps.latest_user_text = append_user_turn_text(deps.latest_user_text, txt)
             for cand_nid, cand_al in deps.aliases.id_to_alias.items():
                 cand_title = deps.aliases.id_to_title.get(cand_nid, "")
                 if (
@@ -249,6 +251,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                     referenced_node_ids.add(cand_nid)
 
         sel_labels: list[str] = []
+        selected_changed = False
         for raw_sid in list(s.get("selected_node_ids") or []):
             sid_s = str(raw_sid or "").strip()
             if not sid_s:
@@ -256,6 +259,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             referenced_node_ids.add(sid_s)
             if sid_s not in deps.selected_node_ids:
                 deps.selected_node_ids.append(sid_s)
+                selected_changed = True
             al = deps.aliases.alias_of(sid_s)
             t_name = deps.aliases.id_to_title.get(sid_s, "")
             sel_labels.append(f"{al}「{t_name}」" if t_name else al)
@@ -274,6 +278,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             if a_nid and a_nid in deps.aliases.id_to_alias:
                 if a_nid not in deps.selected_node_ids:
                     deps.selected_node_ids.append(a_nid)
+                    selected_changed = True
                 al = deps.aliases.alias_of(a_nid)
                 nd_title = deps.aliases.id_to_title.get(a_nid, a_name)
                 att_labels.append(
@@ -283,6 +288,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                 att_labels.append(
                     f"附件 #{att_idx}: {a_name} ({a_mime}) → 可用 create_node(attachment_index={att_idx}) 落到画布"
                 )
+        if selected_changed:
+            deps.aliases.preferred_ids = list(deps.selected_node_ids)
 
         seg_bits: list[str] = []
         raw_pa = s.get("point_anchor") or s.get("center")
@@ -347,8 +354,6 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
 
     if not lines:
         return ""
-    if hasattr(deps, "unapproved_spent_cny"):
-        deps.unapproved_spent_cny = 0.0
     if hasattr(deps, "pending_spec_confirmation"):
         deps.pending_spec_confirmation = False
     if referenced_node_ids:
@@ -371,6 +376,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
 
 
 TRANSPARENT_LOOP_TOOLS: frozenset[str] = frozenset({"ui_action", "save_memory"})
+TRANSPARENT_LOOP_MAX_CONSECUTIVE: int = 4
 LOOP_REMINDER_THRESHOLDS: tuple[int, int, int] = (3, 5, 8)
 _ARGS_PREVIEW_CHARS = 500
 
@@ -380,6 +386,8 @@ def reset_loop_breaker(deps: AgentDeps) -> None:
     deps.repeat_tool_key = ""
     deps.repeat_tool_count = 0
     deps.recent_op_signatures.clear()
+    deps._transparent_repeat_key = ""  # type: ignore[attr-defined]
+    deps._transparent_repeat_count = 0  # type: ignore[attr-defined]
 
 
 def _sort_json_value(value: Any) -> Any:
@@ -464,14 +472,33 @@ def _check_loop_breaker(
     is_mutating: bool = True,
 ) -> str | None:
     """`[3, 5, 8]` escalating repeat-tool guard + 2/3-cycle ping-pong circuit breaker:
-    - `ui_action` & `save_memory` are transparent (neither increment nor reset the chain).
+    - `ui_action` & `save_memory` do not disturb the main repeat-tool chain when interleaved,
+      but are capped at `TRANSPARENT_LOOP_MAX_CONSECUTIVE` (4) identical consecutive calls before tripping.
     - Counts 3 and 5 NEVER set `deps.loop_breaker_triggered` so the model gets turns to self-correct.
     - Count `>= 8` or `>= 3` consecutive 2-cycle / 3-cycle ping-pong sets `deps.loop_breaker_triggered = True`.
     """
+    canonical = canonicalize_tool_args(args_payload)
     if tool_name in TRANSPARENT_LOOP_TOOLS:
+        t_key = json.dumps([tool_name, canonical], ensure_ascii=False)
+        prev_t_key = str(getattr(deps, "_transparent_repeat_key", "") or "")
+        prev_t_cnt = int(getattr(deps, "_transparent_repeat_count", 0) or 0)
+        if prev_t_key == t_key:
+            cur_t_cnt = prev_t_cnt + 1
+        else:
+            cur_t_cnt = 1
+        deps._transparent_repeat_key = t_key  # type: ignore[attr-defined]
+        deps._transparent_repeat_count = cur_t_cnt  # type: ignore[attr-defined]
+        if cur_t_cnt > TRANSPARENT_LOOP_MAX_CONSECUTIVE:
+            deps.loop_breaker_triggered = True
+            return (
+                f"检测到连续 {cur_t_cnt} 次完全相同的 {tool_name} 重复调用，已自动熔断停止。\n"
+                + _build_detailed_repeat_warning(tool_name, cur_t_cnt, canonical)
+            )
         return None
 
-    canonical = canonicalize_tool_args(args_payload)
+    deps._transparent_repeat_key = ""  # type: ignore[attr-defined]
+    deps._transparent_repeat_count = 0  # type: ignore[attr-defined]
+
     cycle_len = record_op_signature(
         deps, tool_name, precomputed_canonical=canonical
     )

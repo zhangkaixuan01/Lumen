@@ -154,7 +154,10 @@ export function LiveStreamProgressCard({
   nodesByTitle: Map<string, LumenNode>;
   onFocusNode: (nodeId: string) => void;
   onPreviewNode?: (nodeId: string) => void;
-  onSendPrompt?: (text: string, explicitNodeIds?: string[]) => void;
+  onSendPrompt?: (
+    text: string,
+    explicitNodeIds?: string[],
+  ) => Promise<boolean | void> | boolean | void;
   onOpenSettings: (section: SettingsSection) => void;
   visibleQueuedSteers: QueuedSteerItem[];
   busySteerId?: string | null;
@@ -717,7 +720,10 @@ export function FloatingAgentReplyCard({
   nextMessageContent?: string | null;
   onFocusNode: (nodeId: string) => void;
   onPreviewNode: (nodeId: string) => void;
-  onSendPrompt: (text: string, explicitNodeIds?: string[]) => void;
+  onSendPrompt: (
+    text: string,
+    explicitNodeIds?: string[],
+  ) => Promise<boolean | void> | boolean | void;
   onRevertRun: (runId: string) => void;
   onOpenDrawer: () => void;
   onDismiss: () => void;
@@ -814,9 +820,12 @@ export function FloatingAgentReplyCard({
             ) : !readOnly ? (
               <button
                 type="button"
-                disabled={revertingRunId === card.runId}
+                disabled={revertingRunId === card.runId || isRunBusy}
+                title={
+                  isRunBusy ? '运行中无法撤销，请先停止' : '撤销本次任务对画布的所有更改'
+                }
                 onClick={() => onRevertRun(card.runId!)}
-                className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-control px-2 text-[11px] font-medium text-fg-muted hover:border-line-strong hover:text-fg disabled:opacity-50 cursor-pointer"
+                className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-control px-2 text-[11px] font-medium text-fg-muted hover:border-line-strong hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
               >
                 {revertingRunId === card.runId ? (
                   <Loader2 className="h-3 w-3 animate-spin" />

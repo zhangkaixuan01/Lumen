@@ -1,5 +1,8 @@
 import { useState } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
+  Clapperboard,
   Crosshair,
   Download,
   Eye,
@@ -40,6 +43,7 @@ export function DeliverablesShowcaseCard({
   onPreviewNode,
 }: DeliverablesShowcaseCardProps) {
   const [downloading, setDownloading] = useState(false);
+  const [expandedAll, setExpandedAll] = useState(false);
 
   const deliverableNodes: LumenMediaNode[] = [];
   const seen = new Set<string>();
@@ -65,6 +69,16 @@ export function DeliverablesShowcaseCard({
   const downloadableNodeIds = deliverableNodes
     .filter((nd) => Boolean(nd.data.output?.url))
     .map((nd) => nd.id);
+
+  const playableDeliverableIds = deliverableNodes
+    .filter(
+      (nd) =>
+        (nd.data.modality === 'image' || nd.data.modality === 'video') &&
+        Boolean(nd.data.output?.url || nd.data.output?.thumbnail_url),
+    )
+    .map((nd) => nd.id);
+
+  const visibleNodes = expandedAll ? deliverableNodes : deliverableNodes.slice(0, 8);
 
   const handleDownloadAll = async () => {
     if (downloading || downloadableNodeIds.length === 0) return;
@@ -96,20 +110,36 @@ export function DeliverablesShowcaseCard({
           </span>
         </div>
 
-        {downloadableNodeIds.length > 0 && (
-          <button
-            type="button"
-            disabled={downloading}
-            onClick={() => void handleDownloadAll()}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
-          >
-            {downloading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5 opacity-85" strokeWidth={1.75} />
+        {(playableDeliverableIds.length >= 2 || downloadableNodeIds.length > 0) && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {playableDeliverableIds.length >= 2 && (
+              <button
+                type="button"
+                onClick={() =>
+                  useRuntimeStore.getState().openStoryboardPlayer(playableDeliverableIds)
+                }
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer"
+              >
+                <Clapperboard className="h-3.5 w-3.5 opacity-85" strokeWidth={1.75} />
+                <span>连播预览</span>
+              </button>
             )}
-            <span>一键打包下载</span>
-          </button>
+            {downloadableNodeIds.length > 0 && (
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleDownloadAll()}
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
+              >
+                {downloading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 opacity-85" strokeWidth={1.75} />
+                )}
+                <span>一键打包下载</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -121,11 +151,15 @@ export function DeliverablesShowcaseCard({
             : 'grid-cols-1 @[360px]/copilot:grid-cols-2'
         }`}
       >
-        {deliverableNodes.slice(0, 8).map((nd) => {
+        {visibleNodes.map((nd) => {
           const modality = nd.data.modality;
           const dotColor = MODALITY_DOT_COLORS[modality];
           const mediaUrl = nd.data.output?.url || '';
-          const thumbUrl = nd.data.output?.thumbnail_url || mediaUrl;
+          const rawThumb = nd.data.output?.thumbnail_url || '';
+          const previewUrl =
+            modality === 'video' ? mediaUrl || rawThumb : rawThumb || mediaUrl;
+          const videoPoster =
+            modality === 'video' && rawThumb && rawThumb !== mediaUrl ? rawThumb : undefined;
           const textExcerpt = (nd.data.output?.text || nd.data.prompt || '').trim();
 
           return (
@@ -140,10 +174,12 @@ export function DeliverablesShowcaseCard({
                   deliverableNodes.length === 1 ? 'h-44' : 'h-28'
                 }`}
               >
-                {(modality === 'image' || modality === 'video') && thumbUrl ? (
+                {(modality === 'image' || modality === 'video') && previewUrl ? (
                   <>
                     <MediaThumbPreview
-                      url={modality === 'video' && mediaUrl ? mediaUrl : thumbUrl}
+                      url={previewUrl}
+                      poster={videoPoster}
+                      modality={modality}
                       alt={nd.data.title}
                       className="h-full w-full object-cover transition-transform duration-200 group-hover/deliv:scale-[1.025]"
                     />
@@ -222,6 +258,26 @@ export function DeliverablesShowcaseCard({
           );
         })}
       </div>
+
+      {deliverableNodes.length > 8 && (
+        <button
+          type="button"
+          onClick={() => setExpandedAll((v) => !v)}
+          className="mt-2.5 flex h-7 w-full items-center justify-center gap-1 rounded-[8px] border border-line bg-control text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg cursor-pointer"
+        >
+          {expandedAll ? (
+            <>
+              <ChevronUp className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>收起</span>
+            </>
+          ) : (
+            <>
+              <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>展开全部 ({deliverableNodes.length})</span>
+            </>
+          )}
+        </button>
+      )}
     </div>
   );
 }

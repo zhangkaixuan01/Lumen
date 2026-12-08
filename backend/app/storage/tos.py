@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 
 from app.core.config import Settings
-from app.storage.base import StorageProvider, StoredObject
+from app.storage.base import StorageObjectTooLargeError, StorageProvider, StoredObject
 
 
 class VolcengineTOSProvider(StorageProvider):
@@ -68,6 +68,54 @@ class VolcengineTOSProvider(StorageProvider):
     async def delete(self, object_key: str) -> None:
         client = self._get_client()
         await asyncio.to_thread(client.delete_object, self.bucket, object_key)
+
+    async def get_bytes(self, object_key: str, *, max_bytes: int | None = None) -> bytes | None:
+        clean_key = (object_key or "").lstrip("/")
+        if not clean_key:
+            return None
+        try:
+            client = self._get_client()
+
+            def _read_sync() -> bytes | None:
+                out = client.get_object(self.bucket, clean_key)
+                try:
+                    raw_len = getattr(out, "content_length", None)
+                    if max_bytes is not None and raw_len is not None:
+                        try:
+                            cl = int(raw_len)
+                        except (TypeError, ValueError):
+                            cl = None
+                        if cl is not None and cl > max_bytes:
+                            raise StorageObjectTooLargeError(
+                                f"TOS object {clean_key} ({cl} bytes) exceeds limit ({max_bytes} bytes).",
+                                actual_size=cl,
+                            )
+                    if max_bytes is None:
+                        return bytes(out.read())
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = out.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise StorageObjectTooLargeError(
+                                f"TOS object {clean_key} exceeds limit ({max_bytes} bytes).",
+                                actual_size=total,
+                            )
+                        chunks.append(bytes(chunk))
+                    return b"".join(chunks)
+                finally:
+                    close_fn = getattr(out, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+            return await asyncio.to_thread(_read_sync)
+        except StorageObjectTooLargeError:
+            raise
+        except Exception:
+            return None
 
     def get_public_url(self, object_key: str) -> str:
         clean_key = object_key.lstrip("/")

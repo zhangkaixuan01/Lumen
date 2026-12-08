@@ -32,6 +32,10 @@ class TemplateCreatePayload(BaseModel):
     graph_data: dict[str, Any]
 
 
+class BatchDeleteTemplatesRequest(BaseModel):
+    template_ids: list[str] = Field(default_factory=list, max_length=240)
+
+
 def _serialize_template(t: WorkflowTemplate) -> dict[str, Any]:
     gdata = dict(t.graph_data or {})
     return {
@@ -176,6 +180,32 @@ async def create_template(
     await db.commit()
     await db.refresh(tpl)
     return _serialize_template(tpl)
+
+
+@router.post("/templates/batch-delete")
+async def batch_delete_templates(
+    payload: BatchDeleteTemplatesRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    clean_ids = list(dict.fromkeys(tid.strip() for tid in payload.template_ids if tid and tid.strip()))
+    if not clean_ids:
+        return {"deleted_count": 0, "skipped_count": 0}
+
+    rows = (await db.scalars(select(WorkflowTemplate).where(WorkflowTemplate.id.in_(clean_ids)))).all()
+    deleted_count = 0
+    skipped_count = 0
+    for tpl in rows:
+        if tpl.space_type == "public" or tpl.user_id != current_user.id:
+            skipped_count += 1
+            continue
+        await db.delete(tpl)
+        deleted_count += 1
+
+    if deleted_count > 0:
+        await db.commit()
+
+    return {"deleted_count": deleted_count, "skipped_count": skipped_count}
 
 
 @router.delete("/templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT)

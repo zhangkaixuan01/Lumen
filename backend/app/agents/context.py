@@ -63,6 +63,7 @@ IMAGE_OFFLOAD_QUANTUM = 4
 L1_MAX_FOCUS_NODES = 28
 MAX_USER_MEMORY_TOKENS = 2_000
 MAX_PROJECT_CANVAS_MEMORY_TOKENS = 3_000
+MIN_PROJECT_MEMORY_RESERVE_TOKENS = 1_200
 
 _SINGLE_OBS_OMIT_MARKER = "\n\n[... 中间内容已省略，可通过 inspect(offset=...) 或精确检索查看 ...]\n\n"
 _OLD_OBS_PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
@@ -438,20 +439,23 @@ def _format_user_history_message(
     body = (msg.content or "").strip()
     meta = dict(msg.metadata_json or {})
     meta_titles = meta.get("selected_node_titles")
-    title_lookup: dict[str, str] = dict(node_titles or {})
+    persisted_titles: dict[str, str] = {}
     if isinstance(meta_titles, dict):
         for k, v in meta_titles.items():
             if k and v:
-                title_lookup[str(k)] = str(v)
+                persisted_titles[str(k)] = str(v).strip()
+    live_titles: dict[str, str] = dict(node_titles or {})
 
     notes: list[str] = []
     sel = [str(s).strip() for s in list(meta.get("selected_node_ids") or []) if str(s).strip()]
     if sel:
         sel_refs: list[str] = []
         for idx, sid in enumerate(sel[:10]):
-            t_str = title_lookup.get(sid, "").strip()
+            t_str = persisted_titles.get(sid, "").strip()
             if not t_str and isinstance(meta_titles, list) and idx < len(meta_titles):
                 t_str = str(meta_titles[idx] or "").strip()
+            if not t_str:
+                t_str = live_titles.get(sid, "").strip()
             s_al = _history_node_alias(sid, group_ids)
             sel_refs.append(f"「{t_str}」({s_al})" if t_str else s_al)
         extra_n = f" 等共{len(sel)}个" if len(sel) > 10 else ""
@@ -467,8 +471,9 @@ def _format_user_history_message(
         for a in anns:
             anid = str(a.get("target_node_id") or a.get("node_id") or "").strip()
             atitle = (
-                (title_lookup.get(anid, "").strip() if anid else "")
-                or str(a.get("target_node_title") or "").strip()
+                str(a.get("target_node_title") or "").strip()
+                or (persisted_titles.get(anid, "").strip() if anid else "")
+                or (live_titles.get(anid, "").strip() if anid else "")
             )
             if not atitle:
                 raw_tt = a.get("target_node_titles")
@@ -765,6 +770,9 @@ def _split_by_keep_recent_tokens(
             break
         acc += t
         cut_idx = idx
+    # Never orphan an `assistant` reply at the start of `kept` (would merge into archive summary ack!)
+    while 0 < cut_idx < len(msgs) and msgs[cut_idx].sender_role == "assistant":
+        cut_idx -= 1
     return msgs[:cut_idx], msgs[cut_idx:]
 
 
@@ -1316,8 +1324,9 @@ def schedule_background_precompact(
 
 
 _ANCHOR_REF_IMAGE_RE = re.compile(
-    r"(?:角色|定妆|立绘|三视图|人设|资产卡|风格参考|视觉锚点|参考锚点|参考节点|标准参考|"
-    r"character|turnaround|style[\s_-]*ref|anchor|reference[\s_-]*sheet)",
+    r"(?:\[角色定妆参考锚点\]|\[角色标准定妆参考锚点图\]|\[局部圈选高清放大图|"
+    r"角色定妆参考锚点|角色标准定妆参考锚点图|视觉参考锚点|风格参考锚点|"
+    r"\[style[\s_-]*anchor\]|\[character[\s_-]*anchor\]|\[reference[\s_-]*anchor\])",
     re.IGNORECASE,
 )
 
@@ -1328,21 +1337,21 @@ def _extract_part_text_context(req: ModelRequest, part: UserPromptPart | ToolRet
         snippets.append(str(part.tool_name))
     c = part.content
     if isinstance(c, str):
-        snippets.append(c[:600])
+        snippets.append(c)
     elif isinstance(c, Sequence) and not isinstance(c, (str, bytes, bytearray)):
         for sub in c:
             if isinstance(sub, str):
-                snippets.append(sub[:400])
+                snippets.append(sub)
     for sibling in req.parts:
         if sibling is part:
             continue
         sc = getattr(sibling, "content", None)
         if isinstance(sc, str):
-            snippets.append(sc[:400])
+            snippets.append(sc)
         elif isinstance(sc, Sequence) and not isinstance(sc, (str, bytes, bytearray)):
             for sub in sc:
                 if isinstance(sub, str):
-                    snippets.append(sub[:300])
+                    snippets.append(sub)
     return "\n".join(snippets)
 
 
@@ -1364,11 +1373,6 @@ def _build_explicit_character_anchor_tokens(
         cid = str(card.get("id") or "").strip()
         if cid not in explicit_set:
             continue
-        cname = str(card.get("name") or "").strip().lstrip("@").strip()
-        if cname:
-            tokens.add(f"@{cname}")
-            if len(cname) >= 2:
-                tokens.add(cname)
         for raw_sid in list(card.get("source_node_ids") or []):
             sid = str(raw_sid or "").strip()
             if sid:
@@ -1384,7 +1388,7 @@ def _offload_quantum_inline_images(
     character_cards: Sequence[dict[str, Any]] | None = None,
 ) -> list[ModelMessage]:
     """Offload oldest batch (quantum of 4) of inline `BinaryContent` / `ImageUrl` images when > 8 images or > 12 MiB.
-    Pins up to 2 character/style reference `BinaryContent` blocks so FIFO eviction only evicts shot inspection images.
+    Pins up to 2 character/style reference blocks so FIFO eviction only evicts shot inspection images.
     """
     explicit_anchor_tokens = _build_explicit_character_anchor_tokens(
         explicit_character_ids, character_cards
@@ -1395,17 +1399,12 @@ def _offload_quantum_inline_images(
     for mi, m in enumerate(messages):
         if not isinstance(m, ModelRequest):
             continue
+        # PydanticAI places multimodal `ToolReturn.content` images in a sibling `UserPromptPart`
+        # inside the same `ModelRequest` as its `ToolReturnPart`; classify those as tool-return images!
+        has_tool_return_part = any(isinstance(p, ToolReturnPart) for p in m.parts)
         for pi, part in enumerate(m.parts):
             if isinstance(part, (UserPromptPart, ToolReturnPart)):
-                is_user_turn_part = isinstance(part, UserPromptPart)
-                if isinstance(part, ToolReturnPart):
-                    c_probe = part.content
-                    if isinstance(c_probe, (BinaryContent, ImageUrl)) or (
-                        isinstance(c_probe, Sequence)
-                        and not isinstance(c_probe, (str, bytes, bytearray))
-                        and any(isinstance(x, (BinaryContent, ImageUrl)) for x in c_probe)
-                    ):
-                        has_tool_return_images = True
+                is_user_turn_part = isinstance(part, UserPromptPart) and not has_tool_return_part
                 ctx_txt = _extract_part_text_context(m, part)
                 is_explicit_anchor = bool(_ANCHOR_REF_IMAGE_RE.search(ctx_txt)) or (
                     bool(explicit_anchor_tokens)
@@ -1415,17 +1414,33 @@ def _offload_quantum_inline_images(
                 if isinstance(c, BinaryContent) and str(c.media_type).startswith("image/"):
                     sz = len(c.data)
                     total_bytes += sz
+                    if not is_user_turn_part:
+                        has_tool_return_images = True
                     img_locs.append((mi, pi, None, sz, is_explicit_anchor, is_user_turn_part))
                 elif isinstance(c, ImageUrl):
-                    img_locs.append((mi, pi, None, 0, is_explicit_anchor, is_user_turn_part))
+                    sz = (len(c.url) * 3) // 4 if str(c.url or "").startswith("data:") else 0
+                    total_bytes += sz
+                    if not is_user_turn_part:
+                        has_tool_return_images = True
+                    img_locs.append((mi, pi, None, sz, is_explicit_anchor, is_user_turn_part))
                 elif isinstance(c, Sequence) and not isinstance(c, (str, bytes, bytearray)):
                     for si, sub in enumerate(c):
                         if isinstance(sub, BinaryContent) and str(sub.media_type).startswith("image/"):
                             sz = len(sub.data)
                             total_bytes += sz
+                            if not is_user_turn_part:
+                                has_tool_return_images = True
                             img_locs.append((mi, pi, si, sz, is_explicit_anchor, is_user_turn_part))
                         elif isinstance(sub, ImageUrl):
-                            img_locs.append((mi, pi, si, 0, is_explicit_anchor, is_user_turn_part))
+                            sz = (
+                                (len(sub.url) * 3) // 4
+                                if str(sub.url or "").startswith("data:")
+                                else 0
+                            )
+                            total_bytes += sz
+                            if not is_user_turn_part:
+                                has_tool_return_images = True
+                            img_locs.append((mi, pi, si, sz, is_explicit_anchor, is_user_turn_part))
 
     if len(img_locs) <= MAX_INLINE_RUN_IMAGES and total_bytes <= MAX_INLINE_RUN_IMAGE_BYTES:
         return messages
@@ -1884,10 +1899,14 @@ def _render_scoped_memory_guidance(
     rem_user_budget = max(0, MAX_USER_MEMORY_TOKENS - ci_used)
     kept_user_lines, _ = _select_newest_memory_lines(user_memories, rem_user_budget)
 
-    # Project + Canvas chain (3,000 tokens): prioritize newest canvas_memories first, then newest folder_memories
-    kept_canvas_lines, canvas_used = _select_newest_memory_lines(
-        canvas_memories, MAX_PROJECT_CANVAS_MEMORY_TOKENS
+    # Project + Canvas chain (3,000 tokens): reserve up to 1,200 tokens for `folder_memories`
+    # so project-level shared lore/style is never starved, then let `canvas_memories` take priority
+    # over the remainder and return any unused canvas tokens back to `folder_memories`.
+    _, reserved_folder_tokens = _select_newest_memory_lines(
+        folder_memories, min(MIN_PROJECT_MEMORY_RESERVE_TOKENS, MAX_PROJECT_CANVAS_MEMORY_TOKENS)
     )
+    canvas_budget = max(0, MAX_PROJECT_CANVAS_MEMORY_TOKENS - reserved_folder_tokens)
+    kept_canvas_lines, canvas_used = _select_newest_memory_lines(canvas_memories, canvas_budget)
     rem_pc_budget = max(0, MAX_PROJECT_CANVAS_MEMORY_TOKENS - canvas_used)
     kept_folder_lines, _ = _select_newest_memory_lines(folder_memories, rem_pc_budget)
 
@@ -1996,31 +2015,44 @@ _BIBLE_FIELD_LABELS: dict[str, str] = {
     "ratio": "全片画幅",
     "default_resolution": "默认清晰度",
     "resolution": "默认清晰度",
+    "resolution_target": "目标清晰度",
     "fps": "帧率规格",
     "target_duration": "目标总时长",
     "duration": "目标总时长",
+    "duration_target": "目标总时长",
     "visual_style": "视觉美术风格",
     "art_style": "视觉美术风格",
     "style": "视觉美术风格",
     "character_style": "人物造型基调",
     "color_palette": "色彩与影调",
+    "color_grade": "调色风格",
     "lighting": "光影基调",
     "mood": "情绪氛围",
     "tone": "全片基调",
     "camera_language": "摄影与镜头语言",
+    "framing": "构图与景别规范",
     "lens_style": "摄影与镜头语言",
     "world_setting": "世界观与环境设定",
+    "setting": "场景与环境设定",
+    "world_rules": "世界观规则",
     "era_setting": "时代背景设定",
+    "era": "时代背景",
     "audio_pacing": "声音与节奏",
     "pacing": "叙事节奏",
     "audio_style": "声音与配乐基调",
+    "sound": "声音基调",
+    "music_style": "配乐风格",
     "bgm_style": "配乐基调",
     "voice_style": "人声与旁白基调",
+    "dialogue_tone": "对白与旁白语气",
     "sound_design": "音效与环境声",
     "negative_prompt": "全片审美禁区(禁用项)",
     "negative_constraints": "全片审美禁区(禁用项)",
+    "forbidden": "全片审美禁区(禁用项)",
     "taboos": "全片审美禁区(禁用项)",
     "continuity_rules": "连戏与一致性铁律",
+    "target_audience": "目标受众",
+    "platform": "发布平台",
     "notes": "导演补充备注",
     "summary": "总纲摘要",
 }

@@ -6,7 +6,7 @@ import io
 import re
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin
 
 import httpx
@@ -143,7 +143,7 @@ async def _is_asset_owner(
     return meta.get("user_id") == user_id
 
 
-def _serialize_asset(a: Asset) -> dict[str, Any]:
+def _serialize_asset(a: Asset, *, can_delete: bool = True) -> dict[str, Any]:
     meta = dict(a.meta or {})
     return {
         "id": a.id,
@@ -159,6 +159,7 @@ def _serialize_asset(a: Asset) -> dict[str, Any]:
         "folder": meta.get("folder") or None,
         "space_type": meta.get("space_type") or "personal",
         "saved": bool(meta.get("saved", False)),
+        "can_delete": can_delete,
         "created_at": a.created_at.isoformat(),
     }
 
@@ -191,6 +192,11 @@ class BatchZipRequest(BaseModel):
     node_ids: list[str] = Field(default_factory=list, max_length=50)
     asset_ids: list[str] = Field(default_factory=list, max_length=50)
     items: list[BatchZipItem] = Field(default_factory=list, max_length=50)
+
+
+class BatchDeleteAssetsRequest(BaseModel):
+    asset_ids: list[str] = Field(default_factory=list, max_length=240)
+    scope: Literal["library", "history"] = "library"
 
 
 @router.get("")
@@ -297,7 +303,9 @@ async def list_user_assets(
 
     for a in rows:
         meta = dict(a.meta or {})
-        if meta.get("deleted_from_library") and saved_only:
+        if saved_only and meta.get("deleted_from_library"):
+            continue
+        if not saved_only and meta.get("deleted_from_history"):
             continue
         item_space = str(meta.get("space_type") or "personal")
         is_own = await _is_asset_owner(db, a, meta, current_user.id)
@@ -331,7 +339,7 @@ async def list_user_assets(
             if kw not in haystack:
                 continue
 
-        out.append(_serialize_asset(a))
+        out.append(_serialize_asset(a, can_delete=is_own))
         if len(out) >= limit:
             break
     return out
@@ -797,6 +805,41 @@ async def batch_download_zip(
     )
 
 
+@router.post("/batch-delete")
+async def batch_delete_assets(
+    payload: BatchDeleteAssetsRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    """Soft-delete multiple owned assets from the Asset Library or Generation History."""
+    clean_ids = list(dict.fromkeys(aid.strip() for aid in payload.asset_ids if aid and aid.strip()))
+    if not clean_ids:
+        return {"deleted_count": 0, "skipped_count": 0}
+
+    rows = (await db.scalars(select(Asset).where(Asset.id.in_(clean_ids)))).all()
+    deleted_count = 0
+    skipped_count = 0
+
+    for asset in rows:
+        meta = dict(asset.meta or {})
+        if not await _is_asset_owner(db, asset, meta, current_user.id):
+            skipped_count += 1
+            continue
+        if payload.scope == "history":
+            meta["deleted_from_history"] = True
+        else:
+            meta["saved"] = False
+            meta["deleted_from_library"] = True
+        asset.meta = meta
+        flag_modified(asset, "meta")
+        deleted_count += 1
+
+    if deleted_count > 0:
+        await db.commit()
+
+    return {"deleted_count": deleted_count, "skipped_count": skipped_count}
+
+
 @router.patch("/{asset_id}")
 async def update_asset_meta(
     asset_id: str,
@@ -871,6 +914,7 @@ async def duplicate_asset(
         "saved": True,
     }
     copy_meta.pop("deleted_from_library", None)
+    copy_meta.pop("deleted_from_history", None)
 
     copy_row = Asset(
         canvas_id=src.canvas_id,
@@ -892,6 +936,7 @@ async def duplicate_asset(
 @router.delete("/{asset_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_asset(
     asset_id: str,
+    scope: Literal["library", "history"] = Query(default="library"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
@@ -901,8 +946,11 @@ async def delete_asset(
     meta = dict(asset.meta or {})
     if not await _is_asset_owner(db, asset, meta, current_user.id):
         raise HTTPException(status_code=403, detail="无权修改或删除他人创建的素材")
-    meta["saved"] = False
-    meta["deleted_from_library"] = True
+    if scope == "history":
+        meta["deleted_from_history"] = True
+    else:
+        meta["saved"] = False
+        meta["deleted_from_library"] = True
     asset.meta = meta
     flag_modified(asset, "meta")
     await db.commit()

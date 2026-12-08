@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import inspect
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,37 @@ if TYPE_CHECKING:
 MAX_WALL_CLOCK_SECONDS = 600.0  # 10 minutes (excluding waiting_generation)
 USER_CONCURRENCY_LIMITS: dict[str, int] = {"video": 2, "image": 4, "audio": 4, "text": 6}
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def _build_canvas_event(
+    *,
+    type: str,
+    canvas_id: str,
+    run_id: str | None = None,
+    thread_id: str | None = None,
+    node_id: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> CanvasEvent:
+    """Build a CanvasEvent defensively so newly introduced event types never raise before events.py syncs."""
+    try:
+        return CanvasEvent(
+            type=type,  # type: ignore[arg-type]
+            canvas_id=canvas_id,
+            run_id=run_id,
+            thread_id=thread_id,
+            node_id=node_id,
+            data=data or {},
+        )
+    except Exception:
+        return CanvasEvent.model_construct(
+            type=type,  # type: ignore[arg-type]
+            canvas_id=canvas_id,
+            run_id=run_id,
+            thread_id=thread_id,
+            node_id=node_id,
+            data=data or {},
+            timestamp=datetime.now(UTC),
+        )
 
 
 async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
@@ -108,6 +140,8 @@ async def drain_queued_steers(
 ) -> list[dict[str, Any]]:
     """Atomically drain any steers queued while in `planning` / `waiting_generation` / `crash_recovery`."""
     queued_steers_now: list[dict[str, Any]] = []
+    canvas_id: str | None = None
+    thread_id: str | None = None
     async with _fresh_db_scope(db) as sdb:
         sr_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
         if is_pg:
@@ -117,10 +151,32 @@ async def drain_queued_steers(
             sst = dict(sr.state or {})
             if sst.get("queued_steers"):
                 queued_steers_now = list(sst.get("queued_steers") or [])
+                canvas_id = sr.canvas_id
+                thread_id = sr.thread_id
                 sst["queued_steers"] = []
                 sr.state = sst
                 flag_modified(sr, "state")
                 await sdb.commit()
+    if queued_steers_now and canvas_id:
+        msg_ids = [
+            str(s["message_id"])
+            for s in queued_steers_now
+            if isinstance(s, dict) and s.get("message_id")
+        ]
+        await _safe_publish(
+            canvas_id,
+            _build_canvas_event(
+                type="run.steer.consumed",
+                canvas_id=canvas_id,
+                run_id=run_id,
+                thread_id=thread_id,
+                data={
+                    "run_id": run_id,
+                    "thread_id": thread_id,
+                    "message_ids": msg_ids,
+                },
+            ),
+        )
     return queued_steers_now
 
 
@@ -170,6 +226,146 @@ async def _recompute_task_costs_ssot(db: AsyncSession, run_id: str) -> tuple[flo
     return round(gen_cny, 6), round(res_cny, 6)
 
 
+def _call_prune_observations_for_deps(
+    messages: list[ModelMessage], deps: AgentDeps
+) -> list[ModelMessage]:
+    sig = inspect.signature(prune_large_run_observations)
+    kwargs: dict[str, Any] = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_var_kw or "explicit_character_ids" in sig.parameters:
+        kwargs["explicit_character_ids"] = getattr(deps, "explicit_character_ids", None)
+    if accepts_var_kw or "character_cards" in sig.parameters:
+        kwargs["character_cards"] = getattr(deps, "character_cards", None)
+    return prune_large_run_observations(messages, **kwargs)
+
+
+def _merge_single_changeset_entry(mem_e: dict[str, Any], db_e: dict[str, Any]) -> dict[str, Any]:
+    out = dict(mem_e)
+    if db_e.get("entry_id") and not out.get("entry_id"):
+        out["entry_id"] = db_e["entry_id"]
+    mem_ver = int(out.get("after_version") or 0)
+    db_ver = int(db_e.get("after_version") or 0)
+    mem_ts = str(out.get("after_updated_at") or "")
+    db_ts = str(db_e.get("after_updated_at") or "")
+    if db_ver > mem_ver or (db_ver == mem_ver and db_ts > mem_ts):
+        if db_e.get("after_version") is not None:
+            out["after_version"] = db_e["after_version"]
+        if db_ts:
+            out["after_updated_at"] = db_ts
+    for field_name in (
+        "spawned_subtitle_node_id",
+        "spawned_subtitle_edge_id",
+        "updated_subtitle_group_id",
+        "updated_layer_group_id",
+    ):
+        if db_e.get(field_name) and not out.get(field_name):
+            out[field_name] = db_e[field_name]
+    for list_field in ("spawned_layer_node_ids", "spawned_layer_edge_ids"):
+        db_vals = db_e.get(list_field)
+        mem_vals = out.get(list_field)
+        if isinstance(db_vals, list) and db_vals:
+            if not isinstance(mem_vals, list) or len(db_vals) >= len(mem_vals):
+                out[list_field] = list(dict.fromkeys([*(mem_vals or []), *db_vals]))
+    if out.get("kind") == "layout" and isinstance(db_e.get("before_positions"), list):
+        db_pos_by_nid = {
+            str(p.get("node_id")): p
+            for p in db_e["before_positions"]
+            if isinstance(p, dict) and p.get("node_id")
+        }
+        if db_pos_by_nid and isinstance(out.get("before_positions"), list):
+            new_positions: list[dict[str, Any]] = []
+            for p in out["before_positions"]:
+                if not isinstance(p, dict):
+                    new_positions.append(p)
+                    continue
+                p_copy = dict(p)
+                db_p = db_pos_by_nid.get(str(p_copy.get("node_id") or ""))
+                if db_p is not None:
+                    p_ver = int(p_copy.get("after_version") or 0)
+                    dp_ver = int(db_p.get("after_version") or 0)
+                    p_ts = str(p_copy.get("after_updated_at") or "")
+                    dp_ts = str(db_p.get("after_updated_at") or "")
+                    if dp_ver > p_ver or (dp_ver == p_ver and dp_ts > p_ts):
+                        if db_p.get("after_version") is not None:
+                            p_copy["after_version"] = db_p["after_version"]
+                        if dp_ts:
+                            p_copy["after_updated_at"] = dp_ts
+                new_positions.append(p_copy)
+            out["before_positions"] = new_positions
+    return out
+
+
+def _merge_changesets(
+    mem_cs: list[dict[str, Any]],
+    db_cs: list[dict[str, Any]],
+    *,
+    removed_task_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Idempotent key-based changeset merge preserving DB task_executor updates & respecting removals."""
+    removed_tids = {str(tid).strip() for tid in (removed_task_ids or ()) if str(tid or "").strip()}
+
+    def _is_removed(entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        tid = str(entry.get("task_id") or "").strip()
+        return bool(tid and tid in removed_tids)
+
+    def _fallback_base(entry: dict[str, Any]) -> tuple[str, str, str, str]:
+        return (
+            str(entry.get("kind") or ""),
+            str(entry.get("task_id") or ""),
+            str(entry.get("node_id") or ""),
+            str(entry.get("edge_id") or ""),
+        )
+
+    db_filtered: list[dict[str, Any]] = [
+        dict(e) for e in db_cs if isinstance(e, dict) and not _is_removed(e)
+    ]
+    db_by_eid: dict[str, int] = {}
+    db_by_fb: dict[tuple[tuple[str, str, str, str], int], int] = {}
+    db_fb_counts: dict[tuple[str, str, str, str], int] = {}
+    for idx, d_e in enumerate(db_filtered):
+        eid = str(d_e.get("entry_id") or "").strip()
+        if eid and eid not in db_by_eid:
+            db_by_eid[eid] = idx
+        base = _fallback_base(d_e)
+        occ = db_fb_counts.get(base, 0)
+        db_fb_counts[base] = occ + 1
+        db_by_fb[(base, occ)] = idx
+
+    matched_db_indices: set[int] = set()
+    mem_fb_counts: dict[tuple[str, str, str, str], int] = {}
+    merged: list[dict[str, Any]] = []
+
+    for m_e in mem_cs:
+        if not isinstance(m_e, dict) or _is_removed(m_e):
+            continue
+        eid = str(m_e.get("entry_id") or "").strip()
+        base = _fallback_base(m_e)
+        occ = mem_fb_counts.get(base, 0)
+        mem_fb_counts[base] = occ + 1
+
+        match_idx: int | None = None
+        if eid and eid in db_by_eid and db_by_eid[eid] not in matched_db_indices:
+            match_idx = db_by_eid[eid]
+        else:
+            cand = db_by_fb.get((base, occ))
+            if cand is not None and cand not in matched_db_indices:
+                match_idx = cand
+
+        if match_idx is not None:
+            matched_db_indices.add(match_idx)
+            merged.append(_merge_single_changeset_entry(m_e, db_filtered[match_idx]))
+        else:
+            merged.append(dict(m_e))
+
+    for idx, d_e in enumerate(db_filtered):
+        if idx not in matched_db_indices:
+            merged.append(d_e)
+
+    return merged
+
+
 async def _persist_run_state(
     run_id: str,
     deps: AgentDeps,
@@ -180,6 +376,7 @@ async def _persist_run_state(
     new_status: str | None = None,
     new_summary: str | None = None,
     throttler: DeltaStreamThrottler | None = None,
+    extra_state: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Persist mutable run state via a fresh locked DB session (never stale!).
     Returns `(still_owner, merged_state)`.
@@ -192,6 +389,10 @@ async def _persist_run_state(
         if fresh is None:
             return False, {}
         state = dict(fresh.state or {})
+        if fresh.status in TERMINAL_RUN_STATUSES and (
+            fresh.status != "completed" or new_status is not None or lease_epoch is not None
+        ):
+            return False, state
         if lease_epoch is not None and int(state.get("lease_epoch") or 0) != lease_epoch:
             return False, state
 
@@ -221,19 +422,23 @@ async def _persist_run_state(
                 merged_cfms.append(db_c)
         deps.pending_confirmations = merged_cfms
 
-        # Preserve any concurrent changeset entries appended by `/confirm` or `execute_generation_task`
+        # Idempotent key-based changeset merge preserving DB `task_executor` updates & explicit removals
         db_cs = list(state.get("changeset") or [])
-        if len(db_cs) > len(deps.changeset):
-            extra = db_cs[len(deps.changeset) :]
-            deps.changeset.extend(extra)
+        removed_tids = set(getattr(deps, "removed_changeset_task_ids", None) or set()) | {
+            str(t).strip()
+            for t in list(state.get("pruned_changeset_task_ids") or [])
+            if str(t or "").strip()
+        }
+        deps.changeset = _merge_changesets(deps.changeset, db_cs, removed_task_ids=removed_tids)
 
         if prune_messages:
             state["messages_json"] = None
             state["partial_thinking"] = ""
             state["partial_text"] = ""
+            state["throttler_thinking_sec"] = 0.0
         else:
             if messages is not None:
-                pruned = prune_large_run_observations(messages)
+                pruned = _call_prune_observations_for_deps(messages, deps)
                 state["messages_json"] = ModelMessagesTypeAdapter.dump_json(pruned).decode("utf-8")
             if throttler is not None:
                 state["partial_thinking"] = throttler.accumulated_thinking[-8000:]
@@ -241,6 +446,7 @@ async def _persist_run_state(
                 state["throttler_step"] = throttler.step_idx
                 state["throttler_emitted"] = throttler.emitted_any_text
                 state["throttler_seq"] = throttler.seq
+                state["throttler_thinking_sec"] = throttler.thinking_accum_seconds
 
         # Note: `queued_steers` in `state` is intentionally preserved untouched unless explicitly drained!
         state["alias_refs"] = deps.aliases.export_refs()
@@ -266,6 +472,9 @@ async def _persist_run_state(
         state["executed_tool_calls"] = deps.executed_tool_calls
         state["steps"] = deps.steps
         state["pending_confirmations"] = deps.pending_confirmations
+        state["pending_spec_confirmation"] = bool(
+            getattr(deps, "pending_spec_confirmation", False)
+        )
         state["search_sources"] = deps.search_sources
         state["suggestions"] = deps.suggestions
         state["client_actions"] = deps.client_actions
@@ -289,6 +498,10 @@ async def _persist_run_state(
         state["latest_user_text"] = (deps.latest_user_text or "")[-4000:]
         state["pending_wake_reason"] = None
         state.pop("resume_prompt", None)
+        if extra_state:
+            for k, v in extra_state.items():
+                if k != "queued_steers":
+                    state[k] = v
         state["heartbeat_at"] = datetime.now(UTC).isoformat()
 
         fresh.state = state

@@ -1,6 +1,11 @@
+import { useNodeId } from '@xyflow/react';
 import { Clock } from 'lucide-react';
 import { useCanvasStore } from '@/store/useCanvasStore';
-import { useRuntimeStore, type NodeRuntimeInfo } from '@/store/useRuntimeStore';
+import {
+  resolveThreadIdForRun,
+  useRuntimeStore,
+  type NodeRuntimeInfo,
+} from '@/store/useRuntimeStore';
 import type { NodeStatus } from '@/types/canvas';
 
 export function useNodeApprovalState(
@@ -15,11 +20,19 @@ export function useNodeApprovalState(
   lockedByAgent: boolean;
 } {
   const runtime = useRuntimeStore((s) => s.nodeRuntime[nodeId]);
-  const activeRunStatus = useRuntimeStore((s) => s.activeRunStatus);
+  const isTaskAwaitingApproval = useRuntimeStore((s) =>
+    s.taskBoard.some(
+      (t) =>
+        t.targetNodeId === nodeId &&
+        Boolean(t.awaitingApproval) &&
+        t.status !== 'completed' &&
+        t.status !== 'cancelled' &&
+        t.status !== 'failed',
+    ),
+  );
   const status: NodeStatus = runtime?.status ?? (hasOutput ? 'done' : 'idle');
   const progress = runtime?.progress ?? 0;
-  const isWaitingApproval =
-    status === 'needs_review' || (status === 'queued' && activeRunStatus === 'waiting_approval');
+  const isWaitingApproval = status === 'needs_review' || isTaskAwaitingApproval;
   const isBusy =
     !isWaitingApproval &&
     (status === 'generating' || status === 'planning' || status === 'queued');
@@ -74,13 +87,64 @@ export function NodeHeaderWaitingBadge() {
   );
 }
 
-export function NodeCardWaitingOverlay({ hasContent }: { hasContent: boolean }) {
+export function NodeCardWaitingOverlay({
+  hasContent,
+  nodeId: propNodeId,
+}: {
+  hasContent: boolean;
+  nodeId?: string;
+}) {
+  const flowNodeId = useNodeId();
+  const resolvedNodeId = propNodeId ?? flowNodeId ?? undefined;
+
   const handleOpenApproval = (e: React.MouseEvent) => {
     e.stopPropagation();
-    useRuntimeStore.getState().setWaitingApprovalMinimized(false);
-    if (useCanvasStore.getState().receptionOpen) {
-      document.querySelector<HTMLTextAreaElement>('[data-reception-input]')?.focus();
+    const rt = useRuntimeStore.getState();
+    const cs = useCanvasStore.getState();
+    rt.setWaitingApprovalMinimized(false);
+
+    const waitingTask = resolvedNodeId
+      ? rt.taskBoard.find(
+          (t) =>
+            t.targetNodeId === resolvedNodeId &&
+            (Boolean(t.awaitingApproval) || t.status === 'pending') &&
+            t.status !== 'completed' &&
+            t.status !== 'cancelled' &&
+            t.status !== 'failed',
+        )
+      : rt.taskBoard.find((t) => Boolean(t.awaitingApproval));
+
+    let targetTid = waitingTask?.threadId;
+    if (!targetTid && waitingTask?.runId) {
+      targetTid = resolveThreadIdForRun(waitingTask.runId);
     }
+    if (!targetTid) {
+      for (const [tid, info] of Object.entries(rt.activeRunsByThread)) {
+        if (info.status === 'waiting_approval') {
+          targetTid = tid;
+          break;
+        }
+      }
+    }
+    if (targetTid) {
+      cs.setActiveThreadId(targetTid);
+    }
+    if (!cs.receptionOpen) {
+      cs.setReceptionOpen(true);
+    }
+
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const banner = document.querySelector<HTMLElement>('[data-approval-banner="true"]');
+        if (banner) {
+          banner.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          const focusBtn = banner.querySelector<HTMLElement>('button:not([disabled])');
+          focusBtn?.focus({ preventScroll: true });
+        } else {
+          document.querySelector<HTMLTextAreaElement>('[data-reception-input]')?.focus();
+        }
+      });
+    });
   };
 
   if (hasContent) {

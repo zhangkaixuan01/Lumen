@@ -27,6 +27,14 @@ class StoredObject:
     size: int
 
 
+class StorageObjectTooLargeError(ValueError):
+    """Raised when a storage object exceeds the caller-requested `max_bytes` bound."""
+
+    def __init__(self, message: str = "Storage object exceeds max_bytes limit", *, actual_size: int | None = None) -> None:
+        super().__init__(message)
+        self.actual_size = actual_size
+
+
 class StorageProvider(ABC):
     """Abstract interface every object storage vendor adapter must implement."""
 
@@ -74,6 +82,14 @@ class StorageProvider(ABC):
     @abstractmethod
     async def delete(self, object_key: str) -> None:
         """Delete an object by key."""
+
+    async def get_bytes(self, object_key: str, *, max_bytes: int | None = None) -> bytes | None:
+        """Read raw bytes directly via storage SDK (returns None if missing or unsupported).
+
+        When `max_bytes` is provided and the object exceeds `max_bytes`, implementations should
+        raise `StorageObjectTooLargeError` without buffering the full object into memory.
+        """
+        return None
 
     @abstractmethod
     def get_public_url(self, object_key: str) -> str:

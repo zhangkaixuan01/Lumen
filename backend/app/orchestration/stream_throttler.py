@@ -23,7 +23,7 @@ from app.agents.aliases import AliasRegistry, sanitize_reply_aliases
 from app.agents.canvas_agent import _emit_step
 from app.agents.deps import AgentDeps
 from app.core.events import CanvasEvent
-from app.orchestration.lease import _safe_publish
+from app.orchestration.lease import _build_canvas_event, _safe_publish
 
 DELTA_FLUSH_INTERVAL_SEC = 0.075
 DELTA_FLUSH_MIN_CHARS = 16
@@ -46,6 +46,7 @@ class DeltaStreamThrottler:
         initial_seq: int = 0,
         initial_text: str = "",
         initial_thinking: str = "",
+        initial_thinking_sec: float = 0.0,
     ) -> None:
         self.canvas_id = canvas_id
         self.run_id = run_id
@@ -55,8 +56,12 @@ class DeltaStreamThrottler:
         self._buf_text = ""
         self.accumulated_thinking = initial_thinking
         self.accumulated_text = initial_text
-        self._thinking_t0: float | None = None
-        self._thinking_t_end: float | None = None
+        self._thinking_accum_sec = max(0.0, float(initial_thinking_sec or 0.0))
+        self._step_thinking_start: float | None = None
+        self._step_thinking_last: float | None = None
+        self._step_start_text_len = len(initial_text)
+        self._step_start_thinking_len = len(initial_thinking)
+        self._step_start_thinking_accum_sec = self._thinking_accum_sec
         self._last_flush = time.perf_counter()
         self.step_idx = initial_step
         self._text_new_segment = False
@@ -64,16 +69,73 @@ class DeltaStreamThrottler:
         self.seq = initial_seq
 
     @property
-    def real_thinking_seconds(self) -> int | None:
-        if self._thinking_t0 is None or self._thinking_t_end is None:
-            return None
-        return max(1, int(round(self._thinking_t_end - self._thinking_t0)))
+    def thinking_accum_seconds(self) -> float:
+        total = self._thinking_accum_sec
+        if self._step_thinking_start is not None:
+            end_t = (
+                self._step_thinking_last
+                if self._step_thinking_last is not None
+                else time.perf_counter()
+            )
+            total += max(0.0, end_t - self._step_thinking_start)
+        return round(total, 4)
 
-    def reset_for_retry(self) -> None:
+    @property
+    def real_thinking_seconds(self) -> int | None:
+        total = self.thinking_accum_seconds
+        if total <= 0.0 and not self.accumulated_thinking:
+            return None
+        return max(1, int(round(total)))
+
+    def end_thinking_phase(self, *, use_now: bool = True) -> None:
+        if self._step_thinking_start is None:
+            return
+        end_t = (
+            time.perf_counter()
+            if use_now
+            else (
+                self._step_thinking_last
+                if self._step_thinking_last is not None
+                else time.perf_counter()
+            )
+        )
+        self._thinking_accum_sec += max(0.0, end_t - self._step_thinking_start)
+        self._step_thinking_start = None
+        self._step_thinking_last = None
+
+    async def reset_for_retry(self) -> None:
         self._buf_thinking = ""
         self._buf_text = ""
+        self._step_thinking_start = None
+        self._step_thinking_last = None
+        self._thinking_accum_sec = self._step_start_thinking_accum_sec
+        self.accumulated_text = self.accumulated_text[: self._step_start_text_len]
+        self.accumulated_thinking = self.accumulated_thinking[: self._step_start_thinking_len]
+        self.emitted_any_text = bool(self.accumulated_text)
+        self._text_new_segment = self.emitted_any_text
+        self.seq += 1
+        await _safe_publish(
+            self.canvas_id,
+            _build_canvas_event(
+                type="reception.message.reset_step",
+                canvas_id=self.canvas_id,
+                run_id=self.run_id,
+                thread_id=self.thread_id,
+                data={
+                    "run_id": self.run_id,
+                    "step": self.step_idx,
+                    "seq": self.seq,
+                    "text_len": self._step_start_text_len,
+                    "thinking_len": self._step_start_thinking_len,
+                },
+            ),
+        )
 
     def begin_model_step(self, step_idx: int) -> None:
+        self.end_thinking_phase(use_now=False)
+        self._step_start_text_len = len(self.accumulated_text)
+        self._step_start_thinking_len = len(self.accumulated_thinking)
+        self._step_start_thinking_accum_sec = self._thinking_accum_sec
         self.step_idx = step_idx
         if self.emitted_any_text:
             self._text_new_segment = True
@@ -82,9 +144,9 @@ class DeltaStreamThrottler:
         if not delta:
             return
         now = time.perf_counter()
-        if self._thinking_t0 is None:
-            self._thinking_t0 = now
-        self._thinking_t_end = now
+        if self._step_thinking_start is None:
+            self._step_thinking_start = now
+        self._step_thinking_last = now
         self._buf_thinking += delta
         self.accumulated_thinking += delta
         await self._maybe_flush()
@@ -92,6 +154,7 @@ class DeltaStreamThrottler:
     async def push_text(self, delta: str) -> None:
         if not delta:
             return
+        self.end_thinking_phase(use_now=True)
         self._buf_text += delta
         self.emitted_any_text = True
         await self._maybe_flush()
@@ -139,7 +202,7 @@ class DeltaStreamThrottler:
                 clean_chunk = sanitize_reply_aliases(emit_raw, self.aliases)
                 if clean_chunk:
                     new_seg = self._text_new_segment
-                    if new_seg and self.accumulated_text:
+                    if new_seg and self.accumulated_text and not self.accumulated_text.endswith("\n\n"):
                         self.accumulated_text += "\n\n" + clean_chunk
                     else:
                         self.accumulated_text += clean_chunk
@@ -208,6 +271,40 @@ def _extract_latest_step_tokens(
     return last_in, last_cache, out_t
 
 
+def _extract_raw_content_text(details: Any) -> str:
+    if not isinstance(details, dict):
+        return ""
+    raw = details.get("raw_content")
+    if isinstance(raw, list):
+        return "".join(str(x) for x in raw if x)
+    if isinstance(raw, str):
+        return raw
+    return ""
+
+
+def _extract_thinking_part_text(part: ThinkingPart) -> str:
+    if part.content:
+        return part.content
+    return _extract_raw_content_text(part.provider_details)
+
+
+def _extract_thinking_delta_text(delta: ThinkingPartDelta) -> str:
+    if delta.content_delta:
+        return delta.content_delta
+    pd = delta.provider_details
+    if pd is None:
+        return ""
+    updated: Any = None
+    if callable(pd):
+        try:
+            updated = pd(None)
+        except Exception:
+            updated = None
+    elif isinstance(pd, dict):
+        updated = pd
+    return _extract_raw_content_text(updated)
+
+
 async def stream_model_request_step(
     *,
     node: Any,
@@ -222,11 +319,16 @@ async def stream_model_request_step(
         async with node.stream(agent_run.ctx) as req_stream:
             async for ev in req_stream:
                 if isinstance(ev, PartStartEvent):
-                    if isinstance(ev.part, ThinkingPart) and ev.part.content:
-                        await throttler.push_thinking(ev.part.content)
-                    elif isinstance(ev.part, TextPart) and ev.part.content:
-                        await throttler.push_text(ev.part.content)
+                    if isinstance(ev.part, ThinkingPart):
+                        thinking_chunk = _extract_thinking_part_text(ev.part)
+                        if thinking_chunk:
+                            await throttler.push_thinking(thinking_chunk)
+                    elif isinstance(ev.part, TextPart):
+                        throttler.end_thinking_phase(use_now=True)
+                        if ev.part.content:
+                            await throttler.push_text(ev.part.content)
                     elif isinstance(ev.part, ToolCallPart):
+                        throttler.end_thinking_phase(use_now=True)
                         t_name = ev.part.tool_name
                         tc_id_str = str(ev.part.tool_call_id or "")
                         sid = await _emit_step(
@@ -239,14 +341,17 @@ async def stream_model_request_step(
                             deps.active_tool_step_ids[tc_id_str] = sid
                         streaming_tc_by_idx[ev.index] = [sid, t_name, tc_id_str, ""]
                 elif isinstance(ev, PartDeltaEvent):
-                    if isinstance(ev.delta, ThinkingPartDelta) and ev.delta.content_delta:
-                        await throttler.push_thinking(ev.delta.content_delta)
+                    if isinstance(ev.delta, ThinkingPartDelta):
+                        thinking_chunk = _extract_thinking_delta_text(ev.delta)
+                        if thinking_chunk:
+                            await throttler.push_thinking(thinking_chunk)
                     elif isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
                         await throttler.push_text(ev.delta.content_delta)
                     elif (
                         isinstance(ev.delta, ToolCallPartDelta)
                         and ev.index in streaming_tc_by_idx
                     ):
+                        throttler.end_thinking_phase(use_now=True)
                         rec = streaming_tc_by_idx[ev.index]
                         if ev.delta.tool_call_id and not rec[2]:
                             rec[2] = str(ev.delta.tool_call_id)
@@ -273,4 +378,5 @@ async def stream_model_request_step(
                                         step_id=rec[0],
                                     )
     finally:
+        throttler.end_thinking_phase(use_now=False)
         await throttler.flush()

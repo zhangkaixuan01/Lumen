@@ -49,6 +49,8 @@ def _estimate_node_dimensions(
     params: dict[str, Any] | None = None,
     text: str = "",
     output: dict[str, Any] | None = None,
+    *,
+    default_ratio: str | None = None,
 ) -> tuple[float, float]:
     """Estimate realistic card dimensions `(width, height)` matching React Flow node cards."""
     mod = (modality or "text").strip().lower()
@@ -67,8 +69,10 @@ def _estimate_node_dimensions(
         oh = _safe_float(out.get("height"), 0.0)
         if ow > 0 and oh > 0:
             ratio = _infer_ratio_bucket(ow, oh)
+        elif default_ratio and str(default_ratio).strip():
+            ratio = str(default_ratio).strip()
         else:
-            ratio = "16:9"
+            ratio = "1:1" if mod == "image" else "16:9"
     ratio_dims: dict[str, tuple[float, float]] = {
         "16:9": (336.0, 232.0),
         "21:9": (378.0, 200.0),
@@ -78,9 +82,10 @@ def _estimate_node_dimensions(
         "4:5": (256.0, 332.0),
         "4:3": (312.0, 256.0),
         "3:2": (324.0, 244.0),
-        "1:1": (280.0, 288.0),
+        "1:1": (264.0, 264.0),
     }
-    return ratio_dims.get(ratio, (336.0, 232.0))
+    default_dim = (264.0, 264.0) if mod == "image" else (336.0, 232.0)
+    return ratio_dims.get(ratio, default_dim)
 
 
 def get_node_dimensions(n: CanvasNode) -> tuple[float, float]:
@@ -588,7 +593,7 @@ def _recompute_group_bounds(
     exp_l = 0.0 if was_uninitialized else max(0.0, old_gx - gx)
     exp_t = 0.0 if was_uninitialized else max(0.0, old_gy - gy)
 
-    # Build macro-units: external groups (with their members) and standalone ungrouped nodes
+    # Build macro-units: external movable groups/nodes + immovable locked obstacles
     group_members_map: dict[str, list[CanvasNode]] = {}
     claimed_member_ids: set[str] = {m.id for m in members}
     for nd in by_id.values():
@@ -604,6 +609,7 @@ def _recompute_group_bounds(
             claimed_member_ids.add(gm.id)
 
     macro_units: dict[str, tuple[CanvasNode, list[CanvasNode]]] = {}
+    locked_obstacles: list[CanvasNode] = []
     for nd in by_id.values():
         if nd.id in rem or nd.id == group.id:
             continue
@@ -612,15 +618,14 @@ def _recompute_group_bounds(
             if dict(nd.config or {}).get("locked") or any(
                 dict(m.config or {}).get("locked") for m in gm_list
             ):
+                locked_obstacles.append(nd)
                 continue
             macro_units[nd.id] = (nd, gm_list)
         elif nd.id not in claimed_member_ids:
             if dict(nd.config or {}).get("locked"):
+                locked_obstacles.append(nd)
                 continue
             macro_units[nd.id] = (nd, [])
-
-    if not macro_units:
-        return []
 
     pushed_ordered: list[CanvasNode] = []
     pushed_seen: set[str] = set()
@@ -633,6 +638,147 @@ def _recompute_group_bounds(
             pushed_ordered.append(target_nd)
         target_nd.position_x = round(float(target_nd.position_x) + dx, 1)
         target_nd.position_y = round(float(target_nd.position_y) + dy, 1)
+
+    # Phase 1: If the expanding `group` hits any immovable locked obstacle, shift `group` & its
+    # members away in the opposite direction (never moving locked nodes!).
+    group_is_movable = not dict(group.config or {}).get("locked") and not any(
+        dict(m.config or {}).get("locked") for m in members
+    )
+    if group_is_movable and locked_obstacles:
+        locked_boxes = [_node_box(lk) for lk in locked_obstacles]
+        for _ in range(16):
+            cur_gx, cur_gy, cur_gw, cur_gh = _node_box(group)
+            hit_box = next(
+                (
+                    lb
+                    for lb in locked_boxes
+                    if _rects_overlap(cur_gx, cur_gy, cur_gw, cur_gh, lb[0], lb[1], lb[2], lb[3], pad=0.0)
+                ),
+                None,
+            )
+            if hit_box is None:
+                break
+            lx, ly, lw, lh = hit_box
+            # Cardinal escapes for `group` away from `hit_box`, preferring opposite of expansion
+            cand_deltas: list[tuple[str, float, float]] = [
+                ("left", round((lx - GROUP_GUTTER - cur_gw) - cur_gx, 1), 0.0),
+                ("up", 0.0, round((ly - GROUP_GUTTER - cur_gh) - cur_gy, 1)),
+                ("right", round((lx + lw + GROUP_GUTTER) - cur_gx, 1), 0.0),
+                ("down", 0.0, round((ly + lh + GROUP_GUTTER) - cur_gy, 1)),
+            ]
+            # Opposite direction of expansion gets higher bonus (`exp_r` -> prefer moving left, etc.)
+            opp_bonus = {"left": exp_r, "right": exp_l, "up": exp_b, "down": exp_t}
+
+            def _score_group_escape(item: tuple[str, float, float]) -> tuple[int, float, float]:
+                dname, ddx, ddy = item
+                nx, ny = cur_gx + ddx, cur_gy + ddy
+                colls = sum(
+                    1
+                    for ob in locked_boxes
+                    if _rects_overlap(nx, ny, cur_gw, cur_gh, ob[0], ob[1], ob[2], ob[3], pad=0.0)
+                )
+                return (colls, -round(opp_bonus[dname], 1), round(abs(ddx) + abs(ddy), 1))
+
+            _, shift_dx, shift_dy = min(cand_deltas, key=_score_group_escape)
+            if abs(shift_dx) < 0.1 and abs(shift_dy) < 0.1:
+                break
+            group.position_x = round(float(group.position_x) + shift_dx, 1)
+            group.position_y = round(float(group.position_y) + shift_dy, 1)
+            for mem in members:
+                _mark_and_translate(mem, shift_dx, shift_dy)
+            exp_r = max(exp_r, max(0.0, shift_dx))
+            exp_b = max(exp_b, max(0.0, shift_dy))
+            exp_l = max(exp_l, max(0.0, -shift_dx))
+            exp_t = max(exp_t, max(0.0, -shift_dy))
+
+    if not macro_units:
+        return pushed_ordered
+
+    # Treat the expanding `group` itself AND all locked nodes as immovable obstacles during BFS!
+    group_final_box = _node_box(group)
+    immovable_boxes: list[tuple[float, float, float, float]] = [
+        group_final_box,
+        *(_node_box(lk) for lk in locked_obstacles),
+    ]
+
+    def _safe_push_delta(
+        sx: float,
+        sy: float,
+        sw: float,
+        sh: float,
+        ox: float,
+        oy: float,
+        ow: float,
+        oh: float,
+        *,
+        sr: float,
+        sb: float,
+        sl: float,
+        st: float,
+    ) -> tuple[float, float]:
+        dx0, dy0 = _compute_push_delta(
+            sx,
+            sy,
+            sw,
+            sh,
+            ox,
+            oy,
+            ow,
+            oh,
+            exp_r=sr,
+            exp_b=sb,
+            exp_l=sl,
+            exp_t=st,
+            gutter=GROUP_GUTTER,
+        )
+        nx0, ny0 = ox + dx0, oy + dy0
+        if not any(
+            _rects_overlap(nx0, ny0, ow, oh, ib[0], ib[1], ib[2], ib[3], pad=0.0)
+            for ib in immovable_boxes
+        ):
+            return dx0, dy0
+
+        # Candidate cardinal jumps that clear both `src` AND every immovable obstacle (`group` + locked)
+        best_choice: tuple[float, float] | None = None
+        best_cost = float("inf")
+        for direction in ("right", "down", "left", "up"):
+            tx, ty = ox, oy
+            if direction == "right":
+                tx = sx + sw + GROUP_GUTTER
+            elif direction == "left":
+                tx = sx - GROUP_GUTTER - ow
+            elif direction == "down":
+                ty = sy + sh + GROUP_GUTTER
+            else:
+                ty = sy - GROUP_GUTTER - oh
+            # Advance past any immovable box blocking this cardinal lane
+            for _ in range(len(immovable_boxes) + 2):
+                blocker = next(
+                    (
+                        ib
+                        for ib in immovable_boxes
+                        if _rects_overlap(tx, ty, ow, oh, ib[0], ib[1], ib[2], ib[3], pad=0.0)
+                    ),
+                    None,
+                )
+                if blocker is None:
+                    break
+                bx, by, bw, bh = blocker
+                if direction == "right":
+                    tx = max(tx, bx + bw + GROUP_GUTTER)
+                elif direction == "left":
+                    tx = min(tx, bx - GROUP_GUTTER - ow)
+                elif direction == "down":
+                    ty = max(ty, by + bh + GROUP_GUTTER)
+                else:
+                    ty = min(ty, by - GROUP_GUTTER - oh)
+            ddx = round(tx - ox, 1)
+            ddy = round(ty - oy, 1)
+            cost = abs(ddx) + abs(ddy)
+            if not _rects_overlap(tx, ty, ow, oh, sx, sy, sw, sh, pad=0.0) and cost < best_cost:
+                best_cost = cost
+                best_choice = (ddx, ddy)
+        return best_choice if best_choice is not None else (dx0, dy0)
 
     queue: deque[tuple[str, float, float, float, float]] = deque(
         [(group.id, exp_r, exp_b, exp_l, exp_t)]
@@ -650,7 +796,7 @@ def _recompute_group_bounds(
             ox, oy, ow, oh = _node_box(obs_node)
             if not _rects_overlap(sx, sy, sw, sh, ox, oy, ow, oh, pad=0.0):
                 continue
-            dx, dy = _compute_push_delta(
+            dx, dy = _safe_push_delta(
                 sx,
                 sy,
                 sw,
@@ -659,11 +805,10 @@ def _recompute_group_bounds(
                 oy,
                 ow,
                 oh,
-                exp_r=sr,
-                exp_b=sb,
-                exp_l=sl,
-                exp_t=st,
-                gutter=GROUP_GUTTER,
+                sr=sr,
+                sb=sb,
+                sl=sl,
+                st=st,
             )
             if abs(dx) < 0.1 and abs(dy) < 0.1:
                 continue

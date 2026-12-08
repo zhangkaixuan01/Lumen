@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 import imageio_ffmpeg
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageEnhance, ImageOps
 
 from app.core.config import get_settings
 from app.storage import StorageProvider, get_storage_provider
@@ -428,15 +428,81 @@ def _encode_pil_image(img: Image.Image) -> tuple[bytes, int, int, str]:
     return buf.getvalue(), normalized.width, normalized.height, "image/png"
 
 
+def _opt_float(val: Any, default: float) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _apply_2d_relight_sync(img: Image.Image, opts: dict[str, Any] | None) -> Image.Image:
+    """Apply deterministic 2D studio spotlight, warmth, brightness & rim-light via Pillow."""
+    o = opts or {}
+    raw_lx = o["light_x"] if "light_x" in o else o.get("lightX")
+    raw_ly = o["light_y"] if "light_y" in o else o.get("lightY")
+    raw_rim = o["rim_light"] if "rim_light" in o else o.get("rimLight")
+    light_x = max(0.0, min(1.0, _opt_float(raw_lx, 0.3)))
+    light_y = max(0.0, min(1.0, _opt_float(raw_ly, 0.25)))
+    brightness = max(0.4, min(1.8, _opt_float(o.get("brightness"), 1.08)))
+    warmth = max(-100.0, min(100.0, _opt_float(o.get("warmth"), 25.0)))
+    rim_light = max(0.0, min(100.0, _opt_float(raw_rim, 35.0)))
+
+    has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+    alpha_band = img.convert("RGBA").getchannel("A") if has_alpha else None
+    base_rgb = img.convert("RGB")
+    base_rgb = ImageEnhance.Brightness(base_rgb).enhance(brightness)
+    if rim_light > 1.0:
+        base_rgb = ImageEnhance.Contrast(base_rgb).enhance(1.0 + rim_light * 0.0018)
+
+    w, h = base_rgb.size
+    # Build low-res radial light gradient (128px max side) and upscale smoothly for fast execution
+    gw = max(32, min(128, w))
+    gh = max(32, min(128, round(gw * h / max(1, w))))
+    lx = light_x * gw
+    ly = light_y * gh
+    radius = max(1.0, (gw**2 + gh**2) ** 0.5 * 0.88)
+
+    warm_r = 255.0 if warmth >= 0 else max(180.0, 255.0 + warmth * 0.6)
+    warm_g = max(180.0, 240.0 - warmth * 0.25) if warmth >= 0 else max(190.0, 245.0 + warmth * 0.15)
+    warm_b = max(110.0, 210.0 - warmth * 0.9) if warmth >= 0 else 255.0
+
+    light_map = Image.new("RGB", (gw, gh))
+    px = light_map.load()
+    assert px is not None
+    for y in range(gh):
+        dy2 = (y - ly) ** 2
+        for x in range(gw):
+            dist = ((x - lx) ** 2 + dy2) ** 0.5
+            t = min(1.0, dist / radius)
+            # Smooth highlight near light source -> gentle vignette falloff at far edge
+            gain = 1.18 * (1.0 - t) ** 1.3 + 0.72 * t
+            r_v = int(max(0, min(255, round(warm_r * gain))))
+            g_v = int(max(0, min(255, round(warm_g * gain))))
+            b_v = int(max(0, min(255, round(warm_b * gain))))
+            px[x, y] = (r_v, g_v, b_v)
+    light_full = light_map.resize((w, h), Image.Resampling.BILINEAR)
+    relit = ImageChops.multiply(base_rgb, light_full)
+    # Blend with base so shadows remain natural and crisp
+    relit = Image.blend(base_rgb, relit, 0.52)
+    if alpha_band is not None:
+        rgba = relit.convert("RGBA")
+        rgba.putalpha(alpha_band)
+        return rgba
+    return relit
+
+
 def process_image_studio_sync(
     image_bytes: bytes,
     *,
-    mode: Literal["split_grid", "crop", "resize"],
+    mode: Literal["split_grid", "crop", "resize", "relight"],
     grid: str = "2x2",
     crop_pct: dict[str, float] | None = None,
     target_size: dict[str, int] | None = None,
+    relight_opts: dict[str, Any] | None = None,
 ) -> list[tuple[bytes, int, int, str]]:
-    """Run deterministic Pillow Studio operations (`split_grid`, `crop`, `resize`) with 64MP bomb guard.
+    """Run deterministic Pillow Studio operations (`split_grid`, `crop`, `resize`, `relight`) with 64MP bomb guard.
 
     Returns `list[(encoded_bytes, width, height, mime_type)]`.
     """
@@ -471,12 +537,37 @@ def process_image_studio_sync(
 
     if mode == "crop":
         spec = crop_pct or {}
-        px = max(0.0, min(99.0, float(spec.get("x", spec.get("left", 0.0)) or 0.0)))
-        py = max(0.0, min(99.0, float(spec.get("y", spec.get("top", 0.0)) or 0.0)))
-        raw_pw = spec.get("w", spec.get("width", 100.0 - px))
-        raw_ph = spec.get("h", spec.get("height", 100.0 - py))
-        pw = max(1.0, min(100.0 - px, float(raw_pw if raw_pw is not None else (100.0 - px))))
-        ph = max(1.0, min(100.0 - py, float(raw_ph if raw_ph is not None else (100.0 - py))))
+        raw_x = float(spec.get("x", spec.get("left", 0.0)) or 0.0)
+        raw_y = float(spec.get("y", spec.get("top", 0.0)) or 0.0)
+        raw_w_val = spec.get("w", spec.get("width"))
+        raw_h_val = spec.get("h", spec.get("height"))
+        present_vals = [raw_x, raw_y]
+        if raw_w_val is not None:
+            present_vals.append(float(raw_w_val))
+        if raw_h_val is not None:
+            present_vals.append(float(raw_h_val))
+        # Auto-detect `0..1` normalized coordinates (e.g. `{x:0.1, y:0.1, w:0.8, h:0.8}`) vs `0..100` pct
+        scale = (
+            100.0
+            if (any(v > 0.0 for v in present_vals) and max(present_vals) <= 1.0)
+            else 1.0
+        )
+        px = max(0.0, min(99.0, raw_x * scale))
+        py = max(0.0, min(99.0, raw_y * scale))
+        pw = max(
+            1.0,
+            min(
+                100.0 - px,
+                float(raw_w_val) * scale if raw_w_val is not None else (100.0 - px),
+            ),
+        )
+        ph = max(
+            1.0,
+            min(
+                100.0 - py,
+                float(raw_h_val) * scale if raw_h_val is not None else (100.0 - py),
+            ),
+        )
 
         x0 = max(0, min(orig_w - 1, round(orig_w * px / 100.0)))
         y0 = max(0, min(orig_h - 1, round(orig_h * py / 100.0)))
@@ -505,6 +596,10 @@ def process_image_studio_sync(
         th = max(16, min(4096, th))
         resized = img.resize((tw, th), Image.Resampling.LANCZOS)
         return [_encode_pil_image(resized)]
+
+    if mode == "relight":
+        relit = _apply_2d_relight_sync(img, relight_opts)
+        return [_encode_pil_image(relit)]
 
     raise ValueError(f"不支持的图像处理模式: {mode}")
 

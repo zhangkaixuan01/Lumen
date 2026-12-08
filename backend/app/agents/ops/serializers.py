@@ -241,6 +241,129 @@ _VIDEO_AUDIO_SYNC_KEYWORDS: tuple[str, ...] = (
 )
 
 
+_NEGATED_ECONOMY_RE = re.compile(
+    r"(?:不要|不用|别用|不是|拒绝|取消|关闭|非)\s*"
+    r"(?:flash|草稿预览|草稿|先出草稿|先看草稿|省钱|低成本|便宜|快速预览)",
+    re.IGNORECASE,
+)
+
+
+USER_TURN_DELIMITER = "\n---TURN---\n"
+
+
+def append_user_turn_text(existing: str, *turns: str, max_len: int = 4000) -> str:
+    """Append one or more user turns using an explicit turn delimiter so multi-line turns stay intact."""
+    segments: list[str] = []
+    for raw_part in (existing, *turns):
+        part_s = str(raw_part or "").strip()
+        if not part_s:
+            continue
+        for seg in part_s.split(USER_TURN_DELIMITER):
+            clean_seg = seg.strip()
+            if clean_seg and (not segments or segments[-1] != clean_seg):
+                segments.append(clean_seg)
+    if not segments:
+        return ""
+    joined = USER_TURN_DELIMITER.join(segments)
+    if len(joined) <= max_len:
+        return joined
+    # Preserve the most recent complete turn(s) within `max_len` without slicing across the delimiter.
+    kept: list[str] = []
+    used = 0
+    for seg in reversed(segments):
+        extra = len(seg) + (len(USER_TURN_DELIMITER) if kept else 0)
+        if kept and used + extra > max_len:
+            break
+        kept.append(seg)
+        used += extra
+    kept.reverse()
+    out = USER_TURN_DELIMITER.join(kept)
+    return out[-max_len:] if len(out) > max_len else out
+
+
+def _extract_latest_turn_text(user_text: str) -> str:
+    """Extract only the latest user turn/steer from potentially concatenated multi-turn `user_text`."""
+    raw = (user_text or "").strip()
+    if not raw:
+        return ""
+    if USER_TURN_DELIMITER in raw:
+        turns = [seg.strip() for seg in raw.split(USER_TURN_DELIMITER) if seg.strip()]
+        return turns[-1] if turns else ""
+    return raw
+
+
+def user_explicitly_named_flagship_model(modality: str, user_text: str) -> bool:
+    """Return True if the latest user turn explicitly requested a flagship model for `modality`."""
+    u_turn = _extract_latest_turn_text(user_text).lower()
+    if not u_turn:
+        return False
+    mod = str(modality or "").strip().lower()
+    if mod == "image":
+        return any(
+            k in u_turn
+            for k in (
+                "seedream 5.5",
+                "seedream5.5",
+                "seedream-5.5",
+                "seedream-5-5",
+                "doubao-seedream-5-5",
+                "seedream 5.0 pro",
+                "seedream5.0pro",
+                "seedream-5.0-pro",
+                "seedream-5-0-pro",
+                "doubao-seedream-5-0-pro",
+            )
+        )
+    if mod == "video":
+        return any(
+            k in u_turn
+            for k in (
+                "seedance 2.5 pro",
+                "seedance2.5pro",
+                "seedance-2.5-pro",
+                "doubao-seedance-2-5-260628",
+                "seedance 2.5旗舰",
+                "seedance 2.5 旗舰",
+                "seedance2.5旗舰",
+                "seedance 2.0",
+                "seedance2.0",
+                "seedance-2.0",
+                "doubao-seedance-2-0",
+            )
+        )
+    return False
+
+
+def enforce_economy_tier_model_guard(
+    modality: str,
+    explicit_model: str | None,
+    *,
+    media_tier: str | None,
+    user_text: str = "",
+    params: dict[str, Any] | None = None,
+) -> tuple[str | None, bool]:
+    """When user explicitly selected `media_tier == 'economy'`, ignore LLM flagship model overrides
+    unless the latest user turn explicitly named that flagship model (or a hard capability requires it).
+
+    Returns `(effective_model, was_downshifted)`.
+    """
+    if not explicit_model:
+        return explicit_model, False
+    mod = str(modality or "").strip().lower()
+    if mod not in ("image", "video"):
+        return explicit_model, False
+    if normalize_media_tier(media_tier) != "economy":
+        return explicit_model, False
+    p = dict(params) if isinstance(params, dict) else {}
+    if mod == "image" and bool(p.get("layer_decomposition")):
+        return explicit_model, False
+    if "flash" in explicit_model.lower():
+        return explicit_model, False
+    if user_explicitly_named_flagship_model(mod, user_text):
+        return explicit_model, False
+    return ECONOMY_NODE_MODELS[mod], True
+
+
 def normalize_media_tier(raw_tier: Any) -> str:
     s = str(raw_tier or "").strip().lower()
     if s in ("economy", "flash", "fast", "lite", "save", "cheap", "省钱", "省钱优先"):
@@ -265,28 +388,34 @@ def resolve_smart_default_node_model(
     has_multimodal_video_ref: bool = False,
     has_explicit_characters: bool = False,
     is_refining_existing_output: bool = False,
+    remaining_budget_cny: float | None = None,
 ) -> str:
     """Resolve the optimal default `<provider>:<model_id>` when a node has no user-pinned model."""
+    from app.core.pricing import estimate_generation_cost_cny
+
     mod = str(modality or "").strip().lower()
     if mod not in ("image", "video"):
         return DEFAULT_NODE_MODELS.get(mod, DEFAULT_NODE_MODELS["image"])
 
     p = dict(params) if isinstance(params, dict) else {}
     tier = normalize_media_tier(media_tier)
-    u_low = (user_text or "").strip().lower()
+    # Parse intent strictly against the latest user turn (never stale concatenated history!)
+    u_low = _extract_latest_turn_text(user_text).lower()
+    u_clean = _NEGATED_ECONOMY_RE.sub("", u_low)
     tp_low = f"{title or ''} {prompt or ''}".strip().lower()
+    tp_clean = _NEGATED_ECONOMY_RE.sub("", tp_low)
 
     # Capability hard-requirement: layer decomposition requires Seedream 5.5
     if mod == "image" and bool(p.get("layer_decomposition")):
         return QUALITY_NODE_MODELS["image"]
 
-    # Explicit user prompt intent overrides ambient tier preference
+    # Explicit user prompt intent on the latest turn overrides ambient tier preference
     if u_low:
         negated_flash = any(neg in u_low for neg in ("不要flash", "不用flash", "非flash", "别用flash"))
-        if not negated_flash and any(k in u_low for k in _USER_ECONOMY_KEYWORDS):
+        if not negated_flash and any(k in u_clean for k in _USER_ECONOMY_KEYWORDS):
             return ECONOMY_NODE_MODELS[mod]
         if any(k in u_low for k in _USER_QUALITY_KEYWORDS) or (
-            ("精修" in u_low or "高清" in u_low) and "草稿" not in u_low
+            ("精修" in u_low or "高清" in u_low) and "草稿" not in u_clean
         ):
             return QUALITY_NODE_MODELS[mod]
 
@@ -296,6 +425,7 @@ def resolve_smart_default_node_model(
         return QUALITY_NODE_MODELS[mod]
 
     # --- `tier == "auto"` (Stage-Aware Smart Tiering) ---
+    chosen: str
     if mod == "image":
         size_up = str(p.get("size") or p.get("resolution") or "2K").strip().upper()
         bg_low = str(p.get("background") or "").strip().lower()
@@ -311,50 +441,59 @@ def resolve_smart_default_node_model(
             or has_inpaint_mask
             or upstream_image_ref_count >= 2
             or has_explicit_characters
+            or is_refining_existing_output
             or any(k in tp_low for k in _ANCHOR_ASSET_KEYWORDS)
         ):
-            return QUALITY_NODE_MODELS["image"]
-
-        if (
+            chosen = QUALITY_NODE_MODELS["image"]
+        elif (
             batch_modality_count >= 3
             or (batch_modality_count >= 2 and batch_has_video)
             or seq_cnt >= 3
             or "1K" in size_up
-            or any(k in tp_low for k in _CANDIDATE_EXPLORATION_KEYWORDS)
+            or any(k in tp_clean for k in _CANDIDATE_EXPLORATION_KEYWORDS)
         ):
-            return ECONOMY_NODE_MODELS["image"]
+            chosen = ECONOMY_NODE_MODELS["image"]
+        else:
+            chosen = QUALITY_NODE_MODELS["image"]
+    else:
+        # `mod == "video"`
+        res_low = str(p.get("resolution") or "720p").strip().lower()
+        vmode_low = str(p.get("video_mode") or "").strip().lower()
+        is_draft = bool(p.get("is_draft")) or res_low == "480p"
+        if is_draft:
+            chosen = ECONOMY_NODE_MODELS["video"]
+        else:
+            ref_imgs_p = p.get("reference_images")
+            ref_vids_p = p.get("reference_videos")
+            ref_auds_p = p.get("reference_audios")
+            has_rich_omni_ref = (
+                has_multimodal_video_ref
+                or vmode_low in ("edit", "extend")
+                or (vmode_low != "first_last" and upstream_image_ref_count >= 2)
+                or (isinstance(ref_imgs_p, list) and len(ref_imgs_p) >= 2)
+                or (isinstance(ref_vids_p, list) and len(ref_vids_p) > 0)
+                or (isinstance(ref_auds_p, list) and len(ref_auds_p) > 0)
+            )
+            if (
+                has_rich_omni_ref
+                or res_low == "1080p"
+                or (has_explicit_characters and vmode_low != "first_last")
+                or any(k in tp_low or k in u_low for k in _VIDEO_AUDIO_SYNC_KEYWORDS)
+                or (is_refining_existing_output and batch_modality_count == 1)
+            ):
+                chosen = QUALITY_NODE_MODELS["video"]
+            else:
+                # Batch storyboard clips or first-pass motion trials default to Seedance 2.5 Flash
+                chosen = ECONOMY_NODE_MODELS["video"]
 
-        return QUALITY_NODE_MODELS["image"]
+    # Budget-aware graceful downshift in `auto` mode: if budget cannot afford Flagship but can afford Flash
+    if remaining_budget_cny is not None and chosen == QUALITY_NODE_MODELS[mod]:
+        flagship_cost, _ = estimate_generation_cost_cny(mod, QUALITY_NODE_MODELS[mod], p)
+        flash_cost, _ = estimate_generation_cost_cny(mod, ECONOMY_NODE_MODELS[mod], p)
+        if remaining_budget_cny + 1e-6 < flagship_cost and remaining_budget_cny + 1e-6 >= flash_cost:
+            return ECONOMY_NODE_MODELS[mod]
 
-    # `mod == "video"`
-    res_low = str(p.get("resolution") or "720p").strip().lower()
-    vmode_low = str(p.get("video_mode") or "").strip().lower()
-    is_draft = bool(p.get("is_draft")) or res_low == "480p"
-    if is_draft:
-        return ECONOMY_NODE_MODELS["video"]
-
-    ref_imgs_p = p.get("reference_images")
-    ref_vids_p = p.get("reference_videos")
-    ref_auds_p = p.get("reference_audios")
-    has_rich_omni_ref = (
-        has_multimodal_video_ref
-        or vmode_low in ("edit", "extend")
-        or (vmode_low != "first_last" and upstream_image_ref_count >= 2)
-        or (isinstance(ref_imgs_p, list) and len(ref_imgs_p) >= 2)
-        or (isinstance(ref_vids_p, list) and len(ref_vids_p) > 0)
-        or (isinstance(ref_auds_p, list) and len(ref_auds_p) > 0)
-    )
-    if (
-        has_rich_omni_ref
-        or res_low == "1080p"
-        or (has_explicit_characters and vmode_low != "first_last")
-        or any(k in tp_low or k in u_low for k in _VIDEO_AUDIO_SYNC_KEYWORDS)
-        or (is_refining_existing_output and batch_modality_count == 1)
-    ):
-        return QUALITY_NODE_MODELS["video"]
-
-    # Batch storyboard clips or first-pass motion trials default to Seedance 2.5 Flash (40% savings & 2x faster)
-    return ECONOMY_NODE_MODELS["video"]
+    return chosen
 
 _ALL_MODEL_LABELS: dict[str, str] = {
     spec: label

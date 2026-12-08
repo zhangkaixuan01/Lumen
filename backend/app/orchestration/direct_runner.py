@@ -25,9 +25,9 @@ from app.agents.character_cards import (
     VOICE_PRESET_MAP,
     match_character_cards_in_prompt,
     merge_character_cards,
+    merge_production_bible,
     resolve_character_card_live_urls,
     resolve_voice_preset,
-    sanitize_production_bible,
 )
 from app.agents.ops.serializers import normalize_edge_slot
 from app.agents.perception import (
@@ -356,6 +356,7 @@ class _SlottedUpstreamContext:
     slot_last_frame: str | None = None
     slotted_ref_images: list[str] = field(default_factory=list)
     unslotted_edge_images: list[str] = field(default_factory=list)
+    manual_unslotted_edge_images: list[str] = field(default_factory=list)
     all_edge_images: list[str] = field(default_factory=list)
     raw_edge_image_urls: list[str] = field(default_factory=list)
     upstream_videos: list[str] = field(default_factory=list)
@@ -476,6 +477,9 @@ async def _collect_slotted_upstream_context(
             else:
                 if enc_url not in ctx.unslotted_edge_images:
                     ctx.unslotted_edge_images.append(enc_url)
+                if not bool((e.edge_meta or {}).get("auto_dependency")):
+                    if enc_url not in ctx.manual_unslotted_edge_images:
+                        ctx.manual_unslotted_edge_images.append(enc_url)
         elif sn.node_type == "video":
             if enc_url not in ctx.upstream_videos:
                 ctx.upstream_videos.append(enc_url)
@@ -715,6 +719,10 @@ async def _resolve_audio_duration_seconds(
     return round(max(1.0, len((prompt or "").strip()) * 0.25), 2)
 
 
+class ExecutionCancelledError(RuntimeError):
+    """Raised when an agent run/task was cancelled or reverted while generation was in-flight."""
+
+
 async def execute_node_directly(
     *,
     db: AsyncSession,
@@ -729,6 +737,8 @@ async def execute_node_directly(
     allow_sandbox: bool = False,
     inject_upstream_text: bool = True,
     ephemeral_inpaint: dict[str, Any] | None = None,
+    run_id: str | None = None,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     """Run generation for a single node, preserve version history, mirror media to StorageProvider, and emit SSE."""
     params = dict(params) if isinstance(params, dict) else {}
@@ -795,10 +805,9 @@ async def execute_node_directly(
             if (canvas is not None and canvas.folder_id)
             else None
         )
-        production_bible = (
-            sanitize_production_bible((canvas.settings or {}).get("production_bible"))
-            if canvas is not None
-            else None
+        production_bible = merge_production_bible(
+            (folder.settings or {}).get("production_bible") if folder is not None else None,
+            (canvas.settings or {}).get("production_bible") if canvas is not None else None,
         )
         all_cards = merge_character_cards(
             list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
@@ -875,7 +884,7 @@ async def execute_node_directly(
             if bible_neg and bible_neg[:80] not in effective_prompt:
                 effective_prompt = f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:300]}]"
 
-        all_ref_images = list(dict.fromkeys([*character_ref_images, *upstream_images]))
+        all_ref_images = list(dict.fromkeys([*upstream_images, *character_ref_images]))
 
         prev_output = dict(node.output or {})
         prev_versions: list[dict[str, Any]] = list(prev_output.get("versions") or [])
@@ -1225,9 +1234,18 @@ async def execute_node_directly(
                             requester_user_id=owner_user_id,
                         )
                         if base_provider_urls:
-                            # Keep source image strictly as `参考图1` so `mask_image_url` is `参考图2`!
+                            # Keep source image strictly as `参考图1` so `mask_image_url` is inserted
+                            # at index 1 (`参考图2`), while preserving `character_ref_images` and all
+                            # other reference images at index 2+ (`参考图3+`)!
                             ref_imgs = list(
-                                dict.fromkeys([base_provider_urls[0], *explicit_refs])
+                                dict.fromkeys(
+                                    [
+                                        base_provider_urls[0],
+                                        *explicit_refs,
+                                        *character_ref_images,
+                                        *upstream_images,
+                                    ]
+                                )
                             )
 
                 if resolved_mask:
@@ -1238,7 +1256,7 @@ async def execute_node_directly(
                     if inpaint_cn_instruction not in effective_prompt:
                         effective_prompt = f"{effective_prompt}\n\n{inpaint_cn_instruction}"
 
-                ref_imgs = ref_imgs[:10]
+                ref_imgs = ref_imgs[:9] if resolved_mask else ref_imgs[:10]
                 img_size = str(params.get("size") or params.get("resolution") or "2K")
                 layer_decomp = _coerce_bool(params.get("layer_decomposition"), False)
                 layer_opts = (
@@ -1507,19 +1525,20 @@ async def execute_node_directly(
                     elif has_standalone_char_first_frame:
                         first_frame = character_ref_images[0]
 
+                    manual_unslotted_images = slotted_ctx.manual_unslotted_edge_images
                     if slot_last_frame:
                         last_frame = slot_last_frame
                     elif safe_lf:
                         last_frame = safe_lf[0]
                     elif is_first_last_mode:
-                        if not slot_first_frame and not safe_ff and len(unslotted_edge_images) > 1:
-                            last_frame = unslotted_edge_images[1]
+                        if not slot_first_frame and not safe_ff and len(manual_unslotted_images) > 1:
+                            last_frame = manual_unslotted_images[1]
                         elif (
                             (slot_first_frame or safe_ff)
-                            and unslotted_edge_images
-                            and unslotted_edge_images[0] != first_frame
+                            and manual_unslotted_images
+                            and manual_unslotted_images[0] != first_frame
                         ):
-                            last_frame = unslotted_edge_images[0]
+                            last_frame = manual_unslotted_images[0]
 
                     if first_frame is None and last_frame is None:
                         use_frame_roles = False
@@ -1806,6 +1825,30 @@ async def execute_node_directly(
         if lock_lost.is_set():
             raise RuntimeError(f"Node {node_id} lock expired during generation; aborting commit.")
 
+        if run_id or task_id:
+            if run_id:
+                from app.core.redis import is_run_cancelled
+
+                if await is_run_cancelled(run_id):
+                    raise ExecutionCancelledError("任务已被停止或撤销，放弃写入结果")
+            if task_id:
+                from app.models.task import TaskItem
+
+                cur_t_status = await db.scalar(
+                    select(TaskItem.status)
+                    .where(TaskItem.id == task_id)
+                    .execution_options(populate_existing=True)
+                )
+                if cur_t_status == "cancelled":
+                    raise ExecutionCancelledError("任务已取消，放弃写入结果")
+            still_exists = await db.scalar(
+                select(CanvasNode.id)
+                .where(CanvasNode.id == node_id)
+                .execution_options(populate_existing=True)
+            )
+            if still_exists is None:
+                raise ExecutionCancelledError("目标节点已被删除或撤销，放弃写入结果")
+
         version_item = {
             "version": next_ver,
             "prompt": prompt,
@@ -1833,6 +1876,7 @@ async def execute_node_directly(
         spawned_sub_node: CanvasNode | None = None
         spawned_sub_edge: CanvasEdge | None = None
         updated_group_for_sub: CanvasNode | None = None
+        pushed_nodes_for_sub: list[CanvasNode] = []
         updated_subtitle_group_before: dict[str, Any] | None = None
         if node.node_type == "audio" and bool(params.get("subtitles")):
             sub_text = _build_subtitle_markdown(
@@ -1961,7 +2005,7 @@ async def execute_node_directly(
                         parent_grp.config = gcfg
                         flag_modified(parent_grp, "config")
                         by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, spawned_sub_node]}
-                        _recompute_group_bounds(parent_grp, by_id_map)
+                        pushed_nodes_for_sub = _recompute_group_bounds(parent_grp, by_id_map)
                         updated_group_for_sub = parent_grp
                         updated_subtitle_group_before = before_sub_grp
                         merged_output["updated_subtitle_group_id"] = updated_group_for_sub.id
@@ -1971,6 +2015,7 @@ async def execute_node_directly(
         spawned_layer_nodes: list[CanvasNode] = []
         spawned_layer_edges: list[CanvasEdge] = []
         updated_group_for_layers: CanvasNode | None = None
+        pushed_nodes_for_layers: list[CanvasNode] = []
         updated_layer_group_before: dict[str, Any] | None = None
         if node.node_type == "image" and extra_layer_entries:
             from app.agents.canvas_ops import (
@@ -2009,7 +2054,32 @@ async def execute_node_directly(
                 if cn.id != node_id and not is_group_node(cn)
             ]
             strip_y = float(node.position_y)
-            if not is_layer_mode and non_group_obstacles:
+            layer_base_x = float(node.position_x) + 340.0
+            if is_layer_mode and non_group_obstacles:
+                for _shift_try in range(20):
+                    has_collision = False
+                    for l_i in range(len(extra_layer_entries)):
+                        cx0 = layer_base_x
+                        cy0 = strip_y + (l_i * 250.0)
+                        for obs in non_group_obstacles:
+                            ox0 = float(obs.position_x)
+                            oy0 = float(obs.position_y)
+                            ow0 = float(obs.width or 280.0)
+                            oh0 = float(obs.height or 260.0)
+                            if (
+                                cx0 < ox0 + ow0 + 24.0
+                                and cx0 + base_card_w + 24.0 > ox0
+                                and cy0 < oy0 + oh0 + 24.0
+                                and cy0 + derived_card_h + 24.0 > oy0
+                            ):
+                                has_collision = True
+                                break
+                        if has_collision:
+                            break
+                    if not has_collision:
+                        break
+                    layer_base_x += base_card_w + 48.0
+            elif not is_layer_mode and non_group_obstacles:
                 for _shift_try in range(20):
                     has_collision = False
                     for s_i in range(1, len(extra_layer_entries) + 1):
@@ -2041,8 +2111,8 @@ async def execute_node_directly(
                     layer_prompt = f"{prompt} (图层 #{idx})"
                     child_params: dict[str, Any] = {"ratio": ratio, "transparent_bg": True}
                     child_summary = f"图层 #{idx}: {prompt[:64]}"
-                    pos_x = round(float(node.position_x) + 340.0, 1)
-                    pos_y = round(float(node.position_y) + ((idx - 1) * 250.0), 1)
+                    pos_x = round(layer_base_x, 1)
+                    pos_y = round(strip_y + ((idx - 1) * 250.0), 1)
                     card_w = float(node.width or 280.0)
                     card_h = float(node.height or 260.0)
                 else:
@@ -2149,7 +2219,7 @@ async def execute_node_directly(
                         cn.id: cn
                         for cn in [*all_cvs_nodes_for_layers, *spawned_layer_nodes]
                     }
-                    _recompute_group_bounds(parent_grp_layers, by_id_map)
+                    pushed_nodes_for_layers = _recompute_group_bounds(parent_grp_layers, by_id_map)
                     updated_group_for_layers = parent_grp_layers
                     updated_layer_group_before = before_layer_grp
                     merged_output["updated_layer_group_id"] = updated_group_for_layers.id
@@ -2175,7 +2245,12 @@ async def execute_node_directly(
             ),
         )
 
-        if spawned_sub_node is not None or spawned_layer_nodes:
+        if (
+            spawned_sub_node is not None
+            or spawned_layer_nodes
+            or pushed_nodes_for_sub
+            or pushed_nodes_for_layers
+        ):
             from app.agents.canvas_ops import serialize_edge_for_sse, serialize_node_for_sse
 
             patch_nodes: list[dict[str, Any]] = []
@@ -2187,6 +2262,8 @@ async def execute_node_directly(
                 *spawned_layer_nodes,
                 *([updated_group_for_sub] if updated_group_for_sub is not None else []),
                 *([updated_group_for_layers] if updated_group_for_layers is not None else []),
+                *pushed_nodes_for_sub,
+                *pushed_nodes_for_layers,
             ]:
                 if sn.id not in seen_patch_nids:
                     seen_patch_nids.add(sn.id)
@@ -2218,6 +2295,13 @@ async def execute_node_directly(
             return ret_out
 
         return merged_output
+
+    except ExecutionCancelledError:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        raise
 
     except asyncio.CancelledError:
         try:

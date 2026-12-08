@@ -257,7 +257,7 @@ async def test_local_storage_put_and_delete(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_multimodal_perception_bridge_and_node_cache(tmp_path) -> None:
+async def test_multimodal_perception_bridge_and_node_cache(tmp_path, monkeypatch) -> None:
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.agents.perception import perceive_media_nodes_for_agent
@@ -410,8 +410,10 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path) -> None:
             assert calls == []
             assert "赛博朋克雨夜霓虹街景" in bundle_pro_cached.context_block
 
-            # 4. Public OSS/CDN URL passes `ImageUrl` directly without downloading or base64 encoding!
-            from pydantic_ai import ImageUrl
+            # 4. Unreachable public OSS/CDN URL fails closed with unreadable notice (no raw dead ImageUrl crash!),
+            #    while reachable public URLs download & normalize into safe inline BinaryContent!
+            from pydantic_ai import BinaryContent
+            import app.agents.perception as _perc
 
             oss_node = CanvasNode(
                 id="nod_oss_img",
@@ -422,18 +424,40 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path) -> None:
             )
             db.add(oss_node)
             await db.commit()
-            bundle_oss = await perceive_media_nodes_for_agent(
+
+            # 4a. Unreachable external URL fails closed cleanly without leaking broken ImageUrl to DeepSeek
+            async def _fake_unreachable(*args: Any, **kwargs: Any) -> _perc.LoadedMedia | None:
+                return None
+
+            monkeypatch.setattr(_perc, "_safe_fetch_http_media", _fake_unreachable)
+            bundle_oss_dead = await perceive_media_nodes_for_agent(
                 db=db,
                 nodes=[oss_node],
                 models=registry,
                 storage=storage,
                 agent_model_spec="deepseek:deepseek-flash",
             )
-            assert len(bundle_oss.binary_images) == 1
-            assert isinstance(bundle_oss.binary_images[0], ImageUrl)
-            assert (
-                bundle_oss.binary_images[0].url
-                == "https://lumen-assets.oss-cn-hangzhou.aliyuncs.com/demo.jpg"
+            assert bundle_oss_dead.binary_images == []
+            assert _perc.MEDIA_UNREADABLE_NOTICE in bundle_oss_dead.context_block
+
+            # 4b. Reachable external URL is downloaded & normalized into inline BinaryContent
+            async def _fake_reachable(*args: Any, **kwargs: Any) -> _perc.LoadedMedia:
+                return _perc.LoadedMedia(
+                    mime_type="image/png",
+                    url="https://lumen-assets.oss-cn-hangzhou.aliyuncs.com/demo.jpg",
+                    size=len(png_bytes),
+                    data=png_bytes,
+                )
+
+            monkeypatch.setattr(_perc, "_safe_fetch_http_media", _fake_reachable)
+            bundle_oss_ok = await perceive_media_nodes_for_agent(
+                db=db,
+                nodes=[oss_node],
+                models=registry,
+                storage=storage,
+                agent_model_spec="deepseek:deepseek-flash",
             )
+            assert len(bundle_oss_ok.binary_images) == 1
+            assert isinstance(bundle_oss_ok.binary_images[0], BinaryContent)
     finally:
         await engine.dispose()

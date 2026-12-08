@@ -6,15 +6,17 @@ keys and never `.env` fallbacks.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import arq
-from arq import cron
+from arq import Retry, cron
 from arq.connections import RedisSettings
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.deps import RunCostTracker
 from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.core.events import CanvasEvent
@@ -27,15 +29,24 @@ from app.core.redis import (
 )
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
-from app.models.task import AgentRun
+from app.models.task import AgentRun, TaskItem
+from app.models.thread import Message, Thread
 from app.orchestration.agent_runner import (
     TERMINAL_RUN_STATUSES,
+    _recompute_task_costs_ssot,
     execute_generation_task,
     recover_orphaned_work,
     run_canvas_agent_session,
 )
 from app.orchestration.direct_runner import execute_node_directly
 from app.storage import get_storage_provider
+
+logger = logging.getLogger(__name__)
+
+
+def _reset_cancelled_node_status(nd: CanvasNode) -> str:
+    out = dict(nd.output or {})
+    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
 
 
 async def on_worker_startup(ctx: dict[str, Any]) -> None:
@@ -111,31 +122,182 @@ async def job_run_reception(
                 except Exception:
                     pass
             return res
+        except Retry:
+            raise
         except Exception as exc:
+            logger.exception("Unhandled error in job_run_reception for run_id=%s", run_id)
             await db.rollback()
+            err_summary = str(exc)[:400]
             # Only mark `failed` if no other worker holds a live lease and status is still non-terminal!
             if not await _check_run_lease_fail_closed(run_id):
-                upd = await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == run_id, AgentRun.status.notin_(TERMINAL_RUN_STATUSES))
-                    .values(status="failed", summary=str(exc)[:400])
+                is_pg = (
+                    db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
                 )
+                r_stmt = (
+                    select(AgentRun)
+                    .where(AgentRun.id == run_id)
+                    .execution_options(populate_existing=True)
+                )
+                if is_pg:
+                    r_stmt = r_stmt.with_for_update()
+                fresh_run = await db.scalar(r_stmt)
+                if fresh_run is None:
+                    return {"status": "not_found", "run_id": run_id}
+                if fresh_run.status in TERMINAL_RUN_STATUSES:
+                    return {"status": fresh_run.status, "run_id": run_id, "error": err_summary}
+
+                stranded_tasks = list(
+                    (
+                        await db.scalars(
+                            select(TaskItem).where(
+                                TaskItem.run_id == run_id,
+                                TaskItem.status.in_(("pending", "ready")),
+                            )
+                        )
+                    ).all()
+                )
+                reset_nodes: list[CanvasNode] = []
+                for st_task in stranded_tasks:
+                    st_task.status = "cancelled"
+                    st_task.error_message = f"后台任务异常终止：{err_summary[:180]}"
+                    if st_task.target_node_id:
+                        snd = await db.get(CanvasNode, st_task.target_node_id)
+                        if snd is not None and snd.status in ("queued", "needs_review", "planning"):
+                            snd.status = _reset_cancelled_node_status(snd)
+                            reset_nodes.append(snd)
+                await db.flush()
+
+                st = dict(fresh_run.state or {})
+                cost_obj = RunCostTracker.from_dict(st.get("cost"))
+                gen_cny, res_cny = await _recompute_task_costs_ssot(db, run_id)
+                cost_obj.generation_cny = gen_cny
+                cost_obj.reserved_cny = res_cny
+                cost_dict = cost_obj.to_dict()
+                st["cost"] = cost_dict
+                st["queued_steers"] = []
+                st["waiting_approval_task_ids"] = []
+                st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
+                fresh_run.state = st
+                fresh_run.status = "failed"
+                fresh_run.summary = err_summary
+                flag_modified(fresh_run, "state")
+
+                friendly_err = f"任务执行遇到未预期的后台异常：{err_summary[:300]}"
+                can_insert_msg = bool(fresh_run.thread_id) and (
+                    not is_pg or (await db.get(Thread, fresh_run.thread_id)) is not None
+                )
+                err_msg_id: str | None = None
+                if can_insert_msg and fresh_run.thread_id:
+                    err_msg_row = Message(
+                        thread_id=fresh_run.thread_id,
+                        sender_role="assistant",
+                        content=friendly_err,
+                        metadata_json={
+                            "run_id": fresh_run.id,
+                            "is_error": True,
+                            "error_code": "worker_unhandled_error",
+                            "steps": list(st.get("steps") or []),
+                            "cost_cny": cost_dict["spent_cny"],
+                            "cost_breakdown": cost_dict["breakdown"],
+                            "budget_cny": cost_obj.budget_cny,
+                            "has_unpriced": cost_obj.has_unpriced,
+                        },
+                    )
+                    db.add(err_msg_row)
+                    await db.flush()
+                    err_msg_id = err_msg_row.id
+
                 await db.commit()
-                if (upd.rowcount or 0) == 1:
+                for st_task in stranded_tasks:
                     try:
                         await publish_canvas_event(
-                            run.canvas_id,
+                            fresh_run.canvas_id,
                             CanvasEvent(
-                                type="run.failed",
-                                canvas_id=run.canvas_id,
-                                run_id=run.id,
-                                thread_id=run.thread_id,
-                                data={"status": "failed", "error": str(exc)},
+                                type="task.item.updated",
+                                canvas_id=fresh_run.canvas_id,
+                                run_id=fresh_run.id,
+                                node_id=st_task.target_node_id,
+                                data={"task_id": st_task.id, "status": "cancelled", "progress": 0},
                             ),
                         )
                     except Exception:
                         pass
-            raise
+                for snd in reset_nodes:
+                    try:
+                        await publish_canvas_event(
+                            fresh_run.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=fresh_run.canvas_id,
+                                run_id=fresh_run.id,
+                                node_id=snd.id,
+                                data={"status": snd.status, "progress": 0, "message": friendly_err},
+                            ),
+                        )
+                    except Exception:
+                        pass
+                try:
+                    await publish_canvas_event(
+                        fresh_run.canvas_id,
+                        CanvasEvent(
+                            type="run.cost",
+                            canvas_id=fresh_run.canvas_id,
+                            run_id=fresh_run.id,
+                            thread_id=fresh_run.thread_id,
+                            data={"run_id": fresh_run.id, **cost_dict},
+                        ),
+                    )
+                except Exception:
+                    pass
+                if err_msg_id and fresh_run.thread_id:
+                    try:
+                        await publish_canvas_event(
+                            fresh_run.canvas_id,
+                            CanvasEvent(
+                                type="reception.message.done",
+                                canvas_id=fresh_run.canvas_id,
+                                run_id=fresh_run.id,
+                                thread_id=fresh_run.thread_id,
+                                data={
+                                    "id": err_msg_id,
+                                    "run_id": fresh_run.id,
+                                    "requester_user_id": req_uid,
+                                    "reply": friendly_err,
+                                    "entity_links": [],
+                                    "is_error": True,
+                                    "error_code": "worker_unhandled_error",
+                                    "steps": list(st.get("steps") or []),
+                                    "cost_cny": cost_dict["spent_cny"],
+                                    "cost_breakdown": cost_dict["breakdown"],
+                                    "budget_cny": cost_obj.budget_cny,
+                                    "has_unpriced": cost_obj.has_unpriced,
+                                },
+                            ),
+                        )
+                    except Exception:
+                        pass
+                try:
+                    await publish_canvas_event(
+                        fresh_run.canvas_id,
+                        CanvasEvent(
+                            type="run.failed",
+                            canvas_id=fresh_run.canvas_id,
+                            run_id=fresh_run.id,
+                            thread_id=fresh_run.thread_id,
+                            data={
+                                "status": "failed",
+                                "run_id": fresh_run.id,
+                                "requester_user_id": req_uid,
+                                "error": friendly_err,
+                                "error_code": "worker_unhandled_error",
+                                "message_id": err_msg_id,
+                            },
+                        ),
+                    )
+                except Exception:
+                    pass
+                return {"status": "failed", "run_id": run_id, "error": err_summary}
+            return {"status": "lease_held_error", "run_id": run_id, "error": err_summary}
 
 
 async def job_execute_generation_task(ctx: dict[str, Any], task_id: str) -> dict[str, Any]:
@@ -173,6 +335,7 @@ async def job_execute_node_direct(
             )
             return {"status": "done", "node_id": node_id, "output": output}
         except Exception as exc:
+            logger.exception("Unhandled error in job_execute_node_direct for node_id=%s", node_id)
             await db.rollback()
             fresh_n = await db.get(CanvasNode, node_id)
             if fresh_n is not None and fresh_n.status != "failed":

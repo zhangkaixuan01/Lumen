@@ -14,7 +14,7 @@ from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import get_arq_pool
 from app.core.user_credentials import require_user_credentials_for_generation
-from app.models.canvas import CanvasNode
+from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.orchestration.lease import _recompute_task_costs_ssot, _safe_publish
 
@@ -25,6 +25,77 @@ if TYPE_CHECKING:
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
     out = dict(nd.output or {})
     return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+
+
+async def _rollback_rejected_auto_edges(
+    db: AsyncSession,
+    *,
+    canvas_id: str,
+    state: dict[str, object],
+    cancelled_tasks: list[TaskItem],
+    cancelled_task_ids: set[str],
+    cancelled_node_ids: set[str],
+) -> list[str]:
+    """Delete auto-created dependency edges belonging to rejected/skipped tasks and prune them from changeset."""
+    explicit_edge_ids: set[str] = set()
+    for ct in cancelled_tasks:
+        for raw_eid in list((ct.result_payload or {}).get("created_edge_ids") or []):
+            eid_s = str(raw_eid or "").strip()
+            if eid_s:
+                explicit_edge_ids.add(eid_s)
+
+    raw_cs = list(state.get("changeset") or [])  # type: ignore[arg-type]
+    if not raw_cs and not explicit_edge_ids:
+        return []
+    removed_edge_ids: list[str] = []
+    removed_edge_set: set[str] = set()
+    kept_cs: list[object] = []
+    for cs in raw_cs:
+        if not isinstance(cs, dict) or cs.get("kind") != "create_edge":
+            kept_cs.append(cs)
+            continue
+        eid = str(cs.get("edge_id") or "").strip()
+        if not eid:
+            kept_cs.append(cs)
+            continue
+        cs_tid = str(cs.get("task_id") or "").strip()
+        is_rejected_auto = bool(
+            eid in explicit_edge_ids or (cs_tid and cs_tid in cancelled_task_ids)
+        )
+        ed: CanvasEdge | None = None
+        if not is_rejected_auto and cancelled_node_ids:
+            ed = await db.get(CanvasEdge, eid)
+            if (
+                ed is not None
+                and ed.canvas_id == canvas_id
+                and ed.target_node_id in cancelled_node_ids
+                and (
+                    bool((ed.edge_meta or {}).get("auto_dependency"))
+                    or bool(cs.get("auto_dependency"))
+                )
+            ):
+                is_rejected_auto = True
+        if is_rejected_auto:
+            if ed is None:
+                ed = await db.get(CanvasEdge, eid)
+            if ed is not None and ed.canvas_id == canvas_id:
+                await db.delete(ed)
+            if eid not in removed_edge_set:
+                removed_edge_set.add(eid)
+                removed_edge_ids.append(eid)
+            continue
+        kept_cs.append(cs)
+    for extra_eid in explicit_edge_ids:
+        if extra_eid in removed_edge_set:
+            continue
+        extra_ed = await db.get(CanvasEdge, extra_eid)
+        if extra_ed is not None and extra_ed.canvas_id == canvas_id:
+            await db.delete(extra_ed)
+            removed_edge_set.add(extra_eid)
+            removed_edge_ids.append(extra_eid)
+    if removed_edge_ids and raw_cs:
+        state["changeset"] = kept_cs
+    return removed_edge_ids
 
 
 async def approve_run_pending_generations(
@@ -224,6 +295,7 @@ async def approve_run_pending_generations(
                 nd.status = _reset_cancelled_node_status(nd)
                 reset_nodes.append((nd, reason_msg))
 
+    removed_skip_edge_ids: list[str] = []
     if cancelled_ids_set:
         await db.flush()
         if state.get("active_generation_task_ids"):
@@ -245,6 +317,14 @@ async def approve_run_pending_generations(
                     )
                 )
             ]
+        removed_skip_edge_ids = await _rollback_rejected_auto_edges(
+            db,
+            canvas_id=locked_run.canvas_id,
+            state=state,
+            cancelled_tasks=to_cancel,
+            cancelled_task_ids=cancelled_ids_set,
+            cancelled_node_ids=cancelled_node_ids,
+        )
 
     state["unapproved_spent_cny"] = 0.0
     state["waiting_approval_task_ids"] = []
@@ -254,6 +334,23 @@ async def approve_run_pending_generations(
         cost_obj.generation_cny = gen_cny_after
         cost_obj.reserved_cny = res_cny_after
         state["cost"] = cost_obj.to_dict()
+
+        remaining_b1_ids = list(state.get("active_generation_task_ids") or [])
+        live_b1_titles: list[str] = []
+        if remaining_b1_ids:
+            live_b1_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(
+                            TaskItem.id.in_(remaining_b1_ids),
+                            TaskItem.status.in_(("pending", "ready", "running")),
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            live_b1_titles = [t.title for t in live_b1_rows if t.title]
 
         detail_bits: list[str] = []
         if user_skipped_titles:
@@ -265,9 +362,15 @@ async def approve_run_pending_generations(
                 "因前置依赖跳过而级联取消：" + "、".join(f"「{t}」" for t in cascaded_skipped_titles)
             )
         detail_str = "（" + "；".join(detail_bits) + "）" if detail_bits else ""
+        b1_note = (
+            f"（注意：前序批次仍有 {len(live_b1_titles)} 项生成任务正在后台执行："
+            f"{'、'.join(f'「{t}」' for t in live_b1_titles[:6])}，系统将继续跟踪直至完成。）"
+            if live_b1_titles
+            else ""
+        )
         state["resume_prompt"] = (
             f"本次待确认生成均未执行{detail_str}，各节点已填提示词保留在画布上。"
-            "请直接基于现有画布状态向用户总结交付或询问下一步调整需求。"
+            f"请直接基于现有画布状态向用户总结交付或询问下一步调整需求。{b1_note}"
         )
         state["pending_wake_reason"] = "approval_rejected"
         locked_run.state = state
@@ -276,6 +379,23 @@ async def approve_run_pending_generations(
         run.state = state
         flag_modified(locked_run, "state")
         await db.commit()
+
+        if removed_skip_edge_ids:
+            await _safe_publish(
+                locked_run.canvas_id,
+                CanvasEvent(
+                    type="canvas.remove",
+                    canvas_id=locked_run.canvas_id,
+                    run_id=locked_run.id,
+                    thread_id=locked_run.thread_id,
+                    data={
+                        "actor": "agent",
+                        "run_id": locked_run.id,
+                        "node_ids": [],
+                        "edge_ids": removed_skip_edge_ids,
+                    },
+                ),
+            )
 
         for pt in to_cancel:
             await _safe_publish(
@@ -380,6 +500,22 @@ async def approve_run_pending_generations(
     flag_modified(locked_run, "state")
     await db.commit()
 
+    if removed_skip_edge_ids:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="canvas.remove",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={
+                    "actor": "agent",
+                    "run_id": locked_run.id,
+                    "node_ids": [],
+                    "edge_ids": removed_skip_edge_ids,
+                },
+            ),
+        )
     for pt in to_cancel:
         await _safe_publish(
             locked_run.canvas_id,
@@ -559,10 +695,13 @@ async def reject_run_pending_generations(
     rejected_set = set(rejected_ids)
     st = dict(locked_run.state or {})
     st["waiting_approval_task_ids"] = []
+    # Refund / reset cumulative unapproved spend quota on explicit rejection (matching approve & replace)
+    st["unapproved_spent_cny"] = 0.0
     if st.get("active_generation_task_ids") and rejected_set:
         st["active_generation_task_ids"] = [
             tid for tid in list(st.get("active_generation_task_ids") or []) if tid not in rejected_set
         ]
+    removed_auto_edge_ids: list[str] = []
     if (rejected_set or cancelled_node_ids) and st.get("changeset"):
         st["changeset"] = [
             cs
@@ -576,12 +715,45 @@ async def reject_run_pending_generations(
                 )
             )
         ]
+    if rejected_set or cancelled_node_ids:
+        removed_auto_edge_ids = await _rollback_rejected_auto_edges(
+            db,
+            canvas_id=locked_run.canvas_id,
+            state=st,
+            cancelled_tasks=scoped_tasks,
+            cancelled_task_ids=rejected_set,
+            cancelled_node_ids=cancelled_node_ids,
+        )
+    # Preserve Batch 1 running/pending tasks tracking so earlier dispatched tasks are never abandoned!
+    remaining_active_ids = list(st.get("active_generation_task_ids") or [])
+    live_b1_rows: list[TaskItem] = []
+    if remaining_active_ids:
+        live_b1_rows = list(
+            (
+                await db.scalars(
+                    select(TaskItem)
+                    .where(
+                        TaskItem.id.in_(remaining_active_ids),
+                        TaskItem.status.in_(("pending", "ready", "running")),
+                    )
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
     gen_cny, res_cny = await _recompute_task_costs_ssot(db, locked_run.id)
     cost_obj = RunCostTracker.from_dict(st.get("cost"))
     cost_obj.generation_cny = gen_cny
     cost_obj.reserved_cny = res_cny
     st["cost"] = cost_obj.to_dict()
-    st["resume_prompt"] = "用户选择跳过本批生图/生视频，请直接基于现有画布总结交付或询问下一步需求。"
+    b1_suffix = (
+        f"（注意：前序批次仍有 {len(live_b1_rows)} 项生成任务正在后台运行："
+        f"{'、'.join(f'「{t.title}」' for t in live_b1_rows[:6])}，系统将继续跟踪并在完成后自动唤醒审片。）"
+        if live_b1_rows
+        else ""
+    )
+    st["resume_prompt"] = (
+        f"用户选择跳过本批生图/生视频，请直接基于现有画布总结交付或询问下一步需求。{b1_suffix}"
+    )
     st["pending_wake_reason"] = "approval_rejected"
     locked_run.state = st
     locked_run.status = "running"
@@ -590,6 +762,22 @@ async def reject_run_pending_generations(
     flag_modified(locked_run, "state")
     await db.commit()
 
+    if removed_auto_edge_ids:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="canvas.remove",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={
+                    "actor": "agent",
+                    "run_id": locked_run.id,
+                    "node_ids": [],
+                    "edge_ids": removed_auto_edge_ids,
+                },
+            ),
+        )
     for pt in scoped_tasks:
         await _safe_publish(
             locked_run.canvas_id,
@@ -612,7 +800,17 @@ async def reject_run_pending_generations(
                 data={"status": nd.status, "progress": 0, "message": "已跳过本批自动生成"},
             ),
         )
-    req_uid = requester_user_id or (st.get("run_config") or {}).get("requester_user_id")
+    await _safe_publish(
+        locked_run.canvas_id,
+        CanvasEvent(
+            type="run.cost",
+            canvas_id=locked_run.canvas_id,
+            run_id=locked_run.id,
+            thread_id=locked_run.thread_id,
+            data={"run_id": locked_run.id, **cost_obj.to_dict()},
+        ),
+    )
+    req_uid = (st.get("run_config") or {}).get("requester_user_id") or requester_user_id
     try:
         pool = await get_arq_pool()
         await pool.enqueue_job("job_run_reception", locked_run.id, req_uid, "approval_rejected")

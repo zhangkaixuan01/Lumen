@@ -17,6 +17,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.character_cards import (
     MAX_CHARACTER_CARDS,
+    merge_production_bible,
     sanitize_character_cards,
     sanitize_production_bible,
 )
@@ -1011,12 +1012,21 @@ async def update_canvas(
 
     if production_bible_changed:
         try:
+            eff_folder_bible = None
+            if canvas.folder_id:
+                fld_pb = await db.get(CanvasFolder, canvas.folder_id)
+                if fld_pb is not None:
+                    eff_folder_bible = (fld_pb.settings or {}).get("production_bible")
+            eff_bible = merge_production_bible(
+                eff_folder_bible,
+                (canvas.settings or {}).get("production_bible"),
+            )
             await publish_canvas_event(
                 canvas.id,
                 CanvasEvent(
                     type="canvas.settings.updated",
                     canvas_id=canvas.id,
-                    data={"production_bible": (canvas.settings or {}).get("production_bible")},
+                    data={"production_bible": eff_bible},
                 ),
             )
         except Exception:

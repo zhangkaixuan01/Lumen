@@ -227,12 +227,22 @@ export async function approveRunGenerationsApi(
   return res.json();
 }
 
-export async function rejectRunGenerationsApi(canvasId: string, runId: string): Promise<void> {
+export async function rejectRunGenerationsApi(
+  canvasId: string,
+  runId: string,
+): Promise<{ status?: string; run_id?: string }> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/reject-approval`, {
     method: 'POST',
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '跳过生成失败'));
+  const text = await res.text();
+  if (!text) return { status: 'running', run_id: runId };
+  try {
+    return JSON.parse(text) as { status?: string; run_id?: string };
+  } catch {
+    return { status: 'running', run_id: runId };
+  }
 }
 
 export async function revertReceptionRunApi(
@@ -351,6 +361,7 @@ export function subscribeCanvasEvents(
   canvasId: string,
   onEvent: (event: CanvasEventPayload) => void,
   initialLastEventId?: string | null,
+  onEventId?: (eventId: string) => void,
 ): () => void {
   const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
   const qs = new URLSearchParams();
@@ -368,6 +379,7 @@ export function subscribeCanvasEvents(
     'node.output',
     'reception.thinking.delta',
     'reception.message.delta',
+    'reception.message.reset_step',
     'reception.message.done',
     'thread.compacted',
     'agent.step',
@@ -377,10 +389,12 @@ export function subscribeCanvasEvents(
     'agent.confirm.resolved',
     'task.plan.created',
     'task.item.updated',
+    'run.started',
     'run.waiting_approval',
     'run.waiting_generation',
     'run.cost',
     'run.steer.queued',
+    'run.steer.consumed',
     'run.steer.removed',
     'run.completed',
     'run.failed',
@@ -400,7 +414,12 @@ export function subscribeCanvasEvents(
   for (const type of eventTypes) {
     source.addEventListener(type, (raw) => {
       try {
-        const parsed = JSON.parse((raw as MessageEvent).data) as CanvasEventPayload;
+        const msgEvt = raw as MessageEvent;
+        const evId = msgEvt.lastEventId;
+        if (evId) {
+          onEventId?.(evId);
+        }
+        const parsed = JSON.parse(msgEvt.data) as CanvasEventPayload;
         onEvent(parsed);
       } catch {
         // Ignore malformed frames

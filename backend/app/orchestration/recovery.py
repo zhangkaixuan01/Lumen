@@ -9,12 +9,17 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
 from app.core.events import CanvasEvent
-from app.core.redis import get_arq_pool, get_redis, is_node_locked, is_run_lease_held
+from app.core.redis import (
+    get_arq_pool,
+    get_redis,
+    is_node_locked,
+    is_run_lease_held,
+    set_run_cancelled,
+)
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
 from app.orchestration.lease import (
-    TERMINAL_RUN_STATUSES,
     _recompute_task_costs_ssot,
     _safe_publish,
 )
@@ -24,6 +29,7 @@ from app.orchestration.task_executor import (
 )
 
 MAX_CRASH_RECOVERY_ATTEMPTS = 3
+WAITING_APPROVAL_TTL_HOURS = 24
 
 
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
@@ -65,6 +71,8 @@ async def recover_orphaned_work() -> dict[str, int]:
     stale_cutoff = now - timedelta(seconds=90)
     ready_cutoff = now - timedelta(seconds=60)
     running_cutoff = now - timedelta(seconds=30)
+    done_grace_cutoff = now - timedelta(seconds=60)
+    approval_expiry_cutoff = now - timedelta(hours=WAITING_APPROVAL_TTL_HOURS)
 
     async with factory() as db:
         running_tasks = list(
@@ -78,23 +86,19 @@ async def recover_orphaned_work() -> dict[str, int]:
         )
         orphaned_by_run: dict[tuple[str, str], set[str]] = {}
         healed_task_rows: list[TaskItem] = []
+        healed_completed_rows: list[tuple[TaskItem, CanvasNode]] = []
         healed_node_events: list[tuple[str, str | None, str, str]] = []
         for t in running_tasks:
             ts = t.updated_at or t.created_at
-            if ts is not None:
-                ts_utc = _as_utc(ts)
-                if ts_utc >= running_cutoff:
-                    continue
-            nd = await db.get(CanvasNode, t.target_node_id) if t.target_node_id else None
-            if (
-                nd is not None
-                and nd.status == "done"
-                and nd.updated_at is not None
-                and t.created_at is not None
-                and _as_utc(nd.updated_at) >= _as_utc(t.created_at)
-            ):
+            ts_utc = _as_utc(ts) if ts is not None else None
+            if ts_utc is not None and ts_utc >= running_cutoff:
                 continue
-            locked = await _check_node_locked_fail_closed(t.target_node_id) if t.target_node_id else False
+            nd = await db.get(CanvasNode, t.target_node_id) if t.target_node_id else None
+            locked = (
+                await _check_node_locked_fail_closed(t.target_node_id)
+                if t.target_node_id
+                else False
+            )
             if not locked:
                 if nd is not None:
                     await db.refresh(nd)
@@ -104,6 +108,21 @@ async def recover_orphaned_work() -> dict[str, int]:
                         and t.created_at is not None
                         and _as_utc(nd.updated_at) >= _as_utc(t.created_at)
                     ):
+                        # If the worker crashed after `execute_node_directly` committed `done`
+                        # and released the lock (past the 60s grace window), finalize TaskItem as `completed`
+                        # instead of deadlocking forever!
+                        if _as_utc(nd.updated_at) >= done_grace_cutoff:
+                            continue
+                        upd_done = await db.execute(
+                            update(TaskItem)
+                            .where(TaskItem.id == t.id, TaskItem.status == "running")
+                            .values(status="completed", progress=100)
+                        )
+                        if (upd_done.rowcount or 0) == 1:
+                            t.status = "completed"
+                            t.progress = 100
+                            healed_tasks += 1
+                            healed_completed_rows.append((t, nd))
                         continue
                 err_msg = "服务中断导致生成任务异常终止"
                 upd = await db.execute(
@@ -123,6 +142,80 @@ async def recover_orphaned_work() -> dict[str, int]:
                     nd.output = {**dict(nd.output or {}), "error": err_msg}
                     flag_modified(nd, "output")
                     healed_node_events.append((t.canvas_id, t.run_id, nd.id, err_msg))
+        if healed_completed_rows:
+            await db.commit()
+            woke_completed_runs: set[str] = set()
+            for ct, cnd in healed_completed_rows:
+                await _cascade_cancel_dependents_and_sync_cost(
+                    db,
+                    run_id=ct.run_id,
+                    canvas_id=ct.canvas_id,
+                    failed_or_cancelled_ids=set(),
+                    reason_prefix="",
+                    completed_node_update=(
+                        cnd.id,
+                        cnd.updated_at.isoformat() if cnd.updated_at else "",
+                        int(cnd.version or 1),
+                    ),
+                )
+                await _safe_publish(
+                    ct.canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=ct.canvas_id,
+                        run_id=ct.run_id,
+                        node_id=ct.target_node_id,
+                        data={
+                            "task_id": ct.id,
+                            "status": "completed",
+                            "progress": 100,
+                            "error": None,
+                            "agent_name": (ct.result_payload or {}).get("agent_name", "Agent"),
+                        },
+                    ),
+                )
+                # Fan-out dependent `pending` tasks now unblocked by this completed task
+                run_tasks_all = list(
+                    (
+                        await db.scalars(
+                            select(TaskItem)
+                            .where(TaskItem.run_id == ct.run_id)
+                            .order_by(TaskItem.id.asc())
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                done_ids_run = {x.id for x in run_tasks_all if x.status == "completed"}
+                fanout_ids: list[str] = []
+                for dep_t in run_tasks_all:
+                    if (
+                        dep_t.status == "pending"
+                        and dep_t.depends_on
+                        and ct.id in dep_t.depends_on
+                        and all(d in done_ids_run for d in dep_t.depends_on)
+                        and not bool((dep_t.result_payload or {}).get("awaiting_approval"))
+                    ):
+                        prom = await db.execute(
+                            update(TaskItem)
+                            .where(TaskItem.id == dep_t.id, TaskItem.status == "pending")
+                            .values(status="ready")
+                        )
+                        if (prom.rowcount or 0) == 1:
+                            fanout_ids.append(dep_t.id)
+                if fanout_ids:
+                    await db.commit()
+                    try:
+                        pool = await get_arq_pool()
+                        for fid in fanout_ids:
+                            await pool.enqueue_job(
+                                "job_execute_generation_task", fid, _job_id=f"gen_{fid}"
+                            )
+                    except Exception:
+                        pass
+                if ct.run_id and ct.run_id not in woke_completed_runs:
+                    woke_completed_runs.add(ct.run_id)
+                    if await _try_wake_run_if_ready(ct.run_id):
+                        resumed_runs += 1
         if orphaned_by_run:
             await db.commit()
             for cid, rid, nid, err_msg in healed_node_events:
@@ -181,7 +274,7 @@ async def recover_orphaned_work() -> dict[str, int]:
             parent_run = await db.get(AgentRun, rt.run_id) if rt.run_id else None
             if (
                 parent_run is None
-                or parent_run.status in TERMINAL_RUN_STATUSES
+                or parent_run.status in ("failed", "cancelled")
                 or await _ar.is_run_cancelled(rt.run_id)
             ):
                 rt.status = "cancelled"
@@ -361,6 +454,118 @@ async def recover_orphaned_work() -> dict[str, int]:
                         },
                     ),
                 )
+
+        # Expire abandoned `waiting_approval` AgentRuns past 24h TTL
+        stale_approval_runs = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(AgentRun.status == "waiting_approval")
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        for ar in stale_approval_runs:
+            ar_st = dict(ar.state or {})
+            ar_ts_candidates: list[datetime] = []
+            ar_hb_raw = str(ar_st.get("heartbeat_at") or "").strip()
+            if ar_hb_raw:
+                try:
+                    ar_ts_candidates.append(_as_utc(datetime.fromisoformat(ar_hb_raw.replace("Z", "+00:00"))))
+                except ValueError:
+                    pass
+            ar_row_ts = ar.updated_at or ar.created_at
+            if ar_row_ts is not None:
+                ar_ts_candidates.append(_as_utc(ar_row_ts))
+            if not ar_ts_candidates or max(ar_ts_candidates) >= approval_expiry_cutoff:
+                continue
+
+            exp_msg = f"待审批任务超过 {WAITING_APPROVAL_TTL_HOURS} 小时未确认，已自动过期取消"
+            exp_tasks = list(
+                (
+                    await db.scalars(
+                        select(TaskItem).where(
+                            TaskItem.run_id == ar.id,
+                            TaskItem.status.in_(("pending", "ready")),
+                        )
+                    )
+                ).all()
+            )
+            exp_reset_nodes: list[CanvasNode] = []
+            for et in exp_tasks:
+                et.status = "cancelled"
+                et.error_message = exp_msg
+                healed_tasks += 1
+                if et.target_node_id:
+                    end = await db.get(CanvasNode, et.target_node_id)
+                    if end is not None and end.status in ("queued", "needs_review", "planning"):
+                        end.status = _reset_cancelled_node_status(end)
+                        exp_reset_nodes.append(end)
+            await db.flush()
+            ar_st["waiting_approval_task_ids"] = []
+            ar_st["queued_steers"] = []
+            ar_st["lease_epoch"] = int(ar_st.get("lease_epoch") or 0) + 1
+            ar_cost = RunCostTracker.from_dict(ar_st.get("cost"))
+            exp_gen, exp_res = await _recompute_task_costs_ssot(db, ar.id)
+            ar_cost.generation_cny = exp_gen
+            ar_cost.reserved_cny = exp_res
+            ar_st["cost"] = ar_cost.to_dict()
+            ar.state = ar_st
+            ar.status = "cancelled"
+            ar.summary = exp_msg
+            flag_modified(ar, "state")
+            await db.commit()
+            try:
+                await set_run_cancelled(ar.id)
+            except Exception:
+                pass
+            for et in exp_tasks:
+                await _safe_publish(
+                    ar.canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=ar.canvas_id,
+                        run_id=ar.id,
+                        node_id=et.target_node_id,
+                        data={"task_id": et.id, "status": "cancelled", "progress": 0, "error": exp_msg},
+                    ),
+                )
+            for end in exp_reset_nodes:
+                await _safe_publish(
+                    ar.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=ar.canvas_id,
+                        run_id=ar.id,
+                        node_id=end.id,
+                        data={"status": end.status, "progress": 0, "message": exp_msg},
+                    ),
+                )
+            await _safe_publish(
+                ar.canvas_id,
+                CanvasEvent(
+                    type="run.cost",
+                    canvas_id=ar.canvas_id,
+                    run_id=ar.id,
+                    thread_id=ar.thread_id,
+                    data={"run_id": ar.id, **ar_cost.to_dict()},
+                ),
+            )
+            await _safe_publish(
+                ar.canvas_id,
+                CanvasEvent(
+                    type="run.stopped",
+                    canvas_id=ar.canvas_id,
+                    run_id=ar.id,
+                    thread_id=ar.thread_id,
+                    data={
+                        "status": "cancelled",
+                        "run_id": ar.id,
+                        "requester_user_id": (ar_st.get("run_config") or {}).get("requester_user_id"),
+                        "reason": "waiting_approval_expired",
+                    },
+                ),
+            )
 
         # Resume stale `running` or `planning` AgentRuns without an active Redis lease (capped at <= 3 retries)
         active_runs = list(

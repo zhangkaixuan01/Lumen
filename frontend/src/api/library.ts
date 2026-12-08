@@ -129,12 +129,29 @@ export async function duplicateAssetApi(assetId: string): Promise<AssetItem> {
   return res.json();
 }
 
-export async function deleteAssetApi(assetId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/assets/${assetId}`, {
+export async function deleteAssetApi(
+  assetId: string,
+  scope: 'library' | 'history' = 'library',
+): Promise<void> {
+  const suffix = scope === 'history' ? '?scope=history' : '';
+  const res = await fetch(`${API_BASE}/assets/${assetId}${suffix}`, {
     method: 'DELETE',
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除素材失败'));
+}
+
+export async function batchDeleteAssetsApi(
+  assetIds: string[],
+  scope: 'library' | 'history' = 'library',
+): Promise<{ deleted_count: number; skipped_count: number }> {
+  const res = await fetch(`${API_BASE}/assets/batch-delete`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ asset_ids: assetIds, scope }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '批量删除失败'));
+  return res.json();
 }
 
 export async function downloadBatchZipApi(payload: {
@@ -202,4 +219,16 @@ export async function deleteTemplateApi(templateId: string): Promise<void> {
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除模板失败'));
+}
+
+export async function batchDeleteTemplatesApi(
+  templateIds: string[],
+): Promise<{ deleted_count: number; skipped_count: number }> {
+  const res = await fetch(`${API_BASE}/library/templates/batch-delete`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ template_ids: templateIds }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '批量删除模板失败'));
+  return res.json();
 }

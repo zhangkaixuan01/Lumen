@@ -12,16 +12,53 @@ import {
   X,
 } from 'lucide-react';
 import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
+import { buildMentionRightGuard } from '@/components/common/AtMentionMenu';
 import { Badge, Button, IconButton, Kbd, SegmentedControl, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { triggerReceptionRun, uploadAssetApi, uploadAssetFile } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
-import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import {
+  flushPendingNodeMutations,
+  mergeActiveCharacterCards,
+  useCanvasStore,
+} from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenNode, NodeModality } from '@/types/canvas';
+import { placeAgentCursorForSend, useRuntimeStore } from '@/store/useRuntimeStore';
+import type { CharacterCardItem, LumenNode, NodeModality } from '@/types/canvas';
+
+function resolveMarkupCharacterIds(text: string, cards: CharacterCardItem[]): string[] {
+  if (!text.trim() || cards.length === 0) return [];
+  const sorted = [...cards]
+    .filter((c) => Boolean(c.id && c.name?.trim()))
+    .sort((a, b) => b.name.trim().length - a.name.trim().length);
+  if (sorted.length === 0) return [];
+  const resolved = new Set<string>();
+  const consumedSpans: [number, number][] = [];
+  const overlaps = (start: number, end: number) =>
+    consumedSpans.some(([s, e]) => start < e && end > s);
+
+  for (const card of sorted) {
+    const name = card.name.trim();
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tokenRe = new RegExp(`@${escaped}${buildMentionRightGuard(name)}`, 'g');
+    let matchedAt = false;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(text)) !== null) {
+      const idx = m.index;
+      const end = idx + m[0].length;
+      if (!overlaps(idx, end)) {
+        consumedSpans.push([idx, end]);
+        matchedAt = true;
+      }
+    }
+    if (matchedAt || text.includes(`[${name}]`) || text.includes(`「${name}」`)) {
+      resolved.add(card.id);
+    }
+  }
+  return Array.from(resolved);
+}
 
 interface FlowPoint {
   x: number;
@@ -600,6 +637,7 @@ export function CircleToAgentOverlay({
   marksRef.current = marks;
   const summaryTextRef = useRef(summaryText);
   summaryTextRef.current = summaryText;
+  const inheritedDraftRef = useRef<string | null>(null);
   const summaryHoverTimerRef = useRef<number | null>(null);
 
   const handleUpdateMarkNote = useCallback((markId: string, note: string) => {
@@ -638,20 +676,32 @@ export function CircleToAgentOverlay({
     }
   }, [dictating]);
 
-  // Reset state whenever entering/leaving annotate mode
+  // Inherit shared composerDraft on entering annotate mode; reset cleanly when leaving
   useEffect(() => {
-    if (!isActive) {
-      setMarks([]);
-      setDraftPoints(null);
-      setActiveMarkId(null);
-      setNoteFocused(false);
-      setPaletteOpen(false);
-      setSummaryHoverOpen(false);
-      setSummaryText('');
-      stopVoiceDictation({ discardPending: true });
-      dictatingTargetRef.current = null;
-      setDictatingTargetId(null);
+    if (isActive) {
+      const sharedDraft = useRuntimeStore.getState().composerDraft.trim();
+      if (sharedDraft) {
+        setSummaryText((cur) => {
+          if (cur.trim()) return cur;
+          inheritedDraftRef.current = sharedDraft;
+          return sharedDraft;
+        });
+      } else {
+        inheritedDraftRef.current = null;
+      }
+      return;
     }
+    setMarks([]);
+    setDraftPoints(null);
+    setActiveMarkId(null);
+    setNoteFocused(false);
+    setPaletteOpen(false);
+    setSummaryHoverOpen(false);
+    setSummaryText('');
+    inheritedDraftRef.current = null;
+    stopVoiceDictation({ discardPending: true });
+    dictatingTargetRef.current = null;
+    setDictatingTargetId(null);
   }, [isActive, stopVoiceDictation]);
 
   useEffect(() => {
@@ -733,12 +783,19 @@ export function CircleToAgentOverlay({
     }
     setSubmitting(true);
 
+    const rtPre = useRuntimeStore.getState();
+    const excludedSet = new Set(rtPre.excludedSelectedIds);
     const extraSelectedIds = useCanvasStore
       .getState()
       .nodes.filter(
-        (n) => n.selected && !n.hidden && (n.type === 'mediaNode' || n.type === 'groupNode'),
+        (n) =>
+          n.selected &&
+          !n.hidden &&
+          !excludedSet.has(n.id) &&
+          (n.type === 'mediaNode' || n.type === 'groupNode'),
       )
       .map((n) => n.id);
+    const inheritedComposerRefIds = rtPre.composerRefNodeIds;
 
     const markRefIds: string[] = [];
     for (const m of marks) {
@@ -747,7 +804,9 @@ export function CircleToAgentOverlay({
         markRefIds.push(tn.id);
       }
     }
-    const mergedNodeIds = Array.from(new Set([...markRefIds, ...extraSelectedIds]));
+    const mergedNodeIds = Array.from(
+      new Set([...markRefIds, ...inheritedComposerRefIds, ...extraSelectedIds]),
+    );
 
     // Upload lightweight region crops + binary inpaint masks in parallel if any loop targeted a sub-region of an image node
     const cropUrlsByMarkId = new Map<string, string>();
@@ -832,6 +891,7 @@ export function CircleToAgentOverlay({
     const annotationsPayload = marks.map((m, idx) => ({
       index: idx + 1,
       kind: m.kind,
+      color: m.color,
       note: m.note.trim(),
       node_id: m.targetNodeId ?? null,
       target_node_id: m.targetNodeId ?? null,
@@ -853,12 +913,22 @@ export function CircleToAgentOverlay({
       end: m.points[m.points.length - 1],
     }));
 
-    const { receptionOpen, activeThreadId } = useCanvasStore.getState();
+    const ghostAnnotationsPayload = annotationsPayload.map((a, idx) => ({
+      ...a,
+      points: marks[idx]?.points ?? [],
+    }));
+
+    const canvasSnap = useCanvasStore.getState();
+    const { activeThreadId, folderCharacterCards, canvasCharacterCards } = canvasSnap;
     const receptionDeskThread = threads.find((th) => th.role === 'reception_desk') ?? threads[0];
     const targetThread =
-      (receptionOpen && activeThreadId
-        ? threads.find((th) => th.id === activeThreadId)
-        : undefined) ?? receptionDeskThread;
+      (activeThreadId ? threads.find((th) => th.id === activeThreadId) : undefined) ??
+      receptionDeskThread;
+    const mergedCharacters = mergeActiveCharacterCards(
+      folderCharacterCards,
+      canvasCharacterCards,
+    );
+    const resolvedCharacterIds = resolveMarkupCharacterIds(composedPrompt, mergedCharacters);
 
     const rtSnapshot = useRuntimeStore.getState();
     const liveStream = targetThread ? rtSnapshot.streamingByThread[targetThread.id] : undefined;
@@ -890,6 +960,7 @@ export function CircleToAgentOverlay({
         displayText: overall || `按 ${marks.length} 处画布批注处理`,
         selectedNodeIds: mergedNodeIds,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
+        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
         rawAnnotations: annotationsPayload,
         annotationCount: marks.length,
         createdAt: new Date().toISOString(),
@@ -899,10 +970,31 @@ export function CircleToAgentOverlay({
       }
     }
 
+    const rtDispatch = useRuntimeStore.getState();
+    rtDispatch.setActiveRunAnnotations({
+      runId: 'pending',
+      threadId: targetThread?.id ?? null,
+      items: ghostAnnotationsPayload,
+    });
+    if (
+      inheritedDraftRef.current !== null &&
+      rtDispatch.composerDraft.trim() === inheritedDraftRef.current
+    ) {
+      rtDispatch.setComposerDraft('');
+    }
+    rtDispatch.clearComposerRefNodes();
+    rtDispatch.clearExcludedSelectedIds();
+
+    placeAgentCursorForSend({
+      pointAnchor: primaryAnchor,
+      nodeIds: mergedNodeIds,
+    });
+
     setLastSubmittedPrompt({
       text: composedPrompt,
       selectedNodeIds: mergedNodeIds,
       pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
+      ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       rawAnnotations: annotationsPayload,
     });
     dismissFloatingAgentCard();
@@ -921,6 +1013,7 @@ export function CircleToAgentOverlay({
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : null,
         viewportRect: resolveViewportFlowRect(),
         annotations: annotationsPayload,
+        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       });
       const resolvedTid = res.thread_id || targetThread?.id;
       if (res.message_id && resolvedTid) {
@@ -939,10 +1032,16 @@ export function CircleToAgentOverlay({
         if (resolvedTid && res.run_id) {
           startThreadStreaming(resolvedTid, res.run_id);
         }
+        useRuntimeStore.getState().setActiveRunAnnotations({
+          runId: res.run_id,
+          threadId: resolvedTid ?? null,
+          items: ghostAnnotationsPayload,
+        });
         setActiveRun(res.run_id, res.status, resolvedTid);
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : '发送批注失败';
+      useRuntimeStore.getState().clearActiveRunAnnotations();
       if (targetThread && !hasLiveRunOnThread) {
         clearThreadStreaming(targetThread.id);
       }

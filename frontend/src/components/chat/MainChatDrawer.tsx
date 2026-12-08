@@ -111,7 +111,9 @@ import {
 } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  placeAgentCursorForSend,
   type QueuedSteerItem,
+  resolveThreadIdForRun,
   type SettingsSection,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
@@ -342,11 +344,16 @@ export function MainChatDrawer({
   const setComposerDraft = useRuntimeStore((s) => s.setComposerDraft);
   const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
   const composerMentionLinkedNodeIds = useRuntimeStore((s) => s.composerMentionLinkedNodeIds);
+  const excludedSelectedIds = useRuntimeStore((s) => s.excludedSelectedIds);
   const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
   const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
   const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
   const addComposerMentionLinkedNode = useRuntimeStore((s) => s.addComposerMentionLinkedNode);
   const removeComposerMentionLinkedNode = useRuntimeStore((s) => s.removeComposerMentionLinkedNode);
+  const excludeSelectedNodeId = useRuntimeStore((s) => s.excludeSelectedNodeId);
+  const includeSelectedNodeId = useRuntimeStore((s) => s.includeSelectedNodeId);
+  const clearExcludedSelectedIds = useRuntimeStore((s) => s.clearExcludedSelectedIds);
+  const pruneExcludedSelectedIds = useRuntimeStore((s) => s.pruneExcludedSelectedIds);
   const pointAnchor = useRuntimeStore((s) => s.pointAnchor);
   const setPointAnchor = useRuntimeStore((s) => s.setPointAnchor);
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
@@ -401,7 +408,6 @@ export function MainChatDrawer({
   const [atActiveIdx, setAtActiveIdx] = useState(0);
   const [slashDismissedForInput, setSlashDismissedForInput] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
-  const [excludedSelectedIds, setExcludedSelectedIds] = useState<Set<string>>(() => new Set());
   const [composerCharacterIds, setComposerCharacterIds] = useState<string[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<AttachedComposerFile[]>([]);
   const [awaitingSendUploads, setAwaitingSendUploads] = useState(false);
@@ -643,21 +649,12 @@ export function MainChatDrawer({
 
   // Prune excludedSelectedIds when nodes are deselected on canvas so re-selecting brings them back
   useEffect(() => {
-    setExcludedSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      const selSet = new Set(selectedCanvasIds);
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (selSet.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [selectedCanvasIds]);
+    pruneExcludedSelectedIds(selectedCanvasIds);
+  }, [pruneExcludedSelectedIds, selectedCanvasIds]);
 
   const effectiveComposerRefIds = useMemo(() => {
-    const activeSelected = selectedCanvasIds.filter((id) => !excludedSelectedIds.has(id));
+    const excludedSet = new Set(excludedSelectedIds);
+    const activeSelected = selectedCanvasIds.filter((id) => !excludedSet.has(id));
     return Array.from(new Set([...composerRefNodeIds, ...activeSelected]));
   }, [composerRefNodeIds, excludedSelectedIds, selectedCanvasIds]);
 
@@ -731,12 +728,7 @@ export function MainChatDrawer({
       setComposerRefNodes([...composerRefNodeIds, nd.id]);
     }
     addComposerMentionLinkedNode(nd.id);
-    setExcludedSelectedIds((prev) => {
-      if (!prev.has(nd.id)) return prev;
-      const next = new Set(prev);
-      next.delete(nd.id);
-      return next;
-    });
+    includeSelectedNodeId(nd.id);
     setAtMatch(null);
     setAtActiveIdx(0);
     requestAnimationFrame(() => {
@@ -855,11 +847,7 @@ export function MainChatDrawer({
       removeComposerRefNode(rid);
     }
     if (selectedCanvasIds.includes(rid)) {
-      setExcludedSelectedIds((prev) => {
-        const next = new Set(prev);
-        next.add(rid);
-        return next;
-      });
+      excludeSelectedNodeId(rid);
     }
   };
 
@@ -1150,23 +1138,33 @@ export function MainChatDrawer({
       return;
     }
     if (!activeCanvasId || !runId || revertingRunId) return;
-    if (isRunBusy && threadRunId === runId) {
+    if (isRunBusy) {
       showToast('任务正在运行中，请先停止后再撤销', 'warning');
       return;
     }
     setRevertingRunId(runId);
     try {
       const res = await revertReceptionRunApi(activeCanvasId, runId);
-      markRunMessagesReverted(runId);
-      const skippedText =
-        res.skipped && res.skipped.length > 0
-          ? `；跳过 ${res.skipped.length} 项（${res.skipped
-              .map((s) => `${s.title || s.node_id}: ${s.reason}`)
-              .join('、')}）`
+      const skippedList = res.skipped ?? [];
+      const skippedSummary =
+        skippedList.length > 0
+          ? skippedList.map((s) => `${s.title || s.node_id}: ${s.reason}`).join('、')
           : '';
+      if (res.reverted === 0) {
+        showToast(
+          skippedSummary
+            ? `未能撤销任何变更（跳过 ${skippedList.length} 项：${skippedSummary}）`
+            : '没有可撤销的画布操作',
+          'warning',
+        );
+        return;
+      }
+      markRunMessagesReverted(runId);
       showToast(
-        `已撤销 ${res.reverted} 项画布操作${skippedText}`,
-        res.skipped && res.skipped.length > 0 ? 'warning' : 'success',
+        skippedSummary
+          ? `已撤销 ${res.reverted} 项画布操作；跳过 ${skippedList.length} 项（${skippedSummary}）`
+          : `已撤销 ${res.reverted} 项画布操作`,
+        skippedList.length > 0 ? 'warning' : 'success',
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
@@ -1188,16 +1186,26 @@ export function MainChatDrawer({
       await handleRejectRun(runId);
       return;
     }
+    const targetTid = resolveThreadIdForRun(
+      runId,
+      currentThread?.id ?? activeThreadId ?? receptionThread?.id,
+    );
     setApprovingRunId(runId);
     try {
       const res = await approveRunGenerationsApi(activeCanvasId, runId, opts);
-      useRuntimeStore.getState().setWaitingApprovalMinimized(false);
-      const nextStatus =
-        res && typeof (res as { status?: unknown }).status === 'string'
-          ? String((res as { status?: string }).status)
-          : 'waiting_generation';
-      setActiveRun(runId, nextStatus, currentThread?.id);
-      useRuntimeStore.getState().setComposerBanner({
+      const rt = useRuntimeStore.getState();
+      rt.setWaitingApprovalMinimized(false);
+      for (const tk of rt.taskBoard) {
+        if (tk.runId === runId && tk.awaitingApproval) {
+          rt.updateTaskBoardItem(tk.id, { awaitingApproval: false });
+        }
+      }
+      const nextStatus = res?.status === 'running' ? 'running' : 'waiting_generation';
+      setActiveRun(runId, nextStatus, targetTid);
+      if (nextStatus === 'running' && targetTid) {
+        startThreadStreaming(targetTid, runId);
+      }
+      rt.setComposerBanner({
         kind: 'delivered',
         agentText:
           opts?.skippedTaskIds && opts.skippedTaskIds.length > 0
@@ -1217,12 +1225,28 @@ export function MainChatDrawer({
       return;
     }
     if (!activeCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
+    const targetTid = resolveThreadIdForRun(
+      runId,
+      currentThread?.id ?? activeThreadId ?? receptionThread?.id,
+    );
     setRejectingRunId(runId);
     try {
       await rejectRunGenerationsApi(activeCanvasId, runId);
-      useRuntimeStore.getState().setWaitingApprovalMinimized(false);
-      setActiveRun(null, 'completed', currentThread?.id);
-      useRuntimeStore.getState().setComposerBanner(null);
+      const rt = useRuntimeStore.getState();
+      rt.setWaitingApprovalMinimized(false);
+      for (const tk of rt.taskBoard) {
+        if (tk.runId === runId && tk.awaitingApproval) {
+          rt.updateTaskBoardItem(tk.id, { awaitingApproval: false });
+        }
+      }
+      setActiveRun(runId, 'running', targetTid);
+      if (targetTid) {
+        startThreadStreaming(targetTid, runId);
+      }
+      rt.setComposerBanner({
+        kind: 'delivered',
+        agentText: '已跳过本轮媒体生成，Agent 正在整理说明…',
+      });
       showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
@@ -1568,18 +1592,18 @@ export function MainChatDrawer({
     bypassByok = false,
     fromComposer = false,
     retryOpts?: SendPromptOptions,
-  ) => {
+  ): Promise<boolean> => {
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
-      return;
+      return false;
     }
-    if (awaitingSendUploads) return;
+    if (awaitingSendUploads) return false;
     if (dictating) stopDictation({ discardPending: true });
 
     const pendingComposerFiles = fromComposer ? [...attachedFilesRef.current] : [];
     if (pendingComposerFiles.some((f) => f.status === 'error')) {
       showToast('有附件上传失败，请点击缩略图重试或移除后再发送', 'warning');
-      return;
+      return false;
     }
 
     const firstFileName =
@@ -1589,7 +1613,7 @@ export function MainChatDrawer({
       (firstFileName
         ? `基于参考素材「${firstFileName}」进行画布分析与创作`
         : '');
-    if (!text || !activeCanvasId) return;
+    if (!text || !activeCanvasId) return false;
 
     const baseNodeIds = explicitNodeIds ?? effectiveComposerRefIds;
     const submittedAnchor =
@@ -1614,11 +1638,11 @@ export function MainChatDrawer({
       useRuntimeStore
         .getState()
         .setPendingByokAction(() =>
-          sendPrompt(rawText, explicitNodeIds, true, fromComposer, retryOpts),
+          sendPrompt(rawText, explicitNodeIds, true, fromComposer, retryOpts).then(() => undefined),
         );
       showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
       openSettingsModal(true, 'providers');
-      return;
+      return false;
     }
 
     // Resolve uploaded assets: zero upload wait if already 'done'; await existing in-flight promises otherwise
@@ -1644,7 +1668,7 @@ export function MainChatDrawer({
         );
         if (results.some((r) => r === null)) {
           showToast('部分素材上传失败，请点击重试后再发送', 'warning');
-          return;
+          return false;
         }
         for (const r of results) {
           if (r) resolvedAssets.push(r);
@@ -1721,7 +1745,7 @@ export function MainChatDrawer({
       setInput('');
       setAtMatch(null);
       setPointAnchor(null);
-      setExcludedSelectedIds(new Set());
+      clearExcludedSelectedIds();
       setComposerCharacterIds([]);
       mentionedNodeIdsRef.current.clear();
       clearComposerRefNodes();
@@ -1765,6 +1789,12 @@ export function MainChatDrawer({
       }
     }
 
+    placeAgentCursorForSend({
+      pointAnchor: submittedAnchor,
+      nodeIds: boundNodeIds,
+      fallbackPos: resolveViewportFlowCenter(),
+    });
+
     try {
       await flushPendingNodeMutations();
       const viewportRect = resolveViewportFlowRect();
@@ -1792,6 +1822,7 @@ export function MainChatDrawer({
           startThreadStreaming(resolvedTid, res.run_id);
         }
       }
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '发送失败，请检查配置后重试';
       if (targetThreadId && !isRunBusy) {
@@ -1807,6 +1838,7 @@ export function MainChatDrawer({
           createdAt: new Date().toISOString(),
         });
       }
+      return false;
     }
   };
 
@@ -1831,6 +1863,7 @@ export function MainChatDrawer({
         });
       }
     }
+    rt.clearActiveRunAnnotations(targetRid || undefined);
     rt.setAgentCursor(null);
     setActiveRun(targetRid, 'cancelled', targetTid);
     if (!activeCanvasId || !targetRid) return;
@@ -1847,12 +1880,16 @@ export function MainChatDrawer({
   handleClientActionRef.current = handleClientAction;
 
   const handleCardSendPrompt = useCallback(
-    (promptText: string, explicitNodeIds?: string[], opts?: SendPromptOptions) => {
+    async (
+      promptText: string,
+      explicitNodeIds?: string[],
+      opts?: SendPromptOptions,
+    ): Promise<boolean> => {
       if (!useCanvasStore.getState().canEditActiveCanvas) {
         showToast('当前画布为只读浏览模式', 'warning');
-        return;
+        return false;
       }
-      void sendPromptRef.current(promptText, explicitNodeIds, false, false, opts);
+      return await sendPromptRef.current(promptText, explicitNodeIds, false, false, opts);
     },
     [showToast],
   );

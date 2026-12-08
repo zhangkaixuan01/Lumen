@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import math
 import random
 import time
@@ -21,6 +23,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +34,11 @@ import app.providers.deepseek.llm as _ds_llm
 from app.agents.aliases import AliasRegistry, sanitize_reply_aliases
 from app.agents.canvas_agent import _emit_step, build_unified_canvas_agent
 from app.agents.canvas_ops import summarize_changeset
+from app.agents.character_cards import (
+    match_character_cards_in_prompt,
+    merge_character_cards,
+    merge_production_bible,
+)
 from app.agents.context import (
     _atomic_update_thread_summary,
     _format_folded_assistant_message,
@@ -47,6 +55,7 @@ from app.agents.context import (
     schedule_background_precompact,
 )
 from app.agents.deps import AgentDeps, RunCostTracker
+from app.agents.ops.serializers import append_user_turn_text
 from app.agents.perception import (
     DEFAULT_GENERIC_TITLES,
     _detect_mime_type,
@@ -63,9 +72,11 @@ from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message
 from app.models.user import User
+from app.orchestration.approvals import select_approval_scoped_tasks
 from app.orchestration.lease import (
     MAX_WALL_CLOCK_SECONDS,
     TERMINAL_RUN_STATUSES,
+    _build_canvas_event,
     _build_folded_action_log,
     _fresh_db_scope,
     _persist_run_state,
@@ -225,6 +236,141 @@ def _call_resolve_effort(
     return resolver_fn(thinking_effort, **kwargs)
 
 
+def _call_prune_observations(
+    messages: list[ModelMessage],
+    *,
+    max_obs_tokens: int = 40_000,
+    deps: AgentDeps | None = None,
+) -> list[ModelMessage]:
+    sig = inspect.signature(prune_large_run_observations)
+    kwargs: dict[str, Any] = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if deps is not None:
+        if accepts_var_kw or "explicit_character_ids" in sig.parameters:
+            kwargs["explicit_character_ids"] = getattr(deps, "explicit_character_ids", None)
+        if accepts_var_kw or "character_cards" in sig.parameters:
+            kwargs["character_cards"] = getattr(deps, "character_cards", None)
+    return prune_large_run_observations(messages, max_obs_tokens=max_obs_tokens, **kwargs)
+
+
+def _compute_guidance_fingerprint(
+    *,
+    custom_instructions: str,
+    user_memories: list[dict[str, Any]],
+    folder_memories: list[dict[str, Any]],
+    canvas_memories: list[dict[str, Any]],
+    learn_from_generations: bool,
+    production_bible: Any,
+) -> str:
+    payload = json.dumps(
+        {
+            "ci": custom_instructions or "",
+            "um": user_memories or [],
+            "fm": folder_memories or [],
+            "cm": canvas_memories or [],
+            "lfg": bool(learn_from_generations),
+            "pb": production_bible,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _build_generation_critique_question(
+    *,
+    goal: str,
+    done_nodes: list[CanvasNode],
+    aliases: AliasRegistry,
+    character_cards: list[dict[str, Any]],
+    explicit_character_ids: list[str],
+) -> str:
+    """Build a goal-aligned visual/video critique prompt for `generation_done` perception."""
+    node_summaries: list[str] = []
+    has_video = False
+    for dn in done_nodes[:6]:
+        if dn.node_type == "video":
+            has_video = True
+        al = aliases.alias_of(dn.id)
+        p_txt = str((dn.config or {}).get("prompt") or (dn.output or {}).get("prompt") or "").strip()
+        p_clip = p_txt.replace("\n", " ")[:140]
+        node_summaries.append(
+            f"- {al}「{dn.title}」({dn.node_type})" + (f" 目标提示词：{p_clip}" if p_clip else "")
+        )
+    char_names: list[str] = []
+    cid_set = set(explicit_character_ids)
+    if cid_set and character_cards:
+        for cc in character_cards:
+            if isinstance(cc, dict) and str(cc.get("id") or "").strip() in cid_set:
+                cname = str(cc.get("name") or "").strip().lstrip("@").strip()
+                if cname and cname not in char_names:
+                    char_names.append(cname)
+    char_list_str = "、".join("@" + n for n in char_names[:6])
+    char_clause = (
+        f"2. `@角色` 一致性核查（重点核对 {char_list_str} 的五官、发型、服饰与关键特征是否一致无走样）；\n"
+        if char_names
+        else "2. 角色与风格一致性核查（如含人物或固定设定，核对前后特征是否稳定一致）；\n"
+    )
+    video_clause = (
+        "4. 视频时间线与音画核查（检查动态流畅度、起止帧衔接、有无卡顿/闪烁/黑帧，"
+        "以及人声/配乐/音效是否存在且与画面匹配）。"
+        if has_video
+        else ""
+    )
+    return (
+        f"请围绕用户目标「{(goal or '')[:220]}」对以下刚生成的媒体进行审片质检：\n"
+        + "\n".join(node_summaries)
+        + "\n审片核查要点：\n"
+        + "1. 目标与提示词贴合度（主体、构图、景别、动作与画风是否准确还原预期）；\n"
+        + char_clause
+        + "3. 瑕疵与文字核查（是否存在畸形肢体、多指、人脸崩坏、乱码/错别字、水印或穿帮）；"
+        + (f"\n{video_clause}" if video_clause else "")
+    )
+
+
+def _find_current_run_suffix_start(
+    msgs: list[ModelMessage], saved_prefix_len: int | None
+) -> int:
+    """Locate the earliest safe `ModelRequest` index where this Run's own messages start."""
+    n = len(msgs)
+    if n == 0:
+        return 0
+
+    def _is_safe_user_request(idx: int) -> bool:
+        if idx < 0 or idx >= n:
+            return False
+        m = msgs[idx]
+        return (
+            isinstance(m, ModelRequest)
+            and any(isinstance(p, UserPromptPart) for p in m.parts)
+            and not any(isinstance(p, ToolReturnPart) for p in m.parts)
+        )
+
+    if (
+        saved_prefix_len is not None
+        and 0 < saved_prefix_len < n
+        and _is_safe_user_request(saved_prefix_len)
+    ):
+        return saved_prefix_len
+
+    for i, m in enumerate(msgs):
+        if not _is_safe_user_request(i):
+            continue
+        joined = " ".join(
+            str(p.content)
+            for p in m.parts
+            if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+        )
+        if "【画布 L1 焦点节点详情" in joined or "【用户当前消息】" in joined:
+            return i
+
+    for i in range(n - 1, -1, -1):
+        if _is_safe_user_request(i):
+            return i
+    return 0
+
+
 async def _call_perceive_media_nodes(
     *,
     db: AsyncSession,
@@ -237,6 +383,8 @@ async def _call_perceive_media_nodes(
     spatial_annotations: list[dict[str, Any]] | None = None,
     character_cards: list[dict[str, Any]] | None = None,
     explicit_character_ids: list[str] | None = None,
+    question: str | None = None,
+    deps: Any = None,
 ) -> Any:
     sig = inspect.signature(perceive_media_nodes_for_agent)
     kwargs: dict[str, Any] = {
@@ -252,6 +400,8 @@ async def _call_perceive_media_nodes(
         "spatial_annotations": spatial_annotations,
         "character_cards": character_cards,
         "explicit_character_ids": explicit_character_ids,
+        "question": question,
+        "deps": deps,
     }
     accepts_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -925,34 +1075,44 @@ async def _conclude_run(
                     combined_goal = "\n".join(
                         str(x.get("content") or "") for x in leftover if x.get("content")
                     ).strip()
-                    if combined_goal:
-                        cfg = dict(st.get("run_config") or {})
-                        steer_uid = leftover[-1].get("user_id") or cfg.get("requester_user_id")
-                        steer_mids = [str(x["message_id"]) for x in leftover if x.get("message_id")]
-                        leftover_sel: list[str] = []
-                        leftover_atts: list[dict[str, Any]] = []
-                        leftover_chars: list[str] = []
-                        leftover_anns: list[dict[str, Any]] = []
-                        leftover_vp: dict[str, float] | None = None
-                        leftover_pt: Any = None
-                        for x in leftover:
-                            for sid in list(x.get("selected_node_ids") or []):
-                                if sid and str(sid) not in leftover_sel:
-                                    leftover_sel.append(str(sid))
-                            for cid_item in list(x.get("character_ids") or []):
-                                if cid_item and str(cid_item) not in leftover_chars:
-                                    leftover_chars.append(str(cid_item))
-                            for att_item in list(x.get("attachments") or []):
-                                if isinstance(att_item, dict):
-                                    leftover_atts.append(att_item)
-                            for ann_item in list(x.get("annotations") or []):
-                                if isinstance(ann_item, dict):
-                                    leftover_anns.append(ann_item)
-                            cand_vp = _sanitize_viewport_rect(x.get("viewport_rect"))
-                            if cand_vp is not None:
-                                leftover_vp = cand_vp
-                            if x.get("point_anchor") is not None:
-                                leftover_pt = x.get("point_anchor")
+                    cfg = dict(st.get("run_config") or {})
+                    steer_uid = leftover[-1].get("user_id") or cfg.get("requester_user_id")
+                    steer_mids = [str(x["message_id"]) for x in leftover if x.get("message_id")]
+                    leftover_sel: list[str] = []
+                    leftover_atts: list[dict[str, Any]] = []
+                    leftover_chars: list[str] = []
+                    leftover_anns: list[dict[str, Any]] = []
+                    leftover_vp: dict[str, float] | None = None
+                    leftover_pt: Any = None
+                    for x in leftover:
+                        for sid in list(x.get("selected_node_ids") or []):
+                            if sid and str(sid) not in leftover_sel:
+                                leftover_sel.append(str(sid))
+                        for cid_item in list(x.get("character_ids") or []):
+                            if cid_item and str(cid_item) not in leftover_chars:
+                                leftover_chars.append(str(cid_item))
+                        for att_item in list(x.get("attachments") or []):
+                            if isinstance(att_item, dict):
+                                leftover_atts.append(att_item)
+                        for ann_item in list(x.get("annotations") or []):
+                            if isinstance(ann_item, dict):
+                                leftover_anns.append(ann_item)
+                        cand_vp = _sanitize_viewport_rect(x.get("viewport_rect"))
+                        if cand_vp is not None:
+                            leftover_vp = cand_vp
+                        if x.get("point_anchor") is not None:
+                            leftover_pt = x.get("point_anchor")
+
+                    if combined_goal or leftover_atts or leftover_anns:
+                        follow_goal = combined_goal or (
+                            "请处理附带的圈选标注与上传素材"
+                            if (leftover_anns and leftover_atts)
+                            else (
+                                "请处理附带的画布空间标注"
+                                if leftover_anns
+                                else "请查看并处理附带的上传素材"
+                            )
+                        )
                         next_cfg = {
                             **cfg,
                             "requester_user_id": steer_uid,
@@ -974,12 +1134,59 @@ async def _conclude_run(
                         follow_run = AgentRun(
                             canvas_id=run.canvas_id,
                             thread_id=run.thread_id,
-                            goal=combined_goal,
+                            goal=follow_goal,
                             status="planning",
                             state={"run_config": next_cfg},
                         )
                         sdb.add(follow_run)
                         await sdb.commit()
+                        await _safe_publish(
+                            run.canvas_id,
+                            _build_canvas_event(
+                                type="run.steer.consumed",
+                                canvas_id=run.canvas_id,
+                                run_id=run.id,
+                                thread_id=run.thread_id,
+                                data={
+                                    "run_id": run.id,
+                                    "thread_id": run.thread_id,
+                                    "message_ids": steer_mids,
+                                },
+                            ),
+                        )
+                        await _safe_publish(
+                            run.canvas_id,
+                            _build_canvas_event(
+                                type="run.started",
+                                canvas_id=run.canvas_id,
+                                run_id=follow_run.id,
+                                thread_id=run.thread_id,
+                                data={
+                                    "run_id": follow_run.id,
+                                    "thread_id": run.thread_id,
+                                    "status": "planning",
+                                    "requester_user_id": steer_uid,
+                                    "goal": follow_goal,
+                                    "from_run_id": run.id,
+                                },
+                            ),
+                        )
+                        await _safe_publish(
+                            run.canvas_id,
+                            CanvasEvent(
+                                type="agent.step",
+                                canvas_id=run.canvas_id,
+                                run_id=follow_run.id,
+                                thread_id=run.thread_id,
+                                data={
+                                    "step": 0,
+                                    "tool": "steer",
+                                    "summary": "正在接续处理你刚补充的指令...",
+                                    "node_ids": leftover_sel,
+                                    "status": "running",
+                                },
+                            ),
+                        )
                         try:
                             pool = await get_arq_pool()
                             await pool.enqueue_job(
@@ -1261,14 +1468,7 @@ async def run_canvas_agent_session(
             )
             if p and p.strip()
         ]
-        latest_user_text = "\n".join(
-            dict.fromkeys(
-                ln.strip()
-                for part in init_user_text_parts
-                for ln in part.splitlines()
-                if ln.strip()
-            )
-        )[-4000:]
+        latest_user_text = append_user_turn_text("", *init_user_text_parts)
 
         init_annotations_raw = (
             run_cfg.get("annotations")
@@ -1316,8 +1516,9 @@ async def run_canvas_agent_session(
             unapproved_spent_cny=float(state.get("unapproved_spent_cny") or 0.0),
             active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
             waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
-            node_retry_counts=dict(state.get("node_retry_counts") or []),
+            node_retry_counts=dict(state.get("node_retry_counts") or {}),
             node_aesthetic_reroll_counts=dict(state.get("node_aesthetic_reroll_counts") or {}),
+            pending_spec_confirmation=bool(state.get("pending_spec_confirmation", False)),
             recent_op_signatures=list(state.get("recent_op_signatures") or [])[-24:],
             step_counter=int(state.get("step_counter") or 0),
             repeat_tool_key=str(state.get("repeat_tool_key") or ""),
@@ -1369,10 +1570,8 @@ async def run_canvas_agent_session(
                 if str(qs.get("content") or "").strip()
             ]
             if steer_txts:
-                deps.latest_user_text = "\n".join(
-                    dict.fromkeys(
-                        [*([deps.latest_user_text] if deps.latest_user_text else []), *steer_txts]
-                    )
+                deps.latest_user_text = append_user_turn_text(
+                    deps.latest_user_text, *steer_txts
                 )
             for qs_item in queued_steers_now:
                 for ann_item in list(qs_item.get("annotations") or [])[:10]:
@@ -1429,12 +1628,39 @@ async def run_canvas_agent_session(
                     if s_nid not in bb_selected_ids:
                         bb_selected_ids.append(s_nid)
 
-        from app.agents.character_cards import merge_character_cards
-
         merged_char_cards = merge_character_cards(
             list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
             list(canvas_settings.get("character_cards") or []),
         )
+        deps.character_cards = merged_char_cards
+
+        merged_production_bible = merge_production_bible(
+            (folder.settings or {}).get("production_bible") if folder is not None else None,
+            canvas_settings.get("production_bible"),
+        )
+        cur_guidance_hash = _compute_guidance_fingerprint(
+            custom_instructions=custom_instructions,
+            user_memories=user_memories,
+            folder_memories=folder_memories,
+            canvas_memories=canvas_memories,
+            learn_from_generations=learn_from_generations,
+            production_bible=merged_production_bible,
+        )
+        prev_guidance_hash = str(state.get("bb_guidance_hash") or "")
+        omit_unchanged_guidance = bool(
+            saved_messages_json
+            and prev_guidance_hash
+            and prev_guidance_hash == cur_guidance_hash
+        )
+        history_prefix_len: int | None = (
+            int(state["history_prefix_len"])
+            if state.get("history_prefix_len") is not None
+            else None
+        )
+        run_extra_state: dict[str, Any] = {
+            "bb_guidance_hash": cur_guidance_hash,
+            "history_prefix_len": history_prefix_len,
+        }
 
         bb_sig = inspect.signature(build_canvas_blackboard_and_diff)
         bb_kwargs: dict[str, Any] = {
@@ -1447,24 +1673,30 @@ async def run_canvas_agent_session(
             "touched_node_ids": [str(c.get("node_id")) for c in deps.changeset if c.get("node_id")],
             "viewport_rect": viewport_rect,
             "active_node_ids": active_node_ids,
-            "custom_instructions": custom_instructions,
-            "memories": canvas_memories,
-            "user_memories": user_memories,
-            "folder_memories": folder_memories,
+            "custom_instructions": "" if omit_unchanged_guidance else custom_instructions,
+            "memories": [] if omit_unchanged_guidance else canvas_memories,
+            "user_memories": [] if omit_unchanged_guidance else user_memories,
+            "folder_memories": [] if omit_unchanged_guidance else folder_memories,
             "folder_name": folder_name,
             "character_cards": merged_char_cards,
-            "learn_from_generations": learn_from_generations,
+            "learn_from_generations": True if omit_unchanged_guidance else learn_from_generations,
             "cost_summary_line": cost_line,
             "saved_refs": dict(state.get("alias_refs") or {}),
         }
         if "explicit_character_ids" in bb_sig.parameters:
             bb_kwargs["explicit_character_ids"] = deps.explicit_character_ids
         if "production_bible" in bb_sig.parameters:
-            bb_kwargs["production_bible"] = canvas_settings.get("production_bible")
+            bb_kwargs["production_bible"] = (
+                {} if omit_unchanged_guidance else merged_production_bible
+            )
         blackboard_str, existing_nodes, aliases = await build_canvas_blackboard_and_diff(
             **bb_kwargs
         )
         deps.aliases = aliases
+
+        turn_start_step_len = len(deps.steps)
+        perceived_node_ids_in_turn: set[str] = set()
+        bg_terminal_at_start: set[str] = set()
 
         clean_effort_pref = (thinking_effort or "auto").strip().lower()
         is_explicit_none_effort = clean_effort_pref in ("none", "off")
@@ -1591,7 +1823,7 @@ async def run_canvas_agent_session(
                         err_bit = f": {tr.error_message}" if tr.error_message else ""
                         rep_lines.append(f"- [{tr.status}] {al}「{tr.title}」{err_bit}")
                 all_gen_succeeded = bool(t_rows) and all(tr.status == "completed" for tr in t_rows)
-                turn_has_spatial_annotations = bool(steer_anns_now)
+                turn_has_spatial_annotations = bool(deps.spatial_annotations or steer_anns_now)
                 deps.active_generation_task_ids = []
                 steer_note_lines, _, steer_trans_gd = _format_queued_steers_notes(
                     queued_steers_now,
@@ -1599,10 +1831,37 @@ async def run_canvas_agent_session(
                     canvas_id=eff_canvas_id,
                     deps=deps,
                 )
+                # Automatically include `@Character` IDs mentioned in completed nodes' prompts!
+                effective_gd_char_ids = list(deps.explicit_character_ids)
+                if done_nodes and merged_char_cards:
+                    combined_done_prompts = "\n".join(
+                        f"{dn.title or ''}\n"
+                        f"{str((dn.config or {}).get('prompt') or (dn.output or {}).get('prompt') or '')}"
+                        for dn in done_nodes
+                    )
+                    for mc in match_character_cards_in_prompt(
+                        combined_done_prompts, merged_char_cards
+                    ):
+                        mc_id = str(mc.get("id") or "").strip()
+                        if mc_id and mc_id not in effective_gd_char_ids:
+                            effective_gd_char_ids.append(mc_id)
+                        if mc_id and mc_id not in deps.explicit_character_ids:
+                            deps.explicit_character_ids.append(mc_id)
                 perceive_gd = [
                     *done_nodes,
                     *[tn for tn in steer_trans_gd if all(d.id != tn.id for d in done_nodes)],
                 ]
+                critique_question = (
+                    _build_generation_critique_question(
+                        goal=active_turn_goal or run.goal,
+                        done_nodes=done_nodes,
+                        aliases=deps.aliases,
+                        character_cards=merged_char_cards,
+                        explicit_character_ids=effective_gd_char_ids,
+                    )
+                    if done_nodes
+                    else None
+                )
                 perc_step_id: int | None = None
                 if done_nodes:
                     perc_step_id = await _emit_step(
@@ -1622,7 +1881,9 @@ async def run_canvas_agent_session(
                     aliases=deps.aliases,
                     spatial_annotations=deps.spatial_annotations,
                     character_cards=merged_char_cards,
-                    explicit_character_ids=deps.explicit_character_ids,
+                    explicit_character_ids=effective_gd_char_ids,
+                    question=critique_question,
+                    deps=deps,
                 )
                 if perc_step_id is not None:
                     await _emit_step(
@@ -1703,10 +1964,12 @@ async def run_canvas_agent_session(
                     prompt_text=repl_prompt,
                     deps=deps,
                 )
-                perceive_repl = [
-                    *ref_nodes,
-                    *[tn for tn in att_transient_nodes if all(r.id != tn.id for r in ref_nodes)],
-                ]
+                perceive_repl: list[CanvasNode] = []
+                seen_repl_ids: set[str] = set()
+                for cand_n in [*att_transient_nodes, *ref_nodes]:
+                    if cand_n.id not in seen_repl_ids:
+                        seen_repl_ids.add(cand_n.id)
+                        perceive_repl.append(cand_n)
                 pre_repl_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=repl_prompt,
@@ -1850,8 +2113,10 @@ async def run_canvas_agent_session(
                                 f"- [后台生成中 · {tr.status}] {al}「{tr.title}」(task_id={tr.id})"
                             )
                         elif tr.status == "completed":
+                            bg_terminal_at_start.add(tr.id)
                             bg_lines.append(f"- [已完成] {al}「{tr.title}」(task_id={tr.id})")
                         else:
+                            bg_terminal_at_start.add(tr.id)
                             err_s = f": {tr.error_message}" if tr.error_message else ""
                             bg_lines.append(
                                 f"- [{tr.status}] {al}「{tr.title}」(task_id={tr.id}){err_s}"
@@ -1915,9 +2180,13 @@ async def run_canvas_agent_session(
                         )
                     ):
                         steer_ref_nodes.extend(cand_refs)
-                for tn in steer_transient_nodes:
-                    if all(x.id != tn.id for x in steer_ref_nodes):
-                        steer_ref_nodes.append(tn)
+                ordered_steer_refs: list[CanvasNode] = []
+                seen_steer_ref_ids: set[str] = set()
+                for cand_sn in [*steer_transient_nodes, *steer_ref_nodes]:
+                    if cand_sn.id not in seen_steer_ref_ids:
+                        seen_steer_ref_ids.add(cand_sn.id)
+                        ordered_steer_refs.append(cand_sn)
+                steer_ref_nodes = ordered_steer_refs
                 pre_steer_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=active_turn_goal,
@@ -1954,7 +2223,11 @@ async def run_canvas_agent_session(
                         spatial_annotations=deps.spatial_annotations,
                         character_cards=merged_char_cards,
                         explicit_character_ids=deps.explicit_character_ids,
+                        deps=deps,
                     )
+                    for srn in steer_ref_nodes:
+                        if srn.id:
+                            perceived_node_ids_in_turn.add(srn.id)
                     if steer_perception.context_block:
                         wake_parts.append(steer_perception.context_block)
                     steer_perc_imgs = list(steer_perception.binary_images or [])
@@ -2050,6 +2323,8 @@ async def run_canvas_agent_session(
                 hard_compact_tokens=compact_spec["hard_tokens"],
                 keep_recent_tokens=compact_spec["keep_recent_tokens"],
             )
+            history_prefix_len = len(restored_history)
+            run_extra_state["history_prefix_len"] = history_prefix_len
             att_matched_ids, att_transient_nodes, att_block = _prepare_attachments_for_turn(
                 attachments,
                 existing_nodes=existing_nodes,
@@ -2077,10 +2352,12 @@ async def run_canvas_agent_session(
                 prompt_text=active_turn_goal,
                 deps=deps,
             )
-            perceive_init = list(ref_nodes)
-            for tn in [*att_transient_nodes, *steer_trans_init]:
-                if all(r.id != tn.id for r in perceive_init):
-                    perceive_init.append(tn)
+            perceive_init: list[CanvasNode] = []
+            seen_init_ids: set[str] = set()
+            for cand_n in [*att_transient_nodes, *steer_trans_init, *ref_nodes]:
+                if cand_n.id not in seen_init_ids:
+                    seen_init_ids.add(cand_n.id)
+                    perceive_init.append(cand_n)
             has_any_atts = bool(
                 cfg_turn_atts
                 or steer_trans_init
@@ -2212,6 +2489,9 @@ async def run_canvas_agent_session(
             initial_seq=int(state.get("throttler_seq") or 0),
             initial_text=init_text,
             initial_thinking=init_thinking,
+            initial_thinking_sec=(
+                0.0 if is_replaced_turn else float(state.get("throttler_thinking_sec") or 0.0)
+            ),
         )
         final_output_text = ""
         wall_clock_timed_out = False
@@ -2312,8 +2592,8 @@ async def run_canvas_agent_session(
                                 break
                             try:
                                 hist_ref = agent_run.ctx.state.message_history
-                                if len(hist_ref) > 6:
-                                    hist_ref[:] = prune_large_run_observations(hist_ref)
+                                if hist_ref:
+                                    hist_ref[:] = _call_prune_observations(hist_ref, deps=deps)
                             except Exception:
                                 pass
                             model_step_num += 1
@@ -2339,6 +2619,7 @@ async def run_canvas_agent_session(
                                         messages=all_msgs,
                                         lease_epoch=lease_epoch,
                                         throttler=throttler,
+                                        extra_state=run_extra_state,
                                     )
                                     if not still_owner:
                                         return {"status": "lease_superseded", "run_id": run_id}
@@ -2366,6 +2647,7 @@ async def run_canvas_agent_session(
                                         messages=all_msgs,
                                         lease_epoch=lease_epoch,
                                         throttler=throttler,
+                                        extra_state=run_extra_state,
                                     )
                                     if not still_owner:
                                         return {"status": "lease_superseded", "run_id": run_id}
@@ -2436,6 +2718,7 @@ async def run_canvas_agent_session(
                                     not str(tr.content or "").startswith(
                                         ("无法派发生成", "画布操作失败", "预算不足", "派发生成任务")
                                     )
+                                    and "尚未派发" not in str(tr.content or "")
                                     for tr in step_returns
                                 )
                                 wrapup_state["downgrade_next"] = all_ok
@@ -2448,6 +2731,7 @@ async def run_canvas_agent_session(
                                 messages=all_msgs,
                                 lease_epoch=lease_epoch,
                                 throttler=throttler,
+                                extra_state=run_extra_state,
                             )
                             if not still_owner:
                                 return {"status": "lease_superseded", "run_id": run_id}
@@ -2486,7 +2770,7 @@ async def run_canvas_agent_session(
                     and not wall_clock_timed_out
                 ):
                     empty_output_retried = True
-                    throttler.reset_for_retry()
+                    await throttler.reset_for_retry()
                     await asyncio.sleep(0.4 * random.uniform(0.85, 1.15))
                     continue
                 break
@@ -2534,7 +2818,7 @@ async def run_canvas_agent_session(
                 ):
                     overflow_retried += 1
                     base_llm_cny = deps.cost.llm_cny
-                    throttler.reset_for_retry()
+                    await throttler.reset_for_retry()
                     comp_res = await compact_thread_history(
                         db=db,
                         canvas=canvas,
@@ -2548,6 +2832,30 @@ async def run_canvas_agent_session(
                         user_cache_key=cache_user_tag,
                     )
                     compacted_count = int(comp_res.get("compacted_count") or compacted_count)
+                    canvas = (
+                        await db.scalar(
+                            select(Canvas)
+                            .where(Canvas.id == run.canvas_id)
+                            .execution_options(populate_existing=True)
+                        )
+                        or canvas
+                    )
+                    compacted_prefix, usage_meta = await build_thread_history_messages(
+                        db=db,
+                        canvas=canvas,
+                        thread_id=run.thread_id,
+                        exclude_message_ids=excl_msg_ids or None,
+                        exclude_run_id=run_id,
+                        models=models,
+                        model_spec=agent_model,
+                        user_cache_key=cache_user_tag,
+                        precompact_tokens=compact_spec["precompact_tokens"],
+                        hard_compact_tokens=compact_spec["hard_tokens"],
+                        keep_recent_tokens=compact_spec["keep_recent_tokens"],
+                    )
+                    compacted_count = int(
+                        usage_meta.get("compacted_count") or compacted_count
+                    )
                     progressed_in_turn = len(all_msgs) > attempt_start_hist_len
                     if progressed_in_turn:
                         intra_msgs = list(all_msgs)
@@ -2571,38 +2879,17 @@ async def run_canvas_agent_session(
                                     )
                                 )
                         if not saved_messages_json:
-                            canvas = (
-                                await db.scalar(
-                                    select(Canvas)
-                                    .where(Canvas.id == run.canvas_id)
-                                    .execution_options(populate_existing=True)
-                                )
-                                or canvas
-                            )
-                            compacted_prefix, usage_meta = await build_thread_history_messages(
-                                db=db,
-                                canvas=canvas,
-                                thread_id=run.thread_id,
-                                exclude_message_ids=excl_msg_ids or None,
-                                exclude_run_id=run_id,
-                                models=models,
-                                model_spec=agent_model,
-                                user_cache_key=cache_user_tag,
-                                precompact_tokens=compact_spec["precompact_tokens"],
-                                hard_compact_tokens=compact_spec["hard_tokens"],
-                                keep_recent_tokens=compact_spec["keep_recent_tokens"],
-                            )
-                            compacted_count = int(
-                                usage_meta.get("compacted_count") or compacted_count
-                            )
-                            combined_msgs = [
-                                *compacted_prefix,
-                                *intra_msgs[attempt_start_hist_len:],
-                            ]
+                            run_suffix = intra_msgs[attempt_start_hist_len:]
                         else:
-                            combined_msgs = intra_msgs
-                        restored_history = prune_large_run_observations(
-                            combined_msgs, max_obs_tokens=16_000
+                            split_idx = _find_current_run_suffix_start(
+                                intra_msgs, history_prefix_len
+                            )
+                            run_suffix = intra_msgs[split_idx:]
+                        combined_msgs = [*compacted_prefix, *run_suffix]
+                        history_prefix_len = len(compacted_prefix)
+                        run_extra_state["history_prefix_len"] = history_prefix_len
+                        restored_history = _call_prune_observations(
+                            combined_msgs, max_obs_tokens=16_000, deps=deps
                         )
                         all_msgs = list(restored_history)
                         saved_messages_json = True
@@ -2611,40 +2898,28 @@ async def run_canvas_agent_session(
                         )
                     else:
                         if saved_messages_json:
-                            restored_history = prune_large_run_observations(
-                                list(restored_history), max_obs_tokens=16_000
+                            split_idx = _find_current_run_suffix_start(
+                                restored_history, history_prefix_len
+                            )
+                            combined_msgs = [
+                                *compacted_prefix,
+                                *restored_history[split_idx:],
+                            ]
+                            history_prefix_len = len(compacted_prefix)
+                            run_extra_state["history_prefix_len"] = history_prefix_len
+                            restored_history = _call_prune_observations(
+                                combined_msgs, max_obs_tokens=16_000, deps=deps
                             )
                         else:
-                            canvas = (
-                                await db.scalar(
-                                    select(Canvas)
-                                    .where(Canvas.id == run.canvas_id)
-                                    .execution_options(populate_existing=True)
-                                )
-                                or canvas
-                            )
-                            restored_history, usage_meta = await build_thread_history_messages(
-                                db=db,
-                                canvas=canvas,
-                                thread_id=run.thread_id,
-                                exclude_message_ids=excl_msg_ids or None,
-                                exclude_run_id=run_id,
-                                models=models,
-                                model_spec=agent_model,
-                                user_cache_key=cache_user_tag,
-                                precompact_tokens=compact_spec["precompact_tokens"],
-                                hard_compact_tokens=compact_spec["hard_tokens"],
-                                keep_recent_tokens=compact_spec["keep_recent_tokens"],
-                            )
-                            compacted_count = int(
-                                usage_meta.get("compacted_count") or compacted_count
-                            )
+                            restored_history = compacted_prefix
+                            history_prefix_len = len(compacted_prefix)
+                            run_extra_state["history_prefix_len"] = history_prefix_len
                         all_msgs = list(restored_history)
                     continue
 
                 if _is_retryable_llm_error(exc) and attempt < 3:
                     base_llm_cny = deps.cost.llm_cny
-                    throttler.reset_for_retry()
+                    await throttler.reset_for_retry()
                     if len(all_msgs) > attempt_start_hist_len:
                         intra_retry = list(all_msgs)
                         if intra_retry and isinstance(intra_retry[-1], ModelResponse):
@@ -2701,6 +2976,10 @@ async def run_canvas_agent_session(
         ) or run
 
         if deps.suspend_reason == "cancelled":
+            # If `/stop` already transitioned this Run to `cancelled` and emitted `run.stopped`,
+            # exit cleanly without emitting a duplicate `run.stopped` event!
+            if run.status == "cancelled":
+                return {"status": "cancelled", "run_id": run_id}
             ctx_u, _, compacted_count = await _finalize_thread_context_meter(
                 db,
                 canvas_id=run.canvas_id,
@@ -2794,11 +3073,11 @@ async def run_canvas_agent_session(
             )
             return {"status": "completed", "run_id": run_id}
 
-        # When woken by `user_steer` from `waiting_generation`, if any tracked background tasks
-        # were NOT cancelled (even if they finished during the steer turn!), emit the interim reply,
-        # re-park in `waiting_generation`, and call `_try_wake_run_if_ready` to transition to `generation_done`!
+        # When woken by `user_steer` (or `approval_rejected` with live Batch 1 tasks), only re-park
+        # in `waiting_generation` if tasks are still in-flight or newly completed/failed without being
+        # perceived during this turn (preventing duplicate `generation_done` double-reviews!).
         if (
-            resume_reason == "user_steer"
+            resume_reason in ("user_steer", "approval_rejected")
             and deps.suspend_reason is None
             and deps.active_generation_task_ids
         ):
@@ -2811,13 +3090,29 @@ async def run_canvas_agent_session(
                     )
                 ).all()
             )
-            if any(r.status != "cancelled" for r in bg_rows):
+            has_in_flight = any(r.status in ("pending", "ready", "running") for r in bg_rows)
+            inspected_in_turn = set(perceived_node_ids_in_turn)
+            for st_item in deps.steps[turn_start_step_len:]:
+                if st_item.get("tool") in ("inspect", "perceive"):
+                    for nid_s in list(st_item.get("node_ids") or []):
+                        if nid_s:
+                            inspected_in_turn.add(str(nid_s))
+            has_unperceived_completed = any(
+                r.status == "completed"
+                and (not r.target_node_id or r.target_node_id not in inspected_in_turn)
+                for r in bg_rows
+            )
+            has_newly_failed = any(
+                r.status == "failed" and r.id not in bg_terminal_at_start for r in bg_rows
+            )
+            should_repark = has_in_flight or has_unperceived_completed or has_newly_failed
+            if should_repark:
                 deps.suspend_reason = "waiting_generation"
             else:
                 deps.active_generation_task_ids = []
 
         if deps.suspend_reason == "waiting_generation":
-            if resume_reason == "user_steer" and run.thread_id:
+            if resume_reason in ("user_steer", "approval_rejected") and run.thread_id:
                 raw_interim = (final_output_text or throttler.accumulated_text or "").strip()
                 clean_interim, interim_links = _sanitize_reply_with_entity_links(
                     raw_interim, deps.aliases
@@ -2831,6 +3126,7 @@ async def run_canvas_agent_session(
                             "run_id": run.id,
                             "interim_steer_reply": True,
                             "model": deps.agent_model,
+                            "steps": list(deps.steps),
                             "suggestions": list(deps.suggestions),
                             "client_actions": list(deps.client_actions),
                             "entity_links": interim_links,
@@ -2875,13 +3171,14 @@ async def run_canvas_agent_session(
                 hb_task = None
             await _ar.release_run_lease(run_id, lease_owner)
 
-            still_owner, _ = await _persist_run_state(
+            still_owner, merged_wg_state = await _persist_run_state(
                 run_id,
                 deps,
                 messages=all_msgs,
                 lease_epoch=lease_epoch,
                 new_status="waiting_generation",
                 throttler=throttler,
+                extra_state=run_extra_state,
             )
             if not still_owner:
                 return {"status": "lease_superseded", "run_id": run_id}
@@ -2914,6 +3211,40 @@ async def run_canvas_agent_session(
                         },
                     ),
                 )
+            # Atomically wake right away if new user steers arrived while parking in `waiting_generation`!
+            if merged_wg_state.get("queued_steers"):
+                woke_steer = False
+                async with _fresh_db_scope(db) as sdb:
+                    wg_stmt = (
+                        select(AgentRun)
+                        .where(AgentRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    if is_pg:
+                        wg_stmt = wg_stmt.with_for_update()
+                    wg_run = await sdb.scalar(wg_stmt)
+                    if (
+                        wg_run is not None
+                        and wg_run.status == "waiting_generation"
+                        and (wg_run.state or {}).get("queued_steers")
+                    ):
+                        wg_st = dict(wg_run.state or {})
+                        wg_st["pending_wake_reason"] = "user_steer"
+                        wg_run.status = "running"
+                        wg_run.state = wg_st
+                        flag_modified(wg_run, "state")
+                        await sdb.commit()
+                        woke_steer = True
+                if woke_steer:
+                    run.status = "running"
+                    try:
+                        pool = await get_arq_pool()
+                        await pool.enqueue_job(
+                            "job_run_reception", run_id, req_uid, "user_steer"
+                        )
+                    except Exception:
+                        pass
+                    return {"status": "running", "run_id": run_id}
             await _try_wake_run_if_ready(run_id)
             return {"status": "waiting_generation", "run_id": run_id}
 
@@ -2929,17 +3260,171 @@ async def run_canvas_agent_session(
                 hb_task = None
             await _ar.release_run_lease(run_id, lease_owner)
 
-            still_owner, _ = await _persist_run_state(
+            still_owner, merged_wa_state = await _persist_run_state(
                 run_id,
                 deps,
                 messages=all_msgs,
                 lease_epoch=lease_epoch,
                 new_status="waiting_approval",
                 throttler=throttler,
+                extra_state=run_extra_state,
             )
             if not still_owner:
                 return {"status": "lease_superseded", "run_id": run_id}
             run.status = "waiting_approval"
+
+            # If new user steers arrived right before entering `waiting_approval`, cancel the unapproved
+            # batch cleanly and wake immediately instead of sleeping on unread steers!
+            if merged_wa_state.get("queued_steers"):
+                woke_wa_steer = False
+                wa_cancelled_tasks: list[TaskItem] = []
+                wa_reset_nodes: list[CanvasNode] = []
+                async with _fresh_db_scope(db) as sdb:
+                    wa_stmt = (
+                        select(AgentRun)
+                        .where(AgentRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    if is_pg:
+                        wa_stmt = wa_stmt.with_for_update()
+                    wa_run = await sdb.scalar(wa_stmt)
+                    if (
+                        wa_run is not None
+                        and wa_run.status == "waiting_approval"
+                        and (wa_run.state or {}).get("queued_steers")
+                    ):
+                        wa_pending = list(
+                            (
+                                await sdb.scalars(
+                                    select(TaskItem).where(
+                                        TaskItem.run_id == run_id,
+                                        TaskItem.status.in_(("pending", "ready")),
+                                    )
+                                )
+                            ).all()
+                        )
+                        for pt in select_approval_scoped_tasks(wa_pending):
+                            pt.status = "cancelled"
+                            wa_cancelled_tasks.append(pt)
+                            if pt.target_node_id:
+                                nd_r = await sdb.get(CanvasNode, pt.target_node_id)
+                                if nd_r is not None and nd_r.status in ("needs_review", "queued"):
+                                    out_r = dict(nd_r.output or {})
+                                    nd_r.status = (
+                                        "done"
+                                        if bool(
+                                            out_r.get("url")
+                                            or str(out_r.get("text") or "").strip()
+                                        )
+                                        else "idle"
+                                    )
+                                    wa_reset_nodes.append(nd_r)
+                        await sdb.flush()
+                        from app.orchestration.approvals import _rollback_rejected_auto_edges
+
+                        wa_st = dict(wa_run.state or {})
+                        wa_st["waiting_approval_task_ids"] = []
+                        wa_st["unapproved_spent_cny"] = 0.0
+                        wa_st["pending_wake_reason"] = "user_steer"
+                        c_tids = {pt.id for pt in wa_cancelled_tasks}
+                        c_nids = {
+                            str(pt.target_node_id)
+                            for pt in wa_cancelled_tasks
+                            if pt.target_node_id
+                        }
+                        if c_tids and wa_st.get("active_generation_task_ids"):
+                            wa_st["active_generation_task_ids"] = [
+                                tid
+                                for tid in list(wa_st.get("active_generation_task_ids") or [])
+                                if tid not in c_tids
+                            ]
+                        if c_tids and wa_st.get("changeset"):
+                            wa_st["changeset"] = [
+                                cs
+                                for cs in list(wa_st.get("changeset") or [])
+                                if not (
+                                    cs.get("kind") == "generate"
+                                    and (
+                                        cs.get("task_id") in c_tids
+                                        if cs.get("task_id")
+                                        else cs.get("node_id") in c_nids
+                                    )
+                                )
+                            ]
+                        wa_removed_auto_edge_ids: list[str] = []
+                        if c_tids or c_nids:
+                            wa_removed_auto_edge_ids = await _rollback_rejected_auto_edges(
+                                sdb,
+                                canvas_id=run.canvas_id,
+                                state=wa_st,
+                                cancelled_tasks=wa_cancelled_tasks,
+                                cancelled_task_ids=c_tids,
+                                cancelled_node_ids=c_nids,
+                            )
+                        gen_wa, res_wa = await _recompute_task_costs_ssot(sdb, run_id)
+                        cost_wa = RunCostTracker.from_dict(wa_st.get("cost"))
+                        cost_wa.generation_cny = gen_wa
+                        cost_wa.reserved_cny = res_wa
+                        wa_cost_payload = cost_wa.to_dict()
+                        wa_st["cost"] = wa_cost_payload
+                        wa_run.status = "running"
+                        wa_run.state = wa_st
+                        flag_modified(wa_run, "state")
+                        await sdb.commit()
+                        woke_wa_steer = True
+                if woke_wa_steer:
+                    run.status = "running"
+                    if wa_removed_auto_edge_ids:
+                        await _safe_publish(
+                            run.canvas_id,
+                            CanvasEvent(
+                                type="canvas.patch",
+                                canvas_id=run.canvas_id,
+                                run_id=run_id,
+                                thread_id=run.thread_id,
+                                data={"removed_edge_ids": wa_removed_auto_edge_ids},
+                            ),
+                        )
+                    for pt in wa_cancelled_tasks:
+                        await _safe_publish(
+                            run.canvas_id,
+                            CanvasEvent(
+                                type="task.item.updated",
+                                canvas_id=run.canvas_id,
+                                run_id=run_id,
+                                node_id=pt.target_node_id,
+                                data={"task_id": pt.id, "status": "cancelled", "progress": 0},
+                            ),
+                        )
+                    for nd_r in wa_reset_nodes:
+                        await _safe_publish(
+                            run.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=run.canvas_id,
+                                run_id=run_id,
+                                node_id=nd_r.id,
+                                data={"status": nd_r.status, "progress": 0},
+                            ),
+                        )
+                    await _safe_publish(
+                        run.canvas_id,
+                        CanvasEvent(
+                            type="run.cost",
+                            canvas_id=run.canvas_id,
+                            run_id=run_id,
+                            thread_id=run.thread_id,
+                            data=wa_cost_payload,
+                        ),
+                    )
+                    try:
+                        pool = await get_arq_pool()
+                        await pool.enqueue_job(
+                            "job_run_reception", run_id, req_uid, "user_steer"
+                        )
+                    except Exception:
+                        pass
+                    return {"status": "running", "run_id": run_id}
 
             a_rows = list(
                 (
@@ -2983,6 +3468,9 @@ async def run_canvas_agent_session(
                             "tasks": [
                                 {
                                     "id": t.id,
+                                    "run_id": t.run_id,
+                                    "thread_id": (t.result_payload or {}).get("thread_id")
+                                    or run.thread_id,
                                     "title": t.title,
                                     "target_node_id": t.target_node_id,
                                     "status": t.status,
@@ -2992,6 +3480,12 @@ async def run_canvas_agent_session(
                                     "modality": (t.result_payload or {}).get("modality")
                                     or (t.assigned_agent or "").removesuffix("_agent")
                                     or None,
+                                    "model_spec": (t.result_payload or {}).get("model_spec"),
+                                    "params": (
+                                        (t.result_payload or {}).get("params")
+                                        if isinstance((t.result_payload or {}).get("params"), dict)
+                                        else None
+                                    ),
                                     "depends_on": list(t.depends_on or []),
                                     "awaiting_approval": bool(
                                         (t.result_payload or {}).get("awaiting_approval")
@@ -3005,12 +3499,7 @@ async def run_canvas_agent_session(
             return {"status": "waiting_approval", "run_id": run_id}
 
         thinking_sec = (
-            None
-            if resolved_effort in ("none", "off")
-            else (
-                throttler.real_thinking_seconds
-                or max(1, int(round(time.perf_counter() - wall_t0)))
-            )
+            None if resolved_effort in ("none", "off") else throttler.real_thinking_seconds
         )
         reasoning_text = extract_deepseek_response_telemetry(all_msgs)
 

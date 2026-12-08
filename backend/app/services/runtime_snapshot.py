@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.character_cards import merge_production_bible
 from app.agents.context import (
     get_zone1_token_estimates,
     project_thread_context_tokens,
@@ -169,6 +170,7 @@ async def build_canvas_runtime_snapshot(
                                 healed_node_events.append((r.id, nd.id, nd.status))
                     await db.flush()
                     rst = dict(r.state or {})
+                    rst["lease_epoch"] = int(rst.get("lease_epoch") or 0) + 1
                     cost_obj = RunCostTracker.from_dict(rst.get("cost"))
                     gen_cny, res_cny = await _recompute_task_costs_ssot(db, r.id)
                     cost_obj.generation_cny = gen_cny
@@ -355,33 +357,51 @@ async def build_canvas_runtime_snapshot(
             for ti in tasks_out
             if ti.get("run_id") == ar.id and ti.get("status") in ("pending", "ready", "running")
         ]
-        p_titles = [ti["title"] for ti in pending_items]
-        p_ids = [ti["id"] for ti in pending_items]
+        if ar.status == "waiting_approval":
+            scoped_items = [ti for ti in pending_items if ti.get("awaiting_approval")] or pending_items
+        else:
+            scoped_items = pending_items
+        p_titles = [ti["title"] for ti in scoped_items]
+        p_ids = [ti["id"] for ti in scoped_items]
         ar_cfms = [
             {**c, "run_id": ar.id, "thread_id": ar.thread_id}
             for c in list(ar_state.get("pending_confirmations") or [])
             if c.get("status") == "pending"
         ]
-        active_runs_payload.append(
+        ar_steers = [
             {
-                "id": ar.id,
-                "thread_id": ar.thread_id,
-                "goal": ar.goal,
-                "summary": ar.summary,
-                "status": ar.status,
-                "steps": list(ar_state.get("steps") or []),
-                "pending_confirmations": ar_cfms,
-                "cost": ar_state.get("cost"),
-                "queued_steers": list(ar_state.get("queued_steers") or []),
-                "waiting_titles": p_titles,
-                "pending_titles": p_titles,
-                "pending_task_ids": p_ids,
-                "client_actions": list(ar_state.get("client_actions") or []),
-                "suggestions": list(ar_state.get("suggestions") or []),
-                "partial_thinking": str(ar_state.get("partial_thinking") or ""),
-                "partial_text": str(ar_state.get("partial_text") or ""),
+                **s,
+                "run_id": s.get("run_id") or ar.id,
+                "thread_id": s.get("thread_id") or ar.thread_id,
             }
-        )
+            for s in list(ar_state.get("queued_steers") or [])
+            if isinstance(s, dict)
+        ]
+        run_entry: dict[str, Any] = {
+            "id": ar.id,
+            "thread_id": ar.thread_id,
+            "goal": ar.goal,
+            "summary": ar.summary,
+            "status": ar.status,
+            "steps": list(ar_state.get("steps") or []),
+            "pending_confirmations": ar_cfms,
+            "cost": ar_state.get("cost"),
+            "queued_steers": ar_steers,
+            "waiting_titles": p_titles,
+            "pending_titles": p_titles,
+            "pending_task_ids": p_ids,
+            "client_actions": list(ar_state.get("client_actions") or []),
+            "suggestions": list(ar_state.get("suggestions") or []),
+            "partial_thinking": str(ar_state.get("partial_thinking") or ""),
+            "partial_text": str(ar_state.get("partial_text") or ""),
+        }
+        if ar.status == "waiting_approval":
+            run_entry["estimated_cny"] = round(
+                sum(float(ti.get("estimated_cny") or 0.0) for ti in scoped_items),
+                4,
+            )
+            run_entry["tasks"] = scoped_items
+        active_runs_payload.append(run_entry)
 
     # Collect unresolved (`status == "pending"`) confirmations across ALL recent runs
     all_pending_confirmations: list[dict[str, Any]] = []
@@ -473,7 +493,10 @@ async def build_canvas_runtime_snapshot(
             list((folder.settings or {}).get("character_cards") or []) if folder else []
         ),
         "canvas_character_cards": list((canvas.settings or {}).get("character_cards") or []),
-        "production_bible": (canvas.settings or {}).get("production_bible"),
+        "production_bible": merge_production_bible(
+            (folder.settings or {}).get("production_bible") if folder else None,
+            (canvas.settings or {}).get("production_bible"),
+        ),
         "comments": list((canvas.settings or {}).get("comments") or []),
         "threads": [ThreadRead.model_validate(t).model_dump(mode="json") for t in threads],
         "messages_by_thread": messages_by_thread,

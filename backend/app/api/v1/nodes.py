@@ -13,7 +13,7 @@ from app.agents.aliases import is_group_node
 from app.agents.character_cards import (
     match_character_cards_in_prompt,
     merge_character_cards,
-    sanitize_production_bible,
+    merge_production_bible,
 )
 from app.api.deps import get_accessible_node, get_editable_node
 from app.core.database import get_db
@@ -243,10 +243,9 @@ async def polish_node_prompt_endpoint(
         list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
         list((canvas.settings or {}).get("character_cards") or []) if canvas is not None else [],
     )
-    production_bible = (
-        sanitize_production_bible((canvas.settings or {}).get("production_bible"))
-        if canvas is not None
-        else None
+    production_bible = merge_production_bible(
+        (folder.settings or {}).get("production_bible") if folder is not None else None,
+        (canvas.settings or {}).get("production_bible") if canvas is not None else None,
     )
     memory_lines = _extract_enabled_memory_lines(
         user_memories=list((current_user.preferences or {}).get("memories") or []),

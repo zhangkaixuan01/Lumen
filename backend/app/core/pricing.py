@@ -140,23 +140,60 @@ def estimate_generation_cost_cny(
             mult = max(1, min(10, int(seq_opt["max_images"])))
         elif isinstance(seq_opt, int):
             mult = max(1, min(10, seq_opt))
+        if _coerce_bool(p.get("layer_decomposition")):
+            mult *= 4
         return round(unit * mult, 4), False
     if mod == "video":
         res_str = str(p.get("resolution") or "720p").strip().lower()
         is_flash_vid = "flash" in mspec
+        has_explicit_dur = p.get("duration") is not None and str(p.get("duration")).strip() != ""
+        raw_audio_dur = (
+            p.get("audio_drive_duration")
+            or p.get("audio_duration")
+            or p.get("estimated_duration")
+        )
+        is_audio_drive = bool(
+            _coerce_bool(p.get("audio_drive"))
+            or _coerce_bool(p.get("has_slot_audio_drive"))
+            or p.get("reference_audios")
+            or (raw_audio_dur is not None and str(raw_audio_dur).strip() != "")
+        )
+        if has_explicit_dur:
+            dur = _coerce_duration_sec(p.get("duration"), default=5)
+        elif raw_audio_dur is not None and str(raw_audio_dur).strip() != "":
+            dur = max(4, min(12, _coerce_duration_sec(raw_audio_dur, default=5)))
+        else:
+            dur = 5
         if _coerce_bool(p.get("is_draft")) or res_str == "480p":
             draft_base = GENERATION_ESTIMATE_CNY["video:draft"]
+            if dur > 5:
+                draft_base *= dur / 5.0
+            if is_audio_drive:
+                draft_base *= 1.15
             return round(draft_base * 0.6 if is_flash_vid else draft_base, 4), False
-        dur = _coerce_duration_sec(p.get("duration"), default=5)
-        base = GENERATION_ESTIMATE_CNY["video:10s"] if dur >= 8 else GENERATION_ESTIMATE_CNY["video:5s"]
+        if dur >= 8:
+            base = GENERATION_ESTIMATE_CNY["video:10s"]
+            if dur > 10:
+                base *= dur / 10.0
+        else:
+            base = GENERATION_ESTIMATE_CNY["video:5s"]
+            if dur > 5:
+                base *= dur / 5.0
         if res_str == "1080p":
             base *= 1.25
         if "generate_audio" in p and not _coerce_bool(p.get("generate_audio")):
             base *= 0.85
+        if is_audio_drive:
+            base *= 1.15
         if is_flash_vid:
             base *= 0.6
         return round(base, 4), False
     if mod == "audio":
+        raw_aud_dur = p.get("duration") or p.get("estimated_duration")
+        if raw_aud_dur is not None and str(raw_aud_dur).strip() != "":
+            aud_dur = _coerce_duration_sec(raw_aud_dur, default=0)
+            if aud_dur > 30:
+                return round(GENERATION_ESTIMATE_CNY["audio"] * (aud_dur / 30.0), 4), False
         return GENERATION_ESTIMATE_CNY["audio"], False
     return 0.0, True
 
@@ -164,9 +201,15 @@ def estimate_generation_cost_cny(
 def estimate_tokens_from_text(text: str) -> int:
     if not text:
         return 0
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    other = len(text) - cjk
-    return max(1, int(cjk * 0.72 + other * 0.30))
+    cjk = 0
+    cjk_punct = 0
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            cjk += 1
+        elif "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef":
+            cjk_punct += 1
+    other = len(text) - cjk - cjk_punct
+    return max(1, int(cjk * 0.72 + cjk_punct * 0.95 + other * 0.30))
 
 
 @dataclass(frozen=True)

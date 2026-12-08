@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckCircle2, SlidersHorizontal } from 'lucide-react';
+import { Check, CheckCircle2, Loader2, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { useCanvasStore } from '@/store/useCanvasStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
   CreativeSpecQuestion,
@@ -132,7 +131,10 @@ export interface CreativeSpecsCardProps {
   isRunBusy: boolean;
   readOnly?: boolean;
   nextMessageContent?: string | null;
-  onSendPrompt: (text: string, explicitNodeIds?: string[]) => void;
+  onSendPrompt: (
+    text: string,
+    explicitNodeIds?: string[],
+  ) => Promise<boolean | void> | boolean | void;
 }
 
 export function CreativeSpecsCard({
@@ -148,6 +150,7 @@ export function CreativeSpecsCard({
     buildInitialSelections(questions),
   );
   const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [submittedRows, setSubmittedRows] = useState<
     { header: string; value: string }[] | null
   >(null);
@@ -191,50 +194,84 @@ export function CreativeSpecsCard({
     });
   };
 
+  const recommendedSelections = useMemo(() => {
+    const recMap: Record<string, string[]> = {};
+    for (const q of questions) {
+      const rec = q.options.find((opt) => isRecommendedLabel(opt.label)) ?? q.options[0];
+      recMap[q.id] = rec ? [rec.label] : [];
+    }
+    return recMap;
+  }, [questions]);
+
   const hasAnySelection =
     questions.some((q) => (selectedByQ[q.id]?.length ?? 0) > 0) || Boolean(note.trim());
 
-  const handleConfirm = () => {
-    if (readOnly || isLocked || isRunBusy || !hasAnySelection) return;
+  const commitSelection = async (
+    targetSelectedByQ: Record<string, string[]>,
+    targetNote: string,
+  ) => {
+    if (readOnly || isLocked || isRunBusy || submitting) return;
     const rows: { header: string; value: string }[] = [];
     for (const q of questions) {
-      const chosen = selectedByQ[q.id] ?? [];
+      const chosen = targetSelectedByQ[q.id] ?? [];
       if (chosen.length > 0) {
         rows.push({ header: q.header, value: chosen.join('、') });
       }
     }
-    const cleanNote = note.trim();
+    const cleanNote = targetNote.trim();
     if (cleanNote) {
       rows.push({ header: '补充说明', value: cleanNote });
     }
     if (rows.length === 0) return;
 
-    const providerStatus = useRuntimeStore.getState().providerStatus;
-    if (!(providerStatus.loaded && !providerStatus.deepseekEnabled)) {
-      setSubmittedRows(rows);
-    }
-
-    const extractedBible = extractProductionBibleFromSpecs(questions, selectedByQ, cleanNote);
-    const canvasStore = useCanvasStore.getState();
-    if (
-      canvasStore.canEditActiveCanvas &&
-      canvasStore.activeCanvasId &&
-      Object.keys(extractedBible).length > 0
-    ) {
-      const prevBible = canvasStore.canvasSettings.production_bible ?? {};
-      void canvasStore.updateCanvasSettings({
-        production_bible: {
-          ...prevBible,
-          ...extractedBible,
-          updated_at: new Date().toISOString(),
-        },
-      });
-    }
-
     const formatted = `已确认创作规格：\n${rows
       .map((r) => `- ${r.header}：${r.value}`)
       .join('\n')}`;
-    onSendPrompt(formatted, action.nodeIds);
+
+    setSubmitting(true);
+    try {
+      const result = await onSendPrompt(formatted, action.nodeIds);
+      if (result === false) {
+        return;
+      }
+      setSubmittedRows(rows);
+
+      const extractedBible = extractProductionBibleFromSpecs(
+        questions,
+        targetSelectedByQ,
+        cleanNote,
+      );
+      const canvasStore = useCanvasStore.getState();
+      if (
+        canvasStore.canEditActiveCanvas &&
+        canvasStore.activeCanvasId &&
+        Object.keys(extractedBible).length > 0
+      ) {
+        const prevBible = canvasStore.canvasSettings.production_bible ?? {};
+        void canvasStore.updateCanvasSettings({
+          production_bible: {
+            ...prevBible,
+            ...extractedBible,
+            updated_at: new Date().toISOString(),
+          },
+        });
+      }
+    } catch {
+      // Send aborted/failed: keep card unlocked and do not mutate production_bible
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirm = () => {
+    if (!hasAnySelection) return;
+    void commitSelection(selectedByQ, note);
+  };
+
+  const handleQuickStartRecommended = () => {
+    if (readOnly || isLocked || isRunBusy || submitting) return;
+    setSelectedByQ(recommendedSelections);
+    void commitSelection(recommendedSelections, note);
   };
 
   if (isLocked && !isConfirmed) {
@@ -286,16 +323,32 @@ export function CreativeSpecsCard({
   return (
     <div className="rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
       {/* Header */}
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-2 text-[13px] font-semibold text-fg">
-          <span className="flex h-6 w-6 items-center justify-center rounded-[6px] bg-accent-soft text-accent">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex min-w-0 items-center gap-2 text-[13px] font-semibold text-fg">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-accent-soft text-accent">
             <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
           </span>
-          <span>{action.label || '确认创作规格'}</span>
+          <span className="truncate">{action.label || '确认创作规格'}</span>
+          <span className="shrink-0 text-[11px] font-normal text-fg-faint tabular-nums">
+            {questions.length} 项
+          </span>
         </div>
-        <span className="text-[11px] text-fg-faint tabular-nums">
-          共 {questions.length} 项规格
-        </span>
+
+        {!readOnly && (
+          <button
+            type="button"
+            disabled={isRunBusy || submitting}
+            onClick={handleQuickStartRecommended}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-accent/35 bg-accent-soft px-2.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent/18 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+          >
+            {submitting ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Sparkles className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+            )}
+            <span>按推荐规格直接开始</span>
+          </button>
+        )}
       </div>
 
       {/* Questions */}
@@ -379,12 +432,16 @@ export function CreativeSpecsCard({
         <div className="flex items-center justify-end">
           <button
             type="button"
-            disabled={readOnly || isRunBusy || !hasAnySelection}
+            disabled={readOnly || isRunBusy || submitting || !hasAnySelection}
             title={readOnly ? '只读模式下不可确认规格' : undefined}
             onClick={handleConfirm}
             className="lm-press inline-flex h-8 items-center gap-1.5 rounded-full bg-cta px-4 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
           >
-            <Check className="h-3.5 w-3.5" strokeWidth={2} />
+            {submitting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Check className="h-3.5 w-3.5" strokeWidth={2} />
+            )}
             <span>{readOnly ? '等待编辑者确认规格…' : '确认规格并继续'}</span>
           </button>
         </div>
