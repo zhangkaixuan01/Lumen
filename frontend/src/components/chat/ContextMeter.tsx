@@ -264,7 +264,7 @@ export function ContextMeter({
               e.stopPropagation();
             }}
             style={{ top: popoverPos.top, left: popoverPos.left, zIndex: LAYERS.SETTINGS }}
-            className="lumen-anim-popover-tr fixed max-h-[calc(100dvh-64px)] w-72 overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-3.5 text-[12px] text-fg shadow-lm-lg"
+            className="lumen-anim-popover-tr fixed max-h-[calc(100dvh-64px)] w-[300px] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg"
           >
             {/* Header */}
             <div className="flex items-baseline justify-between gap-2">

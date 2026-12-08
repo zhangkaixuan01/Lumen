@@ -95,6 +95,23 @@ class UserProfileUpdate(BaseModel):
     email: str | None = Field(default=None, max_length=255)
     phone: str | None = Field(default=None, max_length=32)
     bio: str | None = Field(default=None, max_length=200)
+    avatar_url: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("avatar_url")
+    @classmethod
+    def validate_optional_avatar_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return ""
+        if not (
+            cleaned.startswith("/static/")
+            or cleaned.startswith("http://")
+            or cleaned.startswith("https://")
+        ):
+            raise ValueError("头像地址格式无效")
+        return cleaned
 
     @field_validator("nickname")
     @classmethod

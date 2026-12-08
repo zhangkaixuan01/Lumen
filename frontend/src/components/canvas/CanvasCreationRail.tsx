@@ -227,7 +227,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         className="hidden"
       />
 
-      <div className="flex flex-col items-center gap-0.5 rounded-[10px] border border-line bg-elevated/92 p-1 shadow-lm-md backdrop-blur-md">
+      <div className="flex flex-col items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 p-1.5 shadow-lm-md backdrop-blur-xl">
         {/* Mode Controls */}
         <Tooltip label={locale === 'en' ? 'Select' : '选择工具'} shortcut="Esc" side="right">
           <IconButton

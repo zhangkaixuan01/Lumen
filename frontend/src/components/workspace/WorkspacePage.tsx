@@ -17,6 +17,7 @@ import {
   LayoutGrid,
   Link2,
   List,
+  Loader2,
   Lock,
   MoreHorizontal,
   MoreVertical,
@@ -61,6 +62,7 @@ import {
 import { formatRelativeTime, getCanvasCoverGradient, parseUtcMs } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import { preloadCanvasStudioChunks, scheduleIdleStudioPreload } from '@/lib/preloadStudio';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -111,6 +113,7 @@ export function WorkspacePage() {
   const setWorkspaceSpace = useCanvasStore((s) => s.setWorkspaceSpace);
   const setWorkspaceFolder = useCanvasStore((s) => s.setWorkspaceFolder);
   const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
+  const openingCanvasId = useCanvasStore((s) => s.openingCanvasId);
   const createAndOpenCanvas = useCanvasStore((s) => s.createAndOpenCanvas);
 
   const token = useAuthStore((s) => s.token);
@@ -127,6 +130,11 @@ export function WorkspacePage() {
   const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
 
   const { locale, t } = useI18n();
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    return scheduleIdleStudioPreload();
+  }, [isAuthenticated]);
 
   const activeTeam =
     teams.find((tm) => tm.id === activeTeamId) ??
@@ -164,9 +172,10 @@ export function WorkspacePage() {
   // Shared context menu portal state
   const [openMenu, setOpenMenu] = useState<OpenMenuState | null>(null);
 
-  // Multi-select mode
+  // Multi-select mode (supports both owned canvases & owned project folders)
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedCanvasIds, setSelectedCanvasIds] = useState<Set<string>>(new Set());
+  const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(new Set());
 
   // Modals & Cover upload
   const [renameModal, setRenameModal] = useState<RenameModalState | null>(null);
@@ -181,7 +190,12 @@ export function WorkspacePage() {
   const [deleteConfirm, setDeleteConfirm] = useState<
     | { kind: 'folder'; id: string; name: string; count: number }
     | { kind: 'canvas'; id: string; name: string }
-    | { kind: 'batch_canvases'; canvasIds: string[]; count: number }
+    | {
+        kind: 'batch_items';
+        canvasIds: string[];
+        folderIds: string[];
+        count: number;
+      }
     | { kind: 'move_space'; canvasIds: string[]; name?: string }
     | null
   >(null);
@@ -305,6 +319,7 @@ export function WorkspacePage() {
   useEffect(() => {
     setSelectionMode(false);
     setSelectedCanvasIds(new Set());
+    setSelectedFolderIds(new Set());
     setOpenMenu(null);
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
@@ -334,6 +349,7 @@ export function WorkspacePage() {
     () => {
       setSelectionMode(false);
       setSelectedCanvasIds(new Set());
+      setSelectedFolderIds(new Set());
       return true;
     },
     LAYERS.CANVAS_FLOATING,
@@ -563,7 +579,15 @@ export function WorkspacePage() {
   const handleEnterSelectWithCanvas = (canvasId: string) => {
     setOpenMenu(null);
     setSelectionMode(true);
+    setSelectedFolderIds(new Set());
     setSelectedCanvasIds(new Set([canvasId]));
+  };
+
+  const handleEnterSelectWithFolder = (folderId: string) => {
+    setOpenMenu(null);
+    setSelectionMode(true);
+    setSelectedCanvasIds(new Set());
+    setSelectedFolderIds(new Set([folderId]));
   };
 
   const toggleCanvasSelection = (canvasId: string) => {
@@ -573,6 +597,18 @@ export function WorkspacePage() {
         next.delete(canvasId);
       } else {
         next.add(canvasId);
+      }
+      return next;
+    });
+  };
+
+  const toggleFolderSelection = (folderId: string) => {
+    setSelectedFolderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) {
+        next.delete(folderId);
+      } else {
+        next.add(folderId);
       }
       return next;
     });
@@ -886,14 +922,33 @@ export function WorkspacePage() {
     }
   };
 
-  const handleBatchDelete = async (targetIds: string[]) => {
-    if (targetIds.length === 0) return;
+  const handleBatchDelete = async (targetCanvasIds: string[], targetFolderIds: string[] = []) => {
+    if (targetCanvasIds.length === 0 && targetFolderIds.length === 0) return;
     try {
-      await batchCanvasesApi({ canvas_ids: targetIds, action: 'delete' });
+      if (targetFolderIds.length > 0) {
+        await Promise.all(targetFolderIds.map((fid) => deleteFolderApi(fid)));
+        for (const fid of targetFolderIds) {
+          cleanupDeletedFolder(fid);
+        }
+      }
+      if (targetCanvasIds.length > 0) {
+        await batchCanvasesApi({ canvas_ids: targetCanvasIds, action: 'delete' });
+      }
       setSelectionMode(false);
       setSelectedCanvasIds(new Set());
+      setSelectedFolderIds(new Set());
       await loadWorkspaceData();
-      showToast(t.workspace.toastBatchDeleted(targetIds.length), 'info');
+      const totalDeleted = targetCanvasIds.length + targetFolderIds.length;
+      showToast(
+        targetFolderIds.length > 0
+          ? locale === 'en'
+            ? `Deleted ${totalDeleted} items`
+            : locale === 'zh-TW'
+              ? `已刪除 ${totalDeleted} 項`
+              : `已删除 ${totalDeleted} 项`
+          : t.workspace.toastBatchDeleted(targetCanvasIds.length),
+        'info',
+      );
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : t.workspace.toastBatchDeleteFailed,
@@ -1009,19 +1064,26 @@ export function WorkspacePage() {
             return parseUtcMs(b.updated_at) - parseUtcMs(a.updated_at);
           });
 
+  const ownedVisibleFolders = visibleFolders.filter((f) => isItemOwned(f));
   const ownedVisibleCanvases = visibleCanvases.filter((c) => isItemOwned(c));
+  const scopedSelectedFolderIds = ownedVisibleFolders
+    .filter((f) => selectedFolderIds.has(f.id))
+    .map((f) => f.id);
   const scopedSelectedIds = ownedVisibleCanvases
     .filter((c) => selectedCanvasIds.has(c.id))
     .map((c) => c.id);
+  const totalSelectedCount = scopedSelectedFolderIds.length + scopedSelectedIds.length;
+  const totalOwnedSelectableCount = ownedVisibleFolders.length + ownedVisibleCanvases.length;
   const canMoveToOtherSpace = workspaceSpace === 'team' || Boolean(effectiveTeamId);
   const allOwnedSelected =
-    ownedVisibleCanvases.length > 0 &&
+    totalOwnedSelectableCount > 0 &&
+    ownedVisibleFolders.every((f) => selectedFolderIds.has(f.id)) &&
     ownedVisibleCanvases.every((c) => selectedCanvasIds.has(c.id));
 
-  // Prune hidden/unowned selections when filter, search, or canvas list changes
+  // Prune hidden/unowned selections when filter, search, folder, or canvas list changes
   useEffect(() => {
     if (!selectionMode) return;
-    const allowedSet = new Set(
+    const allowedCanvasSet = new Set(
       (filterKind === 'folders'
         ? []
         : canvases.filter((c) => (!q || c.title.toLowerCase().includes(q)) && isItemOwned(c))
@@ -1030,7 +1092,7 @@ export function WorkspacePage() {
     setSelectedCanvasIds((prev) => {
       let changed = false;
       for (const id of prev) {
-        if (!allowedSet.has(id)) {
+        if (!allowedCanvasSet.has(id)) {
           changed = true;
           break;
         }
@@ -1038,26 +1100,58 @@ export function WorkspacePage() {
       if (!changed) return prev;
       const next = new Set<string>();
       for (const id of prev) {
-        if (allowedSet.has(id)) next.add(id);
+        if (allowedCanvasSet.has(id)) next.add(id);
       }
       return next;
     });
-  }, [selectionMode, filterKind, q, canvases, isItemOwned]);
+
+    const allowedFolderSet = new Set(
+      (workspaceFolder || filterKind === 'canvases'
+        ? []
+        : folders.filter((f) => (!q || f.name.toLowerCase().includes(q)) && isItemOwned(f))
+      ).map((f) => f.id),
+    );
+    setSelectedFolderIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (!allowedFolderSet.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (allowedFolderSet.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [selectionMode, workspaceFolder, filterKind, q, canvases, folders, isItemOwned]);
 
   const handleToggleSelectAll = () => {
-    setSelectedCanvasIds((prev) => {
-      const next = new Set(prev);
-      if (allOwnedSelected) {
-        for (const c of ownedVisibleCanvases) {
-          next.delete(c.id);
-        }
-      } else {
-        for (const c of ownedVisibleCanvases) {
-          next.add(c.id);
-        }
-      }
-      return next;
-    });
+    if (allOwnedSelected) {
+      setSelectedFolderIds((prev) => {
+        const next = new Set(prev);
+        for (const f of ownedVisibleFolders) next.delete(f.id);
+        return next;
+      });
+      setSelectedCanvasIds((prev) => {
+        const next = new Set(prev);
+        for (const c of ownedVisibleCanvases) next.delete(c.id);
+        return next;
+      });
+    } else {
+      setSelectedFolderIds((prev) => {
+        const next = new Set(prev);
+        for (const f of ownedVisibleFolders) next.add(f.id);
+        return next;
+      });
+      setSelectedCanvasIds((prev) => {
+        const next = new Set(prev);
+        for (const c of ownedVisibleCanvases) next.add(c.id);
+        return next;
+      });
+    }
   };
 
   const hasActiveSearchOrFilter = Boolean(q) || (!workspaceFolder && filterKind !== 'all');
@@ -1443,6 +1537,14 @@ export function WorkspacePage() {
                   <Pencil className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
                   <span>{t.workspace.rename}</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => handleEnterSelectWithFolder(folder.id)}
+                  className={menuItemCls}
+                >
+                  <CheckSquare className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                  <span>{t.workspace.select}</span>
+                </button>
                 <div className="my-1 h-px bg-line" />
                 <button
                   type="button"
@@ -1688,9 +1790,19 @@ export function WorkspacePage() {
           onScroll={() => {
             if (openMenu) setOpenMenu(null);
           }}
-          className="min-w-0 flex-1 overflow-y-auto bg-canvas px-5 pt-5 pb-20 md:px-7"
+          className="relative min-w-0 flex-1 overflow-y-auto bg-canvas px-5 pt-6 pb-20 md:px-8"
         >
-          <div className="mx-auto max-w-[1440px]">
+          {/* Whisper-soft top prismatic wash */}
+          <div
+            aria-hidden="true"
+            style={{
+              background:
+                'radial-gradient(620px 220px at 26% 0%, rgba(110, 175, 254, 0.12), transparent 75%), radial-gradient(560px 200px at 74% 0%, rgba(148, 150, 253, 0.11), transparent 75%)',
+            }}
+            className="pointer-events-none absolute inset-x-0 top-0 h-60"
+          />
+
+          <div className="relative z-10 mx-auto max-w-[1440px]">
             {/* Error Banner */}
             {composerBanner?.kind === 'error' && (
               <div className="mb-4 flex items-center justify-between gap-3 rounded-[10px] border border-danger/25 bg-danger/12 px-3.5 py-2 text-[12px] font-medium text-danger">
@@ -1794,8 +1906,8 @@ export function WorkspacePage() {
               {/* Right Controls: Search + Filter + Sort + Grid/List + New Project + New Canvas */}
               <div className="flex flex-wrap items-center gap-2">
                 {/* Search Input */}
-                <div className="relative flex w-44 items-center sm:w-52">
-                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-fg-faint" />
+                <div className="relative flex w-44 items-center sm:w-56">
+                  <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-fg-faint" />
                   <Input
                     ref={searchInputRef}
                     type="text"
@@ -1810,7 +1922,7 @@ export function WorkspacePage() {
                       }
                     }}
                     placeholder={t.workspace.searchPlaceholder}
-                    className="pr-7 pl-8"
+                    className="!rounded-full !bg-panel pr-7 pl-8.5 shadow-2xs"
                   />
                   {searchQuery && (
                     <button
@@ -1965,6 +2077,33 @@ export function WorkspacePage() {
                   </button>
                 </div>
 
+                {/* Batch Select Toggle Button (placed directly left of New Project) */}
+                <Button
+                  variant="secondary"
+                  size="md"
+                  disabled={!selectionMode && totalOwnedSelectableCount === 0}
+                  icon={<CheckSquare className="h-3.5 w-3.5" />}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setFilterMenuOpen(false);
+                    setSortMenuOpen(false);
+                    if (selectionMode) {
+                      setSelectionMode(false);
+                      setSelectedCanvasIds(new Set());
+                      setSelectedFolderIds(new Set());
+                    } else {
+                      setSelectionMode(true);
+                    }
+                  }}
+                  className={
+                    selectionMode
+                      ? '!border-accent/45 !bg-accent-soft !text-accent'
+                      : ''
+                  }
+                >
+                  {selectionMode ? t.workspace.exitSelect : t.workspace.select}
+                </Button>
+
                 {/* Secondary New Project Button (Root only) */}
                 {!workspaceFolder && (
                   <Button
@@ -2016,12 +2155,12 @@ export function WorkspacePage() {
 
             {/* Top Slide-In Batch Selection Bar */}
             {selectionMode && (
-              <div className="lumen-anim-popover mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-accent/30 bg-elevated px-3.5 py-2 shadow-lm-sm">
+              <div className="lumen-anim-popover mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-accent/30 bg-elevated px-3.5 py-2 shadow-lm-sm">
                 <div className="flex items-center gap-2.5">
-                  <Badge tone="accent" className="px-2 py-1 text-[12px]">
-                    {t.workspace.selectedCount(scopedSelectedIds.length)}
+                  <Badge tone="accent" className="px-2.5 py-1 text-[12px]">
+                    {t.workspace.selectedCount(totalSelectedCount)}
                   </Badge>
-                  {ownedVisibleCanvases.length > 0 && (
+                  {totalOwnedSelectableCount > 0 && (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -2037,7 +2176,7 @@ export function WorkspacePage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={scopedSelectedIds.length === 0}
+                    disabled={scopedSelectedIds.length === 0 || scopedSelectedFolderIds.length > 0}
                     icon={<FolderInput className="h-3.5 w-3.5" />}
                     onClick={() => void handleOpenMoveToFolderModal(scopedSelectedIds)}
                   >
@@ -2047,7 +2186,11 @@ export function WorkspacePage() {
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={scopedSelectedIds.length === 0 || !canMoveToOtherSpace}
+                      disabled={
+                        scopedSelectedIds.length === 0 ||
+                        scopedSelectedFolderIds.length > 0 ||
+                        !canMoveToOtherSpace
+                      }
                       icon={<Users className="h-3.5 w-3.5" />}
                       onClick={() =>
                         setDeleteConfirm({
@@ -2062,13 +2205,14 @@ export function WorkspacePage() {
                   <Button
                     variant="danger"
                     size="sm"
-                    disabled={scopedSelectedIds.length === 0}
+                    disabled={totalSelectedCount === 0}
                     icon={<Trash2 className="h-3.5 w-3.5" />}
                     onClick={() =>
                       setDeleteConfirm({
-                        kind: 'batch_canvases',
+                        kind: 'batch_items',
                         canvasIds: scopedSelectedIds,
-                        count: scopedSelectedIds.length,
+                        folderIds: scopedSelectedFolderIds,
+                        count: totalSelectedCount,
                       })
                     }
                   >
@@ -2081,6 +2225,7 @@ export function WorkspacePage() {
                     onClick={() => {
                       setSelectionMode(false);
                       setSelectedCanvasIds(new Set());
+                      setSelectedFolderIds(new Set());
                     }}
                   >
                     {t.workspace.exitSelect}
@@ -2176,6 +2321,8 @@ export function WorkspacePage() {
                 {visibleFolders.map((folder) => {
                   const menuKey = `grid_folder:${folder.id}`;
                   const isMenuOpen = openMenu?.key === menuKey;
+                  const isFolderSelected = selectedFolderIds.has(folder.id);
+                  const folderOwned = isItemOwned(folder);
                   const folderReadOnly = folder.can_edit === false;
                   const cleanFolderOwner = (folder.owner_name || '').replace(/^@/, '');
                   const isDragOver =
@@ -2205,23 +2352,38 @@ export function WorkspacePage() {
                         void handleDropCanvasOnFolder(folder.id);
                       }}
                       onClick={() => {
-                        if (!selectionMode) {
+                        if (selectionMode) {
+                          if (folderOwned) toggleFolderSelection(folder.id);
+                        } else {
                           setActiveFolderDetail(folder);
                           setWorkspaceFolder({ id: folder.id, name: folder.name });
                         }
                       }}
-                      className={`group relative flex flex-col rounded-[12px] border p-3 transition-colors select-none ${
+                      className={`group relative flex flex-col rounded-[16px] border p-3 shadow-lm-sm transition-all duration-200 select-none ${
                         isDragOver
                           ? 'border-accent bg-accent-soft/30'
-                          : 'border-line bg-panel hover:border-line-strong'
+                          : isFolderSelected
+                            ? 'border-accent bg-accent-soft/15 ring-2 ring-accent-ring'
+                            : 'border-line bg-panel hover:-translate-y-0.5 hover:border-line-strong hover:shadow-lm-md'
                       } ${
-                        selectionMode
-                          ? 'pointer-events-none opacity-45'
+                        selectionMode && !folderOwned
+                          ? 'cursor-not-allowed opacity-50'
                           : 'cursor-pointer'
                       }`}
                     >
                       {/* 2x2 Cover Mosaic Grid */}
-                      <div className="relative grid aspect-[16/10] w-full grid-cols-2 grid-rows-2 gap-1 overflow-hidden rounded-[8px] bg-control p-1">
+                      <div className="relative grid aspect-[16/10] w-full grid-cols-2 grid-rows-2 gap-1 overflow-hidden rounded-[11px] bg-control/75 p-1">
+                        {selectionMode && folderOwned && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute top-2 left-2 z-10 rounded-[6px] bg-panel/85 p-0.5 backdrop-blur-xs"
+                          >
+                            <Checkbox
+                              checked={isFolderSelected}
+                              onChange={() => toggleFolderSelection(folder.id)}
+                            />
+                          </div>
+                        )}
                         {[0, 1, 2, 3].map((idx) => {
                           const cover = folder.preview_covers?.[idx] ?? null;
                           const hasCanvasSlot = idx < folder.canvas_count;
@@ -2280,30 +2442,32 @@ export function WorkspacePage() {
                             )}
                           </div>
 
-                          <div
-                            data-popover-root
-                            onClick={(e) => e.stopPropagation()}
-                            className="shrink-0"
-                          >
-                            <IconButton
-                              size="xs"
-                              active={isMenuOpen}
-                              aria-label={folder.name}
-                              onClick={(e) =>
-                                handleToggleItemMenu(menuKey, e.currentTarget, {
-                                  kind: 'folder',
-                                  folder,
-                                })
-                              }
-                              className={
-                                isMenuOpen
-                                  ? 'opacity-100'
-                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
-                              }
+                          {!selectionMode && (
+                            <div
+                              data-popover-root
+                              onClick={(e) => e.stopPropagation()}
+                              className="shrink-0"
                             >
-                              <MoreVertical className="h-3.5 w-3.5" />
-                            </IconButton>
-                          </div>
+                              <IconButton
+                                size="xs"
+                                active={isMenuOpen}
+                                aria-label={folder.name}
+                                onClick={(e) =>
+                                  handleToggleItemMenu(menuKey, e.currentTarget, {
+                                    kind: 'folder',
+                                    folder,
+                                  })
+                                }
+                                className={
+                                  isMenuOpen
+                                    ? 'opacity-100'
+                                    : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                }
+                              >
+                                <MoreVertical className="h-3.5 w-3.5" />
+                              </IconButton>
+                            </div>
+                          )}
                         </div>
 
                         <div className="mt-0.5 flex items-center justify-between gap-2 text-[12px] text-fg-faint tabular-nums">
@@ -2372,19 +2536,22 @@ export function WorkspacePage() {
                         e.preventDefault();
                         void handleDropCanvasOnCanvas(canvas.id);
                       }}
+                      onPointerEnter={() => {
+                        void preloadCanvasStudioChunks().catch(() => {});
+                      }}
                       onClick={() => {
                         if (selectionMode) {
                           if (canvasOwned) toggleCanvasSelection(canvas.id);
-                        } else {
+                        } else if (!openingCanvasId) {
                           void openCanvasInWorkspace(canvas.id, workspaceFolder);
                         }
                       }}
-                      className={`group relative flex flex-col rounded-[12px] border p-3 transition-colors select-none ${
+                      className={`group relative flex flex-col rounded-[16px] border p-3 shadow-lm-sm transition-all duration-200 select-none ${
                         isDragOverCanvas
                           ? 'border-accent bg-accent-soft/30'
                           : isSelected
-                            ? 'border-accent bg-accent-soft/15 ring-1 ring-accent-ring'
-                            : 'border-line bg-panel hover:border-line-strong'
+                            ? 'border-accent bg-accent-soft/15 ring-2 ring-accent-ring'
+                            : 'border-line bg-panel hover:-translate-y-0.5 hover:border-line-strong hover:shadow-lm-md'
                       } ${
                         selectionMode && !canvasOwned
                           ? 'cursor-not-allowed opacity-50'
@@ -2402,8 +2569,13 @@ export function WorkspacePage() {
                               }
                             : { background: getCanvasCoverGradient(canvas.id) }
                         }
-                        className="relative aspect-[16/10] w-full overflow-hidden rounded-[8px] bg-control"
+                        className="relative aspect-[16/10] w-full overflow-hidden rounded-[11px] bg-control/75"
                       >
+                        {openingCanvasId === canvas.id && (
+                          <div className="absolute inset-0 z-20 flex items-center justify-center bg-panel/45 backdrop-blur-[2px]">
+                            <Loader2 className="h-5 w-5 animate-spin text-fg" />
+                          </div>
+                        )}
                         {canvasReadOnly && !selectionMode && (
                           <span className="pointer-events-none absolute top-2 left-2 z-10 inline-flex max-w-[calc(100%-16px)] items-center gap-1 truncate rounded-[6px] border border-white/12 bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
                             <Lock className="h-2.5 w-2.5 shrink-0" />
@@ -2485,6 +2657,8 @@ export function WorkspacePage() {
                 {visibleFolders.map((folder) => {
                   const menuKey = `list_folder:${folder.id}`;
                   const isMenuOpen = openMenu?.key === menuKey;
+                  const isFolderSelected = selectedFolderIds.has(folder.id);
+                  const folderOwned = isItemOwned(folder);
                   const folderReadOnly = folder.can_edit === false;
                   const cleanFolderOwner = (folder.owner_name || '').replace(/^@/, '');
                   const isDragOver =
@@ -2514,7 +2688,9 @@ export function WorkspacePage() {
                         void handleDropCanvasOnFolder(folder.id);
                       }}
                       onClick={() => {
-                        if (!selectionMode) {
+                        if (selectionMode) {
+                          if (folderOwned) toggleFolderSelection(folder.id);
+                        } else {
                           setActiveFolderDetail(folder);
                           setWorkspaceFolder({ id: folder.id, name: folder.name });
                         }
@@ -2522,14 +2698,24 @@ export function WorkspacePage() {
                       className={`group flex items-center justify-between gap-4 px-4 py-2.5 transition-colors first:rounded-t-[12px] last:rounded-b-[12px] select-none ${
                         isDragOver
                           ? 'bg-accent-soft/30 ring-1 ring-inset ring-accent'
-                          : 'hover:bg-hover'
+                          : isFolderSelected
+                            ? 'bg-accent-soft/15'
+                            : 'hover:bg-hover'
                       } ${
-                        selectionMode
-                          ? 'pointer-events-none opacity-45'
+                        selectionMode && !folderOwned
+                          ? 'cursor-not-allowed opacity-50'
                           : 'cursor-pointer'
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-3">
+                        {selectionMode && folderOwned && (
+                          <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                            <Checkbox
+                              checked={isFolderSelected}
+                              onChange={() => toggleFolderSelection(folder.id)}
+                            />
+                          </div>
+                        )}
                         {/* Mini 2x2 Mosaic Thumbnail */}
                         <div className="grid h-8 w-12 shrink-0 grid-cols-2 grid-rows-2 gap-0.5 overflow-hidden rounded-[6px] border border-line bg-control p-0.5">
                           {[0, 1, 2, 3].map((idx) => {
@@ -2605,30 +2791,32 @@ export function WorkspacePage() {
                           {formatRelativeTime(folder.updated_at, locale)}
                         </span>
 
-                        <div
-                          data-popover-root
-                          onClick={(e) => e.stopPropagation()}
-                          className="shrink-0"
-                        >
-                          <IconButton
-                            size="xs"
-                            active={isMenuOpen}
-                            aria-label={folder.name}
-                            onClick={(e) =>
-                              handleToggleItemMenu(menuKey, e.currentTarget, {
-                                kind: 'folder',
-                                folder,
-                              })
-                            }
-                            className={
-                              isMenuOpen
-                                ? 'opacity-100'
-                                : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
-                            }
+                        {!selectionMode && (
+                          <div
+                            data-popover-root
+                            onClick={(e) => e.stopPropagation()}
+                            className="shrink-0"
                           >
-                            <MoreVertical className="h-3.5 w-3.5" />
-                          </IconButton>
-                        </div>
+                            <IconButton
+                              size="xs"
+                              active={isMenuOpen}
+                              aria-label={folder.name}
+                              onClick={(e) =>
+                                handleToggleItemMenu(menuKey, e.currentTarget, {
+                                  kind: 'folder',
+                                  folder,
+                                })
+                              }
+                              className={
+                                isMenuOpen
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                              }
+                            >
+                              <MoreVertical className="h-3.5 w-3.5" />
+                            </IconButton>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -2685,10 +2873,13 @@ export function WorkspacePage() {
                         e.preventDefault();
                         void handleDropCanvasOnCanvas(canvas.id);
                       }}
+                      onPointerEnter={() => {
+                        void preloadCanvasStudioChunks().catch(() => {});
+                      }}
                       onClick={() => {
                         if (selectionMode) {
                           if (canvasOwned) toggleCanvasSelection(canvas.id);
-                        } else {
+                        } else if (!openingCanvasId) {
                           void openCanvasInWorkspace(canvas.id, workspaceFolder);
                         }
                       }}
@@ -2804,7 +2995,7 @@ export function WorkspacePage() {
             ? t.workspace.renameFolderTitle
             : t.workspace.renameCanvasTitle
         }
-        maxWidthClass="max-w-[400px]"
+        maxWidthClass="max-w-[420px]"
         zIndex={LAYERS.MODAL}
         disableClose={renamingSubmitting}
         footer={
@@ -2849,10 +3040,10 @@ export function WorkspacePage() {
           if (!movingSubmitting && !creatingInlineFolder) setMoveModal(null);
         }}
         title={t.workspace.moveModalTitle(moveModal?.canvasIds.length ?? 0)}
-        maxWidthClass="max-w-[440px]"
+        maxWidthClass="max-w-[460px]"
         zIndex={LAYERS.MODAL}
         disableClose={movingSubmitting || creatingInlineFolder}
-        bodyClassName="p-5 space-y-3.5"
+        bodyClassName="px-6 py-5 space-y-3.5"
       >
         {(() => {
           const movingSet = new Set(moveModal?.canvasIds ?? []);
@@ -2966,8 +3157,14 @@ export function WorkspacePage() {
                 : t.workspace.moveSingleToPersonalTitle
             : deleteConfirm?.kind === 'folder'
               ? t.workspace.deleteFolderTitle
-              : deleteConfirm?.kind === 'batch_canvases'
-                ? t.workspace.deleteBatchCanvasesTitle
+              : deleteConfirm?.kind === 'batch_items'
+                ? deleteConfirm.folderIds.length > 0
+                  ? locale === 'en'
+                    ? 'Delete selected items?'
+                    : locale === 'zh-TW'
+                      ? '確認批次刪除所選項目？'
+                      : '确认批量删除所选内容？'
+                  : t.workspace.deleteBatchCanvasesTitle
                 : t.workspace.deleteCanvasTitle
         }
         description={
@@ -2983,8 +3180,14 @@ export function WorkspacePage() {
               ? deleteConfirm.count > 0
                 ? t.workspace.deleteFolderWithItemsDesc(deleteConfirm.name, deleteConfirm.count)
                 : t.workspace.deleteFolderEmptyDesc(deleteConfirm.name)
-              : deleteConfirm?.kind === 'batch_canvases'
-                ? t.workspace.deleteBatchCanvasesDesc(deleteConfirm.count)
+              : deleteConfirm?.kind === 'batch_items'
+                ? deleteConfirm.folderIds.length > 0
+                  ? locale === 'en'
+                    ? `Permanently delete ${deleteConfirm.count} selected item(s) (including projects and their canvases). This cannot be undone.`
+                    : locale === 'zh-TW'
+                      ? `將永久刪除已選的 ${deleteConfirm.count} 項內容（含所選專案及其內部畫布），此操作不可撤銷。`
+                      : `将永久删除已选的 ${deleteConfirm.count} 项内容（含所选项目及其内部画布），此操作不可撤销。`
+                  : t.workspace.deleteBatchCanvasesDesc(deleteConfirm.count)
                 : t.workspace.deleteCanvasDesc(deleteConfirm?.name ?? '')
         }
         onCancel={() => setDeleteConfirm(null)}
@@ -2999,7 +3202,7 @@ export function WorkspacePage() {
           } else if (target.kind === 'canvas') {
             void handleDeleteCanvas(target.id);
           } else {
-            void handleBatchDelete(target.canvasIds);
+            void handleBatchDelete(target.canvasIds, target.folderIds);
           }
         }}
       />

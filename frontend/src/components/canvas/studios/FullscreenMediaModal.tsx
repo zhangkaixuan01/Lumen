@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
+  ArrowUp,
   AudioLines,
   Camera,
   Captions,
@@ -16,12 +17,12 @@ import {
   Eye,
   Grid,
   Layers,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
   Scissors,
-  SendHorizontal,
   Sparkles,
   Sun,
   Wand2,
@@ -542,7 +543,7 @@ export function FullscreenMediaModal() {
       className="fixed inset-0 flex flex-col bg-canvas/96 text-fg backdrop-blur-md"
     >
       {/* Top Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line bg-shell/95 px-5">
+      <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line bg-shell/95 px-6 py-2.5">
         {/* Left: Back + Modality Dot + Title + Version Badge */}
         <div className="flex min-w-0 items-center gap-2.5">
           <Button
@@ -638,7 +639,11 @@ export function FullscreenMediaModal() {
             </a>
           )}
 
-          <IconButton onClick={() => openFullscreenNode(null)} aria-label="关闭全屏审片">
+          <IconButton
+            onClick={() => openFullscreenNode(null)}
+            aria-label="关闭全屏审片"
+            className="-mr-1"
+          >
             <X className="h-4 w-4" />
           </IconButton>
         </div>
@@ -1261,17 +1266,20 @@ export function FullscreenMediaModal() {
                       placeholder="输入修改意见，交由 Agent 继续迭代当前节点..."
                       className="flex-1"
                     />
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      loading={sendingFollowUp}
+                    <button
+                      type="button"
                       disabled={!followUpText.trim() || sendingFollowUp}
+                      title="发送 (Enter)"
+                      aria-label="发送"
                       onClick={() => void handleSendFollowUp()}
-                      icon={<SendHorizontal className="h-3.5 w-3.5" />}
-                      className="h-8 px-3"
+                      className="lm-press inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                     >
-                      发送
-                    </Button>
+                      {sendingFollowUp ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                      )}
+                    </button>
                   </>
                 )}
               </div>

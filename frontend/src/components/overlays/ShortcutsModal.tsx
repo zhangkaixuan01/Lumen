@@ -91,7 +91,7 @@ export function ShortcutsModal() {
       open={open}
       onClose={() => setOpen(false)}
       zIndex={LAYERS.MODAL}
-      maxWidthClass="max-w-[560px]"
+      maxWidthClass="max-w-[580px]"
       title="画布键盘快捷键"
       subtitle="掌握高频快捷键，在无限画布与右侧 Agent 面板间高效切换"
     >

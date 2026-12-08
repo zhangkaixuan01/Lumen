@@ -481,13 +481,13 @@ export function CharacterCardsModal() {
           onKeyDown={(e) => {
             if (e.key !== 'Escape') e.stopPropagation();
           }}
-          className={`fixed inset-0 flex items-center justify-center p-4 transition-opacity duration-180 ${
-            presence.active ? 'bg-scrim opacity-100 backdrop-blur-[2px]' : 'pointer-events-none opacity-0'
+          className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ${
+            presence.active ? 'bg-scrim opacity-100 backdrop-blur-[6px]' : 'pointer-events-none opacity-0'
           }`}
         >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex h-[min(660px,calc(100dvh-32px))] w-[min(960px,calc(100vw-32px))] flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-[13px] text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex h-[min(680px,calc(100dvh-32px))] w-[min(980px,calc(100vw-32px))] sm:h-[min(680px,calc(100dvh-48px))] sm:w-[min(980px,calc(100vw-48px))] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-[13px] text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
@@ -504,17 +504,17 @@ export function CharacterCardsModal() {
         />
 
         {/* Header */}
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-line bg-control text-accent">
+        <header className="flex shrink-0 items-start justify-between gap-4 border-b border-line px-6 pt-5 pb-4">
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-line bg-control text-accent">
               <UserRound className="h-4 w-4" />
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-[16px] font-semibold text-fg">角色资产卡</h2>
+                <h2 className="text-[16px] leading-6 font-semibold text-fg">角色资产卡</h2>
                 <Badge tone="accent">@角色名 跨镜一致性锁定</Badge>
               </div>
-              <p className="mt-0.5 truncate text-[12px] text-fg-muted">
+              <p className="mt-1 truncate text-[12px] leading-relaxed text-fg-muted">
                 绑定角色外观特征、多角度参考图与固定音色；在节点或对话中输入 @角色名 自动注入设定与参考锚点。
               </p>
             </div>
@@ -524,15 +524,16 @@ export function CharacterCardsModal() {
             disabled={saving}
             onClick={() => openCharacterModal(false)}
             aria-label="关闭"
+            className="-mt-0.5 -mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
         </header>
 
         {/* Body: Left Scope + Cards List | Right Editor / Inspector */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[356px_minmax(0,1fr)] md:overflow-hidden">
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[368px_minmax(0,1fr)] md:overflow-hidden">
           {/* Left Column */}
-          <div className="flex min-h-0 flex-col border-b border-line bg-panel/60 p-4 md:border-r md:border-b-0">
+          <div className="flex min-h-0 flex-col border-b border-line bg-panel/60 p-5 sm:p-6 md:border-r md:border-b-0">
             <SegmentedControl<CardScopeTab>
               fullWidth
               size="md"

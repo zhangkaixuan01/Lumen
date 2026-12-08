@@ -118,6 +118,7 @@ export interface TeamMemberItem {
   username: string;
   nickname: string;
   email?: string | null;
+  avatar_url?: string | null;
   role: 'owner' | 'member';
   joined_at?: string;
 }
@@ -198,6 +199,7 @@ export interface CollaboratorPresence {
   user_id: string;
   username: string;
   nickname: string;
+  avatar_url?: string | null;
   x: number;
   y: number;
   zoom: number;
@@ -236,6 +238,7 @@ export interface CommentReplyItem {
   id: string;
   author: string;
   author_id?: string;
+  author_avatar_url?: string | null;
   text: string;
   created_at: string;
 }
@@ -247,6 +250,7 @@ export interface CanvasCommentItem {
   text: string;
   author: string;
   author_id?: string;
+  author_avatar_url?: string | null;
   created_at: string;
   node_id?: string | null;
   kind?: 'comment' | 'annotate';
@@ -350,6 +354,7 @@ export interface NotificationItem {
   payload: Record<string, unknown>;
   is_read: boolean;
   actor_user_id?: string | null;
+  actor_avatar_url?: string | null;
   created_at: string;
 }
 
@@ -358,6 +363,7 @@ export interface CollaboratorGrantItem {
   user_id: string;
   username: string;
   nickname: string;
+  avatar_url?: string | null;
   scope: 'canvas' | 'folder';
   inherited_from_folder: boolean;
   granted_at: string;
@@ -368,6 +374,7 @@ export interface PendingEditRequestItem {
   user_id: string;
   username: string;
   nickname: string;
+  avatar_url?: string | null;
   message: string;
   resource_type: 'canvas' | 'folder';
   created_at: string;

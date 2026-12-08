@@ -846,7 +846,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
                   openStoryboardPlayer(groupVideoIdsCsv.split(','));
                 }}
                 aria-label="连播成片"
-                className="group/gstory relative flex h-7 items-center gap-1 rounded-[7px] bg-accent px-2 text-[12px] font-medium text-accent-fg transition-colors hover:bg-accent-hover cursor-pointer"
+                className="group/gstory relative flex h-7 items-center gap-1 rounded-full bg-cta px-2.5 text-[12px] font-medium text-cta-fg shadow-lm-cta transition-colors hover:bg-cta-hover cursor-pointer"
               >
                 <Clapperboard className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>连播成片</span>

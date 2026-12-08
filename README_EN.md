@@ -9,18 +9,19 @@
 <br />
 <br />
 
-**Describe a vision. Watch it unfold on an infinite canvas.**  
-An **AI-Native Multimodal Infinite Canvas Studio** for short films, visual storytelling, and spatial creative production.
+### Let the unseen surface.
 
-[![Modalities](https://img.shields.io/badge/Modalities-Text_%C2%B7_Image_%C2%B7_Video_%C2%B7_Audio-EE8A45?style=flat-square)](#multimodal-model-matrix)
-[![Frontend](https://img.shields.io/badge/Frontend-React_19_%C2%B7_XYFlow_%C2%B7_Tailwind_v4-38bdf8?style=flat-square)](#architecture--tech-stack)
-[![Backend](https://img.shields.io/badge/Backend-FastAPI_%C2%B7_PydanticAI_%C2%B7_ARQ-818cf8?style=flat-square)](#architecture--tech-stack)
-[![BYOK](https://img.shields.io/badge/Privacy-BYOK_Encrypted_Isolation-f59e0b?style=flat-square)](#security--cost-guardrails)
-[![License](https://img.shields.io/badge/License-Apache_2.0-64748b?style=flat-square)](./LICENSE)
+An **AI-Native Multimodal Infinite Canvas Studio** for short-film storyboarding, visual design, and spatial creative production.
+
+[![Modalities](https://img.shields.io/badge/Modalities-Text_%C2%B7_Image_%C2%B7_Video_%C2%B7_Audio-9496FD?style=flat-square)](#multimodal-engine-matrix)
+[![Frontend](https://img.shields.io/badge/Frontend-React_19_%C2%B7_XYFlow_v12_%C2%B7_Tailwind_v4-6EAFFE?style=flat-square)](#system-architecture--engineering)
+[![Backend](https://img.shields.io/badge/Backend-FastAPI_%C2%B7_PydanticAI_%C2%B7_ARQ-42CCA5?style=flat-square)](#system-architecture--engineering)
+[![BYOK](https://img.shields.io/badge/Privacy-BYOK_Fernet_Isolation-FF6F78?style=flat-square)](#security--cost-guardrails)
+[![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
 [**简体中文**](./README.md) · **English**
 
-[**Why Lumen**](#why-lumen) · [**Workflow**](#from-one-prompt-to-final-cut) · [**Capabilities**](#multimodal-model-matrix) · [**Quick Start**](#quick-start-in-5-minutes)
+[**Why Lumen**](#why-lumen) · [**Experience**](#core-studio-experience) · [**Workflow**](#spatial-creative-workflow) · [**Architecture**](#system-architecture--engineering) · [**Engines**](#multimodal-engine-matrix) · [**Quick Start**](#quick-start-in-5-minutes)
 
 <br />
 
@@ -32,12 +33,15 @@ An **AI-Native Multimodal Infinite Canvas Studio** for short films, visual story
 
 ## Why Lumen?
 
-Linear chat interfaces bury storyboards, reference frames, and revision history inside endless scrollbars, while traditional node-graph tools force creators to wire low-level parameters by hand.
+Multimodal creation has long been split between two rigid interaction paradigms:
+
+- **Linear chat threads obscure spatial narratives**: Storyboard scripts, reference frames, and shot revisions disappear into endless scrollbars, making cross-shot visual continuity fragile.
+- **Traditional node graphs demand low-level plumbing**: Creators spend more energy wiring manual parameter cables than exploring visual storytelling.
 
 **Lumen unifies a Spatial AI Director Agent with a tactile, multimodal infinite canvas**:
 
-- **From a single sentence to a structured storyboard**: The right-docked Agent Panel perceives the entire spatial graph and visual assets on your canvas—breaking down scripts, spawning shot nodes, wiring upstream references, organizing groups, and executing parallel generations in one flow.
-- **Direct manipulation at every step**: Double-click any node to refine prompts, type `@` to reference canvas nodes or `@Character` consistency cards, draw in-canvas region boxes and directional arrows for localized edits, or step into built-in Image, Video, and Audio Studios and the Storyboard Rough-Cut Player.
+- **Full-graph perception & autonomous orchestration**: The right-docked Agent perceives both your spatial graph topology and generated visual frames—breaking down scripts, spawning shot nodes, wiring upstream references, grouping scenes, and running parallel generations in a single flow.
+- **Direct tactile takeover at any granularity**: Steer globally in natural language, or step in at any moment—click any node to refine prompts, type `@` to anchor canvas nodes or `@Character` identity cards, draw in-canvas region boxes and arrows for localized edits, or polish frames inside the built-in Image, Video, and Audio Studios and Storyboard Rough-Cut Player.
 
 ---
 
@@ -47,85 +51,131 @@ Linear chat interfaces bury storyboards, reference frames, and revision history 
   <tr>
     <td width="50%" valign="top">
       <h3>🎬 Spatial AI Director & Character Consistency</h3>
-      <p>More than a sidebar chat—an agent that directly orchestrates your canvas. Features 5-level adaptive thinking effort, live web search, visual self-review on generated frames, mid-run steering, atomic per-turn rollback, and reusable <code>@Character</code> reference cards for cross-shot identity consistency.</p>
+      <p>An AI creative director that directly orchestrates your canvas graph. Features 5-level adaptive thinking effort, live web search, 3-tier persistent memory, multimodal visual self-review, mid-run steering, atomic per-turn rollback, and reusable <code>@Character</code> cards for cross-shot identity anchoring.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>⚡ Native 4-Modality Nodes & DAG Group Execution</h3>
-      <p>First-class <b>Text, Image, Video, and Audio</b> nodes on a unified spatial graph. Connecting edges automatically injects cross-modal context; grouping nodes lets you run an entire storyboard pipeline with <b>same-layer parallelism and cross-layer topological ordering</b>.</p>
+      <h3>⚡ Native 4-Modality Nodes & DAG Parallelism</h3>
+      <p>First-class <b>Text, Image, Video, and Audio</b> cards with 3-tier media quality routing (Balanced / Flagship HD / Fast Draft). Drag or paste multimodal references with wheel-zoomable lightbox inspection; wire edges for cross-modal context, and group nodes for <b>same-layer parallel, cross-layer topological DAG execution</b>.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🖊️ In-Canvas Region Markup & Visual Steering</h3>
-      <p>Point, box, or draw directional arrows directly over any region of the canvas with text or voice notes. Lumen automatically extracts localized image crops and binary inpaint masks and dispatches them to the Agent for targeted editing.</p>
+      <h3>🖊️ In-Canvas Region Markup (Circle-to-Agent)</h3>
+      <p>Point-and-direct spatial editing. Box any area on the canvas, sketch motion or framing arrows, and attach text or voice instructions—Lumen automatically extracts localized image crops and binary inpaint masks for targeted Agent execution.</p>
     </td>
     <td width="50%" valign="top">
       <h3>🎞️ Built-In Studios & Storyboard Rough-Cut</h3>
-      <p>Edit without leaving the browser: <b>Image Studio</b> offers smart crop, mask inpainting, relighting, background cutout, grid split, and 3D camera-angle synthesis; <b>Video & Audio Studios</b> support lossless trim, frame extraction, subtitle burn-in, retake/extend, and waveform fades—plus a <b>Storyboard Player</b> for rough-cut playback, MP4 export, and PDF shot sheets.</p>
+      <p>Finish inside the browser: <b>Image Studio</b> delivers smart crop, mask inpainting, relighting, cutout, grid split, and 3D camera-angle synthesis; <b>Video & Audio Studios</b> support lossless trim, frame extraction, subtitle burn-in, retake/extend, and waveform fades; <b>Storyboard Player</b> offers continuous rough-cut playback, MP4 concat, and PDF shot sheets.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <h3>🎙️ Low-Latency Streaming Voice Input</h3>
-      <p>Integrated 16kHz WebSocket streaming ASR (with seamless browser speech fallback) across the Agent Panel, bottom command bar, node parameter consoles, and canvas markup bar.</p>
+      <p>16kHz WebSocket streaming ASR (with automatic local browser speech fallback) integrated across the Agent Panel, persistent bottom task bar, node parameter consoles, and canvas markup toolbar.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🗂️ Team Workspaces, Review Pins & Templates</h3>
-      <p>Personal and Team spaces with project folders, live collaborator cursors and spotlight follow, granular edit-permission approvals, pinned canvas review threads, reusable <b>workflow templates</b>, public read-only share links, and one-click batch ZIP export.</p>
+      <h3>🗂️ Dual-Space Collaboration, Review Pins & Templates</h3>
+      <p>Personal and Team workspaces with project folders, batch selection tools, custom cropped user avatars synced across live collaborator cursors and pinned review threads, granular edit-permission approvals, reusable <b>workflow templates</b>, public read-only share links, and one-click ZIP deliverables.</p>
     </td>
   </tr>
 </table>
 
 ---
 
-## From One Prompt to Final Cut
+## Spatial Creative Workflow
 
 ```mermaid
 flowchart LR
-    A["💡 Prompt / Region Markup"] --> B["🧠 Lumen Spatial Agent"]
+    A["💡 Brief / Reference Media / Region Markup"] --> B["🧠 Lumen Spatial Agent"]
     B --> C["📝 Storyboard Script Node"]
     C --> D1["🖼️ First-Frame Concept (@Character)"]
     C --> D2["🖼️ Last-Frame Concept (@Character)"]
     D1 & D2 --> E["🎬 First-to-Last Frame Video"]
-    E --> F["🎵 Voiceover + Auto Subtitles"]
-    F --> G["🎞️ Studio Polish / Rough-Cut / ZIP"]
+    E --> F["🎵 Expressive Voiceover + Auto Subtitles"]
+    F --> G["🎞️ Studio Polish / Rough-Cut / Template & ZIP"]
 ```
 
-1. **Ideate**: Enter your creative brief on the home landing page or canvas command bar (with optional live web search for visual and factual references).
-2. **Orchestrate**: The Agent builds script and shot nodes, wires reference edges, groups related scenes, and auto-arranges layouts via `ELK`.
-3. **Iterate**: Combine `@Character` cards and `@NodeTitle` mentions to drive first/last-frame video transitions and synchronized voiceovers with auto-generated subtitle nodes.
-4. **Deliver**: Fine-tune assets in the built-in studios, preview continuous playback in the Storyboard Rough-Cut Player, save reusable workflow templates, or export final deliverables.
+1. **Ideate & Attach References**: Start from the landing composer or in-canvas task bar—drag or paste up to 6 reference images, videos, or audio clips (with smooth wheel-zoom lightbox preview), toggle live web search, and pick your media quality tier.
+2. **Spatial Breakdown & Auto-Layout**: The Agent spawns script and shot cards, wires reference edges, organizes scene groups, and supports one-click `ELK` directed-graph layout.
+3. **Cross-Modal Evolution**: Combine `@Character` dossiers and `@NodeTitle` mentions to drive smooth first-to-last-frame video transitions and expressive voiceovers paired with auto-aligned subtitle nodes.
+4. **Studio Polish & Delivery**: Fine-tune details in the Image, Video, and Audio Studios, review continuous cuts in the Storyboard Rough-Cut Player, save reusable team templates, or export final MP4, PDF, and ZIP packages.
 
 ---
 
-## Multimodal Model Matrix
+## System Architecture & Engineering
+
+```mermaid
+flowchart TB
+    subgraph Client["Spatial Frontend Studio (React 19 · XYFlow v12 · Zustand + Zundo)"]
+        UI["Landing Composer / Dual-Space Gallery / Infinite Canvas / Agent Panel / Creative Studios"]
+    end
+
+    subgraph API["FastAPI Async Gateway"]
+        Boot["Single-Roundtrip Bootstrap & REST API"]
+        SSE["Resumable Redis Streams SSE"]
+        WS["16kHz Streaming ASR WebSocket"]
+    end
+
+    subgraph Runtime["Agent Orchestration & Distributed Workers"]
+        Agent["PydanticAI Spatial Director (Constant 12-Tool KV-Cache Harness · 3-Tier Memory)"]
+        Worker["ARQ Multimodal Worker (Redis Distributed Lease Locks · Orphan Self-Healing)"]
+    end
+
+    subgraph Infra["State Store & Multimodal Cloud Providers"]
+        DB[("PostgreSQL 16 + Redis 7")]
+        Models["DeepSeek (/responses) · Volcengine Seedream / Seedance · Seed Audio"]
+        Storage["Pluggable Object Storage (Local · Volcengine TOS · Aliyun OSS · S3 / R2)"]
+    end
+
+    UI <-->|"HTTP / Bootstrap"| Boot
+    UI <-- "Last-Event-ID Delta Stream" --> SSE
+    UI <-->|"PCM Audio Stream"| WS
+    Boot & SSE --> Agent
+    Agent <--> DB
+    Agent -->|"Dispatch Generation & Studio Jobs"| Worker
+    Worker <--> DB
+    Worker --> Models
+    Worker --> Storage
+    Agent --> Models
+```
+
+- **Fast Canvas Entry & Deferred Bundle Architecture**: Gallery views query lightweight metadata (`include_graph=false`), while opening a canvas hydrates topology, chat history, active runtime snapshots, and character cards in a single `/bootstrap` roundtrip—paired with idle studio chunk prewarming and lazy-mounted studio modals.
+- **KV-Prefix-Cache-Invariant Agent Harness**: A strictly constant system-prompt prefix and 12-tool signature—combined with dual-watermark (`120K / 160K`) progressive context compaction—maximizes LLM KV-cache hit rates across long multi-turn sessions.
+- **Lossless Resumable Streaming & Self-Healing Jobs**: Unified SSE backed by Redis 7 Streams and `Last-Event-ID` cursor replay survives page reloads and network drops without losing events; ARQ workers coordinate via Redis lease locks with automatic orphaned-job recovery on restart.
+- **Decoupled Topology & High-Frequency Runtime Stores**: Undoable graph state (Zustand + Zundo temporal history) is cleanly separated from high-frequency streaming deltas and node progress, sustaining 60fps canvas panning/zooming alongside clean `Ctrl/Cmd + Z` undo history.
+
+---
+
+## Multimodal Engine Matrix
 
 | Capability | Engine | Highlights |
 | :--- | :--- | :--- |
-| **Spatial Director Agent** | `DeepSeek V4 Pro` / `DeepSeek Flash` | Spatial graph planning, 3-tier persistent memory, multimodal visual review, 5-level thinking effort, live web search |
-| **Image Generation & Studio** | `Doubao Seedream` | Text-to-image, multi-image fusion, `1:1`–`21:9` aspect ratios, `1K/2K/4K` output, localized inpaint, relighting & multi-angle synthesis |
+| **Spatial Director Agent** | `DeepSeek V4 Pro` / `DeepSeek Flash` | Full-canvas spatial planning, 3-tier persistent memory, multimodal visual review, 5-level thinking effort, live web search & reading |
+| **Image Generation & Studio** | `Doubao Seedream` | Text-to-image, multi-image fusion, `1:1`–`21:9` aspect ratios, `1K / 2K / 4K` output, mask inpainting, relighting, cutout & 3D multi-angle synthesis |
 | **Cinematic Video Generation** | `Doubao Seedance` | Multi-ref video, image-to-video, **first-to-last frame transitions**, one-click last-frame continuation, native audio-video sync, `480P` draft & `1080P` master |
-| **Voice, Music & Dictation** | `Seed Audio` · `SAUC 2.0` | Expressive TTS voiceover (with auto-linked SRT subtitle nodes), BGM/SFX generation, lossless waveform trim, 16kHz streaming ASR |
-| **Script & Storyboard Writing** | `Doubao Seed 2.1` / `DeepSeek` | Script expansion, automated storyboard breakdown, prompt polishing, fullscreen rich Markdown editor & version diffing |
+| **Voice, Music & Dictation** | `Seed Audio` · `SAUC 2.0` | Multi-speaker expressive TTS (with auto-linked SRT subtitle nodes), BGM/SFX generation, lossless waveform trim & fades, 16kHz streaming ASR |
+| **Script & Storyboard Writing** | `Doubao Seed 2.1` / `DeepSeek` | Script expansion, structured shot breakdown, prompt polishing, fullscreen rich Markdown editor & multi-version diffing |
 
 ---
 
 ## Security & Cost Guardrails
 
-- **Strict Per-User Key Isolation (BYOK)**: Each creator configures their own DeepSeek and Volcengine API keys under **Settings → Model Providers**. Credentials are encrypted at rest with Fernet symmetric encryption and strictly isolated per requester across personal and team workspaces.
-- **Budget Awareness & Human-in-the-Loop Approvals**: Real-time context window meter, KV-cache hit tracking, and per-run cost estimation. In **Smart Approval** mode, high-cost batch generations and destructive actions pause for explicit user confirmation.
-- **Atomic Per-Turn Rollback**: Every Agent run records a complete graph changeset snapshot, enabling one-click non-destructive rollback with manual-edit conflict detection.
+- **Strict Per-User Key Isolation (BYOK)**: Each user configures personal DeepSeek and Volcengine API keys under **Settings → Model Providers**. Credentials are encrypted at rest via Fernet symmetric encryption and isolated strictly per requester across both personal and team canvases.
+- **Transparent Budgets & Human-in-the-Loop Approvals**: Live context-window meter, KV-cache hit ratio, and per-run cost estimation. In **Smart Approval** mode, high-cost batch generations and destructive edits pause automatically for explicit user confirmation before execution.
+- **Atomic Per-Turn Changeset Rollback**: Every Agent turn records a full graph transaction snapshot, allowing one-click non-destructive rollback with manual-edit conflict detection.
 
 ---
 
 ## Quick Start in 5 Minutes
 
 ### Prerequisites
+
 - **Docker & Docker Compose** (PostgreSQL 16 + Redis 7)
 - **Python 3.12+** & [`uv`](https://docs.astral.sh/uv/)
 - **Node.js 20+**
 
-### 1. Start Infrastructure Services
+### 1. Start Infrastructure
+
 ```bash
 git clone https://github.com/zhangkaixuan01/Lumen.git
 cd Lumen
@@ -134,59 +184,85 @@ docker compose up -d
 ```
 
 ### 2. Start Backend API & Async Worker
+
 ```bash
 cd backend
 uv sync
 uv run alembic upgrade head
 
-# Start FastAPI server (:8000)
+# Terminal 1: Start FastAPI server (:8000)
 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
-# In a second terminal, start the ARQ multimodal worker
+# Terminal 2: Start ARQ multimodal worker
 uv run arq app.workers.arq_worker.WorkerSettings
 ```
 
 ### 3. Start Frontend Studio
+
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` in your browser, create an account, and add your API keys via the top-right account menu (**Settings → Model Providers**) to start creating.
+Visit `http://localhost:5173`, register an account, and configure your API keys via the top-right avatar menu (**Settings → Model Providers**) to begin creating (supports Light/Dark themes and `简体中文` / `繁體中文` / `English`).
 
----
+<details>
+<summary><b>⚙️ Key Environment Variables (.env)</b></summary>
 
-## Architecture & Tech Stack
+| Variable | Default / Example | Description |
+| :--- | :--- | :--- |
+| `JWT_SECRET_KEY` | `change-this-secret-...` | Replace with a random secret ≥ 32 chars in production (also derives the BYOK Fernet encryption key) |
+| `DATABASE_URL` | `postgresql+asyncpg://...` | Async PostgreSQL 16 connection string |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis 7 URL for Streams event bus, distributed leases, and ARQ job queue |
+| `STORAGE_PROVIDER` | `local` | Object storage backend: `local` \| `tos` (Volcengine) \| `oss` (Alibaba Cloud) \| `s3` (AWS / R2 / MinIO) |
+| `DEEPSEEK_API_KEY` | *(Optional; UI BYOK preferred)* | Server fallback DeepSeek key; personal BYOK keys configured in Settings take precedence |
+| `VOLCENGINE_ARK_API_KEY` | *(Optional; UI BYOK preferred)* | Server fallback Volcengine Ark key for Seedream image & Seedance video models |
+| `VOLCENGINE_SPEECH_API_KEY` | *(Optional; UI BYOK preferred)* | Server fallback Speech key for Seed Audio TTS/BGM and SAUC 2.0 streaming ASR |
 
-- **Frontend Studio**: React 19 · TypeScript · Vite 6 · `@xyflow/react` v12 · Zustand 5 + Zundo (lossless temporal undo/redo) · Tailwind CSS v4 · On-demand `elkjs` auto-layout
-- **Backend Orchestration**: Python 3.12 · FastAPI · PydanticAI 2.x (KV-prefix-cache-friendly 12-tool harness) · SQLAlchemy 2.0 Async · Alembic · PostgreSQL 16 · Redis 7 Streams (`Last-Event-ID` resumable SSE) · ARQ distributed lease queue
-- **Pluggable Storage**: Built-in local storage (`local`) plus adapters for Volcengine `TOS`, Alibaba Cloud `OSS`, and S3-compatible object stores (`S3 / Cloudflare R2 / MinIO`)
+</details>
+
+<details>
+<summary><b>⌨️ Essential Canvas Keyboard Shortcuts</b></summary>
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl / Cmd + K` | Global node search & instant viewport focus |
+| `@` / `/` | Mention canvas nodes, `@Character` cards, or invoke slash skills in any composer |
+| `Space + Drag` | Temporary hand tool to pan across the infinite canvas |
+| `Box-select multiple nodes` | Open floating multi-select bar (group, topological DAG run, align, or batch export) |
+| `Ctrl / Cmd + Z` / `Shift + Z` | Lossless graph undo / redo |
+| `?` | Open full keyboard shortcuts reference modal |
+
+</details>
 
 <details>
 <summary><b>📂 Project Directory Structure</b></summary>
 
 ```text
 Lumen/
+├── docs/assets/             # Brand lockups & high-DPI vector studio showcase
 ├── frontend/src/
-│   ├── api/                 # Domain-modular HTTP & SSE clients
-│   ├── config/              # Multimodal model specs, aspect ratios & thinking presets
+│   ├── api/                 # Domain-modular HTTP, Bootstrap & SSE clients
+│   ├── config/              # Multimodal model specs, aspect ratios, quality tiers & thinking presets
+│   ├── lib/                 # i18n (zh-CN/zh-TW/en), z-index layer ladder & idle studio chunk preloader
 │   ├── components/
-│   │   ├── ui/              # Unified cleanroom UI primitives (Button / Dialog / Controls / Tooltip / Toast)
-│   │   ├── home/            # Landing page & multimodal prompt composer
-│   │   ├── workspace/       # Personal/Team project folders & canvas gallery
+│   │   ├── ui/              # Cleanroom UI primitives (Button / Dialog / Controls / Tooltip / Toast)
+│   │   ├── common/          # Top navigation, brand logo & lazy wheel-zoom lightbox (MediaLightboxModal)
+│   │   ├── home/            # Silk-aurora landing page & multimodal prompt composer
+│   │   ├── workspace/       # Personal/Team dual-space folders, batch selection & canvas gallery
 │   │   ├── layout/          # Resizable 3-pane workspace shell (Left Nav + Canvas + Right Agent Panel)
 │   │   ├── chat/            # Right-docked Agent Panel, approval cards, task board & voice ASR hook
 │   │   ├── canvas/          # Infinite canvas, region markup, 4-modality nodes (nodes/shared) & studios
 │   │   ├── overlays/        # Asset library, character cards, review comments, search, share & shortcuts
-│   │   └── settings/        # Preferences, 3-tier memory manager, budget guardrails & BYOK credentials
+│   │   └── settings/        # Profile & avatar cropper, preferences, 3-tier memory, budget guardrails & BYOK credentials
 │   └── store/               # Undoable graph topology store & high-frequency runtime stream store
 └── backend/
     ├── alembic/             # Database schema migrations
     └── app/
-        ├── api/             # REST / SSE / WebSocket routes & fine-grained RBAC dependencies
+        ├── api/             # REST / Bootstrap / SSE / WebSocket routes & fine-grained RBAC dependencies
         ├── services/        # Runtime snapshot aggregator & orphaned-job self-healing service
-        ├── agents/          # Spatial director system prompts, 12-tool suite, graph changeset engine & vision perception
+        ├── agents/          # Spatial director prompts, constant 12-tool suite, graph changeset engine & vision perception
         ├── orchestration/   # Distributed lease locks, stream throttler, HITL state machine & direct node runner
         ├── providers/       # DeepSeek (/responses & Search) and Volcengine (Ark / Seed Audio) adapters
         └── storage/         # Local / TOS / OSS / S3 multi-cloud storage abstraction

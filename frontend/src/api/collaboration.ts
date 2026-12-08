@@ -12,6 +12,7 @@ export interface CollaboratorPermissionsResponse {
     user_id: string;
     username: string;
     nickname: string;
+    avatar_url?: string | null;
   } | null;
   grants: CollaboratorGrantItem[];
   pending_requests: PendingEditRequestItem[];

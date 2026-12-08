@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, PanelLeftOpen, Plus, Search } from 'lucide-react';
 import { fetchFolders } from '@/api';
+import { InfiniteCanvas } from '@/components/canvas/InfiniteCanvas';
 import { MainChatDrawer } from '@/components/chat/MainChatDrawer';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
@@ -24,10 +25,6 @@ import {
 } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 import type { FolderItem } from '@/types/canvas';
-
-const InfiniteCanvas = lazy(() =>
-  import('@/components/canvas/InfiniteCanvas').then((m) => ({ default: m.InfiniteCanvas })),
-);
 
 /**
  * Top-left Collapsed Navigation Bar — rendered strictly when `sidebarCollapsed === true`
@@ -161,7 +158,7 @@ function CollapsedTopNavBar() {
     <div
       ref={barRef}
       style={{ zIndex: projMenuOpen ? LAYERS.INLINE_POPOVER : LAYERS.DOCK_DRAWER }}
-      className="fixed top-2.5 left-3 flex h-8 items-center gap-1 rounded-[8px] border border-line bg-elevated/92 px-2 text-[13px] text-fg shadow-lm-md backdrop-blur-md select-none"
+      className="fixed top-2.5 left-3 flex h-8.5 items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2.5 text-[13px] text-fg shadow-lm-md backdrop-blur-xl select-none"
     >
       <button
         type="button"
@@ -174,7 +171,7 @@ function CollapsedTopNavBar() {
         }}
         title={t.nav.workspace}
         aria-label={t.nav.workspace}
-        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-hover cursor-pointer"
+        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-hover cursor-pointer"
       >
         <LumenLogo size={16} tone={isDark ? 'light' : 'dark'} animateOnBoot />
       </button>
@@ -240,7 +237,7 @@ function CollapsedTopNavBar() {
                 ? '单击切换或新建项目 · 双击重命名画布'
                 : '单击切换或新建项目（当前画布只读）'
           }
-          className="inline-flex h-6 max-w-[104px] items-center gap-1 rounded-[6px] px-1.5 text-left text-[12px] font-semibold text-fg transition-colors hover:bg-hover cursor-pointer"
+          className="inline-flex h-6 max-w-[108px] items-center gap-1 rounded-full px-2 text-left text-[12px] font-semibold text-fg transition-colors hover:bg-hover cursor-pointer"
         >
           <span className="truncate">{headerEntityTitle}</span>
           <ChevronDown className="h-3 w-3 shrink-0 text-fg-faint" />
@@ -558,9 +555,7 @@ export function CanvasWorkspaceShell() {
         ref={stageMainRef}
         className="@container/stage relative flex min-w-[380px] flex-1 overflow-hidden bg-canvas"
       >
-        <Suspense fallback={null}>
-          <InfiniteCanvas />
-        </Suspense>
+        <InfiniteCanvas />
       </div>
 
       {/* 5. Right 1px/4px resize splitter (shown when receptionOpen) */}

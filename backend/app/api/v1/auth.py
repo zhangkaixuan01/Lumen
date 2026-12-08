@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.memory import MAX_USER_MEMORIES, sanitize_memory_items
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import (
     create_access_token,
@@ -26,8 +27,49 @@ from app.schemas.auth import (
     UserProfileUpdate,
     UserRead,
 )
+from app.storage import get_storage_provider
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+MAX_AVATAR_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _detect_avatar_image_mime(raw: bytes) -> tuple[str, str]:
+    """Validate raster image magic bytes (PNG / JPEG / WEBP / GIF; blocks SVG XSS)."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", ".gif"
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="仅支持上传 JPG、PNG、WEBP 或 GIF 格式的头像图片",
+    )
+
+
+async def _try_delete_owned_avatar(old_url: str | None, user_id: str) -> None:
+    """Best-effort cleanup of a user's previous uploaded avatar object."""
+    if not old_url or not user_id:
+        return
+    try:
+        storage = get_storage_provider()
+        settings = get_settings()
+        prefixes = [
+            settings.storage_public_base_url.rstrip("/") + "/",
+            "/static/storage/",
+        ]
+        object_key = ""
+        for pfx in prefixes:
+            if pfx != "/" and old_url.startswith(pfx):
+                object_key = old_url[len(pfx) :].split("?", 1)[0].lstrip("/")
+                break
+        if object_key and object_key.startswith(f"avatars/{user_id}/"):
+            await storage.delete(object_key)
+    except Exception:
+        pass
 
 
 @router.post(
@@ -159,6 +201,8 @@ async def update_user_profile(
         user.email = data["email"] or None
     if "phone" in data and data["phone"] is not None:
         user.phone = data["phone"] or None
+    if "avatar_url" in data and data["avatar_url"] is not None:
+        user.avatar_url = data["avatar_url"] or None
     if "bio" in data and data["bio"] is not None:
         merged = dict(user.preferences or {})
         merged["bio"] = data["bio"].strip()
@@ -166,4 +210,55 @@ async def update_user_profile(
         flag_modified(user, "preferences")
     await db.commit()
     await db.refresh(user)
+    return UserRead.model_validate(user)
+
+
+@router.post("/avatar", response_model=UserRead)
+async def upload_user_avatar(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UserRead:
+    raw = await file.read(MAX_AVATAR_BYTES + 1)
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="上传的头像文件为空")
+    if len(raw) > MAX_AVATAR_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="头像图片大小不能超过 10MB",
+        )
+    mime_type, ext = _detect_avatar_image_mime(raw)
+
+    storage = get_storage_provider()
+    object_key = storage.build_object_key(
+        category=f"avatars/{current_user.id}",
+        filename=f"avatar{ext}",
+        content_type=mime_type,
+    )
+    stored = await storage.put_bytes(raw, object_key=object_key, content_type=mime_type)
+
+    user = await _load_user_for_preferences_update(db, current_user)
+    old_url = user.avatar_url
+    user.avatar_url = stored.public_url
+    await db.commit()
+    await db.refresh(user)
+
+    if old_url and old_url != stored.public_url:
+        await _try_delete_owned_avatar(old_url, user.id)
+    return UserRead.model_validate(user)
+
+
+@router.delete("/avatar", response_model=UserRead)
+async def delete_user_avatar(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UserRead:
+    user = await _load_user_for_preferences_update(db, current_user)
+    old_url = user.avatar_url
+    user.avatar_url = None
+    await db.commit()
+    await db.refresh(user)
+
+    if old_url:
+        await _try_delete_owned_avatar(old_url, user.id)
     return UserRead.model_validate(user)

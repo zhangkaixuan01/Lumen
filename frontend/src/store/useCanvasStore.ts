@@ -20,13 +20,12 @@ import {
   deleteCanvasEdgeApi,
   deleteCanvasNodeApi,
   deleteCanvasThreadApi,
+  fetchCanvasBootstrap,
   fetchCanvasCharacterCards,
   fetchCanvasDetail,
   fetchCanvases,
-  fetchCanvasRuntimeSnapshot,
   fetchFolderCharacterCards,
   fetchFolderDetailApi,
-  fetchFolders,
   renameFolderApi,
   type RuntimeSnapshotResponse,
   updateCanvasApi,
@@ -42,6 +41,7 @@ import {
   type EdgeSlotKind,
   validateCanvasConnection,
 } from '@/lib/connectionValidator';
+import { preloadCanvasStudioChunks } from '@/lib/preloadStudio';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -266,6 +266,7 @@ interface CanvasStoreState {
   canvasCharacterCards: CharacterCardItem[];
   canvases: CanvasSummary[];
   activeCanvasId: string;
+  openingCanvasId: string | null;
   canEditActiveCanvas: boolean;
   activeCanvasAccessRole: AccessRole;
   activeCanvasOwnerId: string | null;
@@ -546,6 +547,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
       canvasCharacterCards: [],
       canvases: [],
       activeCanvasId: '',
+      openingCanvasId: null,
       canEditActiveCanvas: true,
       activeCanvasAccessRole: 'owner',
       activeCanvasOwnerId: null,
@@ -557,7 +559,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
       activeThreadId: '',
       threads: [],
       canvasSettings: { memories: [], comments: [] },
-      receptionOpen: false,
+      receptionOpen: true,
 
       nodes: [],
       edges: [],
@@ -834,6 +836,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
       openCanvasInWorkspace: async (canvasId, folderContext) => {
         const qIdx = canvasId.indexOf('?');
         const cleanId = qIdx >= 0 ? canvasId.slice(0, qIdx) : canvasId;
+        if (!cleanId) return;
         const hashPrefix = `#canvas/${cleanId}?`;
         const rawQuery =
           qIdx >= 0
@@ -845,14 +848,30 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const targetNodeId = urlParams.get('node')?.trim() || '';
         const targetThreadId = urlParams.get('thread')?.trim() || '';
 
+        runWithoutTemporalHistory(() => {
+          set((state) => {
+            state.openingCanvasId = cleanId;
+          });
+        });
+
         let detail: CanvasSummary;
         let snapshot: RuntimeSnapshotResponse | null;
         try {
-          [detail, snapshot] = await Promise.all([
-            fetchCanvasDetail(cleanId),
-            fetchCanvasRuntimeSnapshot(cleanId).catch(() => null),
+          const [boot] = await Promise.all([
+            fetchCanvasBootstrap(cleanId),
+            preloadCanvasStudioChunks().catch(() => null),
           ]);
+          if (get().openingCanvasId !== cleanId) return;
+          detail = boot.canvas;
+          snapshot = boot.runtime;
         } catch (err) {
+          runWithoutTemporalHistory(() => {
+            set((state) => {
+              if (state.openingCanvasId === cleanId) {
+                state.openingCanvasId = null;
+              }
+            });
+          });
           const status = (err as { status?: number } | null)?.status;
           if (status === 404 || status === 403) {
             const errMsg =
@@ -873,35 +892,38 @@ export const useCanvasStore = create<CanvasStoreState>()(
           useTeamStore.getState().setActiveTeamId(detail.team_id);
         }
 
-        let scopedList: CanvasSummary[];
+        const prevState = get();
+        let initialScopedList: CanvasSummary[];
         let resolvedProjectName: string | null = null;
 
         if (detail.folder_id === null) {
           // Standalone single canvas ("如果只有一个画布的话那就是单纯的画布")
-          scopedList = [detail];
+          initialScopedList = [detail];
           resolvedProjectName = null;
         } else {
-          const effectiveTeamId =
-            detail.space_type === 'team'
-              ? (detail.team_id ?? useTeamStore.getState().activeTeamId)
-              : null;
-          scopedList = await fetchCanvases({
-            spaceType: detail.space_type,
-            teamId: effectiveTeamId,
-            folderId: detail.folder_id,
-          });
+          const existingSiblings = prevState.canvases.filter(
+            (c) => c.folder_id === detail.folder_id,
+          );
+          initialScopedList =
+            existingSiblings.length > 0
+              ? existingSiblings.some((c) => c.id === detail.id)
+                ? existingSiblings.map((c) => (c.id === detail.id ? detail : c))
+                : [detail, ...existingSiblings]
+              : [detail];
+
           if (folderContext?.id === detail.folder_id && folderContext.name) {
             resolvedProjectName = folderContext.name;
           } else if (snapshot?.folder_name) {
             resolvedProjectName = snapshot.folder_name;
-          } else if (get().activeFolderId === detail.folder_id && get().activeFolderName) {
-            resolvedProjectName = get().activeFolderName;
+          } else if (
+            prevState.workspaceFolder?.id === detail.folder_id &&
+            prevState.workspaceFolder.name
+          ) {
+            resolvedProjectName = prevState.workspaceFolder.name;
+          } else if (prevState.activeFolderId === detail.folder_id && prevState.activeFolderName) {
+            resolvedProjectName = prevState.activeFolderName;
           } else {
-            const allProjects = await fetchFolders(detail.space_type, effectiveTeamId).catch(
-              () => [],
-            );
-            const matched = allProjects.find((p) => p.id === detail.folder_id);
-            resolvedProjectName = matched?.name ?? '未命名项目';
+            resolvedProjectName = '未命名项目';
           }
         }
 
@@ -945,6 +967,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
         runWithoutTemporalHistory(() => {
           set((state) => {
+            state.openingCanvasId = null;
             state.activeSpaceType = detail.space_type;
             state.activeFolderId = detail.folder_id;
             state.activeFolderName = detail.folder_id
@@ -967,7 +990,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.canvasCharacterCards = Array.isArray(snapshot?.canvas_character_cards)
               ? snapshot.canvas_character_cards
               : [];
-            state.canvases = scopedList;
+            state.canvases = initialScopedList;
             state.activeCanvasId = detail.id;
             state.canEditActiveCanvas = resolvedCanEdit;
             state.activeCanvasAccessRole = resolvedAccessRole;
@@ -976,7 +999,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.activeCanvasPendingRequestId = resolvedPendingRequestId;
             state.threads = allThreads;
             state.activeThreadId = (matchedThread ?? receptionThread)?.id ?? '';
-            if (matchedThread) {
+            if (state.currentView !== 'canvas' || matchedThread) {
               state.receptionOpen = true;
             }
             const baseSettings = normalizeCanvasSettings(detail.settings);
@@ -997,10 +1020,34 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.currentView = 'canvas';
           });
         });
+
+        // Hydrate sibling canvases & any missing auxiliary metadata asynchronously without blocking entry
         if (detail.folder_id) {
-          void get().loadFolderMemories(detail.folder_id).catch(() => {});
+          const targetFolderId = detail.folder_id;
+          const effectiveTeamId =
+            detail.space_type === 'team'
+              ? (detail.team_id ?? useTeamStore.getState().activeTeamId)
+              : null;
+          void fetchCanvases({
+            spaceType: detail.space_type,
+            teamId: effectiveTeamId,
+            folderId: targetFolderId,
+          })
+            .then((list) => {
+              if (get().activeFolderId !== targetFolderId) return;
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  state.canvases = list;
+                });
+              });
+            })
+            .catch(() => {});
+
+          if (!Array.isArray(snapshot?.folder_memories)) {
+            void get().loadFolderMemories(targetFolderId).catch(() => {});
+          }
           if (snapshot?.folder_character_cards === undefined) {
-            void get().loadFolderCharacterCards(detail.folder_id).catch(() => {});
+            void get().loadFolderCharacterCards(targetFolderId).catch(() => {});
           }
         }
         if (snapshot?.canvas_character_cards === undefined) {
@@ -1068,6 +1115,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.canvasCharacterCards = [];
             state.canvases = [];
             state.activeCanvasId = '';
+            state.openingCanvasId = null;
             state.canEditActiveCanvas = true;
             state.activeCanvasAccessRole = 'owner';
             state.activeCanvasOwnerId = null;
@@ -1094,28 +1142,30 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const spaceType = opts?.spaceType ?? get().workspaceSpace ?? 'personal';
         const folderId = opts && 'folderId' in opts ? (opts.folderId ?? null) : null;
         const activeTeamId = spaceType === 'team' ? useTeamStore.getState().activeTeamId : null;
-        const created = await createCanvasApi({
-          title: opts?.title ?? '未命名画布',
-          space_type: spaceType,
-          team_id: activeTeamId,
-          folder_id: folderId,
-          seed_starter_node: opts?.seedStarterNode ?? false,
-        });
+        const [created] = await Promise.all([
+          createCanvasApi({
+            title: opts?.title ?? '未命名画布',
+            space_type: spaceType,
+            team_id: activeTeamId,
+            folder_id: folderId,
+            seed_starter_node: opts?.seedStarterNode ?? false,
+          }),
+          preloadCanvasStudioChunks().catch(() => null),
+        ]);
 
-        const scopedList =
+        const existingSiblings =
           created.folder_id === null
-            ? [created]
-            : await fetchCanvases({
-                spaceType: created.space_type,
-                teamId: created.team_id ?? activeTeamId,
-                folderId: created.folder_id,
-              });
+            ? []
+            : get().canvases.filter((c) => c.folder_id === created.folder_id);
+        const scopedList =
+          created.folder_id === null ? [created] : [created, ...existingSiblings];
 
         usePreferencesStore.getState().resetAgentComposerDefaults();
         useRuntimeStore.getState().resetRuntime();
 
         runWithoutTemporalHistory(() => {
           set((state) => {
+            state.openingCanvasId = null;
             state.activeSpaceType = created.space_type;
             state.activeFolderId = created.folder_id;
             state.activeFolderName = created.folder_id
@@ -1146,6 +1196,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.activeFolderPendingRequestId = null;
             state.threads = created.threads ?? [];
             state.activeThreadId = created.threads[0]?.id ?? '';
+            state.receptionOpen = true;
             state.canvasSettings = normalizeCanvasSettings(created.settings);
             state.nodes = mapApiNodes(created.nodes);
             state.edges = mapApiEdges(created.edges);
@@ -1153,8 +1204,23 @@ export const useCanvasStore = create<CanvasStoreState>()(
           });
         });
         if (created.folder_id) {
-          void get().loadFolderMemories(created.folder_id).catch(() => {});
-          void get().loadFolderCharacterCards(created.folder_id).catch(() => {});
+          const targetFolderId = created.folder_id;
+          void fetchCanvases({
+            spaceType: created.space_type,
+            teamId: created.team_id ?? activeTeamId,
+            folderId: targetFolderId,
+          })
+            .then((list) => {
+              if (get().activeFolderId !== targetFolderId) return;
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  state.canvases = list;
+                });
+              });
+            })
+            .catch(() => {});
+          void get().loadFolderMemories(targetFolderId).catch(() => {});
+          void get().loadFolderCharacterCards(targetFolderId).catch(() => {});
         }
         useCanvasStore.temporal.getState().clear();
         window.history.pushState(null, '', `#canvas/${created.id}`);

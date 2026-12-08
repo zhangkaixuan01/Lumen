@@ -614,7 +614,7 @@ export function MemoryTierListEditor({
                       title="保存 (Enter)"
                       disabled={!editText.trim()}
                       onClick={() => void commitEdit(item.id)}
-                      className="lm-press flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] bg-accent text-accent-fg hover:bg-accent-hover disabled:opacity-40 cursor-pointer"
+                      className="lm-press flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta hover:bg-cta-hover disabled:opacity-40 cursor-pointer"
                     >
                       <Check className="h-3.5 w-3.5" strokeWidth={2} />
                     </button>
@@ -790,8 +790,8 @@ export function MemoryTierListEditor({
             type="button"
             disabled={!newText.trim()}
             onClick={() => void handleAdd()}
-            className={`lm-press inline-flex shrink-0 items-center justify-center gap-1 rounded-[8px] bg-accent font-medium text-accent-fg transition hover:bg-accent-hover disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed ${
-              compact ? 'h-8 px-2.5 text-[12px]' : 'h-9 px-3.5 text-[13px]'
+            className={`lm-press inline-flex shrink-0 items-center justify-center gap-1 rounded-full bg-cta font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed ${
+              compact ? 'h-8 px-3 text-[12px]' : 'h-9 px-4 text-[13px]'
             }`}
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -964,7 +964,7 @@ export function CanvasMemoryPopover({ readOnly }: { readOnly?: boolean } = {}) {
               if (e.key !== 'Escape') e.stopPropagation();
             }}
             style={{ top: popoverPos.top, left: popoverPos.left, zIndex: LAYERS.SETTINGS }}
-            className="lumen-anim-popover-tr fixed max-h-[calc(100vh-64px)] w-[384px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-3.5 text-[12px] text-fg shadow-lm-lg"
+            className="lumen-anim-popover-tr fixed max-h-[calc(100vh-64px)] w-[396px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg"
           >
             {/* Header */}
             <div className="flex items-center justify-between gap-2">

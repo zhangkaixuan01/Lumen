@@ -31,7 +31,7 @@ export type ThemeMode = 'dark' | 'light' | 'system';
 export type ResolvedTheme = 'dark' | 'light';
 
 const LOCALE_STORAGE_KEY = 'lumen_locale';
-const THEME_STORAGE_KEY = 'lumen_theme_mode';
+const THEME_STORAGE_KEY = 'lumen_theme_mode_v2';
 const MEDIA_TIER_STORAGE_KEY = 'lumen_media_quality_tier';
 
 function readInitialMediaTier(): MediaQualityTier {
@@ -60,6 +60,7 @@ function readInitialLocale(): LocaleCode {
 
 function readInitialThemeMode(): ThemeMode {
   try {
+    localStorage.removeItem('lumen_theme_mode');
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
     if (raw === 'dark' || raw === 'light' || raw === 'system') {
       return raw;
@@ -67,12 +68,12 @@ function readInitialThemeMode(): ThemeMode {
   } catch {
     // ignore storage errors
   }
-  // Default appearance: Dark
-  return 'dark';
+  // Default appearance: Crisp Porcelain Light
+  return 'light';
 }
 
 function getSystemTheme(): ResolvedTheme {
-  if (typeof window === 'undefined' || !window.matchMedia) return 'dark';
+  if (typeof window === 'undefined' || !window.matchMedia) return 'light';
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
@@ -86,6 +87,7 @@ function applyDomPreferences(resolved: ResolvedTheme, locale: LocaleCode) {
   root.classList.toggle('dark', resolved === 'dark');
   root.dataset.theme = resolved;
   root.style.colorScheme = resolved;
+  root.style.backgroundColor = resolved === 'dark' ? '#06070a' : '#f8f9fc';
   root.lang = locale;
 }
 

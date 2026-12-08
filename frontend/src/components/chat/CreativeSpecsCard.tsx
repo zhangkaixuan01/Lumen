@@ -382,7 +382,7 @@ export function CreativeSpecsCard({
             disabled={readOnly || isRunBusy || !hasAnySelection}
             title={readOnly ? '只读模式下不可确认规格' : undefined}
             onClick={handleConfirm}
-            className="lm-press inline-flex h-8 items-center gap-1.5 rounded-[8px] bg-accent px-3.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+            className="lm-press inline-flex h-8 items-center gap-1.5 rounded-full bg-cta px-4 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
           >
             <Check className="h-3.5 w-3.5" strokeWidth={2} />
             <span>{readOnly ? '等待编辑者确认规格…' : '确认规格并继续'}</span>

@@ -12,6 +12,7 @@ import {
   AlertCircle,
   ArrowRight,
   Brain,
+  Camera,
   Check,
   ExternalLink,
   Eye,
@@ -25,9 +26,13 @@ import {
   Monitor,
   Moon,
   RefreshCw,
+  RotateCcw,
   Sun,
   Trash2,
+  Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   MemoryTierListEditor,
@@ -51,6 +56,7 @@ import { usePresence } from '@/hooks/usePresence';
 import {
   checkVolcengineModelsApi,
   type DeepSeekBalanceData,
+  deleteUserAvatarApi,
   fetchDeepSeekBalanceApi,
   fetchProviderSettingsApi,
   type ProviderSettingKey,
@@ -58,6 +64,7 @@ import {
   updateProviderSettingsApi,
   updateUserPreferencesApi,
   updateUserProfileApi,
+  uploadUserAvatarApi,
   type VolcengineModelCheckResult,
 } from '@/lib/api';
 import { LOCALE_OPTIONS, useI18n } from '@/lib/i18n';
@@ -86,7 +93,7 @@ const SECTION_TABS: readonly SegmentedOption<SettingsSection>[] = [
   { value: 'providers', label: '模型服务' },
 ];
 
-const PANEL_CLS = 'rounded-[12px] border border-line bg-panel p-5';
+const PANEL_CLS = 'rounded-[16px] border border-line bg-panel p-5 shadow-lm-sm sm:p-6';
 
 function FieldBlock({
   label,
@@ -119,8 +126,291 @@ function FieldBlock({
 }
 
 /* ==========================================================================
-   Section 1: 个人资料
+   Section 1: 个人资料 & 头像裁剪上传
    ========================================================================== */
+const MAX_AVATAR_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const CROP_VIEW_SIZE = 232;
+const CROP_OUTPUT_SIZE = 512;
+
+interface AvatarCropSource {
+  file: File;
+  objectUrl: string;
+  naturalW: number;
+  naturalH: number;
+}
+
+function clampAvatarOffset(
+  offset: { x: number; y: number },
+  naturalW: number,
+  naturalH: number,
+  zoom: number,
+): { x: number; y: number } {
+  const baseScale = CROP_VIEW_SIZE / Math.max(1, Math.min(naturalW, naturalH));
+  const dispW = naturalW * baseScale * zoom;
+  const dispH = naturalH * baseScale * zoom;
+  const maxX = Math.max(0, (dispW - CROP_VIEW_SIZE) / 2);
+  const maxY = Math.max(0, (dispH - CROP_VIEW_SIZE) / 2);
+  return {
+    x: Math.min(maxX, Math.max(-maxX, offset.x)),
+    y: Math.min(maxY, Math.max(-maxY, offset.y)),
+  };
+}
+
+function AvatarCropModal({
+  source,
+  saving,
+  onCancel,
+  onConfirm,
+}: {
+  source: AvatarCropSource;
+  saving: boolean;
+  onCancel: () => void;
+  onConfirm: (blob: File | Blob, filename: string) => Promise<void>;
+}) {
+  const [zoom, setZoom] = useState(1);
+  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
+
+  useEscapeLayer(
+    true,
+    () => {
+      if (!saving) onCancel();
+      return true;
+    },
+    LAYERS.SETTINGS + 2,
+  );
+
+  const baseScale = CROP_VIEW_SIZE / Math.max(1, Math.min(source.naturalW, source.naturalH));
+  const dispW = source.naturalW * baseScale * zoom;
+  const dispH = source.naturalH * baseScale * zoom;
+  const imgLeft = (CROP_VIEW_SIZE - dispW) / 2 + offset.x;
+  const imgTop = (CROP_VIEW_SIZE - dispH) / 2 + offset.y;
+
+  const applyZoom = useCallback(
+    (nextZoomRaw: number) => {
+      const nextZoom = Math.min(3, Math.max(1, Number(nextZoomRaw.toFixed(3))));
+      setZoom(nextZoom);
+      setOffset((prev) => clampAvatarOffset(prev, source.naturalW, source.naturalH, nextZoom));
+    },
+    [source.naturalH, source.naturalW],
+  );
+
+  const handleConfirmCrop = async () => {
+    if (saving) return;
+    const isUntouchedSquareGif =
+      source.file.type === 'image/gif' &&
+      zoom === 1 &&
+      Math.abs(offset.x) < 0.5 &&
+      Math.abs(offset.y) < 0.5 &&
+      source.naturalW / Math.max(1, source.naturalH) >= 0.9 &&
+      source.naturalW / Math.max(1, source.naturalH) <= 1.11;
+
+    if (isUntouchedSquareGif) {
+      await onConfirm(source.file, source.file.name || 'avatar.gif');
+      return;
+    }
+
+    const imgEl = imgRef.current;
+    if (!imgEl) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = CROP_OUTPUT_SIZE;
+    canvas.height = CROP_OUTPUT_SIZE;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const ratio = CROP_OUTPUT_SIZE / CROP_VIEW_SIZE;
+    ctx.clearRect(0, 0, CROP_OUTPUT_SIZE, CROP_OUTPUT_SIZE);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(imgEl, imgLeft * ratio, imgTop * ratio, dispW * ratio, dispH * ratio);
+
+    const exportBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/webp', 0.92);
+    });
+    if (exportBlob && exportBlob.type === 'image/webp') {
+      await onConfirm(exportBlob, 'avatar.webp');
+      return;
+    }
+    const pngBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/png');
+    });
+    if (!pngBlob) {
+      useRuntimeStore.getState().showToast('裁剪头像失败，请重试', 'warning');
+      return;
+    }
+    await onConfirm(pngBlob, 'avatar.png');
+  };
+
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="调整头像"
+      style={{ zIndex: LAYERS.SETTINGS + 2 }}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!saving && e.target === e.currentTarget) onCancel();
+      }}
+      className="fixed inset-0 flex items-center justify-center bg-scrim p-4 backdrop-blur-[6px]"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-[min(380px,calc(100vw-32px))] rounded-[22px] border border-line-strong/80 bg-elevated/98 p-6 text-fg shadow-lm-lg backdrop-blur-2xl"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h3 className="text-[15px] leading-6 font-semibold text-fg">调整头像</h3>
+            <p className="mt-0.5 text-[12px] text-fg-faint">拖动画面调整位置，滑块或滚轮缩放</p>
+          </div>
+          <IconButton
+            size="sm"
+            disabled={saving}
+            onClick={onCancel}
+            aria-label="关闭头像裁剪"
+            className="-mt-0.5 -mr-1.5 shrink-0"
+          >
+            <X className="h-4 w-4" />
+          </IconButton>
+        </div>
+
+        {/* Circular Interactive Crop Viewport */}
+        <div className="my-5 flex flex-col items-center">
+          <div
+            style={{ width: CROP_VIEW_SIZE, height: CROP_VIEW_SIZE }}
+            onWheel={(e) => {
+              e.preventDefault();
+              const delta = e.deltaY < 0 ? 0.08 : -0.08;
+              applyZoom(zoom + delta);
+            }}
+            onPointerDown={(e) => {
+              if (saving) return;
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              dragStateRef.current = {
+                pointerId: e.pointerId,
+                startX: e.clientX,
+                startY: e.clientY,
+                originX: offset.x,
+                originY: offset.y,
+              };
+            }}
+            onPointerMove={(e) => {
+              const st = dragStateRef.current;
+              if (!st || st.pointerId !== e.pointerId) return;
+              const next = clampAvatarOffset(
+                {
+                  x: st.originX + (e.clientX - st.startX),
+                  y: st.originY + (e.clientY - st.startY),
+                },
+                source.naturalW,
+                source.naturalH,
+                zoom,
+              );
+              setOffset(next);
+            }}
+            onPointerUp={(e) => {
+              if (dragStateRef.current?.pointerId === e.pointerId) {
+                dragStateRef.current = null;
+              }
+            }}
+            onPointerCancel={() => {
+              dragStateRef.current = null;
+            }}
+            className="relative overflow-hidden rounded-full border-2 border-line-strong/80 bg-control shadow-lm-md touch-none select-none cursor-grab active:cursor-grabbing"
+          >
+            <img
+              ref={imgRef}
+              src={source.objectUrl}
+              alt="头像预览"
+              draggable={false}
+              style={{
+                width: dispW,
+                height: dispH,
+                left: imgLeft,
+                top: imgTop,
+              }}
+              className="pointer-events-none absolute max-w-none select-none"
+            />
+            <div className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-inset ring-white/20" />
+          </div>
+
+          {/* Zoom Controls */}
+          <div className="mt-4 flex w-full max-w-[252px] items-center gap-2.5">
+            <button
+              type="button"
+              disabled={zoom <= 1 || saving}
+              onClick={() => applyZoom(zoom - 0.15)}
+              aria-label="缩小"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 cursor-pointer"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <input
+              type="range"
+              min={1}
+              max={3}
+              step={0.01}
+              value={zoom}
+              disabled={saving}
+              onChange={(e) => applyZoom(Number(e.target.value))}
+              aria-label="头像缩放比例"
+              className="h-1.5 flex-1 accent-[var(--lm-cta)] cursor-pointer"
+            />
+            <button
+              type="button"
+              disabled={zoom >= 3 || saving}
+              onClick={() => applyZoom(zoom + 0.15)}
+              aria-label="放大"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 cursor-pointer"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+            {(zoom > 1.001 || Math.abs(offset.x) > 0.5 || Math.abs(offset.y) > 0.5) && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  setZoom(1);
+                  setOffset({ x: 0, y: 0 });
+                }}
+                title="重置位置与缩放"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2">
+          <Button variant="ghost" size="md" disabled={saving} onClick={onCancel}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            loading={saving}
+            onClick={() => void handleConfirmCrop()}
+          >
+            保存头像
+          </Button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function ProfileSection({
   registerSave,
   onDirtyChange,
@@ -135,18 +425,116 @@ function ProfileSection({
   const user = useAuthStore((s) => s.user);
   const token = useAuthStore((s) => s.token);
   const setSession = useAuthStore((s) => s.setSession);
+  const showToast = useRuntimeStore((s) => s.showToast);
 
   const [nickname, setNickname] = useState(user?.nickname ?? '');
   const [bio, setBio] = useState(user?.preferences?.bio ?? '');
   const [email, setEmail] = useState(user?.email ?? '');
   const [phone, setPhone] = useState(user?.phone ?? '');
+  const [cropSource, setCropSource] = useState<AvatarCropSource | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarDragOver, setAvatarDragOver] = useState(false);
+
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const syncedUserIdRef = useRef<string | undefined>(user?.id);
 
   useEffect(() => {
-    setNickname(user?.nickname ?? '');
-    setBio(user?.preferences?.bio ?? '');
-    setEmail(user?.email ?? '');
-    setPhone(user?.phone ?? '');
+    if (syncedUserIdRef.current !== user?.id) {
+      syncedUserIdRef.current = user?.id;
+      setNickname(user?.nickname ?? '');
+      setBio(user?.preferences?.bio ?? '');
+      setEmail(user?.email ?? '');
+      setPhone(user?.phone ?? '');
+    }
   }, [user]);
+
+  useEffect(() => {
+    return () => {
+      if (cropSource?.objectUrl) {
+        URL.revokeObjectURL(cropSource.objectUrl);
+      }
+    };
+  }, [cropSource]);
+
+  const closeCropModal = useCallback(() => {
+    setCropSource((prev) => {
+      if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
+      return null;
+    });
+  }, []);
+
+  const handleSelectAvatarFile = useCallback(
+    (file: File | null | undefined) => {
+      if (!file) return;
+      const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+      const extOk = /\.(jpe?g|png|webp|gif)$/i.test(file.name || '');
+      if (!allowedTypes.includes(file.type.toLowerCase()) && !extOk) {
+        showToast('仅支持 JPG、PNG、WEBP 或 GIF 格式的图片', 'warning');
+        return;
+      }
+      if (file.size > MAX_AVATAR_FILE_BYTES) {
+        showToast('头像图片大小不能超过 10MB', 'warning');
+        return;
+      }
+      const objectUrl = URL.createObjectURL(file);
+      const probe = new Image();
+      probe.onload = () => {
+        setCropSource((prev) => {
+          if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
+          return {
+            file,
+            objectUrl,
+            naturalW: Math.max(1, probe.naturalWidth || 256),
+            naturalH: Math.max(1, probe.naturalHeight || 256),
+          };
+        });
+      };
+      probe.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        showToast('无法读取该图片文件，请更换其他图片', 'warning');
+      };
+      probe.src = objectUrl;
+    },
+    [showToast],
+  );
+
+  const handleUploadCroppedAvatar = useCallback(
+    async (blob: File | Blob, filename: string) => {
+      const curToken = token;
+      if (!curToken) return;
+      setAvatarBusy(true);
+      try {
+        const updated = await uploadUserAvatarApi(blob, filename);
+        if (useAuthStore.getState().token === curToken) {
+          setSession(curToken, updated);
+        }
+        closeCropModal();
+        showToast('头像已更新', 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '上传头像失败', 'warning');
+      } finally {
+        setAvatarBusy(false);
+      }
+    },
+    [closeCropModal, setSession, showToast, token],
+  );
+
+  const handleResetDefaultAvatar = useCallback(async () => {
+    const curToken = token;
+    if (!curToken || avatarBusy || !user?.avatar_url) return;
+    setAvatarBusy(true);
+    try {
+      const updated = await deleteUserAvatarApi();
+      if (useAuthStore.getState().token === curToken) {
+        setSession(curToken, updated);
+      }
+      showToast('已恢复默认头像', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '恢复默认头像失败', 'warning');
+    } finally {
+      setAvatarBusy(false);
+    }
+  }, [avatarBusy, setSession, showToast, token, user?.avatar_url]);
 
   const isDirty = useMemo(() => {
     const savedNickname = user?.nickname ?? '';
@@ -186,21 +574,91 @@ function ProfileSection({
   }, [registerSave, save]);
 
   const displayName = nickname.trim() || user?.username || 'U';
+  const hasCustomAvatar = Boolean(user?.avatar_url?.trim());
 
   return (
     <div className={PANEL_CLS}>
-      {/* Identity Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3.5">
-          <Avatar name={displayName} seed={user?.id} size={46} />
+      <input
+        ref={avatarInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          e.target.value = '';
+          handleSelectAvatarFile(picked);
+        }}
+      />
+
+      {/* Identity & Avatar Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex min-w-0 items-center gap-4">
+          <button
+            type="button"
+            disabled={avatarBusy}
+            title="点击或拖入图片更换头像"
+            aria-label="更换头像"
+            onClick={() => avatarInputRef.current?.click()}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setAvatarDragOver(true);
+            }}
+            onDragLeave={() => setAvatarDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setAvatarDragOver(false);
+              handleSelectAvatarFile(e.dataTransfer.files?.[0]);
+            }}
+            className={`group relative inline-flex h-14 w-14 shrink-0 items-center justify-center rounded-full ring-2 transition duration-150 cursor-pointer disabled:pointer-events-none ${
+              avatarDragOver
+                ? 'ring-accent ring-offset-2 ring-offset-panel'
+                : 'ring-line hover:ring-line-strong'
+            }`}
+          >
+            <Avatar src={user?.avatar_url} name={displayName} seed={user?.id} size={56} />
+            <span
+              className={`absolute inset-0 flex items-center justify-center rounded-full bg-black/42 text-white backdrop-blur-[1px] transition-opacity duration-150 ${
+                avatarBusy ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+              }`}
+            >
+              {avatarBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Camera className="h-4 w-4" />
+              )}
+            </span>
+          </button>
+
           <div className="min-w-0">
-            <div className="truncate text-[14px] font-semibold text-fg">{displayName}</div>
+            <div className="truncate text-[15px] font-semibold text-fg">{displayName}</div>
             <div className="mt-0.5 truncate text-[12px] text-fg-faint">
               @{user?.username ?? 'user'}
-              {bio.trim() ? ` · ${bio.trim()}` : ' · 头像色板根据账号自动生成'}
+              {bio.trim() ? ` · ${bio.trim()}` : ' · 支持 JPG / PNG / WEBP / GIF（最大 10MB）'}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={avatarBusy}
+                icon={<Upload className="h-3.5 w-3.5" />}
+                onClick={() => avatarInputRef.current?.click()}
+              >
+                更换头像
+              </Button>
+              {hasCustomAvatar && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={avatarBusy}
+                  onClick={() => void handleResetDefaultAvatar()}
+                >
+                  恢复默认
+                </Button>
+              )}
             </div>
           </div>
         </div>
+
         <Button
           variant="ghost"
           size="sm"
@@ -210,6 +668,15 @@ function ProfileSection({
           退出登录
         </Button>
       </div>
+
+      {cropSource && (
+        <AvatarCropModal
+          source={cropSource}
+          saving={avatarBusy}
+          onCancel={closeCropModal}
+          onConfirm={handleUploadCroppedAvatar}
+        />
+      )}
 
       <div className="my-4 h-px bg-line" />
 
@@ -542,9 +1009,9 @@ function PreferencesSection({
   );
 
   return (
-    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+    <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
       {/* Left Column: Appearance + Global Creative Instructions */}
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-5">
         {/* Card 1: 界面与外观 */}
         <div className={PANEL_CLS}>
           <div className="mb-3.5 flex items-center justify-between gap-2">
@@ -1691,7 +2158,6 @@ export function SettingsModal() {
   const goHome = useCanvasStore((s) => s.goHome);
 
   const presence = usePresence(open, 200);
-  const backdropPointerDownRef = useRef(false);
   const keepPendingByokOnCloseRef = useRef(false);
   const saveRef = useRef<(() => Promise<void>) | null>(null);
   const dirtyRef = useRef(false);
@@ -1851,19 +2317,9 @@ export function SettingsModal() {
         aria-modal="true"
         aria-label="设置"
         style={{ zIndex: LAYERS.SETTINGS }}
-        onPointerDown={(e) => {
-          backdropPointerDownRef.current = e.target === e.currentTarget;
-        }}
-        onPointerUp={(e) => {
-          if (e.target !== e.currentTarget) backdropPointerDownRef.current = false;
-        }}
-        onClick={(e) => {
-          const shouldClose = e.target === e.currentTarget && backdropPointerDownRef.current;
-          backdropPointerDownRef.current = false;
-          if (shouldClose) handleClose();
-        }}
-        className={`fixed inset-0 flex items-center justify-center p-4 transition-opacity duration-180 ${
-          presence.active ? 'bg-scrim opacity-100 backdrop-blur-[2px]' : 'pointer-events-none opacity-0'
+        onClick={(e) => e.stopPropagation()}
+        className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ${
+          presence.active ? 'bg-scrim opacity-100 backdrop-blur-[6px]' : 'pointer-events-none opacity-0'
         }`}
       >
         <div
@@ -1872,14 +2328,14 @@ export function SettingsModal() {
             if (e.key === 'Escape') return;
             e.stopPropagation();
           }}
-          className={`flex h-[min(660px,calc(100dvh-32px))] w-[min(880px,calc(100vw-32px))] flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+          className={`flex h-[min(680px,calc(100dvh-32px))] w-[min(920px,calc(100vw-32px))] sm:h-[min(680px,calc(100dvh-48px))] sm:w-[min(920px,calc(100vw-48px))] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
             presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
           }`}
         >
           {/* Top Bar */}
-          <header className="flex h-[58px] shrink-0 items-center justify-between gap-3 border-b border-line px-4 sm:gap-4 sm:px-6">
+          <header className="flex min-h-[60px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5 sm:gap-4 sm:px-7">
             <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
-              <span className="shrink-0 text-[16px] font-semibold text-fg">设置</span>
+              <span className="shrink-0 text-[16px] leading-8 font-semibold text-fg">设置</span>
               <SegmentedControl
                 className="min-w-0 shrink overflow-x-auto"
                 value={section}
@@ -1892,16 +2348,18 @@ export function SettingsModal() {
             </div>
 
             <IconButton
+              size="md"
               onClick={handleClose}
               title="关闭 (Esc)"
               aria-label="关闭设置"
+              className="-mr-1.5"
             >
               <X className="h-4 w-4" />
             </IconButton>
           </header>
 
           {/* Scrollable Body */}
-          <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-7 sm:py-6">
             <div key={`${section}-${openSessionTick}`}>
               {section === 'profile' && (
                 <ProfileSection
@@ -1933,7 +2391,7 @@ export function SettingsModal() {
 
           {/* Sticky Footer */}
           {hasFooter && (
-            <footer className="flex h-[58px] shrink-0 items-center justify-between gap-4 border-t border-line px-4 sm:px-6">
+            <footer className="flex min-h-[60px] shrink-0 items-center justify-between gap-4 border-t border-line px-5 py-3.5 sm:px-7">
               <div className="min-w-0 flex-1">
                 {saveError ? (
                   <span className="inline-flex items-center gap-1.5 text-[12px] text-danger">

@@ -130,12 +130,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
   }
 
   if (finalPrompt) {
-    if (typeof window !== 'undefined') {
-      const dockPref = window.localStorage.getItem('lumen_agent_dock_pref');
-      if (dockPref === 'open' || (dockPref !== 'closed' && window.innerWidth >= 1280)) {
-        useCanvasStore.getState().setReceptionOpen(true, { persist: false });
-      }
-    }
+    useCanvasStore.getState().setReceptionOpen(true, { persist: false });
     const receptionThreadId = created.threads[0]?.id ?? '';
     const tempMsgId = `msg_user_${Date.now()}`;
     if (receptionThreadId) {

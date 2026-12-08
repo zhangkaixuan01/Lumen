@@ -1,6 +1,5 @@
 /* ==========================================================================
-   Lumen Home Stage — Atmospheric Dual-Glow & Editorial Motion
-   Adapts seamlessly between Warm Alabaster (:root) and Cool Obsidian (.dark)
+   Lumen Home Stage — Full-Viewport Swirling Silk-Smoke Aurora & Porcelain Glass
    ========================================================================== */
 
 .lm-home-stage {
@@ -13,26 +12,65 @@
   color: var(--lm-fg);
 }
 
-.lm-home-stage::before {
-  content: "";
+.lm-home-aurora {
   position: absolute;
-  inset: -20%;
+  inset: 0;
   z-index: 0;
+  overflow: hidden;
   pointer-events: none;
-  background:
-    radial-gradient(620px 440px at 22% 18%, var(--lm-glow-warm), transparent 70%),
-    radial-gradient(720px 520px at 82% 88%, var(--lm-glow-cool), transparent 70%);
-  animation: lm-home-drift 24s ease-in-out infinite alternate;
+  /* Progressive elliptical falloff: lush in the center stage, smoothly dissolving before viewport edges */
+  -webkit-mask-image: radial-gradient(
+    52% 52% at 50% 42%,
+    #000 0%,
+    rgba(0, 0, 0, 0.98) 36%,
+    rgba(0, 0, 0, 0.64) 60%,
+    rgba(0, 0, 0, 0.2) 78%,
+    rgba(0, 0, 0, 0.03) 91%,
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    52% 52% at 50% 42%,
+    #000 0%,
+    rgba(0, 0, 0, 0.98) 36%,
+    rgba(0, 0, 0, 0.64) 60%,
+    rgba(0, 0, 0, 0.2) 78%,
+    rgba(0, 0, 0, 0.03) 91%,
+    transparent 100%
+  );
+}
+
+/* Moderate blur preserves curling smoke ribbons & folded silk creases without hard edges */
+.lm-home-aurora-canvas {
+  position: absolute;
+  inset: -4%;
+  width: 108%;
+  height: 108%;
+  filter: blur(22px) saturate(1.16);
+  transform: translate3d(0, 0, 0);
   will-change: transform;
 }
 
-@keyframes lm-home-drift {
-  0% {
-    transform: translate3d(0, 0, 0);
-  }
-  100% {
-    transform: translate3d(2%, -2%, 0);
-  }
+.dark .lm-home-aurora-canvas {
+  filter: blur(25px) saturate(1.2);
+}
+
+/* Gentle center readability cushion so headline ink stays crisp while smoke swirls all around */
+.lm-home-aurora-veil {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    360px 165px at 50% 26%,
+    rgba(255, 255, 255, 0.25) 0%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+
+.dark .lm-home-aurora-veil {
+  background: radial-gradient(
+    420px 200px at 50% 27%,
+    rgba(6, 7, 10, 0.32) 0%,
+    rgba(6, 7, 10, 0) 100%
+  );
 }
 
 @keyframes lm-caret-blink {
@@ -60,7 +98,7 @@
 @keyframes lm-home-fade-up {
   0% {
     opacity: 0;
-    transform: translate3d(0, 8px, 0);
+    transform: translate3d(0, 10px, 0);
   }
   100% {
     opacity: 1;
@@ -78,23 +116,22 @@
 }
 
 .lm-home-enter {
-  animation: lm-home-fade-up 280ms var(--ease-out-smooth) both;
+  animation: lm-home-fade-up 320ms var(--ease-out-smooth) both;
 }
 
 .lm-home-enter-delay-1 {
-  animation: lm-home-fade-up 300ms var(--ease-out-smooth) 50ms both;
+  animation: lm-home-fade-up 340ms var(--ease-out-smooth) 55ms both;
 }
 
 .lm-home-enter-delay-2 {
-  animation: lm-home-fade-up 300ms var(--ease-out-smooth) 100ms both;
+  animation: lm-home-fade-up 340ms var(--ease-out-smooth) 110ms both;
 }
 
 .lm-home-recent-in {
-  animation: lm-home-fade-in 220ms var(--ease-out-smooth) both;
+  animation: lm-home-fade-in 240ms var(--ease-out-smooth) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .lm-home-stage::before,
   .lm-typewriter-caret,
   .lm-home-enter,
   .lm-home-enter-delay-1,

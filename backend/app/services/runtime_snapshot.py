@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -53,6 +54,10 @@ async def build_canvas_runtime_snapshot(
     db: AsyncSession,
     canvas: Canvas,
     current_user_id: str | None = None,
+    *,
+    preloaded_threads: Sequence[Thread] | None = None,
+    preloaded_perm_meta: dict[str, Any] | None = None,
+    graph_preloaded: bool = False,
 ) -> dict[str, Any]:
     """Hydrate threads, messages, active/recent AgentRuns, pending confirmations & stream cursor atomically."""
     import app.api.v1.canvases as _canvases_api
@@ -64,10 +69,18 @@ async def build_canvas_runtime_snapshot(
     latest_stream_id = await _canvases_api.get_latest_stream_id(canvas_id)
 
     threads = (
-        await db.scalars(
-            select(Thread).where(Thread.canvas_id == canvas_id).order_by(Thread.created_at.asc())
+        list(preloaded_threads)
+        if preloaded_threads is not None
+        else list(
+            (
+                await db.scalars(
+                    select(Thread)
+                    .where(Thread.canvas_id == canvas_id)
+                    .order_by(Thread.created_at.asc())
+                )
+            ).all()
         )
-    ).all()
+    )
     thread_ids = [t.id for t in threads]
     messages_by_thread: dict[str, list[dict[str, Any]]] = {tid: [] for tid in thread_ids}
     if thread_ids:
@@ -167,15 +180,31 @@ async def build_canvas_runtime_snapshot(
                     healed_run_events.append((r.id, r.thread_id, req_uid))
                     healed_orphan = True
     # Heal stale (>10m, unlocked, no active TaskItem) orphan `CanvasNode.status == "generating"` nodes
-    stale_gen_nodes = list(
-        (
-            await db.scalars(
-                select(CanvasNode)
-                .where(CanvasNode.canvas_id == canvas_id, CanvasNode.status == "generating")
-                .execution_options(populate_existing=True)
+    if graph_preloaded:
+        has_generating_in_mem = any(nd.status == "generating" for nd in (canvas.nodes or ()))
+        stale_gen_nodes = (
+            list(
+                (
+                    await db.scalars(
+                        select(CanvasNode)
+                        .where(CanvasNode.canvas_id == canvas_id, CanvasNode.status == "generating")
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
             )
-        ).all()
-    )
+            if has_generating_in_mem
+            else []
+        )
+    else:
+        stale_gen_nodes = list(
+            (
+                await db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.canvas_id == canvas_id, CanvasNode.status == "generating")
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
     healed_orphan_gen_nodes: list[tuple[str, str, str]] = []
     for gnd in stale_gen_nodes:
         g_ts = gnd.updated_at or gnd.created_at
@@ -399,7 +428,11 @@ async def build_canvas_runtime_snapshot(
     if canvas.folder_id:
         folder = await db.get(CanvasFolder, canvas.folder_id)
 
-    perm_meta = await resolve_canvas_permission_metadata(db, canvas, current_user_id)
+    perm_meta = (
+        preloaded_perm_meta
+        if preloaded_perm_meta is not None
+        else await resolve_canvas_permission_metadata(db, canvas, current_user_id)
+    )
     folder_can_edit: bool | None = None
     folder_access_role: str | None = None
     folder_pending_request_id: str | None = None

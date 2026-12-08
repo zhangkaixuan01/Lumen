@@ -111,7 +111,7 @@ export function CanvasBottomRightControls({
   return (
     <div
       style={{ zIndex: settingsOpen ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
-      className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-line bg-elevated/92 p-1 shadow-lm-md backdrop-blur-md select-none"
+      className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-0.5 rounded-full border border-line-strong/70 bg-elevated/88 px-1.5 py-1 shadow-lm-md backdrop-blur-xl select-none"
     >
       {/* Zoom Controls */}
       <IconButton
@@ -127,7 +127,7 @@ export function CanvasBottomRightControls({
         type="button"
         onClick={() => void zoomTo(0.82, { duration: 200 })}
         title="点击重置缩放至 82%"
-        className="inline-flex h-7 min-w-[44px] items-center justify-center rounded-[6px] px-1 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
+        className="inline-flex h-7 min-w-[44px] items-center justify-center rounded-full px-1.5 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
       >
         {zoomPercent}%
       </button>
@@ -206,7 +206,7 @@ export function CanvasBottomRightControls({
         {settingsOpen && (
           <div
             style={{ zIndex: LAYERS.INLINE_POPOVER }}
-            className="lumen-anim-popover-up absolute right-0 bottom-[calc(100%+8px)] w-[300px] rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg"
+            className="lumen-anim-popover-up absolute right-0 bottom-[calc(100%+10px)] w-[308px] rounded-[18px] border border-line-strong/80 bg-elevated/96 p-4 text-[12px] text-fg shadow-lm-lg backdrop-blur-2xl"
           >
             <div className="mb-2.5 px-0.5 text-[13px] font-semibold text-fg">画布偏好</div>
 

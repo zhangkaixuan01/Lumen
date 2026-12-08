@@ -1,4 +1,13 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowRight,
   ArrowUp,
@@ -6,13 +15,19 @@ import {
   ChevronDown,
   Gauge,
   Globe,
+  Loader2,
+  Music,
   Paperclip,
+  Play,
   Plus,
   Sparkles,
   X,
   Zap,
+  ZoomIn,
 } from 'lucide-react';
+import type { MediaLightboxItem } from '@/components/common/MediaLightboxModal';
 import { TopNavBar } from '@/components/common/TopNavBar';
+import { HomeAuroraCanvas } from '@/components/home/HomeAuroraCanvas';
 import { Button, Skeleton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { fetchCanvases, updateUserPreferencesApi } from '@/lib/api';
@@ -21,6 +36,7 @@ import { formatRelativeTime, getCanvasCoverGradient } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { preloadCanvasStudioChunks, scheduleIdleStudioPreload } from '@/lib/preloadStudio';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import {
@@ -39,13 +55,21 @@ const DELETE_SPEED_MS = 22;
 const HOLD_AFTER_TYPED_MS = 2400;
 const PAUSE_BETWEEN_PROMPTS_MS = 550;
 
+const MediaLightboxModal = lazy(() => import('@/components/common/MediaLightboxModal'));
+
 let cachedHomeRecent: { userId: string; items: CanvasSummary[] } | null = null;
 
-function getModalityDotClass(file: File): string {
-  const { modality } = validateMediaUploadFile(file);
-  if (modality === 'video') return 'bg-mod-video';
-  if (modality === 'audio') return 'bg-mod-audio';
-  return 'bg-mod-image';
+interface HomeAttachmentItem {
+  id: string;
+  file: File;
+  objectUrl: string;
+  modality: 'image' | 'video' | 'audio';
+}
+
+function formatFileSizeShort(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function HomeLanding() {
@@ -53,6 +77,7 @@ export function HomeLanding() {
   const enterAuth = useCanvasStore((s) => s.enterAuth);
   const createAndOpenCanvas = useCanvasStore((s) => s.createAndOpenCanvas);
   const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
+  const openingCanvasId = useCanvasStore((s) => s.openingCanvasId);
 
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
@@ -77,9 +102,36 @@ export function HomeLanding() {
 
   const [prompt, setPrompt] = useState('');
   const [isComposing, setIsComposing] = useState(false);
-  const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
+  const [attachedItems, setAttachedItems] = useState<HomeAttachmentItem[]>([]);
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
+  const [everPreviewed, setEverPreviewed] = useState(false);
   const [dragOverCard, setDragOverCard] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  const liveObjectUrlsRef = useRef<Set<string>>(new Set());
+  const attachedFiles = useMemo(() => attachedItems.map((it) => it.file), [attachedItems]);
+  const lightboxItems = useMemo<MediaLightboxItem[]>(
+    () =>
+      attachedItems.map((it) => ({
+        id: it.id,
+        url: it.objectUrl,
+        modality: it.modality,
+        title: it.file.name,
+        metaText: formatFileSizeShort(it.file.size),
+        mimeType: it.file.type,
+      })),
+    [attachedItems],
+  );
+
+  useEffect(() => {
+    const urlSet = liveObjectUrlsRef.current;
+    return () => {
+      for (const u of urlSet) {
+        URL.revokeObjectURL(u);
+      }
+      urlSet.clear();
+    };
+  }, []);
 
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
@@ -162,6 +214,24 @@ export function HomeLanding() {
       cancelled = true;
     };
   }, [isAuthenticated, currentUserId]);
+
+  // Warm CanvasWorkspaceShell + InfiniteCanvas chunks during idle time once logged in
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    return scheduleIdleStudioPreload();
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    if (previewIdx === null) return;
+    setEverPreviewed(true);
+    if (attachedItems.length === 0) {
+      setPreviewIdx(null);
+      return;
+    }
+    if (previewIdx >= attachedItems.length) {
+      setPreviewIdx(attachedItems.length - 1);
+    }
+  }, [attachedItems.length, previewIdx]);
 
   // Escape layer & outside-click listener for model / thinking dropdowns
   useEscapeLayer(
@@ -282,21 +352,32 @@ export function HomeLanding() {
           }`
         : `思考 · ${activeThinkingOption.shortLabel}`;
 
+  const removeAttachmentById = useCallback((targetId: string) => {
+    setAttachedItems((prev) => {
+      const hit = prev.find((it) => it.id === targetId);
+      if (hit) {
+        URL.revokeObjectURL(hit.objectUrl);
+        liveObjectUrlsRef.current.delete(hit.objectUrl);
+      }
+      return prev.filter((it) => it.id !== targetId);
+    });
+  }, []);
+
   const appendValidFiles = (incoming: File[]) => {
-    const valid: File[] = [];
+    const valid: { file: File; modality: 'image' | 'video' | 'audio' }[] = [];
     for (const f of incoming) {
       const check = validateMediaUploadFile(f);
       if (
         check.ok &&
         (check.modality === 'image' || check.modality === 'video' || check.modality === 'audio')
       ) {
-        valid.push(f);
+        valid.push({ file: f, modality: check.modality });
       } else if (check.error) {
         useRuntimeStore.getState().showToast(check.error, 'warning');
       }
     }
     if (valid.length > 0) {
-      if (attachedFiles.length + valid.length > 6) {
+      if (attachedItems.length + valid.length > 6) {
         const limitMsg =
           locale === 'en'
             ? 'Up to 6 reference files can be attached at once'
@@ -305,7 +386,21 @@ export function HomeLanding() {
               : '最多同时附加 6 个参考素材';
         useRuntimeStore.getState().showToast(limitMsg, 'warning');
       }
-      setAttachedFiles((prev) => [...prev, ...valid].slice(0, 6));
+      setAttachedItems((prev) => {
+        const room = Math.max(0, 6 - prev.length);
+        if (room === 0) return prev;
+        const created = valid.slice(0, room).map(({ file, modality }) => {
+          const objectUrl = URL.createObjectURL(file);
+          liveObjectUrlsRef.current.add(objectUrl);
+          return {
+            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            file,
+            objectUrl,
+            modality,
+          };
+        });
+        return [...prev, ...created];
+      });
     }
   };
 
@@ -479,24 +574,25 @@ export function HomeLanding() {
 
   return (
     <div className="lm-home-stage flex flex-col">
+      {/* Full-Viewport Swirling Silk-Smoke Aurora Stage */}
+      <HomeAuroraCanvas />
+
       {/* Shared Top Navigation (h-14) */}
       <TopNavBar activeTab="home" />
 
-      {/* Scrollable Main Column */}
-      <div className="relative z-10 flex-1 overflow-y-auto">
-        <main className="mx-auto flex w-full max-w-[780px] flex-col items-center px-4 pt-8 pb-16 sm:px-6 md:pt-12 lg:pt-[76px]">
-          {/* Hero Headline & Subheadline */}
+      {/* Scrollable Main Column — optical ~28:72 vertical balance (above geometric 50:50 center) */}
+      <div className="relative z-10 flex flex-1 flex-col overflow-y-auto">
+        <div aria-hidden="true" style={{ flexGrow: 0.38 }} className="shrink-0" />
+        <main className="mx-auto flex w-full max-w-[780px] shrink-0 flex-col items-center px-4 pt-8 pb-12 sm:px-6">
+          {/* Hero Headline */}
           <div className="lm-home-enter flex flex-col items-center text-center">
-            <h1 className="text-[clamp(30px,3.6vw,44px)] leading-[1.15] font-semibold tracking-[-0.02em] text-fg">
+            <h1 className="text-[clamp(32px,3.8vw,46px)] leading-[1.14] font-semibold tracking-[-0.03em] text-fg">
               {t.home.headline}
             </h1>
-            <p className="mt-3 max-w-[600px] text-[15px] leading-relaxed text-fg-muted">
-              {t.home.subheadline}
-            </p>
           </div>
 
           {/* Two-Tier Solid-Panel Composer */}
-          <div className="lm-home-enter-delay-1 relative z-20 mt-9 w-full max-w-[740px]">
+          <div className="lm-home-enter-delay-1 relative z-30 mt-7 w-full max-w-[740px]">
             <input
               ref={homeUploadInputRef}
               type="file"
@@ -537,35 +633,85 @@ export function HomeLanding() {
                   promptInputRef.current?.focus();
                 }
               }}
-              className={`w-full rounded-[16px] border bg-panel px-[18px] pt-4 pb-3 shadow-lm-md transition-[border-color,box-shadow] duration-150 cursor-text focus-within:border-accent focus-within:ring-3 focus-within:ring-accent-ring ${
-                dragOverCard ? 'border-accent ring-3 ring-accent-ring' : 'border-line-strong'
+              className={`relative z-30 w-full rounded-[24px] border bg-white/74 dark:bg-[#12151f]/76 px-5 pt-4.5 pb-3.5 shadow-[0_20px_56px_-14px_rgba(15,18,28,0.1),0_2px_10px_rgba(15,18,28,0.04),inset_0_1px_0_rgba(255,255,255,0.92)] dark:shadow-lm-lg backdrop-blur-2xl transition-[border-color,box-shadow,background-color] duration-200 cursor-text focus-within:border-accent/45 focus-within:bg-white/88 dark:focus-within:bg-[#151824]/88 focus-within:ring-4 focus-within:ring-accent-ring ${
+                dragOverCard
+                  ? 'border-accent ring-4 ring-accent-ring'
+                  : 'border-line-strong/80 dark:border-white/12'
               }`}
             >
-              {/* Reference Media Attachment Chips */}
-              {attachedFiles.length > 0 && (
-                <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
-                  {attachedFiles.map((file, fIdx) => (
-                    <span
-                      key={`${file.name}_${fIdx}`}
-                      className="inline-flex h-7 max-w-[200px] items-center gap-2 rounded-[6px] border border-line bg-control pl-2.5 pr-1.5 text-[12px] font-medium text-fg"
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${getModalityDotClass(file)}`}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate">{file.name}</span>
+              {/* Reference Media Visual Thumbnails (Click to Enlarge) */}
+              {attachedItems.length > 0 && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="mb-3 flex flex-wrap items-center gap-2.5 cursor-default"
+                >
+                  {attachedItems.map((item, fIdx) => (
+                    <div key={item.id} className="group/att relative shrink-0">
+                      {item.modality === 'audio' ? (
+                        <button
+                          type="button"
+                          title={item.file.name}
+                          onClick={() => setPreviewIdx(fIdx)}
+                          className="flex h-14 max-w-[176px] items-center gap-2.5 rounded-[12px] border border-line bg-panel/90 px-3 text-left shadow-2xs transition-all duration-150 hover:border-line-strong hover:shadow-lm-sm cursor-zoom-in"
+                        >
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-accent-soft text-accent">
+                            <Music className="h-4 w-4" strokeWidth={1.8} />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[12px] font-medium text-fg">
+                              {item.file.name}
+                            </span>
+                            <span className="block text-[10px] text-fg-faint tabular-nums">
+                              {formatFileSizeShort(item.file.size) || 'Audio'}
+                            </span>
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          title={item.file.name}
+                          onClick={() => setPreviewIdx(fIdx)}
+                          className="relative block h-14 w-14 overflow-hidden rounded-[12px] border border-line bg-control shadow-2xs transition-all duration-150 hover:border-line-strong hover:shadow-lm-sm cursor-zoom-in"
+                        >
+                          {item.modality === 'video' ? (
+                            <>
+                              <video
+                                src={item.objectUrl}
+                                muted
+                                playsInline
+                                preload="metadata"
+                                className="h-full w-full object-cover transition-transform duration-200 group-hover/att:scale-105"
+                              />
+                              <span className="pointer-events-none absolute bottom-1 left-1 inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px]">
+                                <Play className="h-2.5 w-2.5 fill-current" />
+                              </span>
+                            </>
+                          ) : (
+                            <img
+                              src={item.objectUrl}
+                              alt={item.file.name}
+                              draggable={false}
+                              className="h-full w-full object-cover transition-transform duration-200 group-hover/att:scale-105"
+                            />
+                          )}
+                          <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 text-white opacity-0 transition-all duration-150 group-hover/att:bg-black/26 group-hover/att:opacity-100">
+                            <ZoomIn className="h-3.5 w-3.5 drop-shadow-xs" strokeWidth={2} />
+                          </span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          setAttachedFiles((prev) => prev.filter((_, i) => i !== fIdx));
+                          removeAttachmentById(item.id);
                         }}
-                        aria-label={`Remove ${file.name}`}
-                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+                        aria-label={`Remove ${item.file.name}`}
+                        className="absolute -top-1.5 -right-1.5 z-10 inline-flex h-[18px] w-[18px] items-center justify-center rounded-full border border-white/25 bg-cta text-cta-fg opacity-100 shadow-lm-sm transition-all duration-150 sm:opacity-0 sm:group-hover/att:opacity-100 hover:scale-105 focus-visible:opacity-100 cursor-pointer"
                       >
-                        <X className="h-3 w-3" strokeWidth={1.75} />
+                        <X className="h-2.5 w-2.5" strokeWidth={2.4} />
                       </button>
-                    </span>
+                    </div>
                   ))}
                 </div>
               )}
@@ -622,12 +768,12 @@ export function HomeLanding() {
               </div>
 
               {/* Bottom Composer Toolbar */}
-              <div className="mt-2.5 flex items-center gap-1.5 cursor-default">
+              <div className="mt-3 flex items-center gap-1.5 cursor-default">
                 <button
                   type="button"
                   onClick={() => homeUploadInputRef.current?.click()}
                   title={attachTooltip}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control/85 hover:text-fg cursor-pointer"
                 >
                   <Paperclip className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                   <span className="hidden sm:inline">{t.home.attachLabel}</span>
@@ -645,8 +791,9 @@ export function HomeLanding() {
                       onClick={() => {
                         setModelOpen((v) => !v);
                         setThinkingOpen(false);
+                        setMediaTierOpen(false);
                       }}
-                      className="inline-flex h-[26px] items-center gap-1 rounded-[6px] border border-line bg-control px-2.5 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:text-fg aria-expanded:border-line-strong aria-expanded:text-fg cursor-pointer"
+                      className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
                     >
                       <span>{activeModelOption.label}</span>
                       <ChevronDown
@@ -669,7 +816,7 @@ export function HomeLanding() {
                               : 'Agent 底座模型'
                         }
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                        className="lumen-anim-popover absolute top-[calc(100%+6px)] left-0 flex max-w-[calc(100vw-32px)] min-w-[236px] flex-col gap-0.5 rounded-[8px] border border-line-strong bg-elevated p-1 shadow-lm-lg"
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] left-0 flex max-w-[calc(100vw-32px)] min-w-[244px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg"
                       >
                         {AGENT_MODEL_OPTIONS.map((opt) => {
                           const isSelected = opt.id === agentModel;
@@ -732,7 +879,7 @@ export function HomeLanding() {
                         setModelOpen(false);
                         setMediaTierOpen(false);
                       }}
-                      className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border border-line bg-control px-2.5 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:text-fg aria-expanded:border-line-strong aria-expanded:text-fg cursor-pointer"
+                      className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
                     >
                       {activeThinkingOption.id === 'auto' ? (
                         <Sparkles className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
@@ -753,7 +900,7 @@ export function HomeLanding() {
                               : '思考强度'
                         }
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                        className="lumen-anim-popover absolute top-[calc(100%+6px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[184px] flex-col gap-0.5 rounded-[8px] border border-line-strong bg-elevated p-1 shadow-lm-lg sm:right-auto sm:left-0"
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[192px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg sm:right-auto sm:left-0"
                       >
                         {AGENT_THINKING_OPTIONS.map((opt) => {
                           const isSelected = opt.id === agentThinkingEffort;
@@ -833,10 +980,10 @@ export function HomeLanding() {
                           ? `${activeMediaTierOption.labelEn}: ${activeMediaTierOption.descEn}`
                           : `出片档位：${activeMediaTierOption.label}（${activeMediaTierOption.desc}）`
                       }
-                      className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         activeMediaTierOption.id === 'economy'
                           ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
-                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg aria-expanded:border-line-strong aria-expanded:text-fg'
+                          : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg'
                       }`}
                     >
                       {activeMediaTierOption.id === 'economy' ? (
@@ -860,7 +1007,7 @@ export function HomeLanding() {
                         role="listbox"
                         aria-label={locale === 'en' ? 'Media quality tier' : '出片档位'}
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                        className="lumen-anim-popover absolute top-[calc(100%+6px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[236px] flex-col gap-0.5 rounded-[8px] border border-line-strong bg-elevated p-1 shadow-lm-lg sm:right-auto sm:left-0"
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[244px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg sm:right-auto sm:left-0"
                       >
                         {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
                           const isSelected = opt.id === mediaQualityTier;
@@ -915,37 +1062,37 @@ export function HomeLanding() {
                     aria-pressed={agentWebSearch}
                     onClick={() => setAgentWebSearch(!agentWebSearch)}
                     title={webSearchTooltip}
-                    className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                       agentWebSearch
-                        ? 'border-accent/40 bg-accent-soft text-accent'
-                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                        ? 'border-accent/35 bg-accent-soft text-accent'
+                        : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
                     }`}
                   >
                     <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     <span className="hidden sm:inline">{t.home.smartSearch}</span>
                   </button>
 
-                  {/* Primary Submit Button (32x32 rounded-[8px]) */}
+                  {/* Primary Submit Capsule Button (Obsidian Ink / Pure Alabaster) */}
                   <button
                     type="submit"
                     disabled={submitting}
                     aria-label={t.home.sendAria}
-                    className="lm-press ml-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] bg-accent text-accent-fg shadow-lm-sm transition-colors hover:bg-accent-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                    className="lm-press ml-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                   >
-                    <ArrowUp className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                    <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
                   </button>
                 </div>
               </div>
             </form>
 
-            {/* 4 Text-Only Scene Preset Chips */}
-            <div className="mt-3.5 flex flex-wrap items-center justify-center gap-2">
+            {/* 4 Floating Capsule Scene Preset Chips */}
+            <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2">
               {t.home.presets.map((preset) => (
                 <button
                   key={preset.id}
                   type="button"
                   onClick={() => handleSelectPreset(preset.prompt)}
-                  className="inline-flex h-[26px] items-center rounded-[6px] border border-line bg-transparent px-2.5 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-control/60 hover:text-fg cursor-pointer"
+                  className="inline-flex h-7 items-center rounded-full border border-line bg-white/75 dark:bg-panel/72 px-3.5 text-[12px] font-medium whitespace-nowrap text-fg-muted shadow-lm-sm backdrop-blur-md transition-all duration-150 hover:-translate-y-0.5 hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                 >
                   {preset.label}
                 </button>
@@ -1001,9 +1148,9 @@ export function HomeLanding() {
                   type="button"
                   disabled={submitting}
                   onClick={() => void handleNewProjectCard()}
-                  className="lm-home-recent-in group flex w-full flex-col items-center justify-center rounded-[12px] border border-dashed border-line-strong bg-panel/50 px-6 py-9 text-center transition-colors hover:border-fg-faint hover:bg-panel disabled:pointer-events-none disabled:opacity-50 cursor-pointer"
+                  className="lm-home-recent-in group flex w-full flex-col items-center justify-center rounded-[16px] border border-dashed border-line-strong bg-white/65 dark:bg-panel/55 px-6 py-9 text-center shadow-lm-sm backdrop-blur-md transition-all duration-150 hover:border-fg-faint hover:bg-panel disabled:pointer-events-none disabled:opacity-50 cursor-pointer"
                 >
-                  <span className="mb-2.5 inline-flex h-9 w-9 items-center justify-center rounded-[8px] border border-line bg-control text-fg-muted transition-colors group-hover:text-fg">
+                  <span className="mb-2.5 inline-flex h-9 w-9 items-center justify-center rounded-full border border-line bg-panel text-fg-muted shadow-lm-sm transition-colors group-hover:text-fg">
                     <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                   </span>
                   <span className="text-[13px] font-medium text-fg">{t.home.newProject}</span>
@@ -1011,10 +1158,16 @@ export function HomeLanding() {
                 </button>
               ) : (
                 <div className="lm-home-recent-in grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  {recentCanvases.slice(0, 3).map((cvs) => (
+                  {recentCanvases.slice(0, 3).map((cvs) => {
+                    const isOpeningThis = openingCanvasId === cvs.id;
+                    return (
                     <button
                       key={cvs.id}
                       type="button"
+                      disabled={Boolean(openingCanvasId)}
+                      onPointerEnter={() => {
+                        void preloadCanvasStudioChunks().catch(() => {});
+                      }}
                       onClick={() =>
                         void openCanvasInWorkspace(cvs.id).catch((err) => {
                           useRuntimeStore
@@ -1025,9 +1178,9 @@ export function HomeLanding() {
                             );
                         })
                       }
-                      className="group flex min-w-0 flex-col text-left cursor-pointer"
+                      className="group flex min-w-0 flex-col text-left cursor-pointer disabled:cursor-wait"
                     >
-                      <div className="w-full overflow-hidden rounded-[10px] border border-line bg-panel transition-colors duration-150 group-hover:border-line-strong">
+                      <div className="relative w-full overflow-hidden rounded-[14px] border border-line bg-panel shadow-lm-sm transition-all duration-200 group-hover:-translate-y-0.5 group-hover:border-line-strong group-hover:shadow-lm-md">
                         <div
                           style={
                             cvs.cover_url
@@ -1040,6 +1193,11 @@ export function HomeLanding() {
                           }
                           className="aspect-[16/10] w-full transition-transform duration-300 ease-out group-hover:scale-[1.025]"
                         />
+                        {isOpeningThis && (
+                          <div className="absolute inset-0 flex items-center justify-center bg-panel/45 backdrop-blur-[2px]">
+                            <Loader2 className="h-5 w-5 animate-spin text-fg" />
+                          </div>
+                        )}
                       </div>
                       <div className="mt-2 truncate text-[13px] font-medium text-fg">
                         {cvs.title || t.workspace.untitledCanvas}
@@ -1048,13 +1206,30 @@ export function HomeLanding() {
                         {t.home.editedPrefix} {formatRelativeTime(cvs.updated_at, locale)}
                       </div>
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
           )}
         </main>
+        <div aria-hidden="true" className="flex-1 shrink-0" />
       </div>
+
+      {/* Fullscreen Lightbox Preview with Wheel Zoom & Multi-Asset Carousel */}
+      {(everPreviewed || previewIdx !== null) && (
+        <Suspense fallback={null}>
+          <MediaLightboxModal
+            open={previewIdx !== null}
+            index={previewIdx ?? 0}
+            items={lightboxItems}
+            onIndexChange={(nextIdx) => {
+              setPreviewIdx((cur) => (cur === null ? null : nextIdx));
+            }}
+            onClose={() => setPreviewIdx(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

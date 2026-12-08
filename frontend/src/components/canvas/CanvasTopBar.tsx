@@ -44,7 +44,6 @@ import {
   resolveEditRequestApi,
   revokeEditPermissionApi,
 } from '@/lib/api';
-import { getAvatarInitials, getAvatarStyle } from '@/lib/avatar';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -223,6 +222,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
     user_id: string;
     username: string;
     nickname: string;
+    avatar_url?: string | null;
   } | null>(null);
   const [grants, setGrants] = useState<CollaboratorGrantItem[]>([]);
   const [pendingRequests, setPendingRequests] = useState<PendingEditRequestItem[]>([]);
@@ -521,6 +521,10 @@ export const CanvasTopBar = memo(function CanvasTopBar({
       return collaborators.slice(0, 3).map((c) => ({
         id: c.user_id,
         name: c.nickname || c.username || 'U',
+        avatarUrl:
+          c.user_id === currentUser?.id
+            ? (currentUser?.avatar_url ?? c.avatar_url)
+            : c.avatar_url,
       }));
     }
     if (currentUser) {
@@ -528,6 +532,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         {
           id: currentUser.id,
           name: currentUser.nickname || currentUser.username || 'U',
+          avatarUrl: currentUser.avatar_url,
         },
       ];
     }
@@ -535,7 +540,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
   }, [collaborators, currentUser]);
 
   const secondaryBtnCls =
-    'inline-flex h-7 items-center gap-1.5 rounded-[8px] px-1.5 @[920px]/stage:px-2 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer';
+    'inline-flex h-7 items-center gap-1.5 rounded-full px-2 @[920px]/stage:px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer';
 
   const activePinList = openPinGroup ? (pinGroups.get(openPinGroup) ?? []) : [];
 
@@ -549,7 +554,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
       {/* Left Cluster: Read-Only Status Badge + Pin Color Filter Chips */}
       <div className="pointer-events-auto flex flex-wrap items-center gap-2">
         {!canEditActiveCanvas && (
-          <div className="flex h-8 items-center gap-2 rounded-[8px] border border-warn/35 bg-elevated/92 px-2.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
+          <div className="flex h-8.5 items-center gap-2 rounded-full border border-warn/35 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl">
             {activeCanvasPendingRequestId ? (
               <span className="inline-flex items-center gap-1.5 font-medium text-warn">
                 <Clock className="h-3.5 w-3.5 shrink-0" />
@@ -565,7 +570,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                   variant="primary"
                   size="sm"
                   onClick={handleOpenRequestModal}
-                  className="!h-6 !rounded-[6px] !px-2 !text-[11px]"
+                  className="!h-6 !px-2.5 !text-[11px]"
                 >
                   申请编辑权限
                 </Button>
@@ -578,7 +583,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           <div
             ref={pinWrapRef}
             data-topbar-popover="true"
-            className="relative flex h-8 items-center gap-0.5 rounded-[8px] border border-line bg-elevated/92 px-1.5 shadow-lm-md backdrop-blur-md"
+            className="relative flex h-8.5 items-center gap-0.5 rounded-full border border-line-strong/70 bg-elevated/88 px-2 shadow-lm-md backdrop-blur-xl"
           >
             {Array.from(pinGroups.entries()).map(([color, list]) => {
               const isOpen = openPinGroup === color;
@@ -594,7 +599,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                       setCollabOpen(false);
                       setOpenPinGroup((cur) => (cur === color ? null : color));
                     }}
-                    className={`inline-flex h-6 items-center gap-1.5 rounded-[6px] px-1.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                    className={`inline-flex h-6 items-center gap-1.5 rounded-full px-2 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
                       isOpen
                         ? 'bg-control text-fg'
                         : 'text-fg-muted hover:bg-control hover:text-fg'
@@ -610,8 +615,8 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         )}
       </div>
 
-      {/* Right Cluster:Unified Floating Chrome Bar */}
-      <div className="pointer-events-auto flex items-center gap-1 rounded-[10px] border border-line bg-elevated/92 px-1.5 py-1 shadow-lm-md backdrop-blur-md select-none">
+      {/* Right Cluster: Unified Floating Capsule Chrome Bar */}
+      <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2 py-1 shadow-lm-md backdrop-blur-xl select-none">
         {showCollabButton && (
           <>
             <div ref={collabWrapRef} data-topbar-popover="true" className="relative flex items-center">
@@ -624,7 +629,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                 }}
                 title="在线协作者与编辑权限管理"
                 aria-expanded={collabOpen}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-[8px] px-1.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-[12px] font-medium transition-colors cursor-pointer ${
                   collabOpen
                     ? 'bg-control text-fg'
                     : 'text-fg-muted hover:bg-control hover:text-fg'
@@ -633,16 +638,15 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                 {stackAvatars.length > 0 ? (
                   <span className="flex items-center">
                     {stackAvatars.map((av, idx) => (
-                      <span
+                      <Avatar
                         key={av.id}
-                        style={{
-                          ...getAvatarStyle(av.id || av.name),
-                          marginLeft: idx === 0 ? 0 : -6,
-                        }}
-                        className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white ring-2 ring-elevated"
-                      >
-                        {getAvatarInitials(av.name, 1)}
-                      </span>
+                        src={av.avatarUrl}
+                        name={av.name}
+                        seed={av.id || av.name}
+                        size={22}
+                        style={{ marginLeft: idx === 0 ? 0 : -6 }}
+                        className="text-[11px] ring-2 ring-elevated"
+                      />
                     ))}
                     {collaborators.length > 3 && (
                       <span className="-ml-1.5 inline-flex h-[22px] min-w-[22px] items-center justify-center rounded-full bg-control px-1 text-[10px] font-semibold text-fg-muted ring-2 ring-elevated tabular-nums">
@@ -869,6 +873,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                 <div className="flex items-center justify-between rounded-[8px] px-2 py-1.5">
                   <div className="flex min-w-0 items-center gap-2">
                     <Avatar
+                      src={currentUser.avatar_url}
                       name={currentUser.nickname || currentUser.username || 'U'}
                       seed={currentUser.id}
                       size={22}
@@ -889,6 +894,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         <Avatar
+                          src={isMe ? (currentUser?.avatar_url ?? c.avatar_url) : c.avatar_url}
                           name={c.nickname || c.username || 'U'}
                           seed={c.user_id}
                           size={22}
@@ -933,6 +939,11 @@ export const CanvasTopBar = memo(function CanvasTopBar({
             <div className="mb-2 flex items-center justify-between rounded-[8px] border border-line bg-panel px-2.5 py-1.5">
               <div className="flex min-w-0 items-center gap-2">
                 <Avatar
+                  src={
+                    permOwner?.user_id && permOwner.user_id === currentUser?.id
+                      ? (currentUser?.avatar_url ?? permOwner?.avatar_url)
+                      : permOwner?.avatar_url
+                  }
                   name={permOwner?.nickname || permOwner?.username || cleanOwnerName || 'O'}
                   seed={permOwner?.user_id || cleanOwnerName}
                   size={22}
@@ -1028,6 +1039,11 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <Avatar
+                        src={
+                          g.user_id === currentUser?.id
+                            ? (currentUser?.avatar_url ?? g.avatar_url)
+                            : g.avatar_url
+                        }
                         name={g.nickname || g.username || 'E'}
                         seed={g.user_id}
                         size={22}

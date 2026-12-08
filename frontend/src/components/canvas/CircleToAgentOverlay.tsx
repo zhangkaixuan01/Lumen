@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Check,
   Eraser,
+  Loader2,
   Mic,
   Palette,
   Trash2,
@@ -1702,16 +1703,20 @@ export function CircleToAgentOverlay({
               </IconButton>
             </Tooltip>
 
-            <Button
-              size="md"
-              variant="primary"
-              loading={submitting}
+            <button
+              type="button"
               disabled={marks.length === 0 || submitting}
-              icon={<ArrowUp className="h-3.5 w-3.5 stroke-[2.2]" />}
+              title={marks.length > 0 ? `发送 (${marks.length})` : '发送给 Agent'}
+              aria-label="发送给 Agent"
               onClick={() => void handleSendAll()}
+              className="lm-press inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
             >
-              {marks.length > 0 ? `发送 (${marks.length})` : '发送给 Agent'}
-            </Button>
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+              )}
+            </button>
           </div>
         </div>
       </div>

@@ -47,7 +47,11 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
   return (
     <header
       style={{ zIndex: LAYERS.CANVAS_FLOATING }}
-      className="relative flex h-14 w-full shrink-0 items-center justify-between border-b border-line bg-shell/80 px-3.5 backdrop-blur-md sm:px-5 md:px-8 select-none"
+      className={`relative flex h-14 w-full shrink-0 items-center justify-between px-3.5 sm:px-5 md:px-8 select-none ${
+        activeTab === 'home'
+          ? 'border-b border-line/45 bg-shell/45 backdrop-blur-xl'
+          : 'border-b border-line bg-shell/82 backdrop-blur-xl'
+      }`}
     >
       {/* Left: Brand Lockup + Inline Primary Navigation */}
       <div className="flex min-w-0 items-center gap-3 sm:gap-6">
@@ -60,15 +64,18 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
           <LumenLogo size={20} tone={isDark ? 'light' : 'dark'} showWordmark animateOnBoot />
         </button>
 
-        <nav aria-label={t.nav.mainAria} className="flex min-w-0 items-center gap-1">
+        <nav
+          aria-label={t.nav.mainAria}
+          className="flex min-w-0 items-center gap-0.5 rounded-full border border-line bg-control/75 p-0.5 backdrop-blur-md"
+        >
           <button
             type="button"
             aria-current={activeTab === 'home' ? 'page' : undefined}
             onClick={goHome}
-            className={`inline-flex h-8 items-center rounded-[8px] px-3 text-[13px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+            className={`inline-flex h-7 items-center rounded-full px-3.5 text-[13px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
               activeTab === 'home'
-                ? 'bg-control text-fg'
-                : 'text-fg-muted hover:bg-hover hover:text-fg'
+                ? 'bg-panel text-fg shadow-lm-sm'
+                : 'text-fg-muted hover:text-fg'
             }`}
           >
             {t.nav.home}
@@ -78,10 +85,10 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
             type="button"
             aria-current={activeTab === 'workspace' ? 'page' : undefined}
             onClick={handleClickWorkspace}
-            className={`inline-flex h-8 items-center rounded-[8px] px-3 text-[13px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+            className={`inline-flex h-7 items-center rounded-full px-3.5 text-[13px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
               activeTab === 'workspace'
-                ? 'bg-control text-fg'
-                : 'text-fg-muted hover:bg-hover hover:text-fg'
+                ? 'bg-panel text-fg shadow-lm-sm'
+                : 'text-fg-muted hover:text-fg'
             }`}
           >
             {t.nav.workspace}

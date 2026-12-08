@@ -195,14 +195,14 @@ export function AuthPage() {
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-canvas text-fg lg:grid lg:grid-cols-[1.05fr_1fr]">
-      {/* Left Pane: Editorial Brand & Atmospheric Canvas Stage (lg+) */}
+      {/* Left Pane: Editorial Brand & Atmospheric Prismatic Stage (lg+) */}
       <aside className="relative hidden h-full flex-col justify-between overflow-hidden border-r border-line bg-shell p-12 xl:p-16 lg:flex">
-        {/* Dual Atmospheric Glow + Subtle Canvas Dot Matrix */}
+        {/* Soft Blurred Prismatic Aurora + Subtle Canvas Dot Matrix */}
         <div
           aria-hidden="true"
           style={{
             background:
-              'radial-gradient(560px 420px at 18% 16%, var(--lm-glow-warm), transparent 72%), radial-gradient(640px 480px at 84% 88%, var(--lm-glow-cool), transparent 72%)',
+              'radial-gradient(520px 380px at 22% 20%, rgba(110, 175, 254, 0.28), transparent 72%), radial-gradient(540px 420px at 78% 46%, rgba(148, 150, 253, 0.26), transparent 72%), radial-gradient(480px 380px at 36% 84%, rgba(255, 111, 120, 0.2), transparent 72%), radial-gradient(440px 340px at 84% 88%, rgba(104, 233, 195, 0.2), transparent 72%)',
           }}
           className="pointer-events-none absolute inset-0"
         />
@@ -280,7 +280,7 @@ export function AuthPage() {
 
         {/* Centered Form Card */}
         <div className="m-auto flex w-full flex-col items-center px-4 py-8 sm:px-8">
-          <div className="w-full max-w-[400px] rounded-[16px] border border-line bg-panel p-7 shadow-lm-md">
+          <div className="w-full max-w-[408px] rounded-[24px] border border-line-strong/75 bg-panel/92 p-8 shadow-lm-lg backdrop-blur-2xl">
             {/* Form Header */}
             <div>
               <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-fg">

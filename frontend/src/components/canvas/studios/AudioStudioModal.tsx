@@ -339,20 +339,20 @@ export function AudioStudioModal() {
         backdropPointerDownRef.current = false;
         if (shouldClose) openAudioStudio(null);
       }}
-      className={`fixed inset-0 flex items-center justify-center p-4 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[2px]'
+          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
           : 'pointer-events-none opacity-0'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-24px)] w-full max-w-4xl flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[940px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
         {/* Top Header Bar */}
-        <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-line px-5">
+        <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
           {/* Left: Modality Dot + Source Node Title + Duration Spec */}
           <div className="flex min-w-0 items-center gap-2">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--lm-mod-audio)]" />
@@ -381,15 +381,16 @@ export function AudioStudioModal() {
               if (!busy) openAudioStudio(null);
             }}
             aria-label="关闭音频工坊"
+            className="-mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
         </header>
 
         {/* Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 md:grid-cols-[1fr_336px] md:overflow-hidden md:p-5">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 md:grid-cols-[1fr_348px] md:overflow-hidden">
           {/* Left Stage: Dark Studio Waveform & Audio Player */}
-          <div className="flex min-h-0 flex-col items-center justify-between rounded-[12px] border border-line bg-[#0b0c0f] p-5 text-white [color-scheme:dark]">
+          <div className="flex min-h-0 flex-col items-center justify-between rounded-[12px] border border-line bg-[#0b0c0f] p-6 text-white [color-scheme:dark]">
             <div className="flex w-full items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-white/12 bg-white/[0.06] text-[var(--lm-mod-audio)]">
@@ -568,7 +569,7 @@ export function AudioStudioModal() {
           </div>
 
           {/* Right Inspector Panel */}
-          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-4 pt-4 pb-0 md:overflow-y-auto">
+          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-5 pt-5 pb-0 md:overflow-y-auto">
             {activeTool === 'trim' ? (
               <div className="space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
@@ -739,7 +740,7 @@ export function AudioStudioModal() {
             )}
 
             {/* Sticky Primary CTA Footer */}
-            <div className="sticky bottom-0 mt-3 space-y-2 border-t border-line bg-panel pt-2.5 pb-4">
+            <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
               {activeTool === 'trim' ? (
                 <Button
                   variant="primary"

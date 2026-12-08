@@ -56,7 +56,6 @@ import { BottomTaskComposer } from '@/components/canvas/BottomTaskComposer';
 import { CanvasBottomRightControls } from '@/components/canvas/CanvasBottomRightControls';
 import { CanvasCreationRail } from '@/components/canvas/CanvasCreationRail';
 import { CanvasTopBar } from '@/components/canvas/CanvasTopBar';
-import { CircleToAgentOverlay } from '@/components/canvas/CircleToAgentOverlay';
 import { ScissorEdge } from '@/components/canvas/edges/ScissorEdge';
 import { MultiSelectToolbar } from '@/components/canvas/MultiSelectToolbar';
 import { GroupNode } from '@/components/canvas/nodes/GroupNode';
@@ -93,6 +92,11 @@ import {
 } from '@/store/useRuntimeStore';
 import type { CanvasCommentItem, LumenEdge, LumenNode } from '@/types/canvas';
 
+const CircleToAgentOverlay = lazy(() =>
+  import('@/components/canvas/CircleToAgentOverlay').then((m) => ({
+    default: m.CircleToAgentOverlay,
+  })),
+);
 const AssetLibraryDrawer = lazy(() =>
   import('@/components/overlays').then((m) => ({
     default: m.AssetLibraryDrawer,
@@ -153,6 +157,122 @@ const AudioStudioModal = lazy(() =>
     default: m.AudioStudioModal,
   })),
 );
+
+function useEverOpened(open: boolean): boolean {
+  const [ever, setEver] = useState(open);
+  useEffect(() => {
+    if (open) setEver(true);
+  }, [open]);
+  return ever || open;
+}
+
+const DeferredCanvasModals = memo(function DeferredCanvasModals({
+  getViewportCenter,
+  onFocusNode,
+}: {
+  getViewportCenter: () => { x: number; y: number };
+  onFocusNode: (nodeId: string) => void;
+}) {
+  const annotateActive = useRuntimeStore((s) => s.canvasToolMode === 'annotate');
+  const assetDrawerOpen = useRuntimeStore((s) => s.assetDrawerOpen);
+  const shareModalOpen = useRuntimeStore((s) => s.shareModalOpen);
+  const searchModalOpen = useRuntimeStore((s) => s.searchModalOpen);
+  const shortcutsModalOpen = useRuntimeStore((s) => s.shortcutsModalOpen);
+  const characterModalOpen = useRuntimeStore((s) => s.characterModalOpen);
+  const saveTemplateOpen = useRuntimeStore((s) =>
+    Boolean(s.saveTemplateModalNodeIds && s.saveTemplateModalNodeIds.length > 0),
+  );
+  const commentsModalOpen = useRuntimeStore((s) => s.commentsModalOpen);
+  const fullscreenOpen = useRuntimeStore((s) => Boolean(s.fullscreenNodeId));
+  const imageStudioOpen = useRuntimeStore((s) => Boolean(s.imageStudioNodeId));
+  const videoStudioOpen = useRuntimeStore((s) => Boolean(s.videoStudioNodeId));
+  const audioStudioOpen = useRuntimeStore((s) => Boolean(s.audioStudioNodeId));
+  const storyboardOpen = useRuntimeStore((s) => s.storyboardOpen);
+
+  const mountAnnotate = useEverOpened(annotateActive);
+  const mountAssetDrawer = useEverOpened(assetDrawerOpen);
+  const mountShare = useEverOpened(shareModalOpen);
+  const mountSearch = useEverOpened(searchModalOpen);
+  const mountShortcuts = useEverOpened(shortcutsModalOpen);
+  const mountCharacter = useEverOpened(characterModalOpen);
+  const mountSaveTemplate = useEverOpened(saveTemplateOpen);
+  const mountComments = useEverOpened(commentsModalOpen);
+  const mountFullscreen = useEverOpened(fullscreenOpen);
+  const mountImageStudio = useEverOpened(imageStudioOpen);
+  const mountVideoStudio = useEverOpened(videoStudioOpen);
+  const mountAudioStudio = useEverOpened(audioStudioOpen);
+  const mountStoryboard = useEverOpened(storyboardOpen);
+
+  return (
+    <>
+      {mountAnnotate && (
+        <Suspense fallback={null}>
+          <CircleToAgentOverlay getViewportCenter={getViewportCenter} />
+        </Suspense>
+      )}
+      {mountAssetDrawer && (
+        <Suspense fallback={null}>
+          <AssetLibraryDrawer getViewportCenter={getViewportCenter} />
+        </Suspense>
+      )}
+      {mountShare && (
+        <Suspense fallback={null}>
+          <ShareCanvasModal />
+        </Suspense>
+      )}
+      {mountSearch && (
+        <Suspense fallback={null}>
+          <NodeSearchModal onFocusNode={onFocusNode} />
+        </Suspense>
+      )}
+      {mountShortcuts && (
+        <Suspense fallback={null}>
+          <ShortcutsModal />
+        </Suspense>
+      )}
+      {mountCharacter && (
+        <Suspense fallback={null}>
+          <CharacterCardsModal />
+        </Suspense>
+      )}
+      {mountSaveTemplate && (
+        <Suspense fallback={null}>
+          <SaveTemplateModal />
+        </Suspense>
+      )}
+      {mountComments && (
+        <Suspense fallback={null}>
+          <CanvasCommentsModal onFocusNode={onFocusNode} />
+        </Suspense>
+      )}
+      {mountFullscreen && (
+        <Suspense fallback={null}>
+          <FullscreenMediaModal />
+        </Suspense>
+      )}
+      {mountImageStudio && (
+        <Suspense fallback={null}>
+          <ImageStudioModal />
+        </Suspense>
+      )}
+      {mountVideoStudio && (
+        <Suspense fallback={null}>
+          <VideoStudioModal />
+        </Suspense>
+      )}
+      {mountAudioStudio && (
+        <Suspense fallback={null}>
+          <AudioStudioModal />
+        </Suspense>
+      )}
+      {mountStoryboard && (
+        <Suspense fallback={null}>
+          <StoryboardPlayerModal />
+        </Suspense>
+      )}
+    </>
+  );
+});
 
 const NODE_TYPES = {
   mediaNode: MediaNode,
@@ -484,9 +604,9 @@ const AgentCursorOverlay = memo(function AgentCursorOverlay() {
               </svg>
               <div
                 style={{ backgroundColor: color }}
-                className={`ml-1 mt-2 flex max-w-[196px] items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11px] font-medium shadow-lm-md ${
+                className={`ml-1 mt-2 flex max-w-[196px] items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium shadow-lm-md ${
                   useDarkPillInk
-                    ? 'text-[#1c1107] ring-1 ring-black/15'
+                    ? 'text-[#0f1117] ring-1 ring-black/15'
                     : 'text-white ring-1 ring-white/25'
                 }`}
               >
@@ -655,7 +775,7 @@ const FlowStage = memo(function FlowStage({
             className="!m-0 !mr-3 !mb-15"
           >
             <div
-              className={`origin-bottom-right flex w-[224px] flex-col gap-1.5 rounded-[10px] border border-line bg-elevated/95 p-2 shadow-lm-md backdrop-blur-md transition-[opacity,transform] duration-180 ease-[var(--ease-out-smooth)] ${
+              className={`origin-bottom-right flex w-[224px] flex-col gap-1.5 rounded-[14px] border border-line-strong/70 bg-elevated/90 p-2 shadow-lm-md backdrop-blur-xl transition-[opacity,transform] duration-180 ease-[var(--ease-out-smooth)] ${
                 minimapPresence.active
                   ? 'translate-y-0 scale-100 opacity-100'
                   : 'pointer-events-none translate-y-1.5 scale-98 opacity-0'
@@ -664,12 +784,12 @@ const FlowStage = memo(function FlowStage({
               <MiniMap
                 pannable
                 zoomable
-                bgColor={isDark ? '#15161b' : '#f4f4f2'}
-                maskColor={isDark ? 'rgba(11,12,15,0.58)' : 'rgba(15,17,21,0.08)'}
+                bgColor={isDark ? '#11141c' : '#f8f9fc'}
+                maskColor={isDark ? 'rgba(6,7,10,0.58)' : 'rgba(15,18,28,0.06)'}
                 maskStrokeColor="var(--lm-accent)"
                 maskStrokeWidth={1.5}
                 style={{ width: 206, height: 120 }}
-                className="!relative !inset-auto !m-0 !overflow-hidden !rounded-[7px] !border !border-line"
+                className="!relative !inset-auto !m-0 !overflow-hidden !rounded-[10px] !border !border-line"
               />
             </div>
           </Panel>
@@ -1800,6 +1920,7 @@ function CanvasInner() {
           className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md"
         >
           <Avatar
+            src={spotlightInvite.avatar_url}
             name={spotlightInvite.nickname || spotlightInvite.username}
             seed={String(spotlightInvite.user_id)}
             size={20}
@@ -1931,6 +2052,11 @@ function CanvasInner() {
               <div className="flex items-center justify-between border-b border-line pb-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <Avatar
+                    src={
+                      activeComment.author_id && activeComment.author_id === user?.id
+                        ? (user?.avatar_url ?? activeComment.author_avatar_url)
+                        : activeComment.author_avatar_url
+                    }
                     name={activeComment.author}
                     seed={activeComment.author_id || activeComment.author}
                     size={20}
@@ -2417,25 +2543,12 @@ function CanvasInner() {
         />
       </div>
 
-      {/* Circle / Markup Annotation Overlay */}
-      <CircleToAgentOverlay getViewportCenter={getViewportCenter} />
-
-      {/* Bottom-Right View Status Bar + Modals & Studios */}
+      {/* Bottom-Right View Status Bar + On-Demand Deferred Modals & Studios */}
       <CanvasBottomRightControls onAutoLayout={() => void handleAutoLayout()} />
-      <Suspense fallback={null}>
-        <AssetLibraryDrawer getViewportCenter={getViewportCenter} />
-        <ShareCanvasModal />
-        <NodeSearchModal onFocusNode={focusNodeSmooth} />
-        <ShortcutsModal />
-        <CharacterCardsModal />
-        <SaveTemplateModal />
-        <CanvasCommentsModal onFocusNode={focusNodeSmooth} />
-        <FullscreenMediaModal />
-        <ImageStudioModal />
-        <VideoStudioModal />
-        <AudioStudioModal />
-        <StoryboardPlayerModal />
-      </Suspense>
+      <DeferredCanvasModals
+        getViewportCenter={getViewportCenter}
+        onFocusNode={focusNodeSmooth}
+      />
     </main>
   );
 }

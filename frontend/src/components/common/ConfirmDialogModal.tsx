@@ -29,7 +29,7 @@ export function ConfirmDialogModal({
       open={open}
       onClose={onCancel}
       title={title}
-      maxWidthClass="max-w-[400px]"
+      maxWidthClass="max-w-[420px]"
       zIndex={LAYERS.CONFIRM_DIALOG}
       disableClose={loading}
       dataConfirmDialog

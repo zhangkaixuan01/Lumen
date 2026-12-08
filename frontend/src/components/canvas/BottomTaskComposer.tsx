@@ -20,7 +20,6 @@ import {
   Square,
   Timer,
   TimerOff,
-  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -289,15 +288,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const addNode = useCanvasStore((s) => s.addNode);
   const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
 
-  // Primitive boolean ignoring node position: true when a single mediaNode's parameter console is open
-  const hasSingleSelectedNode = useCanvasStore(
-    (s) =>
-      s.nodes.reduce(
-        (cnt, n) => (!n.hidden && n.selected && n.type === 'mediaNode' ? cnt + 1 : cnt),
-        0,
-      ) === 1,
-  );
-
   // Primitive signature ignores node x/y so 60-120Hz dragging causes zero re-renders
   const nodeCatalogSig = useCanvasStore((s) => {
     let sig = '';
@@ -402,7 +392,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
   const mediaTierMenuRef = useRef<HTMLDivElement | null>(null);
-  const canvasUploadRef = useRef<HTMLInputElement | null>(null);
   const mentionLinkedNodesRef = useRef<Map<string, string>>(new Map());
   const mentionedCharacterIdsRef = useRef<Map<string, string>>(new Map());
 
@@ -1363,21 +1352,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const hasRefs = refItems.length > 0 || Boolean(pointAnchor);
   const canSend = composerDraft.trim().length > 0;
 
-  // Smoothly auto-yield when a single mediaNode's parameter console is open and command bar is idle
-  const shouldAutoYieldToNodeConsole =
-    canEditActiveCanvas &&
-    hasSingleSelectedNode &&
-    !expanded &&
-    !dictating &&
-    !composerDraft.trim() &&
-    uploadingCount === 0 &&
-    composerRefNodeIds.length === 0 &&
-    !pointAnchor &&
-    !approvalRunId &&
-    !isLiveRunBusy &&
-    !floatingAgentCard &&
-    pendingDeleteConfirms.length === 0;
-
   const activeModelOpt =
     AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
   const activeThinkingOpt =
@@ -1448,21 +1422,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       style={{ zIndex: LAYERS.CANVAS_FLOATING }}
       className="pointer-events-none absolute inset-x-0 bottom-5 @max-[1180px]/stage:bottom-14 flex max-h-[calc(100dvh-68px)] @max-[1180px]/stage:max-h-[calc(100dvh-104px)] flex-col items-center justify-end gap-2 px-4"
     >
-      <input
-        ref={canvasUploadRef}
-        type="file"
-        multiple
-        accept="image/*,video/*,audio/*"
-        className="hidden"
-        onChange={(e) => {
-          const picked = Array.from(e.target.files ?? []);
-          if (picked.length > 0) {
-            void uploadFilesAndBindRefs(picked, true);
-          }
-          e.target.value = '';
-        }}
-      />
-
       {/* 0. Non-intrusive Viewport Suggestion Pill (stacked cleanly above floating cards & composer) */}
       {viewportSuggestion && canvasToolMode !== 'annotate' && (
         <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 py-1.5 pr-2 pl-3 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
@@ -1755,13 +1714,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             )}
           </div>
         ) : (
-          <div
-            className={`flex shrink-0 items-end justify-center transition-[opacity,transform] duration-180 ease-[var(--ease-out-smooth)] ${
-              shouldAutoYieldToNodeConsole
-                ? 'pointer-events-none translate-y-2 opacity-0'
-                : 'pointer-events-auto translate-y-0 opacity-100'
-            }`}
-          >
+          <div className="pointer-events-auto flex shrink-0 items-end justify-center">
             {!expanded ? (
               <div
                 onClick={() => {
@@ -1774,10 +1727,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                 }}
                 onDragLeave={() => setDragOverComposer(false)}
                 onDrop={handleDropMedia}
-                className={`flex h-11 w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] items-center gap-2.5 rounded-[12px] border bg-elevated/95 px-3 shadow-lm-md backdrop-blur-md cursor-text ${
+                className={`flex h-11.5 w-[min(680px,calc(var(--lumen-stage-w,100vw)-88px))] items-center gap-2.5 rounded-full border bg-elevated/90 px-4 shadow-lm-md backdrop-blur-xl transition-[border-color,box-shadow] cursor-text ${
                   dragOverComposer
-                    ? 'border-accent ring-2 ring-accent-ring'
-                    : 'border-line-strong hover:border-fg-faint/40'
+                    ? 'border-accent ring-3 ring-accent-ring'
+                    : 'border-line-strong/80 hover:border-fg-faint/45'
                 }`}
               >
                 {hasRefs ? (
@@ -1834,7 +1787,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                     <button
                       type="button"
                       onClick={() => setReceptionOpen(true)}
-                      className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+                      className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                     >
                       <PanelRightOpen className="h-3.5 w-3.5" />
                       <span className="hidden sm:inline">展开面板</span>
@@ -1852,10 +1805,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                 }}
                 onDragLeave={() => setDragOverComposer(false)}
                 onDrop={handleDropMedia}
-                className={`relative flex w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col gap-2 rounded-[12px] border bg-elevated/95 px-3.5 pt-3 pb-2.5 shadow-lm-md backdrop-blur-md cursor-text ${
+                className={`relative flex w-[min(680px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col gap-2 rounded-[22px] border bg-elevated/92 px-4 pt-3.5 pb-3 shadow-lm-lg backdrop-blur-2xl transition-[border-color,box-shadow] cursor-text ${
                   dragOverComposer
-                    ? 'border-accent ring-2 ring-accent-ring'
-                    : 'border-line-strong focus-within:border-accent/60'
+                    ? 'border-accent ring-3 ring-accent-ring'
+                    : 'border-line-strong/80 focus-within:border-accent/55 focus-within:ring-3 focus-within:ring-accent-ring'
                 }`}
               >
                 {atMatch && mentionCandidates.length > 0 ? (
@@ -2028,9 +1981,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2"
+                  className="flex items-center justify-between gap-2 border-t border-line pt-2 whitespace-nowrap"
                 >
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     {/* Model Selector */}
                     <div ref={modelMenuRef} className="relative">
                       {modelPopoverOpen && (
@@ -2073,7 +2026,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                           setThinkingPopoverOpen(false);
                           setMediaTierPopoverOpen(false);
                         }}
-                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
+                        className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                       >
                         <span>{activeModelOpt.shortLabel}</span>
                         <ChevronDown className="h-3 w-3 opacity-70" />
@@ -2127,7 +2080,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                           setMediaTierPopoverOpen(false);
                         }}
                         title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
-                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
+                        className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                       >
                         {activeThinkingOpt.id === 'auto' ? (
                           <Sparkles className="h-3 w-3 text-accent" />
@@ -2190,10 +2143,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                           setThinkingPopoverOpen(false);
                         }}
                         title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
-                        className={`inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-[12px] font-medium cursor-pointer ${
+                        className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium cursor-pointer ${
                           activeMediaTierOpt.id === 'economy'
                             ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
-                            : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                            : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
                         }`}
                       >
                         {activeMediaTierOpt.id === 'economy' ? (
@@ -2214,26 +2167,15 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                       aria-pressed={agentWebSearch}
                       onClick={() => setAgentWebSearch(!agentWebSearch)}
                       title="开启后支持实时联网检索"
-                      className={`inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-[12px] font-medium cursor-pointer ${
+                      className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium cursor-pointer ${
                         agentWebSearch
-                          ? 'border-accent/40 bg-accent-soft text-accent'
-                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                          ? 'border-accent/35 bg-accent-soft text-accent'
+                          : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
                       }`}
                     >
                       <Globe className="h-3 w-3" />
                       <span>联网</span>
                     </button>
-
-                    {/* Upload Reference Attachment */}
-                    <Tooltip label="上传参考素材">
-                      <IconButton
-                        size="sm"
-                        aria-label="上传参考素材"
-                        onClick={() => canvasUploadRef.current?.click()}
-                      >
-                        <Upload className="h-3.5 w-3.5" />
-                      </IconButton>
-                    </Tooltip>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
@@ -2266,7 +2208,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                           setExpanded(false);
                           setReceptionOpen(true);
                         }}
-                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer"
+                        className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                       >
                         <PanelRightOpen className="h-3.5 w-3.5" />
                         <span>展开面板</span>
@@ -2275,28 +2217,31 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                     </Tooltip>
 
                     {isLiveRunBusy && effectiveRunId && effectiveRunId !== 'pending' && !canSend ? (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={stoppingRun}
-                        icon={<Square className="h-3 w-3 fill-current" />}
-                        onClick={() => void handleStopRun()}
-                      >
-                        停止
-                      </Button>
+                      <Tooltip label="停止">
+                        <button
+                          type="button"
+                          disabled={stoppingRun}
+                          aria-label="停止"
+                          onClick={() => void handleStopRun()}
+                          className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-line-strong bg-control text-fg shadow-lm-sm transition-colors hover:bg-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                        </button>
+                      </Tooltip>
                     ) : (
-                      <Button
-                        size="sm"
-                        variant="primary"
+                      <button
+                        type="button"
                         disabled={!canSend}
-                        icon={<ArrowUp className="h-3.5 w-3.5 stroke-[2.2]" />}
+                        title="发送 (Enter)"
+                        aria-label="发送"
                         onClick={(e) => {
                           e.stopPropagation();
                           void submitTaskToReception(composerDraft);
                         }}
+                        className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                       >
-                        发送
-                      </Button>
+                        <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                      </button>
                     )}
                   </div>
                 </div>

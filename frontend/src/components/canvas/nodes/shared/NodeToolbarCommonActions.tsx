@@ -1,6 +1,7 @@
 import type { ReactNode, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArrowUp,
   BookmarkPlus,
   Check,
   Copy,
@@ -20,7 +21,6 @@ import {
   Upload,
 } from 'lucide-react';
 import { TopBarIconBtn } from '@/components/canvas/nodes/shared/NodePinColorMenu';
-import { Button } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -33,7 +33,7 @@ export function NodeEmptyUploadPill({ onUploadClick }: { onUploadClick: () => vo
       <button
         type="button"
         onClick={onUploadClick}
-        className="nodrag inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg cursor-pointer"
+        className="nodrag inline-flex h-7.5 items-center gap-1.5 rounded-full border border-line-strong/80 bg-panel px-3 text-[12px] font-medium text-fg-muted shadow-lm-sm transition-colors hover:border-fg/20 hover:bg-control/75 hover:text-fg cursor-pointer"
       >
         <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
         <span>上传本地文件</span>
@@ -121,7 +121,7 @@ export function NodeComposerVoiceSendControls({
           onMouseDown={(e) => e.preventDefault()}
           onClick={onUndoPolish}
           title="撤回润色，恢复原提示词"
-          className="inline-flex h-7 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+          className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control px-2.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
         >
           <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
           <span>撤回</span>
@@ -135,7 +135,7 @@ export function NodeComposerVoiceSendControls({
           onMouseDown={(e) => e.preventDefault()}
           onClick={onPolish}
           title="AI 润色提示词"
-          className={`flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors cursor-pointer ${
+          className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
             polishing
               ? 'bg-accent-soft text-accent'
               : hasPrompt && !isBusy
@@ -164,18 +164,21 @@ export function NodeComposerVoiceSendControls({
         <Mic className={`h-3.5 w-3.5 ${dictating ? 'animate-pulse' : ''}`} strokeWidth={1.75} />
       </button>
 
-      <Button
-        variant="primary"
-        size="sm"
-        loading={isBusy}
+      <button
+        type="button"
         disabled={(!hasPrompt && !isBusy) || isBusy || polishing}
         onMouseDown={(e) => e.preventDefault()}
         onClick={onSend}
         title={sendTitle}
-        className="ml-0.5"
+        aria-label={sendTitle}
+        className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
       >
-        生成
-      </Button>
+        {isBusy ? (
+          <Loader2 className="h-4 w-4 animate-spin" />
+        ) : (
+          <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+        )}
+      </button>
     </div>
   );
 }

@@ -155,6 +155,13 @@ async def list_notifications(
             .limit(limit)
         )
     ).all()
+    actor_ids = list({n.actor_user_id for n in rows if n.actor_user_id})
+    actor_avatars: dict[str, str | None] = {}
+    if actor_ids:
+        av_rows = (
+            await db.execute(select(User.id, User.avatar_url).where(User.id.in_(actor_ids)))
+        ).all()
+        actor_avatars = {str(uid): av for uid, av in av_rows}
     return {
         "unread_count": unread_count,
         "items": [
@@ -166,6 +173,7 @@ async def list_notifications(
                 "payload": dict(n.payload or {}),
                 "is_read": n.is_read,
                 "actor_user_id": n.actor_user_id,
+                "actor_avatar_url": actor_avatars.get(n.actor_user_id) if n.actor_user_id else None,
                 "created_at": n.created_at,
             }
             for n in rows

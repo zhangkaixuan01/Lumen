@@ -313,10 +313,10 @@ export function NotificationBellPopover({
             role="dialog"
             aria-label="消息通知"
             style={{ top: pos.top, left: pos.left, zIndex: LAYERS.NOTIFICATION_POPOVER }}
-            className="lumen-anim-popover-tr fixed flex max-h-[min(520px,calc(100dvh-76px))] w-[372px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated text-[13px] text-fg shadow-lm-lg"
+            className="lumen-anim-popover-tr fixed flex max-h-[min(520px,calc(100dvh-76px))] w-[384px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated text-[13px] text-fg shadow-lm-lg"
           >
             {/* Header */}
-            <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+            <div className="flex items-center justify-between border-b border-line px-5 py-3">
               <div className="flex items-center gap-2">
                 <span className="text-[14px] font-semibold text-fg">通知</span>
                 {unreadCount > 0 && <Badge tone="accent">{unreadCount} 未读</Badge>}
@@ -382,7 +382,12 @@ export function NotificationBellPopover({
                       >
                         <div className="flex items-start gap-2.5">
                           <div className="relative mt-0.5 shrink-0">
-                            <Avatar name={actorName} seed={actorName || item.id} size={30} />
+                            <Avatar
+                              src={item.actor_avatar_url}
+                              name={actorName}
+                              seed={actorName || item.id}
+                              size={30}
+                            />
                             {!item.is_read && (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-2 ring-elevated" />
                             )}

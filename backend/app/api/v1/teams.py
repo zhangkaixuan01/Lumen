@@ -317,6 +317,7 @@ async def list_team_members(
                 "username": owner.username,
                 "nickname": owner.nickname,
                 "email": owner.email,
+                "avatar_url": owner.avatar_url,
                 "role": "owner",
                 "joined_at": team.created_at,
             }
@@ -337,6 +338,7 @@ async def list_team_members(
                 "username": u.username,
                 "nickname": u.nickname,
                 "email": u.email,
+                "avatar_url": u.avatar_url,
                 "role": "member",
                 "joined_at": tm.created_at,
             }
@@ -380,6 +382,7 @@ async def add_team_member(
             "username": target.username,
             "nickname": target.nickname,
             "email": target.email,
+            "avatar_url": target.avatar_url,
             "role": "owner",
             "joined_at": team.created_at,
         }
@@ -444,6 +447,7 @@ async def add_team_member(
         "username": target.username,
         "nickname": target.nickname,
         "email": target.email,
+        "avatar_url": target.avatar_url,
         "role": "member",
         "joined_at": tm.created_at,
     }

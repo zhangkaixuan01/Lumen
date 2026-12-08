@@ -754,20 +754,20 @@ export function VideoStudioModal() {
         backdropPointerDownRef.current = false;
         if (shouldClose) openVideoStudio(null);
       }}
-      className={`fixed inset-0 flex items-center justify-center p-3 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[2px]'
+          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
           : 'pointer-events-none opacity-0'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-24px)] w-full flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform,max-width] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
-          activeTool === 'breakdown' ? 'max-w-5xl' : 'max-w-4xl'
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform,max-width] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+          activeTool === 'breakdown' ? 'max-w-[1100px]' : 'max-w-[940px]'
         } ${presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'}`}
       >
         {/* Top Header Bar */}
-        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line px-4">
+        <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
           {/* Left: Modality Dot + Source Node Title + Duration/Ratio Spec */}
           <div className="flex min-w-0 items-center gap-2">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--lm-mod-video)]" />
@@ -799,6 +799,7 @@ export function VideoStudioModal() {
               if (!busy) openVideoStudio(null);
             }}
             aria-label="关闭视频工坊"
+            className="-mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
@@ -806,14 +807,14 @@ export function VideoStudioModal() {
 
         {/* Body */}
         <div
-          className={`grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 md:overflow-hidden ${
+          className={`grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 md:overflow-hidden ${
             activeTool === 'breakdown'
-              ? 'md:grid-cols-[minmax(0,1fr)_436px]'
-              : 'md:grid-cols-[minmax(0,1fr)_332px]'
+              ? 'md:grid-cols-[minmax(0,1fr)_448px]'
+              : 'md:grid-cols-[minmax(0,1fr)_344px]'
           }`}
         >
           {/* Media Preview Well — dark studio backdrop preserved; NEVER unmount <video ref={videoRef}> when busy */}
-          <div className="flex min-h-0 min-w-0 flex-col items-center justify-center overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] p-4 [color-scheme:dark]">
+          <div className="flex min-h-0 min-w-0 flex-col items-center justify-center overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] p-5 [color-scheme:dark]">
             {isRealVideo ? (
               <video
                 ref={videoRef}
@@ -922,7 +923,7 @@ export function VideoStudioModal() {
           </div>
 
           {/* Right Inspector Panel */}
-          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-4 pt-4 pb-0 md:overflow-y-auto">
+          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-5 pt-5 pb-0 md:overflow-y-auto">
             {activeTool === 'breakdown' && !bdResult && (
               <div className="space-y-3.5">
                 <div>
@@ -1556,7 +1557,7 @@ export function VideoStudioModal() {
             )}
 
             {/* Sticky Primary CTA Footer */}
-            <div className="sticky bottom-0 mt-3 space-y-2 border-t border-line bg-panel pt-2.5 pb-4">
+            <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
               {busy && busyMessage && (
                 <div className="flex items-center gap-2 rounded-[8px] border border-line bg-control px-3 py-2 text-[12px] font-medium text-fg">
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />

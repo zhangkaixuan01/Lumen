@@ -1,9 +1,11 @@
 import {
+  type CSSProperties,
   forwardRef,
   type HTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
   type TextareaHTMLAttributes,
+  useState,
 } from 'react';
 import { Check } from 'lucide-react';
 import { getAvatarInitials, getAvatarStyle } from '@/lib/avatar';
@@ -20,10 +22,10 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   return (
     <input
       ref={ref}
-      className={`h-8 w-full rounded-[8px] border bg-control px-3 text-[13px] text-fg outline-none transition-colors placeholder:text-fg-faint disabled:opacity-50 ${
+      className={`h-8 w-full rounded-[10px] border bg-control/65 px-3 text-[13px] text-fg outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-fg-faint disabled:opacity-50 ${
         invalid
-          ? 'border-danger focus:border-danger focus:ring-2 focus:ring-danger/25'
-          : 'border-line focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring'
+          ? 'border-danger focus:border-danger focus:ring-3 focus:ring-danger/20'
+          : 'border-line focus:border-accent/65 focus:bg-panel focus:ring-3 focus:ring-accent-ring'
       } ${className}`}
       {...rest}
     />
@@ -42,10 +44,10 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
   return (
     <textarea
       ref={ref}
-      className={`w-full rounded-[8px] border bg-control px-3 py-2 text-[13px] leading-relaxed text-fg outline-none transition-colors placeholder:text-fg-faint disabled:opacity-50 ${
+      className={`w-full rounded-[12px] border bg-control/65 px-3.5 py-2.5 text-[13px] leading-relaxed text-fg outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-fg-faint disabled:opacity-50 ${
         invalid
-          ? 'border-danger focus:border-danger focus:ring-2 focus:ring-danger/25'
-          : 'border-line focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring'
+          ? 'border-danger focus:border-danger focus:ring-3 focus:ring-danger/20'
+          : 'border-line focus:border-accent/65 focus:bg-panel focus:ring-3 focus:ring-accent-ring'
       } ${className}`}
       {...rest}
     />
@@ -193,13 +195,13 @@ export function SegmentedControl<T extends string>({
   fullWidth = false,
   className = '',
 }: SegmentedControlProps<T>) {
-  const itemH = size === 'sm' ? 'h-6 px-2.5 text-[12px]' : 'h-7 px-3 text-[12px]';
+  const itemH = size === 'sm' ? 'h-6 px-3 text-[12px]' : 'h-7 px-3.5 text-[12px]';
   return (
     <div
       role="tablist"
       className={`${
         fullWidth ? 'flex w-full' : 'inline-flex'
-      } items-center gap-0.5 rounded-[8px] border border-line bg-control p-0.5 ${className}`}
+      } items-center gap-0.5 rounded-full border border-line bg-control/85 p-0.5 ${className}`}
     >
       {options.map((opt) => {
         const active = opt.value === value;
@@ -210,7 +212,7 @@ export function SegmentedControl<T extends string>({
             role="tab"
             aria-selected={active}
             onClick={() => onChange(opt.value)}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-[6px] font-medium whitespace-nowrap transition-colors cursor-pointer ${itemH} ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${itemH} ${
               fullWidth ? 'flex-1' : ''
             } ${
               active
@@ -257,7 +259,7 @@ export function Badge({
   };
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-[6px] border px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap tabular-nums ${toneCls[tone]} ${className}`}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap tabular-nums ${toneCls[tone]} ${className}`}
     >
       {children}
     </span>
@@ -273,10 +275,10 @@ export function Chip({
   return (
     <button
       type="button"
-      className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-45 ${
+      className={`inline-flex h-[27px] items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer disabled:pointer-events-none disabled:opacity-45 ${
         active
-          ? 'border-accent/40 bg-accent-soft text-accent'
-          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+          ? 'border-accent/35 bg-accent-soft text-accent'
+          : 'border-line bg-panel/85 text-fg-muted shadow-2xs hover:border-line-strong hover:bg-panel hover:text-fg'
       } ${className}`}
       {...rest}
     >
@@ -286,18 +288,47 @@ export function Chip({
 }
 
 export function Avatar({
+  src,
   name,
   seed,
   size = 28,
   maxChars = 1,
   className = '',
+  style,
 }: {
+  src?: string | null;
   name?: string | null;
   seed?: string | null;
   size?: number;
   maxChars?: number;
   className?: string;
+  style?: CSSProperties;
 }) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const cleanSrc = src?.trim() || '';
+  const showImage = Boolean(cleanSrc) && failedSrc !== cleanSrc;
+
+  if (showImage) {
+    return (
+      <span
+        style={{
+          width: size,
+          height: size,
+          ...style,
+        }}
+        className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-control select-none ${className}`}
+      >
+        <img
+          src={cleanSrc}
+          alt={name || 'Avatar'}
+          onError={() => setFailedSrc(cleanSrc)}
+          draggable={false}
+          className="h-full w-full object-cover"
+        />
+      </span>
+    );
+  }
+
   return (
     <span
       style={{
@@ -305,6 +336,7 @@ export function Avatar({
         width: size,
         height: size,
         fontSize: Math.max(10, Math.round(size * 0.42)),
+        ...style,
       }}
       className={`inline-flex shrink-0 items-center justify-center rounded-full font-semibold text-white select-none ${className}`}
     >
@@ -333,7 +365,7 @@ export function EmptyState({
   return (
     <div className={`flex flex-col items-center justify-center px-6 py-12 text-center ${className}`}>
       {icon && (
-        <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] border border-line bg-control text-fg-muted">
+        <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-[14px] border border-line bg-panel text-fg-muted shadow-lm-sm">
           {icon}
         </div>
       )}

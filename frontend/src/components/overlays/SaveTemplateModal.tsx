@@ -448,7 +448,7 @@ export function SaveTemplateModal() {
       onClose={() => openSaveTemplateModal(null)}
       disableClose={saving}
       zIndex={LAYERS.MODAL}
-      maxWidthClass="max-w-[460px]"
+      maxWidthClass="max-w-[480px]"
       title="存为工作流模板"
       subtitle="沉淀多节点提示词、模型参数与拓扑连线结构，随时一键复用"
       footer={footerNode}

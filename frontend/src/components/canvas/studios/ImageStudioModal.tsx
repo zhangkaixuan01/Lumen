@@ -834,20 +834,20 @@ export function ImageStudioModal() {
         backdropPointerDownRef.current = false;
         if (shouldClose) openImageStudio(null);
       }}
-      className={`fixed inset-0 flex items-center justify-center p-3 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[2px]'
+          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
           : 'pointer-events-none opacity-0'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-24px)] w-full max-w-5xl flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[1080px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
         {/* Top Header Bar */}
-        <header className="flex h-12 shrink-0 items-center justify-between gap-2.5 border-b border-line px-4">
+        <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
           {/* Left: Modality Dot + Source Node Title + Resolution Spec */}
           <div className="flex min-w-0 shrink-0 items-center gap-2">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--lm-mod-image)]" />
@@ -864,7 +864,7 @@ export function ImageStudioModal() {
             <div
               role="tablist"
               aria-label="图像工坊工具切换"
-              className="inline-flex items-center gap-0.5 rounded-[8px] border border-line bg-control p-0.5"
+              className="inline-flex items-center gap-0.5 rounded-full border border-line bg-control/85 p-0.5"
             >
               {STUDIO_TOOL_OPTIONS.map((opt) => {
                 const active = opt.value === activeTool;
@@ -877,7 +877,7 @@ export function ImageStudioModal() {
                     onClick={() => {
                       if (!busy) openImageStudio(activeNode.id, opt.value);
                     }}
-                    className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-[6px] px-2 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full px-2.5 text-[12px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
                       active
                         ? 'bg-panel text-fg shadow-lm-sm'
                         : 'text-fg-muted hover:text-fg'
@@ -898,16 +898,17 @@ export function ImageStudioModal() {
               if (!busy) openImageStudio(null);
             }}
             aria-label="关闭图像工坊"
+            className="-mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
         </header>
 
         {/* Interactive Stage + Right Control Inspector */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 md:grid-cols-[minmax(0,1fr)_312px] md:overflow-hidden">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 md:grid-cols-[minmax(0,1fr)_324px] md:overflow-hidden">
           {/* Media Preview Well — dark studio backdrop preserved across themes */}
           <div
-            className={`relative flex min-h-[260px] min-w-0 items-center justify-center overflow-hidden rounded-[12px] border border-line p-3 md:min-h-0 ${
+            className={`relative flex min-h-[260px] min-w-0 items-center justify-center overflow-hidden rounded-[12px] border border-line p-4 md:min-h-0 ${
               showCheckerboardStage
                 ? 'bg-[#14161c] [color-scheme:dark] bg-[linear-gradient(45deg,#252832_25%,transparent_25%),linear-gradient(-45deg,#252832_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#252832_75%),linear-gradient(-45deg,transparent_75%,#252832_75%)] bg-[length:20px_20px] bg-[position:0_0,0_10px,10px_-10px,-10px_0]'
                 : 'bg-[#0b0c0f] [color-scheme:dark]'
@@ -1121,7 +1122,7 @@ export function ImageStudioModal() {
           </div>
 
           {/* Right Control Inspector */}
-          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-4 pt-4 pb-0 md:overflow-y-auto">
+          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-5 pt-5 pb-0 md:overflow-y-auto">
             {!canEditActiveCanvas && (
               <div className="mb-3 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] text-warn">
                 当前画布为只读浏览模式，无法生成或导出新节点。
@@ -1589,7 +1590,7 @@ export function ImageStudioModal() {
             )}
 
             {/* Sticky Primary CTA Footer */}
-            <div className="sticky bottom-0 mt-3 space-y-2 border-t border-line bg-panel pt-2.5 pb-4">
+            <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
               {activeTool === 'crop' && (
                 <Button
                   variant="primary"

@@ -64,15 +64,15 @@ export function formatRelativeTime(
 }
 
 /**
- * Six restrained atmospheric cover gradients harmonized with Direction A Obsidian & Warm Light.
+ * Six soft prismatic blurred mesh cover gradients (#6EAFFE · #9496FD · #68E9C3 · #F5FAA0 · #FF6F78).
  */
 const COVER_PALETTES = [
-  'radial-gradient(65% 60% at 72% 32%, rgba(238, 138, 69, 0.42) 0%, transparent 70%), radial-gradient(50% 50% at 24% 76%, rgba(127, 168, 214, 0.32) 0%, transparent 72%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(60% 60% at 30% 30%, rgba(95, 191, 149, 0.36) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(58% 58% at 68% 38%, rgba(217, 138, 160, 0.38) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(62% 58% at 35% 68%, rgba(164, 147, 232, 0.36) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(60% 55% at 75% 70%, rgba(227, 117, 52, 0.34) 0%, transparent 68%), radial-gradient(55% 55% at 25% 25%, rgba(160, 101, 158, 0.30) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(60% 60% at 62% 28%, rgba(127, 168, 214, 0.36) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  'radial-gradient(68% 64% at 74% 28%, rgba(148, 150, 253, 0.34) 0%, transparent 72%), radial-gradient(58% 58% at 22% 78%, rgba(110, 175, 254, 0.32) 0%, transparent 72%), radial-gradient(48% 48% at 62% 80%, rgba(255, 111, 120, 0.18) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  'radial-gradient(64% 62% at 28% 30%, rgba(104, 233, 195, 0.32) 0%, transparent 72%), radial-gradient(60% 58% at 76% 70%, rgba(110, 175, 254, 0.28) 0%, transparent 72%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  'radial-gradient(62% 60% at 70% 34%, rgba(255, 111, 120, 0.28) 0%, transparent 72%), radial-gradient(58% 58% at 26% 72%, rgba(148, 150, 253, 0.3) 0%, transparent 72%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  'radial-gradient(64% 60% at 32% 68%, rgba(148, 150, 253, 0.34) 0%, transparent 72%), radial-gradient(52% 52% at 74% 26%, rgba(245, 250, 160, 0.26) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  'radial-gradient(62% 58% at 76% 72%, rgba(104, 233, 195, 0.28) 0%, transparent 70%), radial-gradient(58% 58% at 26% 26%, rgba(148, 150, 253, 0.3) 0%, transparent 72%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  'radial-gradient(64% 62% at 64% 28%, rgba(110, 175, 254, 0.34) 0%, transparent 72%), radial-gradient(54% 54% at 28% 74%, rgba(255, 111, 120, 0.22) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
 ];
 
 export function getCanvasCoverGradient(seed: string): string {

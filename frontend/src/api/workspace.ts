@@ -1,3 +1,4 @@
+import type { RuntimeSnapshotResponse } from './agentRuns';
 import type {
   CanvasCommentItem,
   CanvasSettingsData,
@@ -124,6 +125,7 @@ export async function fetchCanvases(params?: {
   folderId?: string | null;
   rootOnly?: boolean;
   limit?: number;
+  includeGraph?: boolean;
 }): Promise<CanvasSummary[]> {
   const qs = new URLSearchParams();
   if (params?.spaceType) qs.set('space_type', params.spaceType);
@@ -131,12 +133,32 @@ export async function fetchCanvases(params?: {
   if (params?.folderId) qs.set('folder_id', params.folderId);
   if (params?.rootOnly) qs.set('root_only', 'true');
   if (params?.limit) qs.set('limit', String(params.limit));
+  qs.set('include_graph', params?.includeGraph ? 'true' : 'false');
 
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const res = await fetch(`${API_BASE}/canvases${suffix}`, {
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '加载画布列表失败'));
+  return res.json();
+}
+
+export interface CanvasBootstrapResponse {
+  canvas: CanvasSummary;
+  runtime: RuntimeSnapshotResponse | null;
+}
+
+export async function fetchCanvasBootstrap(canvasId: string): Promise<CanvasBootstrapResponse> {
+  const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/bootstrap`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    const err = new Error(await parseErrorMessage(res, '加载画布详情失败')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
   return res.json();
 }
 

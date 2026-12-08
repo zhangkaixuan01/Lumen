@@ -780,7 +780,7 @@ export function FloatingAgentReplyCard({
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="lumen-anim-pill-float pointer-events-auto flex min-h-0 max-h-[calc(100dvh-148px)] w-full flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-3.5 shadow-lm-md @container/copilot"
+      className="lumen-anim-pill-float pointer-events-auto flex min-h-0 max-h-[calc(100dvh-148px)] w-full flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-[18px] shadow-lm-md @container/copilot"
     >
       {/* Header Bar */}
       <div className="mb-2.5 flex shrink-0 items-center justify-between gap-2">

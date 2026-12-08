@@ -82,7 +82,7 @@ export function LumenLogo({
     return () => window.clearTimeout(timer);
   }, [playingIntro]);
 
-  const wordFill = tone === 'light' ? '#FFFFFF' : '#040000';
+  const wordFill = tone === 'light' ? '#FFFFFF' : '#0F1117';
 
   if (showWordmark) {
     const computedWidth = Math.round(size * LOCKUP_ASPECT * 100) / 100;
@@ -101,19 +101,16 @@ export function LumenLogo({
           <linearGradient
             id={gradId}
             x1="0.04"
-            y1="43.31"
+            y1="78.0"
             x2="86.61"
-            y2="43.31"
+            y2="10.0"
             gradientUnits="userSpaceOnUse"
           >
-            <stop offset="0" stopColor="#e37534" />
-            <stop offset="0.35" stopColor="#d83e56" />
-            <stop offset="0.46" stopColor="#c45274" />
-            <stop offset="0.59" stopColor="#ac6092" />
-            <stop offset="0.66" stopColor="#a0659e" />
-            <stop offset="0.8" stopColor="#856eaa" />
-            <stop offset="0.92" stopColor="#6e74af" />
-            <stop offset="1" stopColor="#6474b1" />
+            <stop offset="0" stopColor="#58E2BD" />
+            <stop offset="0.24" stopColor="#6EAFFE" />
+            <stop offset="0.52" stopColor="#9496FD" />
+            <stop offset="0.78" stopColor="#D97BF2" />
+            <stop offset="1" stopColor="#FF6F78" />
           </linearGradient>
         </defs>
 
@@ -168,19 +165,16 @@ export function LumenLogo({
         <linearGradient
           id={gradId}
           x1="0.04"
-          y1="43.31"
+          y1="78.0"
           x2="86.61"
-          y2="43.31"
+          y2="10.0"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0" stopColor="#e37534" />
-          <stop offset="0.35" stopColor="#d83e56" />
-          <stop offset="0.46" stopColor="#c45274" />
-          <stop offset="0.59" stopColor="#ac6092" />
-          <stop offset="0.66" stopColor="#a0659e" />
-          <stop offset="0.8" stopColor="#856eaa" />
-          <stop offset="0.92" stopColor="#6e74af" />
-          <stop offset="1" stopColor="#6474b1" />
+          <stop offset="0" stopColor="#58E2BD" />
+          <stop offset="0.24" stopColor="#6EAFFE" />
+          <stop offset="0.52" stopColor="#9496FD" />
+          <stop offset="0.78" stopColor="#D97BF2" />
+          <stop offset="1" stopColor="#FF6F78" />
         </linearGradient>
       </defs>
 

@@ -455,14 +455,14 @@ export function CanvasCommentsModal({
       onKeyDown={(e) => {
         if (e.key !== 'Escape') e.stopPropagation();
       }}
-      className={`fixed top-13 bottom-3 flex w-[min(368px,calc(100vw-24px))] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,right] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed top-13 bottom-3 flex w-[min(384px,calc(100vw-24px))] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,right] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
           ? 'translate-x-0 scale-100 opacity-100'
           : 'pointer-events-none translate-x-2 scale-[0.98] opacity-0'
       }`}
     >
       {/* Header */}
-      <header className="flex flex-col gap-2.5 border-b border-line px-3.5 pt-3.5 pb-3">
+      <header className="flex flex-col gap-3 border-b border-line px-[18px] pt-4 pb-3.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] border border-accent/25 bg-accent-soft text-accent">
@@ -490,6 +490,7 @@ export function CanvasCommentsModal({
               size="sm"
               onClick={() => setCommentsModalOpen(false)}
               aria-label="关闭审片批注"
+              className="-mr-1"
             >
               <X className="h-4 w-4" />
             </IconButton>
@@ -527,7 +528,7 @@ export function CanvasCommentsModal({
       </header>
 
       {/* Composer (Works for BOTH editors & read-only team reviewers) */}
-      <div className="border-b border-line bg-panel/60 p-3">
+      <div className="border-b border-line bg-panel/60 px-[18px] py-3.5">
         <div className="mb-2 flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
             {composerTargetNode ? (
@@ -602,7 +603,7 @@ export function CanvasCommentsModal({
       </div>
 
       {/* Comments Feed */}
-      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-[18px]">
         {loading && comments.length === 0 ? (
           <div className="space-y-2.5">
             <Skeleton className="h-28 w-full rounded-[10px]" />
@@ -643,6 +644,11 @@ export function CanvasCommentsModal({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
                     <Avatar
+                      src={
+                        c.author_id && c.author_id === currentUserId
+                          ? (currentUser?.avatar_url ?? c.author_avatar_url)
+                          : c.author_avatar_url
+                      }
                       name={c.author || '协作者'}
                       seed={c.author_id || c.author || c.id}
                       size={26}
@@ -695,6 +701,11 @@ export function CanvasCommentsModal({
                         <div className="flex items-center justify-between gap-1.5">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <Avatar
+                              src={
+                                rep.author_id && rep.author_id === currentUserId
+                                  ? (currentUser?.avatar_url ?? rep.author_avatar_url)
+                                  : rep.author_avatar_url
+                              }
                               name={rep.author}
                               seed={rep.author_id || rep.author || rep.id}
                               size={18}

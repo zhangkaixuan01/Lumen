@@ -279,10 +279,10 @@ export function CandidateComparisonCard({
                       [nd.id],
                     );
                   }}
-                  className={`inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                  className={`inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-full text-[12px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
                     isSelectedCard
                       ? 'border border-ok/30 bg-ok/12 text-ok'
-                      : 'lm-press bg-accent text-accent-fg hover:bg-accent-hover disabled:opacity-45'
+                      : 'lm-press bg-cta text-cta-fg shadow-lm-cta hover:bg-cta-hover disabled:opacity-45'
                   }`}
                 >
                   <Check className="h-3.5 w-3.5" strokeWidth={2} />

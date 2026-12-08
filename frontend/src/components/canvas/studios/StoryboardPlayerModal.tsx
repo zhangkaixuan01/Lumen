@@ -1007,8 +1007,8 @@ export function StoryboardPlayerModal() {
     .print-btn {
       appearance: none;
       border: 0;
-      border-radius: 8px;
-      background: #c55a17;
+      border-radius: 999px;
+      background: #111318;
       color: #ffffff;
       font-size: 13px;
       font-weight: 600;
@@ -1277,15 +1277,15 @@ export function StoryboardPlayerModal() {
         backdropPointerDownRef.current = false;
         if (shouldClose) closeStoryboardPlayer();
       }}
-      className={`fixed inset-0 flex items-center justify-center p-4 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[2px]'
+          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
           : 'pointer-events-none opacity-0'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-24px)] w-full max-w-5xl flex-col overflow-hidden rounded-[16px] border border-line-strong bg-shell text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[1080px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
@@ -1301,21 +1301,21 @@ export function StoryboardPlayerModal() {
         )}
 
         {/* Header */}
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-control text-accent">
+        <header className="flex shrink-0 items-start justify-between gap-4 border-b border-line px-6 pt-5 pb-4">
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-control text-accent">
               <Clapperboard className="h-4 w-4" />
             </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="truncate text-[14px] font-semibold text-fg">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="truncate text-[15px] leading-6 font-semibold text-fg">
                   分镜连播预览与一键粗剪导出
                 </h2>
                 <Badge className="tabular-nums">
                   共 {sequenceNodes.length} 镜 · 约 {formatDurationClock(totalDuration)}
                 </Badge>
               </div>
-              <p className="truncate text-[12px] text-fg-muted">
+              <p className="mt-1 truncate text-[12px] leading-relaxed text-fg-muted">
                 已按画布连线拓扑与从左到右顺序自动编排镜头，可自由调序、挂载音轨字幕并导出 MP4 或图文分镜单
               </p>
             </div>
@@ -1325,13 +1325,14 @@ export function StoryboardPlayerModal() {
             disabled={exporting || preparingPdf}
             onClick={closeStoryboardPlayer}
             aria-label="关闭分镜粗剪台"
+            className="-mt-0.5 -mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
         </header>
 
         {/* Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 lg:grid-cols-[1fr_336px] lg:overflow-hidden lg:p-5">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 lg:grid-cols-[1fr_348px] lg:overflow-hidden">
           {/* Left: Sequential Video Stage + Segmented Timeline + Shot Strip */}
           <div className="flex min-h-0 min-w-0 flex-col gap-3 lg:overflow-y-auto">
             <div
@@ -1664,7 +1665,7 @@ export function StoryboardPlayerModal() {
           </div>
 
           {/* Right: Audio Track + Subtitle Burn + Rough-Cut MP4 + Storyboard Sheet Export */}
-          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel p-4 lg:overflow-y-auto">
+          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel p-5 lg:overflow-y-auto">
             <div className="space-y-3.5">
               {/* Optional Audio Soundtrack Selector */}
               <div className="space-y-1.5">
@@ -1798,7 +1799,7 @@ export function StoryboardPlayerModal() {
                         download={`${(exportTitle.trim() || '粗剪成片').replace(/[\\/:*?"<>|]/g, '_')}.mp4`}
                         target="_blank"
                         rel="noreferrer"
-                        className="lm-press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg shadow-lm-sm transition-colors hover:bg-accent-hover"
+                        className="lm-press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition-colors hover:bg-cta-hover"
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>下载 MP4 成片</span>

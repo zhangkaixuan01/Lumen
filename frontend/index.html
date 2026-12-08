@@ -5,11 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="Lumen — 多模态无限画布与智能创作工作台" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <title>Lumen — 从一句话，到一部片子</title>
+    <title>Lumen — 让未知，自然浮现</title>
     <script>
       (function () {
         try {
-          var m = localStorage.getItem('lumen_theme_mode') || 'dark';
+          try {
+            localStorage.removeItem('lumen_theme_mode');
+          } catch (e) {}
+          var m = localStorage.getItem('lumen_theme_mode_v2') || 'light';
           var d =
             m === 'dark' ||
             (m === 'system' &&
@@ -19,7 +22,7 @@
           r.classList.toggle('dark', d);
           r.dataset.theme = d ? 'dark' : 'light';
           r.style.colorScheme = d ? 'dark' : 'light';
-          r.style.backgroundColor = d ? '#0b0c0f' : '#f4f4f2';
+          r.style.backgroundColor = d ? '#06070a' : '#f8f9fc';
           var loc = localStorage.getItem('lumen_locale');
           if (loc === 'zh-CN' || loc === 'zh-TW' || loc === 'en') r.lang = loc;
         } catch (e) {}

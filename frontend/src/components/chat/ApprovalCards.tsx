@@ -185,7 +185,7 @@ export function InlineWaitingApprovalBanner({
               type="button"
               disabled={isBusy}
               onClick={() => onReject(runId)}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line-strong/80 bg-panel px-3 text-[12px] font-medium text-fg shadow-lm-sm transition hover:bg-control/75 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
             >
               {rejectingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
               <span>跳过生成</span>
@@ -194,7 +194,7 @@ export function InlineWaitingApprovalBanner({
               type="button"
               disabled={isBusy}
               onClick={() => onApprove(runId)}
-              className="lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+              className="lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
             >
               {approvingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
               <span>{approvingRunId === runId ? '确认中...' : '全部生成'}</span>
@@ -577,10 +577,10 @@ export function InlineWaitingApprovalBanner({
                     : {}),
                 });
               }}
-              className={`lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2.5 text-[12px] font-medium transition disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed ${
+              className={`lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-3 text-[12px] font-medium transition disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed ${
                 selectedCount === 0
-                  ? 'border border-line-strong bg-control text-fg hover:bg-hover'
-                  : 'bg-accent text-accent-fg hover:bg-accent-hover'
+                  ? 'border border-line-strong bg-panel text-fg shadow-lm-sm hover:bg-control/75'
+                  : 'bg-cta text-cta-fg shadow-lm-cta hover:bg-cta-hover'
               }`}
             >
               {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
@@ -1104,7 +1104,7 @@ export function FloatingWaitingApprovalCard({
                     : undefined,
                 );
               }}
-              className="lm-press inline-flex h-8 items-center gap-1 rounded-[8px] bg-accent px-3.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover disabled:opacity-50 cursor-pointer tabular-nums"
+              className="lm-press inline-flex h-8 items-center gap-1 rounded-full bg-cta px-4 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-50 cursor-pointer tabular-nums"
             >
               {approvingRunId === approvalRunId && <Loader2 className="h-3 w-3 animate-spin" />}
               <span>

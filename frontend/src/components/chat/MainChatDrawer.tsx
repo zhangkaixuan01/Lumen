@@ -2487,10 +2487,10 @@ export function MainChatDrawer({
                 handleAddFiles(dropped);
               }
             }}
-            className={`relative flex flex-col gap-2 rounded-[12px] border bg-panel px-3 pt-2.5 pb-2 shadow-lm-sm transition-[border-color,box-shadow] duration-150 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent-ring ${
+            className={`relative flex flex-col gap-2 rounded-[20px] border bg-panel px-3.5 pt-3 pb-2.5 shadow-lm-sm transition-[border-color,box-shadow] duration-150 focus-within:border-accent/55 focus-within:ring-3 focus-within:ring-accent-ring ${
               dragOverInput
-                ? 'border-accent bg-accent-soft/40 ring-2 ring-accent-ring'
-                : 'border-line-strong'
+                ? 'border-accent bg-accent-soft/40 ring-3 ring-accent-ring'
+                : 'border-line-strong/85'
             }`}
           >
             {receptionOpen && atMatch && mentionCandidates.length > 0 ? (
@@ -2736,10 +2736,10 @@ export function MainChatDrawer({
                       setAgentThinkingMenuOpen(false);
                     }}
                     title="添加参考或管理角色卡"
-                    className={`flex h-[26px] w-[26px] items-center justify-center rounded-[6px] border transition-colors cursor-pointer ${
+                    className={`flex h-[26px] w-[26px] items-center justify-center rounded-full border transition-colors cursor-pointer ${
                       plusMenuOpen
                         ? 'border-line-strong bg-control text-fg'
-                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                        : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
                     }`}
                   >
                     <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -2797,7 +2797,7 @@ export function MainChatDrawer({
                       setPlusMenuOpen(false);
                     }}
                     title={`Agent 底座模型：${activeAgentModelOpt.label}`}
-                    className="inline-flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                    className="inline-flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                   >
                     <span className="truncate">
                       {isCompactComposer ? activeAgentModelOpt.shortLabel : activeAgentModelOpt.label}
@@ -2865,8 +2865,8 @@ export function MainChatDrawer({
                       setPlusMenuOpen(false);
                     }}
                     title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
-                    className={`inline-flex h-[26px] items-center rounded-[6px] border border-line bg-control text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer ${
-                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                    className={`inline-flex h-[26px] items-center rounded-full border border-line bg-control/75 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer ${
+                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
                     }`}
                   >
                     {activeThinkingOpt.id === 'auto' ? (
@@ -2934,12 +2934,12 @@ export function MainChatDrawer({
                       setPlusMenuOpen(false);
                     }}
                     title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
-                    className={`inline-flex h-[26px] items-center rounded-[6px] border text-[12px] font-medium transition-colors cursor-pointer ${
-                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                    className={`inline-flex h-[26px] items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
+                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
                     } ${
                       activeMediaTierOpt.id === 'economy'
                         ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
-                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                        : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
                     }`}
                   >
                     {activeMediaTierOpt.id === 'economy' ? (
@@ -2960,12 +2960,12 @@ export function MainChatDrawer({
                   aria-pressed={agentWebSearch}
                   onClick={() => setAgentWebSearch(!agentWebSearch)}
                   title="开启后支持实时联网搜索与网页抓取（¥0.005/次）"
-                  className={`inline-flex h-[26px] shrink-0 items-center rounded-[6px] border text-[12px] font-medium transition-colors cursor-pointer ${
-                    receptionWidth < 420 ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                  className={`inline-flex h-[26px] shrink-0 items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
+                    receptionWidth < 420 ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
                   } ${
                     agentWebSearch
-                      ? 'border-accent/40 bg-accent-soft text-accent'
-                      : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                      ? 'border-accent/35 bg-accent-soft text-accent'
+                      : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
                   }`}
                 >
                   <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
@@ -2986,7 +2986,7 @@ export function MainChatDrawer({
                       setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
                     }}
                     aria-label="圈画给 Agent"
-                    className={`flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors cursor-pointer ${
+                    className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
                       canvasToolMode === 'annotate'
                         ? 'bg-accent-soft text-accent'
                         : 'text-fg-muted hover:bg-control hover:text-fg'
@@ -3001,7 +3001,7 @@ export function MainChatDrawer({
                     type="button"
                     onClick={toggleDictation}
                     aria-label="语音输入"
-                    className={`flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors cursor-pointer ${
+                    className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
                       dictating
                         ? 'bg-danger text-white animate-pulse'
                         : 'text-fg-muted hover:bg-control hover:text-fg'
@@ -3017,7 +3017,7 @@ export function MainChatDrawer({
                       type="button"
                       onClick={() => void handleStopActiveRun()}
                       aria-label="停止本次回复"
-                      className="flex h-7 w-7 items-center justify-center rounded-[8px] border border-line-strong bg-control text-fg transition-colors hover:bg-hover cursor-pointer"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-line-strong bg-control text-fg transition-colors hover:bg-hover cursor-pointer"
                     >
                       <Square className="h-3 w-3 fill-current" />
                     </button>
@@ -3030,16 +3030,13 @@ export function MainChatDrawer({
                     onClick={() => void sendPrompt(input, undefined, false, true)}
                     disabled={!canSendComposer}
                     title={isRunBusy ? '发送插话（将在下一步处理）' : '发送 (Enter)'}
-                    className={`lm-press ml-0.5 flex h-7 w-7 items-center justify-center rounded-[8px] transition cursor-pointer ${
-                      canSendComposer
-                        ? 'bg-accent text-accent-fg hover:bg-accent-hover'
-                        : 'bg-control text-fg-faint opacity-50 cursor-not-allowed'
-                    }`}
+                    aria-label="发送"
+                    className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                   >
                     {awaitingSendUploads ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
-                      <ArrowUp className="h-4 w-4" strokeWidth={2} />
+                      <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
                     )}
                   </button>
                 )}

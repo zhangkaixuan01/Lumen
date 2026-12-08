@@ -642,6 +642,7 @@ async def list_resource_collaborators(
         "user_id": owner_user.id if owner_user else (owner_id or ""),
         "username": owner_user.username if owner_user else "",
         "nickname": owner_user.nickname if owner_user else "",
+        "avatar_url": owner_user.avatar_url if owner_user else None,
     }
 
     grant_clauses = [
@@ -719,6 +720,7 @@ async def list_resource_collaborators(
                 "user_id": u.id,
                 "username": u.username,
                 "nickname": u.nickname,
+                "avatar_url": u.avatar_url,
                 "scope": g.resource_type,
                 "inherited_from_folder": bool(
                     resource_type == "canvas" and g.resource_type == "folder"
@@ -738,6 +740,7 @@ async def list_resource_collaborators(
                 "user_id": u.id,
                 "username": u.username,
                 "nickname": u.nickname,
+                "avatar_url": u.avatar_url,
                 "message": r.message,
                 "resource_type": r.resource_type,
                 "created_at": r.created_at,
@@ -949,6 +952,7 @@ async def grant_edit_permission_direct(
         "user_id": target_user.id,
         "username": target_user.username,
         "nickname": target_user.nickname,
+        "avatar_url": target_user.avatar_url,
         "scope": payload.resource_type,
         "inherited_from_folder": False,
         "granted_at": grant.created_at,

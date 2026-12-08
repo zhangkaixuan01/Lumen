@@ -5,12 +5,12 @@ import type { CSSProperties } from 'react';
  * Deterministically hashed by user/team identifier so every collaborator keeps a stable hue.
  */
 const AVATAR_GRADIENTS: readonly [string, string][] = [
-  ['#e37534', '#a0659e'],
-  ['#c45274', '#6474b1'],
-  ['#5fbf95', '#3b8fb0'],
-  ['#856eaa', '#4f5fa3'],
-  ['#d87a4a', '#b84a62'],
-  ['#5b8bc4', '#7a68b0'],
+  ['#5B9CFE', '#8C8EFB'],
+  ['#8D8FFB', '#F46E8C'],
+  ['#42CCA5', '#5C9EFE'],
+  ['#7A7DF7', '#5A67E8'],
+  ['#FF6F78', '#B87BF6'],
+  ['#57A3FB', '#4FC6AC'],
 ];
 
 export function getAvatarGradient(seed?: string | null): string {

@@ -217,6 +217,33 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
                 )
             ).json()
             assert [c["id"] for c in def_canvases] == [c_f2["id"]]
+
+            # Lightweight list mode (`include_graph=false`) skips node/edge graph loading
+            await client.post(
+                f"/api/v1/canvases/{tc_sss['id']}/nodes",
+                json={"node_type": "text", "title": "测试脚本节点", "position_x": 120, "position_y": 160},
+                headers=headers,
+            )
+            slim_list = (
+                await client.get(
+                    f"/api/v1/canvases?space_type=team&team_id={t_sss['id']}&root_only=true&include_graph=false",
+                    headers=headers,
+                )
+            ).json()
+            assert len(slim_list) == 1
+            assert slim_list[0]["id"] == tc_sss["id"]
+            assert slim_list[0]["nodes"] == []
+
+            # Single-roundtrip atomic bootstrap returns full graph + runtime snapshot
+            boot_res = await client.get(
+                f"/api/v1/canvases/{tc_sss['id']}/bootstrap",
+                headers=headers,
+            )
+            assert boot_res.status_code == 200
+            boot_body = boot_res.json()
+            assert boot_body["canvas"]["id"] == tc_sss["id"]
+            assert len(boot_body["canvas"]["nodes"]) == 1
+            assert isinstance(boot_body["runtime"]["threads"], list)
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()

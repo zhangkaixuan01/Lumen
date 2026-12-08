@@ -160,22 +160,22 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
       onKeyDown={(e) => {
         if (e.key !== 'Escape') e.stopPropagation();
       }}
-      className={`fixed inset-0 flex items-start justify-center p-4 pt-[13vh] transition-opacity duration-180 ${
+      className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ${
         prefsPresence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[2px]'
+          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
           : 'pointer-events-none opacity-0'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-full max-w-[520px] overflow-hidden rounded-[16px] border border-line-strong bg-shell text-[13px] text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex max-h-[min(540px,calc(100dvh-32px))] sm:max-h-[min(540px,calc(100dvh-48px))] w-full max-w-[540px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-[13px] text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           prefsPresence.active
-            ? 'translate-y-0 scale-100 opacity-100'
-            : '-translate-y-1.5 scale-[0.98] opacity-0'
+            ? 'scale-100 opacity-100'
+            : 'scale-[0.98] opacity-0'
         }`}
       >
         {/* Top Search Input Row */}
-        <div className="flex h-12 items-center gap-2.5 border-b border-line px-4">
+        <div className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-6">
           <Search className="h-4 w-4 shrink-0 text-fg-faint" />
           <input
             type="text"
@@ -208,7 +208,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
               }
             }}
             placeholder="搜索节点标题、提示词或文本内容..."
-            className="flex-1 bg-transparent text-[14px] text-fg placeholder:text-fg-faint outline-none"
+            className="flex-1 bg-transparent text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none"
           />
           {q && (
             <button
@@ -223,13 +223,18 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
             </button>
           )}
           <Kbd className="hidden sm:inline-flex">Esc</Kbd>
-          <IconButton size="sm" onClick={() => setOpen(false)} aria-label="关闭搜索">
+          <IconButton
+            size="sm"
+            onClick={() => setOpen(false)}
+            aria-label="关闭搜索"
+            className="-mr-1.5"
+          >
             <X className="h-4 w-4" />
           </IconButton>
         </div>
 
         {/* Type Filter Chips */}
-        <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
+        <div className="flex shrink-0 items-center justify-between gap-2 px-6 pt-4 pb-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
               { k: 'all', l: '全部', dot: '' },
@@ -265,7 +270,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
         </div>
 
         {/* Results List */}
-        <div className="max-h-[304px] space-y-0.5 overflow-y-auto px-2.5 pb-2.5">
+        <div className="min-h-0 flex-1 max-h-[320px] space-y-1 overflow-y-auto px-4 pb-4">
           {matches.length === 0 ? (
             <EmptyState
               icon={<Search className="h-4 w-4" />}
@@ -291,7 +296,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
                   type="button"
                   onMouseEnter={() => setCursor(idx)}
                   onClick={() => jumpToNode(m.id)}
-                  className={`flex w-full items-center gap-3 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                  className={`flex w-full items-center gap-3 rounded-[10px] px-3 py-2.5 text-left transition-colors cursor-pointer ${
                     active ? 'bg-active text-fg' : 'hover:bg-hover'
                   }`}
                 >
@@ -323,7 +328,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
         </div>
 
         {/* Keyboard Hint Footer */}
-        <div className="flex items-center justify-between border-t border-line bg-panel/60 px-4 py-2 text-[11px] text-fg-faint">
+        <div className="flex shrink-0 items-center justify-between border-t border-line bg-panel/60 px-6 py-3 text-[11px] text-fg-faint">
           <span className="inline-flex items-center gap-1.5">
             <Kbd>↑↓</Kbd>
             <span>选择节点</span>

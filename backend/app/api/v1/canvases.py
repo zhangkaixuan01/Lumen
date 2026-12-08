@@ -92,10 +92,13 @@ async def list_canvases(
     folder_id: str | None = Query(default=None),
     root_only: bool = Query(default=False),
     limit: int | None = Query(default=None, ge=1, le=200),
+    include_graph: bool = Query(default=True),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[CanvasRead]:
-    stmt = select(Canvas).options(selectinload(Canvas.nodes), selectinload(Canvas.edges))
+    stmt = select(Canvas)
+    if include_graph:
+        stmt = stmt.options(selectinload(Canvas.nodes), selectinload(Canvas.edges))
     if space_type == "team":
         team = await resolve_accessible_team(db, current_user, team_id)
         stmt = stmt.where(Canvas.space_type == "team", Canvas.team_id == team.id)
@@ -143,8 +146,26 @@ async def list_canvases(
 
     results: list[CanvasRead] = []
     for c in canvases:
-        item = CanvasRead.model_validate(c)
-        item.threads = threads_by_canvas.get(c.id, [])
+        if include_graph:
+            item = CanvasRead.model_validate(c)
+            item.threads = threads_by_canvas.get(c.id, [])
+        else:
+            item = CanvasRead(
+                id=c.id,
+                title=c.title,
+                description=c.description,
+                space_type=c.space_type,  # type: ignore[arg-type]
+                team_id=c.team_id,
+                folder_id=c.folder_id,
+                cover_url=c.cover_url,
+                viewport=c.viewport or {"x": 0, "y": 0, "zoom": 1},
+                settings=c.settings or {},
+                nodes=[],
+                edges=[],
+                threads=threads_by_canvas.get(c.id, []),
+                created_at=c.created_at,
+                updated_at=c.updated_at,
+            )
         results.append(item)
     await populate_canvases_access_metadata(db, canvases, results, current_user.id)
     return results
@@ -398,6 +419,7 @@ async def report_canvas_presence(
         "user_id": current_user.id,
         "username": current_user.username,
         "nickname": current_user.nickname,
+        "avatar_url": current_user.avatar_url,
         "x": payload.x,
         "y": payload.y,
         "zoom": payload.zoom,
@@ -490,6 +512,7 @@ async def list_canvas_presence(
             "user_id": current_user.id,
             "username": current_user.username,
             "nickname": current_user.nickname,
+            "avatar_url": current_user.avatar_url,
             "x": 0.0,
             "y": 0.0,
             "zoom": 1.0,
@@ -577,6 +600,44 @@ async def _publish_comments_updated(canvas_id: str, items: list[dict[str, Any]])
         pass
 
 
+async def _enrich_comments_avatars(
+    db: AsyncSession, raw_comments: list[Any]
+) -> list[dict[str, Any]]:
+    items = [dict(c) for c in raw_comments if isinstance(c, dict)]
+    author_ids: set[str] = set()
+    for c in items:
+        aid = c.get("author_id")
+        if isinstance(aid, str) and aid:
+            author_ids.add(aid)
+        for rep in c.get("replies") or []:
+            if isinstance(rep, dict):
+                raid = rep.get("author_id")
+                if isinstance(raid, str) and raid:
+                    author_ids.add(raid)
+    if not author_ids:
+        return items
+    rows = (
+        await db.execute(select(User.id, User.avatar_url).where(User.id.in_(list(author_ids))))
+    ).all()
+    avatars_by_id = {str(uid): av for uid, av in rows}
+    for c in items:
+        aid = c.get("author_id")
+        if isinstance(aid, str) and aid in avatars_by_id:
+            c["author_avatar_url"] = avatars_by_id[aid]
+        raw_reps = c.get("replies")
+        if isinstance(raw_reps, list):
+            enriched_reps = []
+            for rep in raw_reps:
+                if isinstance(rep, dict):
+                    rc = dict(rep)
+                    raid = rc.get("author_id")
+                    if isinstance(raid, str) and raid in avatars_by_id:
+                        rc["author_avatar_url"] = avatars_by_id[raid]
+                    enriched_reps.append(rc)
+            c["replies"] = enriched_reps
+    return items
+
+
 @router.get("/{canvas_id}/comments")
 async def get_canvas_comments(
     canvas_id: str,
@@ -585,10 +646,11 @@ async def get_canvas_comments(
 ) -> dict[str, Any]:
     canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
     can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
+    raw_items = list((canvas.settings or {}).get("comments") or [])
     return {
         "canvas_id": canvas.id,
         "can_edit": can_edit,
-        "items": list((canvas.settings or {}).get("comments") or []),
+        "items": await _enrich_comments_avatars(db, raw_items),
     }
 
 
@@ -627,6 +689,7 @@ async def create_canvas_comment(
         "resolved": False,
         "author": user_display_name(current_user),
         "author_id": current_user.id,
+        "author_avatar_url": current_user.avatar_url,
         "replies": [],
         "created_at": datetime.now(UTC).isoformat(),
     }
@@ -668,6 +731,7 @@ async def reply_canvas_comment(
         "id": generate_id("rpl"),
         "author": user_display_name(current_user),
         "author_id": current_user.id,
+        "author_avatar_url": current_user.avatar_url,
         "text": clean_text,
         "created_at": datetime.now(UTC).isoformat(),
     }
@@ -764,6 +828,48 @@ async def export_canvas_rough_cut(
         requester_user_id=current_user.id,
         storage=get_storage_provider(),
     )
+
+
+@router.get("/{canvas_id}/bootstrap")
+async def get_canvas_bootstrap(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Single-roundtrip atomic bootstrap returning full canvas graph + runtime snapshot."""
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, load_graph=True)
+    threads = list(
+        (
+            await db.scalars(
+                select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc())
+            )
+        ).all()
+    )
+    out = CanvasRead.model_validate(canvas)
+    out.threads = [ThreadRead.model_validate(t) for t in threads]
+    await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
+
+    perm_meta = {
+        "owner_id": out.owner_id,
+        "owner_name": out.owner_name,
+        "can_edit": out.can_edit,
+        "access_role": out.access_role,
+        "pending_request_id": out.pending_request_id,
+    }
+    runtime = await build_canvas_runtime_snapshot(
+        db,
+        canvas,
+        current_user_id=current_user.id,
+        preloaded_threads=threads,
+        preloaded_perm_meta=perm_meta,
+        graph_preloaded=True,
+    )
+    # Re-serialize nodes if orphan healing mutated any generating node status
+    out.nodes = [NodeRead.model_validate(nd) for nd in canvas.nodes]
+    return {
+        "canvas": out.model_dump(mode="json"),
+        "runtime": runtime,
+    }
 
 
 @router.get("/{canvas_id}/runtime-snapshot")

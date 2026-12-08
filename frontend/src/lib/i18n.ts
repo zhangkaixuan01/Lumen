@@ -47,7 +47,6 @@ interface AppMessages {
   };
   home: {
     headline: string;
-    subheadline: string;
     rotatingPrompts: string[];
     presets: HomeScenePreset[];
     inputAria: string;
@@ -256,8 +255,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       logoutConfirmAction: '退出登录',
     },
     home: {
-      headline: '从一句话，到一部片子',
-      subheadline: '描述你的想法，Agent 会在无限画布上拆解脚本、生成画面并串联视频与声音。',
+      headline: '让未知，自然浮现',
       rotatingPrompts: [
         '为一双白色跑鞋制作雨夜霓虹风格的主视觉与 15 秒首尾帧运镜短片…',
         '把一段悬疑故事大纲拆解成 4 镜分镜脚本、角色定妆图与连贯镜头…',
@@ -502,8 +500,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       logoutConfirmAction: '退出登入',
     },
     home: {
-      headline: '從一句話，到一部片子',
-      subheadline: '描述你的想法，Agent 會在無限畫布上拆解腳本、生成畫面並串聯影片與聲音。',
+      headline: '讓未知，自然浮現',
       rotatingPrompts: [
         '為一雙白色跑鞋製作雨夜霓虹風格的主視覺與 15 秒首尾幀運鏡短片…',
         '把一段懸疑故事大綱拆解成 4 鏡分鏡腳本、角色定妝圖與連貫鏡頭…',
@@ -748,9 +745,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       logoutConfirmAction: 'Sign out',
     },
     home: {
-      headline: 'From a single line to a finished film',
-      subheadline:
-        'Describe your idea — the Agent breaks down scripts, generates visuals, and connects video and sound on one infinite canvas.',
+      headline: 'Let the unseen surface',
       rotatingPrompts: [
         'Create rain-lit neon hero visuals and a 15s first-to-last frame teaser for white running shoes...',
         'Break down a mystery outline into a 4-shot storyboard, character sheets, and continuous shots...',

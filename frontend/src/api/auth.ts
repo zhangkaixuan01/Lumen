@@ -80,6 +80,7 @@ export async function updateUserProfileApi(patch: {
   email?: string;
   phone?: string;
   bio?: string;
+  avatar_url?: string;
 }): Promise<AuthUser> {
   const res = await fetch(`${API_BASE}/auth/profile`, {
     method: 'PATCH',
@@ -87,5 +88,33 @@ export async function updateUserProfileApi(patch: {
     body: JSON.stringify(patch),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '保存个人资料失败'));
+  return res.json();
+}
+
+export async function uploadUserAvatarApi(
+  file: File | Blob,
+  filename = 'avatar.webp',
+): Promise<AuthUser> {
+  const form = new FormData();
+  if (file instanceof File) {
+    form.append('file', file);
+  } else {
+    form.append('file', file, filename);
+  }
+  const res = await fetch(`${API_BASE}/auth/avatar`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: form,
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '上传头像失败'));
+  return res.json();
+}
+
+export async function deleteUserAvatarApi(): Promise<AuthUser> {
+  const res = await fetch(`${API_BASE}/auth/avatar`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '恢复默认头像失败'));
   return res.json();
 }

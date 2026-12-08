@@ -302,7 +302,7 @@ export function TeamMembersModal({
         open={open}
         onClose={onClose}
         zIndex={LAYERS.TEAM_MODAL}
-        maxWidthClass="max-w-[500px]"
+        maxWidthClass="max-w-[520px]"
         disableClose={joiningTeam || inviting || Boolean(removingUserId) || resettingCode}
         title={
           effectiveMode === 'manage' && resolvedTeam
@@ -314,7 +314,7 @@ export function TeamMembersModal({
             ? '团队成员默认可浏览团队项目与画布，编辑他人作品可随时申请或直接授权'
             : '输入协作者分享的团队邀请码（如 inv_xxx），加入后立即进入团队工作空间'
         }
-        bodyClassName="p-5 space-y-4"
+        bodyClassName="px-6 py-5 space-y-4"
         footer={
           effectiveMode === 'join' ? (
             <>
@@ -469,6 +469,7 @@ export function TeamMembersModal({
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
                         <Avatar
+                          src={isMe ? (currentUser?.avatar_url ?? m.avatar_url) : m.avatar_url}
                           name={m.nickname || m.username}
                           seed={m.user_id || m.username}
                           size={32}

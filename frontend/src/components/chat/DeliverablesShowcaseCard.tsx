@@ -202,7 +202,7 @@ export function DeliverablesShowcaseCard({
                     type="button"
                     title="在画布中定位该节点"
                     onClick={() => onFocusNode(nd.id)}
-                    className="inline-flex items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-1 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-full border border-line bg-panel px-2.5 py-1 text-[11px] font-medium text-fg-muted shadow-2xs transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
                   >
                     <Crosshair className="h-3 w-3" strokeWidth={1.75} />
                     <span>定位</span>
@@ -211,7 +211,7 @@ export function DeliverablesShowcaseCard({
                     type="button"
                     title="全屏预览该成片"
                     onClick={() => onPreviewNode(nd.id)}
-                    className="lm-press inline-flex items-center gap-1 rounded-[6px] bg-accent px-2 py-1 text-[11px] font-medium text-accent-fg transition-colors hover:bg-accent-hover cursor-pointer"
+                    className="lm-press inline-flex items-center gap-1 rounded-full bg-cta px-2.5 py-1 text-[11px] font-medium text-cta-fg shadow-lm-cta transition-colors hover:bg-cta-hover cursor-pointer"
                   >
                     <Eye className="h-3 w-3" strokeWidth={1.75} />
                     <span>预览</span>

@@ -432,7 +432,7 @@ export function AssetLibraryDrawer({
         left: leftPx,
         transformOrigin: 'left center',
       }}
-      className={`fixed top-13 bottom-3 flex w-[356px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-3.5 text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,left] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed top-13 bottom-3 flex w-[368px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,left] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         drawerPresence.active
           ? 'translate-x-0 scale-100 opacity-100'
           : 'pointer-events-none -translate-x-2 scale-[0.98] opacity-0'
@@ -481,6 +481,7 @@ export function AssetLibraryDrawer({
           size="sm"
           onClick={() => openLibraryDrawer(false)}
           aria-label="关闭素材库"
+          className="-mr-1"
         >
           <X className="h-4 w-4" />
         </IconButton>

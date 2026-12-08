@@ -16,7 +16,7 @@ export function LogoutConfirmModal({ open, onCancel, onConfirm }: LogoutConfirmM
       open={open}
       onClose={onCancel}
       title={t.userMenu.logoutConfirmTitle}
-      maxWidthClass="max-w-[384px]"
+      maxWidthClass="max-w-[404px]"
       zIndex={LAYERS.CONFIRM_DIALOG}
       dataConfirmDialog
       footer={

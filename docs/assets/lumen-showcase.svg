@@ -1,194 +1,277 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" fill="none">
   <defs>
     <linearGradient id="brandBar" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E37534" />
-      <stop offset="35%" stop-color="#D83E56" />
-      <stop offset="66%" stop-color="#A0659E" />
-      <stop offset="100%" stop-color="#6474B1" />
+      <stop offset="0%" stop-color="#58E2BD" />
+      <stop offset="28%" stop-color="#6EAFFE" />
+      <stop offset="56%" stop-color="#9496FD" />
+      <stop offset="80%" stop-color="#D97BF2" />
+      <stop offset="100%" stop-color="#FF6F78" />
     </linearGradient>
-    <linearGradient id="logoGrad" x1="0.04" y1="43.31" x2="86.61" y2="43.31" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#e37534" />
-      <stop offset="35%" stop-color="#d83e56" />
-      <stop offset="66%" stop-color="#a0659e" />
-      <stop offset="100%" stop-color="#6474b1" />
+    <linearGradient id="logoGrad" x1="0.04" y1="78.0" x2="86.61" y2="10.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58E2BD" />
+      <stop offset="24%" stop-color="#6EAFFE" />
+      <stop offset="52%" stop-color="#9496FD" />
+      <stop offset="78%" stop-color="#D97BF2" />
+      <stop offset="100%" stop-color="#FF6F78" />
     </linearGradient>
-    <radialGradient id="shotImg" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(590 215) scale(190 120)">
-      <stop offset="0%" stop-color="#EE8A45" stop-opacity="0.48" />
-      <stop offset="60%" stop-color="#6474B1" stop-opacity="0.28" />
-      <stop offset="100%" stop-color="#1A1D29" stop-opacity="1" />
+    <linearGradient id="avGrad1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5B9CFE" />
+      <stop offset="100%" stop-color="#8C8EFB" />
+    </linearGradient>
+    <linearGradient id="avGrad2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#42CCA5" />
+      <stop offset="100%" stop-color="#5C9EFE" />
+    </linearGradient>
+    <radialGradient id="stageAura1" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(470 180) scale(290 190)">
+      <stop offset="0%" stop-color="#9496FD" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#9496FD" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="shotVid" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(560 470) scale(190 115)">
-      <stop offset="0%" stop-color="#A493E8" stop-opacity="0.42" />
-      <stop offset="100%" stop-color="#141620" stop-opacity="1" />
+    <radialGradient id="stageAura2" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(650 470) scale(260 180)">
+      <stop offset="0%" stop-color="#58E2BD" stop-opacity="0.1" />
+      <stop offset="100%" stop-color="#58E2BD" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="shotImgBg" x1="543" y1="125" x2="777" y2="259" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191F34" />
+      <stop offset="52%" stop-color="#283052" />
+      <stop offset="100%" stop-color="#1A223B" />
+    </linearGradient>
+    <radialGradient id="shotImgGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(690 165) scale(140 90)">
+      <stop offset="0%" stop-color="#FF6F78" stop-opacity="0.58" />
+      <stop offset="55%" stop-color="#9496FD" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#283052" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="shotVidBg" x1="543" y1="415" x2="777" y2="537" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141C2E" />
+      <stop offset="55%" stop-color="#1F314D" />
+      <stop offset="100%" stop-color="#18263C" />
+    </linearGradient>
+    <radialGradient id="shotVidGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(630 475) scale(150 85)">
+      <stop offset="0%" stop-color="#58E2BD" stop-opacity="0.5" />
+      <stop offset="60%" stop-color="#6EAFFE" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#18263C" stop-opacity="0" />
     </radialGradient>
     <pattern id="canvasDots" width="22" height="22" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1" fill="#FFFFFF" fill-opacity="0.075" />
+      <circle cx="2" cy="2" r="1" fill="#0F1117" fill-opacity="0.075" />
     </pattern>
+    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="122%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0F1117" flood-opacity="0.06" />
+    </filter>
+    <filter id="floatShadow" x="-10%" y="-12%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#0F1117" flood-opacity="0.09" />
+    </filter>
   </defs>
 
-  <!-- Outer Shell (#101115) -->
-  <rect width="1200" height="660" rx="16" fill="#101115" />
-  <rect x="0.5" y="0.5" width="1199" height="659" rx="15.5" stroke="#FFFFFF" stroke-opacity="0.10" />
+  <!-- Outer Porcelain Studio Window -->
+  <rect width="1200" height="660" rx="20" fill="#FFFFFF" />
+  <rect x="0.5" y="0.5" width="1199" height="659" rx="19.5" stroke="#0F1117" stroke-opacity="0.09" />
+
+  <!-- Center Infinite Canvas Stage (#F8F9FC) -->
+  <rect x="209" y="1" width="639" height="658" fill="#F8F9FC" />
+  <rect x="209" y="1" width="639" height="658" fill="url(#stageAura1)" />
+  <rect x="209" y="1" width="639" height="658" fill="url(#stageAura2)" />
+  <rect x="209" y="1" width="639" height="658" fill="url(#canvasDots)" />
 
   <!-- Left Project & Canvas Navigator (208px) -->
-  <rect x="1" y="1" width="208" height="658" rx="15" fill="#101115" />
-  <line x1="209" y1="1" x2="209" y2="659" stroke="#FFFFFF" stroke-opacity="0.08" />
+  <rect x="1" y="1" width="208" height="658" rx="19" fill="#FFFFFF" />
+  <rect x="190" y="1" width="19" height="658" fill="#FFFFFF" />
+  <line x1="209" y1="1" x2="209" y2="659" stroke="#0F1117" stroke-opacity="0.07" />
   <g transform="translate(18 16) scale(0.21)">
     <path d="M69.52,86.61a7.07,7.07,0,0,1-2.39-.38,7.36,7.36,0,0,1-4.78-7V67.89L48.89,84a6.85,6.85,0,0,1-7.73,2.1,7.36,7.36,0,0,1-4.78-7V53.09L12.6,83.84c0,.09-.09.09-.09.19a6.84,6.84,0,0,1-8.69,1.72A7.5,7.5,0,0,1,.38,77L19,4.2a5.51,5.51,0,0,1,6.88-4,5.51,5.51,0,0,1,4,6.88L16,60.92,35,36.38c0-.09.09-.09.09-.19a6.86,6.86,0,0,1,7.74-2.1,7.37,7.37,0,0,1,4.77,7V67.89L61.11,51.75a6.86,6.86,0,0,1,7.74-2.1,7.37,7.37,0,0,1,4.77,7V67.89l3.06-3.63a5.63,5.63,0,0,1,8.69,7.17L74.86,84A6.86,6.86,0,0,1,69.52,86.61Z" fill="url(#logoGrad)" />
   </g>
-  <text x="44" y="30" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">雨夜球鞋广告</text>
-  <line x1="1" y1="48" x2="209" y2="48" stroke="#FFFFFF" stroke-opacity="0.08" />
+  <text x="44" y="30" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">雨夜球鞋短片</text>
+  <line x1="1" y1="48" x2="209" y2="48" stroke="#0F1117" stroke-opacity="0.06" />
 
-  <rect x="12" y="60" width="185" height="30" rx="8" fill="#1B1D23" stroke="#FFFFFF" stroke-opacity="0.06" />
-  <text x="26" y="79" fill="#70737C" font-family="system-ui, -apple-system, sans-serif" font-size="12">搜索节点…</text>
-  <text x="154" y="79" fill="#70737C" font-family="ui-monospace, monospace" font-size="10">Ctrl K</text>
+  <rect x="12" y="60" width="185" height="32" rx="16" fill="#F3F5FA" stroke="#0F1117" stroke-opacity="0.06" />
+  <text x="28" y="80" fill="#8A90A2" font-family="system-ui, -apple-system, sans-serif" font-size="12">搜索节点</text>
+  <text x="152" y="80" fill="#8A90A2" font-family="ui-monospace, monospace" font-size="10">Ctrl K</text>
 
-  <text x="18" y="116" fill="#70737C" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">画布列表</text>
-  <rect x="12" y="126" width="185" height="32" rx="8" fill="#23252C" />
-  <circle cx="25" cy="142" r="3" fill="#EE8A45" />
-  <text x="36" y="146" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="500">主分镜画布</text>
-  <circle cx="25" cy="174" r="3" fill="#70737C" />
-  <text x="36" y="178" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="13">镜头 02 备选</text>
-  <circle cx="25" cy="204" r="3" fill="#70737C" />
-  <text x="36" y="208" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="13">竖版海报延展</text>
+  <text x="18" y="116" fill="#8A90A2" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">画布列表</text>
+  <rect x="12" y="126" width="185" height="34" rx="12" fill="#F1F3FA" />
+  <circle cx="25" cy="143" r="3" fill="#5E63F0" />
+  <text x="36" y="147" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">主分镜画布</text>
+  <circle cx="25" cy="177" r="3" fill="#B6BCCB" />
+  <text x="36" y="181" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="13">镜头 02 备选</text>
+  <circle cx="25" cy="209" r="3" fill="#B6BCCB" />
+  <text x="36" y="213" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="13">竖版海报延展</text>
 
-  <line x1="1" y1="588" x2="209" y2="588" stroke="#FFFFFF" stroke-opacity="0.08" />
-  <text x="24" y="614" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">素材与模板库</text>
-  <text x="24" y="640" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">返回工作空间</text>
+  <line x1="1" y1="588" x2="209" y2="588" stroke="#0F1117" stroke-opacity="0.06" />
+  <text x="24" y="614" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12">素材库</text>
+  <text x="24" y="640" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12">返回工作空间</text>
 
-  <!-- Center Infinite Canvas Stage (#0B0C0F) -->
-  <rect x="210" y="1" width="638" height="658" fill="#0B0C0F" />
-  <rect x="210" y="1" width="638" height="658" fill="url(#canvasDots)" />
+  <!-- Top Right Floating Capsule Chrome -->
+  <g filter="url(#cardShadow)">
+    <rect x="582" y="12" width="252" height="36" rx="18" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.08" />
+  </g>
+  <circle cx="603" cy="30" r="9.5" fill="url(#avGrad1)" />
+  <text x="599.5" y="33.5" fill="#FFFFFF" font-family="system-ui, sans-serif" font-size="9" font-weight="700">K</text>
+  <circle cx="617" cy="30" r="9.5" fill="url(#avGrad2)" stroke="#FFFFFF" stroke-width="1.5" />
+  <text x="613.5" y="33.5" fill="#FFFFFF" font-family="system-ui, sans-serif" font-size="9" font-weight="700">L</text>
+  <text x="638" y="34" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">模板</text>
+  <text x="676" y="34" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">角色卡</text>
+  <text x="726" y="34" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">批注</text>
+  <text x="764" y="34" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">分享</text>
+  <rect x="798" y="18" width="28" height="24" rx="12" fill="#EEF0FE" />
+  <circle cx="812" cy="30" r="4.5" fill="#5E63F0" />
 
-  <!-- Top Right Canvas Chrome -->
-  <rect x="598" y="12" width="236" height="34" rx="10" fill="#1B1D23" stroke="#FFFFFF" stroke-opacity="0.09" />
-  <circle cx="618" cy="29" r="9" fill="#6474B1" />
-  <circle cx="632" cy="29" r="9" fill="#5FBF95" />
-  <text x="654" y="33" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">连播</text>
-  <text x="692" y="33" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">角色卡</text>
-  <text x="742" y="33" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">分享</text>
-  <rect x="780" y="17" width="46" height="24" rx="6" fill="#EE8A45" fill-opacity="0.16" />
-  <text x="789" y="33" fill="#EE8A45" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="600">Agent</text>
+  <!-- Left Floating Capsule Creation Rail -->
+  <g filter="url(#cardShadow)">
+    <rect x="222" y="178" width="38" height="262" rx="19" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.08" />
+  </g>
+  <rect x="227" y="184" width="28" height="28" rx="14" fill="#EEF0FE" />
+  <circle cx="241" cy="198" r="3.5" fill="#5E63F0" />
+  <circle cx="241" cy="230" r="3.5" fill="#687083" />
+  <line x1="231" y1="250" x2="251" y2="250" stroke="#0F1117" stroke-opacity="0.07" />
+  <circle cx="241" cy="269" r="3.5" fill="#5B9CFE" />
+  <circle cx="241" cy="299" r="3.5" fill="#FF6F78" />
+  <circle cx="241" cy="329" r="3.5" fill="#8C8EFB" />
+  <circle cx="241" cy="359" r="3.5" fill="#42CCA5" />
+  <line x1="231" y1="379" x2="251" y2="379" stroke="#0F1117" stroke-opacity="0.07" />
+  <circle cx="241" cy="400" r="3.5" fill="#687083" />
+  <circle cx="241" cy="424" r="3.5" fill="#687083" />
 
-  <!-- Left Floating Creation Rail -->
-  <rect x="222" y="196" width="36" height="256" rx="10" fill="#1B1D23" stroke="#FFFFFF" stroke-opacity="0.09" />
-  <rect x="226" y="202" width="28" height="26" rx="7" fill="#EE8A45" fill-opacity="0.16" />
-  <circle cx="240" cy="215" r="3.5" fill="#EE8A45" />
-  <circle cx="240" cy="245" r="3.5" fill="#A3A6AE" />
-  <line x1="230" y1="264" x2="250" y2="264" stroke="#FFFFFF" stroke-opacity="0.08" />
-  <circle cx="240" cy="282" r="3.5" fill="#7FA8D6" />
-  <circle cx="240" cy="312" r="3.5" fill="#D98AA0" />
-  <circle cx="240" cy="342" r="3.5" fill="#A493E8" />
-  <circle cx="240" cy="372" r="3.5" fill="#5FBF95" />
-  <line x1="230" y1="392" x2="250" y2="392" stroke="#FFFFFF" stroke-opacity="0.08" />
-  <circle cx="240" cy="412" r="3.5" fill="#A3A6AE" />
-  <circle cx="240" cy="436" r="3.5" fill="#A3A6AE" />
-
-  <!-- Edges -->
-  <path d="M 468 206 C 502 206, 504 196, 536 196" stroke="#3A3D46" stroke-width="1.5" />
-  <path d="M 468 206 C 502 206, 496 476, 536 476" stroke="#EE8A45" stroke-width="1.6" stroke-opacity="0.8" />
+  <!-- Smooth Reference Edges -->
+  <path d="M 468 192 C 502 192, 504 186, 536 186" stroke="#B9C0D0" stroke-width="1.6" />
+  <path d="M 468 192 C 502 192, 496 462, 536 462" stroke="#8C8EFB" stroke-width="1.7" stroke-opacity="0.85" stroke-dasharray="4 3" />
 
   <!-- Text Script Node -->
-  <circle cx="290" cy="132" r="3" fill="#7FA8D6" />
-  <text x="299" y="136" fill="#70737C" font-family="system-ui, -apple-system, sans-serif" font-size="12">分镜脚本</text>
-  <rect x="284" y="144" width="184" height="128" rx="12" fill="#15161B" stroke="#FFFFFF" stroke-opacity="0.09" />
-  <text x="298" y="168" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">镜头 01 · 雨夜街口</text>
-  <text x="298" y="191" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">霓虹倒映在积水里，白色跑</text>
-  <text x="298" y="210" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">鞋踏入画面，慢镜头水花四</text>
-  <text x="298" y="229" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">溅衔接推镜特写。</text>
-  <circle cx="468" cy="206" r="4" fill="#15161B" stroke="#5C6069" stroke-width="1.5" />
+  <circle cx="290" cy="118" r="3" fill="#5B9CFE" />
+  <text x="299" y="122" fill="#687083" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">分镜脚本</text>
+  <g filter="url(#cardShadow)">
+    <rect x="284" y="130" width="184" height="128" rx="18" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.08" />
+  </g>
+  <text x="298" y="155" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">镜头 01 · 雨夜街口</text>
+  <text x="298" y="178" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12">霓虹倒映在积水里，白色跑</text>
+  <text x="298" y="197" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12">鞋踏入画面，慢镜头水花四</text>
+  <text x="298" y="216" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12">溅衔接推镜特写。</text>
+  <rect x="298" y="229" width="64" height="18" rx="9" fill="#EEF0FE" />
+  <text x="307" y="241" fill="#5E63F0" font-family="system-ui, -apple-system, sans-serif" font-size="10" font-weight="600">@主角跑鞋</text>
+  <circle cx="468" cy="192" r="4" fill="#FFFFFF" stroke="#8C93A4" stroke-width="1.5" />
 
-  <!-- Selected Image Node (Warm Light Ring) -->
-  <circle cx="542" cy="116" r="3" fill="#D98AA0" />
-  <text x="551" y="120" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">主视觉 · v2</text>
-  <rect x="536" y="128" width="248" height="148" rx="12" fill="#15161B" stroke="#EE8A45" stroke-width="1.5" />
-  <rect x="533" y="125" width="254" height="154" rx="14" stroke="#EE8A45" stroke-opacity="0.28" stroke-width="3" />
-  <rect x="542" y="134" width="236" height="136" rx="9" fill="url(#shotImg)" />
-  <circle cx="536" cy="196" r="4" fill="#15161B" stroke="#EE8A45" stroke-width="1.5" />
+  <!-- Selected Image Node (Prismatic Indigo Selection Ring) -->
+  <circle cx="542" cy="106" r="3" fill="#FF6F78" />
+  <text x="551" y="110" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">主视觉 · v2</text>
+  <g filter="url(#cardShadow)">
+    <rect x="536" y="118" width="248" height="142" rx="18" fill="#FFFFFF" stroke="#5E63F0" stroke-width="1.6" />
+  </g>
+  <rect x="533" y="115" width="254" height="148" rx="20" stroke="#9496FD" stroke-opacity="0.32" stroke-width="3" />
+  <rect x="543" y="125" width="234" height="128" rx="13" fill="url(#shotImgBg)" />
+  <rect x="543" y="125" width="234" height="128" rx="13" fill="url(#shotImgGlow)" />
+  <!-- Stylized Neon Reflection & Sneaker Silhouette inside Keyframe -->
+  <ellipse cx="660" cy="226" rx="82" ry="12" fill="#6EAFFE" fill-opacity="0.22" />
+  <ellipse cx="662" cy="226" rx="48" ry="5" fill="#FF6F78" fill-opacity="0.35" />
+  <path d="M618 214C626 196 644 188 666 192L704 202C714 205 718 212 714 218H616C614 217 615 215 618 214Z" fill="#F8F9FC" fill-opacity="0.92" />
+  <path d="M634 205L682 210" stroke="#5E63F0" stroke-width="2.2" stroke-linecap="round" />
+  <rect x="552" y="134" width="38" height="18" rx="9" fill="#0F1117" fill-opacity="0.52" />
+  <text x="562" y="146" fill="#FFFFFF" font-family="ui-monospace, monospace" font-size="10">2K</text>
+  <circle cx="536" cy="186" r="4" fill="#FFFFFF" stroke="#5E63F0" stroke-width="1.6" />
 
-  <!-- Compact Parameter Console under Selected Node -->
-  <rect x="504" y="290" width="312" height="96" rx="12" fill="#1B1D23" stroke="#FFFFFF" stroke-opacity="0.12" />
-  <text x="520" y="316" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="12">雨夜街口白色跑鞋特写，霓虹水面倒影，浅景深</text>
-  <rect x="520" y="346" width="88" height="24" rx="6" fill="#23252C" />
-  <text x="530" y="362" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="11">Seedream 5.5</text>
-  <rect x="614" y="346" width="40" height="24" rx="6" fill="#23252C" />
-  <text x="623" y="362" fill="#A3A6AE" font-family="ui-monospace, monospace" font-size="11">16:9</text>
-  <rect x="752" y="344" width="52" height="28" rx="8" fill="#EE8A45" />
-  <text x="765" y="362" fill="#1C1107" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">生成</text>
+  <!-- Floating Porcelain Parameter Console under Selected Node -->
+  <g filter="url(#floatShadow)">
+    <rect x="504" y="272" width="312" height="90" rx="20" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.09" />
+  </g>
+  <text x="522" y="298" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="12">雨夜街口白色跑鞋特写，霓虹水面倒影，浅景深</text>
+  <rect x="520" y="326" width="92" height="24" rx="12" fill="#F3F5FA" />
+  <text x="532" y="342" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">Seedream 5.5</text>
+  <rect x="618" y="326" width="54" height="24" rx="12" fill="#F3F5FA" />
+  <text x="628" y="342" fill="#5B6172" font-family="ui-monospace, monospace" font-size="11">16:9</text>
+  <!-- Signature Circular Obsidian Ink ArrowUp Trigger -->
+  <circle cx="788" cy="338" r="14" fill="#111318" />
+  <path d="M788 344V332M788 332L783.8 336.2M788 332L792.2 336.2" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
 
-  <!-- Video Node (Generating with 2px Brand Progress Bar) -->
-  <circle cx="542" cy="410" r="3" fill="#A493E8" />
-  <text x="551" y="414" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">镜头 02 · 生成中 64%</text>
-  <rect x="536" y="422" width="248" height="136" rx="12" fill="#15161B" stroke="#FFFFFF" stroke-opacity="0.09" />
-  <rect x="542" y="428" width="236" height="124" rx="9" fill="url(#shotVid)" />
-  <rect x="537" y="423" width="158" height="2.5" rx="1.25" fill="url(#brandBar)" />
+  <!-- Video Node (Generating with 2.5px Prismatic Progress Bar) -->
+  <circle cx="542" cy="396" r="3" fill="#8C8EFB" />
+  <text x="551" y="400" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">镜头 02 · 生成中 64%</text>
+  <g filter="url(#cardShadow)">
+    <rect x="536" y="408" width="248" height="132" rx="18" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.08" />
+  </g>
+  <rect x="543" y="415" width="234" height="118" rx="13" fill="url(#shotVidBg)" />
+  <rect x="543" y="415" width="234" height="118" rx="13" fill="url(#shotVidGlow)" />
+  <circle cx="660" cy="474" r="18" fill="#FFFFFF" fill-opacity="0.16" />
+  <path d="M656 467L668 474L656 481V467Z" fill="#FFFFFF" fill-opacity="0.9" />
+  <rect x="544" y="409" width="156" height="2.5" rx="1.25" fill="url(#brandBar)" />
+  <circle cx="536" cy="462" r="4" fill="#FFFFFF" stroke="#8C8EFB" stroke-width="1.5" />
 
   <!-- Audio Node (Custom Waveform) -->
-  <circle cx="290" cy="436" r="3" fill="#5FBF95" />
-  <text x="299" y="440" fill="#70737C" font-family="system-ui, -apple-system, sans-serif" font-size="12">配乐 · 雨声氛围</text>
-  <rect x="284" y="448" width="184" height="54" rx="12" fill="#15161B" stroke="#FFFFFF" stroke-opacity="0.09" />
-  <rect x="296" y="461" width="28" height="28" rx="8" fill="#5FBF95" fill-opacity="0.18" />
-  <path d="M307 469L316 475L307 481V469Z" fill="#5FBF95" />
-  <g fill="#5FBF95">
-    <rect x="334" y="470" width="3" height="10" rx="1.5" />
-    <rect x="341" y="465" width="3" height="20" rx="1.5" />
-    <rect x="348" y="468" width="3" height="14" rx="1.5" />
-    <rect x="355" y="462" width="3" height="26" rx="1.5" />
-    <rect x="362" y="467" width="3" height="16" rx="1.5" />
-    <rect x="369" y="464" width="3" height="22" rx="1.5" />
+  <circle cx="290" cy="422" r="3" fill="#42CCA5" />
+  <text x="299" y="426" fill="#687083" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">配乐 · 雨声氛围</text>
+  <g filter="url(#cardShadow)">
+    <rect x="284" y="434" width="184" height="56" rx="18" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.08" />
   </g>
-  <g fill="#70737C">
-    <rect x="376" y="469" width="3" height="12" rx="1.5" />
-    <rect x="383" y="466" width="3" height="18" rx="1.5" />
-    <rect x="390" y="471" width="3" height="8" rx="1.5" />
-    <rect x="397" y="467" width="3" height="16" rx="1.5" />
-    <rect x="404" y="470" width="3" height="10" rx="1.5" />
+  <rect x="296" y="448" width="28" height="28" rx="14" fill="#42CCA5" fill-opacity="0.16" />
+  <path d="M307 456L316 462L307 468V456Z" fill="#2EB892" />
+  <g fill="#42CCA5">
+    <rect x="334" y="457" width="3" height="10" rx="1.5" />
+    <rect x="341" y="452" width="3" height="20" rx="1.5" />
+    <rect x="348" y="455" width="3" height="14" rx="1.5" />
+    <rect x="355" y="449" width="3" height="26" rx="1.5" />
+    <rect x="362" y="454" width="3" height="16" rx="1.5" />
+    <rect x="369" y="451" width="3" height="22" rx="1.5" />
   </g>
-  <text x="424" y="479" fill="#70737C" font-family="ui-monospace, monospace" font-size="11">0:15</text>
+  <g fill="#C5CBD8">
+    <rect x="376" y="456" width="3" height="12" rx="1.5" />
+    <rect x="383" y="453" width="3" height="18" rx="1.5" />
+    <rect x="390" y="458" width="3" height="8" rx="1.5" />
+    <rect x="397" y="454" width="3" height="16" rx="1.5" />
+    <rect x="404" y="457" width="3" height="10" rx="1.5" />
+  </g>
+  <text x="424" y="466" fill="#8A90A2" font-family="ui-monospace, monospace" font-size="11">0:15</text>
 
-  <!-- Bottom-Right Unified Zoom & View Bar -->
-  <rect x="688" y="614" width="146" height="32" rx="10" fill="#1B1D23" stroke="#FFFFFF" stroke-opacity="0.09" />
-  <text x="704" y="634" fill="#A3A6AE" font-family="ui-monospace, monospace" font-size="12">-   82%   +  |  适应</text>
+  <!-- Persistent Single-Row Bottom Task Composer Capsule -->
+  <g filter="url(#floatShadow)">
+    <rect x="304" y="606" width="356" height="40" rx="20" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.09" />
+  </g>
+  <rect x="314" y="615" width="48" height="22" rx="11" fill="#EEF0FE" />
+  <text x="323" y="629" fill="#5E63F0" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">已选 1</text>
+  <text x="372" y="630" fill="#8A90A2" font-family="system-ui, -apple-system, sans-serif" font-size="12">向 Agent 下达指令，@ 引用节点…</text>
+  <circle cx="640" cy="626" r="13" fill="#111318" />
+  <path d="M640 631.5V620.5M640 620.5L636.2 624.3M640 620.5L643.8 624.3" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
 
-  <!-- Right Agent Panel (350px) -->
-  <line x1="848" y1="1" x2="848" y2="659" stroke="#FFFFFF" stroke-opacity="0.08" />
-  <rect x="849" y="1" width="350" height="658" rx="15" fill="#101115" />
-  <!-- Signature 2px Running Brand Sweep -->
-  <rect x="849" y="1" width="220" height="2" fill="url(#brandBar)" />
+  <!-- Bottom-Right Unified Capsule Zoom & View Bar -->
+  <g filter="url(#cardShadow)">
+    <rect x="688" y="610" width="146" height="32" rx="16" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.08" />
+  </g>
+  <text x="705" y="630" fill="#5B6172" font-family="ui-monospace, monospace" font-size="12">-  82%  + | 适应</text>
 
-  <text x="868" y="30" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">主会话 ▾</text>
-  <circle cx="934" cy="26" r="3" fill="#EE8A45" />
-  <text x="943" y="30" fill="#70737C" font-family="system-ui, -apple-system, sans-serif" font-size="12">运行中</text>
-  <line x1="849" y1="48" x2="1199" y2="48" stroke="#FFFFFF" stroke-opacity="0.08" />
+  <!-- Right Agent Panel (350px, Expanded by Default) -->
+  <rect x="849" y="1" width="350" height="658" rx="19" fill="#FFFFFF" />
+  <rect x="849" y="1" width="19" height="658" fill="#FFFFFF" />
+  <line x1="848" y1="1" x2="848" y2="659" stroke="#0F1117" stroke-opacity="0.07" />
+  <!-- Signature 2.5px Running Prismatic Sweep -->
+  <rect x="849" y="1" width="248" height="2.5" fill="url(#brandBar)" />
+
+  <text x="868" y="30" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">Agent ▾</text>
+  <circle cx="924" cy="26" r="3" fill="#5E63F0" />
+  <text x="933" y="30" fill="#687083" font-family="system-ui, -apple-system, sans-serif" font-size="12">运行中</text>
+  <line x1="849" y1="48" x2="1199" y2="48" stroke="#0F1117" stroke-opacity="0.06" />
 
   <!-- User Bubble -->
-  <rect x="896" y="68" width="286" height="58" rx="10" fill="#23252C" />
-  <text x="910" y="91" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="12">做一组雨夜球鞋广告：主视觉 + 15 秒运镜短</text>
-  <text x="910" y="110" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="12">片，配一段雨声环境配乐。</text>
+  <rect x="896" y="68" width="286" height="58" rx="16" fill="#F3F5FA" />
+  <text x="912" y="91" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="12">做一组雨夜球鞋短片：主视觉 + 15 秒运镜视</text>
+  <text x="912" y="110" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="12">频，配一段雨声环境配乐。</text>
 
   <!-- Agent Reply + Task Progress Card -->
-  <text x="868" y="156" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">Lumen Agent</text>
-  <text x="868" y="180" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="12.5">已拆解脚本并完成主视觉 v2，正在生成镜头 02。</text>
+  <text x="868" y="156" fill="#687083" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">Lumen Agent</text>
+  <text x="868" y="180" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="12.5">已拆解脚本并完成主视觉 v2，正在生成镜头 02。</text>
 
-  <rect x="868" y="198" width="314" height="128" rx="12" fill="#15161B" stroke="#FFFFFF" stroke-opacity="0.08" />
-  <text x="884" y="220" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">任务进度</text>
-  <text x="1142" y="220" fill="#70737C" font-family="ui-monospace, monospace" font-size="11">2 / 4</text>
-  <circle cx="888" cy="244" r="3.5" fill="#4CB88A" />
-  <text x="900" y="248" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">拆解分镜脚本</text>
-  <circle cx="888" cy="268" r="3.5" fill="#4CB88A" />
-  <text x="900" y="272" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="12">生成主视觉 v2</text>
-  <circle cx="888" cy="292" r="3.5" fill="#EE8A45" />
-  <text x="900" y="296" fill="#EDEEF0" font-family="system-ui, -apple-system, sans-serif" font-size="12">生成镜头 02 视频 · 64%</text>
-  <circle cx="888" cy="314" r="3" fill="#3A3D46" />
-  <text x="900" y="318" fill="#70737C" font-family="system-ui, -apple-system, sans-serif" font-size="12">合成雨声氛围配乐</text>
+  <rect x="868" y="198" width="314" height="128" rx="18" fill="#F8F9FC" stroke="#0F1117" stroke-opacity="0.07" />
+  <text x="884" y="220" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">任务进度</text>
+  <text x="1142" y="220" fill="#8A90A2" font-family="ui-monospace, monospace" font-size="11">2 / 4</text>
+  <circle cx="888" cy="244" r="3.5" fill="#2EB892" />
+  <text x="900" y="248" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12">拆解分镜脚本与 @主角跑鞋 锚定</text>
+  <circle cx="888" cy="268" r="3.5" fill="#2EB892" />
+  <text x="900" y="272" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="12">生成主视觉 v2（审片通过）</text>
+  <circle cx="888" cy="292" r="3.5" fill="#5E63F0" />
+  <text x="900" y="296" fill="#0F1117" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">生成镜头 02 首尾帧视频 · 64%</text>
+  <circle cx="888" cy="314" r="3" fill="#C5CBD8" />
+  <text x="900" y="318" fill="#8A90A2" font-family="system-ui, -apple-system, sans-serif" font-size="12">合成雨声氛围配乐</text>
 
   <!-- Right Agent Composer -->
-  <rect x="864" y="556" width="320" height="88" rx="12" fill="#15161B" stroke="#FFFFFF" stroke-opacity="0.12" />
-  <text x="878" y="582" fill="#70737C" font-family="system-ui, -apple-system, sans-serif" font-size="12">继续描述，输入 / 调用技能，@ 引用节点</text>
-  <rect x="878" y="608" width="66" height="24" rx="6" fill="#23252C" />
-  <text x="890" y="624" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="11">V4 Pro</text>
-  <rect x="950" y="608" width="68" height="24" rx="6" fill="#23252C" />
-  <text x="960" y="624" fill="#A3A6AE" font-family="system-ui, -apple-system, sans-serif" font-size="11">思考·自动</text>
-  <rect x="1142" y="606" width="28" height="28" rx="8" fill="#EE8A45" />
-  <path d="M1156 626V614M1156 614L1151.5 618.5M1156 614L1160.5 618.5" stroke="#1C1107" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="864" y="554" width="320" height="90" rx="20" fill="#F8F9FC" stroke="#0F1117" stroke-opacity="0.09" />
+  <text x="880" y="582" fill="#8A90A2" font-family="system-ui, -apple-system, sans-serif" font-size="12">继续描述，输入 / 调用技能，@ 引用节点</text>
+  <rect x="878" y="608" width="66" height="24" rx="12" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.07" />
+  <text x="892" y="624" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">Flash ▾</text>
+  <rect x="950" y="608" width="72" height="24" rx="12" fill="#FFFFFF" stroke="#0F1117" stroke-opacity="0.07" />
+  <text x="962" y="624" fill="#5B6172" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">思考·自动</text>
+  <circle cx="1156" cy="620" r="14" fill="#111318" />
+  <path d="M1156 626V614M1156 614L1151.8 618.2M1156 614L1160.2 618.2" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
 </svg>

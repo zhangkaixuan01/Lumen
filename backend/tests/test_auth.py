@@ -104,6 +104,42 @@ async def test_register_username_rules_login_and_protected_canvas(tmp_path) -> N
             me_resp = await client.get("/api/v1/auth/me", headers=headers)
             assert me_resp.status_code == 200
             assert me_resp.json()["nickname"] == "凯旋导演"
+            assert me_resp.json()["avatar_url"] is None
+
+            # 8. Reject non-raster / SVG avatar uploads (blocks stored XSS)
+            svg_resp = await client.post(
+                "/api/v1/auth/avatar",
+                headers=headers,
+                files={"file": ("evil.svg", b"<svg><script>alert(1)</script></svg>", "image/svg+xml")},
+            )
+            assert svg_resp.status_code == 400
+
+            # 9. Upload valid PNG avatar & verify persistence + team member propagation
+            tiny_png = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+                b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            av_resp = await client.post(
+                "/api/v1/auth/avatar",
+                headers=headers,
+                files={"file": ("avatar.png", tiny_png, "image/png")},
+            )
+            assert av_resp.status_code == 200
+            av_url = av_resp.json()["avatar_url"]
+            assert isinstance(av_url, str) and "/avatars/" in av_url and av_url.endswith(".png")
+
+            teams_resp = await client.get("/api/v1/teams", headers=headers)
+            assert teams_resp.status_code == 200
+            team_id = teams_resp.json()[0]["id"]
+            members_resp = await client.get(f"/api/v1/teams/{team_id}/members", headers=headers)
+            assert members_resp.status_code == 200
+            assert members_resp.json()[0]["avatar_url"] == av_url
+
+            # 10. Reset back to default avatar
+            del_resp = await client.delete("/api/v1/auth/avatar", headers=headers)
+            assert del_resp.status_code == 200
+            assert del_resp.json()["avatar_url"] is None
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()

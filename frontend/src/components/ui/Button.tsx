@@ -13,19 +13,19 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLS: Record<ButtonVariant, string> = {
   primary:
-    'lm-press bg-accent text-accent-fg hover:bg-accent-hover border-transparent shadow-lm-sm font-medium',
+    'lm-press bg-cta text-cta-fg hover:bg-cta-hover border-transparent shadow-lm-cta font-medium',
   secondary:
-    'bg-control text-fg border-line hover:border-line-strong hover:bg-hover font-medium',
+    'lm-press bg-panel text-fg border-line-strong/85 shadow-lm-sm hover:border-fg/20 hover:bg-control/75 font-medium',
   ghost:
     'bg-transparent text-fg-muted border-transparent hover:bg-hover hover:text-fg font-medium',
   danger:
-    'lm-press bg-[#c93b33] hover:bg-[#b4322b] text-white border-transparent font-medium',
+    'lm-press bg-danger hover:opacity-92 text-white border-transparent shadow-lm-sm font-medium',
 };
 
 const SIZE_CLS: Record<ButtonSize, string> = {
-  sm: 'h-7 px-2.5 text-[12px] gap-1.5 rounded-[8px]',
-  md: 'h-8 px-3 text-[13px] gap-1.5 rounded-[8px]',
-  lg: 'h-10 px-4 text-[14px] gap-2 rounded-[8px]',
+  sm: 'h-7 px-3 text-[12px] gap-1.5 rounded-full',
+  md: 'h-8 px-4 text-[13px] gap-1.5 rounded-full',
+  lg: 'h-10 px-5 text-[14px] gap-2 rounded-full',
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
@@ -71,9 +71,9 @@ export interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement>
 }
 
 const ICON_SIZE_CLS: Record<'xs' | 'sm' | 'md', string> = {
-  xs: 'h-6 w-6 rounded-[6px]',
-  sm: 'h-7 w-7 rounded-[8px]',
-  md: 'h-8 w-8 rounded-[8px]',
+  xs: 'h-6 w-6 rounded-full',
+  sm: 'h-7 w-7 rounded-full',
+  md: 'h-8 w-8 rounded-full',
 };
 
 export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconButton(

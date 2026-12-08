@@ -384,7 +384,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                 <button
                   type="button"
                   onClick={() => onOpenSettings('providers')}
-                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover cursor-pointer"
+                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover cursor-pointer"
                 >
                   <Coins className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>去充值 / 查看余额</span>
@@ -394,7 +394,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                 <button
                   type="button"
                   onClick={() => onOpenSettings('preferences')}
-                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover cursor-pointer"
+                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover cursor-pointer"
                 >
                   <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>调整预算</span>
@@ -404,7 +404,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                 <button
                   type="button"
                   onClick={() => onOpenSettings('providers')}
-                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-[8px] bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition hover:bg-accent-hover cursor-pointer"
+                  className="lm-press inline-flex h-7 items-center gap-1.5 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover cursor-pointer"
                 >
                   <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>去设置</span>

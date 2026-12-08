@@ -201,7 +201,7 @@ export function ShareCanvasModal() {
         }}
         disableClose={movingSpace}
         zIndex={LAYERS.MODAL}
-        maxWidthClass="max-w-[460px]"
+        maxWidthClass="max-w-[480px]"
         title="分享、克隆与团队协作"
       >
         <div className="space-y-4">

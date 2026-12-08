@@ -1,9 +1,10 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { fetchProviderSettingsApi } from '@/api';
 import { RequestEditPermissionModal } from '@/components/common/RequestEditPermissionModal';
 import { HomeLanding } from '@/components/home/HomeLanding';
 import { GlobalToast } from '@/components/ui/GlobalToast';
 import { useHashRouter } from '@/hooks/useHashRouter';
+import { useI18n } from '@/lib/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
@@ -28,8 +29,29 @@ const WorkspacePage = lazy(() =>
   import('@/components/workspace/WorkspacePage').then((m) => ({ default: m.WorkspacePage })),
 );
 
+function DeferredSettingsModal() {
+  const settingsModalOpen = useRuntimeStore((s) => s.settingsModalOpen);
+  const [everOpened, setEverOpened] = useState(settingsModalOpen);
+
+  useEffect(() => {
+    if (settingsModalOpen) setEverOpened(true);
+  }, [settingsModalOpen]);
+
+  if (!everOpened && !settingsModalOpen) return null;
+  return (
+    <Suspense fallback={null}>
+      <SettingsModal />
+    </Suspense>
+  );
+}
+
 export function App() {
   const currentView = useCanvasStore((s) => s.currentView);
+  const { t } = useI18n();
+
+  useEffect(() => {
+    document.title = `Lumen — ${t.home.headline}`;
+  }, [t.home.headline]);
 
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
@@ -108,9 +130,7 @@ export function App() {
         <HomeLanding />
         {isAuthenticated && (
           <>
-            <Suspense fallback={null}>
-              <SettingsModal />
-            </Suspense>
+            <DeferredSettingsModal />
             <RequestEditPermissionModal />
           </>
         )}
@@ -136,9 +156,7 @@ export function App() {
         <Suspense fallback={null}>
           <WorkspacePage />
         </Suspense>
-        <Suspense fallback={null}>
-          <SettingsModal />
-        </Suspense>
+        <DeferredSettingsModal />
         <RequestEditPermissionModal />
         <GlobalToast />
       </>
@@ -150,9 +168,7 @@ export function App() {
       <Suspense fallback={null}>
         <CanvasWorkspaceShell />
       </Suspense>
-      <Suspense fallback={null}>
-        <SettingsModal />
-      </Suspense>
+      <DeferredSettingsModal />
       <RequestEditPermissionModal />
       <GlobalToast />
     </>

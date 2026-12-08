@@ -238,7 +238,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
           title={`${displayName} · ${t.userMenu.settings}`}
           className="inline-flex h-7 w-7 items-center justify-center rounded-full ring-1 ring-line transition hover:ring-line-strong cursor-pointer"
         >
-          <Avatar name={displayName} seed={user.id} size={24} />
+          <Avatar src={user.avatar_url} name={displayName} seed={user.id} size={24} />
         </button>
       ) : (
         <button
@@ -247,13 +247,13 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
           aria-label={displayName}
-          className="inline-flex h-8 items-center gap-2 rounded-[8px] border border-line bg-control/75 px-1.5 text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-control sm:pr-1.5 sm:pl-2.5 cursor-pointer"
+          className="inline-flex h-8 items-center gap-2 rounded-full border border-line bg-panel/80 px-1.5 text-[12px] font-medium text-fg shadow-2xs backdrop-blur-md transition-colors hover:border-line-strong hover:bg-panel sm:pr-1.5 sm:pl-3 cursor-pointer"
         >
           <span className="hidden max-w-[116px] truncate text-fg-muted sm:inline">
             {activeTeamName}
           </span>
           <ChevronDown className="hidden h-3.5 w-3.5 text-fg-faint sm:block" />
-          <Avatar name={displayName} seed={user.id} size={22} />
+          <Avatar src={user.avatar_url} name={displayName} seed={user.id} size={22} />
         </button>
       )}
 
@@ -264,11 +264,11 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
             ref={panelRef}
             data-topbar-popover="true"
             style={{ top: popoverPos.top, right: popoverPos.right, zIndex: LAYERS.ACCOUNT_POPOVER }}
-            className="lumen-anim-popover-tr fixed max-h-[calc(100dvh-72px)] w-[296px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-2 text-[13px] text-fg shadow-lm-lg select-none"
+            className="lumen-anim-popover-tr fixed max-h-[calc(100dvh-72px)] w-[300px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[18px] border border-line-strong/80 bg-elevated/96 p-2.5 text-[13px] text-fg shadow-lm-lg backdrop-blur-2xl select-none"
           >
             {/* Account Summary */}
             <div className="flex items-center gap-2.5 rounded-[8px] px-2.5 py-2">
-              <Avatar name={displayName} seed={user.id} size={34} />
+              <Avatar src={user.avatar_url} name={displayName} seed={user.id} size={34} />
               <div className="min-w-0 flex-1">
                 <div className="truncate font-semibold text-fg">{displayName}</div>
                 {subTitleText && (
@@ -472,7 +472,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
           if (!submittingTeam) setCreateTeamOpen(false);
         }}
         title={t.userMenu.createTeamTitle}
-        maxWidthClass="max-w-[380px]"
+        maxWidthClass="max-w-[400px]"
         zIndex={LAYERS.TEAM_MODAL}
         disableClose={submittingTeam}
         footer={
@@ -515,7 +515,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
           if (!submittingTeam) setEditingTeam(null);
         }}
         title={t.userMenu.manageTeamTitle}
-        maxWidthClass="max-w-[400px]"
+        maxWidthClass="max-w-[420px]"
         zIndex={LAYERS.TEAM_MODAL}
         disableClose={submittingTeam}
         footer={

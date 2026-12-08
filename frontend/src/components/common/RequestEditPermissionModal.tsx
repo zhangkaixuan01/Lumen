@@ -172,7 +172,7 @@ export function RequestEditPermissionModal() {
       zIndex={LAYERS.PERMISSION_MODAL}
       disableClose={submitting}
       dataConfirmDialog
-      maxWidthClass="max-w-[440px]"
+      maxWidthClass="max-w-[460px]"
       title={
         <span className="inline-flex items-center gap-2">
           <Lock className="h-4 w-4 text-accent" />
