@@ -16,11 +16,14 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.core.crypto import decrypt_secret, encrypt_secret
 from app.models.user import User
 from app.providers.registry import ModelRegistry, get_registry_for_credentials
+from app.providers.volcengine.audio import is_seed_audio_1_5_model
 
 USER_CREDENTIAL_KEYS: tuple[str, ...] = (
     "deepseek_api_key",
     "volcengine_ark_api_key",
     "volcengine_speech_api_key",
+    "dashscope_api_key",
+    "dashscope_endpoint",
 )
 
 MISSING_DEEPSEEK_KEY_DETAIL = (
@@ -31,6 +34,13 @@ MISSING_ARK_KEY_DETAIL = (
 )
 MISSING_SPEECH_KEY_DETAIL = (
     "未配置豆包语音 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
+)
+MISSING_DASHSCOPE_KEY_DETAIL = (
+    "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中填写你的百炼 API Key 与业务空间 ID"
+)
+MISSING_DASHSCOPE_ENDPOINT_DETAIL = (
+    "未配置阿里云百炼业务空间 ID 或专属域名（HappyWan 必须使用 "
+    "https://{WorkspaceId}.{region}.maas.aliyuncs.com），请先在「个人设置 → 模型服务」中补充"
 )
 
 
@@ -65,11 +75,20 @@ def apply_user_credentials_patch(user: User, patch: dict[str, str | None]) -> No
 
 def registry_for_user(user: User | None) -> ModelRegistry:
     creds = read_user_credentials(user)
-    return get_registry_for_credentials(
-        deepseek_api_key=creds.get("deepseek_api_key", ""),
-        ark_api_key=creds.get("volcengine_ark_api_key", ""),
-        speech_api_key=creds.get("volcengine_speech_api_key", ""),
-    )
+    try:
+        return get_registry_for_credentials(
+            deepseek_api_key=creds.get("deepseek_api_key", ""),
+            ark_api_key=creds.get("volcengine_ark_api_key", ""),
+            speech_api_key=creds.get("volcengine_speech_api_key", ""),
+            dashscope_api_key=creds.get("dashscope_api_key", ""),
+            dashscope_base_url=creds.get("dashscope_endpoint", ""),
+        )
+    except TypeError:
+        return get_registry_for_credentials(
+            deepseek_api_key=creds.get("deepseek_api_key", ""),
+            ark_api_key=creds.get("volcengine_ark_api_key", ""),
+            speech_api_key=creds.get("volcengine_speech_api_key", ""),
+        )
 
 
 async def resolve_user_registry(
@@ -81,18 +100,32 @@ async def resolve_user_registry(
     return registry_for_user(user)
 
 
+def _is_ark_seed_audio_1_5(model_spec: str | None) -> bool:
+    return is_seed_audio_1_5_model(model_spec)
+
+
 def _extract_provider_prefix(model_spec: str | None) -> str:
     raw = (model_spec or "").strip().lower()
     if not raw:
         return ""
     if ":" in raw:
-        return raw.split(":", 1)[0].strip()
+        prov = raw.split(":", 1)[0].strip()
+        if prov == "bailian":
+            return "dashscope"
+        return prov
     if raw in ("deepseek", "deepseek-tts", "deepseek-flash", "deepseek-v4-pro") or raw.startswith(
         "deepseek-"
     ):
         return "deepseek"
     if raw == "volcengine" or raw.startswith(("doubao-", "seed-", "seedream-", "seedance-")):
         return "volcengine"
+    if (
+        raw in ("dashscope", "bailian", "happywan", "happy-wan", "happywan-prime", "happy-wan-prime")
+        or raw.startswith(("happywan", "happy-wan", "wan", "dashscope-", "bailian-"))
+        or "happywan" in raw
+        or "happy-wan" in raw
+    ):
+        return "dashscope"
     return ""
 
 
@@ -119,13 +152,24 @@ def require_user_credentials_for_generation(
         else:
             if not creds.get("volcengine_ark_api_key") and not creds.get("deepseek_api_key"):
                 raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
-    elif modality in ("image", "video"):
+    elif modality == "image":
         if not creds.get("volcengine_ark_api_key"):
+            raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
+    elif modality == "video":
+        if prefix == "dashscope":
+            if not creds.get("dashscope_api_key"):
+                raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_KEY_DETAIL)
+            if not creds.get("dashscope_endpoint"):
+                raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_ENDPOINT_DETAIL)
+        elif not creds.get("volcengine_ark_api_key"):
             raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
     elif modality == "audio":
         if prefix == "deepseek":
             if not creds.get("deepseek_api_key"):
                 raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
+        elif _is_ark_seed_audio_1_5(model_spec):
+            if not creds.get("volcengine_ark_api_key"):
+                raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
         elif not creds.get("volcengine_speech_api_key") and not creds.get("deepseek_api_key"):
             raise HTTPException(status_code=400, detail=MISSING_SPEECH_KEY_DETAIL)
     elif modality is None and not requires_agent and prefix == "deepseek":
@@ -155,8 +199,16 @@ def assert_registry_can_generate(
         else:
             if not models.settings.volcengine_ark_api_key and not models.settings.deepseek_api_key:
                 raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
-    elif modality in ("image", "video"):
+    elif modality == "image":
         if not models.settings.volcengine_ark_api_key:
+            raise RuntimeError(MISSING_ARK_KEY_DETAIL)
+    elif modality == "video":
+        if prefix == "dashscope":
+            if not models.settings.dashscope_api_key:
+                raise RuntimeError(MISSING_DASHSCOPE_KEY_DETAIL)
+            if not models.settings.dashscope_base_url:
+                raise RuntimeError(MISSING_DASHSCOPE_ENDPOINT_DETAIL)
+        elif not models.settings.volcengine_ark_api_key:
             raise RuntimeError(MISSING_ARK_KEY_DETAIL)
     elif modality == "audio":
         has_volc_speech = bool(
@@ -169,6 +221,9 @@ def assert_registry_can_generate(
         if prefix == "deepseek":
             if not models.settings.deepseek_api_key:
                 raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
+        elif _is_ark_seed_audio_1_5(model_spec):
+            if not models.settings.volcengine_ark_api_key:
+                raise RuntimeError(MISSING_ARK_KEY_DETAIL)
         elif not has_volc_speech and not models.settings.deepseek_api_key:
             raise RuntimeError(MISSING_SPEECH_KEY_DETAIL)
     elif modality is None and not requires_agent and prefix == "deepseek":

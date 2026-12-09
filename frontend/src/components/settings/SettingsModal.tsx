@@ -54,7 +54,9 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import {
+  checkDashScopeConnectionApi,
   checkVolcengineModelsApi,
+  type DashScopeCheckResult,
   type DeepSeekBalanceData,
   deleteUserAvatarApi,
   fetchDeepSeekBalanceApi,
@@ -1459,8 +1461,8 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
   {
     key: 'volcengine_ark_api_key',
     title: '火山方舟',
-    subtitle: 'Volcengine Ark · 文本 / 图像 / 视频',
-    desc: '驱动画布文本（Doubao Seed）、图像（Seedream）与视频（Seedance）节点生成；首次调用需在开通管理启用对应模型。',
+    subtitle: 'Volcengine Ark · 文本 / 图像 / 视频 / 音频 1.5',
+    desc: '驱动画布文本（Doubao Seed）、图像（Seedream）、视频（Seedance）与音频 1.5（Seed Audio 1.5 配音 / 音频分轨 / 视频翻配）节点生成；首次调用需在开通管理启用对应模型。',
     placeholder: '粘贴火山方舟 API Key',
     apiKeyUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
     apiKeyLinkLabel: '获取 Key',
@@ -1470,8 +1472,8 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
   {
     key: 'volcengine_speech_api_key',
     title: '火山语音',
-    subtitle: 'Volcengine Speech · 配音与语音识别',
-    desc: '驱动画布音频生成（Seed Audio）与语音输入识别（ASR）；未配置时若已连接 DeepSeek 将自动启用语音兜底。',
+    subtitle: 'Volcengine Speech · 音频 1.0 与语音识别',
+    desc: '驱动画布音频生成 Seed Audio 1.0（纯配乐/纯音效/经典配音）与语音输入识别（ASR）；未配置时若已连接 DeepSeek 将自动启用语音兜底。',
     placeholder: '粘贴火山语音 API Key',
     apiKeyUrl: 'https://console.volcengine.com/speech/new/setting/apikeys',
     apiKeyLinkLabel: '获取 Key',
@@ -1504,11 +1506,20 @@ function ProvidersSection({
   const [checkLoading, setCheckLoading] = useState(false);
   const [checkError, setCheckError] = useState('');
 
+  const [dashCheck, setDashCheck] = useState<DashScopeCheckResult | null>(null);
+  const [dashCheckLoading, setDashCheckLoading] = useState(false);
+  const [dashCheckError, setDashCheckError] = useState('');
+
   const pendingByokAction = useRuntimeStore((s) => s.pendingByokAction);
 
   const isDirty = useMemo(() => {
     if (cleared.size > 0) return true;
-    return PROVIDER_FIELDS.some((f) => Boolean((drafts[f.key] ?? '').trim()));
+    const allKeys: ProviderSettingKey[] = [
+      ...PROVIDER_FIELDS.map((f) => f.key),
+      'dashscope_api_key',
+      'dashscope_endpoint',
+    ];
+    return allKeys.some((k) => Boolean((drafts[k] ?? '').trim()));
   }, [drafts, cleared]);
 
   useEffect(() => {
@@ -1544,6 +1555,23 @@ function ProvidersSection({
     }
   }, []);
 
+  const runDashScopeCheck = useCallback(async (draftKey?: string, draftEndpoint?: string) => {
+    setDashCheckLoading(true);
+    setDashCheckError('');
+    try {
+      const res = await checkDashScopeConnectionApi({
+        apiKey: draftKey,
+        endpoint: draftEndpoint,
+      });
+      setDashCheck(res);
+    } catch (err) {
+      setDashCheck(null);
+      setDashCheckError(err instanceof Error ? err.message : '检测阿里云百炼连通状态失败');
+    } finally {
+      setDashCheckLoading(false);
+    }
+  }, []);
+
   const applyLoaded = useCallback(
     (next: ProviderSettingsData) => {
       setData(next);
@@ -1554,6 +1582,7 @@ function ProvidersSection({
         deepseekEnabled: Boolean(next.deepseek_enabled),
         arkEnabled: Boolean(next.ark_enabled),
         speechEnabled: Boolean(next.speech_enabled),
+        dashscopeEnabled: Boolean(next.dashscope_enabled),
       });
       if (next.deepseek_enabled) {
         void loadBalance();
@@ -1564,6 +1593,10 @@ function ProvidersSection({
       if (!next.ark_enabled) {
         setModelCheck(null);
         setCheckError('');
+      }
+      if (!next.dashscope_enabled) {
+        setDashCheck(null);
+        setDashCheckError('');
       }
       if (next.deepseek_enabled && useRuntimeStore.getState().pendingByokAction) {
         const pending = useRuntimeStore.getState().consumePendingByokAction();
@@ -1596,15 +1629,24 @@ function ProvidersSection({
 
   const save = useCallback(async () => {
     const patch: Partial<Record<ProviderSettingKey, string>> = {};
-    for (const f of PROVIDER_FIELDS) {
-      const draft = (drafts[f.key] ?? '').trim();
-      if (cleared.has(f.key)) patch[f.key] = '';
-      else if (draft) patch[f.key] = draft;
+    const allKeys: ProviderSettingKey[] = [
+      ...PROVIDER_FIELDS.map((f) => f.key),
+      'dashscope_api_key',
+      'dashscope_endpoint',
+    ];
+    for (const k of allKeys) {
+      const draft = (drafts[k] ?? '').trim();
+      if (cleared.has(k)) patch[k] = '';
+      else if (draft) patch[k] = draft;
     }
     if (Object.keys(patch).length === 0) return;
     if ('volcengine_ark_api_key' in patch) {
       setModelCheck(null);
       setCheckError('');
+    }
+    if ('dashscope_api_key' in patch || 'dashscope_endpoint' in patch) {
+      setDashCheck(null);
+      setDashCheckError('');
     }
     const next = await updateProviderSettingsApi(patch);
     applyLoaded(next);
@@ -1961,7 +2003,7 @@ function ProvidersSection({
               </div>
             )}
 
-          {/* Volcengine Ark 8-Model Activation Probe */}
+          {/* Volcengine Ark 9-Model Activation Probe */}
           {f.key === 'volcengine_ark_api_key' && checkError && (
             <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
@@ -2000,7 +2042,9 @@ function ProvidersSection({
                         ? '生图'
                         : item.category === 'video'
                           ? '视频'
-                          : '文本';
+                          : item.category === 'audio'
+                            ? '音频'
+                            : '文本';
                     const dotColor =
                       item.status === 'available'
                         ? 'var(--lm-ok)'
@@ -2069,8 +2113,8 @@ function ProvidersSection({
       )}
 
       {/* Crisp Connection Status Header Strip */}
-      <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 sm:grid-cols-3 sm:divide-x sm:divide-line">
-        <div className="flex items-center gap-2.5 sm:pr-3">
+      <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 sm:grid-cols-2 lg:grid-cols-4 lg:divide-x lg:divide-line">
+        <div className="flex items-center gap-2.5 lg:pr-3">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
@@ -2089,7 +2133,7 @@ function ProvidersSection({
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 sm:px-3">
+        <div className="flex items-center gap-2.5 lg:px-3">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
@@ -2102,13 +2146,32 @@ function ProvidersSection({
               {data.ark_enabled
                 ? modelCheck
                   ? `${arkAvailableCount} / ${modelCheck.models.length} 个模型已开通`
-                  : '已连接 · 图文与视频生成'
+                  : '已连接 · 图文 / 视频 / 音频 1.5'
                 : '未配置 · 节点生成不可用'}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 sm:pl-3">
+        <div className="flex items-center gap-2.5 lg:px-3">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: data.dashscope_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+            }}
+          />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-fg">阿里云百炼</div>
+            <div className="truncate text-[11px] text-fg-faint">
+              {data.dashscope_enabled
+                ? '已连接 · HappyWan 45s 视频'
+                : data.fields.dashscope_api_key?.configured || data.fields.dashscope_endpoint?.configured
+                  ? '配置未完整 · 请补齐 Key 与空间'
+                  : '未配置 · 可选'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5 lg:pl-3">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
@@ -2119,7 +2182,7 @@ function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">火山语音</div>
             <div className="truncate text-[11px] text-fg-faint">
               {data.speech_enabled
-                ? '已连接 · 配音与语音输入'
+                ? '已连接 · 音频 1.0 与语音输入'
                 : data.deepseek_enabled
                   ? '未配置 · 已启用语音兜底'
                   : '未配置'}
@@ -2134,8 +2197,294 @@ function ProvidersSection({
         {renderProviderCard(speechMeta)}
       </div>
 
-      {/* Full-Width Volcengine Ark Card (with 2-Col 8-Model Probe List) */}
+      {/* Full-Width Volcengine Ark Card (with 2-Col 9-Model Probe List) */}
       {renderProviderCard(arkMeta)}
+
+      {/* Full-Width Alibaba Cloud Bailian / HappyWan Card */}
+      {(() => {
+        const keySt = data.fields.dashscope_api_key;
+        const epSt = data.fields.dashscope_endpoint;
+        const keyDraft = drafts.dashscope_api_key ?? '';
+        const epDraft = drafts.dashscope_endpoint ?? '';
+        const keyCleared = cleared.has('dashscope_api_key');
+        const epCleared = cleared.has('dashscope_endpoint');
+        const keyRevealed = revealed.has('dashscope_api_key');
+        const keyConfigured = Boolean(keySt?.configured) && !keyCleared;
+        const epConfigured = Boolean(epSt?.configured) && !epCleared;
+        const fullyConfigured = keyConfigured && epConfigured;
+        const partialConfigured = (keyConfigured || epConfigured) && !fullyConfigured;
+
+        return (
+          <div className={PANEL_CLS}>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[14px] font-semibold text-fg">阿里云百炼</span>
+                  <Badge
+                    tone={
+                      fullyConfigured
+                        ? 'ok'
+                        : keyCleared || epCleared
+                          ? 'danger'
+                          : partialConfigured
+                            ? 'warn'
+                            : 'neutral'
+                    }
+                  >
+                    {fullyConfigured
+                      ? '已配置'
+                      : keyCleared || epCleared
+                        ? '待清除'
+                        : partialConfigured
+                          ? '配置不完整'
+                          : '未配置'}
+                  </Badge>
+                </div>
+                <div className="mt-0.5 text-[11px] text-fg-faint">
+                  Model Studio · HappyWan / HappyWan Prime（单次最长 45s 全能参考视频）
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <a
+                  href="https://bailian.console.aliyun.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg"
+                >
+                  <span>百炼控制台</span>
+                  <ExternalLink className="h-3 w-3 opacity-75" />
+                </a>
+              </div>
+            </div>
+
+            <p className="mt-2 mb-3.5 text-[12px] leading-relaxed text-fg-muted">
+              驱动视频节点使用阿里云百炼 <strong className="font-medium text-fg">HappyWan</strong>{' '}
+              与 <strong className="font-medium text-fg">HappyWan Prime</strong>{' '}
+              模型（原生直出 2~45 秒音画同步长视频，支持首尾帧与多图/视频/音频全能参考）。HappyWan
+              须通过业务空间专属域名调用，API Key 与业务空间须属同一地域。
+            </p>
+
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+              <FieldBlock
+                label="百炼 API Key"
+                meta={
+                  keyCleared ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleSet(setCleared, 'dashscope_api_key', false)}
+                      className="text-accent hover:underline cursor-pointer"
+                    >
+                      撤销清除
+                    </button>
+                  ) : undefined
+                }
+              >
+                <div className="flex items-center gap-2">
+                  <div className="relative min-w-0 flex-1">
+                    <input
+                      type={
+                        !keyRevealed &&
+                        keyDraft &&
+                        !(
+                          typeof document !== 'undefined' &&
+                          'WebkitTextSecurity' in document.documentElement.style
+                        )
+                          ? 'password'
+                          : 'text'
+                      }
+                      name="lumen_api_token_dashscope_api_key"
+                      autoComplete="off"
+                      style={
+                        !keyRevealed &&
+                        keyDraft &&
+                        typeof document !== 'undefined' &&
+                        'WebkitTextSecurity' in document.documentElement.style
+                          ? ({ WebkitTextSecurity: 'disc' } as CSSProperties)
+                          : undefined
+                      }
+                      data-1p-ignore="true"
+                      data-lpignore="true"
+                      spellCheck={false}
+                      value={keyDraft}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          onSubmitEnter();
+                        }
+                      }}
+                      onChange={(e) => {
+                        setDrafts((prev) => ({ ...prev, dashscope_api_key: e.target.value }));
+                        if (keyCleared) toggleSet(setCleared, 'dashscope_api_key', false);
+                        if (dashCheckError) setDashCheckError('');
+                      }}
+                      placeholder={
+                        keyCleared
+                          ? '点击右下角保存后将删除你的 Key'
+                          : keySt?.configured
+                            ? `已配置 ${keySt.value}（留空保持不变）`
+                            : '粘贴阿里云百炼 API Key (sk-...)'
+                      }
+                      className="h-8 w-full rounded-[8px] border border-line bg-control pr-8 pl-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                    />
+                    <button
+                      type="button"
+                      title={keyRevealed ? '隐藏密钥' : '显示密钥'}
+                      onClick={() => toggleSet(setRevealed, 'dashscope_api_key', !keyRevealed)}
+                      className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                    >
+                      {keyRevealed ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+
+                  {((keySt?.configured && !keyCleared) || Boolean(keyDraft)) && (
+                    <IconButton
+                      tone="danger"
+                      size="md"
+                      title={keySt?.configured && !keyCleared ? '清除已保存的 Key' : '清空输入'}
+                      onClick={() => {
+                        if (keySt?.configured && !keyCleared) {
+                          toggleSet(setCleared, 'dashscope_api_key', true);
+                        }
+                        setDrafts((prev) => ({ ...prev, dashscope_api_key: '' }));
+                        setDashCheck(null);
+                        setDashCheckError('');
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </IconButton>
+                  )}
+                </div>
+              </FieldBlock>
+
+              <FieldBlock
+                label="业务空间 ID 或专属域名"
+                meta={
+                  epCleared ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleSet(setCleared, 'dashscope_endpoint', false)}
+                      className="text-accent hover:underline cursor-pointer"
+                    >
+                      撤销清除
+                    </button>
+                  ) : undefined
+                }
+                hint="填业务空间 ID（如 llm-xxxx，默认华北2北京）或完整专属域名（如 https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com）。"
+              >
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    name="lumen_dashscope_endpoint"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={epDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        onSubmitEnter();
+                      }
+                    }}
+                    onChange={(e) => {
+                      setDrafts((prev) => ({ ...prev, dashscope_endpoint: e.target.value }));
+                      if (epCleared) toggleSet(setCleared, 'dashscope_endpoint', false);
+                      if (dashCheckError) setDashCheckError('');
+                    }}
+                    placeholder={
+                      epCleared
+                        ? '点击右下角保存后将清除'
+                        : epSt?.configured
+                          ? `当前：${epSt.value}`
+                          : '如 llm-xxxx 或 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com'
+                    }
+                    className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                  />
+
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    disabled={dashCheckLoading}
+                    icon={
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${dashCheckLoading ? 'animate-spin' : ''}`}
+                      />
+                    }
+                    onClick={() => {
+                      const dKey = keyDraft.trim();
+                      const dEp = epDraft.trim();
+                      if (!dKey && (!keySt?.configured || keyCleared)) {
+                        setDashCheckError('请先填写阿里云百炼 API Key');
+                        return;
+                      }
+                      if (!dEp && (!epSt?.configured || epCleared)) {
+                        setDashCheckError('请先填写业务空间 ID 或专属域名');
+                        return;
+                      }
+                      void runDashScopeCheck(dKey || undefined, dEp || undefined);
+                    }}
+                  >
+                    {dashCheckLoading ? '检测中' : '测试连通'}
+                  </Button>
+
+                  {((epSt?.configured && !epCleared) || Boolean(epDraft)) && (
+                    <IconButton
+                      tone="danger"
+                      size="md"
+                      title={epSt?.configured && !epCleared ? '清除已保存的业务空间' : '清空输入'}
+                      onClick={() => {
+                        if (epSt?.configured && !epCleared) {
+                          toggleSet(setCleared, 'dashscope_endpoint', true);
+                        }
+                        setDrafts((prev) => ({ ...prev, dashscope_endpoint: '' }));
+                        setDashCheck(null);
+                        setDashCheckError('');
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </IconButton>
+                  )}
+                </div>
+              </FieldBlock>
+            </div>
+
+            {dashCheckError && (
+              <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{dashCheckError}</span>
+              </div>
+            )}
+
+            {!dashCheckError && dashCheck && (
+              <div
+                className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border px-3 py-2 text-[12px] ${
+                  dashCheck.ok
+                    ? 'border-ok/30 bg-ok/8 text-fg'
+                    : 'border-danger/30 bg-danger/8 text-danger'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{
+                      backgroundColor: dashCheck.ok ? 'var(--lm-ok)' : 'var(--lm-danger)',
+                    }}
+                  />
+                  <span className="break-words">{dashCheck.detail}</span>
+                </div>
+                {dashCheck.resolved_base_url && (
+                  <span className="shrink-0 font-mono text-[11px] text-fg-faint">
+                    {dashCheck.resolved_base_url}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="flex items-center gap-2 px-1 text-[12px] text-fg-faint">
         <KeyRound className="h-3.5 w-3.5 shrink-0" />

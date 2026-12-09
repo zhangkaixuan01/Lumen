@@ -92,21 +92,50 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
                 "deepseek_api_key",
                 "volcengine_ark_api_key",
                 "volcengine_speech_api_key",
+                "dashscope_api_key",
+                "dashscope_endpoint",
             }
             assert (
                 data["deepseek_enabled"] is True
                 and data["ark_enabled"] is True
                 and data["speech_enabled"] is True
+                and data["dashscope_enabled"] is False
             )
             assert data["fields"]["deepseek_api_key"]["configured"] is True
             assert ds_secret not in data["fields"]["deepseek_api_key"]["value"]
             assert data["fields"]["volcengine_ark_api_key"]["configured"] is True
             assert secret not in data["fields"]["volcengine_ark_api_key"]["value"]
 
+            # Generic dashscope.aliyuncs.com or arbitrary host rejected on save
+            bad_ep = await client.put(
+                "/api/v1/settings/providers",
+                json={"dashscope_endpoint": "https://dashscope.aliyuncs.com"},
+                headers=alice,
+            )
+            assert bad_ep.status_code == 400
+
+            # Alice configures Bailian HappyWan credentials; API key stays masked, endpoint echoes plainly
+            hw_upd = await client.put(
+                "/api/v1/settings/providers",
+                json={
+                    "dashscope_api_key": "sk-bailian-alice-99887766",
+                    "dashscope_endpoint": "llm-alice-space01",
+                },
+                headers=alice,
+            )
+            assert hw_upd.status_code == 200
+            hw_data = hw_upd.json()
+            assert hw_data["dashscope_enabled"] is True
+            assert hw_data["fields"]["dashscope_api_key"]["configured"] is True
+            assert "sk-bailian-alice-99887766" not in hw_data["fields"]["dashscope_api_key"]["value"]
+            assert hw_data["fields"]["dashscope_endpoint"]["configured"] is True
+            assert hw_data["fields"]["dashscope_endpoint"]["value"] == "llm-alice-space01"
+
             bob_state = (await client.get("/api/v1/settings/providers", headers=bob)).json()
             assert bob_state["deepseek_enabled"] is False
             assert bob_state["ark_enabled"] is False
             assert bob_state["speech_enabled"] is False
+            assert bob_state["dashscope_enabled"] is False
             assert bob_state["fields"]["volcengine_ark_api_key"]["configured"] is False
 
             # Alice creates a team canvas with an image node and an audio node

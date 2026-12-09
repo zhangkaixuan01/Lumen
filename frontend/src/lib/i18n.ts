@@ -257,30 +257,42 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     home: {
       headline: '让未知，自然浮现',
       rotatingPrompts: [
-        '为一双白色跑鞋制作雨夜霓虹风格的主视觉与 15 秒首尾帧运镜短片…',
-        '把一段悬疑故事大纲拆解成 4 镜分镜脚本、角色定妆图与连贯镜头…',
-        '上传产品实拍图，延展 3 组不同光影场景图并生成旁白与环境配乐…',
+        '为一双白色跑鞋制作雨夜霓虹主视觉，并生成 15 秒带声效的动态广告短片…',
+        '把一段悬疑故事拆解成 4 镜分镜脚本、角色定妆照，并用 480p 样片试拍连贯镜头…',
+        '上传产品实拍图，延展 3 组不同光影场景图，配情绪旁白与独立环境配乐…',
+        '上传一段视频，替换画面中的主体、向后原生延长镜头，或直接翻配成英文带字幕…',
+        '给一段有声剧生成双角色情感对白配音，或将现成音频按人声、伴奏、音效分轨拆分…',
       ],
       presets: [
         {
           id: 'storyboard',
           label: '短片分镜',
-          prompt: '拆解一套 4 镜头电影感短片：包含分镜脚本、首尾关键帧与连贯运镜视频，主题是：',
+          prompt:
+            '策划一套 4 镜电影感短片：先建立画风与角色设定，输出分镜脚本、关键帧与 480p 样片视频（确认后可一键升清 1080p），主题是：',
         },
         {
           id: 'commercial',
           label: '商品主视觉',
-          prompt: '围绕以下产品策划 3 张不同光影质感的商业主视觉海报与 10 秒动态展示视频：',
+          prompt:
+            '围绕以下产品（可附实拍图）生成 3 组不同光影质感的商业主视觉，并制作一条 15 秒带声效的广告动态展示视频：',
         },
         {
           id: 'character',
           label: '角色设定',
-          prompt: '设计一位核心主角的三视图、服装材质细节设定卡与标志性台词试音：',
+          prompt:
+            '创建一位核心主角资产卡：生成适配视频锁脸的纯原图面部特写与全身定妆照、服装材质设定，并试录一句带情绪表演的标志性台词，角色是：',
         },
         {
           id: 'audio_film',
-          label: '配乐与旁白',
-          prompt: '为一段短片创作旁白文稿、角色情感配音（带时间轴字幕）与契合情绪的配乐：',
+          label: '配音与配乐',
+          prompt:
+            '创作一段带情绪表演与时间轴字幕的旁白/双人对话配音，并单独生成一条契合氛围的纯背景配乐，题材是：',
+        },
+        {
+          id: 'video_edit_dub',
+          label: '改片与翻配',
+          prompt:
+            '结合我上传的视频或音频，完成画面元素修改、原生续拍延长、多语种翻译配音（含字幕）或音频分轨，具体需求是：',
         },
       ],
       inputAria: '输入你的创作需求',
@@ -502,30 +514,42 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     home: {
       headline: '讓未知，自然浮現',
       rotatingPrompts: [
-        '為一雙白色跑鞋製作雨夜霓虹風格的主視覺與 15 秒首尾幀運鏡短片…',
-        '把一段懸疑故事大綱拆解成 4 鏡分鏡腳本、角色定妝圖與連貫鏡頭…',
-        '上傳產品實拍圖，延展 3 組不同光影場景圖並生成旁白與環境配樂…',
+        '為一雙白色跑鞋製作雨夜霓虹主視覺，並生成 15 秒帶聲效的動態廣告短片…',
+        '把一段懸疑故事拆解成 4 鏡分鏡腳本、角色定妝照，並用 480p 樣片試拍連貫鏡頭…',
+        '上傳產品實拍圖，延展 3 組不同光影場景圖，配情緒旁白與獨立環境配樂…',
+        '上傳一段影片，替換畫面中的主體、向後原生延長鏡頭，或直接翻配成英文帶字幕…',
+        '給一段有聲劇生成雙角色情感對白配音，或將現成音訊按人聲、伴奏、音效分軌拆分…',
       ],
       presets: [
         {
           id: 'storyboard',
           label: '短片分鏡',
-          prompt: '拆解一套 4 鏡頭電影感短片：包含分鏡腳本、首尾關鍵影格與連貫運鏡影片，主題是：',
+          prompt:
+            '企劃一套 4 鏡電影感短片：先建立畫風與角色設定，輸出分鏡腳本、關鍵影格與 480p 樣片影片（確認後可一鍵升清 1080p），主題是：',
         },
         {
           id: 'commercial',
           label: '商品主視覺',
-          prompt: '圍繞以下產品企劃 3 張不同光影質感的商業主視覺海報與 10 秒動態展示影片：',
+          prompt:
+            '圍繞以下產品（可附實拍圖）生成 3 組不同光影質感的商業主視覺，並製作一條 15 秒帶聲效的廣告動態展示影片：',
         },
         {
           id: 'character',
           label: '角色設定',
-          prompt: '設計一位核心主角的三視圖、服裝材質細節設定卡與標誌性台詞試音：',
+          prompt:
+            '建立一位核心主角資產卡：生成適配影片鎖臉的純原圖臉部特寫與全身定妝照、服裝材質設定，並試錄一句帶情緒表演的標誌性台詞，角色是：',
         },
         {
           id: 'audio_film',
-          label: '配樂與旁白',
-          prompt: '為一段短片創作旁白文稿、角色情感配音（帶時間軸字幕）與契合情緒的配樂：',
+          label: '配音與配樂',
+          prompt:
+            '創作一段帶情緒表演與時間軸字幕的旁白/雙人對話配音，並單獨生成一條契合氛圍的純背景配樂，題材是：',
+        },
+        {
+          id: 'video_edit_dub',
+          label: '改片與翻配',
+          prompt:
+            '結合我上傳的影片或音訊，完成畫面元素修改、原生續拍延長、多語種翻譯配音（含字幕）或音訊分軌，具體需求是：',
         },
       ],
       inputAria: '輸入你的創作需求',
@@ -747,34 +771,42 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     home: {
       headline: 'Let the unseen surface',
       rotatingPrompts: [
-        'Create rain-lit neon hero visuals and a 15s first-to-last frame teaser for white running shoes...',
-        'Break down a mystery outline into a 4-shot storyboard, character sheets, and continuous shots...',
-        'Upload a product photo to generate 3 studio lighting scenes with voiceover and ambient score...',
+        'Create rain-lit neon hero visuals and a 15s commercial showcase with sound design for white running shoes...',
+        'Break down a mystery story into a 4-shot storyboard, character portraits, and 480p draft video previews...',
+        'Upload a product photo to generate 3 studio lighting scenes with expressive voiceover and ambient score...',
+        'Upload a video clip to swap elements, natively extend the shot, or dub it into another language with subtitles...',
+        'Produce a two-character audio drama with timed dialogue, or separate an audio track into voice, music, and SFX stems...',
       ],
       presets: [
         {
           id: 'storyboard',
           label: 'Short Film',
           prompt:
-            'Plan a 4-shot cinematic short with script, first/last keyframes, and continuous video around: ',
+            'Plan a 4-shot cinematic short: establish visual style and character anchors, write the script, generate keyframes, and render 480p draft previews (ready for 1-click 1080p upscale) around: ',
         },
         {
           id: 'commercial',
           label: 'Product Visuals',
           prompt:
-            'Create 3 studio-lit hero posters and a 10s motion showcase for the following product: ',
+            'Create 3 studio-lit hero visuals (optionally from an attached product photo) and a 15s commercial motion showcase with sound design for: ',
         },
         {
           id: 'character',
-          label: 'Character Sheet',
+          label: 'Character Asset',
           prompt:
-            'Design a protagonist turnaround sheet, material callouts, and a signature voice sample for: ',
+            'Create a protagonist asset card with clean close-up portrait and full-body lookbook (video face-lock ready), costume material notes, and an expressive voice sample for: ',
         },
         {
           id: 'audio_film',
-          label: 'Score & Voiceover',
+          label: 'Voice & Score',
           prompt:
-            'Write narration copy, expressive voiceover with synced subtitles, and atmospheric score for: ',
+            'Create expressive narration or two-speaker dialogue with synced subtitles, plus a separate instrumental background score for: ',
+        },
+        {
+          id: 'video_edit_dub',
+          label: 'Edit & Dub',
+          prompt:
+            'Using my uploaded video or audio, edit scene elements, natively extend the clip, dub into a target language with subtitles, or separate audio stems — my goal is: ',
         },
       ],
       inputAria: 'Describe what you want to build',

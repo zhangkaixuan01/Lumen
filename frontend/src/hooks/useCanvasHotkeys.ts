@@ -9,7 +9,11 @@ import {
   updateCanvasNodeApi,
   uploadAssetFile,
 } from '@/lib/api';
-import { enqueueNodeMutation, useCanvasStore } from '@/store/useCanvasStore';
+import {
+  enqueueNodeMutation,
+  flushPendingNodeMutations,
+  useCanvasStore,
+} from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenNode, NodeModality } from '@/types/canvas';
 
@@ -213,6 +217,12 @@ export function useCanvasHotkeys(opts: {
             },
           ]),
         );
+        const stripEdgeCreatedAt = (raw?: unknown): Record<string, unknown> => {
+          const next =
+            raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
+          delete next.created_at;
+          return next;
+        };
         const prevEdges = new Map(
           beforeCanvas.edges.map((ed) => [
             ed.id,
@@ -221,7 +231,7 @@ export function useCanvasHotkeys(opts: {
               target: ed.target,
               sourceHandle: ed.sourceHandle ?? null,
               targetHandle: ed.targetHandle ?? null,
-              metaJson: JSON.stringify(ed.data ?? {}),
+              metaJson: JSON.stringify(stripEdgeCreatedAt(ed.data)),
             },
           ]),
         );
@@ -292,22 +302,23 @@ export function useCanvasHotkeys(opts: {
         }
         const edgesSnapshot = afterState.edges
           .filter((ed) => afterNodeIds.has(ed.source) && afterNodeIds.has(ed.target))
-          .map((ed) => ({
-            id: ed.id,
-            source: ed.source,
-            target: ed.target,
-            sourceHandle: ed.sourceHandle ?? null,
-            targetHandle: ed.targetHandle ?? null,
-            slot: ed.data?.slot ?? null,
-            curMeta:
-              ed.data && typeof ed.data === 'object'
-                ? { ...(ed.data as Record<string, unknown>) }
-                : {},
-            curMetaJson: JSON.stringify(ed.data ?? {}),
-            prevEd: prevEdges.get(ed.id),
-          }));
+          .map((ed) => {
+            const curMeta = stripEdgeCreatedAt(ed.data);
+            return {
+              id: ed.id,
+              source: ed.source,
+              target: ed.target,
+              sourceHandle: ed.sourceHandle ?? null,
+              targetHandle: ed.targetHandle ?? null,
+              slot: ed.data?.slot ?? null,
+              curMeta,
+              curMetaJson: JSON.stringify(curMeta),
+              prevEd: prevEdges.get(ed.id),
+            };
+          });
 
         enqueueTemporalGraphSync(async () => {
+          await flushPendingNodeMutations();
           // 1. Delete removed edges first
           for (const oldEdgeId of removedEdgeIds) {
             await deleteCanvasEdgeApi(cid, oldEdgeId).catch(() => {});

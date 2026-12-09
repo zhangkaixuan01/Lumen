@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
+from app.agents.ops.serializers import resolve_seed_audio_1_5_task
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import get_arq_pool
@@ -60,6 +61,26 @@ def _is_transient_generation_error(exc: Exception) -> bool:
         "moderation",
         "sensitive",
         "content_filter",
+        "privacyinformation",
+        "privacy_information",
+        "tasktypeconstraint",
+        "tasktypemismatch",
+        "speechcontentnotspecifiedbyprompt",
+        "unsupportedparameter",
+        "tosurlinvalid",
+        "arkaccessrolenotfound",
+        "tosaccessdenied",
+        "setlimitexceeded",
+        "filequotaexceeded",
+        "deepfake",
+        "heic: decode failed",
+        "用量上限",
+        "真人人脸",
+        "真人肖像",
+        "肖像",
+        "人像拒审",
+        "实名授权",
+        "隐私",
         "审核",
         "违规",
         "余额不足",
@@ -536,7 +557,6 @@ async def execute_generation_task(
 
         # Honor any user edits to `node.config` (prompt, params, AND model!) made before approval!
         node_cfg = dict(node.config or {})
-        prompt_to_run = str(node_cfg.get("prompt") or task.instruction or node.title or "").strip()
         params_to_run = {**dict(payload.get("params") or {}), **dict(node_cfg.get("params") or {})}
         task_char_ids = [
             str(cid).strip()
@@ -546,6 +566,19 @@ async def execute_generation_task(
         if task_char_ids:
             params_to_run["_explicit_character_ids"] = task_char_ids
         model_spec = node_cfg.get("model") or payload.get("model_spec")
+        audio_task_1_5 = (
+            resolve_seed_audio_1_5_task(model_spec, params_to_run)
+            if node.node_type == "audio"
+            else None
+        )
+        if audio_task_1_5 == "dubbing":
+            prompt_to_run = ""
+        elif audio_task_1_5 == "separate" or (
+            node.node_type == "video" and str(params_to_run.get("draft_task_id") or "").strip()
+        ):
+            prompt_to_run = str(node_cfg.get("prompt") or task.instruction or "").strip()
+        else:
+            prompt_to_run = str(node_cfg.get("prompt") or task.instruction or node.title or "").strip()
         ephemeral_inpaint = (
             dict(payload["ephemeral_inpaint"])
             if isinstance(payload.get("ephemeral_inpaint"), dict)
@@ -697,6 +730,11 @@ async def execute_generation_task(
                 if isinstance(output, dict)
                 else None
             )
+            audio_derived_grp_before = (
+                output.pop("_updated_audio_derived_group_before", None)
+                if isinstance(output, dict)
+                else None
+            )
             node = (
                 await db.scalar(
                     select(CanvasNode)
@@ -808,6 +846,43 @@ async def execute_generation_task(
                                 "before_config": dict(layer_grp_before.get("config") or {}),
                                 "after_updated_at": lgrp_ts,
                                 "after_version": lgrp_ver,
+                            }
+                        )
+            if isinstance(output, dict) and output.get("spawned_audio_derived_node_ids"):
+                for a_nid in list(output.get("spawned_audio_derived_node_ids") or []):
+                    a_nd = await db.get(CanvasNode, str(a_nid))
+                    a_ts = a_nd.updated_at.isoformat() if a_nd and a_nd.updated_at else ""
+                    extra_sub_cs.append(
+                        {
+                            "kind": "create_node",
+                            "node_id": str(a_nid),
+                            "title": a_nd.title if a_nd else "派生音频/视频",
+                            "after_updated_at": a_ts,
+                            "after_version": int(a_nd.version or 1) if a_nd else 1,
+                        }
+                    )
+                for a_eid in list(output.get("spawned_audio_derived_edge_ids") or []):
+                    extra_sub_cs.append({"kind": "create_edge", "edge_id": str(a_eid)})
+            if isinstance(output, dict) and output.get("updated_audio_derived_group_id"):
+                agrp_nd = await db.scalar(
+                    select(CanvasNode)
+                    .where(CanvasNode.id == str(output["updated_audio_derived_group_id"]))
+                    .execution_options(populate_existing=True)
+                )
+                if agrp_nd is not None:
+                    agrp_ts = agrp_nd.updated_at.isoformat() if agrp_nd.updated_at else ""
+                    agrp_ver = int(agrp_nd.version or 1)
+                    extra_node_upds.append((agrp_nd.id, agrp_ts, agrp_ver))
+                    if isinstance(audio_derived_grp_before, dict):
+                        extra_sub_cs.append(
+                            {
+                                "kind": "update_group",
+                                "node_id": agrp_nd.id,
+                                "title": agrp_nd.title,
+                                "before": audio_derived_grp_before,
+                                "before_config": dict(audio_derived_grp_before.get("config") or {}),
+                                "after_updated_at": agrp_ts,
+                                "after_version": agrp_ver,
                             }
                         )
         except asyncio.CancelledError:

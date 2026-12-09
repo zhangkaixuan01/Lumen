@@ -122,6 +122,7 @@ export function AuthPage() {
             deepseekEnabled,
             arkEnabled: Boolean(prov.ark_enabled),
             speechEnabled: Boolean(prov.speech_enabled),
+            dashscopeEnabled: Boolean(prov.dashscope_enabled),
           });
         } catch {
           deepseekEnabled = true;

@@ -205,9 +205,11 @@ class VolcengineImageProvider(ImageGenProvider):
                 if item_err:
                     err_details.append(_format_ark_error(item_err))
             if err_details:
-                raise RuntimeError(
-                    f"Volcengine image generation failed: {'; '.join(err_details)}"
-                )
+                raw_err = f"Volcengine image generation failed: {'; '.join(err_details)}"
+                friendly = translate_volcengine_error(RuntimeError(raw_err), model_id=req.model_id)
+                if friendly is not None:
+                    raise friendly
+                raise RuntimeError(raw_err)
 
         if on_progress:
             await on_progress(85, "图片生成完成，正在转存至对象存储...")

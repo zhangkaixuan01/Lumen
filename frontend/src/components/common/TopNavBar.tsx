@@ -49,7 +49,7 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
       style={{ zIndex: LAYERS.CANVAS_FLOATING }}
       className={`relative flex h-14 w-full shrink-0 items-center justify-between px-3.5 sm:px-5 md:px-8 select-none ${
         activeTab === 'home'
-          ? 'border-b border-line/45 bg-shell/45 backdrop-blur-xl'
+          ? 'border-b border-transparent bg-transparent'
           : 'border-b border-line bg-shell/82 backdrop-blur-xl'
       }`}
     >

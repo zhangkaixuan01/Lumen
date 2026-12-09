@@ -168,13 +168,14 @@ card_color?, pin_color?}
         - save_to_assets / save_template / apply_template: {op:"save_to_assets", target, title?} / \
 {op:"save_template", name, targets?:[], group?} / {op:"apply_template", template_id?, query?}
         - upsert_character_card / upsert_production_bible: {op:"upsert_character_card", name, \
-scope?:"canvas"|"project", role_tag?, description?, negative_prompt?, voice_id?, source_nodes?:[], \
-reference_image_urls?:[]} / {op:"upsert_production_bible", ...}
+scope?:"canvas"|"project", role_tag?, description?, negative_prompt?, voice_id?, ark_asset_id?, \
+source_nodes?:[], reference_image_urls?:[]} / {op:"upsert_production_bible", ...}
         - export_rough_cut: {op:"export_rough_cut", ref?, video_targets?:[], group?, audio_target?, \
 bgm_target?, subtitle_target?, clip_audio_mode?:"duck"|"keep"|"mute", ratio?:"auto", transition?, \
 resolution?:"720p"|"1080p", title?}
-        - 精修工坊操作: video_breakdown | video_clip | extract_video_frame | extend_video | audio_clip | \
-image_process | image_studio_prompt | rename_canvas（model 可选ID同 generate；详细参数调 load_skill 查阅）
+        - 精修工坊操作: video_breakdown | video_clip | extract_video_frame | \
+extend_video(mode?:"native"|"last_frame", direction?:"forward"|"backward") | audio_clip | \
+image_process | image_studio_prompt | rename_canvas（model 同 generate；详细参数调 load_skill 查阅）
         """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -704,7 +705,7 @@ async def inspect(
                     elif meta_dur is not None:
                         try:
                             md_f = float(meta_dur)
-                            eff_dur = md_f / 1000.0 if md_f > 300 else md_f
+                            eff_dur = md_f / 1000.0 if md_f > 3600.0 else md_f
                             tl_bullets.append(f"  - 元数据记录时长: {eff_dur:.2f}s（本地流未实测）")
                         except (TypeError, ValueError):
                             pass
@@ -795,7 +796,7 @@ async def inspect(
                             elif (nb_out.get("duration") or nb_cfg_p.get("duration")) is not None:
                                 try:
                                     raw_nd = float(nb_out.get("duration") or nb_cfg_p.get("duration"))
-                                    nb_dur = raw_nd / 1000.0 if raw_nd > 300 else raw_nd
+                                    nb_dur = raw_nd / 1000.0 if raw_nd > 3600.0 else raw_nd
                                 except (TypeError, ValueError):
                                     pass
                         nb_cues = _parse_srt_cues(str(nb_out.get("srt") or nb_out.get("text") or ""))

@@ -163,6 +163,7 @@ interface ProviderRuntimeStatus {
   deepseekEnabled: boolean;
   arkEnabled: boolean;
   speechEnabled: boolean;
+  dashscopeEnabled: boolean;
 }
 
 export type LibraryTab = 'assets' | 'templates' | 'history';
@@ -1030,6 +1031,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     deepseekEnabled: true,
     arkEnabled: false,
     speechEnabled: false,
+    dashscopeEnabled: false,
   },
   pendingByokAction: null,
 
@@ -3063,6 +3065,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         deepseekEnabled: true,
         arkEnabled: false,
         speechEnabled: false,
+        dashscopeEnabled: false,
       },
       pendingByokAction: null,
       canvasToolMode: 'select',

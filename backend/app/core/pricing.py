@@ -104,13 +104,29 @@ def _coerce_bool(val: Any) -> bool:
     return False
 
 
-def _coerce_duration_sec(val: Any, default: int = 5) -> int:
+def _coerce_duration_sec(
+    val: Any,
+    default: int = 5,
+    *,
+    auto_duration: int | None = None,
+) -> int:
+    if isinstance(val, bool):
+        return default
     if isinstance(val, (int, float)):
-        return max(1, int(val))
+        iv = int(val)
+        if iv == -1:
+            return auto_duration if auto_duration is not None else default
+        return max(1, iv)
     if isinstance(val, str):
-        m = re.search(r"\d+", val)
+        s = val.strip().lower()
+        if s in ("-1", "-1s", "auto", "adaptive"):
+            return auto_duration if auto_duration is not None else default
+        m = re.search(r"-?\d+", s)
         if m:
-            return max(1, int(m.group(0)))
+            iv = int(m.group(0))
+            if iv == -1:
+                return auto_duration if auto_duration is not None else default
+            return max(1, iv)
     return default
 
 
@@ -145,7 +161,11 @@ def estimate_generation_cost_cny(
         return round(unit * mult, 4), False
     if mod == "video":
         res_str = str(p.get("resolution") or "720p").strip().lower()
-        is_flash_vid = "flash" in mspec
+        is_happywan = (
+            "happywan" in mspec
+            or "happy-wan" in mspec
+            or mspec.startswith(("dashscope:", "bailian:"))
+        )
         has_explicit_dur = p.get("duration") is not None and str(p.get("duration")).strip() != ""
         raw_audio_dur = (
             p.get("audio_drive_duration")
@@ -158,43 +178,104 @@ def estimate_generation_cost_cny(
             or p.get("reference_audios")
             or (raw_audio_dur is not None and str(raw_audio_dur).strip() != "")
         )
+        if is_happywan:
+            # Official Alibaba Cloud Bailian HappyWan CNY per-second rates (China Beijing):
+            # happywan:       480P=0.30, 720P=0.60, 1080P=1.20
+            # happywan-prime: 480P=0.45, 720P=0.90, 1080P=1.80
+            is_prime = "prime" in mspec
+            if has_explicit_dur:
+                raw_d_str = str(p.get("duration")).strip()
+                dur = 5 if raw_d_str == "-1" else max(2, min(45, _coerce_duration_sec(p.get("duration"), default=5)))
+            elif raw_audio_dur is not None and str(raw_audio_dur).strip() != "":
+                dur = max(2, min(45, _coerce_duration_sec(raw_audio_dur, default=5)))
+            else:
+                dur = 5
+            if _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft")) or res_str == "480p":
+                rate = 0.45 if is_prime else 0.30
+            elif res_str in ("1080p", "4k"):
+                rate = 1.80 if is_prime else 1.20
+            else:
+                rate = 0.90 if is_prime else 0.60
+            return round(rate * dur, 4), False
+
+        is_flash_vid = "flash" in mspec
+        is_seedance_20 = (
+            "seedance-2-0" in mspec
+            or "seedance-2.0" in mspec
+            or "seedance2.0" in mspec
+            or "seedance2-0" in mspec
+        )
+        max_seedance_dur = 15 if is_seedance_20 else 30
+        has_draft_upscale = bool(str(p.get("draft_task_id") or "").strip())
+        is_draft_flag = _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
         if has_explicit_dur:
-            dur = _coerce_duration_sec(p.get("duration"), default=5)
+            dur = max(
+                4,
+                min(
+                    max_seedance_dur,
+                    _coerce_duration_sec(p.get("duration"), default=5, auto_duration=10),
+                ),
+            )
         elif raw_audio_dur is not None and str(raw_audio_dur).strip() != "":
-            dur = max(4, min(12, _coerce_duration_sec(raw_audio_dur, default=5)))
+            dur = max(
+                4,
+                min(
+                    max_seedance_dur,
+                    _coerce_duration_sec(raw_audio_dur, default=5, auto_duration=10),
+                ),
+            )
         else:
             dur = 5
-        if _coerce_bool(p.get("is_draft")) or res_str == "480p":
-            draft_base = GENERATION_ESTIMATE_CNY["video:draft"]
-            if dur > 5:
-                draft_base *= dur / 5.0
+
+        if not has_draft_upscale and ((is_draft_flag and not is_seedance_20) or res_str == "480p"):
+            # Scale 480p / draft linearly at ¥0.20/s (5s = ¥1.0, 10s = ¥2.0, 30s = ¥6.0)
+            draft_base = GENERATION_ESTIMATE_CNY["video:draft"] * (dur / 5.0)
             if is_audio_drive:
                 draft_base *= 1.15
             return round(draft_base * 0.6 if is_flash_vid else draft_base, 4), False
-        if dur >= 8:
-            base = GENERATION_ESTIMATE_CNY["video:10s"]
-            if dur > 10:
-                base *= dur / 10.0
+
+        if has_draft_upscale and res_str not in ("1080p", "4k"):
+            res_str = "1080p"
+
+        if is_flash_vid:
+            # Linear ¥0.30/s (5s = ¥1.5, 10s = ¥3.0, 30s = ¥9.0); Flash max resolution is 720p
+            base = 0.30 * dur
+        elif dur >= 8:
+            # Linear ¥0.48/s (10s = ¥4.8, 15s = ¥7.2, 30s = ¥14.4)
+            base = GENERATION_ESTIMATE_CNY["video:10s"] * (dur / 10.0)
         else:
-            base = GENERATION_ESTIMATE_CNY["video:5s"]
-            if dur > 5:
-                base *= dur / 5.0
-        if res_str == "1080p":
-            base *= 1.25
+            # Linear ¥0.50/s (4s = ¥2.0, 5s = ¥2.5, 6s = ¥3.0, 7s = ¥3.5)
+            base = GENERATION_ESTIMATE_CNY["video:5s"] * (dur / 5.0)
+
+        if not is_flash_vid:
+            if res_str == "4k":
+                base *= 2.0
+            elif res_str == "1080p":
+                base *= 1.25
         if "generate_audio" in p and not _coerce_bool(p.get("generate_audio")):
             base *= 0.85
         if is_audio_drive:
             base *= 1.15
-        if is_flash_vid:
-            base *= 0.6
         return round(base, 4), False
     if mod == "audio":
+        from app.providers.volcengine.audio import is_seed_audio_1_5_model
+
+        is_sa15 = is_seed_audio_1_5_model(model_spec)
+        base_unit = 0.12 if is_sa15 else GENERATION_ESTIMATE_CNY["audio"]
+        purpose_a = str(p.get("audio_task_type") or p.get("purpose") or "").strip().lower()
+        has_dubbing_cfg = isinstance(p.get("dubbing_config"), dict) and bool(p.get("dubbing_config"))
+        if is_sa15 and purpose_a in ("separate", "split", "stem", "stems"):
+            base_unit *= 2.0
+        elif is_sa15 and (
+            purpose_a in ("dubbing", "dub", "translate_dub") or (not purpose_a and has_dubbing_cfg)
+        ):
+            base_unit *= 2.5
         raw_aud_dur = p.get("duration") or p.get("estimated_duration")
         if raw_aud_dur is not None and str(raw_aud_dur).strip() != "":
             aud_dur = _coerce_duration_sec(raw_aud_dur, default=0)
             if aud_dur > 30:
-                return round(GENERATION_ESTIMATE_CNY["audio"] * (aud_dur / 30.0), 4), False
-        return GENERATION_ESTIMATE_CNY["audio"], False
+                return round(base_unit * (aud_dur / 30.0), 4), False
+        return round(base_unit, 4), False
     return 0.0, True
 
 

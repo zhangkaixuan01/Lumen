@@ -1,4 +1,13 @@
-import { resolveCanonicalNodeModel } from '@/config/models';
+import {
+  getShortNodeModelLabel,
+  getVideoModelCapabilities,
+  isHappyWanVideoModel,
+  isSeedance20Model,
+  isSeedance25FlagshipModel,
+  isSeedance25FlashModel,
+  isSeedAudio15Model,
+  resolveCanonicalNodeModel,
+} from '@/config/models';
 import type {
   EdgeSlotType,
   LumenEdge,
@@ -14,10 +23,148 @@ export const MAX_IMAGE_REFS_FOR_IMAGE = 10;
 export const MAX_IMAGE_REFS_FOR_TEXT = 10;
 export const MAX_VIDEO_REFS_FOR_TEXT = 3;
 export const MAX_AUDIO_REFS_FOR_TEXT = 3;
-export const MAX_IMAGE_REFS_FOR_VIDEO_OMNI = 6;
-export const MAX_AUDIO_REFS_FOR_VIDEO_OMNI = 2;
-export const MAX_VIDEO_REFS_FOR_VIDEO_OMNI = 1;
+export const MAX_IMAGE_REFS_FOR_VIDEO_OMNI = 30;
+export const MAX_AUDIO_REFS_FOR_VIDEO_OMNI = 10;
+export const MAX_VIDEO_REFS_FOR_VIDEO_OMNI = 10;
+export const MAX_TOTAL_REFS_FOR_VIDEO_OMNI = 50;
+export const MAX_IMAGE_REFS_FOR_SEEDANCE_FLASH = 10;
+export const MAX_AUDIO_REFS_FOR_SEEDANCE_FLASH = 5;
+export const MAX_VIDEO_REFS_FOR_SEEDANCE_FLASH = 5;
+export const MAX_TOTAL_REFS_FOR_SEEDANCE_FLASH = 20;
+export const MAX_IMAGE_REFS_FOR_SEEDANCE_20 = 9;
+export const MAX_AUDIO_REFS_FOR_SEEDANCE_20 = 3;
+export const MAX_VIDEO_REFS_FOR_SEEDANCE_20 = 3;
+export const MAX_TOTAL_REFS_FOR_SEEDANCE_20 = 15;
+export const MAX_IMAGE_REFS_FOR_HAPPYWAN = 50;
+export const MAX_AUDIO_REFS_FOR_HAPPYWAN = 10;
+export const MAX_VIDEO_REFS_FOR_HAPPYWAN = 10;
 export const MAX_AUDIO_REFS_FOR_AUDIO_CLONE = 3;
+export const MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 = 6;
+export const SEED_AUDIO_1_5_MODEL_ID = 'volcengine:doubao-seed-audio-1-5-261128';
+
+export interface VideoRefCounts {
+  images: number;
+  videos: number;
+  audios: number;
+}
+
+export interface VideoModelRefLimits {
+  label: string;
+  maxImages: number;
+  maxVideos: number;
+  maxAudios: number;
+  maxTotal: number;
+  allowsPureAudio: boolean;
+}
+
+export function getVideoModelRefLimits(rawModel?: unknown): VideoModelRefLimits {
+  const canonical = resolveCanonicalNodeModel('video', rawModel);
+  const caps = getVideoModelCapabilities(canonical);
+  return {
+    label: getShortNodeModelLabel('video', canonical),
+    maxImages: caps.maxImages,
+    maxVideos: caps.maxVideos,
+    maxAudios: caps.maxAudios,
+    maxTotal: caps.maxTotalRefs,
+    allowsPureAudio: caps.allowsPureAudio,
+  };
+}
+
+export function getVideoModelRefBlockReason(
+  targetModel: unknown,
+  refCounts: VideoRefCounts,
+): string | null {
+  const limits = getVideoModelRefLimits(targetModel);
+  if (refCounts.images > limits.maxImages) {
+    return `已接入 ${refCounts.images} 张参考图，超过 ${limits.label} 上限（最多 ${limits.maxImages} 张）`;
+  }
+  if (refCounts.videos > limits.maxVideos) {
+    return `已接入 ${refCounts.videos} 段参考视频，超过 ${limits.label} 上限（最多 ${limits.maxVideos} 段）`;
+  }
+  if (refCounts.audios > limits.maxAudios) {
+    return `已接入 ${refCounts.audios} 段参考音频，超过 ${limits.label} 上限（最多 ${limits.maxAudios} 段）`;
+  }
+  const total = refCounts.images + refCounts.videos + refCounts.audios;
+  if (total > limits.maxTotal) {
+    return `已接入 ${total} 个多模态参考，超过 ${limits.label} 总数上限（最多 ${limits.maxTotal} 个）`;
+  }
+  if (!limits.allowsPureAudio && refCounts.audios > 0 && refCounts.images === 0 && refCounts.videos === 0) {
+    return `${limits.label} 不支持纯音频参考，需至少接入 1 张图片或 1 段视频`;
+  }
+  return null;
+}
+
+function coerceFlagBool(val: unknown): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    return s === '1' || s === 'true' || s === 'yes' || s === 'on';
+  }
+  return false;
+}
+
+export function getVideoModelSwitchBlockReason(
+  targetModel: unknown,
+  refCounts: VideoRefCounts,
+  params?: Record<string, unknown> | null,
+): string | null {
+  const refReason = getVideoModelRefBlockReason(targetModel, refCounts);
+  if (refReason) return refReason;
+
+  const canonical = resolveCanonicalNodeModel('video', targetModel);
+  const caps = getVideoModelCapabilities(canonical);
+  const label = getShortNodeModelLabel('video', canonical);
+  const p = params ?? {};
+
+  const resStr = String(p.resolution ?? '').trim().toLowerCase();
+  if (isSeedance25FlashModel(canonical) && (resStr === '1080p' || resStr === '4k')) {
+    return `${label} 仅支持 480p / 720p（当前为 ${resStr.toUpperCase()}）`;
+  }
+  if (isHappyWanVideoModel(canonical) && resStr === '4k') {
+    return `${label} 最高支持 1080p，不支持 4K`;
+  }
+
+  const hasDraftTask = Boolean(
+    typeof p.draft_task_id === 'string' && p.draft_task_id.trim(),
+  );
+  if (hasDraftTask && !isSeedance25FlagshipModel(canonical)) {
+    return `样片升清任务仅支持 Seedance 2.5 旗舰版`;
+  }
+  const hasDraftFlag = 'is_draft' in p ? coerceFlagBool(p.is_draft) : coerceFlagBool(p.draft);
+  if (hasDraftFlag && !caps.supportsDraft) {
+    return `${label} 不支持样片 (draft) 模式`;
+  }
+
+  const rawDurStr = String(p.duration ?? '').trim().toLowerCase();
+  if (
+    rawDurStr !== '' &&
+    rawDurStr !== '-1' &&
+    rawDurStr !== 'auto' &&
+    rawDurStr !== 'adaptive' &&
+    p.duration !== -1
+  ) {
+    let durNum = Number.NaN;
+    if (typeof p.duration === 'number') {
+      durNum = p.duration;
+    } else {
+      const durMatch = rawDurStr.match(/^-?\d+(?:\.\d+)?/);
+      if (durMatch) {
+        durNum = Number.parseFloat(durMatch[0]);
+      }
+    }
+    if (Number.isFinite(durNum) && durNum > 0 && durNum > caps.maxDuration) {
+      return `${label} 最长支持 ${caps.maxDuration}s（当前 ${Math.round(durNum)}s）`;
+    }
+  }
+
+  const outFmt = String(p.output_format ?? '').trim().toLowerCase();
+  if (outFmt === 'mov' && !caps.supportsMov) {
+    return `${label} 不支持 MOV 封装输出`;
+  }
+
+  return null;
+}
 
 export type EdgeSlotKind = EdgeSlotType;
 
@@ -83,9 +230,46 @@ export function resolveEffectiveVideoModeForValidation(
 
 export function resolveEffectiveAudioPurposeForValidation(
   target: LumenMediaNode,
-): 'music' | 'voice' | 'sfx' {
+): 'music' | 'voice' | 'sfx' | 'separate' | 'dubbing' {
   const params = target.data.params;
+  const is15 = isSeedAudio15Model(resolveCanonicalNodeModel('audio', target.data.model));
   const rawP = String(params?.purpose ?? '').trim().toLowerCase();
+  const rawTask = String(params?.audio_task_type ?? '').trim().toLowerCase();
+  const isSeparateToken = (v: string) =>
+    v === 'separate' || v === 'split' || v === 'stem' || v === 'stems';
+  const isDubbingToken = (v: string) =>
+    v === 'dubbing' || v === 'dub' || v === 'translate_dub';
+  const isExplicitGenerateTask = (v: string) =>
+    v === 'generate' || v === 'tts' || v === 'voice' || v === 'music' || v === 'sfx';
+
+  if (is15) {
+    if (isSeparateToken(rawTask)) {
+      return 'separate';
+    }
+    if (isDubbingToken(rawTask)) {
+      return 'dubbing';
+    }
+    if (!isExplicitGenerateTask(rawTask)) {
+      if (isSeparateToken(rawP)) {
+        return 'separate';
+      }
+      if (isDubbingToken(rawP)) {
+        return 'dubbing';
+      }
+      if (
+        !rawP &&
+        !rawTask &&
+        params?.dubbing_config &&
+        typeof params.dubbing_config === 'object' &&
+        !Array.isArray(params.dubbing_config) &&
+        Object.keys(params.dubbing_config as Record<string, unknown>).length > 0
+      ) {
+        return 'dubbing';
+      }
+    }
+  } else if (isSeparateToken(rawP) || isDubbingToken(rawP)) {
+    return 'voice';
+  }
   if (
     rawP === 'voice' ||
     rawP === 'tts' ||
@@ -100,7 +284,7 @@ export function resolveEffectiveAudioPurposeForValidation(
   const hasVoiceOrSub = Boolean(
     params?.voice_id || params?.voice_type || params?.speaker || params?.subtitles,
   );
-  return hasVoiceOrSub ? 'voice' : 'music';
+  return hasVoiceOrSub || is15 ? 'voice' : 'music';
 }
 
 export function wouldCreateDirectedCycle(
@@ -355,7 +539,17 @@ export function validateCanvasConnection(opts: {
     }
 
     const vidModel = resolveCanonicalNodeModel('video', targetNode.data.model);
-    const isSeedance20 = vidModel.endsWith('doubao-seedance-2-0');
+    const refLimits = getVideoModelRefLimits(vidModel);
+    const maxImgRefsForVideo = refLimits.maxImages;
+    const maxAudRefsForVideo = refLimits.maxAudios;
+    const maxVidRefsForVideo = refLimits.maxVideos;
+    const maxTotalRefsForVideo = refLimits.maxTotal;
+    const existingTotalMediaRefs = incoming.filter(
+      (i) =>
+        i.sourceNode.data.modality === 'image' ||
+        i.sourceNode.data.modality === 'video' ||
+        i.sourceNode.data.modality === 'audio',
+    ).length;
     const videoMode = resolveEffectiveVideoModeForValidation(targetNode, incoming);
     const tParams = targetNode.data.params ?? {};
 
@@ -438,6 +632,7 @@ export function validateCanvasConnection(opts: {
           resolvedSlot: requestedSlot,
           targetParamsPatch: withOldSlotCleanup(requestedSlot, {
             ...(videoMode !== 'first_last' ? { video_mode: 'first_last' } : {}),
+            omni_reference_task_type: null,
             [requestedSlot === 'first_frame' ? 'first_frame_url' : 'last_frame_url']:
               srcImgUrl || null,
           }),
@@ -445,17 +640,17 @@ export function validateCanvasConnection(opts: {
       }
 
       if (requestedSlot === 'reference') {
-        if (isSeedance20) {
+        const imgCnt = incoming.filter((i) => i.sourceNode.data.modality === 'image').length;
+        if (imgCnt >= maxImgRefsForVideo) {
           return {
             ok: false,
-            reason: 'Seedance 2.0 仅支持首尾帧模式，不支持多图全能参考',
+            reason: `${refLimits.label} 最多支持 ${maxImgRefsForVideo} 张参考图`,
           };
         }
-        const imgCnt = incoming.filter((i) => i.sourceNode.data.modality === 'image').length;
-        if (imgCnt >= MAX_IMAGE_REFS_FOR_VIDEO_OMNI) {
+        if (existingTotalMediaRefs >= maxTotalRefsForVideo) {
           return {
             ok: false,
-            reason: `全能参考视频最多支持 ${MAX_IMAGE_REFS_FOR_VIDEO_OMNI} 张参考图`,
+            reason: `${refLimits.label} 多模态参考总数最多支持 ${maxTotalRefsForVideo} 个`,
           };
         }
         if (videoMode === 'first_last') {
@@ -502,7 +697,7 @@ export function validateCanvasConnection(opts: {
       }
 
       // Default auto-slot when dragging `Image -> Video`
-      if (videoMode === 'first_last' || isSeedance20) {
+      if (videoMode === 'first_last') {
         const srcUrl =
           sourceNode.data.output?.url || sourceNode.data.output?.thumbnail_url || '';
         if (!effFfTaken) {
@@ -511,6 +706,7 @@ export function validateCanvasConnection(opts: {
             resolvedSlot: 'first_frame',
             targetParamsPatch: withOldSlotCleanup('first_frame', {
               video_mode: 'first_last',
+              omni_reference_task_type: null,
               first_frame_url: srcUrl || null,
             }),
           };
@@ -521,12 +717,10 @@ export function validateCanvasConnection(opts: {
             resolvedSlot: 'last_frame',
             targetParamsPatch: withOldSlotCleanup('last_frame', {
               video_mode: 'first_last',
+              omni_reference_task_type: null,
               last_frame_url: srcUrl || null,
             }),
           };
-        }
-        if (isSeedance20) {
-          return { ok: false, reason: 'Seedance 2.0 首尾帧已满（最多接入 2 张图片）' };
         }
         return {
           ok: false,
@@ -535,10 +729,16 @@ export function validateCanvasConnection(opts: {
       }
 
       const imgCnt = incoming.filter((i) => i.sourceNode.data.modality === 'image').length;
-      if (imgCnt >= MAX_IMAGE_REFS_FOR_VIDEO_OMNI) {
+      if (imgCnt >= maxImgRefsForVideo) {
         return {
           ok: false,
-          reason: `全能参考视频最多支持 ${MAX_IMAGE_REFS_FOR_VIDEO_OMNI} 张参考图`,
+          reason: `${refLimits.label} 最多支持 ${maxImgRefsForVideo} 张参考图`,
+        };
+      }
+      if (existingTotalMediaRefs >= maxTotalRefsForVideo) {
+        return {
+          ok: false,
+          reason: `${refLimits.label} 多模态参考总数最多支持 ${maxTotalRefsForVideo} 个`,
         };
       }
       return {
@@ -556,17 +756,29 @@ export function validateCanvasConnection(opts: {
       ) {
         return { ok: false, reason: '音频连线不能绑定为首尾帧或视频槽位' };
       }
-      if (isSeedance20) {
+      const hasVisualRef =
+        incoming.some(
+          (i) => i.sourceNode.data.modality === 'image' || i.sourceNode.data.modality === 'video',
+        ) ||
+        paramFfValid ||
+        paramLfValid;
+      if (!refLimits.allowsPureAudio && !hasVisualRef) {
         return {
           ok: false,
-          reason: 'Seedance 2.0 仅支持首尾帧，不支持音频驱动；请先切为 Seedance 2.5',
+          reason: `${refLimits.label} 不支持纯音频参考，请先接入至少 1 张图片或 1 段视频后再连入音频`,
         };
       }
       const audCnt = incoming.filter((i) => i.sourceNode.data.modality === 'audio').length;
-      if (audCnt >= MAX_AUDIO_REFS_FOR_VIDEO_OMNI) {
+      if (audCnt >= maxAudRefsForVideo) {
         return {
           ok: false,
-          reason: `视频节点最多支持接入 ${MAX_AUDIO_REFS_FOR_VIDEO_OMNI} 段参考音频`,
+          reason: `${refLimits.label} 最多支持接入 ${maxAudRefsForVideo} 段参考音频`,
+        };
+      }
+      if (existingTotalMediaRefs >= maxTotalRefsForVideo) {
+        return {
+          ok: false,
+          reason: `${refLimits.label} 多模态参考总数最多支持 ${maxTotalRefsForVideo} 个`,
         };
       }
       if (videoMode === 'first_last') {
@@ -635,36 +847,10 @@ export function validateCanvasConnection(opts: {
           resolvedSlot: requestedSlot,
           targetParamsPatch: withOldSlotCleanup(
             requestedSlot,
-            videoMode !== 'first_last' ? { video_mode: 'first_last' } : {},
+            videoMode !== 'first_last'
+              ? { video_mode: 'first_last', omni_reference_task_type: null }
+              : { omni_reference_task_type: null },
           ),
-        };
-      }
-      if (isSeedance20) {
-        if (requestedSlot === 'video_ref') {
-          return {
-            ok: false,
-            reason: 'Seedance 2.0 仅支持首尾帧接戏，不支持视频全能参考模式',
-          };
-        }
-        if (!effFfTaken) {
-          return {
-            ok: true,
-            resolvedSlot: 'first_frame',
-            targetParamsPatch: { video_mode: 'first_last' },
-            adaptationNotice: '已将上游视频尾帧绑定为当前镜头首帧',
-          };
-        }
-        if (!effLfTaken) {
-          return {
-            ok: true,
-            resolvedSlot: 'last_frame',
-            targetParamsPatch: { video_mode: 'first_last' },
-            adaptationNotice: '已将上游视频尾帧绑定为当前镜头尾帧',
-          };
-        }
-        return {
-          ok: false,
-          reason: 'Seedance 2.0 不支持参考视频输入（首尾帧槽位也已占满）',
         };
       }
       const vidRefCnt = incoming.filter(
@@ -673,10 +859,16 @@ export function validateCanvasConnection(opts: {
           i.edge.data?.slot !== 'first_frame' &&
           i.edge.data?.slot !== 'last_frame',
       ).length;
-      if (vidRefCnt >= MAX_VIDEO_REFS_FOR_VIDEO_OMNI) {
+      if (vidRefCnt >= maxVidRefsForVideo) {
         return {
           ok: false,
-          reason: `视频节点最多支持接入 ${MAX_VIDEO_REFS_FOR_VIDEO_OMNI} 段参考视频`,
+          reason: `${refLimits.label} 最多支持接入 ${maxVidRefsForVideo} 段参考视频`,
+        };
+      }
+      if (existingTotalMediaRefs >= maxTotalRefsForVideo) {
+        return {
+          ok: false,
+          reason: `${refLimits.label} 多模态参考总数最多支持 ${maxTotalRefsForVideo} 个`,
         };
       }
       if (videoMode === 'first_last') {
@@ -725,55 +917,111 @@ export function validateCanvasConnection(opts: {
 
   // 4. Target = AUDIO
   if (dstMod === 'audio') {
-    if (srcMod === 'video') {
-      return { ok: false, reason: '音频节点不支持直接输入视频' };
-    }
+    const audModel = resolveCanonicalNodeModel('audio', targetNode.data.model);
+    const isAudio15 = isSeedAudio15Model(audModel);
+    const purpose = resolveEffectiveAudioPurposeForValidation(targetNode);
+    const tParamsA = targetNode.data.params ?? {};
+    const rawTaskA = String(tParamsA.audio_task_type ?? '').trim().toLowerCase();
+    const effTaskA: 'separate' | 'dubbing' | 'generate' = !isAudio15
+      ? 'generate'
+      : rawTaskA === 'separate' || rawTaskA === 'dubbing' || rawTaskA === 'generate'
+        ? rawTaskA
+        : purpose === 'separate'
+          ? 'separate'
+          : purpose === 'dubbing'
+            ? 'dubbing'
+            : 'generate';
+
     if (
       requestedSlot === 'first_frame' ||
       requestedSlot === 'last_frame' ||
-      requestedSlot === 'audio_drive' ||
-      requestedSlot === 'video_ref'
+      requestedSlot === 'audio_drive'
     ) {
       return { ok: false, reason: `音频节点不支持 ${requestedSlot} 槽位` };
     }
+    if (requestedSlot === 'video_ref' && srcMod !== 'video') {
+      return { ok: false, reason: 'video_ref 槽位仅支持接入视频节点' };
+    }
+
+    const existingImgCnt = incoming.filter((i) => i.sourceNode.data.modality === 'image').length;
+    const existingAudCnt = incoming.filter((i) => i.sourceNode.data.modality === 'audio').length;
+    const existingVidCnt = incoming.filter((i) => i.sourceNode.data.modality === 'video').length;
+
+    if (srcMod === 'video') {
+      if (effTaskA === 'separate') {
+        return { ok: false, reason: '音频分轨模式仅支持接入 1 段音频，不支持接入视频' };
+      }
+      if (existingImgCnt > 0) {
+        return { ok: false, reason: '音频节点已接入参考图片，不能同时混用参考视频' };
+      }
+      if (effTaskA === 'dubbing' && existingAudCnt > 0) {
+        return { ok: false, reason: '视频翻配模式仅支持接入 1 段源视频，不能混用参考音频' };
+      }
+      if (existingVidCnt >= 1) {
+        return { ok: false, reason: 'Seed Audio 1.5 最多支持接入 1 段参考/翻配视频' };
+      }
+      if (!isAudio15) {
+        return {
+          ok: true,
+          resolvedSlot: 'video_ref',
+          targetModelPatch: SEED_AUDIO_1_5_MODEL_ID,
+          targetParamsPatch: {
+            purpose: 'voice',
+            audio_task_type: 'generate',
+          },
+          adaptationNotice: '已自动升级为 Seed Audio 1.5（语音模式）以支持视频参考配音 / 视频翻配',
+        };
+      }
+      return { ok: true, resolvedSlot: 'video_ref' };
+    }
+
     if (srcMod === 'text') {
       return { ok: true };
     }
 
-    const purpose = resolveEffectiveAudioPurposeForValidation(targetNode);
-    const existingImgCnt = incoming.filter((i) => i.sourceNode.data.modality === 'image').length;
-    const existingAudCnt = incoming.filter((i) => i.sourceNode.data.modality === 'audio').length;
-
     if (srcMod === 'image') {
-      if (existingAudCnt > 0) {
-        return { ok: false, reason: '音频节点已接入参考音频，不能同时混用参考图片' };
+      if (effTaskA === 'separate' || effTaskA === 'dubbing') {
+        return { ok: false, reason: '音频分轨/视频翻配模式不支持接入参考图片' };
       }
-      if (purpose === 'voice') {
+      if (existingAudCnt > 0 || existingVidCnt > 0) {
+        return { ok: false, reason: '音频节点已接入参考音频或视频，不能同时混用参考图片' };
+      }
+      if (!isAudio15 && purpose === 'voice') {
         return {
           ok: false,
-          reason: '语音配音模式不支持接入图片（看图配乐请先将用途切为「音乐」或「音效」）',
+          reason: 'Seed Audio 1.0 语音配音模式不支持接入图片（看图配乐请切为「音乐」或改用 Seed Audio 1.5）',
         };
       }
       if (existingImgCnt >= 1) {
-        return { ok: false, reason: '看图配乐最多支持 1 张情绪参考图' };
+        return { ok: false, reason: '音频节点最多支持 1 张参考图' };
       }
       return { ok: true, resolvedSlot: 'reference' };
     }
 
     if (srcMod === 'audio') {
-      if (existingImgCnt > 0) {
-        return { ok: false, reason: '音频节点已接入看图配乐参考图，不能同时混用参考音频' };
+      if (effTaskA === 'dubbing') {
+        return { ok: false, reason: '视频翻配模式仅支持接入 1 段源视频，不支持接入参考音频' };
       }
-      if (purpose === 'music' || purpose === 'sfx') {
+      if (existingImgCnt > 0) {
+        return { ok: false, reason: '音频节点已接入参考图片，不能同时混用参考音频' };
+      }
+      if (!isAudio15 && (purpose === 'music' || purpose === 'sfx')) {
         return {
           ok: false,
-          reason: '音乐/音效模式不支持参考音频克隆（音色克隆请先将用途切为「语音」）',
+          reason: 'Seed Audio 1.0 音乐/音效模式不支持参考音频克隆（音色克隆请将用途切为「语音」）',
         };
       }
-      if (existingAudCnt >= MAX_AUDIO_REFS_FOR_AUDIO_CLONE) {
+      if (isAudio15 && effTaskA === 'separate') {
+        if (existingAudCnt >= 1) {
+          return { ok: false, reason: 'Seed Audio 1.5 音频分轨最多支持 1 段待分轨音频' };
+        }
+        return { ok: true, resolvedSlot: 'reference' };
+      }
+      const maxAud = isAudio15 ? MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 : MAX_AUDIO_REFS_FOR_AUDIO_CLONE;
+      if (existingAudCnt >= maxAud) {
         return {
           ok: false,
-          reason: `音色克隆最多支持 ${MAX_AUDIO_REFS_FOR_AUDIO_CLONE} 段参考音频`,
+          reason: `参考音频/音色克隆最多支持 ${maxAud} 段音频`,
         };
       }
       return { ok: true, resolvedSlot: 'reference' };
@@ -862,6 +1110,32 @@ export function getCompatibleDropCreateCandidates(
           edgeSlot: 'video_ref',
         },
         {
+          modality: 'audio',
+          label: '参考视频配音 (1.5)',
+          desc: '使用 Seed Audio 1.5 看视频生成对白/旁白/音效',
+          initialPatch: {
+            model: SEED_AUDIO_1_5_MODEL_ID,
+            params: { purpose: 'voice', audio_task_type: 'generate', include_video: true },
+          },
+          edgeSlot: 'video_ref',
+        },
+        {
+          modality: 'audio',
+          label: '视频翻配 (1.5)',
+          desc: '使用 Seed Audio 1.5 克隆原声翻译翻配视频',
+          initialPatch: {
+            model: SEED_AUDIO_1_5_MODEL_ID,
+            params: {
+              purpose: 'dubbing',
+              audio_task_type: 'dubbing',
+              target_language: 'en',
+              dialogue_enhancement: 'off',
+              include_video: true,
+              dubbing_config: { target_language: 'en', dialogue_enhancement: 'off' },
+            },
+          },
+        },
+        {
           modality: 'text',
           label: '多模态视频解析',
           desc: '使用 Doubao Seed 2.1 提炼剧情与分镜文案',
@@ -885,6 +1159,15 @@ export function getCompatibleDropCreateCandidates(
         desc: '克隆当前人声音色合成新台词',
         initialPatch: { params: { purpose: 'voice' } },
         edgeSlot: 'reference',
+      },
+      {
+        modality: 'audio',
+        label: '音频分轨 (1.5)',
+        desc: '使用 Seed Audio 1.5 拆分为人声/BGM/音效多轨',
+        initialPatch: {
+          model: SEED_AUDIO_1_5_MODEL_ID,
+          params: { purpose: 'separate', audio_task_type: 'separate' },
+        },
       },
       {
         modality: 'text',
@@ -915,23 +1198,82 @@ export function getCompatibleDropCreateCandidates(
     ];
   }
   if (m === 'video') {
-    const isSeedance20 = resolveCanonicalNodeModel('video', anchorNode.data.model).endsWith(
-      'doubao-seedance-2-0',
-    );
-    const items: DropCreateCandidate[] = [
-      { modality: 'image', label: '接入关键帧 / 参考图', desc: '首尾帧或视觉角色参考' },
+    const isSeedance20 = isSeedance20Model(resolveCanonicalNodeModel('video', anchorNode.data.model));
+    return [
+      { modality: 'image', label: '接入关键帧 / 参考图', desc: isSeedance20 ? '首尾帧或全模态参考图（最多 9 张）' : '首尾帧或视觉角色参考' },
       { modality: 'text', label: '接入镜头脚本', desc: '运镜调度与台词脚本参考' },
+      {
+        modality: 'video',
+        label: '接入参考视频',
+        desc: isSeedance20 ? '运镜参考、视频编辑或延长（最多 3 段）' : '运镜参考、视频编辑或续拍',
+        edgeSlot: 'video_ref',
+      },
+      {
+        modality: 'audio',
+        label: '接入音频驱动',
+        desc: isSeedance20 ? '音画同步驱动（需配合图/视参考，最多 3 段）' : '对口型配音或节拍配乐驱动',
+        edgeSlot: 'audio_drive',
+      },
     ];
-    if (!isSeedance20) {
-      items.push(
-        { modality: 'audio', label: '接入音频驱动', desc: '对口型配音或节拍配乐驱动', edgeSlot: 'audio_drive' },
-        { modality: 'video', label: '接入参考视频', desc: '运镜参考或尾帧续接', edgeSlot: 'video_ref' },
-      );
-    }
-    return items;
   }
   // m === 'audio'
+  const audModel = resolveCanonicalNodeModel('audio', anchorNode.data.model);
+  const isAudio15 = isSeedAudio15Model(audModel);
   const purpose = resolveEffectiveAudioPurposeForValidation(anchorNode);
+  const rawTaskA = String(anchorNode.data.params?.audio_task_type ?? '').trim().toLowerCase();
+  const effTaskA: 'separate' | 'dubbing' | 'generate' = !isAudio15
+    ? 'generate'
+    : rawTaskA === 'separate' || rawTaskA === 'dubbing' || rawTaskA === 'generate'
+      ? rawTaskA
+      : purpose === 'separate'
+        ? 'separate'
+        : purpose === 'dubbing'
+          ? 'dubbing'
+          : 'generate';
+
+  if (isAudio15 && effTaskA === 'dubbing') {
+    return [
+      {
+        modality: 'video',
+        label: '接入待翻配视频',
+        desc: '接入 1 段源视频进行多语种克隆翻配',
+        edgeSlot: 'video_ref',
+      },
+    ];
+  }
+  if (isAudio15 && effTaskA === 'separate') {
+    return [
+      {
+        modality: 'audio',
+        label: '接入待分轨音频',
+        desc: '接入 1 段待拆分人声/BGM/音效的音频',
+        edgeSlot: 'reference',
+      },
+    ];
+  }
+  if (isAudio15) {
+    return [
+      { modality: 'text', label: '接入台词 / 脚本文本', desc: '旁白脚本、对白或声音描述' },
+      {
+        modality: 'audio',
+        label: '接入音色参考音频',
+        desc: '零样本克隆该音频人声（最多 6 段）',
+        edgeSlot: 'reference',
+      },
+      {
+        modality: 'video',
+        label: '接入参考视频',
+        desc: '看视频配音（TV2A/TAV2A）',
+        edgeSlot: 'video_ref',
+      },
+      {
+        modality: 'image',
+        label: '接入参考人物图片',
+        desc: '按画面人物气质匹配音色（与音视频互斥）',
+        edgeSlot: 'reference',
+      },
+    ];
+  }
   const audItems: DropCreateCandidate[] = [
     { modality: 'text', label: '接入台词 / 歌词文本', desc: '旁白脚本、歌词或声音描述' },
   ];

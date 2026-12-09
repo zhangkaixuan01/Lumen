@@ -13,6 +13,7 @@ from app.providers.base import (
     LLMProvider,
     VideoGenProvider,
 )
+from app.providers.dashscope import DashScopeVideoProvider
 from app.providers.deepseek import DeepSeekAudioProvider, DeepSeekLLMProvider
 from app.providers.openai_compat import OpenAICompatLLMProvider
 from app.providers.volcengine import (
@@ -20,6 +21,10 @@ from app.providers.volcengine import (
     VolcengineImageProvider,
     VolcengineLLMProvider,
     VolcengineVideoProvider,
+)
+from app.providers.volcengine.audio import (
+    is_seed_audio_1_5_model,
+    normalize_seed_audio_1_5_model_id,
 )
 
 Modality = Literal["agent", "llm", "vlm", "audio_understanding", "image", "video", "audio"]
@@ -63,7 +68,10 @@ class ModelRegistry:
         self.register_video("volcengine", VolcengineVideoProvider(self.settings))
         self.register_audio("volcengine", VolcengineAudioProvider(self.settings))
 
-        # 3. Generic OpenAI-compatible provider (extensible to OpenAI / Gemini / etc.)
+        # 3. Alibaba Cloud Bailian / DashScope (HappyWan / HappyWan Prime video generation)
+        self.register_video("dashscope", DashScopeVideoProvider(self.settings))
+
+        # 4. Generic OpenAI-compatible provider (extensible to OpenAI / Gemini / etc.)
         self.register_llm(
             "openai",
             OpenAICompatLLMProvider(
@@ -142,7 +150,7 @@ class ModelRegistry:
 
     def resolve_video(self, spec: str | None = None) -> tuple[VideoGenProvider, str]:
         eff_spec = (spec or "").strip()
-        if eff_spec and ":" not in eff_spec:
+        if eff_spec:
             from app.agents.ops.serializers import normalize_node_model_spec
 
             norm, _ = normalize_node_model_spec("video", eff_spec)
@@ -158,7 +166,14 @@ class ModelRegistry:
 
     def resolve_audio(self, spec: str | None = None) -> tuple[AudioProvider, str]:
         raw = (spec or "").strip()
-        if raw and ":" not in raw and raw.lower() not in ("deepseek", "deepseek-tts"):
+        if raw and is_seed_audio_1_5_model(raw):
+            provider = self._audio.get("volcengine")
+            if provider is None:
+                raise ValueError(
+                    f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}"
+                )
+            return provider, normalize_seed_audio_1_5_model_id(raw)
+        if raw and raw.lower() not in ("deepseek", "deepseek-tts") and not raw.lower().startswith("deepseek:"):
             from app.agents.ops.serializers import normalize_node_model_spec
 
             norm, _ = normalize_node_model_spec("audio", raw)
@@ -170,7 +185,17 @@ class ModelRegistry:
         if raw.lower() in ("deepseek", "deepseek-tts"):
             return self._audio["deepseek"], "deepseek-tts"
 
-        provider_name, model_id = parse_model_spec(raw or self.default_spec("audio"))
+        effective_spec = raw or self.default_spec("audio")
+        if is_seed_audio_1_5_model(effective_spec):
+            provider = self._audio.get("volcengine")
+            if provider is None:
+                raise ValueError(
+                    f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}"
+                )
+            return provider, normalize_seed_audio_1_5_model_id(effective_spec)
+
+        provider_name, model_id = parse_model_spec(effective_spec)
+        is_ark_audio_15 = is_seed_audio_1_5_model(model_id)
         has_volc_speech = bool(
             self.settings.volcengine_speech_api_key
             or (
@@ -180,6 +205,7 @@ class ModelRegistry:
         )
         if (
             provider_name == "volcengine"
+            and not is_ark_audio_15
             and not has_volc_speech
             and bool(self.settings.deepseek_api_key)
         ):
@@ -199,7 +225,7 @@ def get_model_registry() -> ModelRegistry:
     return ModelRegistry(get_settings())
 
 
-_CREDENTIAL_REGISTRY_CACHE: OrderedDict[tuple[str, str, str], ModelRegistry] = OrderedDict()
+_CREDENTIAL_REGISTRY_CACHE: OrderedDict[tuple[str, str, str, str, str], ModelRegistry] = OrderedDict()
 _CREDENTIAL_REGISTRY_MAX = 64
 
 
@@ -208,13 +234,21 @@ def get_registry_for_credentials(
     deepseek_api_key: str = "",
     ark_api_key: str = "",
     speech_api_key: str = "",
+    dashscope_api_key: str = "",
+    dashscope_base_url: str = "",
 ) -> ModelRegistry:
-    """Registry using one user's personal DeepSeek & Volcengine keys (global base URLs / models).
+    """Registry using one user's personal DeepSeek, Volcengine & Bailian keys (global defaults stay isolated).
 
     Personal keys are never mixed with the server `.env` keys: an unconfigured user
     runs in local sandbox mode only in tests when `allow_sandbox=True`.
     """
-    cache_key = (deepseek_api_key or "", ark_api_key or "", speech_api_key or "")
+    cache_key = (
+        deepseek_api_key or "",
+        ark_api_key or "",
+        speech_api_key or "",
+        dashscope_api_key or "",
+        dashscope_base_url or "",
+    )
     cached = _CREDENTIAL_REGISTRY_CACHE.get(cache_key)
     if cached is not None:
         _CREDENTIAL_REGISTRY_CACHE.move_to_end(cache_key)
@@ -226,6 +260,8 @@ def get_registry_for_credentials(
             "volcengine_speech_api_key": cache_key[2],
             "volcengine_speech_app_id": "",
             "volcengine_speech_access_token": "",
+            "dashscope_api_key": cache_key[3],
+            "dashscope_base_url": cache_key[4],
             "openai_api_key": "",
         }
     )

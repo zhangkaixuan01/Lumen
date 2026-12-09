@@ -181,6 +181,17 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
                         }
                     },
                 )
+            if mid == "doubao-seed-audio-1-5-261128":
+                assert url.endswith("/contents/generations")
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "code": "MissingParameter",
+                            "message": "content cannot be empty",
+                        }
+                    },
+                )
             assert url.endswith("/contents/generations/tasks")
             return httpx.Response(
                 400,
@@ -209,7 +220,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             assert r_empty.status_code == 400
             assert "火山方舟 API Key" in r_empty.json()["detail"]
 
-            # Direct draft invalid key -> all 8 models report auth_error
+            # Direct draft invalid key -> all 9 models report auth_error
             r_bad = await client.post(
                 "/api/v1/settings/providers/volcengine/check-models",
                 json={"api_key": "bad-key"},
@@ -217,7 +228,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             )
             assert r_bad.status_code == 200
             bad_models = r_bad.json()["models"]
-            assert len(bad_models) == 8
+            assert len(bad_models) == 9
             assert all(m["status"] == "auth_error" for m in bad_models)
 
             # Save real key, then send masked placeholder -> falls back to stored encrypted key
@@ -244,15 +255,17 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             )
 
             by_mid = {m["model_id"]: m for m in payload["models"]}
-            assert len(by_mid) == 8
+            assert len(by_mid) == 9
             assert by_mid["doubao-seed-2-1-pro-260915"]["status"] == "available"
             assert by_mid["doubao-seed-2-1-lite-260915"]["status"] == "not_activated"
             assert by_mid["doubao-seedream-5-5-261028"]["status"] == "available"
             assert by_mid["doubao-seedream-5-0-pro"]["status"] == "not_found"
             assert by_mid["doubao-seedream-5-0-flash"]["status"] == "quota_error"
             assert by_mid["doubao-seedance-2-5-260628"]["status"] == "available"
-            assert by_mid["doubao-seedance-2-5-flash"]["status"] == "available"
-            assert by_mid["doubao-seedance-2-0"]["status"] == "available"
+            assert by_mid["doubao-seedance-2-5-flash-261115"]["status"] == "available"
+            assert by_mid["doubao-seedance-2-0-260128"]["status"] == "available"
+            assert by_mid["doubao-seed-audio-1-5-261128"]["status"] == "available"
+            assert by_mid["doubao-seed-audio-1-5-261128"]["category"] == "audio"
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()

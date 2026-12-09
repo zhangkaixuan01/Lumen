@@ -145,6 +145,8 @@ class NodeExecuteResponse(BaseModel):
 class NodePolishPromptRequest(BaseModel):
     prompt: str = Field(default="", max_length=5000)
     modality: str | None = Field(default=None, max_length=32)
+    model: str | None = Field(default=None, max_length=128)
+    audio_task_type: str | None = Field(default=None, max_length=32)
     params: dict[str, Any] | None = None
 
 

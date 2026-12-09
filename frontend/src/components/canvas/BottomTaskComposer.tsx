@@ -1300,6 +1300,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     const targetTid = resolveThreadIdForRun(runId, validActiveThreadId || receptionThread?.id);
     setApprovingRunId(runId);
     try {
+      await flushPendingNodeMutations();
       const res = await approveRunGenerationsApi(activeCanvasId, runId, opts);
       const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);

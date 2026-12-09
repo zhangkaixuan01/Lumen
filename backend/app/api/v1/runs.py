@@ -12,8 +12,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.canvas_ops import execute_confirmed_delete, revert_run_changeset
+from app.agents.character_cards import normalize_ark_asset_id
 from app.agents.context import compact_thread_history
 from app.agents.deps import RunCostTracker
+from app.agents.ops.serializers import (
+    can_downgrade_audio_model,
+    can_downgrade_video_model,
+    normalize_edge_slot,
+    normalize_node_model_spec,
+)
 from app.agents.title_generator import (
     is_untitled_canvas_name,
     schedule_auto_title_generation,
@@ -34,7 +41,7 @@ from app.core.user_credentials import (
     registry_for_user,
     require_user_credentials_for_generation,
 )
-from app.models.canvas import CanvasNode
+from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
 from app.models.user import User
@@ -779,6 +786,223 @@ async def approve_reception_run(
         raise HTTPException(status_code=404, detail="Run not found")
     _require_run_requester(run, current_user)
     require_user_credentials_for_generation(current_user, requires_agent=True)
+
+    # Guard video model overrides in `task_models` against hard per-model limits
+    # (e.g. Flash 10/5/5 + no 1080p/4K/draft; Seedance 2.0 9/3/3 + <=15s + no mov/draft/pure-audio)
+    clean_task_models = (
+        {
+            str(k).strip(): str(v).strip()
+            for k, v in (payload.task_models or {}).items()
+            if str(k or "").strip() and str(v or "").strip()
+        }
+        if payload is not None and payload.task_models
+        else {}
+    )
+    if clean_task_models and run.status == "waiting_approval":
+        explicit_skip_set = {
+            str(tid).strip()
+            for tid in (payload.skipped_task_ids or [])
+            if str(tid or "").strip()
+        }
+        explicit_approve_set = (
+            {str(tid).strip() for tid in payload.approved_task_ids if str(tid or "").strip()}
+            if payload is not None and payload.approved_task_ids is not None
+            else None
+        )
+        candidate_tasks = list(
+            (
+                await db.scalars(
+                    select(TaskItem).where(
+                        TaskItem.run_id == run.id,
+                        TaskItem.id.in_(list(clean_task_models.keys())),
+                        TaskItem.status == "pending",
+                    )
+                )
+            ).all()
+        )
+        media_checks: list[tuple[TaskItem, CanvasNode | None, str, str, dict[str, Any]]] = []
+        target_node_ids: list[str] = []
+        for pt in candidate_tasks:
+            pl_ov = dict(pt.result_payload or {})
+            if not bool(pl_ov.get("awaiting_approval")):
+                continue
+            if pt.id in explicit_skip_set or (
+                explicit_approve_set is not None and pt.id not in explicit_approve_set
+            ):
+                continue
+            override_raw = clean_task_models.get(pt.id)
+            if not override_raw:
+                continue
+            nd_ov = await db.get(CanvasNode, pt.target_node_id) if pt.target_node_id else None
+            eff_mod = (
+                nd_ov.node_type
+                if nd_ov is not None
+                else str(pl_ov.get("modality") or "").strip().lower()
+            )
+            if eff_mod not in ("video", "audio"):
+                continue
+            norm_m, m_err = normalize_node_model_spec(eff_mod, override_raw)
+            if m_err is not None or not norm_m:
+                raise HTTPException(status_code=400, detail=m_err or f"无效的模型规格: {override_raw}")
+            ncfg_ov = dict(nd_ov.config or {}) if nd_ov is not None else {}
+            merged_p = {**dict(pl_ov.get("params") or {}), **dict(ncfg_ov.get("params") or {})}
+            media_checks.append((pt, nd_ov, eff_mod, norm_m, merged_p))
+            if nd_ov is not None:
+                target_node_ids.append(nd_ov.id)
+
+        if media_checks:
+            edges_rows: list[CanvasEdge] = []
+            src_by_id: dict[str, CanvasNode] = {}
+            if target_node_ids:
+                edges_rows = list(
+                    (
+                        await db.scalars(
+                            select(CanvasEdge).where(
+                                CanvasEdge.canvas_id == canvas_id,
+                                CanvasEdge.target_node_id.in_(target_node_ids),
+                            )
+                        )
+                    ).all()
+                )
+                src_ids = list({e.source_node_id for e in edges_rows if e.source_node_id})
+                if src_ids:
+                    src_nodes = list(
+                        (
+                            await db.scalars(
+                                select(CanvasNode).where(
+                                    CanvasNode.canvas_id == canvas_id,
+                                    CanvasNode.id.in_(src_ids),
+                                )
+                            )
+                        ).all()
+                    )
+                    src_by_id = {n.id: n for n in src_nodes}
+
+            for pt, nd_ov, eff_mod, norm_m, merged_p in media_checks:
+                img_keys: set[str] = set()
+                vid_keys: set[str] = set()
+                aud_keys: set[str] = set()
+                img_aliases: dict[str, str] = {}
+                vid_aliases: dict[str, str] = {}
+                aud_aliases: dict[str, str] = {}
+                has_frame_edge = False
+                if nd_ov is not None:
+                    for e in edges_rows:
+                        if e.target_node_id != nd_ov.id:
+                            continue
+                        slot_norm, _ = normalize_edge_slot((e.edge_meta or {}).get("slot"))
+                        sn = src_by_id.get(e.source_node_id)
+                        s_type = str(sn.node_type or "").strip().lower() if sn is not None else ""
+                        if eff_mod == "video" and slot_norm in ("first_frame", "last_frame"):
+                            has_frame_edge = True
+                            continue
+                        if sn is None:
+                            continue
+                        sn_url = str((sn.output or {}).get("url") or "").strip()
+                        canon_key = sn_url or sn.id
+                        sn_title = (sn.title or "").strip()
+                        target_keys: set[str] | None = None
+                        target_aliases: dict[str, str] | None = None
+                        if s_type == "image":
+                            target_keys, target_aliases = img_keys, img_aliases
+                        elif s_type == "video":
+                            target_keys, target_aliases = vid_keys, vid_aliases
+                        elif s_type == "audio":
+                            target_keys, target_aliases = aud_keys, aud_aliases
+                        if target_keys is not None and target_aliases is not None:
+                            target_keys.add(canon_key)
+                            target_aliases[sn.id] = canon_key
+                            target_aliases[f"node://{sn.id}"] = canon_key
+                            if sn_url:
+                                target_aliases[sn_url] = canon_key
+                            if sn_title:
+                                target_aliases[sn_title] = canon_key
+                                target_aliases[sn_title.lower()] = canon_key
+
+                param_ref_specs: tuple[tuple[tuple[str, ...], set[str], dict[str, str]], ...] = (
+                    (
+                        ("reference_images", "reference_image_url", "image_url")
+                        if eff_mod == "audio"
+                        else ("reference_images",),
+                        img_keys,
+                        img_aliases,
+                    ),
+                    (
+                        ("reference_videos", "reference_video_url")
+                        if eff_mod == "audio"
+                        else ("reference_videos",),
+                        vid_keys,
+                        vid_aliases,
+                    ),
+                    (
+                        ("reference_audios", "reference_audio_urls", "reference_audio_url")
+                        if eff_mod == "audio"
+                        else ("reference_audios",),
+                        aud_keys,
+                        aud_aliases,
+                    ),
+                )
+                for param_keys, mod_keys, mod_aliases in param_ref_specs:
+                    for param_key in param_keys:
+                        raw_val = merged_p.get(param_key)
+                        if isinstance(raw_val, list):
+                            raw_tokens = raw_val
+                        elif isinstance(raw_val, str) and raw_val.strip():
+                            raw_tokens = [raw_val]
+                        else:
+                            continue
+                        for raw_tok in raw_tokens:
+                            tok = str(raw_tok or "").strip()
+                            if not tok:
+                                continue
+                            if tok.startswith(("asset://", "asset-")):
+                                norm_ark = normalize_ark_asset_id(tok)
+                                if norm_ark:
+                                    mod_keys.add(norm_ark)
+                                continue
+                            mapped = mod_aliases.get(tok)
+                            if mapped is None:
+                                clean_tok = tok.lstrip("@").strip("[]「」【】").strip()
+                                if clean_tok.startswith("node://"):
+                                    clean_tok = clean_tok[7:].strip()
+                                mapped = mod_aliases.get(clean_tok) or mod_aliases.get(
+                                    clean_tok.lower()
+                                )
+                            mod_keys.add(mapped if mapped is not None else tok)
+
+                check_params = dict(merged_p)
+                if isinstance(check_params.get("reference_images"), list):
+                    check_params["reference_images"] = list(img_keys)
+                if isinstance(check_params.get("reference_videos"), list):
+                    check_params["reference_videos"] = list(vid_keys)
+                if isinstance(check_params.get("reference_audios"), list):
+                    check_params["reference_audios"] = list(aud_keys)
+                if eff_mod == "video":
+                    if has_frame_edge and not check_params.get("first_frame_url"):
+                        check_params["first_frame_url"] = "__connected_frame__"
+                    ok_down, down_reason = can_downgrade_video_model(
+                        norm_m,
+                        ref_image_count=len(img_keys),
+                        ref_video_count=len(vid_keys),
+                        ref_audio_count=len(aud_keys),
+                        params=check_params,
+                    )
+                else:
+                    ok_down, down_reason = can_downgrade_audio_model(
+                        norm_m,
+                        ref_image_count=len(img_keys),
+                        ref_video_count=len(vid_keys),
+                        ref_audio_count=len(aud_keys),
+                        params=check_params,
+                    )
+                if not ok_down:
+                    nd_label = (
+                        (nd_ov.title if nd_ov is not None else "") or pt.title or pt.id
+                    ).strip()
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"节点「{nd_label}」无法切换至所选模型：{down_reason}",
+                    )
 
     try:
         approved_ids = await approve_run_pending_generations(

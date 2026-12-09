@@ -41,7 +41,9 @@ class Canvas(TimestampMixin, Base):
         back_populates="canvas", cascade="all, delete-orphan"
     )
     edges: Mapped[list[CanvasEdge]] = relationship(
-        back_populates="canvas", cascade="all, delete-orphan"
+        back_populates="canvas",
+        cascade="all, delete-orphan",
+        order_by="CanvasEdge.created_at, CanvasEdge.id",
     )
 
 

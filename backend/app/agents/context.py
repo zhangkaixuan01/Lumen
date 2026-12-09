@@ -2165,7 +2165,15 @@ async def build_canvas_blackboard_and_diff(
     saved_refs: dict[str, str] | None = None,
 ) -> tuple[str, list[CanvasNode], AliasRegistry]:
     """Build Zone 4 Dynamic Tail: L0 map + L1 focus (with coordinates!) + change diff + sibling runs."""
-    from app.agents.character_cards import render_character_cards_blackboard
+    from app.agents.character_cards import (
+        match_character_cards_in_prompt,
+        render_character_cards_blackboard,
+    )
+    from app.orchestration.direct_runner import (
+        compute_node_input_ref_mapping,
+        format_node_input_ref_mapping,
+        sort_incoming_edges_deterministically,
+    )
 
     nodes = list(
         (
@@ -2299,10 +2307,18 @@ async def build_canvas_blackboard_and_diff(
                     ).all()
                 )
                 own_async_node_ids.update(str(nid) for nid in own_t_nodes if nid)
+                parent_async_ids = set(own_async_node_ids)
                 for n in nodes:
-                    sub_nid = (n.output or {}).get("spawned_subtitle_node_id")
-                    if n.id in own_async_node_ids and sub_nid:
+                    if n.id not in parent_async_ids:
+                        continue
+                    n_out = dict(n.output or {})
+                    sub_nid = n_out.get("spawned_subtitle_node_id")
+                    if sub_nid:
                         own_async_node_ids.add(str(sub_nid))
+                    for list_k in ("spawned_audio_derived_node_ids", "spawned_layer_node_ids"):
+                        for sp_nid in list(n_out.get(list_k) or []):
+                            if sp_nid:
+                                own_async_node_ids.add(str(sp_nid))
 
             cur_ids = {n.id for n in nodes}
             added_since = [
@@ -2485,6 +2501,11 @@ async def build_canvas_blackboard_and_diff(
         if c.get("node_id"):
             open_comments_by_node.setdefault(str(c["node_id"]), []).append(txt)
 
+    incoming_by_target: dict[str, list[CanvasEdge]] = {}
+    for e in edges:
+        if e.source_node_id in by_id and e.target_node_id in by_id:
+            incoming_by_target.setdefault(e.target_node_id, []).append(e)
+
     title_counts = Counter((nd.title or "未命名").strip() for nd in media_nodes)
     l1_lines: list[str] = []
     bg_count = 0
@@ -2557,10 +2578,16 @@ async def build_canvas_blackboard_and_diff(
             if res_v and n.node_type in ("image", "video"):
                 spec_bits.append(str(res_v))
         if n.node_type == "video":
-            vmode = str(cfg_params.get("video_mode") or "").strip()
+            vmode = str(
+                cfg_params.get("omni_reference_task_type") or cfg_params.get("video_mode") or ""
+            ).strip().lower()
             has_ff = bool(cfg_params.get("first_frame_url") or cfg_params.get("first_frame"))
             has_lf = bool(cfg_params.get("last_frame_url") or cfg_params.get("last_frame"))
-            if vmode == "first_last" or has_ff or has_lf:
+            if vmode in ("edit", "extend"):
+                spec_bits.append(f"模式:{vmode}")
+            elif vmode in ("reference", "auto"):
+                spec_bits.append("模式:reference")
+            elif vmode == "first_last" or has_ff or has_lf:
                 frame_notes = []
                 if has_ff:
                     frame_notes.append("首帧已设")
@@ -2569,8 +2596,6 @@ async def build_canvas_blackboard_and_diff(
                 spec_bits.append(
                     f"首尾帧({'+'.join(frame_notes)})" if frame_notes else "首尾帧模式"
                 )
-            elif vmode in ("edit", "extend"):
-                spec_bits.append(f"模式:{vmode}")
             ref_imgs_cfg = cfg_params.get("reference_images")
             if isinstance(ref_imgs_cfg, list) and ref_imgs_cfg:
                 spec_bits.append(f"参考图x{len(ref_imgs_cfg)}")
@@ -2580,6 +2605,35 @@ async def build_canvas_blackboard_and_diff(
             ref_imgs_cfg = cfg_params.get("reference_images")
             if isinstance(ref_imgs_cfg, list) and ref_imgs_cfg:
                 spec_bits.append(f"参考图x{len(ref_imgs_cfg)}")
+        elif n.node_type == "audio":
+            aud_purpose = str(cfg_params.get("purpose") or "").strip()
+            aud_task = str(cfg_params.get("audio_task_type") or "").strip()
+            if aud_purpose:
+                spec_bits.append(f"用途:{aud_purpose}")
+            if aud_task and aud_task != aud_purpose:
+                spec_bits.append(f"任务:{aud_task}")
+            dub_cfg = cfg_params.get("dubbing_config")
+            tgt_lang = str(
+                cfg_params.get("target_language")
+                or (dub_cfg.get("target_language") if isinstance(dub_cfg, dict) else "")
+                or ""
+            ).strip()
+            if tgt_lang:
+                spec_bits.append(f"目标语种:{tgt_lang}")
+            vid_voice = str(
+                cfg_params.get("voice_id")
+                or cfg_params.get("voice_type")
+                or cfg_params.get("speaker")
+                or ""
+            ).strip()
+            if vid_voice:
+                spec_bits.append(f"音色:{vid_voice}")
+            if cfg_params.get("subtitles") is True:
+                spec_bits.append("提取字幕")
+            if cfg_params.get("include_video") is False:
+                spec_bits.append("仅音频(include_video=false)")
+            elif cfg_params.get("include_video") is True:
+                spec_bits.append("含翻配视频")
         spec_str = f", 规格:{'/'.join(spec_bits)}" if spec_bits else ""
 
         err_prefix = ""
@@ -2624,6 +2678,50 @@ async def build_canvas_blackboard_and_diff(
         cmt_note = ""
         if n.id in open_comments_by_node:
             cmt_note = " | 批注: " + "; ".join(open_comments_by_node[n.id][:2])
+        input_map_note = ""
+        if n.node_type in ("video", "audio"):
+            in_edges_n = incoming_by_target.get(n.id) or []
+            has_mm_in = any(
+                by_id[ie.source_node_id].node_type in ("image", "video", "audio")
+                for ie in in_edges_n
+            )
+            has_param_refs = bool(
+                cfg_params.get("reference_images")
+                or cfg_params.get("reference_videos")
+                or cfg_params.get("reference_audios")
+                or cfg_params.get("reference_video_url")
+                or cfg_params.get("reference_image_url")
+                or cfg_params.get("first_frame_url")
+                or cfg_params.get("first_frame")
+                or cfg_params.get("last_frame_url")
+                or cfg_params.get("last_frame")
+            )
+            matched_n_cards = (
+                match_character_cards_in_prompt(
+                    raw_cfg_prompt_orig,
+                    character_cards,
+                    (
+                        cfg_params.get("character_ids")
+                        if isinstance(cfg_params.get("character_ids"), list)
+                        else None
+                    ),
+                    order_by_appearance=True,
+                )
+                if character_cards
+                else None
+            )
+            if has_mm_in or has_param_refs or matched_n_cards:
+                ref_map = compute_node_input_ref_mapping(
+                    n,
+                    in_edges_n,
+                    by_id,
+                    matched_cards=matched_n_cards,
+                    model_spec=eff_cfg_m or eff_out_m,
+                    params=cfg_params,
+                )
+                map_str = format_node_input_ref_mapping(ref_map, node_type=n.node_type)
+                if map_str:
+                    input_map_note = f" | 输入映射: {map_str}"
         w = int(n.width or 280)
         h = int(n.height or 260)
         px_i = int(n.position_x)
@@ -2638,18 +2736,22 @@ async def build_canvas_blackboard_and_diff(
         disambig = f"(x={px_i},y={py_i})" if title_counts.get(clean_title, 0) > 1 else ""
         l1_lines.append(
             f"- {al}{tag_str} ({n.node_type}, 状态:{n.status}, {ver_str}{spec_str}, "
-            f"坐标:({px_i},{py_i}) {w}x{h}) 「{clean_title}」{disambig}: {err_prefix}{desc}{cmt_note}"
+            f"坐标:({px_i},{py_i}) {w}x{h}) 「{clean_title}」{disambig}: "
+            f"{err_prefix}{desc}{input_map_note}{cmt_note}"
         )
 
     sections.append("【画布 L1 焦点节点详情（画布实时状态一律以本区为准）】\n" + "\n".join(l1_lines))
 
-    focus_edges = [
-        e
-        for e in edges
-        if (e.source_node_id in focus_ids or e.target_node_id in focus_ids)
-        and e.source_node_id in by_id
-        and e.target_node_id in by_id
-    ]
+    focus_edges = sort_incoming_edges_deterministically(
+        [
+            e
+            for e in edges
+            if (e.source_node_id in focus_ids or e.target_node_id in focus_ids)
+            and e.source_node_id in by_id
+            and e.target_node_id in by_id
+        ],
+        by_id,
+    )
     if focus_edges:
         e_lines: list[str] = []
         for e in focus_edges[:36]:

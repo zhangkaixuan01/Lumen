@@ -580,10 +580,18 @@ export function HomeLanding() {
       {/* Shared Top Navigation (h-14) */}
       <TopNavBar activeTab="home" />
 
-      {/* Scrollable Main Column — optical ~28:72 vertical balance (above geometric 50:50 center) */}
+      {/* Scrollable Main Column — distinct vertical balance for guest vs logged-in (with recent canvases) */}
       <div className="relative z-10 flex flex-1 flex-col overflow-y-auto">
-        <div aria-hidden="true" style={{ flexGrow: 0.38 }} className="shrink-0" />
-        <main className="mx-auto flex w-full max-w-[780px] shrink-0 flex-col items-center px-4 pt-8 pb-12 sm:px-6">
+        <div
+          aria-hidden="true"
+          style={{ flexGrow: isAuthenticated ? 0.78 : 0.52 }}
+          className={
+            isAuthenticated
+              ? 'min-h-[52px] sm:min-h-[76px] shrink-0'
+              : 'min-h-[36px] sm:min-h-[48px] shrink-0'
+          }
+        />
+        <main className="mx-auto flex w-full max-w-[780px] shrink-0 flex-col items-center px-4 pt-8 pb-10 sm:px-6">
           {/* Hero Headline */}
           <div className="lm-home-enter flex flex-col items-center text-center">
             <h1 className="text-[clamp(32px,3.8vw,46px)] leading-[1.14] font-semibold tracking-[-0.03em] text-fg">
@@ -1085,7 +1093,7 @@ export function HomeLanding() {
               </div>
             </form>
 
-            {/* 4 Floating Capsule Scene Preset Chips */}
+            {/* Floating Capsule Scene Preset Chips */}
             <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2">
               {t.home.presets.map((preset) => (
                 <button

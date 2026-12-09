@@ -1,306 +1,241 @@
 import { useEffect, useRef } from 'react';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 
-interface SmokeRibbonSpec {
-  /** Normalized anchor points & wave parameters across viewport [0..1] */
-  startX: number;
-  startY: number;
-  endX: number;
-  endY: number;
-  archX: number;
-  archY: number;
-  amp1: number;
-  amp2: number;
-  freq1: number;
-  freq2: number;
-  speed1: number;
-  speed2: number;
+type Rgb = readonly [number, number, number];
+
+interface OrganicClusterSpec {
+  /** Asymmetric rounded cloud home offset (in baseRadius units) */
+  homeX: number;
+  homeY: number;
+  roamX: number;
+  roamY: number;
+  roamFreqX: number;
+  roamFreqY: number;
+  /** Cohesive rolling orbital drift */
+  orbitSpeed: number;
+  orbitRx: number;
+  orbitRy: number;
+  /** Plush, pillowy-round proportions (max aspect ratio ~1.18:1 -> zero pointy ends) */
+  sizeX: number;
+  sizeY: number;
+  spinSpeed: number;
+  pulseAmp: number;
+  pulseSpeed: number;
+  alphaWaveSpeed: number;
   phase: number;
-  maxWidthRatio: number;
-  stops: readonly [number, string][];
+  /** Position along the unified continuous hue ring [0..1) so neighboring lobes stay harmonically adjacent */
+  hueOffset: number;
+  lightAlpha: number;
+  darkAlpha: number;
 }
 
 /**
- * Seven full-viewport undulating silk-smoke streams spanning -16%..116% width & -6%..98% height.
- * Palette: #6EAFFE (Sky) · #9496FD (Iris) · #68E9C3 (Mint) · #F5FAA0 (Beam) · #FF6F78 (Coral)
+ * Single continuous, closed chromatic ring inspired by the reference mist orb.
+ * Every adjacent stop is a smooth perceptual neighbor — cool aqua/blue ALWAYS bridges
+ * through soft periwinkle -> lavender -> blush rose into warm apricot/coral (and back
+ * through airy mist violet), eliminating muddy RGB gray zones.
  */
-const LIGHT_RIBBONS: readonly SmokeRibbonSpec[] = [
-  // 1. Sweeping Sky -> Iris stream from upper-left through center stage
+const UNIFIED_SPECTRUM: readonly Rgb[] = [
+  [114, 224, 248], // 0.00 Ice Aqua
+  [116, 194, 250], // 0.12 Sky Azure
+  [124, 158, 246], // 0.24 Periwinkle Cobalt
+  [164, 146, 244], // 0.36 Soft Iris Lavender
+  [212, 154, 218], // 0.48 Dreamy Orchid Lilac
+  [242, 168, 186], // 0.60 Soft Petal Rose
+  [248, 188, 138], // 0.72 Warm Apricot Glow
+  [244, 138, 118], // 0.84 Muted Coral Peach
+  [208, 174, 222], // 0.92 Silky Mist Violet
+  [114, 224, 248], // 1.00 Ice Aqua
+];
+
+const ORGANIC_CLUSTERS: readonly OrganicClusterSpec[] = [
   {
-    startX: 0.1,
-    startY: 0.12,
-    endX: 0.9,
-    endY: 0.62,
-    archX: -0.05,
-    archY: 0.11,
-    amp1: 0.082,
-    amp2: 0.042,
-    freq1: 3.8,
-    freq2: 7.2,
-    speed1: 0.74,
-    speed2: -1.06,
-    phase: 0.2,
-    maxWidthRatio: 0.135,
-    stops: [
-      [0, 'rgba(110, 175, 254, 0)'],
-      [0.22, 'rgba(110, 175, 254, 0.56)'],
-      [0.52, 'rgba(148, 150, 253, 0.53)'],
-      [0.8, 'rgba(104, 233, 195, 0.45)'],
-      [1, 'rgba(104, 233, 195, 0)'],
-    ],
+    homeX: -0.56,
+    homeY: -0.26,
+    roamX: 0.22,
+    roamY: 0.18,
+    roamFreqX: 0.31,
+    roamFreqY: 0.24,
+    orbitSpeed: 0.34,
+    orbitRx: 0.2,
+    orbitRy: 0.16,
+    sizeX: 1.06,
+    sizeY: 0.96,
+    spinSpeed: 0.14,
+    pulseAmp: 0.14,
+    pulseSpeed: 0.52,
+    alphaWaveSpeed: 0.38,
+    phase: 0.15,
+    hueOffset: 0.0,
+    lightAlpha: 0.5,
+    darkAlpha: 0.36,
   },
-  // 2. Sweeping Coral -> Iris -> Sky plume from upper-right across the hero to lower-left
   {
-    startX: 0.9,
-    startY: 0.14,
-    endX: 0.12,
-    endY: 0.66,
-    archX: 0.04,
-    archY: -0.09,
-    amp1: 0.078,
-    amp2: 0.04,
-    freq1: 4.0,
-    freq2: 6.9,
-    speed1: 0.68,
-    speed2: 0.98,
-    phase: 1.9,
-    maxWidthRatio: 0.13,
-    stops: [
-      [0, 'rgba(255, 111, 120, 0)'],
-      [0.24, 'rgba(255, 111, 120, 0.48)'],
-      [0.52, 'rgba(148, 150, 253, 0.51)'],
-      [0.78, 'rgba(110, 175, 254, 0.47)'],
-      [1, 'rgba(110, 175, 254, 0)'],
-    ],
+    homeX: -0.06,
+    homeY: -0.44,
+    roamX: 0.24,
+    roamY: 0.16,
+    roamFreqX: 0.28,
+    roamFreqY: 0.34,
+    orbitSpeed: 0.31,
+    orbitRx: 0.22,
+    orbitRy: 0.16,
+    sizeX: 0.96,
+    sizeY: 0.88,
+    spinSpeed: -0.15,
+    pulseAmp: 0.15,
+    pulseSpeed: 0.48,
+    alphaWaveSpeed: 0.41,
+    phase: 1.25,
+    hueOffset: 0.16,
+    lightAlpha: 0.46,
+    darkAlpha: 0.34,
   },
-  // 3. Billowing Mint -> Champagne -> Coral mist cradling the composer & recent canvases
   {
-    startX: 0.12,
-    startY: 0.56,
-    endX: 0.88,
-    endY: 0.44,
-    archX: 0.02,
-    archY: 0.14,
-    amp1: 0.074,
-    amp2: 0.038,
-    freq1: 3.6,
-    freq2: 6.6,
-    speed1: -0.64,
-    speed2: 0.9,
-    phase: 3.4,
-    maxWidthRatio: 0.14,
-    stops: [
-      [0, 'rgba(104, 233, 195, 0)'],
-      [0.24, 'rgba(104, 233, 195, 0.49)'],
-      [0.52, 'rgba(245, 250, 160, 0.58)'],
-      [0.78, 'rgba(255, 111, 120, 0.44)'],
-      [1, 'rgba(255, 111, 120, 0)'],
-    ],
+    homeX: 0.5,
+    homeY: -0.24,
+    roamX: 0.22,
+    roamY: 0.2,
+    roamFreqX: 0.33,
+    roamFreqY: 0.26,
+    orbitSpeed: 0.36,
+    orbitRx: 0.2,
+    orbitRy: 0.18,
+    sizeX: 0.94,
+    sizeY: 0.86,
+    spinSpeed: 0.16,
+    pulseAmp: 0.16,
+    pulseSpeed: 0.55,
+    alphaWaveSpeed: 0.44,
+    phase: 2.45,
+    hueOffset: 0.33,
+    lightAlpha: 0.46,
+    darkAlpha: 0.34,
   },
-  // 4. Left-arc curling Iris -> Sky smoke tendril framing the dialog box
   {
-    startX: 0.2,
-    startY: 0.8,
-    endX: 0.46,
-    endY: 0.08,
-    archX: -0.12,
-    archY: -0.03,
-    amp1: 0.068,
-    amp2: 0.034,
-    freq1: 4.3,
-    freq2: 8.0,
-    speed1: 0.8,
-    speed2: -1.14,
-    phase: 4.7,
-    maxWidthRatio: 0.115,
-    stops: [
-      [0, 'rgba(148, 150, 253, 0)'],
-      [0.28, 'rgba(148, 150, 253, 0.49)'],
-      [0.66, 'rgba(110, 175, 254, 0.54)'],
-      [1, 'rgba(110, 175, 254, 0)'],
-    ],
+    homeX: 0.46,
+    homeY: 0.26,
+    roamX: 0.24,
+    roamY: 0.18,
+    roamFreqX: 0.27,
+    roamFreqY: 0.35,
+    orbitSpeed: 0.33,
+    orbitRx: 0.2,
+    orbitRy: 0.18,
+    sizeX: 0.96,
+    sizeY: 0.88,
+    spinSpeed: -0.14,
+    pulseAmp: 0.16,
+    pulseSpeed: 0.5,
+    alphaWaveSpeed: 0.39,
+    phase: 3.6,
+    hueOffset: 0.52,
+    lightAlpha: 0.48,
+    darkAlpha: 0.35,
   },
-  // 5. Right-arc curling Mint -> Champagne -> Coral smoke tendril framing the dialog box
   {
-    startX: 0.8,
-    startY: 0.78,
-    endX: 0.54,
-    endY: 0.08,
-    archX: 0.12,
-    archY: 0.03,
-    amp1: 0.07,
-    amp2: 0.035,
-    freq1: 4.2,
-    freq2: 7.7,
-    speed1: -0.76,
-    speed2: 1.1,
-    phase: 2.6,
-    maxWidthRatio: 0.115,
-    stops: [
-      [0, 'rgba(104, 233, 195, 0)'],
-      [0.26, 'rgba(104, 233, 195, 0.46)'],
-      [0.56, 'rgba(245, 250, 160, 0.53)'],
-      [0.8, 'rgba(255, 111, 120, 0.48)'],
-      [1, 'rgba(255, 111, 120, 0)'],
-    ],
+    homeX: 0.08,
+    homeY: 0.44,
+    roamX: 0.26,
+    roamY: 0.18,
+    roamFreqX: 0.35,
+    roamFreqY: 0.28,
+    orbitSpeed: 0.35,
+    orbitRx: 0.22,
+    orbitRy: 0.16,
+    sizeX: 0.94,
+    sizeY: 0.86,
+    spinSpeed: 0.15,
+    pulseAmp: 0.15,
+    pulseSpeed: 0.56,
+    alphaWaveSpeed: 0.43,
+    phase: 4.75,
+    hueOffset: 0.72,
+    lightAlpha: 0.48,
+    darkAlpha: 0.35,
   },
-  // 6. Upper aurora veil arching gently behind the headline
   {
-    startX: 0.15,
-    startY: 0.28,
-    endX: 0.85,
-    endY: 0.26,
-    archX: 0,
-    archY: -0.1,
-    amp1: 0.062,
-    amp2: 0.032,
-    freq1: 4.6,
-    freq2: 8.4,
-    speed1: 0.7,
-    speed2: -0.96,
-    phase: 5.5,
-    maxWidthRatio: 0.12,
-    stops: [
-      [0, 'rgba(110, 175, 254, 0)'],
-      [0.26, 'rgba(110, 175, 254, 0.46)'],
-      [0.5, 'rgba(148, 150, 253, 0.47)'],
-      [0.76, 'rgba(255, 111, 120, 0.44)'],
-      [1, 'rgba(255, 111, 120, 0)'],
-    ],
+    homeX: -0.42,
+    homeY: 0.24,
+    roamX: 0.24,
+    roamY: 0.2,
+    roamFreqX: 0.3,
+    roamFreqY: 0.32,
+    orbitSpeed: 0.32,
+    orbitRx: 0.2,
+    orbitRy: 0.18,
+    sizeX: 0.9,
+    sizeY: 0.84,
+    spinSpeed: -0.13,
+    pulseAmp: 0.14,
+    pulseSpeed: 0.49,
+    alphaWaveSpeed: 0.37,
+    phase: 5.65,
+    hueOffset: 0.88,
+    lightAlpha: 0.44,
+    darkAlpha: 0.33,
   },
 ];
 
-const DARK_RIBBONS: readonly SmokeRibbonSpec[] = LIGHT_RIBBONS.map((r) => ({
-  ...r,
-  stops: r.stops.map(([offset, color]) => [
-    offset,
-    color.replace(/,\s*([0-9.]+)\)$/, (_, a) => `, ${(Number(a) * 0.62).toFixed(3)})`),
-  ]),
-}));
-
-function drawSmokeRibbon(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  spec: SmokeRibbonSpec,
-  t: number,
-  widthScale: number,
-  alphaScale: number,
-  phaseShift: number,
-) {
-  const steps = 30;
-  const upperX: number[] = [];
-  const upperY: number[] = [];
-  const lowerX: number[] = [];
-  const lowerY: number[] = [];
-  const spineX: number[] = [];
-  const spineY: number[] = [];
-
-  const diag = Math.hypot(w, h);
-  const baseMaxW = diag * spec.maxWidthRatio * widthScale;
-
-  const sx = spec.startX * w;
-  const sy = spec.startY * h;
-  const ex = spec.endX * w;
-  const ey = spec.endY * h;
-  const cx = (sx + ex) * 0.5 + spec.archX * w + Math.sin(t * 0.32 + spec.phase) * w * 0.06;
-  const cy = (sy + ey) * 0.5 + spec.archY * h + Math.cos(t * 0.28 + spec.phase) * h * 0.06;
-
-  for (let i = 0; i <= steps; i += 1) {
-    const u = i / steps;
-    const inv = 1 - u;
-    // Quadratic Bezier base curve
-    const bx = inv * inv * sx + 2 * inv * u * cx + u * u * ex;
-    const by = inv * inv * sy + 2 * inv * u * cy + u * u * ey;
-
-    // Tangent vector
-    const tx = 2 * inv * (cx - sx) + 2 * u * (ex - cx);
-    const ty = 2 * inv * (cy - sy) + 2 * u * (ey - cy);
-    const tLen = Math.hypot(tx, ty) || 1;
-    const nx = -ty / tLen;
-    const ny = tx / tLen;
-
-    // Travelling curl-wave harmonics
-    const w1 = Math.sin(u * spec.freq1 - t * spec.speed1 + spec.phase + phaseShift);
-    const w2 = Math.cos(u * spec.freq2 + t * spec.speed2 + spec.phase * 1.4 - phaseShift);
-    const swirl = (w1 * spec.amp1 + w2 * spec.amp2) * Math.min(w, h);
-    const driftAlong = Math.sin(u * 5.1 - t * 0.55 + spec.phase + phaseShift) * w * 0.025;
-
-    const px = bx + nx * swirl + (tx / tLen) * driftAlong;
-    const py = by + ny * swirl + (ty / tLen) * driftAlong;
-    spineX.push(px);
-    spineY.push(py);
-  }
-
-  for (let i = 0; i <= steps; i += 1) {
-    const u = i / steps;
-    const prev = Math.max(0, i - 1);
-    const next = Math.min(steps, i + 1);
-    const tx = spineX[next] - spineX[prev];
-    const ty = spineY[next] - spineY[prev];
-    const tLen = Math.hypot(tx, ty) || 1;
-    const nx = -ty / tLen;
-    const ny = tx / tLen;
-
-    // Billowing smoke thickness profile: tapered ends + breathing eddies along the plume
-    const taper = Math.pow(Math.sin(u * Math.PI), 0.72);
-    const billow =
-      0.58 +
-      0.42 * Math.sin(u * 5.4 - t * 0.85 + spec.phase * 1.3 + phaseShift * 1.6);
-    const halfW = baseMaxW * taper * billow * 0.5;
-
-    upperX.push(spineX[i] + nx * halfW);
-    upperY.push(spineY[i] + ny * halfW);
-    lowerX.push(spineX[i] - nx * halfW);
-    lowerY.push(spineY[i] - ny * halfW);
-  }
-
-  ctx.save();
-  ctx.globalAlpha = alphaScale;
-
-  const grad = ctx.createLinearGradient(spineX[0], spineY[0], spineX[steps], spineY[steps]);
-  for (const [offset, col] of spec.stops) {
-    grad.addColorStop(offset, col);
-  }
-  ctx.fillStyle = grad;
-
-  ctx.beginPath();
-  ctx.moveTo(upperX[0], upperY[0]);
-  for (let i = 1; i <= steps; i += 1) {
-    const mx = (upperX[i - 1] + upperX[i]) * 0.5;
-    const my = (upperY[i - 1] + upperY[i]) * 0.5;
-    ctx.quadraticCurveTo(upperX[i - 1], upperY[i - 1], mx, my);
-  }
-  ctx.lineTo(upperX[steps], upperY[steps]);
-  ctx.lineTo(lowerX[steps], lowerY[steps]);
-  for (let i = steps; i >= 1; i -= 1) {
-    const mx = (lowerX[i] + lowerX[i - 1]) * 0.5;
-    const my = (lowerY[i] + lowerY[i - 1]) * 0.5;
-    ctx.quadraticCurveTo(lowerX[i], lowerY[i], mx, my);
-  }
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
+interface DiffusionWaveSpec {
+  offset: number;
+  periodSec: number;
+  angleBias: number;
+  hueShift: number;
 }
 
-function drawDriftingCloud(
+const DIFFUSION_WAVES: readonly DiffusionWaveSpec[] = [
+  { offset: 0.0, periodSec: 8.4, angleBias: -2.0, hueShift: 0.05 },
+  { offset: 0.34, periodSec: 8.4, angleBias: 0.2, hueShift: 0.38 },
+  { offset: 0.67, periodSec: 8.4, angleBias: 2.2, hueShift: 0.72 },
+];
+
+function rgba(rgb: Rgb, alpha: number): string {
+  return `rgba(${Math.round(rgb[0])}, ${Math.round(rgb[1])}, ${Math.round(rgb[2])}, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+}
+
+function sampleSpectrum(phase01: number): Rgb {
+  const n = UNIFIED_SPECTRUM.length - 1;
+  const scaled = (((phase01 % 1) + 1) % 1) * n;
+  const idx = Math.floor(scaled);
+  const f = scaled - idx;
+  const s = f * f * f * (f * (f * 6 - 15) + 10);
+  const a = UNIFIED_SPECTRUM[idx];
+  const b = UNIFIED_SPECTRUM[Math.min(n, idx + 1)];
+  return [
+    a[0] + (b[0] - a[0]) * s,
+    a[1] + (b[1] - a[1]) * s,
+    a[2] + (b[2] - a[2]) * s,
+  ];
+}
+
+/**
+ * Draw a velvety Gaussian-bell radial cloud (7 C2-smooth stops) so overlapping color
+ * lobes blend seamlessly like wet-on-wet watercolor with zero discernible circle rings.
+ */
+function drawSoftCloud(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
   rx: number,
   ry: number,
   angle: number,
-  innerColor: string,
-  outerColor: string,
+  rgb: Rgb,
+  peakAlpha: number,
 ) {
+  if (peakAlpha <= 0.004 || rx <= 1 || ry <= 1) return;
   ctx.save();
   ctx.translate(cx, cy);
   ctx.rotate(angle);
   ctx.scale(1, ry / Math.max(1, rx));
   const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
-  g.addColorStop(0, innerColor);
-  g.addColorStop(0.55, outerColor);
-  g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  g.addColorStop(0.0, rgba(rgb, peakAlpha));
+  g.addColorStop(0.18, rgba(rgb, peakAlpha * 0.91));
+  g.addColorStop(0.36, rgba(rgb, peakAlpha * 0.7));
+  g.addColorStop(0.54, rgba(rgb, peakAlpha * 0.44));
+  g.addColorStop(0.72, rgba(rgb, peakAlpha * 0.21));
+  g.addColorStop(0.88, rgba(rgb, peakAlpha * 0.06));
+  g.addColorStop(1.0, rgba(rgb, 0));
   ctx.fillStyle = g;
   ctx.beginPath();
   ctx.arc(0, 0, rx, 0, Math.PI * 2);
@@ -308,10 +243,38 @@ function drawDriftingCloud(
   ctx.restore();
 }
 
+function drawEdgeDiffusionWave(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  baseRadius: number,
+  t: number,
+  globalHue: number,
+  wave: DiffusionWaveSpec,
+  isDark: boolean,
+) {
+  const p = ((t / wave.periodSec) + wave.offset) % 1;
+  const env = Math.sin(p * Math.PI);
+  const strength = env * env * (isDark ? 0.14 : 0.2);
+  if (strength < 0.004) return;
+
+  const angle = t * 0.34 + wave.angleBias;
+  const expand = 0.8 + p * 0.48;
+  const rx = baseRadius * expand * 1.04;
+  const ry = baseRadius * expand * 0.94;
+  const ox = Math.cos(angle) * baseRadius * (0.14 + p * 0.18);
+  const oy = Math.sin(angle) * baseRadius * (0.12 + p * 0.15);
+
+  const rgbA = sampleSpectrum(globalHue + wave.hueShift);
+  const rgbB = sampleSpectrum(globalHue + wave.hueShift + 0.18);
+
+  drawSoftCloud(ctx, cx + ox, cy + oy, rx, ry, angle * 0.45, rgbA, strength);
+  drawSoftCloud(ctx, cx - ox * 0.78, cy - oy * 0.74, rx * 0.94, ry * 1.02, -angle * 0.4, rgbB, strength * 0.82);
+}
+
 /**
- * Full-viewport GPU-friendly swirling aurora smoke background.
- * Renders multi-layered billowing Bezier smoke ribbons + wide drifting clouds on a compact
- * offscreen-scaled canvas softened by CSS blur so wispy curls and silk folds remain visible.
+ * Serene, compact, rounded asymmetric watercolor cloud with seamless wet-on-wet
+ * chromatic transitions and outward misty diffusion halos.
  */
 export function HomeAuroraCanvas() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -324,19 +287,18 @@ export function HomeAuroraCanvas() {
     if (!ctx) return;
 
     const isDark = resolvedTheme === 'dark';
-    const ribbons = isDark ? DARK_RIBBONS : LIGHT_RIBBONS;
     const reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
-    let width = 640;
-    let height = 400;
+    let width = 620;
+    let height = 420;
 
     const syncSize = () => {
       const vw = window.innerWidth || 1440;
       const vh = window.innerHeight || 900;
-      width = Math.max(480, Math.min(780, Math.round(vw * 0.42)));
-      height = Math.max(300, Math.min(500, Math.round(vh * 0.42)));
+      width = Math.max(460, Math.min(760, Math.round(vw * 0.44)));
+      height = Math.max(320, Math.min(520, Math.round(vh * 0.46)));
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
@@ -348,59 +310,84 @@ export function HomeAuroraCanvas() {
     const startMs = performance.now();
 
     const renderFrame = (nowMs: number) => {
-      const t = reducedMotion ? 2.4 : (nowMs - startMs) * 0.001;
+      const t = reducedMotion ? 1.4 : (nowMs - startMs) * 0.001;
       ctx.clearRect(0, 0, width, height);
+
+      const centerX = width * (0.5 + 0.03 * Math.sin(t * 0.3) + 0.016 * Math.cos(t * 0.2));
+      const centerY = height * (0.47 + 0.026 * Math.cos(t * 0.26) + 0.014 * Math.sin(t * 0.18));
+      const baseRadius = Math.min(width * 0.235, height * 0.335);
+      const globalHue = t * 0.095;
+
       ctx.globalCompositeOperation = isDark ? 'screen' : 'source-over';
 
-      // 1. Balanced central-stage mist clouds (focused around center ~68% and fading before edges)
-      drawDriftingCloud(
+      // 1. Soft central bridge cushion
+      const bridgeRgb = sampleSpectrum(globalHue + 0.42);
+      drawSoftCloud(
         ctx,
-        width * (0.33 + 0.08 * Math.sin(t * 0.34)),
-        height * (0.28 + 0.08 * Math.cos(t * 0.29)),
-        width * 0.33,
-        height * 0.26,
-        t * 0.16,
-        isDark ? 'rgba(110, 175, 254, 0.26)' : 'rgba(110, 175, 254, 0.38)',
-        isDark ? 'rgba(110, 175, 254, 0.06)' : 'rgba(110, 175, 254, 0.11)',
-      );
-      drawDriftingCloud(
-        ctx,
-        width * (0.67 - 0.08 * Math.cos(t * 0.31)),
-        height * (0.3 + 0.08 * Math.sin(t * 0.27)),
-        width * 0.32,
-        height * 0.25,
-        -t * 0.14,
-        isDark ? 'rgba(255, 111, 120, 0.22)' : 'rgba(255, 111, 120, 0.33)',
-        isDark ? 'rgba(148, 150, 253, 0.06)' : 'rgba(148, 150, 253, 0.11)',
-      );
-      drawDriftingCloud(
-        ctx,
-        width * (0.38 + 0.09 * Math.cos(t * 0.26)),
-        height * (0.56 - 0.07 * Math.sin(t * 0.33)),
-        width * 0.34,
-        height * 0.26,
-        0.4 + t * 0.12,
-        isDark ? 'rgba(148, 150, 253, 0.24)' : 'rgba(148, 150, 253, 0.36)',
-        isDark ? 'rgba(104, 233, 195, 0.05)' : 'rgba(104, 233, 195, 0.1)',
-      );
-      drawDriftingCloud(
-        ctx,
-        width * (0.63 - 0.08 * Math.sin(t * 0.28)),
-        height * (0.55 + 0.08 * Math.cos(t * 0.35)),
-        width * 0.33,
-        height * 0.25,
-        -0.5 - t * 0.15,
-        isDark ? 'rgba(104, 233, 195, 0.22)' : 'rgba(104, 233, 195, 0.35)',
-        isDark ? 'rgba(245, 250, 160, 0.05)' : 'rgba(245, 250, 160, 0.13)',
+        centerX,
+        centerY,
+        baseRadius * 1.32,
+        baseRadius * 1.22,
+        t * 0.1,
+        bridgeRgb,
+        isDark ? 0.21 : 0.26,
       );
 
-      // 2. Swirling multi-pass silk-smoke ribbons (outer diffuse mist + mid body + inner curling wisp)
-      for (let i = 0; i < ribbons.length; i += 1) {
-        const spec = ribbons[i];
-        drawSmokeRibbon(ctx, width, height, spec, t, 1.46, 0.48, 0);
-        drawSmokeRibbon(ctx, width, height, spec, t, 0.83, 0.74, 0.42);
-        drawSmokeRibbon(ctx, width, height, spec, t, 0.35, 0.9, 0.95);
+      // 2. Outward-breathing misty diffusion halos
+      for (let i = 0; i < DIFFUSION_WAVES.length; i += 1) {
+        drawEdgeDiffusionWave(ctx, centerX, centerY, baseRadius, t, globalHue, DIFFUSION_WAVES[i], isDark);
       }
+
+      // 3. Ordered harmonious rounded organic lobes
+      for (let i = 0; i < ORGANIC_CLUSTERS.length; i += 1) {
+        const cl = ORGANIC_CLUSTERS[i];
+        const orbAngle = cl.phase + t * cl.orbitSpeed;
+        const roamOffsetX =
+          (cl.homeX + cl.roamX * Math.sin(t * cl.roamFreqX + cl.phase * 1.15)) * baseRadius;
+        const roamOffsetY =
+          (cl.homeY + cl.roamY * Math.cos(t * cl.roamFreqY + cl.phase * 0.85)) * baseRadius;
+
+        const lx = centerX + roamOffsetX + Math.cos(orbAngle) * baseRadius * cl.orbitRx;
+        const ly = centerY + roamOffsetY + Math.sin(orbAngle) * baseRadius * cl.orbitRy;
+
+        const sizeWave = 1 + cl.pulseAmp * Math.sin(t * cl.pulseSpeed + cl.phase);
+        const aspectMorph = 1 + 0.07 * Math.cos(t * 0.48 + cl.phase * 1.3);
+        const rx = baseRadius * cl.sizeX * sizeWave * aspectMorph;
+        const ry = (baseRadius * cl.sizeY * sizeWave) / Math.sqrt(aspectMorph);
+
+        const lobeHue = globalHue + cl.hueOffset + 0.035 * Math.sin(t * 0.42 + cl.phase);
+        const liveRgb = sampleSpectrum(lobeHue);
+        const alphaWave = 0.78 + 0.22 * Math.sin(t * cl.alphaWaveSpeed + cl.phase * 1.4);
+        const peakAlpha = (isDark ? cl.darkAlpha : cl.lightAlpha) * alphaWave;
+        const tilt = cl.phase * 0.7 + t * cl.spinSpeed + 0.24 * Math.sin(t * 0.3 + cl.phase);
+
+        drawSoftCloud(ctx, lx, ly, rx, ry, tilt, liveRgb, peakAlpha);
+      }
+
+      // 4. Whisper-soft luminous upper glaze fusing adjacent transitions cleanly
+      ctx.globalCompositeOperation = 'screen';
+      const glazeRgbA = sampleSpectrum(globalHue + 0.08);
+      const glazeRgbB = sampleSpectrum(globalHue + 0.56);
+      drawSoftCloud(
+        ctx,
+        centerX + Math.cos(t * 0.38 - 1.6) * baseRadius * 0.36,
+        centerY + Math.sin(t * 0.34 - 1.2) * baseRadius * 0.28,
+        baseRadius * 0.88,
+        baseRadius * 0.8,
+        t * 0.16,
+        glazeRgbA,
+        isDark ? 0.12 : 0.22,
+      );
+      drawSoftCloud(
+        ctx,
+        centerX - Math.cos(t * 0.35 - 0.8) * baseRadius * 0.34,
+        centerY - Math.sin(t * 0.31 - 0.6) * baseRadius * 0.26,
+        baseRadius * 0.82,
+        baseRadius * 0.76,
+        -t * 0.14,
+        glazeRgbB,
+        isDark ? 0.1 : 0.18,
+      );
 
       if (!reducedMotion && !document.hidden) {
         rafId = window.requestAnimationFrame(renderFrame);
@@ -429,6 +416,7 @@ export function HomeAuroraCanvas() {
   return (
     <div className="lm-home-aurora" aria-hidden="true">
       <canvas ref={canvasRef} className="lm-home-aurora-canvas" />
+      <div className="lm-home-aurora-grain" />
       <div className="lm-home-aurora-veil" />
     </div>
   );

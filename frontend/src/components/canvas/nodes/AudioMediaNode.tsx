@@ -10,9 +10,12 @@ import {
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
   Activity,
+  ArrowUp,
   Captions,
   Check,
   ChevronDown,
+  Languages,
+  Loader2,
   Maximize2,
   Mic,
   Minimize2,
@@ -56,8 +59,11 @@ import {
 } from '@/components/canvas/nodes/shared/NodeToolbarCommonActions';
 import { NodeUpstreamRefStrip } from '@/components/canvas/nodes/shared/NodeUpstreamRefStrip';
 import {
+  AUDIO_DUBBING_LEFT_CONTEXT_ITEMS,
   AUDIO_MUSIC_LEFT_CONTEXT_ITEMS,
   AUDIO_RIGHT_GENERATE_ITEMS,
+  AUDIO_SEED15_LEFT_CONTEXT_ITEMS,
+  AUDIO_SEPARATE_LEFT_CONTEXT_ITEMS,
   AUDIO_VOICE_LEFT_CONTEXT_ITEMS,
   isLowDetailSelector,
   resolveNodePinColors,
@@ -67,29 +73,47 @@ import {
 } from '@/components/canvas/nodes/shared/nodeConstants';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
-import { SegmentedControl, Slider, Switch } from '@/components/ui';
+import { Badge, SegmentedControl, Slider, Switch } from '@/components/ui';
 import {
+  AUDIO_DIALOGUE_ENHANCEMENT_OPTIONS,
+  AUDIO_DUBBING_LANGUAGES,
   AUDIO_FORMAT_OPTIONS,
   AUDIO_MODELS,
   AUDIO_PURPOSE_OPTIONS,
   AUDIO_VOICE_OPTIONS,
+  isSeedAudio15Model,
   resolveCanonicalNodeModel,
+  type AudioDialogueEnhancement,
   type AudioFormat,
   type AudioPurpose,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
+import { MAX_AUDIO_REFS_FOR_AUDIO_CLONE } from '@/lib/connectionValidator';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenMediaNode, PinColor } from '@/types/canvas';
+import type { LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
 
 export type { AudioFormat, AudioPurpose };
 
 const AUDIO_CARD_WIDTH = 336;
 const AUDIO_CARD_HEIGHT = 196;
+const AUDIO_SEED15_GENERATE_INDEX_BADGES: readonly NodeModality[] = ['audio'];
+const NO_INDEX_BADGES: readonly NodeModality[] = [];
+
+function resolveAudioVoiceFromParams(params?: Record<string, unknown>): string {
+  if (!params) return 'auto';
+  for (const key of ['voice_id', 'voice_type', 'speaker', 'voice'] as const) {
+    const raw = params[key];
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+  }
+  return 'auto';
+}
 
 const WAVEFORM_BAR_HEIGHTS: readonly number[] = [
   26, 48, 34, 72, 54, 88, 42, 78, 94, 58, 38, 82, 64, 96, 50, 74, 44, 86, 62, 40, 70, 52, 36, 28,
@@ -131,6 +155,118 @@ function isEligibleAudioDrag(dt: DataTransfer): boolean {
   const item = dt.items?.[0];
   if (!item || !item.type) return true;
   return item.type.toLowerCase().startsWith('audio/');
+}
+
+function resolveAudioPurposeFromParams(
+  params?: Record<string, unknown>,
+  model?: unknown,
+): AudioPurpose {
+  const is15 = isSeedAudio15Model(resolveCanonicalNodeModel('audio', model));
+  const rawPurpose = String(params?.purpose ?? '').trim().toLowerCase();
+  const rawTask = String(params?.audio_task_type ?? '').trim().toLowerCase();
+  const isSeparateToken = (v: string) =>
+    v === 'separate' || v === 'split' || v === 'stem' || v === 'stems';
+  const isDubbingToken = (v: string) =>
+    v === 'dubbing' || v === 'dub' || v === 'translate_dub';
+  const isExplicitGenerateTask = (v: string) =>
+    v === 'generate' || v === 'tts' || v === 'voice' || v === 'music' || v === 'sfx';
+
+  if (is15) {
+    if (isSeparateToken(rawTask)) {
+      return 'separate';
+    }
+    if (isDubbingToken(rawTask)) {
+      return 'dubbing';
+    }
+    if (!isExplicitGenerateTask(rawTask)) {
+      if (isSeparateToken(rawPurpose)) {
+        return 'separate';
+      }
+      if (isDubbingToken(rawPurpose)) {
+        return 'dubbing';
+      }
+      const rawDub = params?.dubbing_config;
+      if (
+        !rawPurpose &&
+        !rawTask &&
+        rawDub &&
+        typeof rawDub === 'object' &&
+        !Array.isArray(rawDub) &&
+        Object.keys(rawDub as Record<string, unknown>).length > 0
+      ) {
+        return 'dubbing';
+      }
+    }
+  }
+  if (AUDIO_PURPOSE_OPTIONS.some((p) => p.id === rawPurpose)) {
+    const resolved = rawPurpose as AudioPurpose;
+    if (resolved === 'dubbing' || resolved === 'separate') {
+      return 'voice';
+    }
+    return resolved;
+  }
+  return is15 ? 'voice' : 'music';
+}
+
+const AUDIO_STEM_TYPE_LABELS: Record<string, string> = {
+  speaker: '人声轨',
+  vocal: '人声轨',
+  voice: '人声轨',
+  bgm: '配乐轨',
+  music: '配乐轨',
+  sfx: '音效轨',
+  composite: '复合轨',
+};
+
+function validateCustomAudioVoiceId(raw: string): { valid: boolean; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: false };
+  if (/\s/.test(trimmed)) {
+    return { valid: false, error: '音色 ID 不能包含空格或空白字符' };
+  }
+  const match = /^(speaker|file):\/\/(.+)$/.exec(trimmed);
+  if (!match || !match[2].trim()) {
+    return { valid: false, error: '必须以 speaker:// 或 file:// 开头且包含非空 ID' };
+  }
+  return { valid: true };
+}
+
+function probeLocalAudioDuration(file: File, timeoutMs = 4000): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    if (typeof Audio === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
+      resolve(undefined);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    const el = new Audio();
+    el.preload = 'metadata';
+    let settled = false;
+    const finish = (val: number | undefined) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      el.onloadedmetadata = null;
+      el.ondurationchange = null;
+      el.onerror = null;
+      try {
+        el.src = '';
+      } catch {
+        // ignore cleanup error
+      }
+      URL.revokeObjectURL(objectUrl);
+      resolve(val);
+    };
+    const tryReadDuration = () => {
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        finish(Math.round(el.duration * 100) / 100);
+      }
+    };
+    const timer = window.setTimeout(() => finish(undefined), timeoutMs);
+    el.onloadedmetadata = tryReadDuration;
+    el.ondurationchange = tryReadDuration;
+    el.onerror = () => finish(undefined);
+    el.src = objectUrl;
+  });
 }
 
 function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
@@ -187,14 +323,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [selectedModel, setSelectedModel] = useState(() =>
     resolveCanonicalNodeModel('audio', data.model),
   );
-  const [purpose, setPurpose] = useState<AudioPurpose>(
-    (data.params?.purpose as AudioPurpose | undefined) ?? 'music',
+  const [purpose, setPurpose] = useState<AudioPurpose>(() =>
+    resolveAudioPurposeFromParams(data.params, data.model),
   );
-  const [voiceId, setVoiceId] = useState<string>(
-    typeof data.params?.voice_id === 'string' && data.params.voice_id.trim()
-      ? data.params.voice_id.trim()
-      : 'auto',
-  );
+  const [voiceId, setVoiceId] = useState<string>(() => resolveAudioVoiceFromParams(data.params));
   const [audioFormat, setAudioFormat] = useState<AudioFormat>(
     (data.params?.format as AudioFormat | undefined) ?? 'wav',
   );
@@ -202,11 +334,28 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [pitch, setPitch] = useState<number>(Number(data.params?.pitch ?? 0));
   const [volumeRatio, setVolumeRatio] = useState<number>(Number(data.params?.volume_ratio ?? 1.0));
   const [subtitlesOn, setSubtitlesOn] = useState<boolean>(Boolean(data.params?.subtitles ?? false));
+  const [targetLanguage, setTargetLanguage] = useState<string>(() => {
+    const rawDub = data.params?.dubbing_config as Record<string, unknown> | undefined;
+    const lang = String(rawDub?.target_language ?? data.params?.target_language ?? 'en').trim();
+    return AUDIO_DUBBING_LANGUAGES.some((l) => l.code === lang) ? lang : 'en';
+  });
+  const [dialogueEnhancement, setDialogueEnhancement] = useState<AudioDialogueEnhancement>(() => {
+    const rawDub = data.params?.dubbing_config as Record<string, unknown> | undefined;
+    const enh = String(rawDub?.dialogue_enhancement ?? data.params?.dialogue_enhancement ?? 'off')
+      .trim()
+      .toLowerCase();
+    return enh === 'low' || enh === 'medium' || enh === 'high' ? enh : 'off';
+  });
+  const [includeVideo, setIncludeVideo] = useState<boolean>(
+    data.params?.include_video !== undefined ? Boolean(data.params.include_video) : true,
+  );
 
   // Popovers & menus
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [purposeMenuOpen, setPurposeMenuOpen] = useState(false);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
+  const [customVoiceInput, setCustomVoiceInput] = useState('');
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [pinMenuOpen, setPinMenuOpen] = useState(false);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
@@ -222,6 +371,27 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const waveformRef = useRef<HTMLDivElement | null>(null);
   const probingDurationRef = useRef(false);
   const isScrubbingRef = useRef(false);
+  const preservedDubbingCfgRef = useRef<Record<string, unknown> | null>(
+    data.params?.dubbing_config &&
+      typeof data.params.dubbing_config === 'object' &&
+      !Array.isArray(data.params.dubbing_config)
+      ? { ...(data.params.dubbing_config as Record<string, unknown>) }
+      : null,
+  );
+
+  const isAudio15 = isSeedAudio15Model(selectedModel);
+  const isSeparateMode = isAudio15 && purpose === 'separate';
+  const isDubbingMode = isAudio15 && purpose === 'dubbing';
+  const activeAudioLeftItems = isSeparateMode
+    ? AUDIO_SEPARATE_LEFT_CONTEXT_ITEMS
+    : isDubbingMode
+      ? AUDIO_DUBBING_LEFT_CONTEXT_ITEMS
+      : isAudio15
+        ? AUDIO_SEED15_LEFT_CONTEXT_ITEMS
+        : purpose === 'voice'
+          ? AUDIO_VOICE_LEFT_CONTEXT_ITEMS
+          : AUDIO_MUSIC_LEFT_CONTEXT_ITEMS;
+  const allowedAudioRefModalities = activeAudioLeftItems.map((it) => it.modality);
 
   const {
     atMatch,
@@ -239,7 +409,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     localPrompt,
     setLocalPrompt,
     promptInputRef,
-    allowedModalities: purpose === 'voice' ? ['text', 'audio'] : ['text', 'image'],
+    allowedModalities: allowedAudioRefModalities,
   });
 
   const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
@@ -278,16 +448,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.model]);
 
   useEffect(() => {
-    setPurpose(
-      AUDIO_PURPOSE_OPTIONS.some((p) => p.id === data.params?.purpose)
-        ? (data.params?.purpose as AudioPurpose)
-        : 'music',
-    );
-    setVoiceId(
-      typeof data.params?.voice_id === 'string' && data.params.voice_id.trim()
-        ? data.params.voice_id.trim()
-        : 'auto',
-    );
+    setPurpose(resolveAudioPurposeFromParams(data.params, data.model));
+    setVoiceId(resolveAudioVoiceFromParams(data.params));
     setAudioFormat(
       AUDIO_FORMAT_OPTIONS.some((f) => f.id === data.params?.format)
         ? (data.params?.format as AudioFormat)
@@ -297,13 +459,46 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     setPitch(Number(data.params?.pitch ?? 0));
     setVolumeRatio(Number(data.params?.volume_ratio ?? 1.0));
     setSubtitlesOn(Boolean(data.params?.subtitles ?? false));
-  }, [data.params]);
+    const rawDub =
+      data.params?.dubbing_config &&
+      typeof data.params.dubbing_config === 'object' &&
+      !Array.isArray(data.params.dubbing_config)
+        ? (data.params.dubbing_config as Record<string, unknown>)
+        : undefined;
+    if (rawDub && Object.keys(rawDub).length > 0) {
+      preservedDubbingCfgRef.current = { ...rawDub };
+    }
+    const rawLang =
+      rawDub?.target_language ??
+      data.params?.target_language ??
+      preservedDubbingCfgRef.current?.target_language;
+    if (rawLang !== undefined && rawLang !== null) {
+      const nextLang = String(rawLang).trim();
+      if (AUDIO_DUBBING_LANGUAGES.some((l) => l.code === nextLang)) {
+        setTargetLanguage(nextLang);
+      }
+    }
+    const rawEnh =
+      rawDub?.dialogue_enhancement ??
+      data.params?.dialogue_enhancement ??
+      preservedDubbingCfgRef.current?.dialogue_enhancement;
+    if (rawEnh !== undefined && rawEnh !== null) {
+      const nextEnh = String(rawEnh).trim().toLowerCase();
+      setDialogueEnhancement(
+        nextEnh === 'low' || nextEnh === 'medium' || nextEnh === 'high' ? nextEnh : 'off',
+      );
+    }
+    if (data.params?.include_video !== undefined) {
+      setIncludeVideo(Boolean(data.params.include_video));
+    }
+  }, [data.params, data.model]);
 
   useEffect(() => {
     if (!isSingleSelected || data.locked || lockedByAgent) {
       setModelMenuOpen(false);
       setPurposeMenuOpen(false);
       setVoiceMenuOpen(false);
+      setLangMenuOpen(false);
       setSettingsMenuOpen(false);
       setAtMatch(null);
       setPinMenuOpen(false);
@@ -314,6 +509,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     modelMenuOpen ||
     purposeMenuOpen ||
     voiceMenuOpen ||
+    langMenuOpen ||
     settingsMenuOpen ||
     Boolean(atMatch && mentionCandidates.length > 0) ||
     pinMenuOpen ||
@@ -328,6 +524,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setModelMenuOpen(false);
       setPurposeMenuOpen(false);
       setVoiceMenuOpen(false);
+      setLangMenuOpen(false);
       setSettingsMenuOpen(false);
       setAtMatch(null);
       setPinMenuOpen(false);
@@ -352,6 +549,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'purpose') setPurposeMenuOpen(false);
       if (insideKey !== 'voice') setVoiceMenuOpen(false);
+      if (insideKey !== 'lang') setLangMenuOpen(false);
       if (insideKey !== 'audio-settings') setSettingsMenuOpen(false);
       if (insideKey !== 'at-ref') setAtMatch(null);
       if (insideKey !== 'pin') setPinMenuOpen(false);
@@ -394,10 +592,17 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     160,
   );
 
-  const activeModelMeta = AUDIO_MODELS.find((m) => m.id === selectedModel) ?? AUDIO_MODELS[0];
+  const activeModelMeta =
+    AUDIO_MODELS.find((m) => m.id === selectedModel) ??
+    (isAudio15 ? AUDIO_MODELS[1] : AUDIO_MODELS[0]);
+  const availablePurposeOptions = isAudio15
+    ? AUDIO_PURPOSE_OPTIONS
+    : AUDIO_PURPOSE_OPTIONS.filter((opt) => !opt.onlySeedAudio15);
   const activePurposeMeta =
-    AUDIO_PURPOSE_OPTIONS.find((p) => p.id === purpose) ?? AUDIO_PURPOSE_OPTIONS[0];
+    availablePurposeOptions.find((p) => p.id === purpose) ?? availablePurposeOptions[0];
   const ActivePurposeIcon = activePurposeMeta.Icon;
+  const activeLangMeta =
+    AUDIO_DUBBING_LANGUAGES.find((l) => l.code === targetLanguage) ?? AUDIO_DUBBING_LANGUAGES[0];
 
   const activeVoiceMeta = AUDIO_VOICE_OPTIONS.find((v) => v.id === voiceId);
   const activeVoiceLabel = activeVoiceMeta
@@ -406,17 +611,105 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       : activeVoiceMeta.label
     : voiceId;
 
+  const rawOutRec = (data.output ?? {}) as Record<string, unknown>;
+  const activeTrackType = String(
+    activeVerItem?.track_type ?? data.output?.track_type ?? rawOutRec.track_type ?? '',
+  )
+    .trim()
+    .toLowerCase();
+  const activeTrackDesc = String(
+    activeVerItem?.track_description ??
+      data.output?.track_description ??
+      rawOutRec.track_description ??
+      '',
+  ).trim();
+  const stemTypeLabel = activeTrackType ? AUDIO_STEM_TYPE_LABELS[activeTrackType] ?? activeTrackType : '';
+  const stemBadgeText = activeTrackDesc || stemTypeLabel;
+
+  // Live incoming media presence selector (remains accurate even when node is unselected)
+  const incomingMediaFlags = useCanvasStore((s) => {
+    let hasImg = false;
+    let hasVid = false;
+    let hasAud = false;
+    const edges = s.edges;
+    const nodes = s.nodes;
+    for (let i = 0; i < edges.length; i += 1) {
+      const e = edges[i];
+      if (e.target !== id) continue;
+      for (let j = 0; j < nodes.length; j += 1) {
+        const n = nodes[j];
+        if (n.id === e.source) {
+          if (n.type === 'mediaNode') {
+            if (n.data.modality === 'image') hasImg = true;
+            else if (n.data.modality === 'video') hasVid = true;
+            else if (n.data.modality === 'audio') hasAud = true;
+          }
+          break;
+        }
+      }
+      if (hasImg && hasVid && hasAud) break;
+    }
+    return (hasImg ? 4 : 0) + (hasVid ? 2 : 0) + (hasAud ? 1 : 0);
+  });
+  const hasUpstreamImageRef = (incomingMediaFlags & 4) !== 0;
+  const hasUpstreamVideoRef = (incomingMediaFlags & 2) !== 0;
+  const hasUpstreamAudioRef = (incomingMediaFlags & 1) !== 0;
+  const isSpeedLockedByVideo = isAudio15 && hasUpstreamVideoRef && includeVideo;
+  const isVoiceLockedByImage = isAudio15 && hasUpstreamImageRef && !isSeparateMode && !isDubbingMode;
+
+  useEffect(() => {
+    if (isVoiceLockedByImage && voiceMenuOpen) {
+      setVoiceMenuOpen(false);
+    }
+  }, [isVoiceLockedByImage, voiceMenuOpen]);
+
+  const upstreamAudioMaxDurationSec = useCanvasStore((s) => {
+    if (!isSeparateMode) return 0;
+    let maxDur = 0;
+    const edges = s.edges;
+    const nodes = s.nodes;
+    for (let i = 0; i < edges.length; i += 1) {
+      const e = edges[i];
+      if (e.target !== id) continue;
+      for (let j = 0; j < nodes.length; j += 1) {
+        const n = nodes[j];
+        if (n.id === e.source) {
+          if (n.type === 'mediaNode' && n.data.modality === 'audio') {
+            const d = Number(n.data.output?.duration ?? n.data.params?.duration ?? 0);
+            if (Number.isFinite(d) && d > maxDur) maxDur = d;
+          }
+          break;
+        }
+      }
+    }
+    return maxDur;
+  });
+
   const isDefaultTuning =
-    speedRatio === 1.0 && pitch === 0 && volumeRatio === 1.0 && !subtitlesOn;
-  const tuningSummary = isDefaultTuning
-    ? '自适应'
-    : [
-        speedRatio !== 1.0 ? `${speedRatio.toFixed(1)}x` : '',
-        pitch !== 0 ? `音调${pitch > 0 ? '+' : ''}${pitch}` : '',
-        subtitlesOn ? '字幕' : '',
-      ]
-        .filter(Boolean)
-        .join(' · ') || audioFormat.toUpperCase();
+    (isSpeedLockedByVideo || speedRatio === 1.0) &&
+    pitch === 0 &&
+    volumeRatio === 1.0 &&
+    !subtitlesOn &&
+    (!isDubbingMode || dialogueEnhancement === 'off');
+  const tuningSummary = isSeparateMode
+    ? audioFormat.toUpperCase()
+    : isDubbingMode
+      ? [
+          dialogueEnhancement !== 'off' ? `人声增强:${dialogueEnhancement}` : '',
+          includeVideo ? '含视频' : '',
+          subtitlesOn ? '双语字幕' : '',
+        ]
+          .filter(Boolean)
+          .join(' · ') || audioFormat.toUpperCase()
+      : isDefaultTuning
+        ? '自适应'
+        : [
+            !isSpeedLockedByVideo && speedRatio !== 1.0 ? `${speedRatio.toFixed(1)}x` : '',
+            pitch !== 0 ? `音调${pitch > 0 ? '+' : ''}${pitch}` : '',
+            subtitlesOn ? '字幕' : '',
+          ]
+            .filter(Boolean)
+            .join(' · ') || audioFormat.toUpperCase();
 
   const rawSubtitleText =
     typeof (data.output as Record<string, unknown> | undefined)?.subtitle_text === 'string'
@@ -431,9 +724,223 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   ).trim();
 
   const upstreamRefs = useUpstreamNodeRefs(id, isSingleSelected);
-  const activeAudioLeftItems =
-    purpose === 'voice' ? AUDIO_VOICE_LEFT_CONTEXT_ITEMS : AUDIO_MUSIC_LEFT_CONTEXT_ITEMS;
-  const allowedAudioRefModalities = activeAudioLeftItems.map((it) => it.modality);
+
+  const buildCleanAudioParams = (opts: {
+    base?: Record<string, unknown>;
+    nextModel?: string;
+    nextPurpose?: AudioPurpose;
+    nextVoice?: string;
+    nextFormat?: AudioFormat;
+    nextSpeed?: number;
+    nextPitch?: number;
+    nextVolume?: number;
+    nextSubtitles?: boolean;
+    nextLang?: string;
+    nextEnh?: AudioDialogueEnhancement;
+    nextIncludeVideo?: boolean;
+    isRun?: boolean;
+    liveHasVideoRef?: boolean;
+    liveHasImageRef?: boolean;
+  }): Record<string, unknown> => {
+    const targetModel = opts.nextModel ?? selectedModel;
+    const isNext15 = isSeedAudio15Model(targetModel);
+    const rawNextPurpose = opts.nextPurpose ?? purpose;
+    const effPurpose: AudioPurpose =
+      !isNext15 && (rawNextPurpose === 'dubbing' || rawNextPurpose === 'separate')
+        ? 'voice'
+        : rawNextPurpose;
+    const effTaskType: 'dubbing' | 'separate' | 'generate' =
+      isNext15 && effPurpose === 'dubbing'
+        ? 'dubbing'
+        : isNext15 && effPurpose === 'separate'
+          ? 'separate'
+          : 'generate';
+    const effVoice = opts.nextVoice ?? voiceId;
+    const effFormat = opts.nextFormat ?? audioFormat;
+    const effIncludeVideo = opts.nextIncludeVideo ?? includeVideo;
+    const lockSpeed =
+      opts.isRun &&
+      isNext15 &&
+      effTaskType === 'generate' &&
+      Boolean(opts.liveHasVideoRef) &&
+      effIncludeVideo;
+    const effSpeed = lockSpeed ? 1.0 : (opts.nextSpeed ?? speedRatio);
+    const effPitch = opts.nextPitch ?? pitch;
+    const effVolume = opts.nextVolume ?? volumeRatio;
+    const effSubtitles =
+      effTaskType === 'separate' ? false : (opts.nextSubtitles ?? subtitlesOn);
+    const effLang = opts.nextLang ?? targetLanguage;
+    const effEnh = opts.nextEnh ?? dialogueEnhancement;
+
+    const baseDubbingCfg =
+      opts.base?.dubbing_config &&
+      typeof opts.base.dubbing_config === 'object' &&
+      !Array.isArray(opts.base.dubbing_config)
+        ? (opts.base.dubbing_config as Record<string, unknown>)
+        : null;
+    if (baseDubbingCfg && Object.keys(baseDubbingCfg).length > 0) {
+      preservedDubbingCfgRef.current = { ...baseDubbingCfg };
+    }
+    const prevDubbingCfg = baseDubbingCfg ?? preservedDubbingCfgRef.current;
+
+    const nextParams: Record<string, unknown> = { ...(opts.base ?? {}) };
+    delete nextParams.target_language;
+    delete nextParams.dialogue_enhancement;
+    delete nextParams.dubbing_config;
+    delete nextParams.include_video;
+    delete nextParams.audio_task_type;
+    if (opts.isRun) {
+      delete nextParams.voice_id;
+      delete nextParams.voice_type;
+      delete nextParams.speaker;
+      delete nextParams.voice;
+    }
+
+    nextParams.purpose = effPurpose;
+    nextParams.audio_task_type = effTaskType;
+    nextParams.format = effFormat;
+    nextParams.speed_ratio = effSpeed;
+    nextParams.pitch = effPitch;
+    nextParams.volume_ratio = effVolume;
+    nextParams.subtitles = effSubtitles;
+
+    const suppressVoiceForTi2a = Boolean(
+      opts.isRun && isNext15 && effTaskType === 'generate' && opts.liveHasImageRef,
+    );
+    if (opts.isRun) {
+      nextParams.is_uploaded = false;
+      if (
+        !suppressVoiceForTi2a &&
+        (effPurpose === 'voice' || (isNext15 && effTaskType === 'generate')) &&
+        effVoice &&
+        effVoice !== 'auto'
+      ) {
+        nextParams.voice_id = effVoice;
+      }
+    } else {
+      if (
+        !effVoice ||
+        effVoice === 'auto' ||
+        isVoiceLockedByImage ||
+        opts.liveHasImageRef ||
+        opts.nextVoice !== undefined
+      ) {
+        delete nextParams.voice_type;
+        delete nextParams.speaker;
+        delete nextParams.voice;
+      }
+      nextParams.voice_id = effVoice;
+    }
+
+    const effectiveHasVideoRef =
+      opts.liveHasVideoRef !== undefined ? opts.liveHasVideoRef : hasUpstreamVideoRef;
+    if (
+      isNext15 &&
+      (effTaskType === 'dubbing' || (effTaskType !== 'separate' && effectiveHasVideoRef))
+    ) {
+      nextParams.include_video = effIncludeVideo;
+    }
+
+    if (effTaskType === 'dubbing') {
+      nextParams.target_language = effLang;
+      nextParams.dialogue_enhancement = effEnh;
+      const mergedDubCfg = {
+        ...(prevDubbingCfg ?? {}),
+        target_language: effLang,
+        dialogue_enhancement: effEnh,
+      };
+      preservedDubbingCfgRef.current = mergedDubCfg;
+      nextParams.dubbing_config = mergedDubCfg;
+    }
+
+    return nextParams;
+  };
+
+  const cleanupIncompatibleIncomingEdges = (
+    nextIs15: boolean,
+    nextPurpose: AudioPurpose,
+    reasonKind: 'model' | 'purpose',
+    targetLabel: string,
+  ) => {
+    const state = useCanvasStore.getState();
+    const nodeById = new Map(state.nodes.map((n) => [n.id, n]));
+    const incoming = state.edges.filter((e) => e.target === id);
+    if (incoming.length === 0) return;
+
+    const toRemoveIds: string[] = [];
+    const removedKinds = new Set<string>();
+    let keptAudCount = 0;
+    let keptVidCount = 0;
+
+    for (const edge of incoming) {
+      const src = nodeById.get(edge.source);
+      if (!src || src.type !== 'mediaNode') continue;
+      const srcMod = src.data.modality;
+
+      if (nextIs15 && nextPurpose === 'dubbing') {
+        if (srcMod === 'video') {
+          if (keptVidCount >= 1) {
+            toRemoveIds.push(edge.id);
+            removedKinds.add('多余视频');
+          } else {
+            keptVidCount += 1;
+          }
+        } else if (srcMod === 'audio' || srcMod === 'image') {
+          toRemoveIds.push(edge.id);
+          removedKinds.add(srcMod === 'audio' ? '音频' : '图片');
+        }
+        continue;
+      }
+
+      if (nextIs15 && nextPurpose === 'separate') {
+        if (srcMod === 'audio') {
+          if (keptAudCount >= 1) {
+            toRemoveIds.push(edge.id);
+            removedKinds.add('多余音频');
+          } else {
+            keptAudCount += 1;
+          }
+        } else if (srcMod === 'video' || srcMod === 'image') {
+          toRemoveIds.push(edge.id);
+          removedKinds.add(srcMod === 'video' ? '视频' : '图片');
+        }
+        continue;
+      }
+
+      if (!nextIs15) {
+        if (srcMod === 'video') {
+          toRemoveIds.push(edge.id);
+          removedKinds.add('视频');
+        } else if (nextPurpose === 'voice') {
+          if (srcMod === 'image') {
+            toRemoveIds.push(edge.id);
+            removedKinds.add('图片');
+          } else if (srcMod === 'audio') {
+            if (keptAudCount >= MAX_AUDIO_REFS_FOR_AUDIO_CLONE) {
+              toRemoveIds.push(edge.id);
+              removedKinds.add('多余音频');
+            } else {
+              keptAudCount += 1;
+            }
+          }
+        } else if (srcMod === 'audio') {
+          toRemoveIds.push(edge.id);
+          removedKinds.add('音频');
+        }
+      }
+    }
+
+    if (toRemoveIds.length === 0) return;
+    for (const edgeId of toRemoveIds) {
+      state.removeEdge(edgeId);
+    }
+    const kindDesc = Array.from(removedKinds).join('/');
+    const toastMsg =
+      reasonKind === 'model'
+        ? `已切换至 ${targetLabel}，并自动断开不兼容的${kindDesc}参考连线`
+        : `已切换至「${targetLabel}」模式，并自动断开不兼容的${kindDesc}参考连线`;
+    showToast(toastMsg, 'info');
+  };
 
   const syncAudioParams = (
     patch: Partial<{
@@ -444,20 +951,25 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       pitch: number;
       volume_ratio: number;
       subtitles: boolean;
+      target_language: string;
+      dialogue_enhancement: AudioDialogueEnhancement;
+      include_video: boolean;
     }>,
   ) => {
-    const nextVoice = patch.voice_id ?? voiceId;
     updateNodeData(id, {
-      params: {
-        ...(data.params ?? {}),
-        purpose: patch.purpose ?? purpose,
-        voice_id: nextVoice,
-        format: patch.format ?? audioFormat,
-        speed_ratio: patch.speed_ratio ?? speedRatio,
-        pitch: patch.pitch ?? pitch,
-        volume_ratio: patch.volume_ratio ?? volumeRatio,
-        subtitles: patch.subtitles ?? subtitlesOn,
-      },
+      params: buildCleanAudioParams({
+        base: data.params ?? {},
+        nextPurpose: patch.purpose,
+        nextVoice: patch.voice_id,
+        nextFormat: patch.format,
+        nextSpeed: patch.speed_ratio,
+        nextPitch: patch.pitch,
+        nextVolume: patch.volume_ratio,
+        nextSubtitles: patch.subtitles,
+        nextLang: patch.target_language,
+        nextEnh: patch.dialogue_enhancement,
+        nextIncludeVideo: patch.include_video,
+      }),
     });
   };
 
@@ -567,7 +1079,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
     try {
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传音频中...' });
-      const uploaded = await uploadAssetFile(file);
+      const [uploaded, probedDuration] = await Promise.all([
+        uploadAssetFile(file),
+        probeLocalAudioDuration(file),
+      ]);
       const nextVer = versions.length + 1;
       const newVerItem = {
         version: nextVer,
@@ -575,7 +1090,20 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         created_at: new Date().toISOString(),
         url: uploaded.url,
         mime_type: file.type || 'audio/mpeg',
+        ...(probedDuration !== undefined ? { duration: probedDuration } : {}),
       };
+      const nextOutput: Record<string, unknown> = {
+        ...(data.output ?? {}),
+        url: uploaded.url,
+        mime_type: file.type || 'audio/mpeg',
+        active_version: nextVer,
+        versions: [...versions, newVerItem],
+      };
+      if (probedDuration !== undefined) {
+        nextOutput.duration = probedDuration;
+      } else {
+        delete nextOutput.duration;
+      }
       updateNodeData(id, {
         title:
           data.title && data.title !== 'Audio' && data.title !== '音频'
@@ -585,14 +1113,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           ...(data.params ?? {}),
           is_uploaded: true,
         },
-        output: {
-          ...data.output,
-          url: uploaded.url,
-          mime_type: file.type || 'audio/mpeg',
-          active_version: nextVer,
-          versions: [...versions, newVerItem],
-        },
+        output: nextOutput as LumenMediaNode['data']['output'],
       });
+      if (probedDuration !== undefined) {
+        setDuration(probedDuration);
+      }
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
       setNodeRuntime(id, {
@@ -644,22 +1169,42 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handleRunGenerate = async () => {
-    if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
+    if (!canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
     if (dictating) stopDictation({ discardPending: true });
-    const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
-    if (!promptToRun || isBusy) return;
-    const cleanParams: Record<string, unknown> = {
-      purpose,
-      format: audioFormat,
-      speed_ratio: speedRatio,
-      pitch,
-      volume_ratio: volumeRatio,
-      subtitles: subtitlesOn,
-      is_uploaded: false,
-    };
-    if (purpose === 'voice' && voiceId && voiceId !== 'auto') {
-      cleanParams.voice_id = voiceId;
+
+    const { edges, nodes } = useCanvasStore.getState();
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    let liveHasVideoRef = false;
+    let liveHasAudioRef = false;
+    let liveHasImageRef = false;
+    for (const edge of edges) {
+      if (edge.target !== id) continue;
+      const src = nodeById.get(edge.source);
+      if (src && src.type === 'mediaNode') {
+        if (src.data.modality === 'video') liveHasVideoRef = true;
+        else if (src.data.modality === 'audio') liveHasAudioRef = true;
+        else if (src.data.modality === 'image') liveHasImageRef = true;
+      }
     }
+
+    if (isDubbingMode && !liveHasVideoRef) {
+      showToast('视频翻配模式需先连接 1 个视频节点', 'warning');
+      return;
+    }
+    if (isSeparateMode && !liveHasAudioRef) {
+      showToast('音频分轨模式需先连接 1 个音频节点', 'warning');
+      return;
+    }
+
+    const promptToRun = isDubbingMode ? '' : localPrompt.trim() || (data.prompt ?? '').trim();
+    if (!isDubbingMode && !isSeparateMode && !promptToRun) return;
+
+    const cleanParams = buildCleanAudioParams({
+      base: data.params ?? {},
+      isRun: true,
+      liveHasVideoRef,
+      liveHasImageRef,
+    });
     setNodeRuntime(id, {
       status: 'generating',
       progress: 15,
@@ -896,6 +1441,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           if (refPick.active) return;
           setCtxMenuPos({ x: e.clientX, y: e.clientY });
         }}
+        extraBadge={
+          hasAudio && stemBadgeText ? (
+            <span title={activeTrackDesc || stemTypeLabel} className="inline-flex max-w-[136px]">
+              <Badge tone="accent" className="truncate">
+                {stemBadgeText}
+              </Badge>
+            </span>
+          ) : null
+        }
         renderVersionContent={(v) => (
           <span className="truncate">
             v{v.version} · {(v.prompt || '音频').slice(0, 10)}
@@ -929,9 +1483,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             isUploadedAudio || Boolean(data.locked) || lockedByAgent || status === 'generating'
           }
           leftTitle={
-            purpose === 'voice'
-              ? '点击接入台词/音色克隆 · 拖拽手动连线'
-              : '点击接入文本/看图配乐 · 拖拽手动连线'
+            isSeparateMode
+              ? '添加待分轨音频 · 拖拽手动连线'
+              : isDubbingMode
+                ? '添加待翻配视频 · 拖拽手动连线'
+                : isAudio15
+                  ? '添加参考音视频/图片 · 拖拽手动连线'
+                  : purpose === 'voice'
+                    ? '点击接入台词/音色克隆 · 拖拽手动连线'
+                    : '点击接入文本/看图配乐 · 拖拽手动连线'
           }
           rightTitle="点击衍生下游 · 拖拽手动连线"
         />
@@ -1317,10 +1877,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             <NodeUpstreamRefStrip
               upstreamRefs={upstreamRefs}
               emptyTextFallback="已连接的画布上下文"
+              indexBadgeModalities={
+                isAudio15 && !isSeparateMode && !isDubbingMode
+                  ? AUDIO_SEED15_GENERATE_INDEX_BADGES
+                  : NO_INDEX_BADGES
+              }
               onAddRefClick={() => {
                 setModelMenuOpen(false);
                 setPurposeMenuOpen(false);
                 setVoiceMenuOpen(false);
+                setLangMenuOpen(false);
                 setSettingsMenuOpen(false);
                 startRefPickSession({
                   targetNodeId: id,
@@ -1332,9 +1898,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 });
               }}
               addButtonTitle={
-                purpose === 'voice'
-                  ? '在画布中选择台词文本或参考音频（零样本音色克隆）'
-                  : '在画布中选择歌词/氛围文本或参考图片（看图配乐）'
+                isSeparateMode
+                  ? '添加待分轨音频（在画布中选择 1 段音频）'
+                  : isDubbingMode
+                    ? '添加待翻配视频（在画布中选择 1 段视频）'
+                    : isAudio15
+                      ? '添加参考音视频/图片或台词文本'
+                      : purpose === 'voice'
+                        ? '在画布中选择台词文本或参考音频（零样本音色克隆）'
+                        : '在画布中选择歌词/氛围文本或参考图片（看图配乐）'
               }
               countLabel={upstreamRefs.length > 0 ? `参考 ${upstreamRefs.length} 项` : null}
             />
@@ -1368,8 +1940,27 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   }
                 }}
                 rows={promptExpanded ? 10 : 3}
-                placeholder="输入配音台词或音乐氛围描述，输入 @ 引用角色音色或节点"
+                readOnly={isDubbingMode}
+                placeholder={
+                  isDubbingMode
+                    ? '视频翻配无需填写提示词：连入左侧源视频后，在下方选择目标语种即可自动翻译并克隆原声配音'
+                    : isSeparateMode
+                      ? '用听觉特征描述分轨策略（如：分离清亮女声人声、分离钢琴弦乐配乐、排除背景杂音；留空默认拆分为人声/BGM/音效）'
+                      : isAudio15
+                        ? hasUpstreamAudioRef
+                          ? '用双引号包裹台词并用 @音频1 绑定音色，如：旁白使用 @音频1 的音色：“欢迎来到深空站。”（支持 [0s:4s] 时间轴）'
+                          : hasUpstreamVideoRef
+                            ? '用双引号包裹需朗读的台词并描述画面配音/音效，如：女主低声道：“别回头。”搭配轻缓脚步声与风声'
+                            : '用双引号包裹台词并描述音色与氛围，如：温暖磁性男声旁白：“故事从雨夜开始。”伴随细雨声（支持 [0s:4s] 时间轴）'
+                        : purpose === 'voice'
+                          ? '输入配音台词，输入 @ 引用角色音色或参考音频'
+                          : purpose === 'sfx'
+                            ? '描述动作材质与听感音效（如：老式木门缓慢推开的吱呀声，伴随轻微风声）'
+                            : '描述乐器编配、情绪节奏与音乐风格（如：温暖治愈的吉他与钢琴轻音乐）'
+                }
                 className={`w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
+                  isDubbingMode ? 'cursor-default opacity-75' : ''
+                } ${
                   promptExpanded
                     ? 'min-h-[160px] max-h-[min(300px,calc(var(--lumen-stage-h,100vh)-260px))] overflow-y-auto'
                     : ''
@@ -1389,7 +1980,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 )}
               </button>
 
-              {atMatch && mentionCandidates.length > 0 && (
+              {!isDubbingMode && atMatch && mentionCandidates.length > 0 && (
                 <div
                   data-lumen-popover="at-ref"
                   style={{ zIndex: LAYERS.INLINE_POPOVER }}
@@ -1405,6 +1996,18 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </div>
               )}
             </div>
+
+            {isAudio15 && (purpose === 'music' || purpose === 'sfx') && (
+              <div className="mb-2 rounded-[7px] border border-warn/25 bg-warn/8 px-2.5 py-1 text-[11px] leading-snug text-fg-muted">
+                Seed Audio 1.5 需包含人声/台词内容；纯器乐配乐或纯音效建议切回 Seed Audio 1.0。
+              </div>
+            )}
+
+            {isSeparateMode && upstreamAudioMaxDurationSec > 60 && (
+              <div className="mb-2 rounded-[7px] border border-warn/30 bg-warn/10 px-2.5 py-1 text-[11px] leading-snug text-warn">
+                上游音频约 {Math.round(upstreamAudioMaxDurationSec)}s：超过 60s 建议先用音频裁剪切为 45–60s 分段以提升分轨精度
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -1417,6 +2020,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     setModelMenuOpen((v) => !v);
                     setPurposeMenuOpen(false);
                     setVoiceMenuOpen(false);
+                    setLangMenuOpen(false);
                     setSettingsMenuOpen(false);
                   }}
                   className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
@@ -1442,9 +2046,41 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           key={m.id}
                           type="button"
                           onClick={() => {
+                            const nextIs15 = isSeedAudio15Model(m.id);
+                            const nextPurpose: AudioPurpose =
+                              !nextIs15 && (purpose === 'separate' || purpose === 'dubbing')
+                                ? 'voice'
+                                : nextIs15 && !data.params?.purpose && (purpose === 'music' || purpose === 'sfx')
+                                  ? 'voice'
+                                  : purpose;
+                            const nextVoice =
+                              !nextIs15 &&
+                              (voiceId.startsWith('speaker://') || voiceId.startsWith('file://'))
+                                ? 'auto'
+                                : undefined;
                             setSelectedModel(m.id);
                             setModelMenuOpen(false);
-                            updateNodeData(id, { model: m.id });
+                            if (nextPurpose !== purpose) {
+                              setPurpose(nextPurpose);
+                            }
+                            if (nextVoice) {
+                              setVoiceId(nextVoice);
+                              setCustomVoiceInput('');
+                            }
+                            if (!nextIs15) {
+                              setLangMenuOpen(false);
+                              cleanupIncompatibleIncomingEdges(false, nextPurpose, 'model', m.label);
+                            }
+                            const nextParams = buildCleanAudioParams({
+                              base: data.params ?? {},
+                              nextModel: m.id,
+                              nextPurpose,
+                              ...(nextVoice ? { nextVoice } : {}),
+                            });
+                            updateNodeData(id, {
+                              model: m.id,
+                              params: nextParams,
+                            });
                           }}
                           className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
                             isSel ? 'bg-control' : 'hover:bg-hover'
@@ -1479,7 +2115,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 )}
               </div>
 
-              {/* Purpose Selector (音乐 / 语音 / 音效) */}
+              {/* Purpose Selector (音乐 / 语音 / 音效 + 1.5 分轨 / 视频翻配) */}
               <div data-lumen-popover="purpose" className="relative">
                 <button
                   type="button"
@@ -1487,9 +2123,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     setPurposeMenuOpen((v) => !v);
                     setModelMenuOpen(false);
                     setVoiceMenuOpen(false);
+                    setLangMenuOpen(false);
                     setSettingsMenuOpen(false);
                   }}
-                  title="切换音频类型（音乐 / 语音 / 音效）"
+                  title="切换音频任务类型"
                   className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
                     purposeMenuOpen
                       ? 'border-accent/40 bg-accent-soft text-accent'
@@ -1503,9 +2140,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 {purposeMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[216px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[240px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
                   >
-                    {AUDIO_PURPOSE_OPTIONS.map((opt) => {
+                    {availablePurposeOptions.map((opt) => {
                       const isSel = opt.id === purpose;
                       const PIcon = opt.Icon;
                       return (
@@ -1513,8 +2150,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           key={opt.id}
                           type="button"
                           onClick={() => {
+                            if (opt.id === 'dubbing') {
+                              if (dictating) stopDictation({ discardPending: true });
+                              setAtMatch(null);
+                            } else {
+                              setLangMenuOpen(false);
+                            }
                             setPurpose(opt.id);
                             setPurposeMenuOpen(false);
+                            cleanupIncompatibleIncomingEdges(isAudio15, opt.id, 'purpose', opt.label);
                             syncAudioParams({ purpose: opt.id });
                           }}
                           className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
@@ -1538,32 +2182,106 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 )}
               </div>
 
-              {/* Voice Preset Selector (shown when purpose === 'voice') */}
-              {purpose === 'voice' && (
-                <div data-lumen-popover="voice" className="relative">
+              {/* Dubbing Target Language Selector (Seed Audio 1.5 视频翻配) */}
+              {isDubbingMode && (
+                <div data-lumen-popover="lang" className="relative">
                   <button
                     type="button"
                     onClick={() => {
-                      setVoiceMenuOpen((v) => !v);
+                      setLangMenuOpen((v) => !v);
                       setModelMenuOpen(false);
                       setPurposeMenuOpen(false);
+                      setVoiceMenuOpen(false);
                       setSettingsMenuOpen(false);
                     }}
-                    title="选择配音音色"
+                    title="选择视频翻配目标语种（支持 30 种语言）"
                     className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
-                      voiceMenuOpen
+                      langMenuOpen
                         ? 'border-accent/40 bg-accent-soft text-accent'
                         : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
                     }`}
                   >
-                    <Mic className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                    <span className="max-w-[84px] truncate">{activeVoiceLabel}</span>
+                    <Languages className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span className="max-w-[96px] truncate">{activeLangMeta.label}</span>
                   </button>
 
-                  {voiceMenuOpen && (
+                  {langMenuOpen && (
                     <div
                       style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[224px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                      className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[240px] w-[224px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                    >
+                      {AUDIO_DUBBING_LANGUAGES.map((lang) => {
+                        const isSel = lang.code === targetLanguage;
+                        return (
+                          <button
+                            key={lang.code}
+                            type="button"
+                            onClick={() => {
+                              setTargetLanguage(lang.code);
+                              setLangMenuOpen(false);
+                              syncAudioParams({ target_language: lang.code });
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] transition-colors cursor-pointer ${
+                              isSel ? 'bg-control font-medium text-fg' : 'text-fg-muted hover:bg-hover hover:text-fg'
+                            }`}
+                          >
+                            <span className="truncate">{lang.label}</span>
+                            {isSel && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Voice Preset Selector */}
+              {(purpose === 'voice' || (isAudio15 && !isSeparateMode && !isDubbingMode)) && (
+                <div data-lumen-popover="voice" className="relative">
+                  <button
+                    type="button"
+                    disabled={isVoiceLockedByImage}
+                    onClick={() => {
+                      if (isVoiceLockedByImage) return;
+                      setVoiceMenuOpen((v) => {
+                        const nextOpen = !v;
+                        if (nextOpen) {
+                          setCustomVoiceInput(
+                            AUDIO_VOICE_OPTIONS.some((o) => o.id === voiceId) ? '' : voiceId,
+                          );
+                        }
+                        return nextOpen;
+                      });
+                      setModelMenuOpen(false);
+                      setPurposeMenuOpen(false);
+                      setLangMenuOpen(false);
+                      setSettingsMenuOpen(false);
+                    }}
+                    title={
+                      isVoiceLockedByImage
+                        ? '已接入参考人物图（TI2A 模式），音色由画面自动匹配；如需手动选音色请先断开参考图'
+                        : `选择配音音色（当前：${voiceId}）`
+                    }
+                    className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium transition-colors ${
+                      isVoiceLockedByImage
+                        ? 'border-line bg-control/60 text-fg-faint opacity-60 cursor-not-allowed'
+                        : voiceMenuOpen
+                          ? 'border-accent/40 bg-accent-soft text-accent cursor-pointer'
+                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
+                    }`}
+                  >
+                    <Mic className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span className="max-w-[92px] truncate">
+                      {isVoiceLockedByImage ? '参考图匹配' : activeVoiceLabel}
+                    </span>
+                  </button>
+
+                  {voiceMenuOpen && !isVoiceLockedByImage && (
+                    <div
+                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[264px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
                     >
                       {AUDIO_VOICE_OPTIONS.map((vOpt) => {
                         const isSel = vOpt.id === voiceId;
@@ -1573,6 +2291,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                             type="button"
                             onClick={() => {
                               setVoiceId(vOpt.id);
+                              setCustomVoiceInput('');
                               setVoiceMenuOpen(false);
                               syncAudioParams({ voice_id: vOpt.id });
                             }}
@@ -1593,6 +2312,65 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           </button>
                         );
                       })}
+
+                      {isAudio15 &&
+                        (() => {
+                          const customVoiceCheck = validateCustomAudioVoiceId(customVoiceInput);
+                          const showCustomVoiceError =
+                            customVoiceInput.trim().length > 0 && !customVoiceCheck.valid;
+                          return (
+                            <div className="mt-1.5 border-t border-line px-1.5 pt-2 pb-1">
+                              <div className="mb-1 text-[10px] font-medium text-fg-faint">
+                                自定义音色 ID（支持 speaker:// 或 file://）
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  value={customVoiceInput}
+                                  onChange={(e) => setCustomVoiceInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape') return;
+                                    e.stopPropagation();
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const trimmed = customVoiceInput.trim();
+                                      if (!validateCustomAudioVoiceId(trimmed).valid) return;
+                                      setVoiceId(trimmed);
+                                      setVoiceMenuOpen(false);
+                                      syncAudioParams({ voice_id: trimmed });
+                                    }
+                                  }}
+                                  placeholder="speaker://... 或 file://<FILE_ID>"
+                                  aria-invalid={showCustomVoiceError}
+                                  className={`h-7 min-w-0 flex-1 rounded-[6px] border bg-control px-2 font-mono text-[11px] text-fg placeholder:text-fg-faint outline-none ${
+                                    showCustomVoiceError
+                                      ? 'border-danger focus:border-danger'
+                                      : 'border-line focus:border-accent'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={!customVoiceCheck.valid}
+                                  onClick={() => {
+                                    const trimmed = customVoiceInput.trim();
+                                    if (!validateCustomAudioVoiceId(trimmed).valid) return;
+                                    setVoiceId(trimmed);
+                                    setVoiceMenuOpen(false);
+                                    syncAudioParams({ voice_id: trimmed });
+                                  }}
+                                  className="h-7 shrink-0 rounded-[6px] border border-line bg-panel px-2 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                                >
+                                  应用
+                                </button>
+                              </div>
+                              {showCustomVoiceError && customVoiceCheck.error && (
+                                <p className="mt-1 text-[10px] leading-snug text-danger">
+                                  {customVoiceCheck.error}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })()}
                     </div>
                   )}
                 </div>
@@ -1607,6 +2385,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     setModelMenuOpen(false);
                     setPurposeMenuOpen(false);
                     setVoiceMenuOpen(false);
+                    setLangMenuOpen(false);
                   }}
                   title="配置音频格式、语速、声调、音量与自动字幕"
                   className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium tabular-nums transition-colors cursor-pointer ${
@@ -1635,11 +2414,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               setPitch(0);
                               setVolumeRatio(1.0);
                               setSubtitlesOn(false);
+                              setDialogueEnhancement('off');
                               syncAudioParams({
                                 speed_ratio: 1.0,
                                 pitch: 0,
                                 volume_ratio: 1.0,
                                 subtitles: false,
+                                dialogue_enhancement: 'off',
                               });
                             }}
                             className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
@@ -1663,129 +2444,218 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       />
                     </div>
 
-                    <div className="space-y-2.5">
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[12px]">
-                          <span className="text-fg-muted">语速</span>
-                          <span className="font-medium tabular-nums text-fg">
-                            {speedRatio.toFixed(1)}x
-                          </span>
+                    {!isSeparateMode && !isDubbingMode && (
+                      <div className="space-y-2.5">
+                        <div className={`space-y-1 ${isSpeedLockedByVideo ? 'opacity-60' : ''}`}>
+                          <div className="flex items-center justify-between text-[12px]">
+                            <span className="text-fg-muted">语速</span>
+                            <span className="font-medium tabular-nums text-fg">
+                              {isSpeedLockedByVideo ? '1.0x (原速)' : `${speedRatio.toFixed(1)}x`}
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.5}
+                            max={2.0}
+                            step={0.1}
+                            value={isSpeedLockedByVideo ? 1.0 : speedRatio}
+                            disabled={isSpeedLockedByVideo}
+                            ariaLabel="语速"
+                            onChange={(val) => {
+                              setSpeedRatio(val);
+                              syncAudioParams({ speed_ratio: val });
+                            }}
+                          />
+                          {isSpeedLockedByVideo && (
+                            <p className="text-[11px] leading-snug text-fg-faint">
+                              同步输出视频时语速自动锁定原速
+                            </p>
+                          )}
                         </div>
-                        <Slider
-                          min={0.5}
-                          max={2.0}
-                          step={0.1}
-                          value={speedRatio}
-                          ariaLabel="语速"
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[12px]">
+                            <span className="text-fg-muted">声调</span>
+                            <span className="font-medium tabular-nums text-fg">
+                              {pitch > 0 ? `+${pitch}` : pitch}
+                            </span>
+                          </div>
+                          <Slider
+                            min={-12}
+                            max={12}
+                            step={1}
+                            value={pitch}
+                            ariaLabel="声调"
+                            onChange={(val) => {
+                              setPitch(val);
+                              syncAudioParams({ pitch: val });
+                            }}
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[12px]">
+                            <span className="text-fg-muted">音量</span>
+                            <span className="font-medium tabular-nums text-fg">
+                              {volumeRatio.toFixed(1)}x
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.5}
+                            max={2.0}
+                            step={0.1}
+                            value={volumeRatio}
+                            ariaLabel="音量"
+                            onChange={(val) => {
+                              setVolumeRatio(val);
+                              syncAudioParams({ volume_ratio: val });
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {isDubbingMode && (
+                      <div>
+                        <div className="mb-1.5 text-[11px] font-medium text-fg-faint">
+                          人声增强（压低背景音，免费）
+                        </div>
+                        <SegmentedControl<AudioDialogueEnhancement>
+                          size="sm"
+                          fullWidth
+                          value={dialogueEnhancement}
                           onChange={(val) => {
-                            setSpeedRatio(val);
-                            syncAudioParams({ speed_ratio: val });
+                            setDialogueEnhancement(val);
+                            syncAudioParams({ dialogue_enhancement: val });
+                          }}
+                          options={AUDIO_DIALOGUE_ENHANCEMENT_OPTIONS.map((o) => ({
+                            value: o.value,
+                            label: o.label,
+                          }))}
+                        />
+                      </div>
+                    )}
+
+                    {isAudio15 && (isDubbingMode || hasUpstreamVideoRef) && !isSeparateMode && (
+                      <div className="flex items-center justify-between gap-3 border-t border-line pt-2.5">
+                        <span className="text-[12px] text-fg-muted">
+                          {isDubbingMode ? '同步输出「翻配视频」节点' : '同步输出「配音视频」节点'}
+                        </span>
+                        <Switch
+                          size="sm"
+                          checked={includeVideo}
+                          ariaLabel="同步输出视频节点"
+                          onChange={(val) => {
+                            setIncludeVideo(val);
+                            syncAudioParams({ include_video: val });
                           }}
                         />
                       </div>
+                    )}
 
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[12px]">
-                          <span className="text-fg-muted">声调</span>
-                          <span className="font-medium tabular-nums text-fg">
-                            {pitch > 0 ? `+${pitch}` : pitch}
-                          </span>
-                        </div>
-                        <Slider
-                          min={-12}
-                          max={12}
-                          step={1}
-                          value={pitch}
-                          ariaLabel="声调"
+                    {!isSeparateMode && (
+                      <div className="flex items-center justify-between gap-3 border-t border-line pt-2.5">
+                        <span className="text-[12px] text-fg-muted">
+                          {isDubbingMode ? '自动生成「双语字幕」节点' : '自动生成「音频字幕」节点'}
+                        </span>
+                        <Switch
+                          size="sm"
+                          checked={subtitlesOn}
+                          ariaLabel="自动生成音频字幕节点"
                           onChange={(val) => {
-                            setPitch(val);
-                            syncAudioParams({ pitch: val });
+                            setSubtitlesOn(val);
+                            syncAudioParams({ subtitles: val });
                           }}
                         />
                       </div>
-
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[12px]">
-                          <span className="text-fg-muted">音量</span>
-                          <span className="font-medium tabular-nums text-fg">
-                            {volumeRatio.toFixed(1)}x
-                          </span>
-                        </div>
-                        <Slider
-                          min={0.5}
-                          max={2.0}
-                          step={0.1}
-                          value={volumeRatio}
-                          ariaLabel="音量"
-                          onChange={(val) => {
-                            setVolumeRatio(val);
-                            syncAudioParams({ volume_ratio: val });
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3 border-t border-line pt-2.5">
-                      <span className="text-[12px] text-fg-muted">
-                        自动生成「音频字幕」节点
-                      </span>
-                      <Switch
-                        size="sm"
-                        checked={subtitlesOn}
-                        ariaLabel="自动生成音频字幕节点"
-                        onChange={(val) => {
-                          setSubtitlesOn(val);
-                          syncAudioParams({ subtitles: val });
-                        }}
-                      />
-                    </div>
+                    )}
                   </div>
                 )}
               </div>
             </div>
 
-            <NodeComposerVoiceSendControls
-              dictating={dictating}
-              onToggleDictation={toggleDictation}
-              isBusy={isBusy}
-              hasPrompt={Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
-              sendTitle="生成音频 (Enter)"
-              onSend={() => void handleRunGenerate()}
-              polishing={polishing}
-              onPolish={() => {
-                const raw = localPrompt.trim() || (data.prompt ?? '').trim();
-                if (!raw || isBusy || polishing || !canMutateNode) return;
-                setPolishing(true);
-                void polishNodePromptApi(id, raw, 'audio', {
-                  purpose,
-                  format: audioFormat,
-                })
-                  .then((res) => {
-                    if (res.polished_prompt?.trim()) {
-                      const polished = res.polished_prompt.trim();
-                      setPrePolishPrompt(raw);
-                      setLocalPrompt(polished);
-                      void updateNodeData(id, { prompt: polished });
-                      showToast('已扩写润色音频提示词，可点击「撤回」恢复原文', 'success');
-                      requestAnimationFrame(() => promptInputRef.current?.focus());
-                    }
-                  })
-                  .catch((err) => {
-                    showToast(err instanceof Error ? err.message : '提示词润色失败', 'warning');
-                  })
-                  .finally(() => {
-                    setPolishing(false);
-                  });
-              }}
-              canUndoPolish={prePolishPrompt !== null && localPrompt !== prePolishPrompt}
-              onUndoPolish={() => {
-                if (prePolishPrompt === null) return;
-                setLocalPrompt(prePolishPrompt);
-                void updateNodeData(id, { prompt: prePolishPrompt });
-                setPrePolishPrompt(null);
-                requestAnimationFrame(() => promptInputRef.current?.focus());
-              }}
-            />
+            {isDubbingMode ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={(!hasUpstreamVideoRef && !isBusy) || isBusy}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleRunGenerate()}
+                  title="开始视频翻配 (Enter)"
+                  aria-label="开始视频翻配 (Enter)"
+                  className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                >
+                  {isBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            ) : (
+              <NodeComposerVoiceSendControls
+                dictating={dictating}
+                onToggleDictation={toggleDictation}
+                isBusy={isBusy}
+                hasPrompt={
+                  isSeparateMode
+                    ? hasUpstreamAudioRef
+                    : Boolean(localPrompt.trim() || (data.prompt ?? '').trim())
+                }
+                sendTitle={
+                  isSeparateMode ? '开始音频分轨 (Enter)' : '生成音频 (Enter)'
+                }
+                onSend={() => void handleRunGenerate()}
+                polishing={polishing}
+                onPolish={() => {
+                  const raw = localPrompt.trim() || (data.prompt ?? '').trim();
+                  if (!raw || isBusy || polishing || !canMutateNode) return;
+                  setPolishing(true);
+                  const effAudioTaskType = isSeparateMode
+                    ? 'separate'
+                    : isDubbingMode
+                      ? 'dubbing'
+                      : 'generate';
+                  void polishNodePromptApi(
+                    id,
+                    raw,
+                    'audio',
+                    {
+                      purpose,
+                      format: audioFormat,
+                      audio_task_type: effAudioTaskType,
+                    },
+                    {
+                      model: selectedModel,
+                      audio_task_type: effAudioTaskType,
+                    },
+                  )
+                    .then((res) => {
+                      if (res.polished_prompt?.trim()) {
+                        const polished = res.polished_prompt.trim();
+                        setPrePolishPrompt(raw);
+                        setLocalPrompt(polished);
+                        void updateNodeData(id, { prompt: polished });
+                        showToast('已扩写润色音频提示词，可点击「撤回」恢复原文', 'success');
+                        requestAnimationFrame(() => promptInputRef.current?.focus());
+                      }
+                    })
+                    .catch((err) => {
+                      showToast(err instanceof Error ? err.message : '提示词润色失败', 'warning');
+                    })
+                    .finally(() => {
+                      setPolishing(false);
+                    });
+                }}
+                canUndoPolish={prePolishPrompt !== null && localPrompt !== prePolishPrompt}
+                onUndoPolish={() => {
+                  if (prePolishPrompt === null) return;
+                  setLocalPrompt(prePolishPrompt);
+                  void updateNodeData(id, { prompt: prePolishPrompt });
+                  setPrePolishPrompt(null);
+                  requestAnimationFrame(() => promptInputRef.current?.focus());
+                }}
+              />
+            )}
           </div>
         </div>
       </NodeToolbar>

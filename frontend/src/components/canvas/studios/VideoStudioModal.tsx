@@ -31,6 +31,11 @@ import {
   Switch,
   Textarea,
 } from '@/components/ui';
+import {
+  clampVideoDurationForModel,
+  clampVideoResolutionForModel,
+  getVideoModelCapabilities,
+} from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import {
@@ -55,6 +60,7 @@ import { useRuntimeStore, type VideoStudioTool } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
+const SEEDANCE_25_FLAGSHIP_MODEL_ID = 'volcengine:doubao-seedance-2-5-260628';
 
 const VIDEO_TOOL_OPTIONS: SegmentedOption<VideoStudioTool>[] = [
   { value: 'breakdown', label: '分镜拉片', icon: <Clapperboard className="h-3.5 w-3.5" /> },
@@ -94,7 +100,6 @@ export function VideoStudioModal() {
   const addNode = useCanvasStore((s) => s.addNode);
   const onConnect = useCanvasStore((s) => s.onConnect);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
-  const branchUpstreamNode = useCanvasStore((s) => s.branchUpstreamNode);
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
   const upsertServerNodesAndEdges = useCanvasStore((s) => s.upsertServerNodesAndEdges);
 
@@ -373,7 +378,6 @@ export function VideoStudioModal() {
         },
       );
       if (nid) {
-        onConnect({ source: activeNode.id, target: nid, sourceHandle: null, targetHandle: null });
         setNodeRuntime(nid, { status: 'done', progress: 100 });
       }
       openVideoStudio(null);
@@ -394,17 +398,20 @@ export function VideoStudioModal() {
     titleText: string,
     promptText: string,
     paramsObj?: Record<string, unknown>,
+    modelOverride?: string,
   ) => {
     if (!targetNodeId) return;
+    const execModel = modelOverride ?? activeNode.data.model;
     void (async () => {
       try {
         await updateNodeData(targetNodeId, {
           title: titleText,
           prompt: promptText,
+          ...(modelOverride ? { model: modelOverride } : {}),
           ...(paramsObj ? { params: paramsObj } : {}),
         });
         await flushPendingNodeMutations([targetNodeId]);
-        await executeNodeDirect(targetNodeId, promptText, activeNode.data.model, paramsObj);
+        await executeNodeDirect(targetNodeId, promptText, execModel, paramsObj);
       } catch (err) {
         const msg = err instanceof Error ? err.message : '生成失败';
         setNodeRuntime(targetNodeId, { status: 'failed', progress: 0, message: msg });
@@ -484,15 +491,102 @@ export function VideoStudioModal() {
     }
   };
 
-  // Prepend upstream shot vs append downstream shot
+  const resolveEditExtendTargetModel = (): string | undefined =>
+    getVideoModelCapabilities(activeNode.data.model).supportsEditExtend
+      ? activeNode.data.model
+      : SEEDANCE_25_FLAGSHIP_MODEL_ID;
+
+  const buildInheritedVideoRefParams = (
+    overrides: Record<string, unknown>,
+    targetModel?: string,
+  ): Record<string, unknown> => {
+    const next: Record<string, unknown> = { ...(activeNode.data.params ?? {}) };
+    delete next.first_frame_url;
+    delete next.last_frame_url;
+    delete next.first_frame;
+    delete next.last_frame;
+    delete next.is_uploaded;
+    delete next.draft_task_id;
+    delete next.reference_videos;
+    delete next.reference_images;
+    delete next.reference_audios;
+    delete next.web_search;
+    const merged: Record<string, unknown> = {
+      ...next,
+      ...overrides,
+    };
+    const effModel = targetModel ?? activeNode.data.model;
+    if (merged.duration !== undefined) {
+      merged.duration = clampVideoDurationForModel(merged.duration, effModel);
+    }
+    if (merged.resolution !== undefined) {
+      merged.resolution = clampVideoResolutionForModel(merged.resolution, effModel, '720p');
+    }
+    return merged;
+  };
+
+  // Prepend shot (placed to the left, still wired activeNode -> newNode as video_ref!) vs append shot (placed to the right)
   const handleExtendShot = (direction: 'prepend' | 'append') => {
     if (!guardWritable() || busy) return;
+    const targetModel = resolveEditExtendTargetModel();
     const label = direction === 'prepend' ? '片头前置延长' : '片尾后置延长';
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label} 5s：${extendPrompt.trim() || '自然衔接动作与镜头运动'}]`;
-    const newId =
-      direction === 'prepend'
-        ? branchUpstreamNode(activeNode.id, 'video')
-        : branchDownstreamNode(activeNode.id, 'video');
+    const extendParams = buildInheritedVideoRefParams(
+      {
+        video_mode: 'extend',
+        omni_reference_task_type: 'extend',
+        duration: 5,
+      },
+      targetModel,
+    );
+    let newId = '';
+    if (direction === 'prepend') {
+      const nodeW = activeNode.measured?.width ?? activeNode.data.cardWidth ?? 336;
+      const curNodes = useCanvasStore.getState().nodes;
+      let leftX = activeNode.position.x - nodeW - 64;
+      let leftY = activeNode.position.y;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const collides = curNodes.some(
+          (n) =>
+            !n.hidden &&
+            Math.abs(n.position.x - leftX) < 48 &&
+            Math.abs(n.position.y - leftY) < 48,
+        );
+        if (!collides) break;
+        leftY += 240;
+      }
+      newId = addNode(
+        'video',
+        { x: leftX, y: leftY },
+        {
+          model: targetModel,
+          params: extendParams,
+        },
+      );
+      if (newId) {
+        runWithoutTemporalHistory(() => {
+          onConnect(
+            {
+              source: activeNode.id,
+              target: newId,
+              sourceHandle: null,
+              targetHandle: null,
+            },
+            { slot: 'video_ref' },
+          );
+        });
+      }
+    } else {
+      newId = branchDownstreamNode(
+        activeNode.id,
+        'video',
+        { slot: 'video_ref' },
+        {
+          model: targetModel,
+          params: extendParams,
+        },
+      );
+    }
     if (!newId) return;
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}生成中...` });
     openVideoStudio(null);
@@ -503,17 +597,29 @@ export function VideoStudioModal() {
           ? '已在原节点左侧创建相连的「片头延长」视频节点'
           : '已在原节点右侧创建相连的「片尾延长」视频节点',
     });
-    runStudioDirect(newId, `${activeNode.data.title} · ${label}`, prompt, {
-      ...(activeNode.data.params ?? {}),
-      omni_reference_task_type: 'extend',
-      duration: 5,
-    });
+    runStudioDirect(newId, `${activeNode.data.title} · ${label}`, prompt, extendParams, targetModel);
   };
 
   const handleCameraRetake = () => {
     if (!guardWritable() || busy) return;
+    const targetModel = resolveEditExtendTargetModel();
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [视频机位重拍：运镜=${cameraMove}，景别=${shotScale}，保持人物与环境一致]`;
-    const newId = branchDownstreamNode(activeNode.id, 'video');
+    const retakeParams = buildInheritedVideoRefParams(
+      {
+        video_mode: 'edit',
+        omni_reference_task_type: 'edit',
+      },
+      targetModel,
+    );
+    const newId = branchDownstreamNode(
+      activeNode.id,
+      'video',
+      { slot: 'video_ref' },
+      {
+        model: targetModel,
+        params: retakeParams,
+      },
+    );
     if (!newId) return;
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: '新机位重拍中...' });
     openVideoStudio(null);
@@ -521,28 +627,43 @@ export function VideoStudioModal() {
       kind: 'delivered',
       agentText: `正在右侧生成「${cameraMove} · ${shotScale}」重拍视频`,
     });
-    runStudioDirect(newId, `${activeNode.data.title} · ${cameraMove}`, prompt, activeNode.data.params);
+    runStudioDirect(newId, `${activeNode.data.title} · ${cameraMove}`, prompt, retakeParams, targetModel);
   };
 
   const handleReplaceOrErase = () => {
     if (!guardWritable() || busy) return;
-    const refNode = imageNodes.find((im) => im.id === refImageNodeId);
     const isErase = activeTool === 'erase';
+    const refNode = isErase ? undefined : imageNodes.find((im) => im.id === refImageNodeId);
+    const targetModel = resolveEditExtendTargetModel();
     const label = isErase ? '视频物体移除' : '视频主体替换';
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${targetDesc.trim() || (isErase ? '移除画面中多余杂物并自然补全背景' : '替换为指定参考主体并保持光影跟踪一致')}]`;
-    const newId = branchDownstreamNode(activeNode.id, 'video');
+    const editParams = buildInheritedVideoRefParams(
+      {
+        video_mode: 'edit',
+        omni_reference_task_type: 'edit',
+      },
+      targetModel,
+    );
+    const newId = branchDownstreamNode(
+      activeNode.id,
+      'video',
+      { slot: 'video_ref' },
+      {
+        model: targetModel,
+        params: editParams,
+      },
+    );
     if (!newId) return;
     if (refNode) {
-      onConnect({ source: refNode.id, target: newId, sourceHandle: null, targetHandle: null });
+      onConnect(
+        { source: refNode.id, target: newId, sourceHandle: null, targetHandle: null },
+        { slot: 'reference' },
+      );
     }
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}处理中...` });
     openVideoStudio(null);
     setComposerBanner({ kind: 'delivered', agentText: `正在右侧新节点执行「${label}」` });
-    runStudioDirect(newId, `${activeNode.data.title} · ${label}`, prompt, {
-      ...(activeNode.data.params ?? {}),
-      omni_reference_task_type: 'edit',
-      ...(refNode?.data.output?.url ? { reference_images: [refNode.data.output.url] } : {}),
-    });
+    runStudioDirect(newId, `${activeNode.data.title} · ${label}`, prompt, editParams, targetModel);
   };
 
   const handleSeekAndPlayShot = (shot: VideoBreakdownShotItem) => {

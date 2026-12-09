@@ -92,6 +92,10 @@ class Settings(BaseSettings):
     volcengine_speech_app_id: str = ""
     volcengine_speech_access_token: str = ""
 
+    # Alibaba Cloud Bailian / DashScope (HappyWan video generation — workspace-specific endpoint)
+    dashscope_api_key: str = ""
+    dashscope_base_url: str = ""
+
     # OpenAI / OpenAI-compatible external vendor
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"

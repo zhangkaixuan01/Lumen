@@ -1192,6 +1192,7 @@ export function MainChatDrawer({
     );
     setApprovingRunId(runId);
     try {
+      await flushPendingNodeMutations();
       const res = await approveRunGenerationsApi(activeCanvasId, runId, opts);
       const rt = useRuntimeStore.getState();
       rt.setWaitingApprovalMinimized(false);

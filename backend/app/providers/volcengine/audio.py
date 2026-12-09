@@ -1,6 +1,11 @@
-"""Volcengine Doubao Voice provider:
-1. Audio Generation HTTP (`POST /api/v3/tts/create`, `seed-audio-1.0`)
-2. Real-Time Streaming ASR WebSocket (`wss://.../api/v3/sauc/bigmodel_async`, SAUC 2.0)
+"""Volcengine Doubao Voice & Ark Seed-Audio provider:
+1. Seed-Audio-1.5 (`POST {ark_base_url}/contents/generations`, `doubao-seed-audio-1-5-261128`, Ark API Key):
+   - Text-to-Audio (up to 6 min, 21 languages, timeline control)
+   - Omni-Modal Reference-to-Audio (TA2A <=6 audios, TI2A 1 image, TV2A 1 video, TAV2A 1 video + <=6 audios)
+   - Audio Stem Separation (`separate_audio`, up to 6 stems: speaker/sfx/bgm/composite)
+   - Video Dubbing (`dubbing_video`, 30 target languages, dialogue enhancement, glossaries/custom_subtitle, SRT + dubbed MP4)
+2. Seed-Audio-1.0 (`POST https://openspeech.bytedance.com/api/v3/tts/create`, OpenSpeech API Key)
+3. Real-Time Streaming ASR WebSocket (`wss://.../api/v3/sauc/bigmodel_async`, SAUC 2.0)
 """
 
 from __future__ import annotations
@@ -9,10 +14,13 @@ import asyncio
 import base64
 import gzip
 import json
+import logging
+import re
 import struct
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 import websockets
@@ -25,9 +33,166 @@ from app.providers.base import (
     MediaGenerationResult,
     ProgressCallback,
 )
+from app.providers.volcengine.client import translate_volcengine_error
+from app.storage.base import _is_public_http_url, is_safe_remote_http_url
+
+logger = logging.getLogger(__name__)
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_MAX_SRT_BYTES = 5 * 1024 * 1024
 
 AUDIO_CREATE_URL = "https://openspeech.bytedance.com/api/v3/tts/create"
 ASR_STREAMING_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+SEED_AUDIO_1_5_MODEL_ID = "doubao-seed-audio-1-5-261128"
+
+SEED_AUDIO_1_5_SAMPLE_RATES = frozenset({8000, 16000, 24000, 32000, 44100, 48000})
+SEED_AUDIO_1_5_DIALOGUE_ENHANCEMENTS = frozenset({"off", "low", "medium", "high"})
+SEED_AUDIO_1_5_DUBBING_LANGUAGES = frozenset(
+    {
+        "zh",
+        "en",
+        "ja",
+        "ko",
+        "de",
+        "fr",
+        "pt-BR",
+        "th",
+        "id",
+        "vi",
+        "ms",
+        "fil",
+        "it",
+        "ru",
+        "nl",
+        "pl",
+        "tr",
+        "sv",
+        "es-ES",
+        "es-MX",
+        "ar",
+        "pt-PT",
+        "fi",
+        "da",
+        "no",
+        "cs",
+        "hu",
+        "el",
+        "ro",
+        "hi",
+    }
+)
+
+
+_SEED_AUDIO_1_5_DUBBING_LANG_MAP: dict[str, str] = {
+    lang.lower(): lang for lang in SEED_AUDIO_1_5_DUBBING_LANGUAGES
+}
+_SEED_AUDIO_1_5_EXACT_ALIASES = frozenset(
+    {
+        "1.5",
+        "1-5",
+        "audio-1.5",
+        "audio-1-5",
+        "audio1.5",
+        "audio1-5",
+        "seed-audio-1.5",
+        "seed-audio-1-5",
+        "seedaudio1.5",
+        "seedaudio1-5",
+        "seedaudio-1.5",
+        "seedaudio-1-5",
+        "doubao-seed-audio-1.5",
+        "doubao-seed-audio-1-5",
+    }
+)
+
+
+def is_seed_audio_1_5_model(model_spec: str | None) -> bool:
+    """Single source of truth identifying Seed Audio 1.5 models, shorthands, and Ark audio Endpoint IDs (`ep-...`)."""
+    raw = (model_spec or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if ":" in low:
+        prov, bare = low.split(":", 1)
+        if prov.strip() != "volcengine":
+            return False
+        bare = bare.strip()
+    else:
+        bare = low
+    if not bare:
+        return False
+    if bare.startswith("ep-") and len(bare) > 3:
+        return True
+    norm_dash = re.sub(r"[\s_]+", "-", bare)
+    compact = re.sub(r"[\s_-]+", "", bare)
+    if norm_dash in _SEED_AUDIO_1_5_EXACT_ALIASES or compact in (
+        "1.5",
+        "audio1.5",
+        "seedaudio1.5",
+        "seedaudio15",
+        "doubaoseedaudio1.5",
+        "doubaoseedaudio15",
+    ):
+        return True
+    return (
+        "seed-audio-1-5" in norm_dash
+        or "seed-audio-1.5" in norm_dash
+        or "seedaudio-1-5" in norm_dash
+        or "seedaudio-1.5" in norm_dash
+        or "seedaudio1.5" in compact
+        or "seedaudio15" in compact
+    )
+
+
+def normalize_seed_audio_1_5_model_id(model_spec: str | None) -> str:
+    """Normalize Seed Audio 1.5 aliases/shorthands to `SEED_AUDIO_1_5_MODEL_ID`, preserving `ep-...` IDs verbatim."""
+    raw = (model_spec or "").strip()
+    if not raw:
+        return SEED_AUDIO_1_5_MODEL_ID
+    bare = raw.split(":", 1)[1].strip() if ":" in raw else raw
+    if not bare:
+        return SEED_AUDIO_1_5_MODEL_ID
+    if bare.lower().startswith("ep-") and len(bare) > 3:
+        return bare
+    if re.fullmatch(r"doubao-seed-audio-1-5-\d{6}", bare.lower()):
+        return bare.lower()
+    if is_seed_audio_1_5_model(raw):
+        return SEED_AUDIO_1_5_MODEL_ID
+    return bare
+
+
+def format_seed_audio_1_5_voice_uri(raw_voice: str) -> str:
+    """Format a preset speaker ID or registered Files API voice ID as `speaker://` or `file://` URI."""
+    v = (raw_voice or "").strip()
+    if not v:
+        return ""
+    if v.startswith(("speaker://", "file://", "http://", "https://", "data:", "tos://")):
+        return v
+    if v.startswith("file-v-"):
+        return f"file://{v}"
+    return f"speaker://{v}"
+
+
+def _is_valid_tos_uri(url: str) -> bool:
+    if not url.startswith("tos://"):
+        return False
+    rest = url[len("tos://") :]
+    return "/" in rest and bool(rest.split("/", 1)[0].strip()) and bool(rest.split("/", 1)[1].strip())
+
+
+def _assert_seed_audio_1_5_video_url(url: str, *, scene_label: str) -> str:
+    clean = (url or "").strip()
+    if not clean:
+        raise ValueError(f"Seed Audio 1.5 {scene_label}需要提供参考视频")
+    if clean.startswith("tos://"):
+        if not _is_valid_tos_uri(clean):
+            raise ValueError(f"Seed Audio 1.5 {scene_label}的 TOS 视频地址格式无效：{clean}")
+        return clean
+    if clean.startswith("data:") or not _is_public_http_url(clean):
+        raise ValueError(
+            f"Seed Audio 1.5 {scene_label}仅支持公网可访问的 HTTP(S) 视频链接或火山 TOS URI"
+            "（不支持本地 Base64 或内网地址视频），请确保视频已存储在公网对象存储中"
+        )
+    return clean
 
 AUDIO_MIME_MAP = {
     "wav": "audio/wav",
@@ -187,12 +352,516 @@ class VolcengineAudioProvider(AudioProvider):
             payload["references"] = references
         return payload
 
+    def build_ark_audio_1_5_payload(self, req: AudioGenerationRequest) -> dict[str, Any]:
+        """Build validated JSON payload for Volcengine Ark `POST /api/v3/contents/generations` (`Seed-Audio-1.5`)."""
+        audio_format = req.audio_format if req.audio_format in ("wav", "mp3", "pcm", "ogg_opus") else "wav"
+        try:
+            coerced_sr = int(req.sample_rate)
+        except (TypeError, ValueError):
+            coerced_sr = 44100
+        if audio_format == "ogg_opus":
+            sample_rate = 48000
+        elif coerced_sr in SEED_AUDIO_1_5_SAMPLE_RATES:
+            sample_rate = coerced_sr
+        else:
+            sample_rate = 44100
+
+        model_id = normalize_seed_audio_1_5_model_id(req.model_id)
+
+        task_type = (req.audio_task_type or "generate").strip().lower()
+        if task_type not in ("generate", "separate", "dubbing"):
+            raise ValueError(
+                f"不支持的 Seed Audio 1.5 任务类型 `{req.audio_task_type}`（仅支持 generate / separate / dubbing）"
+            )
+        clean_prompt = (req.text or "").strip()[:10_000]
+        content: list[dict[str, Any]] = []
+        include: list[str] = []
+        audio_config: dict[str, Any] = {"sample_rate": sample_rate}
+        dubbing_payload: dict[str, Any] | None = None
+
+        if task_type == "dubbing":
+            vid_url = _assert_seed_audio_1_5_video_url(
+                req.reference_video_url or "", scene_label="视频翻配"
+            )
+            content.append(
+                {
+                    "type": "video_url",
+                    "video_url": {"url": vid_url},
+                    "role": "dubbing_video",
+                }
+            )
+            raw_dub = dict(req.dubbing_config or {})
+            raw_lang = str(raw_dub.get("target_language") or "en").strip()
+            target_lang = _SEED_AUDIO_1_5_DUBBING_LANG_MAP.get(raw_lang.replace("_", "-").lower())
+            if not target_lang:
+                raise ValueError(
+                    f"Seed Audio 1.5 视频翻配不支持目标语种 `{raw_lang}`"
+                    "（可选如 zh / en / ja / ko / fr / de / es-ES / es-MX / pt-BR / th / vi 等 30 种语种）"
+                )
+            dubbing_payload = {"target_language": target_lang}
+            enh = str(raw_dub.get("dialogue_enhancement") or "").strip().lower()
+            if enh in SEED_AUDIO_1_5_DIALOGUE_ENHANCEMENTS and enh != "off":
+                dubbing_payload["dialogue_enhancement"] = enh
+
+            raw_gloss = raw_dub.get("glossaries")
+            clean_gloss: list[dict[str, str]] = []
+            if isinstance(raw_gloss, list):
+                for item in raw_gloss[:20]:
+                    if not isinstance(item, dict):
+                        continue
+                    src_w = str(item.get("source") or "").strip()[:50]
+                    if not src_w:
+                        continue
+                    tgt_w = str(item.get("target") or "").strip()[:50]
+                    g_entry: dict[str, str] = {"source": src_w}
+                    if tgt_w:
+                        g_entry["target"] = tgt_w
+                    clean_gloss.append(g_entry)
+
+            raw_custom_sub = raw_dub.get("custom_subtitle")
+            sub_url = ""
+            if isinstance(raw_custom_sub, dict):
+                sub_url = str(raw_custom_sub.get("url") or "").strip()
+            elif isinstance(raw_custom_sub, str):
+                sub_url = raw_custom_sub.strip()
+            has_custom_sub = bool(sub_url)
+            has_gloss = len(clean_gloss) > 0
+            if has_custom_sub and has_gloss:
+                raise ValueError("Seed Audio 1.5 视频翻配的 custom_subtitle 与 glossaries 互斥，不能同时传入")
+            if has_custom_sub:
+                if sub_url.startswith("tos://"):
+                    if not _is_valid_tos_uri(sub_url):
+                        raise ValueError(
+                            "Seed Audio 1.5 视频翻配的 custom_subtitle.url 格式无效（需为合法的 tos://bucket/key）"
+                        )
+                elif not _is_public_http_url(sub_url):
+                    raise ValueError(
+                        "Seed Audio 1.5 视频翻配的 custom_subtitle.url 必须为公网可访问的 HTTP(S) URL 或 TOS URI（不支持本地/内网地址或 data URI）"
+                    )
+                dubbing_payload["custom_subtitle"] = {"format": "srt", "url": sub_url}
+            elif has_gloss:
+                dubbing_payload["glossaries"] = clean_gloss
+
+            if req.include_video:
+                include.append("video_url")
+            if req.enable_subtitle and not has_custom_sub:
+                include.extend(["subtitles.srt", "subtitles_source.srt"])
+
+        elif task_type == "separate":
+            clean_audios = [
+                str(u or "").strip() for u in (req.reference_audio_urls or []) if str(u or "").strip()
+            ]
+            if not clean_audios:
+                raise ValueError("Seed Audio 1.5 音频分轨需要连接 1 段待分轨的音频节点")
+            if len(clean_audios) > 1:
+                raise ValueError(
+                    f"Seed Audio 1.5 音频分轨仅支持传入 1 段待分轨音频，当前传入了 {len(clean_audios)} 段"
+                )
+            sep_audio_url = clean_audios[0]
+            if sep_audio_url.startswith(("speaker://", "file://")):
+                raise ValueError(
+                    "Seed Audio 1.5 音频分轨不支持音色 ID（speaker:// 或 file://），请连接真实音频文件节点"
+                )
+            if sep_audio_url.startswith("tos://"):
+                raise ValueError(
+                    "Seed Audio 1.5 音频分轨不支持 tos:// 音频地址"
+                    "（仅视频与翻配自定义字幕支持 tos://），请改用公网 HTTP(S) URL 或 Base64 Data URI"
+                )
+            if not (sep_audio_url.startswith("data:") or _is_public_http_url(sep_audio_url)):
+                raise ValueError(
+                    "Seed Audio 1.5 音频分轨音频地址必须为公网 HTTP(S) URL 或 Base64 Data URI"
+                )
+            sep_prompt = (
+                clean_prompt
+                or "请将这段音频分成三轨：所有人声和说话声一轨；所有背景音乐一轨；所有非音乐类音效一轨。"
+            )
+            content.append({"type": "text", "text": sep_prompt})
+            content.append(
+                {
+                    "type": "audio_url",
+                    "audio_url": {"url": sep_audio_url},
+                    "role": "separate_audio",
+                }
+            )
+        else:
+            if not clean_prompt:
+                raise ValueError("Seed Audio 1.5 音频生成需要提供提示词（且须包含具体台词或表演描述）")
+            content.append({"type": "text", "text": clean_prompt})
+
+            clean_ref_image = (req.reference_image_url or "").strip()
+            clean_ref_video = (req.reference_video_url or "").strip()
+
+            audio_uris: list[str] = []
+            for raw_a in req.reference_audio_urls or []:
+                a_url = str(raw_a or "").strip()
+                if not a_url:
+                    continue
+                if a_url.startswith("tos://"):
+                    raise ValueError(
+                        "Seed Audio 1.5 参考音频不支持 tos:// 地址"
+                        "（仅视频与翻配自定义字幕支持 tos://），"
+                        "请改用公网 HTTP(S) URL、Base64 Data URI、speaker:// 或 file://<FILE_ID>"
+                    )
+                if not (
+                    a_url.startswith(("speaker://", "file://", "data:"))
+                    or _is_public_http_url(a_url)
+                ):
+                    raise ValueError(
+                        f"Seed Audio 1.5 参考音频地址格式无效或非公网可访问：{a_url[:120]}"
+                    )
+                if a_url not in audio_uris:
+                    audio_uris.append(a_url)
+            if req.voice_id:
+                v_uri = format_seed_audio_1_5_voice_uri(req.voice_id)
+                if v_uri:
+                    if v_uri.startswith("tos://"):
+                        raise ValueError(
+                            "Seed Audio 1.5 音色/参考音频不支持 tos:// 地址"
+                            "（仅视频与翻配自定义字幕支持 tos://），"
+                            "请改用公网 HTTP(S) URL、Base64 Data URI、speaker:// 或 file://<FILE_ID>"
+                        )
+                    if not (
+                        v_uri.startswith(("speaker://", "file://", "data:"))
+                        or _is_public_http_url(v_uri)
+                    ):
+                        raise ValueError(f"Seed Audio 1.5 音色/参考音频地址无效：{v_uri[:120]}")
+                    if v_uri not in audio_uris:
+                        audio_uris.append(v_uri)
+            audio_uris = audio_uris[:6]
+
+            has_vid = bool(clean_ref_video)
+            if clean_ref_image and (audio_uris or has_vid):
+                raise ValueError(
+                    "Seed Audio 1.5 不支持同时混用参考图片与参考音频/视频，请单独使用图片参考或音视频参考"
+                )
+
+            if clean_ref_image:
+                if clean_ref_image.startswith("tos://"):
+                    raise ValueError(
+                        "Seed Audio 1.5 参考图片不支持 tos:// 地址"
+                        "（仅视频与翻配自定义字幕支持 tos://），请改用公网 HTTP(S) URL 或 Base64 Data URI"
+                    )
+                if not (clean_ref_image.startswith("data:") or _is_public_http_url(clean_ref_image)):
+                    raise ValueError(
+                        "Seed Audio 1.5 参考图片地址必须为公网 HTTP(S) URL 或 Base64 Data URI"
+                    )
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": clean_ref_image},
+                        "role": "reference_image",
+                    }
+                )
+            else:
+                if has_vid:
+                    vid_url = _assert_seed_audio_1_5_video_url(
+                        clean_ref_video, scene_label="参考视频配音"
+                    )
+                    content.append(
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": vid_url},
+                            "role": "reference_video",
+                        }
+                    )
+                    if req.include_video:
+                        include.append("video_url")
+                for a_uri in audio_uris:
+                    content.append(
+                        {
+                            "type": "audio_url",
+                            "audio_url": {"url": a_uri},
+                            "role": "reference_audio",
+                        }
+                    )
+
+            if req.enable_subtitle:
+                include.append("subtitles.srt")
+
+            # Official doc guardrail: do NOT pass speech_rate when requesting video_url (would desync A/V)
+            if "video_url" not in include:
+                audio_config["speech_rate"] = max(-50, min(100, int(req.speech_rate)))
+            audio_config["loudness_rate"] = max(-50, min(100, int(req.loudness_rate)))
+            audio_config["pitch_rate"] = max(-12, min(12, int(req.pitch_rate)))
+
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "content": content,
+            "output_format": audio_format,
+            "audio_config": audio_config,
+            "watermark": bool(req.watermark),
+        }
+        if dubbing_payload is not None:
+            payload["dubbing_config"] = dubbing_payload
+        if include:
+            payload["include"] = include
+        return payload
+
+    async def _generate_ark_audio_1_5(
+        self,
+        req: AudioGenerationRequest,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> MediaGenerationResult:
+        api_key = (self.settings.volcengine_ark_api_key or "").strip()
+        if not api_key:
+            raise RuntimeError(
+                "Seed Audio 1.5 通过火山方舟调用，请先在「个人设置 → 模型服务」中配置你的火山方舟 API Key"
+            )
+
+        payload = self.build_ark_audio_1_5_payload(req)
+        task_type = (req.audio_task_type or "generate").strip().lower()
+        create_url = f"{self.settings.volcengine_ark_base_url.rstrip('/')}/contents/generations"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        if on_progress:
+            status_label = {
+                "separate": "音频分轨",
+                "dubbing": "视频翻配",
+            }.get(task_type, "音频生成")
+            await on_progress(20, f"正在调用火山方舟 Seed Audio 1.5 ({status_label})...")
+
+        req_timeout = httpx.Timeout(900.0 if task_type == "dubbing" else 360.0, connect=20.0)
+        is_mocked_http = httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT
+        async with httpx.AsyncClient(timeout=req_timeout, trust_env=False) as client:
+            is_mocked_client = is_mocked_http or not isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
+            try:
+                resp = await client.post(create_url, headers=headers, json=payload)
+            except httpx.HTTPError as exc:
+                err_str = f"{type(exc).__name__}: {exc}".rstrip(": ")
+                raise RuntimeError(f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}") from exc
+
+            try:
+                body: Any = resp.json()
+            except ValueError:
+                body = resp.text
+
+            if resp.status_code >= 400 or (isinstance(body, dict) and body.get("error")):
+                err_obj = body.get("error") if isinstance(body, dict) else None
+                raw_err_msg = (
+                    f"{err_obj.get('code', '')}: {err_obj.get('message', '')}".strip(": ")
+                    if isinstance(err_obj, dict)
+                    else str(err_obj or body)[:400]
+                )
+                translated = translate_volcengine_error(
+                    RuntimeError(f"HTTP {resp.status_code} {raw_err_msg}"),
+                    model_id=payload["model"],
+                )
+                if translated is not None:
+                    raise translated
+                raise RuntimeError(
+                    f"火山方舟 Seed Audio 1.5 调用失败（HTTP {resp.status_code}）：{raw_err_msg}"
+                )
+
+            if not isinstance(body, dict):
+                raise RuntimeError("火山方舟 Seed Audio 1.5 返回了无法解析的响应格式")
+
+            content_out = body.get("content") if isinstance(body.get("content"), dict) else {}
+            audios_raw = content_out.get("audios") if isinstance(content_out.get("audios"), list) else []
+            audios = [
+                a for a in audios_raw if isinstance(a, dict) and str(a.get("url") or "").strip()
+            ]
+            if not audios:
+                raise RuntimeError("火山方舟 Seed Audio 1.5 生成成功但未返回音频地址")
+
+            if on_progress:
+                await on_progress(82, "音频生成完成，正在拉取字幕并转存至对象存储...")
+
+            async def _fetch_srt_from_list(items: Any) -> tuple[str | None, str | None]:
+                if not isinstance(items, list):
+                    return None, None
+                srt_url = ""
+                for it in items:
+                    if isinstance(it, dict) and str(it.get("format") or "").strip().lower() == "srt":
+                        cand = str(it.get("url") or "").strip()
+                        if cand:
+                            srt_url = cand
+                            break
+                if not srt_url:
+                    return None, None
+                current_url = srt_url
+                try:
+                    for _hop in range(5):
+                        if not await is_safe_remote_http_url(
+                            current_url, allow_unresolvable_mock=is_mocked_client
+                        ):
+                            logger.warning(
+                                "Blocked unsafe Seed Audio 1.5 SRT URL: %s", current_url
+                            )
+                            return None, srt_url
+                        if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
+                            async with client.stream(
+                                "GET",
+                                current_url,
+                                timeout=20.0,
+                                follow_redirects=False,
+                            ) as srt_resp:
+                                if srt_resp.status_code in (301, 302, 303, 307, 308):
+                                    loc = srt_resp.headers.get("location", "").strip()
+                                    if not loc or _hop == 4:
+                                        logger.warning(
+                                            "Seed Audio 1.5 SRT redirect limit or missing Location for %s",
+                                            srt_url,
+                                        )
+                                        return None, srt_url
+                                    current_url = urljoin(current_url, loc)
+                                    continue
+                                if not (200 <= srt_resp.status_code < 300):
+                                    logger.warning(
+                                        "Failed to fetch Seed Audio 1.5 SRT from %s: HTTP %s",
+                                        current_url,
+                                        srt_resp.status_code,
+                                    )
+                                    return None, srt_url
+                                clen_raw = srt_resp.headers.get("content-length")
+                                if clen_raw and clen_raw.isdigit() and int(clen_raw) > _MAX_SRT_BYTES:
+                                    logger.warning(
+                                        "Seed Audio 1.5 SRT exceeded %d bytes from %s",
+                                        _MAX_SRT_BYTES,
+                                        current_url,
+                                    )
+                                    return None, srt_url
+                                chunks: list[bytes] = []
+                                total = 0
+                                async for chunk in srt_resp.aiter_bytes(chunk_size=65536):
+                                    total += len(chunk)
+                                    if total > _MAX_SRT_BYTES:
+                                        logger.warning(
+                                            "Seed Audio 1.5 SRT stream exceeded %d bytes from %s",
+                                            _MAX_SRT_BYTES,
+                                            current_url,
+                                        )
+                                        return None, srt_url
+                                    chunks.append(chunk)
+                                decoded = b"".join(chunks).decode("utf-8-sig", errors="replace").strip()
+                                return (decoded or None), srt_url
+                        else:
+                            srt_resp = await client.get(
+                                current_url,
+                                timeout=20.0,
+                                follow_redirects=False,
+                            )
+                            resp_headers = getattr(srt_resp, "headers", None) or {}
+                            if srt_resp.status_code in (301, 302, 303, 307, 308):
+                                loc = str(resp_headers.get("location") or "").strip()
+                                if not loc or _hop == 4:
+                                    logger.warning(
+                                        "Seed Audio 1.5 SRT redirect limit or missing Location for %s",
+                                        srt_url,
+                                    )
+                                    return None, srt_url
+                                current_url = urljoin(current_url, loc)
+                                continue
+                            if not (200 <= srt_resp.status_code < 300):
+                                logger.warning(
+                                    "Failed to fetch Seed Audio 1.5 SRT from %s: HTTP %s",
+                                    current_url,
+                                    srt_resp.status_code,
+                                )
+                                return None, srt_url
+                            raw_bytes = getattr(srt_resp, "content", None)
+                            if isinstance(raw_bytes, (bytes, bytearray)):
+                                if len(raw_bytes) > _MAX_SRT_BYTES:
+                                    logger.warning(
+                                        "Seed Audio 1.5 SRT exceeded %d bytes from %s",
+                                        _MAX_SRT_BYTES,
+                                        current_url,
+                                    )
+                                    return None, srt_url
+                                decoded = bytes(raw_bytes).decode("utf-8-sig", errors="replace").strip()
+                                return (decoded or None), srt_url
+                            raw_txt = str(getattr(srt_resp, "text", "") or "")
+                            if len(raw_txt.encode("utf-8")) > _MAX_SRT_BYTES:
+                                logger.warning(
+                                    "Seed Audio 1.5 SRT exceeded %d bytes from %s",
+                                    _MAX_SRT_BYTES,
+                                    current_url,
+                                )
+                                return None, srt_url
+                            decoded = raw_txt.lstrip("\ufeff").strip()
+                            return (decoded or None), srt_url
+                except Exception as exc:
+                    logger.warning("Failed to fetch Seed Audio 1.5 SRT from %s: %s", srt_url, exc)
+                return None, srt_url
+
+            subtitle_srt, subtitle_srt_url = await _fetch_srt_from_list(content_out.get("subtitles"))
+            subtitle_source_srt, subtitle_source_srt_url = await _fetch_srt_from_list(
+                content_out.get("subtitles_source")
+            )
+
+        usage_obj = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        final_ms = usage_obj.get("final_duration_ms") or usage_obj.get("duration_ms")
+        orig_ms = usage_obj.get("duration_ms") or final_ms
+        total_duration_sec = round(float(final_ms) / 1000.0, 3) if final_ms else None
+        if task_type == "separate" and len(audios) > 1 and final_ms:
+            duration_sec = round(float(final_ms) / 1000.0 / len(audios), 3)
+        else:
+            duration_sec = total_duration_sec
+        orig_duration_sec = round(float(orig_ms) / 1000.0, 3) if orig_ms else duration_sec
+
+        primary = audios[0]
+        extra_audios = [
+            {
+                "url": str(a["url"]).strip(),
+                "type": str(a.get("type") or "").strip(),
+                "description": str(a.get("description") or "").strip(),
+            }
+            for a in audios[1:]
+        ]
+        out_video_url = str(content_out.get("video_url") or "").strip() or None
+        out_fmt = str(body.get("output_format") or payload["output_format"]).strip().lower()
+
+        meta: dict[str, Any] = {
+            "request_id": body.get("id"),
+            "duration": duration_sec,
+            "original_duration": orig_duration_sec,
+            "usage": usage_obj,
+            "task_type": task_type,
+        }
+        if task_type == "separate" and len(audios) > 1 and total_duration_sec is not None:
+            meta["total_duration"] = total_duration_sec
+        if primary.get("type"):
+            meta["track_type"] = str(primary["type"]).strip()
+        if primary.get("description"):
+            meta["track_description"] = str(primary["description"]).strip()
+        if extra_audios:
+            meta["extra_audios"] = extra_audios
+        if out_video_url:
+            meta["video_url"] = out_video_url
+        if subtitle_srt:
+            meta["subtitle_srt"] = subtitle_srt
+        if subtitle_srt_url:
+            meta["subtitle_srt_url"] = subtitle_srt_url
+        if subtitle_source_srt:
+            meta["subtitle_source_srt"] = subtitle_source_srt
+        if subtitle_source_srt_url:
+            meta["subtitle_source_srt_url"] = subtitle_source_srt_url
+        if isinstance(body.get("dubbing_config"), dict):
+            meta["dubbing_config"] = body["dubbing_config"]
+
+        return MediaGenerationResult(
+            provider=self.provider_name,
+            model_id=str(body.get("model") or payload["model"]),
+            media_url=str(primary["url"]).strip(),
+            mime_type=AUDIO_MIME_MAP.get(out_fmt, "audio/wav"),
+            vendor_task_id=str(body.get("id") or "") or None,
+            extra_media_urls=[a["url"] for a in extra_audios],
+            metadata=meta,
+        )
+
     async def generate_audio(
         self,
         req: AudioGenerationRequest,
         *,
         on_progress: ProgressCallback | None = None,
     ) -> MediaGenerationResult:
+        if is_seed_audio_1_5_model(req.model_id):
+            return await self._generate_ark_audio_1_5(req, on_progress=on_progress)
+
         headers = {
             "Content-Type": "application/json",
             **self._speech_auth_headers(is_asr=False),

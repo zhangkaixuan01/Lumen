@@ -338,19 +338,39 @@ export interface PolishNodePromptResponse {
   model_id: string;
 }
 
+export interface PolishNodePromptOptions {
+  model?: string;
+  audio_task_type?: string;
+}
+
 export async function polishNodePromptApi(
   nodeId: string,
   prompt: string,
   modality?: 'image' | 'video' | 'audio' | 'text' | string,
   params?: Record<string, unknown>,
+  options?: PolishNodePromptOptions,
 ): Promise<PolishNodePromptResponse> {
+  const effectiveModel =
+    options?.model ?? (typeof params?.model === 'string' ? params.model : undefined);
+  const effectiveAudioTaskType =
+    options?.audio_task_type ??
+    (typeof params?.audio_task_type === 'string' ? params.audio_task_type : undefined);
+  const mergedParams =
+    params || effectiveAudioTaskType
+      ? {
+          ...(params ?? {}),
+          ...(effectiveAudioTaskType ? { audio_task_type: effectiveAudioTaskType } : {}),
+        }
+      : undefined;
   const res = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/polish-prompt`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       prompt,
       ...(modality ? { modality } : {}),
-      ...(params ? { params } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(effectiveAudioTaskType ? { audio_task_type: effectiveAudioTaskType } : {}),
+      ...(mergedParams ? { params: mergedParams } : {}),
     }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, 'AI 扩写润色提示词失败'));

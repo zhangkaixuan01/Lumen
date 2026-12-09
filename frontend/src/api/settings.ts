@@ -3,7 +3,9 @@ import { API_BASE, authHeaders, parseErrorMessage } from './client';
 export type ProviderSettingKey =
   | 'deepseek_api_key'
   | 'volcengine_ark_api_key'
-  | 'volcengine_speech_api_key';
+  | 'volcengine_speech_api_key'
+  | 'dashscope_api_key'
+  | 'dashscope_endpoint';
 
 export interface ProviderFieldState {
   value: string;
@@ -15,6 +17,7 @@ export interface ProviderSettingsData {
   deepseek_enabled: boolean;
   ark_enabled: boolean;
   speech_enabled: boolean;
+  dashscope_enabled: boolean;
 }
 
 export async function fetchProviderSettingsApi(): Promise<ProviderSettingsData> {
@@ -65,7 +68,7 @@ export async function fetchDeepSeekBalanceApi(draftApiKey?: string): Promise<Dee
 export interface VolcengineModelStatusItem {
   model_id: string;
   label: string;
-  category: 'llm' | 'image' | 'video';
+  category: 'llm' | 'image' | 'video' | 'audio';
   status: 'available' | 'not_activated' | 'not_found' | 'auth_error' | 'quota_error' | 'error';
   detail: string;
 }
@@ -86,5 +89,32 @@ export async function checkVolcengineModelsApi(
     body: JSON.stringify(trimmed ? { api_key: trimmed } : {}),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '检测火山模型开通状态失败'));
+  return res.json();
+}
+
+export interface DashScopeCheckResult {
+  ok: boolean;
+  status: 'available' | 'auth_error' | 'invalid_endpoint' | 'unreachable' | 'error';
+  detail: string;
+  resolved_base_url: string;
+  checked_at: string;
+  console_url: string;
+}
+
+export async function checkDashScopeConnectionApi(opts?: {
+  apiKey?: string;
+  endpoint?: string;
+}): Promise<DashScopeCheckResult> {
+  const body: Record<string, string> = {};
+  const k = opts?.apiKey?.trim();
+  const ep = opts?.endpoint?.trim();
+  if (k) body.api_key = k;
+  if (ep) body.endpoint = ep;
+  const res = await fetch(`${API_BASE}/settings/providers/dashscope/check`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '检测阿里云百炼连通状态失败'));
   return res.json();
 }

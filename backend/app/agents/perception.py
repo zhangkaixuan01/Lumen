@@ -151,6 +151,8 @@ def _detect_mime_type(data: bytes | None, *, hint_mime: str = "", url: str = "")
             return "audio/flac"
         if data.startswith(b"OggS"):
             return "audio/ogg"
+        if len(data) >= 12 and data[4:12] == b"ftypqt  ":
+            return "video/quicktime"
 
     clean_hint = hint_mime.split(";", 1)[0].strip().lower()
     if clean_hint and clean_hint != "application/octet-stream":

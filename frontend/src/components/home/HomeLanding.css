@@ -18,57 +18,69 @@
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
-  /* Progressive elliptical falloff: lush in the center stage, smoothly dissolving before viewport edges */
+  /* Generous outer viewport fade: keeps the large organic cloud breathing cleanly inside clean white margins */
   -webkit-mask-image: radial-gradient(
-    52% 52% at 50% 42%,
+    86% 88% at 50% 46%,
     #000 0%,
-    rgba(0, 0, 0, 0.98) 36%,
-    rgba(0, 0, 0, 0.64) 60%,
-    rgba(0, 0, 0, 0.2) 78%,
-    rgba(0, 0, 0, 0.03) 91%,
+    rgba(0, 0, 0, 0.98) 62%,
+    rgba(0, 0, 0, 0.68) 82%,
+    rgba(0, 0, 0, 0.16) 94%,
     transparent 100%
   );
   mask-image: radial-gradient(
-    52% 52% at 50% 42%,
+    86% 88% at 50% 46%,
     #000 0%,
-    rgba(0, 0, 0, 0.98) 36%,
-    rgba(0, 0, 0, 0.64) 60%,
-    rgba(0, 0, 0, 0.2) 78%,
-    rgba(0, 0, 0, 0.03) 91%,
+    rgba(0, 0, 0, 0.98) 62%,
+    rgba(0, 0, 0, 0.68) 82%,
+    rgba(0, 0, 0, 0.16) 94%,
     transparent 100%
   );
 }
 
-/* Moderate blur preserves curling smoke ribbons & folded silk creases without hard edges */
+/* Base organic cloud layer: creamy wet-on-wet watercolor blur for seamless inter-color transitions */
 .lm-home-aurora-canvas {
   position: absolute;
-  inset: -4%;
-  width: 108%;
-  height: 108%;
-  filter: blur(22px) saturate(1.16);
+  inset: -8%;
+  width: 116%;
+  height: 116%;
+  filter: blur(48px) saturate(1.04);
   transform: translate3d(0, 0, 0);
   will-change: transform;
 }
 
 .dark .lm-home-aurora-canvas {
-  filter: blur(25px) saturate(1.2);
+  filter: blur(52px) saturate(1.1);
 }
 
-/* Gentle center readability cushion so headline ink stays crisp while smoke swirls all around */
+/* Fine airbrushed mist micro-grain: soft-light is mathematically invisible on pure #fff, so it naturally adheres to the morphing cloud */
+.lm-home-aurora-grain {
+  position: absolute;
+  inset: 0;
+  opacity: 0.16;
+  mix-blend-mode: soft-light;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.9'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+.dark .lm-home-aurora-grain {
+  opacity: 0.08;
+}
+
+/* Gentle center readability cushion so headline ink stays crisp while organic pigment rolls behind */
 .lm-home-aurora-veil {
   position: absolute;
   inset: 0;
   background: radial-gradient(
-    360px 165px at 50% 26%,
-    rgba(255, 255, 255, 0.25) 0%,
+    420px 200px at 50% 35%,
+    rgba(255, 255, 255, 0.34) 0%,
     rgba(255, 255, 255, 0) 100%
   );
 }
 
 .dark .lm-home-aurora-veil {
   background: radial-gradient(
-    420px 200px at 50% 27%,
-    rgba(6, 7, 10, 0.32) 0%,
+    440px 210px at 50% 35%,
+    rgba(6, 7, 10, 0.34) 0%,
     rgba(6, 7, 10, 0) 100%
   );
 }

@@ -176,6 +176,8 @@ export interface SegmentedOption<T extends string> {
   value: T;
   label: ReactNode;
   icon?: ReactNode;
+  disabled?: boolean;
+  title?: string;
 }
 
 export interface SegmentedControlProps<T extends string> {
@@ -205,19 +207,26 @@ export function SegmentedControl<T extends string>({
     >
       {options.map((opt) => {
         const active = opt.value === value;
+        const isDisabled = Boolean(opt.disabled);
         return (
           <button
             key={opt.value}
             type="button"
             role="tab"
             aria-selected={active}
-            onClick={() => onChange(opt.value)}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${itemH} ${
+            disabled={isDisabled}
+            title={opt.title}
+            onClick={() => {
+              if (!isDisabled) onChange(opt.value);
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-all duration-150 ${itemH} ${
               fullWidth ? 'flex-1' : ''
             } ${
-              active
-                ? 'bg-panel text-fg shadow-lm-sm'
-                : 'text-fg-muted hover:text-fg'
+              isDisabled
+                ? 'cursor-not-allowed opacity-45 text-fg-faint'
+                : active
+                  ? 'cursor-pointer bg-panel text-fg shadow-lm-sm'
+                  : 'cursor-pointer text-fg-muted hover:text-fg'
             }`}
           >
             {opt.icon}

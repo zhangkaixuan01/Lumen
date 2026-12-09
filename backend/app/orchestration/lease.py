@@ -257,10 +257,16 @@ def _merge_single_changeset_entry(mem_e: dict[str, Any], db_e: dict[str, Any]) -
         "spawned_subtitle_edge_id",
         "updated_subtitle_group_id",
         "updated_layer_group_id",
+        "updated_audio_derived_group_id",
     ):
         if db_e.get(field_name) and not out.get(field_name):
             out[field_name] = db_e[field_name]
-    for list_field in ("spawned_layer_node_ids", "spawned_layer_edge_ids"):
+    for list_field in (
+        "spawned_layer_node_ids",
+        "spawned_layer_edge_ids",
+        "spawned_audio_derived_node_ids",
+        "spawned_audio_derived_edge_ids",
+    ):
         db_vals = db_e.get(list_field)
         mem_vals = out.get(list_field)
         if isinstance(db_vals, list) and db_vals:

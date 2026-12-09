@@ -1760,14 +1760,57 @@ async def run_canvas_agent_session(
                             )
                         cnt = deps.node_retry_counts.get(tr.target_node_id or "", 1)
                         cap_note = "（已达单节点重试上限 2 次，禁止继续重试）" if cnt >= 2 else ""
-                        policy_note = (
-                            "（内容审核未通过，请勿用相同提示词重试，直接向用户说明）"
-                            if any(
-                                k in (tr.error_message or "").lower()
-                                for k in ("policy", "safety", "sensitive", "审核", "违规")
+                        err_low = (tr.error_message or "").lower()
+                        is_input_portrait_privacy = any(
+                            k in err_low
+                            for k in (
+                                "privacyinformation",
+                                "privacy_information",
+                                "may contain real person",
+                                "真人人脸",
+                                "真人肖像",
+                                "输入素材含真人",
+                                "肖像",
+                                "人像拒审",
+                                "实名授权",
                             )
-                            else ""
                         )
+                        is_output_safety = (not is_input_portrait_privacy) and any(
+                            k in err_low
+                            for k in (
+                                "outputimagesensitivecontentdetected",
+                                "outputvideosensitivecontentdetected",
+                                "outputaudiosensitivecontentdetected",
+                                "outputtextsensitivecontentdetected",
+                                "deepfake",
+                                "输出内容",
+                                "生成结果",
+                            )
+                        )
+                        is_general_policy = (
+                            not is_input_portrait_privacy and not is_output_safety
+                        ) and any(
+                            k in err_low
+                            for k in ("policy", "safety", "sensitive", "审核", "违规", "moderation")
+                        )
+                        if is_input_portrait_privacy:
+                            policy_note = (
+                                "（输入素材触发真人肖像/隐私合规拒审：修改提示词措辞无法解决，严禁仅改词重试！"
+                                "请改用预置虚拟人像 asset://、同账号 30 天内纯 Seedream 零图 T2I 未剪裁原图、"
+                                "或已授权入库的真人 asset:// 资产，或直接向用户说明并请其更换合规素材）"
+                            )
+                        elif is_output_safety:
+                            policy_note = (
+                                "（生成输出内容触发安全审核拦截：可适当调整提示词表述、景别构图或动作后重试一次，"
+                                "若仍未通过则直接向用户说明）"
+                            )
+                        elif is_general_policy:
+                            policy_note = (
+                                "（内容审核未通过：请勿用相同提示词原样重试；若系输入素材违规请更换合规素材，"
+                                "若系提示词/构图问题可微调表述后重试一次，或直接向用户说明）"
+                            )
+                        else:
+                            policy_note = ""
                         rep_lines.append(
                             f"- [失败] {al}「{tr.title}」: "
                             f"{tr.error_message or '未知错误'}{cap_note}{policy_note}"
@@ -1776,8 +1819,9 @@ async def run_canvas_agent_session(
                         done_nodes.append(nd)
                         nd_out = dict(nd.output or {})
                         meta_bits_gd: list[str] = [nd.node_type]
-                        if nd.node_type == "audio" and nd_out.get("duration") is not None:
-                            meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
+                        if nd.node_type == "audio":
+                            if nd_out.get("duration") is not None:
+                                meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
                             sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
                             sub_nd = (
                                 next((en for en in existing_nodes if en.id == sub_nid), None)
@@ -1789,6 +1833,36 @@ async def run_canvas_agent_session(
                             if sub_nd is not None:
                                 sub_al = deps.aliases.register_node(sub_nd)
                                 meta_bits_gd.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
+                            if nd_out.get("spawned_audio_derived_node_ids"):
+                                derived_labels: list[str] = []
+                                for raw_dnid in list(
+                                    nd_out.get("spawned_audio_derived_node_ids") or []
+                                ):
+                                    dnid_s = str(raw_dnid or "").strip()
+                                    if not dnid_s:
+                                        continue
+                                    d_nd = next(
+                                        (en for en in existing_nodes if en.id == dnid_s), None
+                                    )
+                                    if d_nd is None:
+                                        d_nd = await db.get(CanvasNode, dnid_s)
+                                    if d_nd is not None:
+                                        d_al = deps.aliases.register_node(d_nd)
+                                        derived_labels.append(f"{d_al}「{d_nd.title}」")
+                                        if all(d.id != d_nd.id for d in done_nodes):
+                                            done_nodes.append(d_nd)
+                                if derived_labels:
+                                    meta_bits_gd.append(
+                                        f"已派生分轨/视频节点: {'、'.join(derived_labels)}"
+                                    )
+                            if nd_out.get("dubbed_video_error"):
+                                meta_bits_gd.append(
+                                    f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}"
+                                )
+                            if nd_out.get("partial_stem_errors"):
+                                meta_bits_gd.append(
+                                    f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项"
+                                )
                         elif nd.node_type == "video":
                             if nd_out.get("duration") is not None:
                                 meta_bits_gd.append(f"{nd_out['duration']}s")
@@ -2432,6 +2506,24 @@ async def run_canvas_agent_session(
                     else "未开启（请勿调用 web_search / web_fetch）"
                 )
             )
+            m_cfg_s = getattr(models, "settings", None)
+            if m_cfg_s is not None and not allow_sandbox:
+                eng_bits: list[str] = []
+                if getattr(m_cfg_s, "volcengine_ark_api_key", ""):
+                    eng_bits.append("火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5音频)")
+                if getattr(m_cfg_s, "dashscope_api_key", "") and getattr(
+                    m_cfg_s, "dashscope_base_url", ""
+                ):
+                    eng_bits.append("阿里云百炼(HappyWan/HappyWan Prime 2~45s视频)")
+                if getattr(m_cfg_s, "volcengine_speech_api_key", "") or (
+                    getattr(m_cfg_s, "volcengine_speech_app_id", "")
+                    and getattr(m_cfg_s, "volcengine_speech_access_token", "")
+                ):
+                    eng_bits.append("火山语音(Seed Audio 1.0)")
+                entry_parts.append(
+                    "已配置媒体引擎: "
+                    + (" | ".join(eng_bits) if eng_bits else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）")
+                )
             if init_perc_ctx:
                 entry_parts.append(init_perc_ctx)
             if att_block:

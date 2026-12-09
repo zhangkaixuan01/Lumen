@@ -96,6 +96,9 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "seed",
     "vendor_task_id",
     "is_draft",
+    "track_type",
+    "track_description",
+    "dubbed_video_url",
 )
 
 
@@ -142,9 +145,12 @@ NODE_MODEL_CATALOG: dict[str, tuple[tuple[str, str], ...]] = {
         ("volcengine:doubao-seedance-2-5-260628", "Seedance 2.5"),
         ("volcengine:doubao-seedance-2-5-flash", "Seedance 2.5 Flash"),
         ("volcengine:doubao-seedance-2-0", "Seedance 2.0"),
+        ("dashscope:happywan", "HappyWan"),
+        ("dashscope:happywan-prime", "HappyWan Prime"),
     ),
     "audio": (
         ("volcengine:seed-audio-1.0", "Seed Audio 1.0"),
+        ("volcengine:doubao-seed-audio-1-5-261128", "Seed Audio 1.5"),
         ("deepseek:deepseek-tts", "DeepSeek TTS"),
     ),
     "text": (
@@ -329,9 +335,385 @@ def user_explicitly_named_flagship_model(modality: str, user_text: str) -> bool:
                 "seedance2.0",
                 "seedance-2.0",
                 "doubao-seedance-2-0",
+                "happywan",
+                "happy-wan",
+                "happywan-prime",
+                "happywan prime",
+                "happy-wan-prime",
+                "阿里云百炼",
+                "百炼",
             )
         )
     return False
+
+
+_NEGATED_HAPPYWAN_RE = re.compile(
+    r"(?:不要用?|不用|别用|勿用|非)\s*(?:阿里云)?(?:百炼|happy-?wan(?:\s*prime)?)",
+    re.IGNORECASE,
+)
+_NEGATED_AUDIO_1_0_RE = re.compile(
+    r"(?:不要用?|不用|别用|勿用|非)\s*(?:seed[-\s]*audio[-\s]*1[.-]0|音频\s*1\.0|1\.0)",
+    re.IGNORECASE,
+)
+_NEGATED_AUDIO_1_5_RE = re.compile(
+    r"(?:不要用?|不用|别用|勿用|非)\s*(?:doubao-)?(?:seed[-\s]*audio[-\s]*1[.-]5|音频\s*1\.5|1\.5)",
+    re.IGNORECASE,
+)
+_EXPLICIT_BARE_AUDIO_1_0_RE = re.compile(
+    r"(?<![0-9a-z.])(?<!语速)(?<!倍速)(?<!音量)1\.0(?!\s*[秒s倍])(?![0-9a-z.])",
+    re.IGNORECASE,
+)
+_PURE_INSTRUMENTAL_OR_SFX_KEYWORDS = (
+    "纯音乐",
+    "纯钢琴",
+    "纯伴奏",
+    "无对白",
+    "无人声",
+    "纯音效",
+    "环境音效",
+    "雨声",
+    "bgm",
+    "instrumental",
+    "sound effect",
+)
+_PURE_MUSIC_SFX_NODE_KEYWORDS = (
+    *_PURE_INSTRUMENTAL_OR_SFX_KEYWORDS,
+    "背景音乐",
+    "配乐",
+    "音效",
+    "环境音",
+    "氛围音乐",
+    "拟音",
+    "soundtrack",
+    "ambient",
+    "sfx",
+)
+_SPOKEN_DIALOGUE_CUES = (
+    "旁白",
+    "配音",
+    "对白",
+    "台词",
+    "朗读",
+    "独白",
+    "播报",
+    "解说",
+    "人声",
+    "说道",
+    "voiceover",
+    "narration",
+    "dialogue",
+)
+_QUOTED_DIALOGUE_RE = re.compile(r'[“"「『][^”"」』]{2,}[”"」』]')
+
+
+def _extract_duration_int(raw_dur: Any) -> int:
+    if raw_dur is None:
+        return 0
+    s = str(raw_dur).strip()
+    if s == "-1":
+        return -1
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        m = re.search(r"\d+", s)
+        return int(m.group(0)) if m else 0
+
+
+def _coerce_param_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def sync_video_mode_params(
+    merged_params: dict[str, Any],
+    incoming_patch: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Keep `video_mode`, `omni_reference_task_type`, and frame params synchronized when patching video params."""
+    if not isinstance(incoming_patch, dict):
+        return merged_params
+    has_explicit_omni = (
+        "omni_reference_task_type" in incoming_patch
+        and incoming_patch.get("omni_reference_task_type") is not None
+        and str(incoming_patch.get("omni_reference_task_type") or "").strip() != ""
+    )
+    if has_explicit_omni:
+        omni_val = str(incoming_patch.get("omni_reference_task_type") or "").strip().lower()
+        if "video_mode" not in incoming_patch and omni_val in ("edit", "extend", "reference", "auto"):
+            merged_params["video_mode"] = "reference" if omni_val == "auto" else omni_val
+    elif "omni_reference_task_type" in incoming_patch:
+        merged_params.pop("omni_reference_task_type", None)
+        if "video_mode" not in incoming_patch and str(
+            merged_params.get("video_mode") or ""
+        ).strip().lower() in ("edit", "extend"):
+            merged_params["video_mode"] = "reference"
+
+    if "video_mode" in incoming_patch and not has_explicit_omni:
+        vm = str(incoming_patch.get("video_mode") or "").strip().lower()
+        if vm in ("edit", "extend"):
+            merged_params["omni_reference_task_type"] = vm
+        elif vm in ("first_last", "reference"):
+            merged_params.pop("omni_reference_task_type", None)
+
+    eff_vm = str(
+        merged_params.get("omni_reference_task_type") or merged_params.get("video_mode") or ""
+    ).strip().lower()
+    if eff_vm in ("reference", "edit", "extend", "auto"):
+        for fk in ("first_frame_url", "last_frame_url", "first_frame", "last_frame"):
+            incoming_val = incoming_patch.get(fk)
+            has_truthy_incoming = (
+                fk in incoming_patch
+                and incoming_val is not None
+                and (
+                    bool(str(incoming_val).strip())
+                    if isinstance(incoming_val, str)
+                    else bool(incoming_val)
+                )
+            )
+            if not has_truthy_incoming:
+                merged_params.pop(fk, None)
+
+    return merged_params
+
+
+def can_downgrade_video_model(
+    target_model: str | None,
+    *,
+    ref_image_count: int = 0,
+    ref_video_count: int = 0,
+    ref_audio_count: int = 0,
+    params: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Validate whether a video task/node can safely switch/downgrade to `target_model`.
+
+    Checks Seedance 2.5 Flash & Seedance 2.0 hard protocol limits (reference counts, resolution,
+    duration, output format, draft / draft_task_id, and Seedance 2.0 pure-audio prohibition).
+    Returns `(allowed, chinese_reason_or_None)`.
+    """
+    p = dict(params) if isinstance(params, dict) else {}
+    raw_t = str(target_model or "").strip()
+    norm_t, _ = normalize_node_model_spec("video", raw_t) if raw_t else (None, None)
+    t_low = (norm_t or raw_t).strip().lower().replace("_", "-")
+    if not t_low:
+        return True, None
+
+    p_imgs = p.get("reference_images")
+    p_vids = p.get("reference_videos")
+    p_auds = p.get("reference_audios")
+    eff_img = max(int(ref_image_count or 0), len(p_imgs) if isinstance(p_imgs, list) else 0)
+    eff_vid = max(int(ref_video_count or 0), len(p_vids) if isinstance(p_vids, list) else 0)
+    eff_aud = max(int(ref_audio_count or 0), len(p_auds) if isinstance(p_auds, list) else 0)
+    raw_mode = str(
+        p.get("omni_reference_task_type") or p.get("video_mode") or ""
+    ).strip().lower()
+    has_param_frames = raw_mode not in ("reference", "edit", "extend") and bool(
+        str(p.get("first_frame_url") or "").strip()
+        or str(p.get("last_frame_url") or "").strip()
+        or str(p.get("first_frame") or "").strip()
+        or str(p.get("last_frame") or "").strip()
+    )
+
+    res_low = str(p.get("resolution") or "").strip().lower()
+    out_fmt = str(p.get("output_format") or "").strip().lower()
+    is_draft = _coerce_param_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
+    draft_task_id = str(p.get("draft_task_id") or "").strip()
+    dur_val = _extract_duration_int(p.get("duration"))
+
+    is_happywan = (
+        t_low.startswith(("dashscope:", "bailian:"))
+        or "happywan" in t_low
+        or "happy-wan" in t_low
+    )
+    if is_happywan:
+        reasons_hw: list[str] = []
+        if draft_task_id:
+            reasons_hw.append("HappyWan 不支持 Seedance 2.5 样片升清（draft_task），请保持 Seedance 2.5 旗舰版")
+        if is_draft:
+            reasons_hw.append("HappyWan 不支持 Seedance 2.5 样片模式（is_draft），请保持 Seedance 2.5 旗舰版")
+        if res_low == "4k":
+            reasons_hw.append("HappyWan 最高仅支持 1080p 分辨率，不支持 4k")
+        if out_fmt == "mov":
+            reasons_hw.append("HappyWan 仅支持 mp4 封装，不支持 mov 格式")
+        if dur_val > 45:
+            reasons_hw.append(f"HappyWan 最长仅支持 45 秒视频（当前 {dur_val} 秒）")
+        if eff_img > 50 or eff_vid > 10 or eff_aud > 10 or (eff_img + eff_vid + eff_aud) > 70:
+            reasons_hw.append(
+                "参考素材超出 HappyWan 上限（最多 50 图 / 10 视 / 10 音、总计 ≤70，"
+                f"当前 {eff_img} 图 / {eff_vid} 视 / {eff_aud} 音）"
+            )
+        if reasons_hw:
+            return False, "；".join(reasons_hw)
+        return True, None
+
+    is_2_0 = (
+        "seedance-2-0" in t_low
+        or "seedance-2.0" in t_low
+        or "seedance2.0" in t_low
+        or "seedance2-0" in t_low
+    )
+    if is_2_0:
+        reasons: list[str] = []
+        if draft_task_id:
+            reasons.append("Seedance 2.0 不支持样片升清（draft_task），请保持 Seedance 2.5 旗舰版")
+        if is_draft:
+            reasons.append("Seedance 2.0 不支持样片模式（is_draft），请保持 Seedance 2.5 旗舰版")
+        if out_fmt == "mov":
+            reasons.append("Seedance 2.0 仅支持 mp4 封装，不支持 mov 格式")
+        if dur_val > 15:
+            reasons.append(f"Seedance 2.0 最长仅支持 15 秒视频（当前 {dur_val} 秒）")
+        if ("fast" in t_low or "mini" in t_low) and res_low in ("1080p", "4k"):
+            reasons.append(f"当前 Seedance 2.0 轻量版不支持 {res_low} 分辨率（最高 720p）")
+        if eff_img > 9 or eff_vid > 3 or eff_aud > 3 or (eff_img + eff_vid + eff_aud) > 15:
+            reasons.append(
+                "参考素材超出 Seedance 2.0 上限（最多 9 图 / 3 视 / 3 音、总计 ≤15，"
+                f"当前 {eff_img} 图 / {eff_vid} 视 / {eff_aud} 音）"
+            )
+        if eff_aud > 0 and eff_img == 0 and eff_vid == 0 and not has_param_frames:
+            reasons.append(
+                "Seedance 2.0 不支持纯音频参考（须至少包含 1 张参考图或 1 段参考视频），请保持 Seedance 2.5"
+            )
+        if reasons:
+            return False, "；".join(reasons)
+        return True, None
+
+    is_2_5_flash = "flash" in t_low
+    if is_2_5_flash:
+        reasons_f: list[str] = []
+        if draft_task_id:
+            reasons_f.append("Seedance 2.5 Flash 不支持样片升清（draft_task），请保持 Seedance 2.5 旗舰版")
+        if is_draft:
+            reasons_f.append("Seedance 2.5 Flash 不支持样片模式（is_draft），请保持 Seedance 2.5 旗舰版")
+        if dur_val > 30:
+            reasons_f.append(f"Seedance 2.5 Flash 最长仅支持 30 秒视频（当前 {dur_val} 秒）")
+        if res_low in ("1080p", "4k"):
+            reasons_f.append(f"Seedance 2.5 Flash 仅支持 480p / 720p 分辨率，不支持 {res_low}")
+        if eff_img > 10 or eff_vid > 5 or eff_aud > 5 or (eff_img + eff_vid + eff_aud) > 20:
+            reasons_f.append(
+                "参考素材超出 Seedance 2.5 Flash 上限（最多 10 图 / 5 视 / 5 音、总计 ≤20，"
+                f"当前 {eff_img} 图 / {eff_vid} 视 / {eff_aud} 音）"
+            )
+        if reasons_f:
+            return False, "；".join(reasons_f)
+        return True, None
+
+    reasons_25: list[str] = []
+    if dur_val > 30:
+        reasons_25.append(f"Seedance 2.5 旗舰版最长仅支持 30 秒视频（当前 {dur_val} 秒）")
+    if eff_img > 30 or eff_vid > 10 or eff_aud > 10 or (eff_img + eff_vid + eff_aud) > 50:
+        reasons_25.append(
+            "参考素材超出 Seedance 2.5 旗舰版上限（最多 30 图 / 10 视 / 10 音、总计 ≤50，"
+            f"当前 {eff_img} 图 / {eff_vid} 视 / {eff_aud} 音）"
+        )
+    if reasons_25:
+        return False, "；".join(reasons_25)
+    return True, None
+
+
+def can_downgrade_audio_model(
+    target_model: str | None,
+    *,
+    ref_image_count: int = 0,
+    ref_video_count: int = 0,
+    ref_audio_count: int = 0,
+    params: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Validate whether an audio task/node can safely switch/downgrade to `target_model`.
+
+    Blocks downgrading Seed Audio 1.5 exclusive features (separate/dubbing, reference video,
+    >3 reference audios, `speaker://`/`file://` URIs, and voice+image TI2A) to Seed Audio 1.0
+    or DeepSeek TTS. Returns `(allowed, chinese_reason_or_None)`.
+    """
+    from app.providers.volcengine.audio import is_seed_audio_1_5_model
+
+    p = dict(params) if isinstance(params, dict) else {}
+    raw_t = str(target_model or "").strip()
+    if not raw_t:
+        return True, None
+    norm_t, _ = normalize_node_model_spec("audio", raw_t)
+    eff_t = (norm_t or raw_t).strip()
+    if is_seed_audio_1_5_model(eff_t):
+        return True, None
+
+    target_label = format_node_model_label(eff_t) or eff_t
+    reasons: list[str] = []
+
+    raw_task = str(p.get("audio_task_type") or "").strip().lower()
+    raw_purpose = str(p.get("purpose") or "").strip().lower()
+    sep_tokens = ("separate", "split", "stem", "stems")
+    dub_tokens = ("dubbing", "dub", "translate_dub")
+    dub_cfg = p.get("dubbing_config")
+    has_non_empty_dub_cfg = (
+        (isinstance(dub_cfg, dict) and len(dub_cfg) > 0)
+        or (isinstance(dub_cfg, str) and bool(dub_cfg.strip()))
+        or (bool(dub_cfg) and not isinstance(dub_cfg, (dict, str)))
+    )
+    if raw_task in sep_tokens or raw_purpose in sep_tokens:
+        reasons.append(f"{target_label} 不支持音频分轨（separate），请保持 Seed Audio 1.5")
+    if (
+        raw_task in dub_tokens
+        or raw_purpose in dub_tokens
+        or (has_non_empty_dub_cfg and raw_task != "generate")
+    ):
+        reasons.append(f"{target_label} 不支持视频翻配（dubbing），请保持 Seed Audio 1.5")
+
+    p_vids = list(
+        dict.fromkeys(
+            [
+                *_as_str_list(p.get("reference_videos")),
+                *_as_str_list(p.get("reference_video_url")),
+            ]
+        )
+    )
+    eff_vid = max(int(ref_video_count or 0), len(p_vids))
+    if eff_vid > 0:
+        reasons.append(f"{target_label} 不支持参考视频配音（TV2A/TAV2A），请保持 Seed Audio 1.5")
+
+    p_auds = list(
+        dict.fromkeys(
+            [
+                *_as_str_list(p.get("reference_audios")),
+                *_as_str_list(p.get("reference_audio_url")),
+                *_as_str_list(p.get("reference_audio_urls")),
+            ]
+        )
+    )
+    eff_aud = max(int(ref_audio_count or 0), len(p_auds))
+    if eff_aud > 3:
+        reasons.append(
+            f"参考音频数量超出 {target_label} 上限（最多 3 段，当前 {eff_aud} 段），请保持 Seed Audio 1.5"
+        )
+
+    uri_candidates: list[str] = [
+        *(str(p.get(k) or "").strip() for k in ("voice_id", "voice_type", "speaker", "voice")),
+        *p_auds,
+    ]
+    if any(u.lower().startswith(("speaker://", "file://")) for u in uri_candidates if u):
+        reasons.append(
+            f"{target_label} 不支持 speaker:// 或 file:// 专属音色/资产引用，请保持 Seed Audio 1.5"
+        )
+
+    p_imgs = list(
+        dict.fromkeys(
+            [
+                *_as_str_list(p.get("reference_images")),
+                *_as_str_list(p.get("reference_image_url")),
+                *_as_str_list(p.get("image_url")),
+            ]
+        )
+    )
+    eff_img = max(int(ref_image_count or 0), len(p_imgs))
+    if raw_purpose not in ("music", "sfx") and eff_img > 0:
+        reasons.append(
+            f"{target_label} 不支持看图配音（TI2A，voice + 参考图），请保持 Seed Audio 1.5 或将用途切为 music"
+        )
+
+    if reasons:
+        return False, "；".join(reasons)
+    return True, None
 
 
 def enforce_economy_tier_model_guard(
@@ -341,6 +723,9 @@ def enforce_economy_tier_model_guard(
     media_tier: str | None,
     user_text: str = "",
     params: dict[str, Any] | None = None,
+    ref_image_count: int = 0,
+    ref_video_count: int = 0,
+    ref_audio_count: int = 0,
 ) -> tuple[str | None, bool]:
     """When user explicitly selected `media_tier == 'economy'`, ignore LLM flagship model overrides
     unless the latest user turn explicitly named that flagship model (or a hard capability requires it).
@@ -357,10 +742,40 @@ def enforce_economy_tier_model_guard(
     p = dict(params) if isinstance(params, dict) else {}
     if mod == "image" and bool(p.get("layer_decomposition")):
         return explicit_model, False
+    if mod == "video" and explicit_model.lower().startswith("dashscope:"):
+        # Never cross-provider hijack Bailian HappyWan to Volcengine Seedance!
+        # `dashscope:happywan` is already Bailian's standard/economy tier; only downshift Prime -> standard.
+        if "prime" in explicit_model.lower():
+            u_turn = _extract_latest_turn_text(user_text).lower()
+            if any(
+                k in u_turn
+                for k in (
+                    "happywan-prime",
+                    "happywan prime",
+                    "happy-wan-prime",
+                    "happywanprime",
+                    "happywan优速",
+                    "happywan 优速",
+                    "优速版",
+                )
+            ):
+                return explicit_model, False
+            return "dashscope:happywan", True
+        return explicit_model, False
     if "flash" in explicit_model.lower():
         return explicit_model, False
     if user_explicitly_named_flagship_model(mod, user_text):
         return explicit_model, False
+    if mod == "video":
+        ok_down, _ = can_downgrade_video_model(
+            ECONOMY_NODE_MODELS["video"],
+            ref_image_count=ref_image_count,
+            ref_video_count=ref_video_count,
+            ref_audio_count=ref_audio_count,
+            params=p,
+        )
+        if not ok_down:
+            return explicit_model, False
     return ECONOMY_NODE_MODELS[mod], True
 
 
@@ -385,42 +800,186 @@ def resolve_smart_default_node_model(
     batch_has_video: bool = False,
     has_inpaint_mask: bool = False,
     upstream_image_ref_count: int = 0,
+    upstream_video_ref_count: int = 0,
+    upstream_audio_ref_count: int = 0,
     has_multimodal_video_ref: bool = False,
     has_explicit_characters: bool = False,
     is_refining_existing_output: bool = False,
     remaining_budget_cny: float | None = None,
+    dashscope_enabled: bool | None = None,
+    ark_enabled: bool | None = None,
+    speech_enabled: bool | None = None,
 ) -> str:
     """Resolve the optimal default `<provider>:<model_id>` when a node has no user-pinned model."""
     from app.core.pricing import estimate_generation_cost_cny
 
     mod = str(modality or "").strip().lower()
+    p = dict(params) if isinstance(params, dict) else {}
+    u_low = _extract_latest_turn_text(user_text).lower()
+
+    if mod == "audio":
+        raw_purpose = str(p.get("purpose") or "").strip().lower()
+        raw_task_a = str(p.get("audio_task_type") or "").strip().lower()
+        purpose_a = raw_task_a or raw_purpose
+        u_aud_10 = _NEGATED_AUDIO_1_0_RE.sub("", u_low)
+        u_aud_15 = _NEGATED_AUDIO_1_5_RE.sub("", u_low)
+
+        node_requires_1_5 = (
+            purpose_a in ("separate", "split", "stem", "stems", "dubbing", "dub", "translate_dub")
+            or has_multimodal_video_ref
+            or bool(p.get("reference_video_url") or p.get("reference_videos") or p.get("dubbing_config"))
+        )
+        if node_requires_1_5:
+            return "volcengine:doubao-seed-audio-1-5-261128"
+
+        if any(
+            k in u_aud_10
+            for k in (
+                "seed-audio-1.0",
+                "seed-audio-1-0",
+                "seedaudio1.0",
+                "seed audio 1.0",
+                "音频1.0",
+                "音频 1.0",
+                "audio 1.0",
+                "audio-1.0",
+            )
+        ) or bool(_EXPLICIT_BARE_AUDIO_1_0_RE.search(u_aud_10)):
+            return "volcengine:seed-audio-1.0"
+
+        # Pure music / SFX node takes precedence over turn-level `u_low` keywords so mixed turns
+        # ("配音 + 背景音乐") never misroute a pure BGM/SFX node to Seed Audio 1.5!
+        has_quoted_dialogue = bool(_QUOTED_DIALOGUE_RE.search(prompt or ""))
+        has_audio_ref = bool(
+            p.get("reference_audio_urls")
+            or p.get("reference_audios")
+            or p.get("voice_id")
+            or p.get("voice_type")
+            or p.get("speaker")
+            or upstream_audio_ref_count > 0
+        )
+        node_tp_low = f"{title or ''} {prompt or ''}".strip().lower()
+        is_pure_bgm_or_sfx_node = (
+            raw_purpose in ("music", "sfx")
+            or (
+                purpose_a in ("", "generate")
+                and not has_audio_ref
+                and not has_quoted_dialogue
+                and bool(node_tp_low)
+                and any(k in node_tp_low for k in _PURE_MUSIC_SFX_NODE_KEYWORDS)
+                and not any(k in node_tp_low for k in _SPOKEN_DIALOGUE_CUES)
+            )
+        )
+        if is_pure_bgm_or_sfx_node and not (raw_purpose in ("music", "sfx") and has_quoted_dialogue):
+            return "volcengine:seed-audio-1.0"
+
+        if any(
+            k in u_aud_15
+            for k in (
+                "seed-audio-1.5",
+                "seed-audio-1-5",
+                "seedaudio1.5",
+                "seed audio 1.5",
+                "音频1.5",
+                "音频 1.5",
+                "doubao-seed-audio-1-5",
+                "doubao-seed-audio-1.5",
+            )
+        ):
+            return "volcengine:doubao-seed-audio-1-5-261128"
+        if any(
+            k in u_low
+            for k in (
+                "音频分轨",
+                "人声分离",
+                "分轨",
+                "拆轨",
+                "分离人声",
+                "提取伴奏",
+                "视频翻配",
+                "多语种翻配",
+                "翻配",
+                "视频配音",
+                "转英文配音",
+                "视频翻译配音",
+            )
+        ):
+            return "volcengine:doubao-seed-audio-1-5-261128"
+        if ark_enabled is True and speech_enabled is False and purpose_a not in ("music", "sfx"):
+            if purpose_a == "":
+                aud_check_text = (
+                    f"{title or ''} {prompt or ''}".lower()
+                    if str(prompt or "").strip()
+                    else f"{title or ''} {u_low}".lower()
+                )
+                if any(k in aud_check_text for k in _PURE_INSTRUMENTAL_OR_SFX_KEYWORDS):
+                    return DEFAULT_NODE_MODELS["audio"]
+            return "volcengine:doubao-seed-audio-1-5-261128"
+        return DEFAULT_NODE_MODELS["audio"]
+
     if mod not in ("image", "video"):
         return DEFAULT_NODE_MODELS.get(mod, DEFAULT_NODE_MODELS["image"])
 
-    p = dict(params) if isinstance(params, dict) else {}
     tier = normalize_media_tier(media_tier)
     # Parse intent strictly against the latest user turn (never stale concatenated history!)
-    u_low = _extract_latest_turn_text(user_text).lower()
     u_clean = _NEGATED_ECONOMY_RE.sub("", u_low)
+    u_hw_clean = _NEGATED_HAPPYWAN_RE.sub("", u_low)
     tp_low = f"{title or ''} {prompt or ''}".strip().lower()
     tp_clean = _NEGATED_ECONOMY_RE.sub("", tp_low)
 
     # Capability hard-requirement: layer decomposition requires Seedream 5.5
     if mod == "image" and bool(p.get("layer_decomposition")):
         return QUALITY_NODE_MODELS["image"]
+    if mod == "video":
+        if any(
+            k in u_hw_clean
+            for k in (
+                "happywan-prime",
+                "happywan prime",
+                "happy-wan-prime",
+                "happywanprime",
+                "happywan优速",
+                "happywan 优速",
+                "百炼优速",
+            )
+        ):
+            return "dashscope:happywan-prime"
+        if any(k in u_hw_clean for k in ("happywan", "happy-wan", "阿里云百炼", "百炼")):
+            return "dashscope:happywan"
+        if dashscope_enabled is True:
+            dur_val = _extract_duration_int(p.get("duration"))
+            negated_hw = bool(_NEGATED_HAPPYWAN_RE.search(u_low))
+            if not negated_hw and dur_val > 30:
+                return "dashscope:happywan"
+            if ark_enabled is False and not negated_hw:
+                return "dashscope:happywan"
+
+    flash_allowed = True
+    if mod == "video":
+        flash_allowed, _ = can_downgrade_video_model(
+            ECONOMY_NODE_MODELS["video"],
+            ref_image_count=upstream_image_ref_count,
+            ref_video_count=upstream_video_ref_count,
+            ref_audio_count=upstream_audio_ref_count,
+            params=p,
+        )
 
     # Explicit user prompt intent on the latest turn overrides ambient tier preference
     if u_low:
         negated_flash = any(neg in u_low for neg in ("不要flash", "不用flash", "非flash", "别用flash"))
         if not negated_flash and any(k in u_clean for k in _USER_ECONOMY_KEYWORDS):
-            return ECONOMY_NODE_MODELS[mod]
+            if mod != "video" or flash_allowed:
+                return ECONOMY_NODE_MODELS[mod]
+            return QUALITY_NODE_MODELS[mod]
         if any(k in u_low for k in _USER_QUALITY_KEYWORDS) or (
             ("精修" in u_low or "高清" in u_low) and "草稿" not in u_clean
         ):
             return QUALITY_NODE_MODELS[mod]
 
     if tier == "economy":
-        return ECONOMY_NODE_MODELS[mod]
+        if mod != "video" or flash_allowed:
+            return ECONOMY_NODE_MODELS[mod]
+        return QUALITY_NODE_MODELS[mod]
     if tier == "quality":
         return QUALITY_NODE_MODELS[mod]
 
@@ -459,8 +1018,12 @@ def resolve_smart_default_node_model(
         # `mod == "video"`
         res_low = str(p.get("resolution") or "720p").strip().lower()
         vmode_low = str(p.get("video_mode") or "").strip().lower()
-        is_draft = bool(p.get("is_draft")) or res_low == "480p"
-        if is_draft:
+        is_draft_task = _coerce_param_bool(
+            p.get("is_draft") if "is_draft" in p else p.get("draft")
+        ) or bool(str(p.get("draft_task_id") or "").strip())
+        if is_draft_task or not flash_allowed:
+            chosen = QUALITY_NODE_MODELS["video"]
+        elif res_low == "480p":
             chosen = ECONOMY_NODE_MODELS["video"]
         else:
             ref_imgs_p = p.get("reference_images")
@@ -476,7 +1039,7 @@ def resolve_smart_default_node_model(
             )
             if (
                 has_rich_omni_ref
-                or res_low == "1080p"
+                or res_low in ("1080p", "4k")
                 or (has_explicit_characters and vmode_low != "first_last")
                 or any(k in tp_low or k in u_low for k in _VIDEO_AUDIO_SYNC_KEYWORDS)
                 or (is_refining_existing_output and batch_modality_count == 1)
@@ -487,7 +1050,11 @@ def resolve_smart_default_node_model(
                 chosen = ECONOMY_NODE_MODELS["video"]
 
     # Budget-aware graceful downshift in `auto` mode: if budget cannot afford Flagship but can afford Flash
-    if remaining_budget_cny is not None and chosen == QUALITY_NODE_MODELS[mod]:
+    if (
+        remaining_budget_cny is not None
+        and chosen == QUALITY_NODE_MODELS[mod]
+        and (mod != "video" or flash_allowed)
+    ):
         flagship_cost, _ = estimate_generation_cost_cny(mod, QUALITY_NODE_MODELS[mod], p)
         flash_cost, _ = estimate_generation_cost_cny(mod, ECONOMY_NODE_MODELS[mod], p)
         if remaining_budget_cny + 1e-6 < flagship_cost and remaining_budget_cny + 1e-6 >= flash_cost:
@@ -535,6 +1102,7 @@ _MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
         "seedance-2-5-flash": "volcengine:doubao-seedance-2-5-flash",
         "doubao-seedance-flash": "volcengine:doubao-seedance-2-5-flash",
         "doubao-seedance-2.5-flash": "volcengine:doubao-seedance-2-5-flash",
+        "doubao-seedance-2-5-flash-261115": "volcengine:doubao-seedance-2-5-flash",
         "pro": "volcengine:doubao-seedance-2-5-260628",
         "seedance": "volcengine:doubao-seedance-2-5-260628",
         "seedance2.5": "volcengine:doubao-seedance-2-5-260628",
@@ -546,12 +1114,34 @@ _MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
         "seedance-2.0": "volcengine:doubao-seedance-2-0",
         "seedance-2-0": "volcengine:doubao-seedance-2-0",
         "doubao-seedance-2.0": "volcengine:doubao-seedance-2-0",
+        "doubao-seedance-2-0-260128": "volcengine:doubao-seedance-2-0",
+        "happywan": "dashscope:happywan",
+        "happy-wan": "dashscope:happywan",
+        "dashscope-happywan": "dashscope:happywan",
+        "bailian-happywan": "dashscope:happywan",
+        "bailian:happywan": "dashscope:happywan",
+        "happywan-prime": "dashscope:happywan-prime",
+        "happy-wan-prime": "dashscope:happywan-prime",
+        "happywanprime": "dashscope:happywan-prime",
+        "dashscope-happywan-prime": "dashscope:happywan-prime",
+        "bailian-happywan-prime": "dashscope:happywan-prime",
+        "bailian:happywan-prime": "dashscope:happywan-prime",
     },
     "audio": {
         "flash": "volcengine:seed-audio-1.0",
         "seed-audio": "volcengine:seed-audio-1.0",
         "seedaudio1.0": "volcengine:seed-audio-1.0",
         "seed-audio-1": "volcengine:seed-audio-1.0",
+        "seed-audio-1.5": "volcengine:doubao-seed-audio-1-5-261128",
+        "seed-audio-1-5": "volcengine:doubao-seed-audio-1-5-261128",
+        "seedaudio1.5": "volcengine:doubao-seed-audio-1-5-261128",
+        "seedaudio-1.5": "volcengine:doubao-seed-audio-1-5-261128",
+        "seedaudio-1-5": "volcengine:doubao-seed-audio-1-5-261128",
+        "doubao-seed-audio-1-5": "volcengine:doubao-seed-audio-1-5-261128",
+        "doubao-seed-audio-1.5": "volcengine:doubao-seed-audio-1-5-261128",
+        "audio-1.5": "volcengine:doubao-seed-audio-1-5-261128",
+        "audio-1-5": "volcengine:doubao-seed-audio-1-5-261128",
+        "1.5": "volcengine:doubao-seed-audio-1-5-261128",
         "deepseek-tts": "deepseek:deepseek-tts",
         "tts": "volcengine:seed-audio-1.0",
     },
@@ -578,7 +1168,7 @@ _MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
 
 _ALLOWED_PROVIDER_PREFIXES_BY_MODALITY: dict[str, set[str]] = {
     "image": {"volcengine"},
-    "video": {"volcengine"},
+    "video": {"volcengine", "dashscope"},
     "audio": {"volcengine", "deepseek"},
     "text": {"deepseek", "volcengine", "openai"},
 }
@@ -671,6 +1261,33 @@ def normalize_node_model_spec(modality: str, raw_model: Any) -> tuple[str | None
     return None, f"不支持的 {mod} 节点模型 '{raw_s}'；可选标准模型为: {opts_str}"
 
 
+def resolve_seed_audio_1_5_task(
+    model_spec: Any,
+    params: dict[str, Any] | None = None,
+) -> str | None:
+    """Return effective Seed Audio 1.5 task (`'generate' | 'separate' | 'dubbing'`) or `None` for non-1.5."""
+    from app.providers.volcengine.audio import is_seed_audio_1_5_model
+
+    raw_m = str(model_spec or "").strip()
+    norm_m, _ = normalize_node_model_spec("audio", raw_m) if raw_m else (None, None)
+    if not is_seed_audio_1_5_model(norm_m or raw_m):
+        return None
+    p = params if isinstance(params, dict) else {}
+    raw_task = str(p.get("audio_task_type") or "").strip().lower()
+    if raw_task in ("separate", "split", "stem", "stems"):
+        return "separate"
+    if raw_task in ("dubbing", "dub", "translate_dub"):
+        return "dubbing"
+    if raw_task in ("generate", "tts", "voice", "music", "sfx"):
+        return "generate"
+    raw_purpose = str(p.get("purpose") or "").strip().lower()
+    if raw_purpose in ("separate", "split", "stem", "stems"):
+        return "separate"
+    if raw_purpose in ("dubbing", "dub", "translate_dub"):
+        return "dubbing"
+    return "generate"
+
+
 def _as_str_list(val: Any) -> list[str]:
     """Normalize scalar string or iterable to a clean `list[str]` (never iterating string chars!)."""
     if val is None:
@@ -756,6 +1373,7 @@ def serialize_node_for_sse(n: CanvasNode) -> dict[str, Any]:
 
 
 def serialize_edge_for_sse(e: CanvasEdge) -> dict[str, Any]:
+    created_at_val = getattr(e, "created_at", None)
     return {
         "id": e.id,
         "source_node_id": e.source_node_id,
@@ -763,6 +1381,7 @@ def serialize_edge_for_sse(e: CanvasEdge) -> dict[str, Any]:
         "source_handle": e.source_handle,
         "target_handle": e.target_handle,
         "edge_meta": dict(e.edge_meta or {}),
+        "created_at": created_at_val.isoformat() if created_at_val is not None else None,
     }
 
 

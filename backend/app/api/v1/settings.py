@@ -16,6 +16,11 @@ from app.core.user_credentials import (
     read_user_credentials,
 )
 from app.models.user import User
+from app.providers.dashscope import (
+    BAILIAN_CONSOLE_URL,
+    probe_dashscope_connection,
+    resolve_dashscope_base_url,
+)
 from app.providers.deepseek import DeepSeekAPIError, fetch_deepseek_user_balance
 from app.providers.volcengine.client import (
     ARK_OPEN_MANAGEMENT_URL,
@@ -37,6 +42,7 @@ class ProviderSettingsRead(BaseModel):
     deepseek_enabled: bool = False
     ark_enabled: bool = False
     speech_enabled: bool = False
+    dashscope_enabled: bool = False
 
 
 class ProviderSettingsUpdate(BaseModel):
@@ -47,6 +53,8 @@ class ProviderSettingsUpdate(BaseModel):
     deepseek_api_key: str | None = None
     volcengine_ark_api_key: str | None = None
     volcengine_speech_api_key: str | None = None
+    dashscope_api_key: str | None = None
+    dashscope_endpoint: str | None = None
 
 
 class DeepSeekBalanceInfo(BaseModel):
@@ -83,6 +91,23 @@ class VolcengineModelCheckRead(BaseModel):
     models: list[VolcengineModelProbeItem] = Field(default_factory=list)
 
 
+class DashScopeCheckQuery(BaseModel):
+    api_key: str | None = None
+    endpoint: str | None = None
+
+
+class DashScopeCheckRead(BaseModel):
+    ok: bool = False
+    status: str = "error"
+    detail: str = ""
+    resolved_base_url: str = ""
+    checked_at: str
+    console_url: str = BAILIAN_CONSOLE_URL
+
+
+_UNMASKED_CREDENTIAL_FIELDS = frozenset({"dashscope_endpoint"})
+
+
 def mask_secret(value: str) -> str:
     if not value:
         return ""
@@ -94,7 +119,10 @@ def mask_secret(value: str) -> str:
 def _build_state(user: User) -> ProviderSettingsRead:
     creds = read_user_credentials(user)
     fields = {
-        key: ProviderFieldState(value=mask_secret(creds.get(key, "")), configured=bool(creds.get(key)))
+        key: ProviderFieldState(
+            value=creds.get(key, "") if key in _UNMASKED_CREDENTIAL_FIELDS else mask_secret(creds.get(key, "")),
+            configured=bool(creds.get(key)),
+        )
         for key in USER_CREDENTIAL_KEYS
     }
     return ProviderSettingsRead(
@@ -102,6 +130,7 @@ def _build_state(user: User) -> ProviderSettingsRead:
         deepseek_enabled=bool(creds.get("deepseek_api_key")),
         ark_enabled=bool(creds.get("volcengine_ark_api_key")),
         speech_enabled=bool(creds.get("volcengine_speech_api_key")),
+        dashscope_enabled=bool(creds.get("dashscope_api_key") and creds.get("dashscope_endpoint")),
     )
 
 
@@ -118,7 +147,14 @@ async def update_my_provider_settings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProviderSettingsRead:
-    apply_user_credentials_patch(current_user, payload.model_dump(exclude_unset=True))
+    patch = payload.model_dump(exclude_unset=True)
+    raw_dash_ep = patch.get("dashscope_endpoint")
+    if isinstance(raw_dash_ep, str) and raw_dash_ep.strip():
+        try:
+            resolve_dashscope_base_url(raw_dash_ep.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    apply_user_credentials_patch(current_user, patch)
     await db.commit()
     await db.refresh(current_user)
     return _build_state(current_user)
@@ -180,3 +216,18 @@ async def check_my_volcengine_models(
         base_url=get_settings().volcengine_ark_base_url,
     )
     return VolcengineModelCheckRead.model_validate(result)
+
+
+@router.post("/providers/dashscope/check", response_model=DashScopeCheckRead)
+async def check_my_dashscope_connection(
+    payload: DashScopeCheckQuery | None = None,
+    current_user: User = Depends(get_current_user),
+) -> DashScopeCheckRead:
+    raw_key = (payload.api_key or "").strip() if payload else ""
+    draft_key = "" if ("••••" in raw_key or (raw_key and set(raw_key) == {"•"})) else raw_key
+    draft_ep = (payload.endpoint or "").strip() if payload else ""
+    creds = read_user_credentials(current_user)
+    api_key = draft_key or creds.get("dashscope_api_key", "").strip()
+    endpoint = draft_ep or creds.get("dashscope_endpoint", "").strip()
+    result = await probe_dashscope_connection(api_key, endpoint)
+    return DashScopeCheckRead.model_validate(result)

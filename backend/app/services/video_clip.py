@@ -117,6 +117,20 @@ def build_normalized_srt(
     if not txt:
         return ""
 
+    # Bilingual dubbing subtitle markdown contains both target & source SRT sections with identical
+    # timestamps; extract only the target-language section so burned captions never overlap!
+    tgt_section_match = re.search(
+        r"(?:^|\n)##\s*目标语言字幕\s*\n(.*?)(?=\n##\s+|$)",
+        txt,
+        flags=re.DOTALL,
+    )
+    if tgt_section_match is not None:
+        extracted_tgt = tgt_section_match.group(1).strip()
+        extracted_tgt = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", extracted_tgt)
+        extracted_tgt = re.sub(r"\s*```$", "", extracted_tgt).strip()
+        if extracted_tgt:
+            txt = extracted_tgt
+
     if "-->" in txt:
         raw_lines = txt.splitlines()
         cleaned_lines: list[str] = []

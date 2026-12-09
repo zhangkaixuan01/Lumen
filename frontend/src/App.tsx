@@ -79,6 +79,7 @@ export function App() {
         deepseekEnabled: true,
         arkEnabled: false,
         speechEnabled: false,
+        dashscopeEnabled: false,
       });
       return;
     }
@@ -103,6 +104,7 @@ export function App() {
           deepseekEnabled: Boolean(res.deepseek_enabled),
           arkEnabled: Boolean(res.ark_enabled),
           speechEnabled: Boolean(res.speech_enabled),
+          dashscopeEnabled: Boolean(res.dashscope_enabled),
         });
       })
       .catch(() => {});

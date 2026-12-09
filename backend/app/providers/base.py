@@ -79,6 +79,8 @@ class VideoGenerationRequest:
     generate_audio: bool = True
     return_last_frame: bool = False
     draft: bool = False
+    draft_task_id: str | None = None
+    web_search: bool = False
     watermark: bool = False
     params: dict[str, Any] = field(default_factory=dict)
 
@@ -90,12 +92,17 @@ class AudioGenerationRequest:
     voice_id: str | None = None
     reference_audio_urls: list[str] = field(default_factory=list)
     reference_image_url: str | None = None
+    reference_video_url: str | None = None
+    audio_task_type: Literal["generate", "separate", "dubbing"] | None = None
+    dubbing_config: dict[str, Any] | None = None
+    include_video: bool = False
     audio_format: Literal["wav", "mp3", "pcm", "ogg_opus"] = "mp3"
     sample_rate: int = 44100
     speech_rate: int = 0
     loudness_rate: int = 0
     pitch_rate: int = 0
     enable_subtitle: bool = False
+    watermark: bool = False
     params: dict[str, Any] = field(default_factory=dict)
 
 

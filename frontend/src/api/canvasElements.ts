@@ -72,6 +72,16 @@ export async function deleteCanvasNodeApi(
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除节点失败'));
 }
 
+function sanitizeEdgeMetaForApi(
+  edgeMeta?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!edgeMeta || typeof edgeMeta !== 'object') return edgeMeta;
+  if (!('created_at' in edgeMeta)) return edgeMeta;
+  const next = { ...edgeMeta };
+  delete next.created_at;
+  return next;
+}
+
 export async function createCanvasEdgeApi(
   canvasId: string,
   payload: {
@@ -83,10 +93,16 @@ export async function createCanvasEdgeApi(
     edge_meta?: Record<string, unknown>;
   },
 ): Promise<ApiEdgeRecord> {
+  const { edge_meta: rawMeta, ...restPayload } = payload;
+  const sanitizedMeta = sanitizeEdgeMetaForApi(rawMeta);
+  const bodyPayload =
+    sanitizedMeta && Object.keys(sanitizedMeta).length > 0
+      ? { ...restPayload, edge_meta: sanitizedMeta }
+      : restPayload;
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload),
+    body: JSON.stringify(bodyPayload),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '创建连线失败'));
   return res.json();
@@ -101,10 +117,14 @@ export async function updateCanvasEdgeApi(
     edge_meta?: Record<string, unknown>;
   },
 ): Promise<ApiEdgeRecord> {
+  const bodyPayload =
+    payload.edge_meta !== undefined
+      ? { ...payload, edge_meta: sanitizeEdgeMetaForApi(payload.edge_meta) ?? {} }
+      : payload;
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges/${edgeId}`, {
     method: 'PATCH',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload),
+    body: JSON.stringify(bodyPayload),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '更新连线属性失败'));
   return res.json();

@@ -3,12 +3,14 @@ import { createPortal } from 'react-dom';
 import {
   AtSign,
   Check,
+  ExternalLink,
   FolderOpen,
   ImagePlus,
   Layers,
   Lock,
   Pencil,
   Plus,
+  ShieldAlert,
   Sparkles,
   Star,
   Trash2,
@@ -42,6 +44,9 @@ import type { CharacterCardItem, LumenMediaNode, LumenNode } from '@/types/canva
 const EMPTY_NODES: LumenNode[] = [];
 
 const ROLE_TAG_PRESETS = ['主角', '配角', '场景锚点', '反派', '品牌IP'] as const;
+const ARK_AVATAR_LIBRARY_URL =
+  'https://ark.volcengine.com/region:cn-beijing/experience/gen_video?model=doubao-seedance-2-0-260128';
+const ARK_ASSET_ID_RE = /^asset:\/\/[^\s"'<>]{2,240}$/;
 
 type CardScopeTab = 'project' | 'canvas';
 
@@ -53,7 +58,17 @@ interface DraftCardForm {
   reference_image_urls: string[];
   avatar_url: string | null;
   voice_id: string | null;
+  ark_asset_id: string;
   negative_prompt: string;
+}
+
+function normalizeArkAssetIdInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^asset-[A-Za-z0-9._-]+$/i.test(trimmed)) {
+    return `asset://${trimmed}`;
+  }
+  return trimmed;
 }
 
 function makeCharId(): string {
@@ -69,6 +84,7 @@ function emptyDraftForm(): DraftCardForm {
     reference_image_urls: [],
     avatar_url: null,
     voice_id: null,
+    ark_asset_id: '',
     negative_prompt: '',
   };
 }
@@ -199,6 +215,7 @@ export function CharacterCardsModal() {
         reference_image_urls: imgUrl ? [imgUrl] : [],
         avatar_url: imgUrl || null,
         voice_id: null,
+        ark_asset_id: '',
         negative_prompt: '',
       });
     } else {
@@ -250,6 +267,7 @@ export function CharacterCardsModal() {
       reference_image_urls: [...(card.reference_image_urls ?? [])],
       avatar_url: card.avatar_url ?? card.reference_image_urls?.[0] ?? null,
       voice_id: card.voice_id ?? null,
+      ark_asset_id: card.ark_asset_id ?? '',
       negative_prompt: card.negative_prompt || '',
     });
   };
@@ -341,6 +359,12 @@ export function CharacterCardsModal() {
       return null;
     }
 
+    const normalizedArkAssetId = normalizeArkAssetIdInput(draft.ark_asset_id);
+    if (normalizedArkAssetId && !ARK_ASSET_ID_RE.test(normalizedArkAssetId)) {
+      setFormError('火山方舟人像 Asset ID 格式应为 asset://asset-...（例如 asset://asset-2026...）');
+      return null;
+    }
+
     const nowIso = new Date().toISOString();
     const existing = currentCards.find((c) => c.id === draft.id);
     const nextItem: CharacterCardItem = {
@@ -349,8 +373,10 @@ export function CharacterCardsModal() {
       role_tag: draft.role_tag.trim() || '主角',
       description: draft.description.trim(),
       reference_image_urls: draft.reference_image_urls,
+      ...(existing?.source_node_ids ? { source_node_ids: existing.source_node_ids } : {}),
       avatar_url: draft.avatar_url || draft.reference_image_urls[0] || null,
       voice_id: draft.voice_id || null,
+      ark_asset_id: normalizedArkAssetId,
       negative_prompt: draft.negative_prompt.trim() || undefined,
       created_at: existing?.created_at || nowIso,
       updated_at: nowIso,
@@ -407,6 +433,8 @@ export function CharacterCardsModal() {
       (draft.role_tag.trim() || '主角') !== (persistedEditingCard.role_tag || '主角') ||
       draft.description.trim() !== (persistedEditingCard.description || '') ||
       (draft.voice_id || null) !== (persistedEditingCard.voice_id ?? null) ||
+      (normalizeArkAssetIdInput(draft.ark_asset_id) ?? null) !==
+        (persistedEditingCard.ark_asset_id ?? null) ||
       draft.negative_prompt.trim() !== (persistedEditingCard.negative_prompt || '') ||
       draftAvatar !== origAvatar ||
       draft.reference_image_urls.length !== origRefs.length ||
@@ -690,6 +718,17 @@ export function CharacterCardsModal() {
                           <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex items-center gap-1.5 text-[11px] text-fg-faint tabular-nums">
                               <span>参考图 {card.reference_image_urls?.length ?? 0} 张</span>
+                              {card.ark_asset_id && (
+                                <>
+                                  <span>·</span>
+                                  <span
+                                    title={card.ark_asset_id}
+                                    className="font-mono text-[10px] text-accent"
+                                  >
+                                    Asset ID
+                                  </span>
+                                </>
+                              )}
                               {voiceMeta && (
                                 <>
                                   <span>·</span>
@@ -956,6 +995,49 @@ export function CharacterCardsModal() {
                         </div>
                       </div>
                     )}
+                  </div>
+
+                  {/* Ark Portrait Asset ID (Optional) */}
+                  <div className="rounded-[10px] border border-line bg-panel/60 p-3">
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-fg">
+                        火山方舟人像 Asset ID (可选)
+                      </span>
+                      <a
+                        href={ARK_AVATAR_LIBRARY_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                      >
+                        <span>前往方舟「虚拟人像库」免费获取 ↗</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    </div>
+                    <Input
+                      type="text"
+                      disabled={!canEditCurrentTab}
+                      value={draft.ark_asset_id}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, ark_asset_id: e.target.value }))
+                      }
+                      placeholder="asset://asset-2026..."
+                      className="font-mono text-[12px]"
+                    />
+                    {draft.ark_asset_id.trim() &&
+                      !ARK_ASSET_ID_RE.test(
+                        normalizeArkAssetIdInput(draft.ark_asset_id) ?? '',
+                      ) && (
+                        <p className="mt-1 text-[11px] text-warn">
+                          格式提示：请以 <code className="font-mono">asset://asset-</code> 开头（例如{' '}
+                          <code className="font-mono">asset://asset-20260401...</code>）
+                        </p>
+                      )}
+                    <div className="mt-1.5 flex items-start gap-1.5 text-[11px] leading-relaxed text-fg-muted">
+                      <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" />
+                      <span>
+                        Seedance 2.5 / 2.0 不支持直接上传未授权真人照片；写实人像请填写方舟虚拟人像库或已授权人像 Asset ID（纯文生图原图与非人脸素材不受限）。
+                      </span>
+                    </div>
                   </div>
 
                   {/* Voice Preset & Negative Prompt */}

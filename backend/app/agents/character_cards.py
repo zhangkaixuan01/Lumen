@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from sqlalchemy import or_, select
 
@@ -24,6 +24,55 @@ ALLOWED_PRODUCTION_BIBLE_RATIOS = frozenset(
 
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _SNAKE_CASE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+_ARK_ASSET_ID_RE = re.compile(r"^asset://[^\s\"'<>]{2,240}$")
+_RAW_ARK_ASSET_TOKEN_RE = re.compile(r"asset://[^\s\"'<>，。,；;）)]+|asset-[0-9]{4,}[^\s\"'<>，。,；;）)]*")
+_VIDEO_FILE_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+
+
+def _is_video_url_or_same_as_video(cand: str, video_url: str) -> bool:
+    """Return True if `cand` points to a video file/data-URI or matches the raw video `url`."""
+    c = (cand or "").strip()
+    if not c:
+        return False
+    v = (video_url or "").strip()
+    if v and c == v:
+        return True
+    c_low = c.lower()
+    if c_low.startswith("data:video/"):
+        return True
+    path_only = c_low.split("#", 1)[0].split("?", 1)[0]
+    return path_only.endswith(_VIDEO_FILE_EXTENSIONS)
+
+
+class CharacterCardItem(TypedDict, total=False):
+    id: str
+    name: str
+    role_tag: str
+    description: str
+    reference_image_urls: list[str]
+    source_node_ids: list[str]
+    avatar_url: str | None
+    voice_id: str | None
+    ark_asset_id: str | None
+    negative_prompt: str
+    created_at: str
+    updated_at: str
+
+
+def normalize_ark_asset_id(raw: Any) -> str | None:
+    """Normalize Volcengine Ark Asset ID (`asset://asset-...`); auto-prefix bare `asset-...`."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("asset-"):
+        cleaned = f"asset://{cleaned}"
+    if not cleaned.startswith("asset://"):
+        return None
+    if not _ARK_ASSET_ID_RE.match(cleaned):
+        return None
+    return cleaned[:256]
 _GENERIC_TWO_CHAR_CJK_WORDS = frozenset(
     {
         "主角",
@@ -168,6 +217,13 @@ def sanitize_character_cards(
         raw_voice = str(item.get("voice_id") or "").strip()[:128] if item.get("voice_id") else ""
         voice_id: str | None = raw_voice or None
 
+        if "ark_asset_id" in item:
+            ark_asset_id = normalize_ark_asset_id(item.get("ark_asset_id"))
+        elif prev and prev.get("ark_asset_id"):
+            ark_asset_id = normalize_ark_asset_id(prev.get("ark_asset_id"))
+        else:
+            ark_asset_id = None
+
         negative_prompt = str(item.get("negative_prompt") or "").strip()[:300]
         created_at = (
             str(item.get("created_at") or "").strip()[:64]
@@ -185,6 +241,7 @@ def sanitize_character_cards(
             "source_node_ids": src_node_ids,
             "avatar_url": avatar_url,
             "voice_id": voice_id,
+            "ark_asset_id": ark_asset_id,
             "negative_prompt": negative_prompt,
             "created_at": created_at,
             "updated_at": updated_at,
@@ -307,7 +364,23 @@ async def resolve_character_card_live_urls(
         if nd.node_type == "image":
             live_u = str(out.get("url") or "").strip()
         elif nd.node_type == "video":
-            live_u = str(out.get("last_frame_url") or out.get("thumbnail_url") or "").strip()
+            raw_vid_u = str(out.get("url") or "").strip()
+            cand_lf = str(out.get("last_frame_url") or "").strip()
+            cand_thumb = str(out.get("thumbnail_url") or "").strip()
+            if (
+                cand_lf
+                and "x-tos-process=" not in cand_lf.lower()
+                and "x-oss-process=" not in cand_lf.lower()
+                and not _is_video_url_or_same_as_video(cand_lf, raw_vid_u)
+            ):
+                live_u = cand_lf
+            elif (
+                cand_thumb
+                and "x-tos-process=" not in cand_thumb.lower()
+                and "x-oss-process=" not in cand_thumb.lower()
+                and not _is_video_url_or_same_as_video(cand_thumb, raw_vid_u)
+            ):
+                live_u = cand_thumb
         if live_u and live_u not in seen:
             seen.add(live_u)
             urls.append(live_u[:2048])
@@ -424,8 +497,14 @@ def match_character_cards_in_prompt(
     explicit_ids: Sequence[str] | None = None,
     *,
     explicit_card_ids: Sequence[str] | None = None,
+    order_by_appearance: bool = True,
 ) -> list[dict[str, Any]]:
-    """Match cards longest-first with a claimed span mask so `@林晚父亲` never false-triggers `@林晚`."""
+    """Match cards longest-first with a claimed span mask so `@林晚父亲` never false-triggers `@林晚`.
+
+    When `order_by_appearance=True`, matched cards appearing in `prompt` are sorted by earliest
+    character index (tie-break by original card order), aligning with Seedance's anti-face-swap
+    first-appearance ordering rule.
+    """
     if not cards:
         return []
     combined_explicit = [*(explicit_ids or []), *(explicit_card_ids or [])]
@@ -436,7 +515,11 @@ def match_character_cards_in_prompt(
             explicit_order[cid_s] = len(explicit_order)
     text_low = (prompt or "").lower()
 
-    indexed_cards: list[tuple[int, dict[str, Any], str, str, str]] = []
+    indexed_cards: list[tuple[int, dict[str, Any], str, str, str, list[str]]] = []
+    # Collect `(term, term_low, orig_idx, dedup_key)` across all cards so longer names/aliases claim spans first!
+    term_candidates: list[tuple[str, str, int, str]] = []
+    card_meta_by_key: dict[str, tuple[int, dict[str, Any], str]] = {}
+
     for orig_idx, card in enumerate(cards):
         if not isinstance(card, dict):
             continue
@@ -444,26 +527,36 @@ def match_character_cards_in_prompt(
         clean_name = str(card.get("name") or "").strip().lstrip("@").strip()
         if not clean_name:
             continue
-        indexed_cards.append((orig_idx, card, cid, clean_name, clean_name.lower()))
+        name_low = clean_name.lower()
+        dedup_key = cid or name_low
+        if dedup_key in card_meta_by_key:
+            continue
+        raw_aliases = card.get("aliases")
+        aliases: list[str] = []
+        if isinstance(raw_aliases, (list, tuple)):
+            for ra in raw_aliases:
+                ca = str(ra or "").strip().lstrip("@").strip()
+                if ca and ca.lower() != name_low and ca.lower() not in {a.lower() for a in aliases}:
+                    aliases.append(ca)
+        indexed_cards.append((orig_idx, card, cid, clean_name, name_low, aliases))
+        card_meta_by_key[dedup_key] = (orig_idx, card, cid)
+        for term in (clean_name, *aliases):
+            term_candidates.append((term, term.lower(), orig_idx, dedup_key))
 
-    # Sort descending by `len(clean_name)` so longer names claim overlapping spans first!
-    indexed_cards.sort(key=lambda item: (-len(item[3]), item[0]))
+    # Sort descending by `len(term)` so longer names/aliases claim overlapping spans first!
+    term_candidates.sort(key=lambda item: (-len(item[0]), item[2]))
 
     claimed = [False] * len(text_low)
-    matched_entries: list[tuple[int, int, str, dict[str, Any]]] = []
-    seen_keys: set[str] = set()
+    earliest_pos_by_key: dict[str, int] = {}
 
-    for orig_idx, card, cid, clean_name, name_low in indexed_cards:
-        is_explicit = bool(cid and cid in explicit_order)
-        text_hit = False
-
-        if text_low:
-            esc_name = re.escape(name_low)
+    if text_low:
+        for term, term_low, _orig_idx, dedup_key in term_candidates:
+            esc_term = re.escape(term_low)
             delim_patterns = (
-                rf"@{esc_name}(?![0-9a-z_])",
-                rf"\[{esc_name}\]",
-                rf"「{esc_name}」",
-                rf"【{esc_name}】",
+                rf"@{esc_term}(?![0-9a-z_])",
+                rf"\[{esc_term}\]",
+                rf"「{esc_term}」",
+                rf"【{esc_term}】",
             )
             for pat in delim_patterns:
                 for m in re.finditer(pat, text_low):
@@ -471,29 +564,46 @@ def match_character_cards_in_prompt(
                     if not any(claimed[s:e]):
                         for k in range(s, e):
                             claimed[k] = True
-                        text_hit = True
+                        prev_p = earliest_pos_by_key.get(dedup_key)
+                        if prev_p is None or s < prev_p:
+                            earliest_pos_by_key[dedup_key] = s
 
-            allow_bare = len(clean_name) > 2 or (
-                len(clean_name) == 2
-                and bool(_CJK_CHAR_RE.search(clean_name))
-                and clean_name not in _GENERIC_TWO_CHAR_CJK_WORDS
+            allow_bare = len(term) > 2 or (
+                len(term) == 2
+                and bool(_CJK_CHAR_RE.search(term))
+                and term not in _GENERIC_TWO_CHAR_CJK_WORDS
             )
             if allow_bare:
-                for m in re.finditer(rf"(?<![0-9a-z_]){esc_name}(?![0-9a-z_])", text_low):
+                for m in re.finditer(rf"(?<![0-9a-z_]){esc_term}(?![0-9a-z_])", text_low):
                     s, e = m.start(), m.end()
                     if not any(claimed[s:e]):
                         for k in range(s, e):
                             claimed[k] = True
-                        text_hit = True
+                        prev_p = earliest_pos_by_key.get(dedup_key)
+                        if prev_p is None or s < prev_p:
+                            earliest_pos_by_key[dedup_key] = s
 
+    matched_entries: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    for orig_idx, card, cid, _clean_name, name_low, _aliases in indexed_cards:
         dedup_key = cid or name_low
-        if (is_explicit or text_hit) and dedup_key not in seen_keys:
-            seen_keys.add(dedup_key)
-            explicit_rank = explicit_order.get(cid, len(explicit_order))
-            matched_entries.append((explicit_rank, orig_idx, dedup_key, card))
+        is_explicit = bool(cid and cid in explicit_order)
+        earliest_pos = earliest_pos_by_key.get(dedup_key)
+        text_hit = earliest_pos is not None
+        if not (is_explicit or text_hit):
+            continue
+        explicit_rank = explicit_order.get(cid, len(explicit_order))
+        if order_by_appearance:
+            sort_key = (
+                (0, earliest_pos, orig_idx)
+                if earliest_pos is not None
+                else (1, explicit_rank, orig_idx)
+            )
+        else:
+            sort_key = (0, explicit_rank, orig_idx)
+        matched_entries.append((sort_key, card))
 
-    matched_entries.sort(key=lambda item: (item[0], item[1]))
-    return [item[3] for item in matched_entries]
+    matched_entries.sort(key=lambda item: item[0])
+    return [item[1] for item in matched_entries]
 
 
 def render_character_cards_blackboard(character_cards: list[dict[str, Any]] | None) -> str:
@@ -512,9 +622,12 @@ def render_character_cards_blackboard(character_cards: list[dict[str, Any]] | No
             continue
         role_tag = str(c.get("role_tag") or "").strip()
         desc = re.sub(r"\s+", " ", str(c.get("description") or "").strip())[:160]
+        if desc:
+            desc = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", desc)
         ref_cnt = len([u for u in list(c.get("reference_image_urls") or []) if str(u or "").strip()])
         src_cnt = len([s for s in list(c.get("source_node_ids") or []) if str(s or "").strip()])
         voice_id = str(c.get("voice_id") or "").strip()
+        ark_asset_id = normalize_ark_asset_id(c.get("ark_asset_id"))
 
         meta_bits: list[str] = []
         if role_tag:
@@ -523,6 +636,8 @@ def render_character_cards_blackboard(character_cards: list[dict[str, Any]] | No
             meta_bits.append(f"参考图:绑定{src_cnt}节点")
         else:
             meta_bits.append(f"参考图:{ref_cnt}张")
+        if ark_asset_id:
+            meta_bits.append("[已绑方舟AssetID]")
         if voice_id and voice_id.lower() != "auto":
             meta_bits.append(f"音色:{voice_id}")
         meta_str = f"（{' · '.join(meta_bits)}）"

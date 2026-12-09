@@ -165,6 +165,7 @@ class EdgeRead(BaseModel):
     source_handle: str | None
     target_handle: str | None
     edge_meta: dict[str, Any]
+    created_at: datetime | None = None
 
     model_config = {"from_attributes": True}
 

@@ -22,17 +22,33 @@ from app.agents.ops.serializers import (
     normalize_node_model_spec,
 )
 from app.models.canvas import CanvasEdge, CanvasNode
+from app.providers.volcengine.audio import is_seed_audio_1_5_model
 
 MAX_IMAGE_REFS_FOR_IMAGE = 10
 MAX_IMAGE_REFS_FOR_TEXT = 10
 MAX_VIDEO_REFS_FOR_TEXT = 3
 MAX_AUDIO_REFS_FOR_TEXT = 3
-MAX_IMAGE_REFS_FOR_VIDEO_OMNI = 6
-MAX_AUDIO_REFS_FOR_VIDEO_OMNI = 2
-MAX_VIDEO_REFS_FOR_VIDEO_OMNI = 1
+MAX_IMAGE_REFS_FOR_VIDEO_OMNI = 30
+MAX_VIDEO_REFS_FOR_VIDEO_OMNI = 10
+MAX_AUDIO_REFS_FOR_VIDEO_OMNI = 10
+MAX_TOTAL_REFS_FOR_VIDEO_OMNI = 50
+MAX_IMAGE_REFS_FOR_SEEDANCE_2_5_FLASH = 10
+MAX_VIDEO_REFS_FOR_SEEDANCE_2_5_FLASH = 5
+MAX_AUDIO_REFS_FOR_SEEDANCE_2_5_FLASH = 5
+MAX_TOTAL_REFS_FOR_SEEDANCE_2_5_FLASH = 20
+MAX_IMAGE_REFS_FOR_SEEDANCE_2_0 = 9
+MAX_VIDEO_REFS_FOR_SEEDANCE_2_0 = 3
+MAX_AUDIO_REFS_FOR_SEEDANCE_2_0 = 3
+MAX_TOTAL_REFS_FOR_SEEDANCE_2_0 = 15
+MAX_IMAGE_REFS_FOR_HAPPYWAN = 50
+MAX_AUDIO_REFS_FOR_HAPPYWAN = 10
+MAX_VIDEO_REFS_FOR_HAPPYWAN = 10
+MAX_TOTAL_REFS_FOR_HAPPYWAN = 70
 MAX_AUDIO_REFS_FOR_AUDIO_CLONE = 3
+MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 = 6
 
 MULTIMODAL_TEXT_UPGRADE_MODEL = "volcengine:doubao-seed-2-1-pro-260915"
+SEED_AUDIO_1_5_UPGRADE_MODEL = "volcengine:doubao-seed-audio-1-5-261128"
 
 
 @dataclass
@@ -103,6 +119,10 @@ def _needs_text_multimodal_upgrade(raw_model: Any, src_mod: str) -> bool:
 def _resolve_effective_audio_purpose(target: CanvasNode) -> str:
     params = dict((target.config or {}).get("params") or {})
     raw_p = str(params.get("purpose") or "").strip().lower()
+    if raw_p in ("separate", "split", "stem", "stems"):
+        return "separate"
+    if raw_p in ("dubbing", "dub", "translate_dub"):
+        return "dubbing"
     if raw_p in ("voice", "tts", "speech", "narration", "dialogue"):
         return "voice"
     if raw_p == "sfx":
@@ -112,6 +132,52 @@ def _resolve_effective_audio_purpose(target: CanvasNode) -> str:
     if any(params.get(k) for k in ("voice_id", "voice_type", "speaker", "subtitles")):
         return "voice"
     return "music"
+
+
+def _classify_video_model_limits(raw_model: Any) -> tuple[str, str, int, int, int, int]:
+    """Return `(family, display_label, max_img, max_vid, max_aud, max_total)` for a video model spec."""
+    norm_vid_m, _ = normalize_node_model_spec("video", raw_model)
+    spec = (norm_vid_m or str(raw_model or "")).strip().lower().replace("_", "-")
+    if spec.startswith("dashscope:") or "happywan" in spec:
+        return (
+            "happywan",
+            "HappyWan",
+            MAX_IMAGE_REFS_FOR_HAPPYWAN,
+            MAX_VIDEO_REFS_FOR_HAPPYWAN,
+            MAX_AUDIO_REFS_FOR_HAPPYWAN,
+            MAX_TOTAL_REFS_FOR_HAPPYWAN,
+        )
+    if (
+        "seedance-2-0" in spec
+        or "seedance-2.0" in spec
+        or "seedance2.0" in spec
+        or "seedance2-0" in spec
+    ):
+        return (
+            "seedance_2_0",
+            "Seedance 2.0",
+            MAX_IMAGE_REFS_FOR_SEEDANCE_2_0,
+            MAX_VIDEO_REFS_FOR_SEEDANCE_2_0,
+            MAX_AUDIO_REFS_FOR_SEEDANCE_2_0,
+            MAX_TOTAL_REFS_FOR_SEEDANCE_2_0,
+        )
+    if "flash" in spec:
+        return (
+            "seedance_2_5_flash",
+            "Seedance 2.5 Flash",
+            MAX_IMAGE_REFS_FOR_SEEDANCE_2_5_FLASH,
+            MAX_VIDEO_REFS_FOR_SEEDANCE_2_5_FLASH,
+            MAX_AUDIO_REFS_FOR_SEEDANCE_2_5_FLASH,
+            MAX_TOTAL_REFS_FOR_SEEDANCE_2_5_FLASH,
+        )
+    return (
+        "seedance_2_5",
+        "Seedance 2.5",
+        MAX_IMAGE_REFS_FOR_VIDEO_OMNI,
+        MAX_VIDEO_REFS_FOR_VIDEO_OMNI,
+        MAX_AUDIO_REFS_FOR_VIDEO_OMNI,
+        MAX_TOTAL_REFS_FOR_VIDEO_OMNI,
+    )
 
 
 def _edge_slot(edge: CanvasEdge) -> str | None:
@@ -288,11 +354,19 @@ def validate_agent_connection(
 
         t_cfg = dict(target.config or {})
         t_params = dict(t_cfg.get("params") or {})
-        norm_vid_m, _ = normalize_node_model_spec("video", t_cfg.get("model"))
-        vid_model_low = (norm_vid_m or str(t_cfg.get("model") or "")).strip().lower()
-        is_seedance_20 = vid_model_low.endswith("doubao-seedance-2-0")
+        (
+            vid_family,
+            vid_model_label,
+            max_img_refs,
+            max_vid_refs,
+            max_aud_refs,
+            max_total_refs,
+        ) = _classify_video_model_limits(t_cfg.get("model"))
+        is_seedance_20 = vid_family == "seedance_2_0"
 
-        raw_vmode = str(t_params.get("video_mode") or "").strip().lower()
+        raw_vmode = str(
+            t_params.get("omni_reference_task_type") or t_params.get("video_mode") or ""
+        ).strip().lower()
         ff_edges = [e for e, _ in incoming if _edge_slot(e) == "first_frame"]
         lf_edges = [e for e, _ in incoming if _edge_slot(e) == "last_frame"]
         has_keyframe_edges = bool(ff_edges or lf_edges)
@@ -311,6 +385,18 @@ def validate_agent_connection(
             or (sn.node_type == "video" and _edge_slot(e) not in ("first_frame", "last_frame"))
             for e, sn in incoming
         )
+        img_ref_cnt = sum(
+            1
+            for e, sn in incoming
+            if sn.node_type == "image" and _edge_slot(e) not in ("first_frame", "last_frame")
+        )
+        vid_ref_cnt = sum(
+            1
+            for e, sn in incoming
+            if sn.node_type == "video" and _edge_slot(e) not in ("first_frame", "last_frame")
+        )
+        aud_ref_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
+        total_ref_cnt = img_ref_cnt + vid_ref_cnt + aud_ref_cnt
 
         if src_mod == "image":
             if slot_val in ("audio_drive", "video_ref"):
@@ -319,11 +405,11 @@ def validate_agent_connection(
                     reason=f"图片连线不能绑定为 {slot_val} 槽位（可选 first_frame / last_frame / reference）",
                 )
             if slot_val in ("first_frame", "last_frame"):
-                if has_omni_edges or raw_vmode == "reference":
+                if has_omni_edges or raw_vmode in ("reference", "edit", "extend"):
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason=(
-                            f"Seedance 2.5 互斥冲突：目标视频节点已处于全能参考模式或已接入"
+                            f"{vid_model_label} 互斥冲突：目标视频节点已处于全能参考/编辑/延长模式或已接入"
                             f"参考图/音频驱动/参考视频，不能同时绑定 {slot_val} 首尾帧槽位；"
                             "请先用 update_node 将 params.video_mode 切为 'first_last' 并断开冲突的"
                             " reference/audio_drive/video_ref 连线，或改用 slot='reference' 接入。"
@@ -340,31 +426,30 @@ def validate_agent_connection(
                 )
 
             if slot_val == "reference":
-                if is_seedance_20:
-                    return AgentConnectionValidationResult(
-                        ok=False,
-                        reason="Seedance 2.0 仅支持首尾帧模式，不支持多图全能参考（请切换为 Seedance 2.5）",
-                    )
                 if raw_vmode == "first_last" or has_keyframe_edges:
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason=(
-                            "Seedance 2.5 互斥冲突：目标视频节点当前为首尾帧模式（video_mode='first_last'"
+                            f"{vid_model_label} 互斥冲突：目标视频节点当前为首尾帧模式（video_mode='first_last'"
                             " 或已绑定 first_frame/last_frame 连线），严禁混用 slot='reference' 参考图；"
                             "请先用 update_node 将 params.video_mode 切为 'reference' 并断开首尾帧连线，"
                             "或改用 first_frame/last_frame 槽位。"
                         ),
                     )
-                img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
-                if img_cnt >= MAX_IMAGE_REFS_FOR_VIDEO_OMNI:
+                if img_ref_cnt >= max_img_refs:
                     return AgentConnectionValidationResult(
                         ok=False,
-                        reason=f"全能参考视频最多支持接入 {MAX_IMAGE_REFS_FOR_VIDEO_OMNI} 张参考图",
+                        reason=f"{vid_model_label} 最多支持接入 {max_img_refs} 张参考图",
+                    )
+                if total_ref_cnt >= max_total_refs:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=f"{vid_model_label} 多模态参考素材总数最多支持 {max_total_refs} 路",
                     )
                 return AgentConnectionValidationResult(ok=True, resolved_slot="reference")
 
             # Unslotted `Image -> Video`
-            if is_first_last or is_seedance_20:
+            if is_first_last:
                 if not ff_edges and not str(t_params.get("first_frame_url") or "").strip():
                     return AgentConnectionValidationResult(ok=True, resolved_slot=None)
                 if not lf_edges and not str(t_params.get("last_frame_url") or "").strip():
@@ -377,11 +462,15 @@ def validate_agent_connection(
                         "如需多图参考请先用 update_node 切为 video_mode='reference' 并断开首尾帧连线。"
                     ),
                 )
-            img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
-            if img_cnt >= MAX_IMAGE_REFS_FOR_VIDEO_OMNI:
+            if img_ref_cnt >= max_img_refs:
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason=f"全能参考视频最多支持接入 {MAX_IMAGE_REFS_FOR_VIDEO_OMNI} 张参考图",
+                    reason=f"{vid_model_label} 最多支持接入 {max_img_refs} 张参考图",
+                )
+            if total_ref_cnt >= max_total_refs:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{vid_model_label} 多模态参考素材总数最多支持 {max_total_refs} 路",
                 )
             return AgentConnectionValidationResult(ok=True, resolved_slot=None)
 
@@ -391,26 +480,39 @@ def validate_agent_connection(
                     ok=False,
                     reason=f"音频连线不能绑定为 {slot_val} 槽位（请使用 slot='audio_drive'）",
                 )
-            if is_seedance_20:
-                return AgentConnectionValidationResult(
-                    ok=False,
-                    reason="Seedance 2.0 仅支持首尾帧，不支持音频驱动（请先切换为 Seedance 2.5）",
-                )
             if raw_vmode == "first_last" or has_keyframe_edges:
                 return AgentConnectionValidationResult(
                     ok=False,
                     reason=(
-                        "Seedance 2.5 互斥冲突：目标视频节点当前为首尾帧模式（video_mode='first_last'"
+                        f"{vid_model_label} 互斥冲突：目标视频节点当前为首尾帧模式（video_mode='first_last'"
                         " 或已绑定 first_frame/last_frame 连线），严禁混用音频驱动（audio_drive）；"
                         "请先用 update_node 将 params.video_mode 切为 'reference' 并断开首尾帧连线，"
                         "再接入音频驱动。"
                     ),
                 )
-            aud_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
-            if aud_cnt >= MAX_AUDIO_REFS_FOR_VIDEO_OMNI:
+            if is_seedance_20:
+                has_visual_ref = (
+                    img_ref_cnt > 0
+                    or vid_ref_cnt > 0
+                    or bool(t_params.get("reference_images") or t_params.get("reference_videos"))
+                )
+                if not has_visual_ref:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=(
+                            "Seedance 2.0 不支持纯音频参考（须同时连接至少 1 张参考图片或 1 段参考视频）；"
+                            "请先接入参考图/视频后再连接音频，或切换为 Seedance 2.5（支持纯音频参考）。"
+                        ),
+                    )
+            if aud_ref_cnt >= max_aud_refs:
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason=f"视频节点最多支持接入 {MAX_AUDIO_REFS_FOR_VIDEO_OMNI} 段参考音频",
+                    reason=f"{vid_model_label} 最多支持接入 {max_aud_refs} 段参考音频",
+                )
+            if total_ref_cnt >= max_total_refs:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{vid_model_label} 多模态参考素材总数最多支持 {max_total_refs} 路",
                 )
             return AgentConnectionValidationResult(
                 ok=True,
@@ -424,11 +526,11 @@ def validate_agent_connection(
                     reason="视频连线不能绑定为 audio_drive 槽位",
                 )
             if slot_val in ("first_frame", "last_frame"):
-                if has_omni_edges or raw_vmode == "reference":
+                if has_omni_edges or raw_vmode in ("reference", "edit", "extend"):
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason=(
-                            f"Seedance 2.5 互斥冲突：目标视频节点已处于全能参考模式或已接入"
+                            f"{vid_model_label} 互斥冲突：目标视频节点已处于全能参考/编辑/延长模式或已接入"
                             f"参考图/音频驱动/参考视频，不能同时绑定 {slot_val} 首尾帧槽位；"
                             "请先切换为 video_mode='first_last' 并断开冲突参考连线，或改用 slot='video_ref'。"
                         ),
@@ -442,33 +544,25 @@ def validate_agent_connection(
                     replace_edge_ids=replace_ids,
                     notice=f"已替换原{slot_cn}连线" if replace_ids else None,
                 )
-            if is_seedance_20:
-                return AgentConnectionValidationResult(
-                    ok=False,
-                    reason=(
-                        "Seedance 2.0 仅支持首尾帧接戏，不支持 video_ref 全能参考"
-                        "（请指定 slot='first_frame'/'last_frame' 或切换为 Seedance 2.5）"
-                    ),
-                )
             if raw_vmode == "first_last" or has_keyframe_edges:
                 return AgentConnectionValidationResult(
                     ok=False,
                     reason=(
-                        "Seedance 2.5 互斥冲突：目标视频节点当前为首尾帧模式（video_mode='first_last'"
+                        f"{vid_model_label} 互斥冲突：目标视频节点当前为首尾帧模式（video_mode='first_last'"
                         " 或已绑定首尾帧连线），无法混用参考视频（video_ref）；"
                         "请先用 update_node 切为 video_mode='reference' 并断开首尾帧连线，"
                         "或改用 first_frame/last_frame 槽位。"
                     ),
                 )
-            vid_ref_cnt = sum(
-                1
-                for e, sn in incoming
-                if sn.node_type == "video" and _edge_slot(e) not in ("first_frame", "last_frame")
-            )
-            if vid_ref_cnt >= MAX_VIDEO_REFS_FOR_VIDEO_OMNI:
+            if vid_ref_cnt >= max_vid_refs:
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason=f"视频节点最多支持接入 {MAX_VIDEO_REFS_FOR_VIDEO_OMNI} 段参考视频",
+                    reason=f"{vid_model_label} 最多支持接入 {max_vid_refs} 段参考视频",
+                )
+            if total_ref_cnt >= max_total_refs:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{vid_model_label} 多模态参考素材总数最多支持 {max_total_refs} 路",
                 )
             return AgentConnectionValidationResult(
                 ok=True,
@@ -479,41 +573,127 @@ def validate_agent_connection(
 
     # 4. Target = AUDIO
     if dst_mod == "audio":
+        t_cfg = dict(target.config or {})
+        t_params = dict(t_cfg.get("params") or {})
+        norm_aud_m, _ = normalize_node_model_spec("audio", t_cfg.get("model"))
+        eff_aud_model = (norm_aud_m or str(t_cfg.get("model") or "")).strip()
+        is_audio_1_5 = is_seed_audio_1_5_model(eff_aud_model)
+        purpose = _resolve_effective_audio_purpose(target)
+        raw_task_a = str(t_params.get("audio_task_type") or "").strip().lower()
+        if not is_audio_1_5:
+            eff_audio_task = "generate"
+        elif raw_task_a in ("generate", "separate", "dubbing"):
+            eff_audio_task = raw_task_a
+        elif raw_task_a in ("split", "stem", "stems"):
+            eff_audio_task = "separate"
+        elif raw_task_a in ("dub", "translate_dub"):
+            eff_audio_task = "dubbing"
+        elif purpose in ("separate", "split", "stem", "stems"):
+            eff_audio_task = "separate"
+        elif purpose in ("dubbing", "dub", "translate_dub"):
+            eff_audio_task = "dubbing"
+        else:
+            eff_audio_task = "generate"
+
+        if slot_val in ("first_frame", "last_frame", "audio_drive"):
+            return AgentConnectionValidationResult(
+                ok=False,
+                reason=f"音频节点不支持 {slot_val} 槽位（可选 reference / video_ref 或留空）",
+            )
+        if slot_val == "video_ref" and src_mod != "video":
+            return AgentConnectionValidationResult(
+                ok=False,
+                reason="仅接入视频参考/翻配时支持 video_ref 槽位",
+            )
+
+        existing_img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
+        existing_aud_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
+        existing_vid_cnt = sum(1 for _, sn in incoming if sn.node_type == "video")
+
         if src_mod == "video":
+            if not is_audio_1_5:
+                if purpose == "separate":
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason="Seed Audio 1.5 音频分轨模式仅支持接入 1 段音频，不支持接入视频",
+                    )
+                if existing_img_cnt > 0:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason="Seed Audio 1.5 已接入参考图片，不能同时混用参考视频",
+                    )
+                if purpose == "dubbing" and existing_aud_cnt > 0:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason="Seed Audio 1.5 视频翻配模式仅支持接入 1 段源视频，不支持同时接入参考音频",
+                    )
+                if existing_vid_cnt >= 1:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason="Seed Audio 1.5 最多支持接入 1 段参考/翻配视频",
+                    )
+                patch_params: dict[str, Any] = {}
+                if purpose != "dubbing":
+                    patch_params["purpose"] = "voice"
+                    patch_params["audio_task_type"] = "generate"
+                return AgentConnectionValidationResult(
+                    ok=True,
+                    resolved_slot=slot_val or "video_ref",
+                    upgrade_target_model=SEED_AUDIO_1_5_UPGRADE_MODEL,
+                    target_params_patch=patch_params,
+                    notice="已自动将目标音频节点升级为 Seed Audio 1.5 以支持参考视频配音或视频翻配",
+                )
+            if eff_audio_task == "separate":
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="Seed Audio 1.5 音频分轨模式仅支持接入 1 段音频，不支持接入视频",
+                )
+            if existing_img_cnt > 0:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="Seed Audio 1.5 已接入参考图片，不能同时混用参考视频",
+                )
+            if eff_audio_task == "dubbing" and existing_aud_cnt > 0:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="Seed Audio 1.5 视频翻配模式仅支持接入 1 段源视频，不支持同时接入参考音频",
+                )
+            if existing_vid_cnt >= 1:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="Seed Audio 1.5 最多支持接入 1 段参考/翻配视频",
+                )
             return AgentConnectionValidationResult(
-                ok=False,
-                reason="音频节点不支持直接接入视频输入",
+                ok=True,
+                resolved_slot=slot_val or "video_ref",
             )
-        if slot_val in ("first_frame", "last_frame", "audio_drive", "video_ref"):
-            return AgentConnectionValidationResult(
-                ok=False,
-                reason=f"音频节点不支持 {slot_val} 槽位（仅支持 reference 或留空）",
-            )
+
         if src_mod == "text":
             return AgentConnectionValidationResult(ok=True, resolved_slot=slot_val)
 
-        purpose = _resolve_effective_audio_purpose(target)
-        existing_img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
-        existing_aud_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
-
         if src_mod == "image":
-            if existing_aud_cnt > 0:
+            if eff_audio_task in ("separate", "dubbing"):
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason="音频节点已接入参考音频，不能同时混用参考图片",
+                    reason=f"Seed Audio 1.5 {eff_audio_task} 模式不支持接入参考图片",
                 )
-            if purpose == "voice":
+            if existing_aud_cnt > 0 or existing_vid_cnt > 0:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="音频节点已接入参考音频或视频，不能同时混用参考图片",
+                )
+            if not is_audio_1_5 and purpose == "voice":
                 return AgentConnectionValidationResult(
                     ok=False,
                     reason=(
-                        "语音配音模式（purpose='voice'）不支持接入图片；"
-                        "如需看图配乐，请先用 update_node 将 params.purpose 切为 'music' 或 'sfx'"
+                        "Seed Audio 1.0 语音配音模式（purpose='voice'）不支持接入图片；"
+                        "如需看图配乐请将 params.purpose 切为 'music'，或切换至 Seed Audio 1.5 看图配音"
                     ),
                 )
             if existing_img_cnt >= 1:
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason="看图配乐最多支持接入 1 张情绪参考图",
+                    reason="音频节点最多支持接入 1 张参考图",
                 )
             return AgentConnectionValidationResult(
                 ok=True,
@@ -521,23 +701,43 @@ def validate_agent_connection(
             )
 
         if src_mod == "audio":
+            if eff_audio_task == "dubbing":
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="Seed Audio 1.5 视频翻配模式仅支持接入 1 段源视频，不支持接入参考音频",
+                )
             if existing_img_cnt > 0:
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason="音频节点已接入看图配乐参考图，不能同时混用参考音频",
+                    reason="音频节点已接入参考图片，不能同时混用参考音频",
                 )
-            if purpose in ("music", "sfx"):
+            if not is_audio_1_5 and purpose in ("music", "sfx"):
                 return AgentConnectionValidationResult(
                     ok=False,
                     reason=(
-                        "音乐/音效模式不支持参考音频克隆；"
+                        "Seed Audio 1.0 音乐/音效模式不支持参考音频克隆；"
                         "如需音色克隆，请先用 update_node 将 params.purpose 切为 'voice'"
                     ),
                 )
-            if existing_aud_cnt >= MAX_AUDIO_REFS_FOR_AUDIO_CLONE:
+            if is_audio_1_5 and eff_audio_task == "separate":
+                if existing_aud_cnt >= 1:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason="Seed Audio 1.5 音频分轨仅支持接入 1 段待分轨音频",
+                    )
+                return AgentConnectionValidationResult(
+                    ok=True,
+                    resolved_slot=slot_val or "reference",
+                )
+            max_aud_refs = (
+                MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5
+                if is_audio_1_5
+                else MAX_AUDIO_REFS_FOR_AUDIO_CLONE
+            )
+            if existing_aud_cnt >= max_aud_refs:
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason=f"音色克隆最多支持接入 {MAX_AUDIO_REFS_FOR_AUDIO_CLONE} 段参考音频",
+                    reason=f"音色克隆/参考音频最多支持接入 {max_aud_refs} 段参考音频",
                 )
             return AgentConnectionValidationResult(
                 ok=True,

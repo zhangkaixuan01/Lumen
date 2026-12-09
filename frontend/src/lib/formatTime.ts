@@ -64,15 +64,22 @@ export function formatRelativeTime(
 }
 
 /**
- * Six soft prismatic blurred mesh cover gradients (#6EAFFE · #9496FD · #68E9C3 · #F5FAA0 · #FF6F78).
+ * Six monochrome soft single-hue cover washes aligned with Lumen's mist palette
+ * (strictly ONE color family per card — no multi-color mixing).
  */
 const COVER_PALETTES = [
-  'radial-gradient(68% 64% at 74% 28%, rgba(148, 150, 253, 0.34) 0%, transparent 72%), radial-gradient(58% 58% at 22% 78%, rgba(110, 175, 254, 0.32) 0%, transparent 72%), radial-gradient(48% 48% at 62% 80%, rgba(255, 111, 120, 0.18) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(64% 62% at 28% 30%, rgba(104, 233, 195, 0.32) 0%, transparent 72%), radial-gradient(60% 58% at 76% 70%, rgba(110, 175, 254, 0.28) 0%, transparent 72%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(62% 60% at 70% 34%, rgba(255, 111, 120, 0.28) 0%, transparent 72%), radial-gradient(58% 58% at 26% 72%, rgba(148, 150, 253, 0.3) 0%, transparent 72%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(64% 60% at 32% 68%, rgba(148, 150, 253, 0.34) 0%, transparent 72%), radial-gradient(52% 52% at 74% 26%, rgba(245, 250, 160, 0.26) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(62% 58% at 76% 72%, rgba(104, 233, 195, 0.28) 0%, transparent 70%), radial-gradient(58% 58% at 26% 26%, rgba(148, 150, 253, 0.3) 0%, transparent 72%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
-  'radial-gradient(64% 62% at 64% 28%, rgba(110, 175, 254, 0.34) 0%, transparent 72%), radial-gradient(54% 54% at 28% 74%, rgba(255, 111, 120, 0.22) 0%, transparent 70%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  // 1. Soft Sky Blue
+  'radial-gradient(85% 85% at 72% 28%, rgba(116, 190, 250, 0.34) 0%, rgba(116, 190, 250, 0.1) 52%, transparent 82%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  // 2. Soft Iris Lavender
+  'radial-gradient(85% 85% at 30% 68%, rgba(164, 146, 244, 0.32) 0%, rgba(164, 146, 244, 0.09) 52%, transparent 82%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  // 3. Soft Ice Aqua
+  'radial-gradient(85% 85% at 28% 30%, rgba(110, 218, 242, 0.32) 0%, rgba(110, 218, 242, 0.09) 52%, transparent 82%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  // 4. Soft Warm Apricot
+  'radial-gradient(85% 85% at 70% 68%, rgba(248, 188, 134, 0.32) 0%, rgba(248, 188, 134, 0.09) 52%, transparent 82%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  // 5. Soft Petal Rose
+  'radial-gradient(85% 85% at 68% 32%, rgba(240, 162, 186, 0.3) 0%, rgba(240, 162, 186, 0.09) 52%, transparent 82%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
+  // 6. Soft Periwinkle
+  'radial-gradient(85% 85% at 34% 34%, rgba(128, 158, 244, 0.32) 0%, rgba(128, 158, 244, 0.09) 52%, transparent 82%), linear-gradient(135deg, var(--lm-cover-start) 0%, var(--lm-cover-end) 100%)',
 ];
 
 export function getCanvasCoverGradient(seed: string): string {

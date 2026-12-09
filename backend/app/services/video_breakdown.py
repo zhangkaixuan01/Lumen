@@ -570,13 +570,14 @@ def _build_director_breakdown_prompt(
         '      "cut_type": "hard",\n'
         '      "shot_scale": "特写/近景/中景/全景/远景",\n'
         '      "camera_angle": "平视/低机位仰拍/高机位俯拍/过肩/顶拍",\n'
-        '      "camera_movement": "固定机位/缓慢推镜/拉镜/横摇/跟拍/环绕/手持微晃",\n'
+        '      "camera_movement": "单一主导运镜（固定机位/缓慢推镜/拉镜/横摇/跟拍/环绕/手持微晃，每镜仅选其一）",\n'
         '      "action_desc": "原片该镜画面主体、构图与动作变化拆解（60字内）",\n'
-        '      "audio_dialogue": "该镜对应的台词、旁白或重音卡点音效（无则填 \\"\\"）",\n'
+        '      "audio_dialogue": "该镜对应的台词、旁白或重音卡点音效（有台词按「角色台词（情绪）：“内容”」，旁白按「角色（V.O.）说：“内容”」，无则填 \\"\\"）",\n'
         '      "image_prompt": "用于 Seedream 生成该镜复刻首帧的高质量生图提示词'
         '（写清主体外观、景别构图、光影色温与材质细节，不含任何花字水印，80~160字）",\n'
-        '      "video_prompt": "用于 Seedance 生成该镜动态画面的运镜动作提示词'
-        '（写清起幅构图、主体连贯动作轨迹、机位推拉摇移节奏与光影氛围，80~160字）"\n'
+        '      "video_prompt": "用于 Seedance 生成该镜动态画面的导演运镜提示词'
+        '（写清起幅构图、主体连贯动作轨迹、单一主导运镜与光影声效；有对白须按「角色台词（情绪）：“内容”」'
+        '或旁白「角色（V.O.）说：“内容”，人物嘴唇闭合」，严禁使用【】避免画面字幕泄露，80~220字）"\n'
         "    }\n"
         "  ]\n"
         "}"
@@ -1695,7 +1696,7 @@ async def apply_video_breakdown_to_canvas(
                 created_edges.append(ed_orig_rep)
 
             rep_vid_id = generate_id("nod")
-            seedance_dur = max(4, min(12, int(round(dur_sec))))
+            seedance_dur = max(4, min(30, int(round(dur_sec))))
             rep_vid_prompt = (
                 shot.video_prompt.strip()
                 or f"{shot.camera_movement}，{shot.action_desc.strip() or shot.title}"

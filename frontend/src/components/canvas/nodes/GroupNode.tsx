@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { Button } from '@/components/ui';
+import { isSeedAudio15Model } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { createTemplateApi, executeNodeDirect } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
@@ -497,7 +498,28 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           runnableNodes.map(async (nd) => {
             const cleanParams = { ...(nd.data.params ?? {}) };
             delete cleanParams.is_uploaded;
-            const promptToRun = (nd.data.prompt || '').trim();
+            const isAudio15Node =
+              nd.data.modality === 'audio' && isSeedAudio15Model(nd.data.model);
+            const rawAudioTask = String(cleanParams.audio_task_type ?? '').trim().toLowerCase();
+            const rawAudioPurpose = String(cleanParams.purpose ?? '').trim().toLowerCase();
+            const hasDubCfg = Boolean(
+              cleanParams.dubbing_config &&
+                typeof cleanParams.dubbing_config === 'object' &&
+                Object.keys(cleanParams.dubbing_config as Record<string, unknown>).length > 0,
+            );
+            const isAudio15Dubbing =
+              isAudio15Node &&
+              (['dubbing', 'dub', 'translate_dub'].includes(rawAudioTask) ||
+                (!rawAudioTask && ['dubbing', 'dub', 'translate_dub'].includes(rawAudioPurpose)) ||
+                (!rawAudioTask && !rawAudioPurpose && hasDubCfg));
+            const isAudio15Separate =
+              isAudio15Node &&
+              (['separate', 'split', 'stem', 'stems'].includes(rawAudioTask) ||
+                (!rawAudioTask && ['separate', 'split', 'stem', 'stems'].includes(rawAudioPurpose)));
+            if (isAudio15Separate) {
+              cleanParams.subtitles = false;
+            }
+            const promptToRun = isAudio15Dubbing ? '' : (nd.data.prompt || '').trim();
             try {
               await executeNodeDirect(nd.id, promptToRun, nd.data.model, cleanParams);
             } catch (err) {

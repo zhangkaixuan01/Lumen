@@ -72,17 +72,21 @@ export function MediaLightboxModal({
     () =>
       items.map((item) => {
         if (item.modality === 'video') {
+          const isQuicktime =
+            item.mimeType?.toLowerCase() === 'video/quicktime' ||
+            /\.mov(?:[?#]|$)/i.test(item.url);
+          const videoSource = isQuicktime
+            ? ({ src: item.url } as unknown as { src: string; type: string })
+            : {
+                src: item.url,
+                type: item.mimeType || 'video/mp4',
+              };
           return {
             type: 'video',
             autoPlay: true,
             controls: true,
             playsInline: true,
-            sources: [
-              {
-                src: item.url,
-                type: item.mimeType || 'video/mp4',
-              },
-            ],
+            sources: [videoSource],
           };
         }
         if (item.modality === 'audio') {

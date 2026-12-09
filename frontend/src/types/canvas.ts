@@ -34,6 +34,9 @@ export interface NodeVersionItem {
   vendor_task_id?: string | null;
   is_draft?: boolean;
   resolution?: string;
+  track_type?: string;
+  track_description?: string;
+  dubbed_video_url?: string;
 }
 
 export interface MediaNodeData extends Record<string, unknown> {
@@ -51,6 +54,7 @@ export interface MediaNodeData extends Record<string, unknown> {
   locked?: boolean;
   agentName?: string;
   agentColor?: string;
+  created_at?: string;
   output?: {
     text?: string;
     transcript?: string;
@@ -67,6 +71,9 @@ export interface MediaNodeData extends Record<string, unknown> {
     ratio?: string;
     is_draft?: boolean;
     resolution?: string;
+    track_type?: string;
+    track_description?: string;
+    dubbed_video_url?: string;
     active_version?: number;
     versions?: NodeVersionItem[];
     error?: string | null;
@@ -88,6 +95,7 @@ export type EdgeSlotType =
 
 export interface LumenEdgeData extends Record<string, unknown> {
   slot?: EdgeSlotType | string;
+  created_at?: string;
 }
 
 export type LumenMediaNode = Node<MediaNodeData, 'mediaNode'>;
@@ -218,6 +226,7 @@ export interface CharacterCardItem {
   source_node_ids?: string[];
   avatar_url?: string | null;
   voice_id?: string | null;
+  ark_asset_id?: string | null;
   negative_prompt?: string;
   created_at?: string;
   updated_at?: string;
@@ -306,6 +315,8 @@ export interface ApiNodeRecord {
   output: Record<string, unknown>;
   summary: string;
   version: number;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface ApiEdgeRecord {
@@ -316,6 +327,7 @@ export interface ApiEdgeRecord {
   source_handle?: string | null;
   target_handle?: string | null;
   edge_meta?: Record<string, unknown>;
+  created_at?: string;
 }
 
 export interface CanvasSummary {

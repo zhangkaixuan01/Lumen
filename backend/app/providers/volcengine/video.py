@@ -22,6 +22,77 @@ from app.providers.volcengine.client import (
     translate_volcengine_error,
 )
 
+_ARK_VIDEO_WIRE_MODEL_ALIASES: dict[str, str] = {
+    "doubao-seedance-2-5-flash": "doubao-seedance-2-5-flash-261115",
+    "doubao-seedance-2-0": "doubao-seedance-2-0-260128",
+}
+
+_SUPPORTED_VIDEO_EXTRA_PARAMS: frozenset[str] = frozenset(
+    {
+        "callback_url",
+        "execution_expires_after",
+        "priority",
+        "safety_identifier",
+        "service_tier",
+        "watermark",
+        "tools",
+    }
+)
+_SUPPORTED_DRAFT_UPSCALE_EXTRA_PARAMS: frozenset[str] = frozenset(
+    {
+        "callback_url",
+        "execution_expires_after",
+        "priority",
+        "safety_identifier",
+        "service_tier",
+        "watermark",
+    }
+)
+_FORBIDDEN_VIDEO_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+    {
+        "camera_fixed",
+        "seed",
+        "frames",
+        "prompt_extend",
+    }
+)
+
+
+def _resolve_ark_video_model_id(model_id: str) -> str:
+    """Resolve legacy bare Seedance aliases to official versioned Ark Model IDs on the wire."""
+    raw = (model_id or "").strip()
+    if not raw:
+        return raw
+    bare = raw.split(":", 1)[1].strip() if ":" in raw else raw
+    return _ARK_VIDEO_WIRE_MODEL_ALIASES.get(bare.lower(), bare)
+
+
+def _is_seedance_2_0(model_id: str) -> bool:
+    low = _resolve_ark_video_model_id(model_id).lower().replace("_", "-")
+    return (
+        "seedance-2-0" in low
+        or "seedance-2.0" in low
+        or "seedance2.0" in low
+        or "seedance2-0" in low
+    )
+
+
+def _is_seedance_2_0_fast_or_mini(model_id: str) -> bool:
+    low = _resolve_ark_video_model_id(model_id).lower().replace("_", "-")
+    return _is_seedance_2_0(low) and ("fast" in low or "mini" in low)
+
+
+def _is_seedance_2_5_flash(model_id: str) -> bool:
+    low = _resolve_ark_video_model_id(model_id).lower().replace("_", "-")
+    return not _is_seedance_2_0(low) and "flash" in low
+
+
+def _clamp_seedance_duration(raw_duration: int, *, max_sec: int) -> int:
+    iv = int(raw_duration)
+    if iv == -1:
+        return -1
+    return max(4, min(max_sec, iv))
+
 
 def _parse_bool(val: Any, default: bool = False) -> bool:
     if val is None:
@@ -38,6 +109,52 @@ def _parse_bool(val: Any, default: bool = False) -> bool:
     return bool(val)
 
 
+def _sanitize_extra_body(
+    raw_extra: Any,
+    *,
+    is_2_0: bool,
+    is_2_5_flash: bool,
+    is_draft_upscale: bool,
+) -> dict[str, Any]:
+    if not isinstance(raw_extra, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for k, v in raw_extra.items():
+        if k in _FORBIDDEN_VIDEO_EXTRA_BODY_KEYS:
+            continue
+        if k == "service_tier" and str(v or "").strip().lower() != "default":
+            continue
+        if is_2_0 and k in ("omni_reference_task_type", "output_format", "draft"):
+            continue
+        if is_2_5_flash and k == "draft":
+            continue
+        if is_draft_upscale and k in (
+            "omni_reference_task_type",
+            "draft",
+            "duration",
+            "ratio",
+            "generate_audio",
+            "tools",
+        ):
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
+def _format_task_error(err_obj: Any, status: str) -> str:
+    if err_obj is None:
+        return status
+    if isinstance(err_obj, dict):
+        e_code = str(err_obj.get("code") or "").strip()
+        e_msg = str(err_obj.get("message") or "").strip()
+        return f"{e_code}: {e_msg}".strip(": ") or str(err_obj)
+    e_code = str(getattr(err_obj, "code", "") or "").strip()
+    e_msg = str(getattr(err_obj, "message", "") or "").strip()
+    if e_code or e_msg:
+        return f"{e_code}: {e_msg}".strip(": ")
+    return str(err_obj)
+
+
 class VolcengineVideoProvider(VideoGenProvider):
     provider_name = "volcengine"
 
@@ -46,7 +163,55 @@ class VolcengineVideoProvider(VideoGenProvider):
         self._ark = build_volcengine_ark_client(settings)
 
     def build_create_kwargs(self, req: VideoGenerationRequest) -> dict[str, Any]:
-        """Build `AsyncArk.content_generation.tasks.create` kwargs with Seedance 2.5 guardrails."""
+        """Build `AsyncArk.content_generation.tasks.create` kwargs with per-model protocol isolation."""
+        wire_model_id = _resolve_ark_video_model_id(req.model_id)
+        is_2_0 = _is_seedance_2_0(wire_model_id)
+        is_2_5_flash = _is_seedance_2_5_flash(wire_model_id)
+
+        # --- Two-Step Draft Upscale (Step 2: `draft_task`, Seedance 2.5 flagship ONLY) ---
+        draft_tid = str(req.draft_task_id or "").strip()
+        if draft_tid:
+            if is_2_0 or is_2_5_flash:
+                raise ValueError(
+                    "Seedance 样片升清（draft_task）仅支持 Seedance 2.5 旗舰版，"
+                    "Seedance 2.5 Flash 与 Seedance 2.0 不支持样片模式。"
+                )
+            raw_res = str(req.resolution or "").strip().lower()
+            upscale_res = raw_res if raw_res in ("1080p", "4k") else "1080p"
+            extra_body = _sanitize_extra_body(
+                req.params.get("extra_body"),
+                is_2_0=False,
+                is_2_5_flash=False,
+                is_draft_upscale=True,
+            )
+            if req.output_format == "mov":
+                extra_body["output_format"] = "mov"
+
+            kwargs: dict[str, Any] = {
+                "model": wire_model_id,
+                "content": [{"type": "draft_task", "draft_task": {"id": draft_tid}}],
+                "resolution": upscale_res,
+                "watermark": _parse_bool(req.watermark),
+                "return_last_frame": req.return_last_frame,
+            }
+            if extra_body:
+                kwargs["extra_body"] = extra_body
+
+            for k, v in req.params.items():
+                if k not in _SUPPORTED_DRAFT_UPSCALE_EXTRA_PARAMS:
+                    continue
+                if k == "watermark":
+                    if v is not None:
+                        kwargs["watermark"] = _parse_bool(v)
+                elif k == "service_tier":
+                    if str(v or "").strip().lower() == "default":
+                        kwargs["service_tier"] = "default"
+                elif v is not None and v != "":
+                    kwargs[k] = v
+
+            return kwargs
+
+        # --- Normal Generation (T2V / First-Last Frame / Omni-Reference / Edit / Extend) ---
         content: list[dict[str, Any]] = [{"type": "text", "text": req.prompt}]
 
         has_frame_roles = bool(req.first_frame_url or req.last_frame_url)
@@ -94,41 +259,83 @@ class VolcengineVideoProvider(VideoGenProvider):
                 )
 
         ratio = req.ratio
-        duration = req.duration_seconds
         task_type = req.omni_reference_task_type
         has_any_refs = bool(
             req.reference_image_urls or req.reference_video_urls or req.reference_audio_urls
         )
+        res_norm = str(req.resolution or "").strip().lower() or None
+        emit_draft = False
 
-        # Seedance 2.5 mandatory parameter guardrails (prevents InvalidParameter.TaskTypeConstraint)
-        if has_frame_roles:
-            ratio = "adaptive"
+        if is_2_0:
+            # Seedance 2.0 protocol isolation:
+            # - Reject pure-audio / text+audio with zero visual references
+            # - Never send omni_reference_task_type, output_format, or draft
+            # - Do NOT apply Seedance 2.5 forced ratio="adaptive" / duration=-1 locks
+            if (
+                req.reference_audio_urls
+                and not has_frame_roles
+                and not req.reference_image_urls
+                and not req.reference_video_urls
+            ):
+                raise ValueError(
+                    "Seedance 2.0 不支持纯音频参考（或文+音无视觉参考），"
+                    "须同时提供至少 1 张参考图或 1 段参考视频，或切换至 Seedance 2.5。"
+                )
             task_type = None
-        elif task_type == "edit":
-            if not req.reference_video_urls:
-                raise ValueError("Seedance video edit requires at least one reference_video URL.")
-            ratio = "adaptive"
-            duration = -1
-        elif task_type == "extend":
-            if not req.reference_video_urls:
-                raise ValueError("Seedance video extend requires at least one reference_video URL.")
-            ratio = "adaptive"
-        elif task_type == "auto" and has_any_refs:
-            # Official doc recommendation for omni-reference auto mode
-            ratio = "adaptive"
-            duration = -1
-        elif task_type == "reference" and not has_any_refs:
-            # Never emit `omni_reference_task_type="reference"` on pure text-to-video (causes 400 InvalidParameter)
-            task_type = None
+            duration = _clamp_seedance_duration(req.duration_seconds, max_sec=15)
+            if _is_seedance_2_0_fast_or_mini(wire_model_id) and res_norm in ("1080p", "4k"):
+                res_norm = "720p"
+        else:
+            # Seedance 2.5 flagship & Seedance 2.5 Flash
+            duration = _clamp_seedance_duration(req.duration_seconds, max_sec=30)
+            if is_2_5_flash:
+                # Flash does NOT support `draft` or `1080p`/`4k`
+                if req.draft:
+                    res_norm = "480p"
+                elif res_norm in ("1080p", "4k"):
+                    res_norm = "720p"
+            else:
+                if req.draft:
+                    emit_draft = True
+                    res_norm = "480p"
 
-        extra_body: dict[str, Any] = dict(req.params.get("extra_body", {}))
-        if task_type is not None:
-            extra_body["omni_reference_task_type"] = task_type
-        if req.output_format:
-            extra_body["output_format"] = req.output_format
+            # Seedance 2.5 mandatory parameter guardrails (prevents InvalidParameter.TaskTypeConstraint)
+            if has_frame_roles:
+                ratio = "adaptive"
+                task_type = None
+            elif task_type == "edit":
+                if not req.reference_video_urls:
+                    raise ValueError("Seedance video edit requires at least one reference_video URL.")
+                ratio = "adaptive"
+                duration = -1
+            elif task_type == "extend":
+                if not req.reference_video_urls:
+                    raise ValueError("Seedance video extend requires at least one reference_video URL.")
+                ratio = "adaptive"
+            elif task_type == "auto" and has_any_refs:
+                # Official doc recommendation for omni-reference auto mode
+                ratio = "adaptive"
+                duration = -1
+            elif task_type == "reference" and not has_any_refs:
+                # Never emit `omni_reference_task_type="reference"` on pure text-to-video (causes 400 InvalidParameter)
+                task_type = None
 
-        kwargs: dict[str, Any] = {
-            "model": req.model_id,
+        extra_body = _sanitize_extra_body(
+            req.params.get("extra_body"),
+            is_2_0=is_2_0,
+            is_2_5_flash=is_2_5_flash,
+            is_draft_upscale=False,
+        )
+        if not is_2_0:
+            if task_type is not None:
+                extra_body["omni_reference_task_type"] = task_type
+            if emit_draft:
+                extra_body.pop("output_format", None)
+            elif req.output_format in ("mp4", "mov"):
+                extra_body["output_format"] = req.output_format
+
+        kwargs = {
+            "model": wire_model_id,
             "content": content,
             "ratio": ratio,
             "duration": duration,
@@ -136,22 +343,39 @@ class VolcengineVideoProvider(VideoGenProvider):
             "return_last_frame": req.return_last_frame,
             "watermark": _parse_bool(req.watermark),
         }
-        if req.resolution:
-            kwargs["resolution"] = req.resolution
-        if req.draft:
+        if res_norm:
+            kwargs["resolution"] = res_norm
+        if emit_draft:
             kwargs["draft"] = True
-        if extra_body:
-            kwargs["extra_body"] = extra_body
 
-        # Forward any other supported SDK kwargs (seed, callback_url, service_tier, tools, etc.)
+        # Pure T2V web_search tool (supported across all Seedance 2.5 & 2.0 models ONLY when no media inputs)
+        is_pure_t2v = not has_frame_roles and not has_any_refs
+        tools_list: list[dict[str, Any]] = []
+        if is_pure_t2v and req.web_search:
+            tools_list.append({"type": "web_search"})
+
+        # Whitelist documented Ark video params (strip camera_fixed, seed, frames, prompt_extend, service_tier=flex)
         for k, v in req.params.items():
-            if k == "extra_body":
+            if k not in _SUPPORTED_VIDEO_EXTRA_PARAMS:
                 continue
             if k == "watermark":
                 if v is not None:
                     kwargs["watermark"] = _parse_bool(v)
-            else:
+            elif k == "service_tier":
+                if str(v or "").strip().lower() == "default":
+                    kwargs["service_tier"] = "default"
+            elif k == "tools":
+                if is_pure_t2v and isinstance(v, list):
+                    for t_item in v:
+                        if isinstance(t_item, dict) and t_item not in tools_list:
+                            tools_list.append(t_item)
+            elif v is not None and v != "":
                 kwargs[k] = v
+
+        if tools_list:
+            kwargs["tools"] = tools_list
+        if extra_body:
+            kwargs["extra_body"] = extra_body
 
         return kwargs
 
@@ -166,14 +390,15 @@ class VolcengineVideoProvider(VideoGenProvider):
         if not self.settings.volcengine_ark_api_key:
             raise RuntimeError("VOLCENGINE_ARK_API_KEY is not configured.")
 
+        wire_model_id = _resolve_ark_video_model_id(req.model_id)
         if on_progress:
-            await on_progress(8, f"正在提交火山方舟 {req.model_id} 视频异步任务...")
+            await on_progress(8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
 
         create_kwargs = self.build_create_kwargs(req)
         try:
             created = await self._ark.content_generation.tasks.create(**create_kwargs)
         except Exception as exc:
-            friendly = translate_volcengine_error(exc, model_id=req.model_id)
+            friendly = translate_volcengine_error(exc, model_id=wire_model_id)
             if friendly is not None:
                 raise friendly from exc
             raise
@@ -205,7 +430,11 @@ class VolcengineVideoProvider(VideoGenProvider):
                 last_frame_url = (
                     getattr(task_content, "last_frame_url", None) if task_content else None
                 )
-                mime = "video/quicktime" if req.output_format == "mov" else "video/mp4"
+                sent_mov = (
+                    isinstance(create_kwargs.get("extra_body"), dict)
+                    and create_kwargs["extra_body"].get("output_format") == "mov"
+                )
+                mime = "video/quicktime" if sent_mov else "video/mp4"
                 raw_meta = task.model_dump() if hasattr(task, "model_dump") else {}
                 if last_frame_url:
                     raw_meta["last_frame_url"] = last_frame_url
@@ -220,8 +449,12 @@ class VolcengineVideoProvider(VideoGenProvider):
                 )
 
             if status in ("failed", "cancelled", "expired"):
-                err = getattr(task, "error", None) or status
-                raise RuntimeError(f"Volcengine video task {task_id} ended with {err}")
+                err_str = _format_task_error(getattr(task, "error", None), status)
+                raw_err = f"Volcengine video task {task_id} ended with {err_str}"
+                friendly = translate_volcengine_error(RuntimeError(raw_err), model_id=wire_model_id)
+                if friendly is not None:
+                    raise friendly
+                raise RuntimeError(raw_err)
 
             if on_progress:
                 est_progress = min(85, 12 + attempt * 3)

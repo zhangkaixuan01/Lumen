@@ -24,11 +24,15 @@ from app.agents.canvas_ops import (
 from app.agents.character_cards import match_character_cards_in_prompt, merge_character_cards
 from app.agents.deps import AgentDeps
 from app.agents.ops.changeset import new_changeset_entry_id
+from app.agents.ops.connection_validator import validate_agent_connection
 from app.agents.ops.serializers import (
     _node_snapshot,
     enforce_economy_tier_model_guard,
+    normalize_edge_slot,
     normalize_node_model_spec,
+    resolve_seed_audio_1_5_task,
     resolve_smart_default_node_model,
+    sync_video_mode_params,
 )
 from app.agents.ops.spatial import _infer_ratio_bucket
 from app.agents.perception import load_node_media, perceive_media_nodes_for_agent
@@ -68,6 +72,38 @@ _MASK_RATIO_DIMS: dict[str, tuple[int, int]] = {
     "21:9": (1344, 576),
     "1:1": (1024, 1024),
 }
+
+
+def _compute_effective_prompt_for_node(
+    raw_it: dict[str, Any],
+    nd_it: CanvasNode,
+    *,
+    eff_model: str | None = None,
+    eff_params: dict[str, Any] | None = None,
+) -> str:
+    cfg_it = dict(nd_it.config or {})
+    raw_prompt = str(raw_it.get("prompt") or "").strip()
+    existing_prompt = str(cfg_it.get("prompt") or "").strip()
+    merged_p = eff_params if isinstance(eff_params, dict) else dict(cfg_it.get("params") or {})
+    audio_task_1_5 = (
+        resolve_seed_audio_1_5_task(eff_model or cfg_it.get("model"), merged_p)
+        if nd_it.node_type == "audio"
+        else None
+    )
+    if audio_task_1_5 == "dubbing":
+        return ""
+    if not raw_prompt:
+        if audio_task_1_5 == "separate":
+            return existing_prompt
+        return existing_prompt or str(nd_it.title or "").strip()
+    if (
+        existing_prompt
+        and len(existing_prompt) > len(raw_prompt)
+        and raw_prompt.endswith(("...", "…"))
+        and existing_prompt.replace("\n", " ").startswith(raw_prompt.rstrip(".…").strip())
+    ):
+        return existing_prompt
+    return raw_prompt
 
 
 def _fuzzy_missing_target_hint(deps: AgentDeps, token: str) -> str:
@@ -489,9 +525,12 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
 批量分镜/试动态选 Flash 省钱，角色卡/多参精修选旗舰）：\
 image 用 `volcengine:doubao-seedream-5-5-261028`(旗舰多参/角色卡) | \
 `volcengine:doubao-seedream-5-0-pro` | `volcengine:doubao-seedream-5-0-flash`(批量草稿/低成本快出)；\
-video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
-`volcengine:doubao-seedance-2-5-flash`(分镜试拍/低成本快出) | \
-`volcengine:doubao-seedance-2-0`；audio 用 `volcengine:seed-audio-1.0`。
+video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/10视/10音、4K/draft_task_id/web_search/output_format) | \
+`volcengine:doubao-seedance-2-5-flash`(极速 4~30s/-1、10图/5视/5音、仅480p/720p) | \
+`volcengine:doubao-seedance-2-0`(全模态 4~15s/-1、9图/3视/3音) | \
+`dashscope:happywan`(百炼 2~45s 长视频) | \
+`dashscope:happywan-prime`(百炼优速)；audio 用 `volcengine:doubao-seed-audio-1-5-261128`(Seed Audio 1.5 6min/音视频参考/分轨/翻配，走方舟 Key) | \
+`volcengine:seed-audio-1.0`(纯配乐/音效/经典配音)。
         - 手动模式：只写入提示词与参数，不执行生成；
         - 智能模式：首波关键帧/低成本单步自动执行；单批预估 >= ¥3、含视频的多节点流水线(>=3项)、\
 >=2 个视频或累计免审额超 ¥5 时挂起等待用户审批；
@@ -666,22 +705,16 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
             else list(getattr(deps, "character_cards", None) or [])
         )
 
-        def _compute_effective_prompt(raw_it: dict[str, Any], nd_it: CanvasNode) -> str:
-            cfg_it = dict(nd_it.config or {})
-            raw_prompt = str(raw_it.get("prompt") or "").strip()
-            existing_prompt = str(cfg_it.get("prompt") or "").strip()
-            if not raw_prompt:
-                return existing_prompt or str(nd_it.title or "").strip()
-            if (
-                existing_prompt
-                and len(existing_prompt) > len(raw_prompt)
-                and raw_prompt.endswith(("...", "…"))
-                and existing_prompt.replace("\n", " ").startswith(
-                    raw_prompt.rstrip(".…").strip()
-                )
-            ):
-                return existing_prompt
-            return raw_prompt
+        def _compute_effective_prompt(
+            raw_it: dict[str, Any],
+            nd_it: CanvasNode,
+            *,
+            eff_model: str | None = None,
+            eff_params: dict[str, Any] | None = None,
+        ) -> str:
+            return _compute_effective_prompt_for_node(
+                raw_it, nd_it, eff_model=eff_model, eff_params=eff_params
+            )
 
         def _resolve_item_effective_model(
             raw_it: dict[str, Any],
@@ -696,6 +729,49 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
             cfg_it = dict(nd_it.config or {})
             eff_user_txt = deps.latest_user_text or deps.goal
             eff_tier = getattr(deps, "media_tier", "auto")
+
+            ref_img_cnt = 0
+            ref_vid_cnt = 0
+            ref_aud_cnt = 0
+            has_mm_vid_ref = False
+            connected_sources = upstream_by_target.get(nd_it.id, set())
+            for src_eid, raw_sl in edge_slots_by_target.get(nd_it.id, []):
+                norm_sl, _ = normalize_edge_slot(raw_sl)
+                if norm_sl in ("first_frame", "last_frame"):
+                    continue
+                if norm_sl in ("audio_drive", "video_ref") or raw_sl in (
+                    "audio_drive",
+                    "ref_audio",
+                    "video_ref",
+                    "ref_video",
+                ):
+                    has_mm_vid_ref = True
+                stype = upstream_node_types.get(src_eid)
+                if stype == "image":
+                    ref_img_cnt += 1
+                elif stype == "video":
+                    ref_vid_cnt += 1
+                elif stype == "audio":
+                    ref_aud_cnt += 1
+
+            extra_dep_sources: set[str] = set()
+            for d_tok in _as_str_list(raw_it.get("depends_on")):
+                d_nid = deps.aliases.resolve(d_tok, preferred_ids=pref_ids)
+                if d_nid and d_nid not in connected_sources and d_nid not in extra_dep_sources:
+                    extra_dep_sources.add(d_nid)
+                    stype = upstream_node_types.get(d_nid)
+                    if stype == "image":
+                        ref_img_cnt += 1
+                    elif stype == "video":
+                        ref_vid_cnt += 1
+                    elif stype == "audio":
+                        ref_aud_cnt += 1
+
+            if nd_it.node_type in ("video", "audio") and (
+                ref_vid_cnt > 0 or (nd_it.node_type == "video" and ref_aud_cnt > 0)
+            ):
+                has_mm_vid_ref = True
+
             if raw_it.get("model"):
                 norm_exp, _ = normalize_node_model_spec(nd_it.node_type, raw_it.get("model"))
                 cand_exp = norm_exp or str(raw_it["model"]).strip()
@@ -705,6 +781,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                     media_tier=eff_tier,
                     user_text=eff_user_txt,
                     params=merged_p_it,
+                    ref_image_count=ref_img_cnt,
+                    ref_video_count=ref_vid_cnt,
+                    ref_audio_count=ref_aud_cnt,
                 )
                 return guarded_m, was_downshifted
             existing_cfg_m = cfg_it.get("model")
@@ -717,30 +796,40 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                     media_tier=eff_tier,
                     user_text=eff_user_txt,
                     params=merged_p_it,
+                    ref_image_count=ref_img_cnt,
+                    ref_video_count=ref_vid_cnt,
+                    ref_audio_count=ref_aud_cnt,
                 )
                 return guarded_locked, was_downshifted
-            if nd_it.node_type not in ("image", "video"):
+            if nd_it.node_type not in ("image", "video", "audio"):
                 norm_other, _ = normalize_node_model_spec(nd_it.node_type, existing_cfg_m)
                 return norm_other, False
 
-            up_sources = set(upstream_by_target.get(nd_it.id, set()))
-            for d_tok in _as_str_list(raw_it.get("depends_on")):
-                d_nid = deps.aliases.resolve(d_tok, preferred_ids=pref_ids)
-                if d_nid:
-                    up_sources.add(d_nid)
-            img_ref_cnt = sum(1 for sid in up_sources if upstream_node_types.get(sid) == "image")
-            has_mm_vid_ref = False
-            if nd_it.node_type == "video":
-                if any(upstream_node_types.get(sid) in ("video", "audio") for sid in up_sources):
-                    has_mm_vid_ref = True
-                for _, sl in edge_slots_by_target.get(nd_it.id, []):
-                    if sl in ("audio_drive", "ref_audio", "video_ref", "ref_video"):
-                        has_mm_vid_ref = True
             nd_out_it = dict(nd_it.output or {})
             is_refining = bool(
                 nd_it.status == "done" and (nd_out_it.get("url") or nd_out_it.get("versions"))
             )
             eff_prompt = str(raw_it.get("prompt") or cfg_it.get("prompt") or "")
+            m_settings = getattr(getattr(deps, "models", None), "settings", None)
+            has_dashscope_cfg = (
+                bool(m_settings.dashscope_api_key and m_settings.dashscope_base_url)
+                if m_settings is not None
+                else None
+            )
+            has_ark_cfg = (
+                bool(m_settings.volcengine_ark_api_key) if m_settings is not None else None
+            )
+            has_speech_cfg = (
+                bool(
+                    m_settings.volcengine_speech_api_key
+                    or (
+                        m_settings.volcengine_speech_app_id
+                        and m_settings.volcengine_speech_access_token
+                    )
+                )
+                if m_settings is not None
+                else None
+            )
             chosen_m = resolve_smart_default_node_model(
                 nd_it.node_type,
                 media_tier=eff_tier,
@@ -751,11 +840,16 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                 batch_modality_count=batch_mod_counts.get(nd_it.node_type, 1),
                 batch_has_video=batch_has_video,
                 has_inpaint_mask=bool(ep_mask_it),
-                upstream_image_ref_count=img_ref_cnt,
+                upstream_image_ref_count=ref_img_cnt,
+                upstream_video_ref_count=ref_vid_cnt,
+                upstream_audio_ref_count=ref_aud_cnt,
                 has_multimodal_video_ref=has_mm_vid_ref,
                 has_explicit_characters=item_has_explicit_chars,
                 is_refining_existing_output=is_refining,
                 remaining_budget_cny=remaining_budget_cny,
+                dashscope_enabled=has_dashscope_cfg,
+                ark_enabled=has_ark_cfg,
+                speech_enabled=has_speech_cfg,
             )
             return chosen_m, True
 
@@ -765,27 +859,19 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
             for raw, nd in resolved_items:
                 before_snap = _node_snapshot(nd)
                 cfg = dict(nd.config or {})
-                eff_manual_prompt = _compute_effective_prompt(raw, nd)
-                if raw.get("prompt"):
-                    cfg["prompt"] = eff_manual_prompt
                 clean_cfg_p = dict(cfg.get("params") or {})
                 clean_cfg_p.pop("mask_url", None)
                 clean_cfg_p.pop("mask_bbox_pct", None)
                 clean_cfg_p.pop("_ephemeral_inpaint", None)
                 clean_cfg_p.pop("_explicit_character_ids", None)
+                clean_cfg_p.pop("draft_task_id", None)
+                raw_p_manual = raw.get("params")
                 merged_manual_p = {
                     **clean_cfg_p,
-                    **(dict(raw["params"]) if isinstance(raw.get("params"), dict) else {}),
+                    **(dict(raw_p_manual) if isinstance(raw_p_manual, dict) else {}),
                 }
-                item_manual_cids = _resolve_item_character_ids(
-                    raw_item=raw,
-                    nd=nd,
-                    prompt_val=eff_manual_prompt,
-                    params_val=merged_manual_p,
-                    explicit_cids=explicit_cids,
-                    cards=eff_char_cards,
-                    batch_len=len(resolved_items),
-                )
+                if nd.node_type == "video" and isinstance(raw_p_manual, dict):
+                    sync_video_mode_params(merged_manual_p, raw_p_manual)
                 ep_manual = await _maybe_inherit_spatial_annotation_mask(
                     nd=nd,
                     raw_item=raw,
@@ -793,14 +879,57 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                     deps=deps,
                     upstream_by_target=upstream_by_target,
                 )
-                manual_m, manual_is_auto = _resolve_item_effective_model(
-                    raw,
-                    nd,
-                    merged_manual_p,
-                    ep_manual,
-                    item_has_explicit_chars=bool(item_manual_cids),
-                    remaining_budget_cny=deps.cost.remaining_cny,
+                if nd.node_type == "audio":
+                    manual_m, manual_is_auto = _resolve_item_effective_model(
+                        raw,
+                        nd,
+                        merged_manual_p,
+                        ep_manual,
+                        item_has_explicit_chars=False,
+                        remaining_budget_cny=deps.cost.remaining_cny,
+                    )
+                    eff_manual_prompt = _compute_effective_prompt(
+                        raw, nd, eff_model=manual_m, eff_params=merged_manual_p
+                    )
+                    item_manual_cids = _resolve_item_character_ids(
+                        raw_item=raw,
+                        nd=nd,
+                        prompt_val=eff_manual_prompt,
+                        params_val=merged_manual_p,
+                        explicit_cids=explicit_cids,
+                        cards=eff_char_cards,
+                        batch_len=len(resolved_items),
+                    )
+                else:
+                    eff_manual_prompt = _compute_effective_prompt(
+                        raw, nd, eff_params=merged_manual_p
+                    )
+                    item_manual_cids = _resolve_item_character_ids(
+                        raw_item=raw,
+                        nd=nd,
+                        prompt_val=eff_manual_prompt,
+                        params_val=merged_manual_p,
+                        explicit_cids=explicit_cids,
+                        cards=eff_char_cards,
+                        batch_len=len(resolved_items),
+                    )
+                    manual_m, manual_is_auto = _resolve_item_effective_model(
+                        raw,
+                        nd,
+                        merged_manual_p,
+                        ep_manual,
+                        item_has_explicit_chars=bool(item_manual_cids),
+                        remaining_budget_cny=deps.cost.remaining_cny,
+                    )
+                manual_audio_task = (
+                    resolve_seed_audio_1_5_task(manual_m, merged_manual_p)
+                    if nd.node_type == "audio"
+                    else None
                 )
+                if manual_audio_task == "dubbing":
+                    cfg["prompt"] = ""
+                elif raw.get("prompt"):
+                    cfg["prompt"] = eff_manual_prompt
                 if manual_m:
                     cfg["model"] = manual_m
                     if manual_is_auto:
@@ -924,23 +1053,14 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
             clean_cfg_p.pop("mask_bbox_pct", None)
             clean_cfg_p.pop("_ephemeral_inpaint", None)
             clean_cfg_p.pop("_explicit_character_ids", None)
+            clean_cfg_p.pop("draft_task_id", None)
             raw_p = raw.get("params")
             merged_p = {
                 **clean_cfg_p,
                 **(dict(raw_p) if isinstance(raw_p, dict) else {}),
             }
-            prompt_val_i = _compute_effective_prompt(raw, nd)
-            item_prompts_list.append(prompt_val_i)
-            item_cids_i = _resolve_item_character_ids(
-                raw_item=raw,
-                nd=nd,
-                prompt_val=prompt_val_i,
-                params_val=merged_p,
-                explicit_cids=explicit_cids,
-                cards=eff_char_cards,
-                batch_len=len(resolved_items),
-            )
-            item_cids_list.append(item_cids_i)
+            if nd.node_type == "video" and isinstance(raw_p, dict):
+                sync_video_mode_params(merged_p, raw_p)
             ep_inpaint = await _maybe_inherit_spatial_annotation_mask(
                 nd=nd,
                 raw_item=raw,
@@ -948,21 +1068,55 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                 deps=deps,
                 upstream_by_target=upstream_by_target,
             )
-            merged_params_list.append(merged_p)
-            ephemeral_inpaint_list.append(ep_inpaint)
             rem_bgt = (
                 max(0.0, deps.cost.remaining_cny - batch_est)
                 if deps.cost.remaining_cny is not None
                 else None
             )
-            model_cand, model_is_auto = _resolve_item_effective_model(
-                raw,
-                nd,
-                merged_p,
-                ep_inpaint,
-                item_has_explicit_chars=bool(item_cids_i),
-                remaining_budget_cny=rem_bgt,
-            )
+            if nd.node_type == "audio":
+                model_cand, model_is_auto = _resolve_item_effective_model(
+                    raw,
+                    nd,
+                    merged_p,
+                    ep_inpaint,
+                    item_has_explicit_chars=False,
+                    remaining_budget_cny=rem_bgt,
+                )
+                prompt_val_i = _compute_effective_prompt(
+                    raw, nd, eff_model=model_cand, eff_params=merged_p
+                )
+                item_cids_i = _resolve_item_character_ids(
+                    raw_item=raw,
+                    nd=nd,
+                    prompt_val=prompt_val_i,
+                    params_val=merged_p,
+                    explicit_cids=explicit_cids,
+                    cards=eff_char_cards,
+                    batch_len=len(resolved_items),
+                )
+            else:
+                prompt_val_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
+                item_cids_i = _resolve_item_character_ids(
+                    raw_item=raw,
+                    nd=nd,
+                    prompt_val=prompt_val_i,
+                    params_val=merged_p,
+                    explicit_cids=explicit_cids,
+                    cards=eff_char_cards,
+                    batch_len=len(resolved_items),
+                )
+                model_cand, model_is_auto = _resolve_item_effective_model(
+                    raw,
+                    nd,
+                    merged_p,
+                    ep_inpaint,
+                    item_has_explicit_chars=bool(item_cids_i),
+                    remaining_budget_cny=rem_bgt,
+                )
+            item_prompts_list.append(prompt_val_i)
+            item_cids_list.append(item_cids_i)
+            merged_params_list.append(merged_p)
+            ephemeral_inpaint_list.append(ep_inpaint)
             resolved_models_list.append((model_cand, model_is_auto))
             est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, merged_p)
             if unpriced:
@@ -1090,7 +1244,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
 
             task_changeset_by_id: dict[str, dict[str, Any]] = {}
             for (
-                (raw, nd),
+                (_raw, nd),
                 est,
                 params_val,
                 ep_inpaint,
@@ -1111,7 +1265,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                 before_vers_len = len(list((nd.output or {}).get("versions") or []))
                 cfg = dict(nd.config or {})
                 cfg["prompt"] = prompt_val
-                cfg["params"] = params_val
+                cfg["params"] = {k: v for k, v in params_val.items() if k != "draft_task_id"}
                 if model_val:
                     cfg["model"] = model_val
                     if model_is_auto:
@@ -1184,6 +1338,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                 new_gen_changesets.append(gen_cs_entry)
                 task_changeset_by_id[task.id] = gen_cs_entry
 
+            canvas_nodes_for_val: list[CanvasNode] | None = None
             for (raw, nd), task, params_val in zip(
                 resolved_items, created_tasks, merged_params_list, strict=False
             ):
@@ -1222,6 +1377,25 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                             if dep_node_obj.node_type == "image" and nd.node_type == "video":
                                 if nd_vmode == "first_last" or nd_has_frame_edges or nd_has_frame_params:
                                     skip_auto_edge = True
+                            elif nd.node_type == "audio":
+                                if canvas_nodes_for_val is None:
+                                    canvas_nodes_for_val = list(
+                                        (
+                                            await db.scalars(
+                                                select(CanvasNode).where(
+                                                    CanvasNode.canvas_id == deps.canvas_id
+                                                )
+                                            )
+                                        ).all()
+                                    )
+                                val_auto = validate_agent_connection(
+                                    source=dep_node_obj,
+                                    target=nd,
+                                    all_nodes=canvas_nodes_for_val,
+                                    all_edges=existing_edges_all,
+                                )
+                                if not val_auto.ok or val_auto.upgrade_target_model:
+                                    skip_auto_edge = True
 
                             if not skip_auto_edge:
                                 auto_ed = CanvasEdge(
@@ -1234,6 +1408,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(全能参考/高清成片) | \
                                 db.add(auto_ed)
                                 await db.flush()
                                 edge_pairs.add((dep_nid, nd.id))
+                                existing_edges_all.append(auto_ed)
                                 auto_created_edges.append(auto_ed)
                                 t_pl = dict(task.result_payload or {})
                                 t_eids = list(t_pl.get("created_edge_ids") or [])
@@ -1527,8 +1702,9 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                     done_nodes.append(nd)
                     nd_out = dict(nd.output or {})
                     extra_bits: list[str] = [nd.node_type]
-                    if nd.node_type == "audio" and nd_out.get("duration") is not None:
-                        extra_bits.append(f"实测时长 {float(nd_out['duration']):.2f}s")
+                    if nd.node_type == "audio":
+                        if nd_out.get("duration") is not None:
+                            extra_bits.append(f"实测时长 {float(nd_out['duration']):.2f}s")
                         sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
                         if sub_nid:
                             sub_nd = await deps.db.get(CanvasNode, sub_nid)
@@ -1536,6 +1712,32 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                                 deps.aliases.register_node(sub_nd)
                                 sub_al = deps.aliases.alias_of(sub_nd.id)
                                 extra_bits.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
+                        if nd_out.get("spawned_audio_derived_node_ids"):
+                            derived_labels: list[str] = []
+                            for raw_dnid in list(
+                                nd_out.get("spawned_audio_derived_node_ids") or []
+                            ):
+                                dnid_s = str(raw_dnid or "").strip()
+                                if not dnid_s:
+                                    continue
+                                d_nd = await deps.db.get(CanvasNode, dnid_s)
+                                if d_nd is not None:
+                                    d_al = deps.aliases.register_node(d_nd)
+                                    derived_labels.append(f"{d_al}「{d_nd.title}」")
+                                    if all(d.id != d_nd.id for d in done_nodes):
+                                        done_nodes.append(d_nd)
+                            if derived_labels:
+                                extra_bits.append(
+                                    f"已派生分轨/视频节点: {'、'.join(derived_labels)}"
+                                )
+                        if nd_out.get("dubbed_video_error"):
+                            extra_bits.append(
+                                f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}"
+                            )
+                        if nd_out.get("partial_stem_errors"):
+                            extra_bits.append(
+                                f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项"
+                            )
                     lines.append(
                         f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(extra_bits)})"
                     )
@@ -1720,7 +1922,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
             if isinstance(rem_cs_ids, set):
                 rem_cs_ids.update(cancelled_tids)
             else:
-                setattr(deps, "removed_changeset_task_ids", set(cancelled_tids))
+                deps.removed_changeset_task_ids = set(cancelled_tids)
         if (cancelled_tids or auto_edge_ids_to_rollback) and deps.changeset:
             deps.changeset = [
                 cs
