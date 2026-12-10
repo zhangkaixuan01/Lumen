@@ -733,7 +733,7 @@ def render_character_cards_blackboard(
 
         meta_bits: list[str] = []
         if card_id:
-            meta_bits.append(f"id:{card_id}")
+            meta_bits.append(f"card_id:{card_id}")
         if clean_aliases:
             meta_bits.append(f"别名:{'/'.join(clean_aliases)}")
         if role_tag:

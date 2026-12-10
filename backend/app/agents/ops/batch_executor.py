@@ -27,6 +27,12 @@ from app.agents.deps import AgentDeps
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.connection_validator import validate_agent_connection
 from app.agents.ops.library_handlers import (
+    HITL_PENDING_DELETE_GUARDRAIL,
+    _authorize_media_url,
+    _enqueue_library_event,
+    _is_forbidden_active_media_url,
+    _is_non_image_media_url,
+    _normalize_template_tags,
     dedupe_deferred_sse_events,
     handle_delete_assets,
     handle_delete_character_card,
@@ -3319,7 +3325,14 @@ async def execute_canvas_ops_batch(
             or (
                 str(item.get("op") or item.get("type") or "").strip().lower()
                 in ("save_to_assets", "update_asset")
-                and bool(str(item.get("folder") or "").strip())
+                and bool(
+                    str(
+                        item.get("folder")
+                        or item.get("folder_name")
+                        or item.get("category")
+                        or ""
+                    ).strip()
+                )
             )
         )
         for item in executable_ops
@@ -3340,7 +3353,7 @@ async def execute_canvas_ops_batch(
     canvas_stmt = (
         select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
     )
-    if is_pg and has_settings_ops:
+    if is_pg and (has_settings_ops or has_folder_settings_ops or has_user_folder_ops):
         canvas_stmt = canvas_stmt.with_for_update()
     canvas = await db.scalar(canvas_stmt)
     if canvas is None:
@@ -4592,7 +4605,8 @@ async def execute_canvas_ops_batch(
                     new_confirmations.append(confirm_item)
                     results_lines.append(
                         f"#{idx + 1} 已向用户弹出删除确认卡片"
-                        f"（{len(confirm_nodes)} 个有内容节点：{joined_titles}），用户点击确认后会自动删除"
+                        f"（{len(confirm_nodes)} 个有内容节点：{joined_titles}），用户点击确认后会自动删除。"
+                        f"{HITL_PENDING_DELETE_GUARDRAIL}"
                     )
                     summary_tags.append("发起删除确认")
 
@@ -5613,6 +5627,7 @@ async def execute_canvas_ops_batch(
                     raw_op=raw_op,
                     deps=deps,
                     db=db,
+                    canvas=canvas,
                     results_lines=results_lines,
                     summary_tags=summary_tags,
                     new_changeset_entries=new_changeset_entries,
@@ -5677,7 +5692,9 @@ async def execute_canvas_ops_batch(
                     resolve_team_id_for_asset_write,
                 )
 
-                overwrite_tpl_id = str(raw_op.get("overwrite_template_id") or "").strip()
+                overwrite_tpl_id = str(
+                    raw_op.get("overwrite_template_id") or raw_op.get("template_id") or ""
+                ).strip()
                 existing_tpl: WorkflowTemplate | None = None
                 before_tpl_snap: dict[str, Any] | None = None
                 if overwrite_tpl_id:
@@ -5712,42 +5729,95 @@ async def execute_canvas_ops_batch(
                 if not tpl_name:
                     results_lines.append(f"#{idx + 1} save_template 失败: 模板名称不能为空")
                     continue
-                if existing_tpl is not None and (
-                    "description" not in raw_op or raw_op.get("description") is None
-                ):
+                desc_key = next(
+                    (
+                        k
+                        for k in ("description", "desc")
+                        if k in raw_op and raw_op.get(k) is not None
+                    ),
+                    None,
+                )
+                if existing_tpl is not None and desc_key is None:
                     tpl_desc = existing_tpl.description
                 else:
-                    tpl_desc = str(raw_op.get("description") or "").strip()[:500]
+                    tpl_desc = str(raw_op.get(desc_key) if desc_key is not None else "").strip()[:500]
 
-                has_explicit_space = (
-                    "space_type" in raw_op and raw_op.get("space_type") is not None
+                if "tags" in raw_op:
+                    tpl_tags = _normalize_template_tags(raw_op.get("tags"))
+                elif existing_tpl is not None:
+                    tpl_tags = _normalize_template_tags((existing_tpl.graph_data or {}).get("tags"))
+                else:
+                    tpl_tags = []
+
+                space_key = next(
+                    (
+                        k
+                        for k in ("space_type", "space")
+                        if k in raw_op and raw_op.get(k) is not None
+                    ),
+                    None,
                 )
+                has_explicit_space = space_key is not None
+                req_tpl_team_id = str(raw_op.get("team_id") or "").strip() or None
                 eff_tpl_team_id: str | None = None
                 if existing_tpl is not None and not has_explicit_space:
                     eff_space_type = existing_tpl.space_type
-                    eff_tpl_team_id = (
-                        str((existing_tpl.graph_data or {}).get("team_id") or "").strip() or None
-                    )
+                    if eff_space_type == "team":
+                        if req_tpl_team_id:
+                            if deps.requester_user_id:
+                                try:
+                                    eff_tpl_team_id = await resolve_team_id_for_asset_write(
+                                        db,
+                                        deps.requester_user_id,
+                                        req_tpl_team_id,
+                                        fallback_canvas=canvas,
+                                        raise_http=False,
+                                    )
+                                except ValueError as exc:
+                                    results_lines.append(f"#{idx + 1} save_template 失败: {exc}")
+                                    continue
+                            else:
+                                eff_tpl_team_id = req_tpl_team_id
+                        else:
+                            eff_tpl_team_id = (
+                                str((existing_tpl.graph_data or {}).get("team_id") or "").strip()
+                                or (canvas.team_id if canvas.space_type == "team" else None)
+                            )
                 else:
-                    req_space = str(raw_op.get("space_type") or "personal").strip().lower()
+                    req_space = str(
+                        raw_op.get(space_key) if space_key is not None else "personal"
+                    ).strip().lower()
+                    if req_space and req_space not in ("personal", "team"):
+                        results_lines.append(
+                            f"#{idx + 1} save_template 失败: 不支持的 space_type '{req_space}'（仅支持 personal 或 team）"
+                        )
+                        continue
                     if req_space == "team":
-                        if canvas.space_type == "team" and canvas.team_id:
-                            eff_tpl_team_id = canvas.team_id
-                        elif deps.requester_user_id and existing_tpl is not None:
+                        if deps.requester_user_id:
                             try:
                                 eff_tpl_team_id = await resolve_team_id_for_asset_write(
                                     db,
                                     deps.requester_user_id,
-                                    str(raw_op.get("team_id") or "").strip()
-                                    or (existing_tpl.graph_data or {}).get("team_id"),
+                                    req_tpl_team_id
+                                    or (
+                                        str(
+                                            (existing_tpl.graph_data or {}).get("team_id") or ""
+                                        ).strip()
+                                        or None
+                                        if existing_tpl is not None
+                                        else None
+                                    ),
                                     fallback_canvas=canvas,
                                     raise_http=False,
                                 )
-                            except ValueError:
-                                eff_tpl_team_id = None
-                        if not eff_tpl_team_id:
+                            except ValueError as exc:
+                                results_lines.append(f"#{idx + 1} save_template 失败: {exc}")
+                                continue
+                        elif canvas.space_type == "team" and canvas.team_id:
+                            eff_tpl_team_id = canvas.team_id
+                        else:
                             results_lines.append(
-                                f"#{idx + 1} save_template 失败: 当前画布不在团队空间内，无法保存为团队模板"
+                                f"#{idx + 1} save_template 失败: 保存团队模板必须指定有效的所属团队"
                             )
                             continue
                         eff_space_type = "team"
@@ -5757,7 +5827,7 @@ async def execute_canvas_ops_batch(
                 raw_targets = _as_str_list(raw_op.get("targets"))
                 if not raw_targets:
                     raw_targets = _as_str_list(raw_op.get("target") or raw_op.get("group"))
-                if not raw_targets and deps.selected_node_ids:
+                if not raw_targets and len(deps.selected_node_ids) >= 2:
                     raw_targets = list(deps.selected_node_ids)
 
                 collected_nodes: list[CanvasNode] = []
@@ -5798,10 +5868,25 @@ async def execute_canvas_ops_batch(
                     is_grp = is_group_node(nd)
                     ncfg = copy.deepcopy(dict(nd.config or {}))
                     nout = dict(nd.output or {})
-                    if not is_grp and cover_url is None:
-                        cand_u = str(nout.get("thumbnail_url") or nout.get("url") or "").strip()
-                        if cand_u and not cand_u.endswith(".svg"):
-                            cover_url = cand_u
+                    if not is_grp and cover_url is None and nd.node_type in ("image", "video"):
+                        raw_nd_u = str(nout.get("url") or "").strip()
+                        cand_cover_urls = (
+                            [str(nout.get("thumbnail_url") or "").strip(), raw_nd_u]
+                            if nd.node_type == "image"
+                            else [
+                                str(nout.get("thumbnail_url") or "").strip(),
+                                str(nout.get("last_frame_url") or "").strip(),
+                            ]
+                        )
+                        for cand_u in cand_cover_urls:
+                            if (
+                                cand_u
+                                and not _is_forbidden_active_media_url(cand_u)
+                                and not _is_non_image_media_url(cand_u)
+                                and (nd.node_type != "video" or cand_u != raw_nd_u)
+                            ):
+                                cover_url = cand_u
+                                break
 
                     ncfg.pop("cloned_from_node_id", None)
                     ncfg["locked"] = False
@@ -5905,6 +5990,8 @@ async def execute_canvas_ops_batch(
                                 if not card_copy.get("avatar_url"):
                                     card_copy["avatar_url"] = live_urls[0]
                             card_copy["source_node_ids"] = []
+                            if eff_space_type == "team":
+                                card_copy["ark_asset_id"] = None
                             bundled_cards.append(card_copy)
 
                 graph_data: dict[str, Any] = {
@@ -5914,10 +6001,13 @@ async def execute_canvas_ops_batch(
                 }
                 if eff_space_type == "team" and eff_tpl_team_id:
                     graph_data["team_id"] = eff_tpl_team_id
+                if tpl_tags:
+                    graph_data["tags"] = tpl_tags
                 if bundled_cards:
                     graph_data["character_cards"] = bundled_cards
 
                 char_note = f"，打包角色卡 {len(bundled_cards)} 张" if bundled_cards else ""
+                tag_note = f"，标签：{'、'.join(tpl_tags)}" if tpl_tags else ""
                 if existing_tpl is not None and before_tpl_snap is not None:
                     existing_tpl.name = tpl_name
                     existing_tpl.description = tpl_desc
@@ -5940,21 +6030,16 @@ async def execute_canvas_ops_batch(
                             ),
                         }
                     )
-                    deferred_sse_events.append(
-                        (
-                            deps.canvas_id,
-                            CanvasEvent(
-                                type="library.templates.updated",
-                                canvas_id=deps.canvas_id,
-                                run_id=deps.run_id or None,
-                                thread_id=deps.thread_id,
-                                data={"action": "update", "template_id": existing_tpl.id},
-                            ),
-                        )
+                    _enqueue_library_event(
+                        deferred_sse_events,
+                        event_type="library.templates.updated",
+                        deps=deps,
+                        space_type=eff_space_type,
+                        data={"action": "update", "template_id": existing_tpl.id},
                     )
                     results_lines.append(
                         f"#{idx + 1} 已覆写更新工作流模板「{tpl_name}」({existing_tpl.id}，"
-                        f"节点 {len(media_subset)} 个、连线 {len(tpl_edges_data)} 条{char_note})"
+                        f"节点 {len(media_subset)} 个、连线 {len(tpl_edges_data)} 条{char_note}{tag_note})"
                     )
                     summary_tags.append("更新模板")
                 else:
@@ -5976,21 +6061,16 @@ async def execute_canvas_ops_batch(
                             "name": tpl_name,
                         }
                     )
-                    deferred_sse_events.append(
-                        (
-                            deps.canvas_id,
-                            CanvasEvent(
-                                type="library.templates.updated",
-                                canvas_id=deps.canvas_id,
-                                run_id=deps.run_id or None,
-                                thread_id=deps.thread_id,
-                                data={"action": "create", "template_id": new_tpl.id},
-                            ),
-                        )
+                    _enqueue_library_event(
+                        deferred_sse_events,
+                        event_type="library.templates.updated",
+                        deps=deps,
+                        space_type=eff_space_type,
+                        data={"action": "create", "template_id": new_tpl.id},
                     )
                     results_lines.append(
                         f"#{idx + 1} 已保存工作流模板「{tpl_name}」({new_tpl.id}，"
-                        f"节点 {len(media_subset)} 个、连线 {len(tpl_edges_data)} 条{char_note})"
+                        f"节点 {len(media_subset)} 个、连线 {len(tpl_edges_data)} 条{char_note}{tag_note})"
                     )
                     summary_tags.append("保存模板")
 
@@ -6041,6 +6121,8 @@ async def execute_canvas_ops_batch(
                         else:
                             sq_team_sub = [
                                 ~cast(WorkflowTemplate.graph_data, String).contains('"team_id"'),
+                                cast(WorkflowTemplate.graph_data, String).contains('"team_id": null'),
+                                cast(WorkflowTemplate.graph_data, String).contains('"team_id":null'),
                                 *[
                                     cast(WorkflowTemplate.graph_data, String).contains(t_s)
                                     for t_s in tid_strs
@@ -6508,7 +6590,10 @@ async def execute_canvas_ops_batch(
                 # Merge bundled `@Character` cards if missing on current canvas (`#21`)
                 raw_bundled_cards = list(gdata.get("character_cards") or [])
                 merged_bundled_count = 0
+                skipped_bundled_cap = 0
                 if raw_bundled_cards:
+                    from app.api.deps import has_canvas_access
+
                     c_settings = dict(canvas.settings or {})
                     cur_cards = [
                         copy.deepcopy(dict(c))
@@ -6519,16 +6604,87 @@ async def execute_canvas_ops_batch(
                         str(c.get("name") or "").strip().lstrip("@").strip().lower()
                         for c in cur_cards
                     }
+                    strip_foreign_ark = bool(
+                        not deps.requester_user_id
+                        or not tpl.user_id
+                        or str(tpl.user_id) != str(deps.requester_user_id)
+                    )
+                    auth_tpl_src_cid: str | None = None
+                    src_cid_tpl = str(gdata.get("source_canvas_id") or "").strip() or None
+                    if src_cid_tpl and src_cid_tpl != deps.canvas_id and deps.requester_user_id:
+                        src_cvs_tpl = await db.get(Canvas, src_cid_tpl)
+                        if src_cvs_tpl is not None and await has_canvas_access(
+                            db, src_cvs_tpl, deps.requester_user_id
+                        ):
+                            auth_tpl_src_cid = src_cid_tpl
+
+                    async def _authorize_bundled_card_url(
+                        cand_u: str,
+                        _src_cid: str | None = auth_tpl_src_cid,
+                    ) -> bool:
+                        if not cand_u or _is_non_image_media_url(cand_u):
+                            return False
+                        ok_u, _ = await _authorize_media_url(
+                            cand_u,
+                            deps=deps,
+                            db=db,
+                            allow_unauthenticated_same_canvas=(deps.requester_user_id is None),
+                        )
+                        if ok_u:
+                            return True
+                        if _src_cid:
+                            ok_src, _ = await _authorize_media_url(
+                                cand_u,
+                                deps=deps,
+                                db=db,
+                                allow_unauthenticated_same_canvas=False,
+                                canvas_id_override=_src_cid,
+                            )
+                            return ok_src
+                        return False
+
                     cards_to_add: list[dict[str, Any]] = []
                     for bc in raw_bundled_cards:
                         if not isinstance(bc, dict):
                             continue
                         bname = str(bc.get("name") or "").strip().lstrip("@").strip()
                         if bname and bname.lower() not in existing_names:
-                            bc_copy = copy.deepcopy(bc)
+                            bc_copy = {
+                                k: v
+                                for k, v in copy.deepcopy(bc).items()
+                                if not str(k).startswith("_")
+                            }
                             bc_copy["id"] = generate_id("chr")
+                            bc_copy["source_node_ids"] = []
+                            if strip_foreign_ark:
+                                bc_copy["ark_asset_id"] = None
+                            valid_refs: list[str] = []
+                            for ru in _as_str_list(bc_copy.get("reference_image_urls")):
+                                clean_ru = ru.strip()
+                                if (
+                                    clean_ru
+                                    and clean_ru not in valid_refs
+                                    and await _authorize_bundled_card_url(clean_ru)
+                                ):
+                                    valid_refs.append(clean_ru)
+                            bc_copy["reference_image_urls"] = valid_refs
+                            raw_av = str(bc_copy.get("avatar_url") or "").strip()
+                            valid_av = (
+                                raw_av
+                                if (raw_av and await _authorize_bundled_card_url(raw_av))
+                                else None
+                            )
+                            bc_copy["avatar_url"] = valid_av or (
+                                valid_refs[0] if valid_refs else None
+                            )
                             cards_to_add.append(bc_copy)
                             existing_names.add(bname.lower())
+
+                    remaining_cap = max(0, MAX_CHARACTER_CARDS - len(cur_cards))
+                    if len(cards_to_add) > remaining_cap:
+                        skipped_bundled_cap = len(cards_to_add) - remaining_cap
+                        cards_to_add = cards_to_add[:remaining_cap]
+
                     if cards_to_add:
                         prev_snap = copy.deepcopy(cur_cards)
                         sanitized_tpl_cards = sanitize_character_cards(
@@ -6574,10 +6730,15 @@ async def execute_canvas_ops_batch(
 
                 grp_note = f"，含分组「{wrap_grp.title}」" if wrap_grp is not None else ""
                 card_note = f"，导入角色卡 {merged_bundled_count} 张" if merged_bundled_count else ""
+                cap_warn = (
+                    f"；注意：画布角色卡已达 {MAX_CHARACTER_CARDS} 张上限，另有 {skipped_bundled_cap} 张模板角色卡未导入"
+                    if skipped_bundled_cap > 0
+                    else ""
+                )
                 mapping_str = "；新建节点: " + ", ".join(created_alias_pairs) if created_alias_pairs else ""
                 results_lines.append(
                     f"#{idx + 1} 已套用模板「{tpl.name}」"
-                    f"（新建 {len(created_nodes)} 项{grp_note}{card_note}）{mapping_str}"
+                    f"（新建 {len(created_nodes)} 项{grp_note}{card_note}）{mapping_str}{cap_warn}"
                 )
                 summary_tags.append("套用模板")
 
@@ -8963,6 +9124,37 @@ async def execute_canvas_ops_batch(
                 f"（{', '.join(preview_items)}）尚未执行，请紧接发起下一批 canvas_ops 调用补齐。"
             )
 
+        refreshed_cards: list[dict[str, Any]] | None = None
+        if touched_character_cards:
+            try:
+                from app.agents.character_cards import merge_character_cards
+                from app.models.folder import CanvasFolder
+
+                await db.flush()
+                refreshed_folder_cards: list[dict[str, Any]] = []
+                if canvas.folder_id:
+                    rfld = await db.scalar(
+                        select(CanvasFolder)
+                        .where(CanvasFolder.id == canvas.folder_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    if rfld is not None:
+                        refreshed_folder_cards = [
+                            dict(c)
+                            for c in list((rfld.settings or {}).get("character_cards") or [])
+                            if isinstance(c, dict)
+                        ]
+                refreshed_canvas_cards = [
+                    dict(c)
+                    for c in list((canvas.settings or {}).get("character_cards") or [])
+                    if isinstance(c, dict)
+                ]
+                refreshed_cards = merge_character_cards(
+                    refreshed_folder_cards, refreshed_canvas_cards, include_scope=True
+                )
+            except Exception:
+                refreshed_cards = None
+
         canvas.updated_at = datetime.now(UTC)
         await db.commit()
     except Exception as exc:
@@ -8974,34 +9166,8 @@ async def execute_canvas_ops_batch(
     if unused_stage_b_keys:
         await _cleanup_uploaded_keys(deps, unused_stage_b_keys)
 
-    if touched_character_cards:
-        try:
-            from app.agents.character_cards import merge_character_cards
-            from app.models.folder import CanvasFolder
-
-            refreshed_folder_cards: list[dict[str, Any]] = []
-            if canvas.folder_id:
-                rfld = await db.scalar(
-                    select(CanvasFolder)
-                    .where(CanvasFolder.id == canvas.folder_id)
-                    .execution_options(populate_existing=True)
-                )
-                if rfld is not None:
-                    refreshed_folder_cards = [
-                        dict(c)
-                        for c in list((rfld.settings or {}).get("character_cards") or [])
-                        if isinstance(c, dict)
-                    ]
-            refreshed_canvas_cards = [
-                dict(c)
-                for c in list((canvas.settings or {}).get("character_cards") or [])
-                if isinstance(c, dict)
-            ]
-            deps.character_cards = merge_character_cards(
-                refreshed_folder_cards, refreshed_canvas_cards, include_scope=True
-            )
-        except Exception:
-            pass
+    if touched_character_cards and refreshed_cards is not None:
+        deps.character_cards = refreshed_cards
 
     if any(float((sm or {}).get("llm_cost_cny") or 0.0) > 0 for sm in staged_media.values()):
         from app.agents.tools.common import _emit_cost

@@ -434,6 +434,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     setCtxMenuPos(null);
     try {
       await saveNodeToAssetsApi(id);
+      useRuntimeStore.getState().bumpLibraryRefresh('assets');
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 1800);
       showToast('已保存到素材库', 'success');
@@ -1200,6 +1201,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 <div data-lumen-popover="at-ref" className="absolute bottom-full left-0 z-50 mb-1.5">
                   <AtMentionMenu
                     candidates={mentionCandidates}
+                    query={atMatch.query}
                     activeIndex={atActiveIdx}
                     onHoverIndex={setAtActiveIdx}
                     onSelect={insertMentionCandidate}

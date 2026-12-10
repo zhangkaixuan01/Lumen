@@ -153,6 +153,26 @@ _NON_STRUCTURAL_CREATIVE_KEYWORDS: tuple[str, ...] = (
     "storyboard",
 )
 
+_NON_STRUCTURAL_LIBRARY_CJK_KEYWORDS: tuple[str, ...] = (
+    "素材",
+    "角色",
+    "模板",
+    "团队",
+    "目录",
+    "文件夹",
+    "别名",
+    "参考图",
+    "描述",
+    "标签",
+    "资产",
+    "历史",
+    "收藏",
+)
+_NON_STRUCTURAL_LIBRARY_ASCII_RE = re.compile(
+    r"(?<![a-z])(?:assets?|characters?|templates?|folders?|alias(?:es)?|tags?|teams?)(?![a-z])",
+    re.IGNORECASE,
+)
+
 _COMPLEX_GOAL_KEYWORDS: tuple[str, ...] = (
     "分镜",
     "脚本",
@@ -261,15 +281,20 @@ def is_pure_structural_canvas_goal(
     text: str,
     *,
     has_spatial_annotations: bool = False,
+    has_attachments: bool = False,
 ) -> bool:
     """True when `text` is a pure structural/meta canvas operation without creative generation/review."""
-    if has_spatial_annotations:
+    if has_spatial_annotations or has_attachments:
         return False
     clean = (text or "").strip()
     if not clean or len(clean) > 80:
         return False
     low = clean.lower()
     if any(bad_kw in low for bad_kw in _NON_STRUCTURAL_CREATIVE_KEYWORDS):
+        return False
+    if any(lib_kw in low for lib_kw in _NON_STRUCTURAL_LIBRARY_CJK_KEYWORDS):
+        return False
+    if _NON_STRUCTURAL_LIBRARY_ASCII_RE.search(low):
         return False
     if any(struct_kw in low for struct_kw in _PURE_STRUCTURAL_KEYWORDS):
         return True
@@ -293,6 +318,7 @@ def resolve_adaptive_deepseek_effort(
     is_wrapup_step: bool = False,
     resume_reason: str | None = None,
     has_media_or_attachments: bool = False,
+    has_attachments: bool = False,
     has_spatial_annotations: bool = False,
     selected_count: int = 0,
     canvas_node_count: int = 0,
@@ -330,14 +356,17 @@ def resolve_adaptive_deepseek_effort(
             return "low"
         return "high"
 
-    # Checked BEFORE `has_media_or_attachments` so selecting an image to rename/pin/move uses `"none"`!
+    # Checked BEFORE `has_media_or_attachments` so selecting an image to rename/pin/move uses `"none"`,
+    # while uploaded chat attachments (`has_attachments=True`) never downgrade to `"none"`.
     if resume_reason in (
         None,
         "",
         "user_steer",
         "approval_replaced",
     ) and is_pure_structural_canvas_goal(
-        text, has_spatial_annotations=has_spatial_annotations
+        text,
+        has_spatial_annotations=has_spatial_annotations,
+        has_attachments=has_attachments,
     ):
         return "none"
 
@@ -350,7 +379,7 @@ def resolve_adaptive_deepseek_effort(
         return "max"
 
     # `"high"`: Circle-to-Agent annotations, multimodal critique, failed-gen diagnosis, or 2~5 shot workflows
-    if has_spatial_annotations or has_media_or_attachments:
+    if has_spatial_annotations or has_media_or_attachments or has_attachments:
         return "high"
     if (
         2 <= shot_count <= 5

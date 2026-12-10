@@ -29,6 +29,7 @@ import {
   confirmAgentActionApi,
   deleteQueuedSteerApi,
   downloadBatchZipApi,
+  fetchCanvasRuntimeSnapshot,
   rejectRunGenerationsApi,
   revertReceptionRunApi,
   stopReceptionRunApi,
@@ -120,6 +121,7 @@ import {
   type SettingsSection,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
+import { useTeamStore } from '@/store/useTeamStore';
 import {
   type AgentClientAction,
   type CharacterCardItem,
@@ -128,6 +130,7 @@ import {
   DEFAULT_PRECOMPACT_TOKENS,
   type LumenNode,
   type MessageAttachmentItem,
+  type NodeModality,
 } from '@/types/canvas';
 
 const EMPTY_REACTIONS: string[] = [];
@@ -302,6 +305,24 @@ function resolvePromptCharacterIds(
   return Array.from(resolved);
 }
 
+function hasCharacterAtMentionInText(text: string, card: CharacterCardItem | undefined): boolean {
+  if (!text || !card) return false;
+  const tokens: string[] = [];
+  const primary = (card.name || '').trim().replace(/^@+/, '').trim();
+  if (primary) tokens.push(primary);
+  if (Array.isArray(card.aliases)) {
+    for (const rawAlias of card.aliases) {
+      const clean = typeof rawAlias === 'string' ? rawAlias.trim().replace(/^@+/, '').trim() : '';
+      if (clean) tokens.push(clean);
+    }
+  }
+  for (const tok of tokens) {
+    const re = new RegExp(`@${escapeMentionPattern(tok)}${buildMentionRightGuard(tok)}`, 'i');
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+
 function isDefaultReceptionTitle(title?: string | null): boolean {
   return (
     !title ||
@@ -320,6 +341,19 @@ export function MainChatDrawer({
 }) {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
+  const activeCanvasTeamId = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.team_id ?? null,
+  );
+  const storeActiveTeamId = useTeamStore((s) => s.activeTeamId);
+  const teams = useTeamStore((s) => s.teams);
+  const activeTeamId =
+    activeSpaceType === 'team'
+      ? activeCanvasTeamId ||
+        storeActiveTeamId ||
+        teams.find((t) => t.is_default)?.id ||
+        teams[0]?.id ||
+        null
+      : null;
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
   const activeFolderName = useCanvasStore((s) => s.activeFolderName);
   const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
@@ -439,6 +473,7 @@ export function MainChatDrawer({
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
+  const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const composerExpandTick = useRuntimeStore((s) => s.composerExpandTick);
@@ -744,6 +779,30 @@ export function MainChatDrawer({
     () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
     [folderCharacterCards, canvasCharacterCards],
   );
+  const mentionSourcesRef = useRef({
+    nodes: allMentionableNodes,
+    characterCards: mergedCharacterCards,
+  });
+  mentionSourcesRef.current = {
+    nodes: allMentionableNodes,
+    characterCards: mergedCharacterCards,
+  };
+
+  // Prune composer-picked character IDs whenever the draft drops their @name / @alias mentions
+  useEffect(() => {
+    setComposerCharacterIds((prev) => {
+      if (prev.length === 0) return prev;
+      if (!input.trim()) return [];
+      const cardById = new Map(mergedCharacterCards.map((c) => [c.id, c]));
+      const next = prev.filter((cid) => hasCharacterAtMentionInText(input, cardById.get(cid)));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [input, mergedCharacterCards]);
+
+  // Clear picked character IDs when switching canvases
+  useEffect(() => {
+    setComposerCharacterIds([]);
+  }, [activeCanvasId]);
   const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
   const pendingComposerInsertText = useRuntimeStore((s) => s.pendingComposerInsertText);
   const consumePendingComposerInsert = useRuntimeStore((s) => s.consumePendingComposerInsert);
@@ -1056,7 +1115,9 @@ export function MainChatDrawer({
       requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (el) {
-          setAtMatch(detectAtMentionAtCursor(el.value, el.selectionStart));
+          setAtMatch(
+            detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current),
+          );
         }
         const activeEl = document.activeElement;
         if (
@@ -1373,7 +1434,26 @@ export function MainChatDrawer({
       );
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      showToast(err instanceof Error ? err.message : '处理确认失败', 'warning');
+      const status = (err as { status?: number } | null)?.status;
+      const errMsg = err instanceof Error ? err.message : '处理确认失败';
+      const isStaleConfirm =
+        status !== 403 &&
+        (status === 400 ||
+          status === 404 ||
+          /已处理|已过期|不存在|已撤销|not found|expired|already/i.test(errMsg));
+      if (isStaleConfirm) {
+        resolvePendingConfirmation(requestId, false, { cancelled: true });
+        void fetchCanvasRuntimeSnapshot(originCanvasId)
+          .then((snap) => {
+            if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+              useRuntimeStore
+                .getState()
+                .hydrateFromSnapshot(snap, undefined, { preserveTransientUi: true });
+            }
+          })
+          .catch(() => {});
+      }
+      showToast(errMsg, 'warning');
     } finally {
       setConfirmingRequestId(null);
     }
@@ -1557,7 +1637,7 @@ export function MainChatDrawer({
       );
 
       const originCanvasId = useCanvasStore.getState().activeCanvasId;
-      const p = uploadAssetApi(file, { spaceType: activeSpaceType })
+      const p = uploadAssetApi(file, { spaceType: activeSpaceType, teamId: activeTeamId })
         .then((uploaded): UploadedAssetPayload => {
           if (
             !unmountedRef.current &&
@@ -1599,7 +1679,7 @@ export function MainChatDrawer({
       uploadPromisesRef.current.set(itemId, p);
       return p;
     },
-    [activeSpaceType],
+    [activeSpaceType, activeTeamId],
   );
 
   const prevCanvasIdRef = useRef(activeCanvasId);
@@ -1823,14 +1903,32 @@ export function MainChatDrawer({
         const pos = findNonOverlappingPosition(basePos, curNodes, idx);
         const cleanTitle =
           item.file.name.replace(/\.[^.]+$/, '').slice(0, 28) || '上传素材';
-        const nid = addNode(item.modality, pos, {
+        const rawSrvMedia = (asset.media_type || '').trim().toLowerCase();
+        const resolvedModality: NodeModality =
+          rawSrvMedia === 'image' ||
+          rawSrvMedia === 'video' ||
+          rawSrvMedia === 'audio' ||
+          rawSrvMedia === 'text'
+            ? rawSrvMedia
+            : item.modality;
+        const fallbackMime =
+          resolvedModality === 'video'
+            ? 'video/mp4'
+            : resolvedModality === 'audio'
+              ? 'audio/mpeg'
+              : resolvedModality === 'text'
+                ? 'text/markdown'
+                : 'image/png';
+        const resolvedMime = item.file.type || fallbackMime;
+        const nid = addNode(resolvedModality, pos, {
           title: cleanTitle,
           executionMode: 'manual',
           params: { is_uploaded: true },
           output: {
+            asset_id: asset.id,
             url: asset.url,
             thumbnail_url: asset.thumbnail_url || asset.url,
-            mime_type: item.file.type,
+            mime_type: resolvedMime,
             active_version: 1,
             versions: [
               {
@@ -1839,7 +1937,7 @@ export function MainChatDrawer({
                 created_at: new Date().toISOString(),
                 url: asset.url,
                 thumbnail_url: asset.thumbnail_url || asset.url,
-                mime_type: item.file.type,
+                mime_type: resolvedMime,
               },
             ],
           },
@@ -1852,7 +1950,8 @@ export function MainChatDrawer({
           name: item.file.name,
           url: asset.url,
           thumbnail_url: asset.thumbnail_url || asset.url,
-          mime_type: item.file.type,
+          mime_type: resolvedMime,
+          media_type: resolvedModality,
           node_id: nid,
         });
       });
@@ -2584,6 +2683,14 @@ export function MainChatDrawer({
               confirmations={visibleConfirmations}
               confirmingRequestId={confirmingRequestId}
               readOnly={!canEditActiveCanvas}
+              folderCanEdit={activeFolderCanEdit}
+              onInspectLibrary={(tab) => {
+                if (tab === 'characters') {
+                  openCharacterModal(true);
+                } else {
+                  openLibraryDrawer(true, tab);
+                }
+              }}
               onFocusNode={handleFocusCanvasNode}
               onConfirmRequest={(runId, requestId, approve) =>
                 void handleConfirmRequest(runId, requestId, approve)
@@ -2713,6 +2820,7 @@ export function MainChatDrawer({
             {receptionOpen && atMatch && mentionCandidates.length > 0 ? (
               <AtMentionMenu
                 candidates={mentionCandidates}
+                query={atMatch.query}
                 activeIndex={atActiveIdx}
                 onSelect={handleSelectMentionNode}
                 onHoverIndex={setAtActiveIdx}

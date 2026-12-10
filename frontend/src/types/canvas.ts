@@ -56,6 +56,7 @@ export interface MediaNodeData extends Record<string, unknown> {
   agentColor?: string;
   created_at?: string;
   output?: {
+    asset_id?: string;
     text?: string;
     transcript?: string;
     reasoning?: string;
@@ -187,6 +188,7 @@ export interface WorkflowTemplateItem {
   space_type: 'public' | 'personal' | 'team';
   name: string;
   description: string;
+  tags?: string[];
   cover_url?: string | null;
   graph_data: {
     nodes: WorkflowTemplateNodeSpec[];
@@ -540,7 +542,7 @@ export interface MessageAttachmentItem {
   url?: string;
   thumbnail_url?: string;
   mime_type?: string;
-  media_type?: NodeModality | string;
+  media_type?: 'image' | 'video' | 'audio' | 'text';
   node_id?: string;
 }
 
@@ -609,6 +611,7 @@ export interface FloatingAgentReplyState {
   lastNodeId?: string;
   canRevert?: boolean;
   reverted?: boolean;
+  changesetSummary?: AgentChangesetSummary;
 }
 
 export type EventType =

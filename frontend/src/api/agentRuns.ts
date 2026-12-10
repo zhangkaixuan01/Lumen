@@ -302,7 +302,12 @@ export async function confirmAgentActionApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ request_id: requestId, approve }),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '处理确认请求失败'));
+  if (!res.ok) {
+    const detail = await parseErrorMessage(res, '处理确认请求失败');
+    const err = new Error(detail) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
   return res.json();
 }
 

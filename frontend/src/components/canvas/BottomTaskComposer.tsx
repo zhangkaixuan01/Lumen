@@ -28,6 +28,7 @@ import {
   approveRunGenerationsApi,
   confirmAgentActionApi,
   downloadBatchZipApi,
+  fetchCanvasRuntimeSnapshot,
   rejectRunGenerationsApi,
   revertReceptionRunApi,
   stopReceptionRunApi,
@@ -96,6 +97,7 @@ import {
   resolveThreadIdForRun,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
+import { useTeamStore } from '@/store/useTeamStore';
 import type {
   AgentClientAction,
   CharacterCardItem,
@@ -345,6 +347,19 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 }: BottomTaskComposerProps) {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
+  const activeCanvasTeamId = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.team_id ?? null,
+  );
+  const storeActiveTeamId = useTeamStore((s) => s.activeTeamId);
+  const teams = useTeamStore((s) => s.teams);
+  const activeTeamId =
+    activeSpaceType === 'team'
+      ? activeCanvasTeamId ||
+        storeActiveTeamId ||
+        teams.find((t) => t.is_default)?.id ||
+        teams[0]?.id ||
+        null
+      : null;
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
   const activeFolderName = useCanvasStore((s) => s.activeFolderName);
   const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
@@ -407,6 +422,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const streamingByThread = useRuntimeStore((s) => s.streamingByThread);
   const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
   const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
+  const removePendingConfirmation = useRuntimeStore((s) => s.removePendingConfirmation);
   const taskBoard = useRuntimeStore((s) => s.taskBoard);
   const activeRunId = useRuntimeStore((s) => s.activeRunId);
   const activeRunStatus = useRuntimeStore((s) => s.activeRunStatus);
@@ -421,6 +437,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
+  const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
+  const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
   const showToast = useRuntimeStore((s) => s.showToast);
 
   const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
@@ -529,7 +547,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       requestAnimationFrame(() => {
         const el = inputRef.current;
         if (el) {
-          setAtMatch(detectAtMentionAtCursor(el.value, el.selectionStart));
+          setAtMatch(
+            detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current),
+          );
         }
       });
     }
@@ -660,6 +680,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
     [folderCharacterCards, canvasCharacterCards],
   );
+  const mentionSourcesRef = useRef({
+    nodes: allMentionableNodes,
+    characterCards: mergedCharacterCards,
+  });
+  mentionSourcesRef.current = {
+    nodes: allMentionableNodes,
+    characterCards: mergedCharacterCards,
+  };
   const pendingComposerInsertText = useRuntimeStore((s) => s.pendingComposerInsertText);
   const consumePendingComposerInsert = useRuntimeStore((s) => s.consumePendingComposerInsert);
 
@@ -1355,27 +1383,39 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
             continue;
           }
-          const uploaded = await uploadAssetApi(file, { spaceType: activeSpaceType });
+          const uploaded = await uploadAssetApi(file, {
+            spaceType: activeSpaceType,
+            teamId: activeTeamId,
+          });
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
             continue;
           }
           const curNodes = useCanvasStore.getState().nodes;
           const pos = findNonOverlappingPosition(baseCenter, curNodes, i);
           const cleanName = file.name.replace(/\.[^.]+$/, '').slice(0, 28) || '上传素材';
+          const rawSrvMedia = (uploaded.media_type || '').trim().toLowerCase();
+          const resolvedModality: NodeModality =
+            rawSrvMedia === 'image' ||
+            rawSrvMedia === 'video' ||
+            rawSrvMedia === 'audio' ||
+            rawSrvMedia === 'text'
+              ? rawSrvMedia
+              : modality;
           const fallbackMime =
-            modality === 'video'
+            resolvedModality === 'video'
               ? 'video/mp4'
-              : modality === 'audio'
+              : resolvedModality === 'audio'
                 ? 'audio/mpeg'
-                : modality === 'text'
+                : resolvedModality === 'text'
                   ? 'text/markdown'
                   : 'image/png';
           const resolvedMime = file.type || fallbackMime;
-          const nid = addNode(modality, pos, {
+          const nid = addNode(resolvedModality, pos, {
             title: cleanName,
             executionMode: 'manual',
             params: { is_uploaded: true },
             output: {
+              asset_id: uploaded.id,
               url: uploaded.url,
               thumbnail_url: uploaded.thumbnail_url || uploaded.url,
               mime_type: resolvedMime,
@@ -1400,7 +1440,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             url: uploaded.url,
             thumbnail_url: uploaded.thumbnail_url || uploaded.url,
             mime_type: resolvedMime,
-            media_type: uploaded.media_type || modality,
+            media_type: resolvedModality,
             node_id: nid,
           });
           createdIds.push(nid);
@@ -1429,6 +1469,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     },
     [
       activeSpaceType,
+      activeTeamId,
       addNode,
       getViewportCenter,
       setComposerBanner,
@@ -1658,7 +1699,26 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       );
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      showToast(err instanceof Error ? err.message : '处理确认失败', 'warning');
+      const status = (err as { status?: number } | null)?.status;
+      const errMsg = err instanceof Error ? err.message : '处理确认失败';
+      const isStaleConfirm =
+        status !== 403 &&
+        (status === 400 ||
+          status === 404 ||
+          /已处理|已过期|不存在|已撤销|not found|expired|already/i.test(errMsg));
+      if (isStaleConfirm) {
+        removePendingConfirmation(requestId);
+        void fetchCanvasRuntimeSnapshot(originCanvasId)
+          .then((snap) => {
+            if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+              useRuntimeStore
+                .getState()
+                .hydrateFromSnapshot(snap, undefined, { preserveTransientUi: true });
+            }
+          })
+          .catch(() => {});
+      }
+      showToast(errMsg, 'warning');
     } finally {
       setConfirmingRequestId(null);
     }
@@ -1877,6 +1937,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             confirmations={pendingDeleteConfirms}
             confirmingRequestId={confirmingRequestId}
             readOnly={!canEditActiveCanvas}
+            folderCanEdit={activeFolderCanEdit}
+            onInspectLibrary={(tab) => {
+              if (tab === 'characters') {
+                openCharacterModal(true);
+              } else {
+                openLibraryDrawer(true, tab);
+              }
+            }}
             onFocusNode={onFocusNode}
             onConfirmDelete={(runId, requestId, approve) =>
               void handleConfirmDeleteAction(runId, requestId, approve)
@@ -2264,6 +2332,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                 {atMatch && mentionCandidates.length > 0 ? (
                   <AtMentionMenu
                     candidates={mentionCandidates}
+                    query={atMatch.query}
                     activeIndex={atActiveIdx}
                     onSelect={handleSelectMentionNode}
                     onHoverIndex={setAtActiveIdx}

@@ -4483,8 +4483,9 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const tplCards = template.graph_data?.character_cards;
         if (Array.isArray(tplCards) && tplCards.length > 0) {
           const curCanvasCards = get().canvasCharacterCards;
+          const curFolderCards = get().folderCharacterCards;
           const existingNames = new Set(
-            curCanvasCards
+            [...curFolderCards, ...curCanvasCards]
               .map((c) => (c?.name || '').trim().toLowerCase())
               .filter(Boolean),
           );
@@ -4512,17 +4513,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
           }
           if (missingCards.length > 0) {
             const mergedCards = [...curCanvasCards, ...missingCards];
-            runWithoutTemporalHistory(() => {
-              set((state) => {
-                state.canvasCharacterCards = mergedCards;
-              });
-            });
             if (canvasId) {
-              updateCanvasApi(canvasId, {
-                settings: {
-                  character_cards: mergedCards,
-                } as unknown as Partial<CanvasSettingsData>,
-              }).catch(() => {});
+              void get()
+                .saveCanvasCharacterCards(mergedCards, canvasId)
+                .catch(() => {});
+            } else {
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  state.canvasCharacterCards = mergedCards;
+                });
+              });
             }
           }
         }

@@ -1477,12 +1477,27 @@ def _is_asset_authorized(
     meta = dict(asset.meta or {})
     if meta.get("deleted_from_library"):
         return False
-    owner = meta.get("user_id")
-    if requester_user_id and owner == requester_user_id:
-        return True
     if asset.canvas_id and asset.canvas_id == canvas.id:
         return True
     if asset.canvas_id and authorized_canvas_ids and asset.canvas_id in authorized_canvas_ids:
+        return True
+    owner = meta.get("user_id")
+    if requester_user_id and owner == requester_user_id:
+        # Match `is_asset_owner`: if `asset.canvas_id` points to a different existing canvas,
+        # require current access to `asset_canvas` (prevents revoked team members from pulling
+        # team-canvas assets onto a personal canvas).
+        if asset.canvas_id and asset_canvas is not None:
+            if asset_canvas.space_type == "team":
+                if asset_canvas.team_id:
+                    if accessible_team_ids is not None:
+                        return str(asset_canvas.team_id) in accessible_team_ids
+                    return bool(
+                        canvas.space_type == "team"
+                        and canvas.team_id
+                        and str(canvas.team_id) == str(asset_canvas.team_id)
+                    )
+                return asset_canvas.user_id == requester_user_id
+            return asset_canvas.user_id == requester_user_id
         return True
     if (
         asset_canvas is not None

@@ -22,7 +22,7 @@ class Asset(TimestampMixin, Base):
     # image | video | audio | text | file
     media_type: Mapped[str] = mapped_column(String(32), nullable=False)
     storage_provider: Mapped[str] = mapped_column(String(32), nullable=False)
-    object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    object_key: Mapped[str] = mapped_column(String(512), index=True, nullable=False)
     public_url: Mapped[str] = mapped_column(Text, nullable=False)
     thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     mime_type: Mapped[str] = mapped_column(String(128), default="application/octet-stream")

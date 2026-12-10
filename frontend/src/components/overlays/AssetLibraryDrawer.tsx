@@ -117,6 +117,23 @@ function summarizeTemplateModalities(nodes?: WorkflowTemplateNodeSpec[]): string
     .join(' · ');
 }
 
+function parseTemplateTagsInput(raw: string): string[] {
+  const tokens = raw
+    .split(/[,，、;；\n]+/)
+    .map((s) => s.replace(/\s+/g, ' ').trim().slice(0, 24))
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of tokens) {
+    const key = tok.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tok);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 export function AssetLibraryDrawer({
   getViewportCenter,
 }: {
@@ -149,6 +166,7 @@ export function AssetLibraryDrawer({
   const [spaceScope, setSpaceScope] = useState<SpaceType>('personal');
   const [mediaFilter, setMediaFilter] = useState<string>('');
   const [searchKw, setSearchKw] = useState('');
+  const [submittedSearchKw, setSubmittedSearchKw] = useState('');
   const [folders, setFolders] = useState<string[]>([]);
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState('');
@@ -174,6 +192,7 @@ export function AssetLibraryDrawer({
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
   const [editTemplateName, setEditTemplateName] = useState('');
   const [editTemplateDesc, setEditTemplateDesc] = useState('');
+  const [editTemplateTags, setEditTemplateTags] = useState('');
   const [savingTemplateEdit, setSavingTemplateEdit] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const newFolderWrapRef = useRef<HTMLDivElement | null>(null);
@@ -181,8 +200,8 @@ export function AssetLibraryDrawer({
   const cancellingFolderRef = useRef(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const reloadSeqRef = useRef(0);
-  const searchKwRef = useRef(searchKw);
-  searchKwRef.current = searchKw;
+  const submittedSearchKwRef = useRef(submittedSearchKw);
+  submittedSearchKwRef.current = submittedSearchKw;
   const lastAssetsTickRef = useRef(libraryRefreshTicks.assets);
   const lastTemplatesTickRef = useRef(libraryRefreshTicks.templates);
 
@@ -194,6 +213,7 @@ export function AssetLibraryDrawer({
           setEditingTemplateId(null);
           setEditTemplateName('');
           setEditTemplateDesc('');
+          setEditTemplateTags('');
         }
         return true;
       }
@@ -222,6 +242,7 @@ export function AssetLibraryDrawer({
       setEditingTemplateId(null);
       setEditTemplateName('');
       setEditTemplateDesc('');
+      setEditTemplateTags('');
       setPendingLibraryAction(null);
       setMultiSelectMode(false);
       setSelectedAssetIds([]);
@@ -276,7 +297,9 @@ export function AssetLibraryDrawer({
   const reloadCurrentTab = async (overrideQuery?: string, opts?: { silent?: boolean }) => {
     const reqSeq = ++reloadSeqRef.current;
     const silent = Boolean(opts?.silent);
-    const effectiveKw = (overrideQuery !== undefined ? overrideQuery : searchKwRef.current).trim();
+    const effectiveKw = (
+      overrideQuery !== undefined ? overrideQuery : submittedSearchKwRef.current
+    ).trim();
     const tab = activeTab;
     const scope = spaceScope;
     const filter = mediaFilter;
@@ -292,11 +315,13 @@ export function AssetLibraryDrawer({
     }
     try {
       if (tab === 'assets') {
+        const scopedTeamId = scope === 'team' ? teamId || null : null;
         const [flds, list] = await Promise.all([
-          fetchAssetFoldersApi(scope),
+          fetchAssetFoldersApi(scope, scopedTeamId),
           fetchAssetsApi({
             mediaType: filter || undefined,
             spaceType: scope,
+            teamId: scopedTeamId,
             folder,
             savedOnly: true,
             q: effectiveKw || undefined,
@@ -435,14 +460,14 @@ export function AssetLibraryDrawer({
     if (libraryRefreshTicks.assets === lastAssetsTickRef.current) return;
     lastAssetsTickRef.current = libraryRefreshTicks.assets;
     if (!assetDrawerOpen || (activeTab !== 'assets' && activeTab !== 'history')) return;
-    void reloadCurrentTabRef.current(searchKwRef.current, { silent: true });
+    void reloadCurrentTabRef.current(submittedSearchKwRef.current, { silent: true });
   }, [libraryRefreshTicks.assets, assetDrawerOpen, activeTab]);
 
   useEffect(() => {
     if (libraryRefreshTicks.templates === lastTemplatesTickRef.current) return;
     lastTemplatesTickRef.current = libraryRefreshTicks.templates;
     if (!assetDrawerOpen || activeTab !== 'templates') return;
-    void reloadCurrentTabRef.current(searchKwRef.current, { silent: true });
+    void reloadCurrentTabRef.current(submittedSearchKwRef.current, { silent: true });
   }, [libraryRefreshTicks.templates, assetDrawerOpen, activeTab]);
 
   const filteredTemplates = useMemo(() => {
@@ -451,6 +476,7 @@ export function AssetLibraryDrawer({
     return templates.filter((tpl) => {
       if (tpl.name.toLowerCase().includes(kw)) return true;
       if ((tpl.description || '').toLowerCase().includes(kw)) return true;
+      if ((tpl.tags ?? []).some((tg) => tg.toLowerCase().includes(kw))) return true;
       return (tpl.graph_data?.nodes ?? []).some(
         (n) =>
           (n.title || '').toLowerCase().includes(kw) ||
@@ -463,13 +489,7 @@ export function AssetLibraryDrawer({
     tpl.space_type !== 'public' &&
     Boolean(tpl.user_id && currentUserId && tpl.user_id === currentUserId);
 
-  const selectableAssetIds = useMemo(
-    () =>
-      activeTab === 'assets'
-        ? assets.filter((a) => a.can_delete !== false).map((a) => a.id)
-        : assets.map((a) => a.id),
-    [activeTab, assets],
-  );
+  const selectableAssetIds = useMemo(() => assets.map((a) => a.id), [assets]);
 
   const selectableTemplateIds = useMemo(
     () => filteredTemplates.filter(isTemplateDeletable).map((t) => t.id),
@@ -494,6 +514,9 @@ export function AssetLibraryDrawer({
     setSelectedAssetIds([]);
     setSelectedTemplateIds([]);
     setEditingTemplateId(null);
+    setEditTemplateName('');
+    setEditTemplateDesc('');
+    setEditTemplateTags('');
   };
 
   const handleToggleSelectAll = () => {
@@ -563,6 +586,7 @@ export function AssetLibraryDrawer({
         executionMode: 'manual',
         prompt: item.prompt || '',
         output: {
+          asset_id: item.id,
           text: item.text || undefined,
           url: item.url,
           thumbnail_url: item.thumbnail_url || item.url,
@@ -632,7 +656,11 @@ export function AssetLibraryDrawer({
       return;
     }
     try {
-      await uploadAssetFile(file, { spaceType: spaceScope, folder: activeFolder });
+      await uploadAssetFile(file, {
+        spaceType: spaceScope,
+        folder: activeFolder,
+        teamId: spaceScope === 'team' ? effectiveTeamId || null : null,
+      });
       await reloadCurrentTab();
     } catch (err) {
       setComposerBanner({
@@ -729,6 +757,12 @@ export function AssetLibraryDrawer({
             setAddingFolder(false);
             setNewFolderName('');
             setEditingTemplateId(null);
+            setEditTemplateName('');
+            setEditTemplateDesc('');
+            setEditTemplateTags('');
+            setSearchKw('');
+            setSubmittedSearchKw('');
+            submittedSearchKwRef.current = '';
             openLibraryDrawer(true, next);
           }}
           options={[
@@ -852,7 +886,12 @@ export function AssetLibraryDrawer({
               onChange={(e) => setSearchKw(e.target.value)}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter') void reloadCurrentTab();
+                if (e.key === 'Enter') {
+                  const nextKw = searchKw.trim();
+                  setSubmittedSearchKw(nextKw);
+                  submittedSearchKwRef.current = nextKw;
+                  void reloadCurrentTab(nextKw);
+                }
               }}
               placeholder="搜索标题或提示词关键词..."
               className="flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
@@ -862,6 +901,8 @@ export function AssetLibraryDrawer({
                 type="button"
                 onClick={() => {
                   setSearchKw('');
+                  setSubmittedSearchKw('');
+                  submittedSearchKwRef.current = '';
                   void reloadCurrentTab('');
                 }}
                 className="text-fg-faint hover:text-fg cursor-pointer"
@@ -1127,11 +1168,13 @@ export function AssetLibraryDrawer({
                     showToast('模板名称不能为空', 'warning');
                     return;
                   }
+                  const parsedTags = parseTemplateTagsInput(editTemplateTags);
                   setSavingTemplateEdit(true);
                   try {
                     const updated = await updateTemplateApi(tpl.id, {
                       name: cleanName,
                       description: editTemplateDesc.trim(),
+                      tags: parsedTags,
                     });
                     setTemplates((prev) =>
                       prev.map((item) => (item.id === updated.id ? updated : item)),
@@ -1139,6 +1182,7 @@ export function AssetLibraryDrawer({
                     setEditingTemplateId(null);
                     setEditTemplateName('');
                     setEditTemplateDesc('');
+                    setEditTemplateTags('');
                     showToast('已更新模板信息', 'success');
                   } catch (err) {
                     showToast(
@@ -1149,6 +1193,10 @@ export function AssetLibraryDrawer({
                     setSavingTemplateEdit(false);
                   }
                 };
+
+                const parsedEditTags = isEditingTpl
+                  ? parseTemplateTagsInput(editTemplateTags)
+                  : [];
 
                 return (
                   <div
@@ -1185,7 +1233,7 @@ export function AssetLibraryDrawer({
                         <input
                           type="text"
                           autoFocus
-                          maxLength={80}
+                          maxLength={120}
                           disabled={savingTemplateEdit}
                           value={editTemplateName}
                           onChange={(e) => setEditTemplateName(e.target.value)}
@@ -1205,20 +1253,60 @@ export function AssetLibraryDrawer({
                         />
                         <textarea
                           rows={2}
-                          maxLength={300}
+                          maxLength={500}
                           disabled={savingTemplateEdit}
                           value={editTemplateDesc}
                           onChange={(e) => setEditTemplateDesc(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === 'Escape') {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSaveTemplateEdit();
+                            } else if (e.key === 'Escape') {
                               e.preventDefault();
                               e.stopPropagation();
                               if (!savingTemplateEdit) setEditingTemplateId(null);
                             }
                           }}
-                          placeholder="模板说明（可选）..."
+                          placeholder="模板说明（可选，Cmd/Ctrl+Enter 保存）..."
                           className="w-full resize-none rounded-[7px] border border-line bg-control px-2.5 py-1.5 text-[12px] text-fg outline-none transition-colors focus:border-accent focus:bg-panel"
                         />
+                        <div className="space-y-1">
+                          <input
+                            type="text"
+                            disabled={savingTemplateEdit}
+                            value={editTemplateTags}
+                            onChange={(e) => setEditTemplateTags(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleSaveTemplateEdit();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (!savingTemplateEdit) setEditingTemplateId(null);
+                              }
+                            }}
+                            placeholder="标签（逗号分隔，最多 12 个，如：分镜, 电商）"
+                            className="h-7 w-full rounded-[7px] border border-line bg-control px-2.5 text-[11px] text-fg outline-none transition-colors focus:border-accent focus:bg-panel"
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-fg-faint">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {parsedEditTags.map((tg, tIdx) => (
+                                <span
+                                  key={`edit_tg_${tIdx}`}
+                                  className="rounded-[4px] border border-accent/25 bg-accent-soft/60 px-1.5 py-0.5 text-accent"
+                                >
+                                  #{tg}
+                                </span>
+                              ))}
+                            </div>
+                            <span className="shrink-0 tabular-nums">
+                              {parsedEditTags.length}/12
+                            </span>
+                          </div>
+                        </div>
                         <div className="flex items-center justify-end gap-1.5">
                           <Button
                             variant="ghost"
@@ -1295,11 +1383,12 @@ export function AssetLibraryDrawer({
                                 <>
                                   <IconButton
                                     size="xs"
-                                    title="编辑模板名称和说明"
+                                    title="编辑模板名称、说明和标签"
                                     onClick={() => {
                                       setEditingTemplateId(tpl.id);
                                       setEditTemplateName(tpl.name || '');
                                       setEditTemplateDesc(tpl.description || '');
+                                      setEditTemplateTags((tpl.tags ?? []).join('，'));
                                     }}
                                   >
                                     <Pencil className="h-3.5 w-3.5" />
@@ -1354,6 +1443,18 @@ export function AssetLibraryDrawer({
                             {tpl.description}
                           </p>
                         )}
+                        {tpl.tags && tpl.tags.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                            {tpl.tags.map((tg, tIdx) => (
+                              <span
+                                key={`${tpl.id}_tag_${tIdx}`}
+                                className="inline-flex max-w-[140px] truncate rounded-[5px] border border-accent/25 bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                              >
+                                #{tg}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </>
                     )}
                   </div>
@@ -1382,25 +1483,20 @@ export function AssetLibraryDrawer({
           <div className="grid grid-cols-2 gap-2.5">
             {assets.map((ast) => {
               const checked = selectedAssetIds.includes(ast.id);
-              const canSelectThis =
-                activeTab === 'history' || ast.can_delete !== false;
+              const canSelectThis = true;
               const modDot = MODALITY_DOT_VAR[ast.media_type] || 'var(--lm-mod-image)';
               return (
                 <div
                   key={ast.id}
                   title={
-                    multiSelectMode && !canSelectThis
-                      ? '仅素材创建者可删除该团队共享素材'
-                      : !multiSelectMode && !canEditActiveCanvas
-                        ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                    !multiSelectMode && !canEditActiveCanvas
+                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                      : multiSelectMode && ast.can_delete === false
+                        ? '队友共享素材（支持批量下载与上画布，仅创建者可删除）'
                         : undefined
                   }
                   onClick={() => {
                     if (multiSelectMode) {
-                      if (!canSelectThis) {
-                        showToast('仅素材创建者可删除该团队共享素材', 'warning');
-                        return;
-                      }
                       setSelectedAssetIds((prev) =>
                         prev.includes(ast.id)
                           ? prev.filter((x) => x !== ast.id)
@@ -1411,11 +1507,9 @@ export function AssetLibraryDrawer({
                     }
                   }}
                   className={`group relative flex flex-col overflow-hidden rounded-[10px] border bg-panel text-left transition-colors ${
-                    multiSelectMode && !canSelectThis
-                      ? 'border-line opacity-60 cursor-not-allowed'
-                      : checked
-                        ? 'border-accent ring-2 ring-accent-ring cursor-pointer'
-                        : 'border-line hover:border-line-strong cursor-pointer'
+                    checked
+                      ? 'border-accent ring-2 ring-accent-ring cursor-pointer'
+                      : 'border-line hover:border-line-strong cursor-pointer'
                   }`}
                 >
                   {ast.media_type === 'image' || ast.media_type === 'video' ? (
@@ -1594,14 +1688,34 @@ export function AssetLibraryDrawer({
                   disabled={selectedAssetIds.length === 0}
                   icon={<Download className="h-3 w-3" />}
                   onClick={() => void handleBatchDownloadAssets()}
+                  className="px-2.5"
                 >
                   下载
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!canEditActiveCanvas || selectedAssetIds.length === 0}
+                  title={
+                    !canEditActiveCanvas
+                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                      : undefined
+                  }
+                  onClick={handleBatchApplyToCanvas}
+                  className="px-2.5"
+                >
+                  上画布
                 </Button>
                 <Button
                   variant="danger"
                   size="sm"
                   loading={batchDeleting}
                   disabled={deletableSelectedAssetIds.length === 0}
+                  title={
+                    selectedAssetIds.length > 0 && deletableSelectedAssetIds.length === 0
+                      ? '所选素材均由队友共享，仅创建者可删除'
+                      : undefined
+                  }
                   icon={<Trash2 className="h-3 w-3" />}
                   onClick={() =>
                     setPendingLibraryAction({
@@ -1609,8 +1723,9 @@ export function AssetLibraryDrawer({
                       ids: [...deletableSelectedAssetIds],
                     })
                   }
+                  className="px-2.5"
                 >
-                  批量删除
+                  删除
                 </Button>
               </>
             ) : (
@@ -1681,7 +1796,7 @@ export function AssetLibraryDrawer({
                 .showToast('当前尚未加入或创建团队，无法转移至团队素材库', 'warning');
               return;
             }
-            void updateAssetApi(target.id, { space_type: 'team' })
+            void updateAssetApi(target.id, { space_type: 'team', teamId: effectiveTeamId })
               .then(() => {
                 useRuntimeStore.getState().showToast('已转移至团队素材库', 'success');
                 return reloadCurrentTab();
@@ -1718,7 +1833,11 @@ export function AssetLibraryDrawer({
                 setBatchDeleting(false);
               });
           } else if (target.kind === 'asset_folder') {
-            void deleteAssetFolderApi(target.id, spaceScope)
+            void deleteAssetFolderApi(
+              target.id,
+              spaceScope,
+              spaceScope === 'team' ? effectiveTeamId || null : null,
+            )
               .then((res) => {
                 setFolders(res);
                 if (activeFolder === target.id) {

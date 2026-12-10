@@ -675,6 +675,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         cover_url: coverUrl,
         graph_data: graphData,
       });
+      useRuntimeStore.getState().bumpLibraryRefresh('templates');
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
         return;
       }

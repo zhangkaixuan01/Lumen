@@ -120,7 +120,7 @@ export function detectAtMentionAtCursor(
 ): AtMentionMatch | null {
   const caret = typeof selectionStart === 'number' ? selectionStart : text.length;
   const before = text.slice(0, caret);
-  const match = before.match(/@([^\n@]{0,28})$/);
+  const match = before.match(/@([^\n@]{0,48})$/);
   if (!match || match.index === undefined) return null;
   const rawQuery = match[1] ?? '';
   if (/^\s/.test(rawQuery) || /\s{2,}/.test(rawQuery)) return null;
@@ -327,12 +327,40 @@ export function stripSingleMentionTokenFromText(text: string, rawTitle: string):
   return text.replace(re, '').replace(/[ \t]{2,}/g, ' ');
 }
 
+function renderHighlightedMatch(text: string, normQuery: string) {
+  if (!normQuery || !text) return text;
+  const idx = text.toLowerCase().indexOf(normQuery);
+  if (idx < 0) return text;
+  const end = idx + normQuery.length;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="rounded-[2px] bg-accent/18 px-0.5 text-accent">{text.slice(idx, end)}</mark>
+      {text.slice(end)}
+    </>
+  );
+}
+
+function aliasMatchRank(alias: string, normQuery: string): number {
+  if (!normQuery) return 0;
+  const lower = alias.toLowerCase();
+  if (lower === normQuery) return 4;
+  if (lower.startsWith(normQuery)) return 3;
+  if (lower.includes(normQuery)) return 2;
+  let qi = 0;
+  for (let i = 0; i < lower.length && qi < normQuery.length; i += 1) {
+    if (lower[i] === normQuery[qi]) qi += 1;
+  }
+  return qi === normQuery.length ? 1 : 0;
+}
+
 export function AtMentionMenu({
   candidates,
   activeIndex,
   onSelect,
   onHoverIndex,
   onDismiss,
+  query = '',
   className = '',
 }: {
   candidates: AtMentionCandidate[];
@@ -340,6 +368,7 @@ export function AtMentionMenu({
   onSelect: (candidate: AtMentionCandidate) => void;
   onHoverIndex?: (index: number) => void;
   onDismiss?: () => void;
+  query?: string;
   className?: string;
 }) {
   useEscapeLayer(
@@ -354,6 +383,7 @@ export function AtMentionMenu({
   if (candidates.length === 0) return null;
   const clampedIndex = Math.min(Math.max(0, activeIndex), candidates.length - 1);
   const hasCharacters = candidates.some((c) => c.kind === 'character');
+  const normQuery = query.trim().replace(/\s+/g, ' ').toLowerCase();
 
   const nodeTitleCounts = new Map<string, number>();
   for (const c of candidates) {
@@ -388,6 +418,12 @@ export function AtMentionMenu({
             const { card } = item;
             const avatarSrc = card.avatar_url || card.reference_image_urls?.[0] || '';
             const cardAliases = getCardAliasTokens(card);
+            const orderedAliases = normQuery
+              ? [...cardAliases].sort(
+                  (a, b) => aliasMatchRank(b, normQuery) - aliasMatchRank(a, normQuery),
+                )
+              : cardAliases;
+            const displayedAliases = orderedAliases.slice(0, 2);
             return (
               <button
                 key={item.id}
@@ -418,11 +454,18 @@ export function AtMentionMenu({
                 <span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
                   <span className="truncate font-medium text-fg">
                     <span className="mr-1 text-accent">@</span>
-                    {card.name}
+                    {renderHighlightedMatch(card.name, normQuery)}
                   </span>
-                  {cardAliases.length > 0 && (
+                  {displayedAliases.length > 0 && (
                     <span className="truncate text-[11px] font-normal text-fg-faint">
-                      ({cardAliases.slice(0, 2).join(' / ')})
+                      (
+                      {displayedAliases.map((alias, aIdx) => (
+                        <span key={`${item.id}_al_${aIdx}`}>
+                          {aIdx > 0 ? ' / ' : ''}
+                          {renderHighlightedMatch(alias, normQuery)}
+                        </span>
+                      ))}
+                      )
                     </span>
                   )}
                 </span>
@@ -509,7 +552,7 @@ export function AtMentionMenu({
                   />
                 )}
                 <span className="truncate font-medium text-fg">
-                  {displayTitle}
+                  {renderHighlightedMatch(displayTitle, normQuery)}
                 </span>
               </span>
 

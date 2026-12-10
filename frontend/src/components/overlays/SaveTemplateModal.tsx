@@ -40,6 +40,23 @@ const MODALITY_SHORT_LABELS: Record<NodeModality, string> = {
   text: '文本',
 };
 
+function parseTemplateTagsInput(raw: string): string[] {
+  const tokens = raw
+    .split(/[,，、;；\n]+/)
+    .map((s) => s.replace(/\s+/g, ' ').trim().slice(0, 24))
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of tokens) {
+    const key = tok.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tok);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 export function SaveTemplateModal() {
   const modalNodeIds = useRuntimeStore((s) => s.saveTemplateModalNodeIds);
   const defaultName = useRuntimeStore((s) => s.saveTemplateDefaultName);
@@ -64,6 +81,7 @@ export function SaveTemplateModal() {
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [tagsText, setTagsText] = useState('');
   const [scope, setScope] = useState<SpaceType>('personal');
   const [keepTextBody, setKeepTextBody] = useState(true);
   const [keepMediaUrls, setKeepMediaUrls] = useState(false);
@@ -107,6 +125,7 @@ export function SaveTemplateModal() {
         : `${canvasTitle} · 工作流模板`);
     setName(prefill);
     setDescription('');
+    setTagsText('');
     setScope(activeSpaceType === 'team' && hasTeamAvailable ? 'team' : 'personal');
     setKeepTextBody(true);
     setKeepMediaUrls(false);
@@ -139,6 +158,8 @@ export function SaveTemplateModal() {
       .map((m) => `${counts[m]} ${MODALITY_SHORT_LABELS[m]}`);
   }, [targetMediaNodes]);
 
+  const parsedTags = useMemo(() => parseTemplateTagsInput(tagsText), [tagsText]);
+
   const handleSave = async () => {
     const cleanName = name.trim();
     if (!cleanName || targetMediaNodes.length === 0 || saving) return;
@@ -165,11 +186,14 @@ export function SaveTemplateModal() {
       await createTemplateApi({
         name: cleanName,
         description: description.trim(),
+        ...(parsedTags.length > 0 ? { tags: parsedTags } : {}),
         space_type: scope,
         ...(scope === 'team' && resolvedTeamId ? { team_id: resolvedTeamId } : {}),
         cover_url: coverUrl,
         graph_data: graphData,
       });
+
+      useRuntimeStore.getState().bumpLibraryRefresh('templates');
 
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
         return;
@@ -287,6 +311,7 @@ export function SaveTemplateModal() {
             <Input
               type="text"
               autoFocus
+              maxLength={120}
               value={name}
               disabled={saving}
               onChange={(e) => setName(e.target.value)}
@@ -306,6 +331,7 @@ export function SaveTemplateModal() {
             <span className="text-[12px] font-medium text-fg">适用场景与说明（可选）</span>
             <Textarea
               rows={2}
+              maxLength={500}
               value={description}
               disabled={saving}
               onChange={(e) => setDescription(e.target.value)}
@@ -313,6 +339,44 @@ export function SaveTemplateModal() {
               className="resize-none"
             />
           </label>
+
+          {/* Tags */}
+          <div className="space-y-1.5">
+            <label className="block space-y-1.5">
+              <span className="flex items-center justify-between gap-2 text-[12px] font-medium text-fg">
+                <span className="tabular-nums">标签（可选 · {parsedTags.length}/12）</span>
+                <span className="text-[11px] font-normal text-fg-faint">
+                  逗号或顿号分隔，便于搜索检索
+                </span>
+              </span>
+              <Input
+                type="text"
+                value={tagsText}
+                disabled={saving}
+                onChange={(e) => setTagsText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSave();
+                  }
+                }}
+                placeholder="例如：分镜, 电商, 写实人像"
+              />
+            </label>
+            {parsedTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {parsedTags.map((tg, tIdx) => (
+                  <span
+                    key={`save_tpl_tag_${tIdx}`}
+                    className="inline-flex max-w-[140px] truncate rounded-[5px] border border-accent/25 bg-accent-soft/60 px-1.5 py-0.5 text-[11px] font-medium text-accent"
+                  >
+                    #{tg}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* Scope Selector */}
           <div className="space-y-1.5">

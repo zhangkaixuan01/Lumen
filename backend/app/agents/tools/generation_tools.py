@@ -7,6 +7,7 @@ import base64
 import copy
 import difflib
 import io
+import re
 from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw
@@ -158,6 +159,24 @@ async def _load_effective_character_cards(deps: AgentDeps) -> list[dict[str, Any
     return fresh_cards
 
 
+def _term_in_prompt_safe(term_low: str, text_low: str) -> bool:
+    """Match a card name or alias in `text_low` with ASCII word-boundary protection."""
+    if not term_low or not text_low:
+        return False
+    if len(term_low) < 2 and term_low.isascii():
+        return False
+    need_left = bool(re.match(r"[0-9a-z_]", term_low[0]))
+    need_right = bool(re.match(r"[0-9a-z_]", term_low[-1]))
+    if not need_left and not need_right:
+        return term_low in text_low
+    pat = (
+        (r"(?<![0-9a-z_])" if need_left else "")
+        + re.escape(term_low)
+        + (r"(?![0-9a-z_])" if need_right else "")
+    )
+    return bool(re.search(pat, text_low))
+
+
 def _resolve_item_character_ids(
     *,
     raw_item: dict[str, Any],
@@ -174,18 +193,42 @@ def _resolve_item_character_ids(
         for c in cards
         if isinstance(c, dict) and str(c.get("id") or "").strip()
     }
-    cards_by_name_low: dict[str, str] = {
-        str(c.get("name") or "").strip().lstrip("@").strip().lower(): str(c.get("id") or "").strip()
-        for c in cards
-        if isinstance(c, dict) and str(c.get("name") or "").strip() and str(c.get("id") or "").strip()
-    }
+    cards_by_name_low: dict[str, str] = {}
+    for c in cards:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "").strip()
+        cname_low = str(c.get("name") or "").strip().lstrip("@").strip().lower()
+        if cid and cname_low and cname_low not in cards_by_name_low:
+            cards_by_name_low[cname_low] = cid
+
+    alias_owners: dict[str, set[str]] = {}
+    for c in cards:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "").strip()
+        if not cid:
+            continue
+        raw_aliases = c.get("aliases")
+        if isinstance(raw_aliases, (list, tuple)):
+            for ra in raw_aliases:
+                al_low = re.sub(r"\s+", " ", str(ra or "").strip()).lstrip("@").strip().lower()
+                if not al_low or al_low in cards_by_name_low:
+                    continue
+                alias_owners.setdefault(al_low, set()).add(cid)
+    for al_low, owner_cids in alias_owners.items():
+        if len(owner_cids) == 1:
+            cards_by_name_low[al_low] = next(iter(owner_cids))
 
     def _normalize_item_cid(tok: str) -> str:
-        clean = tok.strip().lstrip("@").strip()
+        clean = re.sub(r"\s+", " ", tok.strip()).lstrip("@").strip()
         if clean in cards_by_id:
             return clean
         return cards_by_name_low.get(clean.lower(), clean)
 
+    norm_explicit_cids: list[str] = list(
+        dict.fromkeys(_normalize_item_cid(cid) for cid in explicit_cids if str(cid or "").strip())
+    )
     raw_item_cids = [
         _normalize_item_cid(tok)
         for tok in (
@@ -200,10 +243,10 @@ def _resolve_item_character_ids(
     is_bgm_or_sfx = nd.node_type == "audio" and aud_purpose in ("music", "sfx")
 
     if batch_len == 1 and not is_bgm_or_sfx:
-        return list(dict.fromkeys([*item_explicit, *explicit_cids]))
+        return list(dict.fromkeys([*item_explicit, *norm_explicit_cids]))
 
     selected: list[str] = list(item_explicit)
-    if not explicit_cids:
+    if not norm_explicit_cids:
         return selected
 
     prompt_low = (prompt_val or "").lower()
@@ -212,7 +255,7 @@ def _resolve_item_character_ids(
         for c in match_character_cards_in_prompt(prompt_val, cards, explicit_ids=[])
         if isinstance(c, dict) and str(c.get("id") or "").strip()
     }
-    for cid in explicit_cids:
+    for cid in norm_explicit_cids:
         if cid in selected:
             continue
         if cid in matched_in_prompt:
@@ -221,7 +264,16 @@ def _resolve_item_character_ids(
         card = cards_by_id.get(cid)
         if card is not None:
             cname = str(card.get("name") or "").strip().lstrip("@").strip().lower()
-            if cname and cname in prompt_low:
+            card_terms: list[str] = [cname] if cname else []
+            raw_aliases = card.get("aliases")
+            if isinstance(raw_aliases, (list, tuple)):
+                for ra in raw_aliases:
+                    al_low = (
+                        re.sub(r"\s+", " ", str(ra or "").strip()).lstrip("@").strip().lower()
+                    )
+                    if al_low and al_low not in card_terms:
+                        card_terms.append(al_low)
+            if any(_term_in_prompt_safe(term, prompt_low) for term in card_terms):
                 selected.append(cid)
     return selected
 

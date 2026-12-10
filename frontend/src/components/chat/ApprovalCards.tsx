@@ -929,16 +929,35 @@ export function formatConfirmResolvedToast(
     return '已取消删除';
   }
   const count = Math.max(0, Math.floor(deletedCount || 0));
+  if (count === 0) {
+    return '已确认处理（目标已不存在）';
+  }
   switch (kind) {
     case 'delete_assets':
-      return count > 0 ? `已删除 ${count} 项素材（支持撤销）` : '已删除素材（支持撤销）';
+      return `已删除 ${count} 项素材（支持撤销）`;
     case 'delete_character_cards':
       return count > 1 ? `已删除 ${count} 张角色卡（支持撤销）` : '已删除角色卡（支持撤销）';
     case 'delete_templates':
-      return count > 0 ? `已删除 ${count} 个模板（支持撤销）` : '已删除模板（支持撤销）';
+      return `已删除 ${count} 个模板（支持撤销）`;
     case 'delete_nodes':
     default:
-      return count > 0 ? `已删除 ${count} 个节点（支持撤销）` : '已确认执行删除';
+      return `已删除 ${count} 个节点（支持撤销）`;
+  }
+}
+
+function getConfirmInspectMeta(
+  kind: AgentConfirmKind,
+): { tab: 'assets' | 'templates' | 'characters'; label: string } | null {
+  switch (kind) {
+    case 'delete_assets':
+      return { tab: 'assets', label: '查看素材库' };
+    case 'delete_character_cards':
+      return { tab: 'characters', label: '查看角色卡' };
+    case 'delete_templates':
+      return { tab: 'templates', label: '查看模板' };
+    case 'delete_nodes':
+    default:
+      return null;
   }
 }
 
@@ -1111,14 +1130,19 @@ export function DrawerDeleteConfirmationCards({
   onFocusNode,
   onConfirmRequest,
   readOnly = false,
+  folderCanEdit,
+  onInspectLibrary,
 }: {
   confirmations: AgentConfirmItem[];
   confirmingRequestId: string | null;
   onFocusNode: (nodeId: string) => void;
   onConfirmRequest: (runId: string, requestId: string, approve: boolean) => void;
   readOnly?: boolean;
+  folderCanEdit?: boolean;
+  onInspectLibrary?: (tab: 'assets' | 'templates' | 'characters') => void;
 }) {
   if (confirmations.length === 0) return null;
+  const isAnyConfirming = Boolean(confirmingRequestId);
 
   return (
     <div className="space-y-2.5">
@@ -1148,6 +1172,15 @@ export function DrawerDeleteConfirmationCards({
           );
         }
         const { Icon, drawerTitle, confirmLabel } = getConfirmCardMeta(conf);
+        const inspectMeta = onInspectLibrary ? getConfirmInspectMeta(conf.kind) : null;
+        const isProjectCharBlocked =
+          conf.kind === 'delete_character_cards' &&
+          (conf.scope === 'project' || conf.scope === 'folder') &&
+          folderCanEdit === false;
+        const actionDisabled = isAnyConfirming || isProjectCharBlocked;
+        const blockedTooltip = isProjectCharBlocked
+          ? '当前无项目编辑权限，无法操作项目级角色卡'
+          : undefined;
         return (
           <div
             key={conf.requestId}
@@ -1163,32 +1196,48 @@ export function DrawerDeleteConfirmationCards({
                   {conf.message}
                 </p>
                 <ConfirmTargetChips conf={conf} onFocusNode={onFocusNode} />
-                <div className="mt-3 flex items-center justify-end gap-2">
-                  {readOnly ? (
-                    <span className="text-[12px] font-medium text-warn">
-                      等待编辑者确认…
-                    </span>
-                  ) : (
-                    <>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    {inspectMeta && onInspectLibrary && (
                       <button
                         type="button"
-                        disabled={isBusy}
-                        onClick={() => onConfirmRequest(conf.runId, conf.requestId, false)}
-                        className="h-7 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
+                        onClick={() => onInspectLibrary(inspectMeta.tab)}
+                        className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
                       >
-                        取消
+                        <span>{inspectMeta.label}</span>
+                        <ArrowUpRight className="h-3 w-3 shrink-0" strokeWidth={1.75} />
                       </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => onConfirmRequest(conf.runId, conf.requestId, true)}
-                        className="lm-press inline-flex h-7 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:opacity-50 cursor-pointer"
-                      >
-                        {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
-                        <span>{confirmLabel}</span>
-                      </button>
-                    </>
-                  )}
+                    )}
+                  </div>
+                  <div className="ml-auto flex items-center gap-2">
+                    {readOnly ? (
+                      <span className="text-[12px] font-medium text-warn">
+                        等待编辑者确认…
+                      </span>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={actionDisabled}
+                          title={blockedTooltip}
+                          onClick={() => onConfirmRequest(conf.runId, conf.requestId, false)}
+                          className="h-7 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionDisabled}
+                          title={blockedTooltip}
+                          onClick={() => onConfirmRequest(conf.runId, conf.requestId, true)}
+                          className="lm-press inline-flex h-7 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                        >
+                          {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                          <span>{confirmLabel}</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -1205,18 +1254,33 @@ export function FloatingDeleteConfirmationCards({
   onFocusNode,
   onConfirmDelete,
   readOnly = false,
+  folderCanEdit,
+  onInspectLibrary,
 }: {
   confirmations: AgentConfirmItem[];
   confirmingRequestId: string | null;
   onFocusNode: (nodeId: string) => void;
   onConfirmDelete: (runId: string, requestId: string, approve: boolean) => void;
   readOnly?: boolean;
+  folderCanEdit?: boolean;
+  onInspectLibrary?: (tab: 'assets' | 'templates' | 'characters') => void;
 }) {
+  const isAnyConfirming = Boolean(confirmingRequestId);
+
   return (
     <>
       {confirmations.map((conf) => {
         const isBusy = confirmingRequestId === conf.requestId;
         const { Icon, floatingTitle, confirmLabel } = getConfirmCardMeta(conf);
+        const inspectMeta = onInspectLibrary ? getConfirmInspectMeta(conf.kind) : null;
+        const isProjectCharBlocked =
+          conf.kind === 'delete_character_cards' &&
+          (conf.scope === 'project' || conf.scope === 'folder') &&
+          folderCanEdit === false;
+        const actionDisabled = isAnyConfirming || isProjectCharBlocked;
+        const blockedTooltip = isProjectCharBlocked
+          ? '当前无项目编辑权限，无法操作项目级角色卡'
+          : undefined;
         return (
           <div
             key={conf.requestId}
@@ -1240,6 +1304,16 @@ export function FloatingDeleteConfirmationCards({
               </div>
 
               <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                {inspectMeta && onInspectLibrary && (
+                  <button
+                    type="button"
+                    onClick={() => onInspectLibrary(inspectMeta.tab)}
+                    className="inline-flex h-8 items-center gap-1 rounded-[8px] px-2 text-[11px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                  >
+                    <span>{inspectMeta.label}</span>
+                    <ArrowUpRight className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                  </button>
+                )}
                 {readOnly ? (
                   <span className="rounded-[8px] bg-warn/12 px-2.5 py-1.5 text-[12px] font-medium text-warn">
                     等待编辑者确认…
@@ -1248,17 +1322,19 @@ export function FloatingDeleteConfirmationCards({
                   <>
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={actionDisabled}
+                      title={blockedTooltip}
                       onClick={() => onConfirmDelete(conf.runId, conf.requestId, false)}
-                      className="h-8 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
+                      className="h-8 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
                       取消
                     </button>
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={actionDisabled}
+                      title={blockedTooltip}
                       onClick={() => onConfirmDelete(conf.runId, conf.requestId, true)}
-                      className="lm-press inline-flex h-8 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:opacity-50 cursor-pointer"
+                      className="lm-press inline-flex h-8 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
                       {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
                       <span>{confirmLabel}</span>

@@ -165,6 +165,19 @@ async def subscribe_canvas_events(
                         and explicit_req_uid != user_id
                     ):
                         continue
+            if ptype in ("library.assets.updated", "library.templates.updated"):
+                ev_data = payload.get("data") or {}
+                if isinstance(ev_data, dict):
+                    ev_space = str(ev_data.get("space_type") or "").strip().lower()
+                    ev_req_uid = (
+                        str(ev_data.get("requester_user_id") or "").strip() or None
+                    )
+                    if (
+                        ev_space == "personal"
+                        and ev_req_uid is not None
+                        and ev_req_uid != user_id
+                    ):
+                        continue
             data_str = json.dumps(payload, ensure_ascii=False)
             yield f"id: {event_id}\nevent: {ptype or 'message'}\ndata: {data_str}\n\n"
 

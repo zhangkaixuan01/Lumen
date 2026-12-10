@@ -20,6 +20,7 @@ import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
+import { useTeamStore } from '@/store/useTeamStore';
 import type { NodeModality } from '@/types/canvas';
 
 export interface CanvasCreationRailProps {
@@ -69,6 +70,19 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
 }: CanvasCreationRailProps) {
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
+  const activeCanvasTeamId = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.team_id ?? null,
+  );
+  const storeActiveTeamId = useTeamStore((s) => s.activeTeamId);
+  const teams = useTeamStore((s) => s.teams);
+  const activeTeamId =
+    activeSpaceType === 'team'
+      ? activeCanvasTeamId ||
+        storeActiveTeamId ||
+        teams.find((t) => t.is_default)?.id ||
+        teams[0]?.id ||
+        null
+      : null;
   const addNode = useCanvasStore((s) => s.addNode);
 
   const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
@@ -166,7 +180,10 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         continue;
       }
       try {
-        const asset = await uploadAssetApi(file, { spaceType: activeSpaceType });
+        const asset = await uploadAssetApi(file, {
+          spaceType: activeSpaceType,
+          teamId: activeTeamId,
+        });
         const modality: NodeModality = check.modality;
         const curNodes = useCanvasStore.getState().nodes;
         const pos = findNonOverlappingPosition(baseCenter, curNodes, i);
@@ -176,6 +193,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
           executionMode: 'manual',
           params: { is_uploaded: true },
           output: {
+            asset_id: asset.id,
             url: asset.url,
             thumbnail_url: asset.thumbnail_url || asset.url,
             mime_type: file.type,

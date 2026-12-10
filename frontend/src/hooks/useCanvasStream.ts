@@ -916,6 +916,7 @@ export function useCanvasStream(canvasId: string) {
                 canRevert: isInterim
                   ? false
                   : Boolean(runId && changesetSummary && changesetSummary.total > 0),
+                changesetSummary,
               });
             }
           } else if (threadId) {

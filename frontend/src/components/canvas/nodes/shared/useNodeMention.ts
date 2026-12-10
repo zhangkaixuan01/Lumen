@@ -42,28 +42,30 @@ export function useNodeMention({
     [folderCharacterCards, canvasCharacterCards],
   );
 
+  const getEligibleNodes = () =>
+    useCanvasStore
+      .getState()
+      .nodes.filter(
+        (n) =>
+          n.id !== nodeId &&
+          n.type === 'mediaNode' &&
+          !n.hidden &&
+          (!allowedModalities || allowedModalities.includes(n.data.modality)),
+      );
+
   const mentionCandidates: AtMentionCandidate[] = atMatch
-    ? buildAtMentionCandidates(
-        useCanvasStore
-          .getState()
-          .nodes.filter(
-            (n) =>
-              n.id !== nodeId &&
-              n.type === 'mediaNode' &&
-              !n.hidden &&
-              (!allowedModalities || allowedModalities.includes(n.data.modality)),
-          ),
-        atMatch.query,
-        {
-          excludeNodeId: nodeId,
-          includeGroups: false,
-          characterCards: mergedCharacters,
-        },
-      )
+    ? buildAtMentionCandidates(getEligibleNodes(), atMatch.query, {
+        excludeNodeId: nodeId,
+        includeGroups: false,
+        characterCards: mergedCharacters,
+      })
     : [];
 
   const syncMentionAtCaret = (el: HTMLTextAreaElement) => {
-    const m = detectAtMentionAtCursor(el.value, el.selectionStart);
+    const m = detectAtMentionAtCursor(el.value, el.selectionStart, {
+      nodes: getEligibleNodes(),
+      characterCards: mergedCharacters,
+    });
     setAtMatch((prev) => {
       if (!m) return null;
       if (prev && prev.startIndex === m.startIndex && prev.query === m.query) {
@@ -77,7 +79,10 @@ export function useNodeMention({
   const handlePromptChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     setLocalPrompt(val);
-    const m = detectAtMentionAtCursor(val, e.target.selectionStart);
+    const m = detectAtMentionAtCursor(val, e.target.selectionStart, {
+      nodes: getEligibleNodes(),
+      characterCards: mergedCharacters,
+    });
     setAtMatch(m);
     if (m) setAtActiveIdx(0);
   };

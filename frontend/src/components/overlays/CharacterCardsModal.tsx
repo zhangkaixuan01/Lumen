@@ -44,6 +44,7 @@ import type { CharacterCardItem, LumenMediaNode, LumenNode } from '@/types/canva
 const EMPTY_NODES: LumenNode[] = [];
 
 const ROLE_TAG_PRESETS = ['主角', '配角', '场景锚点', '反派', '品牌IP'] as const;
+const MAX_CHARACTER_REF_IMAGES = 6;
 const ARK_AVATAR_LIBRARY_URL =
   'https://ark.volcengine.com/region:cn-beijing/experience/gen_video?model=doubao-seedance-2-0-260128';
 const ARK_ASSET_ID_RE = /^asset:\/\/[^\s"'<>]{2,240}$/;
@@ -138,8 +139,12 @@ function cardToDraft(card: CharacterCardItem): DraftCardForm {
   };
 }
 
+function normalizeCharacterName(raw: string): string {
+  return raw.trim().replace(/^@+/, '').trim().replace(/\s+/g, ' ').slice(0, 48);
+}
+
 function draftFingerprint(d: DraftCardForm): string {
-  const cleanName = d.name.trim().replace(/^@+/, '').replace(/\s+/g, '');
+  const cleanName = normalizeCharacterName(d.name);
   const aliases = parseAliasesInput(d.aliasesText, cleanName);
   const avatar = d.avatar_url || d.reference_image_urls[0] || null;
   return JSON.stringify({
@@ -157,7 +162,7 @@ function draftFingerprint(d: DraftCardForm): string {
 
 function cleanAutoNodeTitle(raw?: string): string {
   if (!raw) return '';
-  const trimmed = raw.trim().replace(/^@+/, '');
+  const trimmed = normalizeCharacterName(raw);
   if (
     !trimmed ||
     /^(Image|图片|图像|未命名|本地上传)(\s+\d+)?$/i.test(trimmed) ||
@@ -165,7 +170,7 @@ function cleanAutoNodeTitle(raw?: string): string {
   ) {
     return '';
   }
-  return trimmed.slice(0, 32);
+  return trimmed;
 }
 
 export function CharacterCardsModal() {
@@ -206,12 +211,15 @@ export function CharacterCardsModal() {
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [draft, setDraft] = useState<DraftCardForm>(emptyDraftForm);
   const [pendingDeleteCard, setPendingDeleteCard] = useState<CharacterCardItem | null>(null);
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<(() => void) | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const backdropPointerDownRef = useRef(false);
   const draftBaselineRef = useRef<string>('');
   const draftRef = useRef<DraftCardForm>(draft);
   draftRef.current = draft;
+  const permissionsRef = useRef({ activeFolderCanEdit, canEditActiveCanvas });
+  permissionsRef.current = { activeFolderCanEdit, canEditActiveCanvas };
 
   const canEditProject = Boolean(activeFolderId) && activeFolderCanEdit;
   const canEditCanvas = canEditActiveCanvas;
@@ -221,6 +229,28 @@ export function CharacterCardsModal() {
     editingKey && editingKey !== 'new'
       ? (currentCards.find((c) => c.id === editingKey) ?? null)
       : null;
+
+  const isEditingDirty = Boolean(
+    editingKey &&
+      canEditCurrentTab &&
+      draftBaselineRef.current &&
+      draftFingerprint(draft) !== draftBaselineRef.current,
+  );
+  const isEditingDirtyRef = useRef(isEditingDirty);
+  isEditingDirtyRef.current = isEditingDirty;
+
+  const parsedAliases = useMemo(
+    () => parseAliasesInput(draft.aliasesText, normalizeCharacterName(draft.name)),
+    [draft.aliasesText, draft.name],
+  );
+
+  const guardUnsavedChanges = (action: () => void) => {
+    if (isEditingDirtyRef.current) {
+      setPendingDiscardAction(() => action);
+      return;
+    }
+    action();
+  };
 
   const canvasImageNodes = useMemo(
     () =>
@@ -237,12 +267,12 @@ export function CharacterCardsModal() {
   useEscapeLayer(
     open,
     () => {
-      if (saving || pendingDeleteCard) return true;
+      if (saving || pendingDeleteCard || pendingDiscardAction) return true;
       if (canvasPickerOpen) {
         setCanvasPickerOpen(false);
         return true;
       }
-      openCharacterModal(false);
+      guardUnsavedChanges(() => openCharacterModal(false));
       return true;
     },
     LAYERS.CHARACTER_MODAL,
@@ -252,16 +282,22 @@ export function CharacterCardsModal() {
   useEffect(() => {
     if (!open) {
       backdropPointerDownRef.current = false;
+      setPendingDiscardAction(null);
       return;
     }
     setFormError('');
     setCanvasPickerOpen(false);
     setPendingDeleteCard(null);
+    setPendingDiscardAction(null);
 
+    const {
+      activeFolderCanEdit: latestFolderCanEdit,
+      canEditActiveCanvas: latestCanvasCanEdit,
+    } = permissionsRef.current;
     const preferredScope: CardScopeTab = activeFolderId
-      ? activeFolderCanEdit
+      ? latestFolderCanEdit
         ? 'project'
-        : canEditActiveCanvas
+        : latestCanvasCanEdit
           ? 'canvas'
           : 'project'
       : 'canvas';
@@ -279,9 +315,7 @@ export function CharacterCardsModal() {
       const cleanDesc = /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(rawPrompt)
         ? ''
         : rawPrompt;
-      draftBaselineRef.current = '';
-      setEditingKey('new');
-      setDraft({
+      const prefillDraft: DraftCardForm = {
         id: makeCharId(),
         name: cleanAutoNodeTitle(srcNode?.data.title),
         aliasesText: '',
@@ -292,7 +326,10 @@ export function CharacterCardsModal() {
         voice_id: null,
         ark_asset_id: '',
         negative_prompt: '',
-      });
+      };
+      draftBaselineRef.current = draftFingerprint(prefillDraft);
+      setEditingKey('new');
+      setDraft(prefillDraft);
     } else {
       draftBaselineRef.current = '';
       setEditingKey(null);
@@ -315,8 +352,6 @@ export function CharacterCardsModal() {
     draftFromNodeId,
     activeFolderId,
     activeCanvasId,
-    activeFolderCanEdit,
-    canEditActiveCanvas,
     loadFolderCharacterCards,
     loadCanvasCharacterCards,
   ]);
@@ -354,20 +389,27 @@ export function CharacterCardsModal() {
 
   const handleStartNew = () => {
     if (!canEditCurrentTab) return;
-    setFormError('');
-    setCanvasPickerOpen(false);
-    draftBaselineRef.current = '';
-    setEditingKey('new');
-    setDraft(emptyDraftForm());
+    if (editingKey === 'new' && !isEditingDirty) return;
+    guardUnsavedChanges(() => {
+      setFormError('');
+      setCanvasPickerOpen(false);
+      const blank = emptyDraftForm();
+      draftBaselineRef.current = draftFingerprint(blank);
+      setEditingKey('new');
+      setDraft(blank);
+    });
   };
 
   const handleStartEdit = (card: CharacterCardItem) => {
-    setFormError('');
-    setCanvasPickerOpen(false);
-    const nextDraft = cardToDraft(card);
-    draftBaselineRef.current = draftFingerprint(nextDraft);
-    setEditingKey(card.id);
-    setDraft(nextDraft);
+    if (editingKey === card.id) return;
+    guardUnsavedChanges(() => {
+      setFormError('');
+      setCanvasPickerOpen(false);
+      const nextDraft = cardToDraft(card);
+      draftBaselineRef.current = draftFingerprint(nextDraft);
+      setEditingKey(card.id);
+      setDraft(nextDraft);
+    });
   };
 
   const handleDeleteCard = async (card: CharacterCardItem) => {
@@ -398,6 +440,10 @@ export function CharacterCardsModal() {
 
   const handleUploadLocalRef = async (file: File | undefined) => {
     if (!file || !canEditCurrentTab) return;
+    if (draftRef.current.reference_image_urls.length >= MAX_CHARACTER_REF_IMAGES) {
+      setFormError(`每个角色卡最多绑定 ${MAX_CHARACTER_REF_IMAGES} 张参考图，请先移除已有参考图`);
+      return;
+    }
     const check = validateMediaUploadFile(file);
     if (!check.ok || check.modality !== 'image') {
       setFormError(check.error || '请上传 PNG / JPG / WEBP 图片');
@@ -408,9 +454,13 @@ export function CharacterCardsModal() {
     try {
       const uploaded = await uploadAssetFile(file);
       setDraft((prev) => {
-        const nextRefs = prev.reference_image_urls.includes(uploaded.url)
-          ? prev.reference_image_urls
-          : [...prev.reference_image_urls, uploaded.url];
+        if (prev.reference_image_urls.includes(uploaded.url)) {
+          return prev;
+        }
+        if (prev.reference_image_urls.length >= MAX_CHARACTER_REF_IMAGES) {
+          return prev;
+        }
+        const nextRefs = [...prev.reference_image_urls, uploaded.url];
         return {
           ...prev,
           reference_image_urls: nextRefs,
@@ -426,8 +476,17 @@ export function CharacterCardsModal() {
 
   const handleToggleCanvasImageUrl = (url: string) => {
     if (!url || !canEditCurrentTab) return;
+    const currentlyExists = draftRef.current.reference_image_urls.includes(url);
+    if (!currentlyExists && draftRef.current.reference_image_urls.length >= MAX_CHARACTER_REF_IMAGES) {
+      setFormError(`每个角色卡最多绑定 ${MAX_CHARACTER_REF_IMAGES} 张参考图，请先移除已有参考图`);
+      return;
+    }
+    setFormError('');
     setDraft((prev) => {
       const exists = prev.reference_image_urls.includes(url);
+      if (!exists && prev.reference_image_urls.length >= MAX_CHARACTER_REF_IMAGES) {
+        return prev;
+      }
       const nextRefs = exists
         ? prev.reference_image_urls.filter((u) => u !== url)
         : [...prev.reference_image_urls, url];
@@ -445,7 +504,7 @@ export function CharacterCardsModal() {
     silentToast?: boolean;
   }): Promise<CharacterCardItem | null> => {
     if (!canEditCurrentTab || saving) return null;
-    const cleanName = draft.name.trim().replace(/^@+/, '').replace(/\s+/g, '');
+    const cleanName = normalizeCharacterName(draft.name);
     if (!cleanName) {
       setFormError('请填写角色名称（例如：林夏）');
       return null;
@@ -519,19 +578,11 @@ export function CharacterCardsModal() {
     await saveDraftInternal();
   };
 
-  const isEditingDirty = Boolean(
-    persistedEditingCard &&
-      draftBaselineRef.current &&
-      draftFingerprint(draft) !== draftBaselineRef.current,
-  );
-
-  const persistedOrDraftName = (
+  const persistedOrDraftName = normalizeCharacterName(
     canEditCurrentTab && isEditingDirty
       ? draft.name.trim() || persistedEditingCard?.name || ''
-      : persistedEditingCard?.name || draft.name.trim()
-  )
-    .replace(/^@+/, '')
-    .replace(/\s+/g, '');
+      : persistedEditingCard?.name || draft.name.trim(),
+  );
 
   const handleInsertToChat = (card: CharacterCardItem) => {
     if (!canEditActiveCanvas) {
@@ -555,9 +606,7 @@ export function CharacterCardsModal() {
       handleInsertToChat(saved);
       return;
     }
-    const targetName = (persistedEditingCard?.name || draft.name.trim())
-      .replace(/^@+/, '')
-      .replace(/\s+/g, '');
+    const targetName = normalizeCharacterName(persistedEditingCard?.name || draft.name);
     if (!targetName) return;
     handleInsertToChat(
       persistedEditingCard ?? {
@@ -568,6 +617,9 @@ export function CharacterCardsModal() {
       },
     );
   };
+
+  const refCount = draft.reference_image_urls.length;
+  const isRefLimitReached = refCount >= MAX_CHARACTER_REF_IMAGES;
 
   return (
     <>
@@ -587,7 +639,7 @@ export function CharacterCardsModal() {
             const shouldClose =
               e.target === e.currentTarget && backdropPointerDownRef.current && !saving;
             backdropPointerDownRef.current = false;
-            if (shouldClose) openCharacterModal(false);
+            if (shouldClose) guardUnsavedChanges(() => openCharacterModal(false));
           }}
           onKeyDown={(e) => {
             if (e.key !== 'Escape') e.stopPropagation();
@@ -633,7 +685,7 @@ export function CharacterCardsModal() {
 
           <IconButton
             disabled={saving}
-            onClick={() => openCharacterModal(false)}
+            onClick={() => guardUnsavedChanges(() => openCharacterModal(false))}
             aria-label="关闭"
             className="-mt-0.5 -mr-1.5"
           >
@@ -650,10 +702,13 @@ export function CharacterCardsModal() {
               size="md"
               value={scope}
               onChange={(next) => {
-                setScope(next);
-                draftBaselineRef.current = '';
-                setEditingKey(null);
-                setFormError('');
+                if (next === scope) return;
+                guardUnsavedChanges(() => {
+                  setScope(next);
+                  draftBaselineRef.current = '';
+                  setEditingKey(null);
+                  setFormError('');
+                });
               }}
               options={[
                 {
@@ -707,7 +762,18 @@ export function CharacterCardsModal() {
                     title="当前为独立单张画布"
                     description="请切换到「当前画布」创建角色；当画布归入项目后，项目共享角色卡将跨分集自动生效。"
                     action={
-                      <Button variant="primary" size="sm" onClick={() => setScope('canvas')}>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() =>
+                          guardUnsavedChanges(() => {
+                            setScope('canvas');
+                            draftBaselineRef.current = '';
+                            setEditingKey(null);
+                            setFormError('');
+                          })
+                        }
+                      >
                         切换到当前画布角色卡
                       </Button>
                     }
@@ -887,8 +953,8 @@ export function CharacterCardsModal() {
                             ? '编辑角色'
                             : '查看角色'}
                       </span>
-                      {draft.name.trim() && (
-                        <Badge tone="accent">@{draft.name.trim().replace(/^@+/, '')}</Badge>
+                      {normalizeCharacterName(draft.name) && (
+                        <Badge tone="accent">@{normalizeCharacterName(draft.name)}</Badge>
                       )}
                     </div>
                     {editingKey !== 'new' && canEditActiveCanvas && persistedOrDraftName && (
@@ -924,12 +990,12 @@ export function CharacterCardsModal() {
                         <Input
                           type="text"
                           disabled={!canEditCurrentTab}
-                          maxLength={32}
+                          maxLength={48}
                           value={draft.name}
                           onChange={(e) =>
                             setDraft((d) => ({ ...d, name: e.target.value.replace(/^@+/, '') }))
                           }
-                          placeholder="例如：林夏、林探长、天台霓虹街景"
+                          placeholder="例如：林夏、Lin Xia、天台霓虹街景"
                           className="pl-7"
                         />
                       </div>
@@ -956,23 +1022,39 @@ export function CharacterCardsModal() {
                   </div>
 
                   {/* Aliases */}
-                  <label className="block">
-                    <span className="mb-1.5 flex items-center justify-between gap-2 text-[12px] font-medium text-fg">
-                      <span>别名 / 昵称（可选）</span>
-                      <span className="text-[11px] font-normal text-fg-faint">
-                        支持用 @别名 触发同一角色，逗号、顿号或分号分隔，最多 12 个
+                  <div className="block">
+                    <label className="block">
+                      <span className="mb-1.5 flex items-center justify-between gap-2 text-[12px] font-medium text-fg">
+                        <span className="tabular-nums">
+                          别名 / 昵称（可选 · {parsedAliases.length}/12）
+                        </span>
+                        <span className="text-[11px] font-normal text-fg-faint">
+                          逗号、顿号或分号分隔，支持 @别名 触发
+                        </span>
                       </span>
-                    </span>
-                    <Input
-                      type="text"
-                      disabled={!canEditCurrentTab}
-                      value={draft.aliasesText}
-                      onChange={(e) =>
-                        setDraft((d) => ({ ...d, aliasesText: e.target.value }))
-                      }
-                      placeholder="例如：阿夏、女主、LinXia"
-                    />
-                  </label>
+                      <Input
+                        type="text"
+                        disabled={!canEditCurrentTab}
+                        value={draft.aliasesText}
+                        onChange={(e) =>
+                          setDraft((d) => ({ ...d, aliasesText: e.target.value }))
+                        }
+                        placeholder="例如：阿夏、女主、LinXia"
+                      />
+                    </label>
+                    {parsedAliases.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        {parsedAliases.map((alias, aIdx) => (
+                          <span
+                            key={`alias_pill_${aIdx}`}
+                            className="inline-flex max-w-[160px] truncate rounded-[5px] border border-accent/25 bg-accent-soft/65 px-1.5 py-0.5 text-[11px] font-medium text-accent"
+                          >
+                            @{alias}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
 
                   {/* Appearance & Outfit Description */}
                   <label className="block">
@@ -993,7 +1075,7 @@ export function CharacterCardsModal() {
                   <div>
                     <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[12px] font-medium text-fg tabular-nums">
-                        角色参考图锚点 ({draft.reference_image_urls.length})
+                        角色参考图锚点 ({refCount}/{MAX_CHARACTER_REF_IMAGES})
                       </span>
                       {canEditCurrentTab && (
                         <div className="flex items-center gap-1.5">
@@ -1001,7 +1083,12 @@ export function CharacterCardsModal() {
                             variant="secondary"
                             size="sm"
                             loading={uploadingRef}
-                            disabled={uploadingRef}
+                            disabled={uploadingRef || isRefLimitReached}
+                            title={
+                              isRefLimitReached
+                                ? `最多绑定 ${MAX_CHARACTER_REF_IMAGES} 张参考图，请先移除已有参考图`
+                                : undefined
+                            }
                             icon={<Upload className="h-3 w-3" />}
                             onClick={() => fileInputRef.current?.click()}
                           >
@@ -1021,6 +1108,11 @@ export function CharacterCardsModal() {
                         </div>
                       )}
                     </div>
+                    {canEditCurrentTab && isRefLimitReached && (
+                      <p className="mb-1.5 text-[11px] text-warn">
+                        已达 {MAX_CHARACTER_REF_IMAGES} 张参考图上限，移除已有参考图后可继续添加
+                      </p>
+                    )}
 
                     {draft.reference_image_urls.length === 0 ? (
                       <div className="rounded-[10px] border border-dashed border-line bg-panel/60 px-4 py-4 text-center text-[12px] text-fg-faint">
@@ -1077,16 +1169,24 @@ export function CharacterCardsModal() {
                           {canvasImageNodes.map((nd) => {
                             const u = nd.data.output?.url || nd.data.output?.thumbnail_url || '';
                             const picked = draft.reference_image_urls.includes(u);
+                            const blockedByLimit = !picked && isRefLimitReached;
                             return (
                               <button
                                 key={nd.id}
                                 type="button"
+                                disabled={blockedByLimit}
                                 onClick={() => handleToggleCanvasImageUrl(u)}
-                                title={nd.data.title}
-                                className={`relative aspect-square overflow-hidden rounded-[8px] border-2 transition cursor-pointer ${
+                                title={
+                                  blockedByLimit
+                                    ? `已达 ${MAX_CHARACTER_REF_IMAGES} 张参考图上限`
+                                    : nd.data.title
+                                }
+                                className={`relative aspect-square overflow-hidden rounded-[8px] border-2 transition ${
                                   picked
-                                    ? 'border-accent'
-                                    : 'border-transparent opacity-80 hover:opacity-100'
+                                    ? 'border-accent cursor-pointer'
+                                    : blockedByLimit
+                                      ? 'border-transparent opacity-35 cursor-not-allowed'
+                                      : 'border-transparent opacity-80 hover:opacity-100 cursor-pointer'
                                 }`}
                               >
                                 <img
@@ -1196,11 +1296,13 @@ export function CharacterCardsModal() {
                     <Button
                       variant="secondary"
                       disabled={saving}
-                      onClick={() => {
-                        draftBaselineRef.current = '';
-                        setEditingKey(null);
-                        setFormError('');
-                      }}
+                      onClick={() =>
+                        guardUnsavedChanges(() => {
+                          draftBaselineRef.current = '';
+                          setEditingKey(null);
+                          setFormError('');
+                        })
+                      }
                     >
                       取消
                     </Button>
@@ -1241,6 +1343,22 @@ export function CharacterCardsModal() {
           if (pendingDeleteCard) {
             void handleDeleteCard(pendingDeleteCard);
           }
+        }}
+      />
+
+      <ConfirmDialogModal
+        open={Boolean(pendingDiscardAction)}
+        danger
+        confirmLabel="放弃更改"
+        cancelLabel="继续编辑"
+        title="放弃未保存的更改？"
+        description="当前角色卡有尚未保存的修改，离开后这些更改将会丢失。"
+        onCancel={() => setPendingDiscardAction(null)}
+        onConfirm={() => {
+          const nextAction = pendingDiscardAction;
+          setPendingDiscardAction(null);
+          draftBaselineRef.current = '';
+          nextAction?.();
         }}
       />
     </>

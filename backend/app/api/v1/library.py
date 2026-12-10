@@ -6,15 +6,21 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.v1.teams import get_user_accessible_team_ids, resolve_accessible_team
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.library import WorkflowTemplate
 from app.models.user import User
-from app.services.library_ops import can_modify_template
+from app.services.library_ops import (
+    _is_postgres,
+    can_modify_template,
+    json_text_field,
+    normalize_template_tags,
+)
 
 __all__ = [
     "TemplateCreatePayload",
@@ -31,12 +37,14 @@ class TemplateCreatePayload(BaseModel):
     space_type: Literal["personal", "team"] = "personal"
     team_id: str | None = None
     cover_url: str | None = None
+    tags: list[str] | None = None
     graph_data: dict[str, Any]
 
 
 class TemplateUpdatePayload(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=500)
+    tags: list[str] | None = None
 
 
 class BatchDeleteTemplatesRequest(BaseModel):
@@ -45,6 +53,7 @@ class BatchDeleteTemplatesRequest(BaseModel):
 
 def _serialize_template(t: WorkflowTemplate) -> dict[str, Any]:
     gdata = dict(t.graph_data or {})
+    tags = normalize_template_tags(gdata.get("tags"))
     return {
         "id": t.id,
         "user_id": t.user_id,
@@ -52,6 +61,7 @@ def _serialize_template(t: WorkflowTemplate) -> dict[str, Any]:
         "team_id": gdata.get("team_id"),
         "name": t.name,
         "description": t.description,
+        "tags": tags,
         "cover_url": t.cover_url,
         "graph_data": gdata,
         "created_at": t.created_at.isoformat(),
@@ -79,10 +89,12 @@ def _can_user_see_team_template(
 async def list_templates(
     scope: Literal["public", "mine", "team", "all"] = Query(default="all"),
     team_id: str | None = Query(default=None),
+    limit: int = Query(default=240, ge=1, le=500),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     clean_filter_tid = (team_id or "").strip() or None
+    is_pg = _is_postgres(db)
 
     if scope == "mine":
         rows = (
@@ -90,6 +102,7 @@ async def list_templates(
                 select(WorkflowTemplate)
                 .where(WorkflowTemplate.user_id == current_user.id)
                 .order_by(WorkflowTemplate.created_at.desc())
+                .limit(limit)
             )
         ).all()
         return [_serialize_template(r) for r in rows]
@@ -100,18 +113,41 @@ async def list_templates(
                 select(WorkflowTemplate)
                 .where(WorkflowTemplate.space_type == "public")
                 .order_by(WorkflowTemplate.created_at.desc())
+                .limit(limit)
             )
         ).all()
         return [_serialize_template(r) for r in rows]
 
     accessible_tids = await get_user_accessible_team_ids(db, current_user.id)
+    tpl_tid_expr = json_text_field(WorkflowTemplate.graph_data, "team_id", is_pg=is_pg)
+    tpl_tid_empty = or_(tpl_tid_expr.is_(None), tpl_tid_expr == "")
+
+    if clean_filter_tid:
+        team_clause: Any | None = (
+            and_(WorkflowTemplate.space_type == "team", tpl_tid_expr == clean_filter_tid)
+            if clean_filter_tid in accessible_tids
+            else None
+        )
+    else:
+        team_vis_clauses: list[Any] = [
+            and_(tpl_tid_empty, WorkflowTemplate.user_id == current_user.id)
+        ]
+        if accessible_tids:
+            team_vis_clauses.append(tpl_tid_expr.in_(list(accessible_tids)))
+        team_clause = and_(
+            WorkflowTemplate.space_type == "team",
+            or_(*team_vis_clauses),
+        )
 
     if scope == "team":
+        if team_clause is None:
+            return []
         rows = (
             await db.scalars(
                 select(WorkflowTemplate)
-                .where(WorkflowTemplate.space_type == "team")
+                .where(team_clause)
                 .order_by(WorkflowTemplate.created_at.desc())
+                .limit(limit)
             )
         ).all()
         return [
@@ -125,16 +161,22 @@ async def list_templates(
             )
         ]
 
+    all_clauses: list[Any] = [
+        WorkflowTemplate.space_type == "public",
+        and_(
+            WorkflowTemplate.space_type != "team",
+            WorkflowTemplate.user_id == current_user.id,
+        ),
+    ]
+    if team_clause is not None:
+        all_clauses.append(team_clause)
+
     rows = (
         await db.scalars(
             select(WorkflowTemplate)
-            .where(
-                or_(
-                    WorkflowTemplate.user_id == current_user.id,
-                    WorkflowTemplate.space_type.in_(("public", "team")),
-                )
-            )
+            .where(or_(*all_clauses))
             .order_by(WorkflowTemplate.created_at.desc())
+            .limit(limit)
         )
     ).all()
 
@@ -168,7 +210,15 @@ async def create_template(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="模板名称不能为空")
+
     gdata = dict(payload.graph_data or {})
+    if payload.tags is not None:
+        gdata["tags"] = normalize_template_tags(payload.tags)
+    elif "tags" in gdata:
+        gdata["tags"] = normalize_template_tags(gdata.get("tags"))
     if payload.space_type == "team":
         team = await resolve_accessible_team(db, current_user, payload.team_id)
         gdata["team_id"] = team.id
@@ -178,7 +228,7 @@ async def create_template(
     tpl = WorkflowTemplate(
         user_id=current_user.id,
         space_type=payload.space_type,
-        name=payload.name.strip(),
+        name=clean_name,
         description=payload.description.strip(),
         cover_url=payload.cover_url,
         graph_data=gdata,
@@ -235,6 +285,11 @@ async def update_template(
         tpl.name = clean_name
     if payload.description is not None:
         tpl.description = payload.description.strip()
+    if payload.tags is not None:
+        gdata = dict(tpl.graph_data or {})
+        gdata["tags"] = normalize_template_tags(payload.tags)
+        tpl.graph_data = gdata
+        flag_modified(tpl, "graph_data")
     await db.commit()
     await db.refresh(tpl)
     return _serialize_template(tpl)

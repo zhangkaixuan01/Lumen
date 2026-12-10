@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import HTTPException
-from sqlalchemy import String, cast, or_, select
+from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -19,21 +21,124 @@ from app.models.team import Team, TeamMember
 from app.models.user import User
 
 __all__ = [
+    "build_asset_meta_sql_filters",
     "can_modify_template",
     "delete_user_asset_folder",
     "ensure_user_asset_folder",
     "get_user_team_ids",
     "is_asset_owner",
     "is_team_asset_visible",
+    "json_text_field",
     "list_user_asset_folder_names",
+    "normalize_template_tags",
     "resolve_asset_team_id",
     "resolve_team_id_for_asset_write",
     "soft_delete_asset_in_place",
 ]
 
+_TAG_SPLIT_RE = re.compile(r"[,，、;；/\r\n]+")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def normalize_template_tags(raw: Any) -> list[str]:
+    """Normalize template tags from a list/tuple or delimited string.
+
+    Trims whitespace, strips control characters, truncates each tag to 24 chars,
+    deduplicates case-insensitively, and caps the result at 12 tags.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts: list[Any] = _TAG_SPLIT_RE.split(raw)
+    elif isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in parts:
+        if item is None:
+            continue
+        cleaned = _CTRL_CHARS_RE.sub("", str(item)).strip()[:24].strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if len(out) >= 12:
+            break
+    return out
+
 
 def _is_postgres(db: AsyncSession) -> bool:
     return db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+
+
+def json_text_field(column: Any, key: str, *, is_pg: bool) -> Any:
+    """Return a SQL expression extracting top-level JSON field `key` on PostgreSQL or SQLite."""
+    if is_pg:
+        return column.op("->>")(key)
+    return func.json_extract(column, f"$.{key}")
+
+
+def build_asset_meta_sql_filters(
+    *,
+    is_pg: bool,
+    saved_only: bool | None = None,
+    exclude_deleted_library: bool = False,
+    exclude_deleted_history: bool = False,
+    space_type: str | None = None,
+    folder: str | None = None,
+) -> list[Any]:
+    """Build portable SQL WHERE clauses on `Asset.meta` for both PostgreSQL JSONB and SQLite JSON."""
+    clauses: list[Any] = []
+    if saved_only is True:
+        saved_expr = json_text_field(Asset.meta, "saved", is_pg=is_pg)
+        if is_pg:
+            clauses.append(saved_expr.in_(("true", "1")))
+        else:
+            clauses.append(or_(saved_expr == 1, saved_expr == "true"))
+    if exclude_deleted_library:
+        del_lib_expr = json_text_field(Asset.meta, "deleted_from_library", is_pg=is_pg)
+        if is_pg:
+            clauses.append(
+                or_(del_lib_expr.is_(None), del_lib_expr.notin_(("true", "1")))
+            )
+        else:
+            clauses.append(
+                or_(
+                    del_lib_expr.is_(None),
+                    and_(del_lib_expr != 1, del_lib_expr != "true"),
+                )
+            )
+    if exclude_deleted_history:
+        del_hist_expr = json_text_field(Asset.meta, "deleted_from_history", is_pg=is_pg)
+        if is_pg:
+            clauses.append(
+                or_(del_hist_expr.is_(None), del_hist_expr.notin_(("true", "1")))
+            )
+        else:
+            clauses.append(
+                or_(
+                    del_hist_expr.is_(None),
+                    and_(del_hist_expr != 1, del_hist_expr != "true"),
+                )
+            )
+    if space_type == "team":
+        clauses.append(json_text_field(Asset.meta, "space_type", is_pg=is_pg) == "team")
+    elif space_type == "personal":
+        sp_expr = json_text_field(Asset.meta, "space_type", is_pg=is_pg)
+        clauses.append(or_(sp_expr.is_(None), sp_expr == "", sp_expr == "personal"))
+    if folder is not None:
+        fld_expr = json_text_field(Asset.meta, "folder", is_pg=is_pg)
+        if folder == "":
+            clauses.append(or_(fld_expr.is_(None), fld_expr == ""))
+        else:
+            clauses.append(fld_expr == folder)
+    return clauses
 
 
 def _sqlite_json_text_match_clause(column: Any, text: str) -> Any:
@@ -258,14 +363,18 @@ async def delete_user_asset_folder(
     folder_name: str,
     space_type: str = "personal",
     *,
+    team_id: str | None = None,
     commit: bool = False,
 ) -> dict[str, Any]:
     """Remove `folder_name` from `user.preferences` and clear `meta['folder']` on owned assets.
 
     Uses a bounded SQL query filtered by folder & space (never a full-table scan).
+    When `space_type == "team"` and `team_id` is provided, scopes both the foreign-teammate
+    conflict check and owned-asset folder clearing to that `team_id` (plus legacy unassigned
+    owned assets). Skips assets already soft-deleted from the library.
     Raises `PermissionError("无权修改或删除他人创建的素材")` if `space_type == "team"` and any
     visible foreign teammate asset currently resides in that folder.
-    Returns `{"folders": list[str], "had_pref_entry": bool, "affected_asset_ids": list[str]}`.
+    Returns `{"folders", "had_pref_entry", "affected_asset_ids", "affected_after_updated_at"}`.
     """
     clean = str(folder_name or "").strip()
     if not clean:
@@ -275,6 +384,7 @@ async def delete_user_asset_folder(
         raise ValueError("缺少有效的操作用户身份")
 
     eff_space = space_type if space_type in ("personal", "team") else "personal"
+    clean_tid = str(team_id or "").strip() or None
     is_pg = _is_postgres(db)
 
     # Lock `User` row first to respect canonical PG lock order (`User -> Asset`).
@@ -290,35 +400,36 @@ async def delete_user_asset_folder(
         raise ValueError("用户不存在")
 
     accessible_tids = await get_user_team_ids(db, uid)
+    if eff_space == "team" and clean_tid:
+        if clean_tid not in accessible_tids:
+            raise ValueError("团队不存在或无权访问")
+        effective_tids = {clean_tid}
+    else:
+        effective_tids = accessible_tids
+
     canvas_cache: dict[str, Canvas | None] = {}
 
-    # Bounded SQL query filtered by folder & space (plus tenant scope)
-    stmt = select(Asset)
-    if is_pg:
-        stmt = stmt.where(Asset.meta.op("->>")("folder") == clean)
-        if eff_space == "team":
-            stmt = stmt.where(Asset.meta.op("->>")("space_type") == "team")
-        else:
-            stmt = stmt.where(
-                or_(
-                    Asset.meta.op("->>")("space_type").is_(None),
-                    Asset.meta.op("->>")("space_type") == "personal",
-                )
-            )
-    else:
-        stmt = stmt.where(_sqlite_json_text_match_clause(Asset.meta, clean))
-        if eff_space == "team":
-            stmt = stmt.where(cast(Asset.meta, String).contains('"team"'))
+    # Bounded SQL query filtered by folder, space, and non-deleted library state
+    stmt = select(Asset).where(
+        *build_asset_meta_sql_filters(
+            is_pg=is_pg,
+            exclude_deleted_library=True,
+            space_type=eff_space,
+            folder=clean,
+        )
+    )
 
+    meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
+    meta_tid_expr = json_text_field(Asset.meta, "team_id", is_pg=is_pg)
     if eff_space == "team":
         team_canvas_ids: set[str] = set()
-        if accessible_tids:
+        if effective_tids:
             team_canvas_ids = set(
                 (
                     await db.scalars(
                         select(Canvas.id).where(
                             Canvas.space_type == "team",
-                            Canvas.team_id.in_(accessible_tids),
+                            Canvas.team_id.in_(effective_tids),
                         )
                     )
                 ).all()
@@ -328,23 +439,12 @@ async def delete_user_asset_folder(
                 await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))
             ).all()
         )
-        tenant_clauses: list[Any] = [
-            Asset.meta.op("->>")("user_id") == uid
-            if is_pg
-            else cast(Asset.meta, String).contains(uid)
-        ]
+        tenant_clauses: list[Any] = [meta_uid_expr == uid]
         all_cand_cids = team_canvas_ids | owned_canvas_ids
         if all_cand_cids:
             tenant_clauses.append(Asset.canvas_id.in_(all_cand_cids))
-        if accessible_tids:
-            if is_pg:
-                tenant_clauses.append(
-                    Asset.meta.op("->>")("team_id").in_(list(accessible_tids))
-                )
-            elif len(accessible_tids) <= 40:
-                tenant_clauses.extend(
-                    cast(Asset.meta, String).contains(tid) for tid in accessible_tids
-                )
+        if effective_tids:
+            tenant_clauses.append(meta_tid_expr.in_(list(effective_tids)))
         stmt = stmt.where(or_(*tenant_clauses))
     else:
         owned_canvas_ids = set(
@@ -352,34 +452,37 @@ async def delete_user_asset_folder(
                 await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))
             ).all()
         )
-        user_meta_clause = (
-            Asset.meta.op("->>")("user_id") == uid
-            if is_pg
-            else cast(Asset.meta, String).contains(uid)
-        )
         if owned_canvas_ids:
             stmt = stmt.where(
-                or_(Asset.canvas_id.in_(owned_canvas_ids), user_meta_clause)
+                or_(Asset.canvas_id.in_(owned_canvas_ids), meta_uid_expr == uid)
             )
         else:
-            stmt = stmt.where(user_meta_clause)
+            stmt = stmt.where(meta_uid_expr == uid)
 
     rows = (await db.scalars(stmt.limit(2000))).all()
     owned_matching: list[tuple[Asset, dict[str, Any]]] = []
     foreign_matching = 0
     for r in rows:
         meta = dict(r.meta or {})
+        if meta.get("deleted_from_library"):
+            continue
         item_space = str(meta.get("space_type") or "personal")
         if item_space != eff_space or str(meta.get("folder") or "") != clean:
             continue
         is_owner = await is_asset_owner(db, r, meta, uid, canvas_cache=canvas_cache)
         if is_owner:
+            if eff_space == "team" and clean_tid:
+                resolved_tid = await resolve_asset_team_id(
+                    db, r, meta, canvas_cache=canvas_cache
+                )
+                if resolved_tid is not None and resolved_tid != clean_tid:
+                    continue
             owned_matching.append((r, meta))
         elif eff_space == "team" and await is_team_asset_visible(
             db,
             r,
             meta,
-            accessible_tids=accessible_tids,
+            accessible_tids=effective_tids,
             canvas_cache=canvas_cache,
         ):
             foreign_matching += 1
@@ -397,22 +500,30 @@ async def delete_user_asset_folder(
     user.preferences = prefs
     flag_modified(user, "preferences")
 
+    now_dt = datetime.now(UTC)
+    affected_assets: list[Asset] = []
     affected_asset_ids: list[str] = []
     for r, meta in owned_matching:
         meta["folder"] = None
         r.meta = meta
+        r.updated_at = now_dt
         flag_modified(r, "meta")
+        affected_assets.append(r)
         affected_asset_ids.append(r.id)
 
+    await db.flush()
+    affected_after_updated_at = {
+        r.id: (r.updated_at.isoformat() if r.updated_at else now_dt.isoformat())
+        for r in affected_assets
+    }
     if commit:
         await db.commit()
-    else:
-        await db.flush()
 
     return {
         "folders": existing,
         "had_pref_entry": had_pref_entry,
         "affected_asset_ids": affected_asset_ids,
+        "affected_after_updated_at": affected_after_updated_at,
     }
 
 
@@ -495,36 +606,27 @@ async def list_user_asset_folder_names(
         owned_canvas_ids = set(
             (await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all()
         )
-        stmt = select(Asset)
-        if is_pg:
-            stmt = stmt.where(
-                Asset.meta.op("->>")("space_type") == "team",
-                Asset.meta.op("->>")("folder").is_not(None),
-                Asset.meta.op("->>")("folder") != "",
-            )
-        else:
-            stmt = stmt.where(
-                cast(Asset.meta, String).contains('"team"'),
-                cast(Asset.meta, String).contains('"folder"'),
-            )
+        fld_expr = json_text_field(Asset.meta, "folder", is_pg=is_pg)
+        stmt = select(Asset).where(
+            *build_asset_meta_sql_filters(
+                is_pg=is_pg,
+                saved_only=True,
+                exclude_deleted_library=True,
+                space_type="team",
+            ),
+            fld_expr.is_not(None),
+            fld_expr != "",
+        )
+        meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
+        meta_tid_expr = json_text_field(Asset.meta, "team_id", is_pg=is_pg)
         tenant_clauses: list[Any] = [
-            Asset.meta.op("->>")("user_id") == uid
-            if is_pg
-            else cast(Asset.meta, String).contains(uid)
+            meta_uid_expr == uid,
+            meta_tid_expr.in_(list(effective_tids)),
         ]
         all_cand_cids = team_canvas_ids | owned_canvas_ids
         if all_cand_cids:
             tenant_clauses.append(Asset.canvas_id.in_(all_cand_cids))
-        if is_pg:
-            tenant_clauses.append(
-                Asset.meta.op("->>")("team_id").in_(list(effective_tids))
-            )
-            stmt = stmt.where(or_(*tenant_clauses))
-        elif len(effective_tids) <= 40:
-            tenant_clauses.extend(
-                cast(Asset.meta, String).contains(tid) for tid in effective_tids
-            )
-            stmt = stmt.where(or_(*tenant_clauses))
+        stmt = stmt.where(or_(*tenant_clauses))
 
         rows = (await db.scalars(stmt.order_by(Asset.created_at.desc()).limit(300))).all()
         for r in rows:
@@ -557,20 +659,18 @@ async def list_user_asset_folder_names(
         owned_canvas_ids = set(
             (await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all()
         )
-        stmt = select(Asset)
-        if is_pg:
-            stmt = stmt.where(
-                Asset.meta.op("->>")("folder").is_not(None),
-                Asset.meta.op("->>")("folder") != "",
-                or_(
-                    Asset.meta.op("->>")("space_type").is_(None),
-                    Asset.meta.op("->>")("space_type") == "personal",
-                ),
-            )
-            user_clause = Asset.meta.op("->>")("user_id") == uid
-        else:
-            stmt = stmt.where(cast(Asset.meta, String).contains('"folder"'))
-            user_clause = cast(Asset.meta, String).contains(uid)
+        fld_expr = json_text_field(Asset.meta, "folder", is_pg=is_pg)
+        stmt = select(Asset).where(
+            *build_asset_meta_sql_filters(
+                is_pg=is_pg,
+                saved_only=True,
+                exclude_deleted_library=True,
+                space_type="personal",
+            ),
+            fld_expr.is_not(None),
+            fld_expr != "",
+        )
+        user_clause = json_text_field(Asset.meta, "user_id", is_pg=is_pg) == uid
         if owned_canvas_ids:
             stmt = stmt.where(or_(Asset.canvas_id.in_(owned_canvas_ids), user_clause))
         else:

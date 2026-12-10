@@ -199,33 +199,39 @@ async def remove_memory_id_across_scopes(
         return []
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     cleaned_scopes: list[MemoryScope] = []
+    acquired_pg_lock = False
 
-    if exclude_scope != "user" and requester_user_id:
-        u_stmt = (
-            select(User)
-            .where(User.id == requester_user_id)
+    # Follow canonical PostgreSQL lock order: Canvas -> CanvasFolder -> User
+    eff_folder_id: str | None = canvas.folder_id if canvas is not None else None
+    if exclude_scope != "canvas" and canvas is not None:
+        c_stmt = (
+            select(Canvas)
+            .where(Canvas.id == canvas.id)
             .execution_options(populate_existing=True)
         )
         if is_pg:
-            u_stmt = u_stmt.with_for_update()
-        user = await db.scalar(u_stmt)
-        if user is not None:
-            u_prefs = dict(user.preferences or {})
-            next_mems, removed = remove_memory_id_from_list(u_prefs.get("memories"), clean_rep)
+            c_stmt = c_stmt.with_for_update()
+            acquired_pg_lock = True
+        fresh_canvas = await db.scalar(c_stmt)
+        if fresh_canvas is not None:
+            eff_folder_id = fresh_canvas.folder_id
+            c_settings = dict(fresh_canvas.settings or {})
+            next_mems, removed = remove_memory_id_from_list(c_settings.get("memories"), clean_rep)
             if removed:
-                u_prefs["memories"] = next_mems
-                user.preferences = u_prefs
-                flag_modified(user, "preferences")
-                cleaned_scopes.append("user")
+                c_settings["memories"] = next_mems
+                fresh_canvas.settings = c_settings
+                flag_modified(fresh_canvas, "settings")
+                cleaned_scopes.append("canvas")
 
-    if exclude_scope != "project" and canvas is not None and canvas.folder_id:
+    if exclude_scope != "project" and canvas is not None and eff_folder_id:
         f_stmt = (
             select(CanvasFolder)
-            .where(CanvasFolder.id == canvas.folder_id)
+            .where(CanvasFolder.id == eff_folder_id)
             .execution_options(populate_existing=True)
         )
         if is_pg:
             f_stmt = f_stmt.with_for_update()
+            acquired_pg_lock = True
         folder = await db.scalar(f_stmt)
         if folder is not None and await _can_edit_folder_memories(db, folder, requester_user_id):
             f_settings = dict(folder.settings or {})
@@ -236,25 +242,26 @@ async def remove_memory_id_across_scopes(
                 flag_modified(folder, "settings")
                 cleaned_scopes.append("project")
 
-    if exclude_scope != "canvas" and canvas is not None:
-        c_stmt = (
-            select(Canvas)
-            .where(Canvas.id == canvas.id)
+    if exclude_scope != "user" and requester_user_id:
+        u_stmt = (
+            select(User)
+            .where(User.id == requester_user_id)
             .execution_options(populate_existing=True)
         )
         if is_pg:
-            c_stmt = c_stmt.with_for_update()
-        fresh_canvas = await db.scalar(c_stmt)
-        if fresh_canvas is not None:
-            c_settings = dict(fresh_canvas.settings or {})
-            next_mems, removed = remove_memory_id_from_list(c_settings.get("memories"), clean_rep)
+            u_stmt = u_stmt.with_for_update()
+            acquired_pg_lock = True
+        user = await db.scalar(u_stmt)
+        if user is not None:
+            u_prefs = dict(user.preferences or {})
+            next_mems, removed = remove_memory_id_from_list(u_prefs.get("memories"), clean_rep)
             if removed:
-                c_settings["memories"] = next_mems
-                fresh_canvas.settings = c_settings
-                flag_modified(fresh_canvas, "settings")
-                cleaned_scopes.append("canvas")
+                u_prefs["memories"] = next_mems
+                user.preferences = u_prefs
+                flag_modified(user, "preferences")
+                cleaned_scopes.append("user")
 
-    if cleaned_scopes:
+    if cleaned_scopes or acquired_pg_lock:
         await db.commit()
     return cleaned_scopes
 
@@ -381,6 +388,8 @@ async def persist_scoped_memory(
             }
         return None
 
+    locked_canvas: Canvas | None = None
+
     if req_scope == "user":
         if not requester_user_id:
             raise ValueError("requester_user_id is required when scope='user'")
@@ -414,8 +423,13 @@ async def persist_scoped_memory(
                 user.preferences = u_prefs
                 flag_modified(user, "preferences")
                 await db.commit()
+            elif is_pg:
+                # Release `User` row lock before cross-scope cleanup acquires `Canvas -> CanvasFolder`.
+                await db.commit()
             return await _finalize_duplicate_replace()
         if mut_status == "paused_duplicate":
+            if is_pg:
+                await db.commit()
             return {"paused_duplicate": True, "scope": effective_scope, "effective_scope": effective_scope}
 
         u_prefs["memories"] = memories
@@ -426,7 +440,18 @@ async def persist_scoped_memory(
     elif req_scope == "project":
         if canvas is None:
             return None
-        if not canvas.folder_id:
+        # Lock `Canvas` BEFORE `CanvasFolder` so fallback to `canvas` scope never violates
+        # canonical PostgreSQL lock order (`Canvas -> CanvasFolder -> User`).
+        c_pre_stmt = (
+            select(Canvas)
+            .where(Canvas.id == canvas.id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            c_pre_stmt = c_pre_stmt.with_for_update()
+        locked_canvas = (await db.scalar(c_pre_stmt)) or canvas
+        folder_id_val = locked_canvas.folder_id
+        if not locked_canvas.folder_id:
             effective_scope = "canvas"
             fallback_note = True
             fallback_reason = "no_folder"
@@ -434,7 +459,7 @@ async def persist_scoped_memory(
         else:
             f_stmt = (
                 select(CanvasFolder)
-                .where(CanvasFolder.id == canvas.folder_id)
+                .where(CanvasFolder.id == locked_canvas.folder_id)
                 .execution_options(populate_existing=True)
             )
             if is_pg:
@@ -472,8 +497,12 @@ async def persist_scoped_memory(
                         folder.settings = f_settings
                         flag_modified(folder, "settings")
                         await db.commit()
+                    elif is_pg:
+                        await db.commit()
                     return await _finalize_duplicate_replace()
                 if mut_status == "paused_duplicate":
+                    if is_pg:
+                        await db.commit()
                     return {
                         "paused_duplicate": True,
                         "scope": effective_scope,
@@ -488,14 +517,17 @@ async def persist_scoped_memory(
     if effective_scope == "canvas" and saved_item is None:
         if canvas is None:
             return None
-        c_stmt = (
-            select(Canvas)
-            .where(Canvas.id == canvas.id)
-            .execution_options(populate_existing=True)
-        )
-        if is_pg:
-            c_stmt = c_stmt.with_for_update()
-        fresh_canvas = (await db.scalar(c_stmt)) or canvas
+        if locked_canvas is not None:
+            fresh_canvas = locked_canvas
+        else:
+            c_stmt = (
+                select(Canvas)
+                .where(Canvas.id == canvas.id)
+                .execution_options(populate_existing=True)
+            )
+            if is_pg:
+                c_stmt = c_stmt.with_for_update()
+            fresh_canvas = (await db.scalar(c_stmt)) or canvas
         folder_id_val = fresh_canvas.folder_id
         c_settings = dict(fresh_canvas.settings or {})
         raw_c_mems = list(c_settings.get("memories") or [])
@@ -516,8 +548,12 @@ async def persist_scoped_memory(
                 fresh_canvas.settings = c_settings
                 flag_modified(fresh_canvas, "settings")
                 await db.commit()
+            elif is_pg:
+                await db.commit()
             return await _finalize_duplicate_replace()
         if mut_status == "paused_duplicate":
+            if is_pg:
+                await db.commit()
             return {"paused_duplicate": True, "scope": effective_scope, "effective_scope": effective_scope}
 
         c_settings["memories"] = memories

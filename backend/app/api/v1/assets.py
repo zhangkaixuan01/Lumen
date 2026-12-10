@@ -11,7 +11,7 @@ from urllib.parse import urljoin
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
-from sqlalchemy import String, cast, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -23,11 +23,14 @@ from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.models.user import User
 from app.services.library_ops import (
+    _is_postgres,
+    build_asset_meta_sql_filters,
     delete_user_asset_folder,
     ensure_user_asset_folder,
     get_user_team_ids,
     is_asset_owner,
     is_team_asset_visible,
+    json_text_field,
     list_user_asset_folder_names,
     resolve_asset_team_id,
     resolve_team_id_for_asset_write,
@@ -116,6 +119,7 @@ def _serialize_asset(a: Asset, *, can_delete: bool = True) -> dict[str, Any]:
         "text": meta.get("text") or "",
         "folder": meta.get("folder") or None,
         "space_type": meta.get("space_type") or "personal",
+        "team_id": meta.get("team_id") or None,
         "saved": bool(meta.get("saved", False)),
         "can_delete": can_delete,
         "created_at": a.created_at.isoformat(),
@@ -171,16 +175,19 @@ async def list_user_assets(
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     """List reusable assets or generation history."""
+    clean_team_id = (team_id or "").strip() or None
+    is_pg = _is_postgres(db)
+
     if canvas_id:
         target_cvs = await db.get(Canvas, canvas_id)
         if not await has_canvas_access(db, target_cvs, current_user.id):
             return []
 
     accessible_tids = await get_user_team_ids(db, current_user.id)
-    if team_id:
-        if team_id not in accessible_tids:
+    if clean_team_id:
+        if clean_team_id not in accessible_tids:
             return []
-        effective_tids = {team_id}
+        effective_tids = {clean_team_id}
     else:
         effective_tids = accessible_tids
 
@@ -217,40 +224,60 @@ async def list_user_assets(
     if canvas_id:
         stmt = stmt.where(Asset.canvas_id == canvas_id)
 
+    meta_clauses = build_asset_meta_sql_filters(
+        is_pg=is_pg,
+        saved_only=True if saved_only else None,
+        exclude_deleted_library=saved_only,
+        exclude_deleted_history=not saved_only,
+        space_type=space_type if space_type in ("personal", "team") else None,
+        folder=folder,
+    )
+    if meta_clauses:
+        stmt = stmt.where(*meta_clauses)
+
+    meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
+    meta_tid_expr = json_text_field(Asset.meta, "team_id", is_pg=is_pg)
+    uid_empty = or_(meta_uid_expr.is_(None), meta_uid_expr == "")
+    tid_empty = or_(meta_tid_expr.is_(None), meta_tid_expr == "")
+
     if space_type == "team":
         if not effective_tids:
             return []
-        team_meta_clauses = [cast(Asset.meta, String).contains('"team"')]
-        scope_tokens = list(effective_tids)
-        if not team_id:
-            scope_tokens.append(current_user.id)
-        if scope_tokens and len(scope_tokens) <= 40:
-            team_meta_clauses.append(
-                or_(*[cast(Asset.meta, String).contains(tok) for tok in scope_tokens])
-            )
-        if team_canvas_ids:
-            stmt = stmt.where(
-                or_(
-                    Asset.canvas_id.in_(team_canvas_ids),
-                    team_meta_clauses[0] & team_meta_clauses[1]
-                    if len(team_meta_clauses) == 2
-                    else team_meta_clauses[0],
+        if clean_team_id:
+            team_scope_clauses: list[Any] = [meta_tid_expr == clean_team_id]
+            if team_canvas_ids:
+                team_scope_clauses.append(
+                    and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
                 )
-            )
-        elif len(team_meta_clauses) == 2:
-            stmt = stmt.where(team_meta_clauses[0], team_meta_clauses[1])
+            stmt = stmt.where(or_(*team_scope_clauses))
         else:
-            stmt = stmt.where(team_meta_clauses[0])
+            legacy_own_clause: Any = (
+                or_(
+                    meta_uid_expr == current_user.id,
+                    and_(uid_empty, Asset.canvas_id.in_(owned_canvas_ids)),
+                )
+                if owned_canvas_ids
+                else (meta_uid_expr == current_user.id)
+            )
+            team_scope_clauses = [
+                meta_tid_expr.in_(list(effective_tids)),
+                and_(tid_empty, legacy_own_clause),
+            ]
+            if team_canvas_ids:
+                team_scope_clauses.append(
+                    and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
+                )
+            stmt = stmt.where(or_(*team_scope_clauses))
     else:
         if owned_canvas_ids:
             stmt = stmt.where(
                 or_(
-                    Asset.canvas_id.in_(owned_canvas_ids),
-                    cast(Asset.meta, String).contains(current_user.id),
+                    meta_uid_expr == current_user.id,
+                    and_(uid_empty, Asset.canvas_id.in_(owned_canvas_ids)),
                 )
             )
         else:
-            stmt = stmt.where(cast(Asset.meta, String).contains(current_user.id))
+            stmt = stmt.where(meta_uid_expr == current_user.id)
 
     stmt = stmt.order_by(Asset.created_at.desc()).limit(limit * 4)
 
@@ -275,8 +302,8 @@ async def list_user_assets(
             resolved_ast_tid = await resolve_asset_team_id(
                 db, a, meta, canvas_cache=canvas_cache
             )
-            if team_id:
-                if resolved_ast_tid != team_id:
+            if clean_team_id:
+                if resolved_ast_tid != clean_team_id:
                     continue
             else:
                 if resolved_ast_tid is None:
@@ -354,6 +381,7 @@ async def create_asset_folder(
 async def delete_asset_folder(
     name: str = Query(..., min_length=1, max_length=80),
     space_type: str = Query(default="personal"),
+    team_id: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[str]:
@@ -363,6 +391,7 @@ async def delete_asset_folder(
             current_user.id,
             name,
             space_type=space_type,
+            team_id=team_id,
             commit=True,
         )
     except PermissionError as exc:
@@ -373,6 +402,7 @@ async def delete_asset_folder(
         db,
         current_user.id,
         space_type=space_type,
+        team_id=team_id,
     )
 
 
@@ -419,11 +449,12 @@ async def upload_asset_file(
     )
     stored = await storage.put_bytes(raw, object_key=object_key, content_type=content_type)
 
+    clean_folder = (folder or "").strip() or None
     meta_dict: dict[str, Any] = {
         "user_id": current_user.id,
         "title": file.filename or "上传素材",
         "space_type": eff_space,
-        "folder": folder or None,
+        "folder": clean_folder,
         "saved": True,
     }
     if eff_team_id:
@@ -565,7 +596,7 @@ async def save_node_to_assets(
             safe_thumb = url
 
     space = payload.space_type if payload and payload.space_type in ("personal", "team") else "personal"
-    folder = payload.folder if payload else None
+    folder = (payload.folder or "").strip() or None if payload else None
     eff_team_id: str | None = None
     node_cvs = await db.get(Canvas, node.canvas_id)
     if space == "team":
@@ -873,6 +904,8 @@ async def update_asset_meta(
         ):
             raise HTTPException(status_code=403, detail="无权修改或删除他人创建的素材")
         raise HTTPException(status_code=404, detail="素材不存在")
+    if meta.get("deleted_from_library"):
+        raise HTTPException(status_code=404, detail="素材已从素材库中删除")
 
     if payload.title is not None:
         meta["title"] = payload.title.strip() or meta.get("title", "素材")
@@ -885,7 +918,10 @@ async def update_asset_meta(
             meta.pop("team_id", None)
     eff_space = str(meta.get("space_type") or "personal")
     if eff_space == "team":
-        req_or_existing_tid = payload.team_id or (str(meta.get("team_id") or "").strip() or None)
+        req_or_existing_tid = (
+            (payload.team_id or "").strip()
+            or (str(meta.get("team_id") or "").strip() or None)
+        )
         eff_tid = await resolve_team_id_for_asset_write(
             db,
             current_user.id,
@@ -938,14 +974,33 @@ async def duplicate_asset(
     }
     copy_meta.pop("deleted_from_library", None)
     copy_meta.pop("deleted_from_history", None)
-    if copy_meta.get("space_type") == "team" and not copy_meta.get("team_id"):
-        src_cvs = await db.get(Canvas, src.canvas_id) if src.canvas_id else None
-        copy_meta["team_id"] = await resolve_team_id_for_asset_write(
-            db, current_user.id, None, fallback_canvas=src_cvs, raise_http=True
+    src_cvs = await db.get(Canvas, src.canvas_id) if src.canvas_id else None
+    if copy_meta.get("space_type") == "team":
+        resolved_src_tid = await resolve_asset_team_id(
+            db,
+            src,
+            src_meta,
+            canvas_cache={src.canvas_id: src_cvs} if src.canvas_id else None,
         )
+        if resolved_src_tid:
+            copy_meta["team_id"] = resolved_src_tid
+        elif not copy_meta.get("team_id"):
+            copy_meta["team_id"] = await resolve_team_id_for_asset_write(
+                db, current_user.id, None, fallback_canvas=src_cvs, raise_http=True
+            )
+
+    if not is_owner:
+        copy_canvas_id: str | None = None
+    elif src_cvs is not None and (
+        (src_cvs.space_type == "personal" and src_cvs.user_id != current_user.id)
+        or not await has_canvas_access(db, src_cvs, current_user.id)
+    ):
+        copy_canvas_id = None
+    else:
+        copy_canvas_id = src.canvas_id
 
     copy_row = Asset(
-        canvas_id=src.canvas_id,
+        canvas_id=copy_canvas_id,
         media_type=src.media_type,
         storage_provider=src.storage_provider,
         object_key=src.object_key,

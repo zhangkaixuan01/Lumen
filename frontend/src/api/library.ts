@@ -7,6 +7,7 @@ export async function fetchAssetsApi(
     | {
         mediaType?: string;
         spaceType?: SpaceType;
+        teamId?: string | null;
         folder?: string | null;
         canvasId?: string | null;
         savedOnly?: boolean;
@@ -19,6 +20,7 @@ export async function fetchAssetsApi(
   } else if (opts) {
     if (opts.mediaType) qs.set('media_type', opts.mediaType);
     if (opts.spaceType) qs.set('space_type', opts.spaceType);
+    if (opts.teamId) qs.set('team_id', opts.teamId);
     if (opts.folder) qs.set('folder', opts.folder);
     if (opts.canvasId) qs.set('canvas_id', opts.canvasId);
     if (opts.savedOnly) qs.set('saved_only', 'true');
@@ -32,8 +34,13 @@ export async function fetchAssetsApi(
   return res.json();
 }
 
-export async function fetchAssetFoldersApi(spaceType: SpaceType = 'personal'): Promise<string[]> {
-  const res = await fetch(`${API_BASE}/assets/folders?space_type=${spaceType}`, {
+export async function fetchAssetFoldersApi(
+  spaceType: SpaceType = 'personal',
+  teamId?: string | null,
+): Promise<string[]> {
+  const qs = new URLSearchParams({ space_type: spaceType });
+  if (teamId) qs.set('team_id', teamId);
+  const res = await fetch(`${API_BASE}/assets/folders?${qs.toString()}`, {
     headers: authHeaders(),
   });
   if (!res.ok) return [];
@@ -56,8 +63,10 @@ export async function createAssetFolderApi(
 export async function deleteAssetFolderApi(
   name: string,
   spaceType: SpaceType = 'personal',
+  teamId?: string | null,
 ): Promise<string[]> {
   const qs = new URLSearchParams({ name, space_type: spaceType });
+  if (teamId) qs.set('team_id', teamId);
   const res = await fetch(`${API_BASE}/assets/folders?${qs.toString()}`, {
     method: 'DELETE',
     headers: authHeaders(),
@@ -68,7 +77,7 @@ export async function deleteAssetFolderApi(
 
 export async function uploadAssetFile(
   file: File,
-  opts?: { spaceType?: SpaceType; folder?: string | null },
+  opts?: { spaceType?: SpaceType; folder?: string | null; teamId?: string | null },
 ): Promise<{
   id: string;
   media_type?: string;
@@ -80,6 +89,7 @@ export async function uploadAssetFile(
   form.append('file', file);
   if (opts?.spaceType) form.append('space_type', opts.spaceType);
   if (opts?.folder) form.append('folder', opts.folder);
+  if (opts?.teamId) form.append('team_id', opts.teamId);
   const res = await fetch(`${API_BASE}/assets/upload`, {
     method: 'POST',
     headers: authHeaders(),
@@ -93,7 +103,7 @@ export const uploadAssetApi = uploadAssetFile;
 
 export async function saveNodeToAssetsApi(
   nodeId: string,
-  opts?: { spaceType?: SpaceType; folder?: string | null },
+  opts?: { spaceType?: SpaceType; folder?: string | null; teamId?: string | null },
 ): Promise<AssetItem> {
   const res = await fetch(`${API_BASE}/assets/from-node/${nodeId}`, {
     method: 'POST',
@@ -101,6 +111,7 @@ export async function saveNodeToAssetsApi(
     body: JSON.stringify({
       space_type: opts?.spaceType ?? 'personal',
       folder: opts?.folder ?? null,
+      ...(opts?.teamId ? { team_id: opts.teamId } : {}),
     }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '保存到素材库失败'));
@@ -109,12 +120,24 @@ export async function saveNodeToAssetsApi(
 
 export async function updateAssetApi(
   assetId: string,
-  patch: { title?: string; folder?: string | null; space_type?: SpaceType },
+  patch: {
+    title?: string;
+    folder?: string | null;
+    space_type?: SpaceType;
+    teamId?: string | null;
+    team_id?: string | null;
+  },
 ): Promise<AssetItem> {
+  const { teamId, team_id, ...rest } = patch;
+  const resolvedTeamId = teamId !== undefined ? teamId : team_id;
+  const body: Record<string, unknown> = {
+    ...rest,
+    ...(resolvedTeamId !== undefined ? { team_id: resolvedTeamId } : {}),
+  };
   const res = await fetch(`${API_BASE}/assets/${assetId}`, {
     method: 'PATCH',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(patch),
+    body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '更新素材失败'));
   return res.json();
@@ -202,6 +225,7 @@ export async function fetchTemplatesApi(
 export async function createTemplateApi(payload: {
   name: string;
   description?: string;
+  tags?: string[];
   space_type?: SpaceType;
   team_id?: string | null;
   cover_url?: string | null;
@@ -218,7 +242,7 @@ export async function createTemplateApi(payload: {
 
 export async function updateTemplateApi(
   templateId: string,
-  payload: { name?: string; description?: string },
+  payload: { name?: string; description?: string; tags?: string[] },
 ): Promise<WorkflowTemplateItem> {
   const res = await fetch(`${API_BASE}/library/templates/${encodeURIComponent(templateId)}`, {
     method: 'PATCH',

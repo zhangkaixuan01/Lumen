@@ -316,45 +316,56 @@ def _merge_changesets(
         tid = str(entry.get("task_id") or "").strip()
         return bool(tid and tid in removed_tids)
 
-    def _fallback_base(entry: dict[str, Any]) -> tuple[str, str, str, str]:
+    def _fallback_base(
+        entry: dict[str, Any],
+    ) -> tuple[str, str, str, str, str, str, str, str, str]:
         return (
             str(entry.get("kind") or ""),
             str(entry.get("task_id") or ""),
             str(entry.get("node_id") or ""),
             str(entry.get("edge_id") or ""),
+            str(entry.get("asset_id") or ""),
+            str(entry.get("template_id") or ""),
+            str(entry.get("card_id") or ""),
+            str(entry.get("folder_name") or ""),
+            str(entry.get("comment_id") or ""),
         )
 
     db_filtered: list[dict[str, Any]] = [
         dict(e) for e in db_cs if isinstance(e, dict) and not _is_removed(e)
     ]
     db_by_eid: dict[str, int] = {}
-    db_by_fb: dict[tuple[tuple[str, str, str, str], int], int] = {}
-    db_fb_counts: dict[tuple[str, str, str, str], int] = {}
+    db_by_fb: dict[tuple[tuple[str, str, str, str, str, str, str, str, str], int], int] = {}
+    db_fb_counts: dict[tuple[str, str, str, str, str, str, str, str, str], int] = {}
     for idx, d_e in enumerate(db_filtered):
-        eid = str(d_e.get("entry_id") or "").strip()
-        if eid and eid not in db_by_eid:
-            db_by_eid[eid] = idx
-        base = _fallback_base(d_e)
-        occ = db_fb_counts.get(base, 0)
-        db_fb_counts[base] = occ + 1
-        db_by_fb[(base, occ)] = idx
+        d_eid = str(d_e.get("entry_id") or "").strip()
+        if d_eid:
+            if d_eid not in db_by_eid:
+                db_by_eid[d_eid] = idx
+        else:
+            base = _fallback_base(d_e)
+            occ = db_fb_counts.get(base, 0)
+            db_fb_counts[base] = occ + 1
+            db_by_fb[(base, occ)] = idx
 
     matched_db_indices: set[int] = set()
-    mem_fb_counts: dict[tuple[str, str, str, str], int] = {}
+    mem_fb_counts: dict[tuple[str, str, str, str, str, str, str, str, str], int] = {}
     merged: list[dict[str, Any]] = []
 
     for m_e in mem_cs:
         if not isinstance(m_e, dict) or _is_removed(m_e):
             continue
         eid = str(m_e.get("entry_id") or "").strip()
-        base = _fallback_base(m_e)
-        occ = mem_fb_counts.get(base, 0)
-        mem_fb_counts[base] = occ + 1
 
         match_idx: int | None = None
-        if eid and eid in db_by_eid and db_by_eid[eid] not in matched_db_indices:
-            match_idx = db_by_eid[eid]
+        if eid:
+            cand_eid = db_by_eid.get(eid)
+            if cand_eid is not None and cand_eid not in matched_db_indices:
+                match_idx = cand_eid
         else:
+            base = _fallback_base(m_e)
+            occ = mem_fb_counts.get(base, 0)
+            mem_fb_counts[base] = occ + 1
             cand = db_by_fb.get((base, occ))
             if cand is not None and cand not in matched_db_indices:
                 match_idx = cand

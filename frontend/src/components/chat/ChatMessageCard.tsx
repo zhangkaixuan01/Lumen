@@ -599,7 +599,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   title={
                     isRunBusy || Boolean(m.runId && activeRunId === m.runId)
                       ? '运行中无法撤销，请先停止'
-                      : '撤销本次任务对画布的所有更改'
+                      : '撤销本次任务的所有更改（含画布、素材库、角色卡与模板）'
                   }
                   className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                 >

@@ -147,35 +147,35 @@ async def _hydrate_character_cards_live_urls(
 
 
 async def canvas_ops(ctx: RunContext[AgentDeps], ops: list[dict[str, Any]]) -> str:
-    """批量执行画布操作（最多 100 项，每项含 op 字段）。支持：
-- create_node: {op:"create_node", ref?, node_type:"text"|"image"|"video"|"audio", \
+    """批量执行画布操作（≤100项，每项含op）。支持：
+- create_node: {ref?, node_type:"text"|"image"|"video"|"audio", \
 title, text?, prompt?, model?, params?, placement?:"right_of"|"left_of"|"below"|"above"|\
 "in_group"|"near_selection"|"at_anchor"|"in_view", anchor?, attachment_index?, asset_id?, \
 card_color?, pin_color?}
-- update_node / duplicate_node / move_nodes: {target, title?, text?, prompt?, model?, params?, card_color?} / \
-{target, ref?, title?, placement?} / {targets:[], placement?, anchor?, dx?, dy?}
+- update_node/duplicate_node/move_nodes: {target, title?, text?, prompt?, model?, params?, card_color?}/\
+{target, ref?, title?, placement?}/{targets:[], placement?, anchor?, dx?, dy?}
 - delete_nodes: {targets:[], delete_members?:false}（空节点直删，有内容弹确认卡）
-- connect / disconnect: {source, target, slot?}
-- group / ungroup / update_group: {ref?, title, color?, members:[]} / {target} / \
+- connect/disconnect: {source, target, slot?}
+- group/ungroup/update_group: {ref?, title, color?, members:[]}/{target}/\
 {target, title?, color?, add_members?:[], remove_members?:[]}
 - auto_layout: {mode:"flow"|"grid"|"row"|"storyboard"|"ab_compare"|"moodboard"|"scenes", targets?:[], group?}
-- set_active_version / split_version: {target, version, ref?, title?}
-- lock / pin: {targets:[], locked?:bool} / {target, color|colors}
-- add_comment / reply_comment / resolve_comment: {text, target?} / {comment_id, text, resolve?} / {comment_id}
-- 素材库: save_to_assets({target?|attachment_index?, title?, folder?, space_type?}) | \
-update_asset({asset_id, title?, folder?, space_type?}) | delete_assets({asset_ids:[], scope?})（弹确认卡） | \
+- set_active_version/split_version: {target, version, ref?, title?}
+- lock/pin: {targets:[], locked?:bool}/{target, color|colors}
+- add_comment/reply_comment/resolve_comment: {text, target?}/{comment_id, text, resolve?}/{comment_id}
+- 素材库: save_to_assets({target?|attachment_index?, title?, folder?, space_type?})|\
+update_asset({asset_id, title?, folder?, space_type?})|delete_assets({asset_ids:[], scope?:"library"|"history"})（弹确认卡）|\
 manage_asset_folder({action:"create"|"delete", name, space_type?})
-- 模板库: save_template({name, targets?:[], group?, overwrite_template_id?}) | \
-apply_template({template_id?, query?}) | update_template({template_id, name?, description?}) | \
+- 模板库: save_template({name, description?, tags?:[], targets?:[], group?, space_type?, overwrite_template_id?})|\
+apply_template({template_id?, query?})|update_template({template_id, name?, description?, tags?:[]})|\
 delete_templates({template_ids:[]})（弹确认卡）
 - 角色卡/圣经: upsert_character_card({card_id?, name?, aliases?:[], scope?:"canvas"|"project", \
 role_tag?, description?, negative_prompt?, voice_id?, ark_asset_id?, source_nodes?:[], \
-attachment_index?, asset_id?, add_*/remove_*, copy_from_card_id?}) | \
-delete_character_card({card_id?, name?, cards?:[], scope?})（弹确认卡） | upsert_production_bible({...})
+attachment_index?, asset_id?, add_source_nodes?, remove_source_nodes?, copy_from_card_id?})|\
+delete_character_card({card_id?, name?, cards?:[], scope?})（弹确认卡）|upsert_production_bible({...})
 - export_rough_cut: {ref?, video_targets?:[], group?, audio_target?, bgm_target?, subtitle_target?, \
 clip_audio_mode?, ratio?:"auto", transition?, resolution?, title?}
-- 精修工坊: video_breakdown | video_clip | extract_video_frame | extend_video(mode?, direction?) | \
-audio_clip | image_process | image_studio_prompt | rename_canvas（详细参数调 load_skill）"""
+- 精修工坊: video_breakdown|video_clip|extract_video_frame|extend_video(mode?, direction?)|\
+audio_clip|image_process|image_studio_prompt|rename_canvas（详参load_skill）"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     deps.canvas_ops_in_flight += 1
@@ -183,8 +183,9 @@ audio_clip | image_process | image_studio_prompt | rename_canvas（详细参数�
     try:
         async with deps.op_lock:
             breaker = _check_loop_breaker(deps, "canvas_ops", ops)
-            if breaker:
+            if deps.loop_breaker_triggered and breaker:
                 return breaker
+            breaker_suffix = f"\n\n{breaker}" if breaker else ""
             res = await execute_canvas_ops_batch(
                 deps=deps,
                 ops=ops,
@@ -204,7 +205,7 @@ audio_clip | image_process | image_studio_prompt | rename_canvas（详细参数�
                     str(res.get("results_text") or "").strip()
                     or f"画布操作失败：{res.get('error', '未知错误')}"
                 )
-                return err_body + steer
+                return err_body + steer + breaker_suffix
             step_status = "warning" if int(res.get("failed_count") or 0) > 0 else "done"
             await emit_step(
                 deps,
@@ -216,7 +217,7 @@ audio_clip | image_process | image_studio_prompt | rename_canvas（详细参数�
                 tool_call_id=tc_id,
             )
             steer = await _drain_steers_suffix(deps)
-            return str(res.get("results_text") or "") + steer
+            return str(res.get("results_text") or "") + steer + breaker_suffix
     finally:
         deps.canvas_ops_in_flight = max(0, deps.canvas_ops_in_flight - 1)
         if deps.canvas_ops_in_flight == 0:

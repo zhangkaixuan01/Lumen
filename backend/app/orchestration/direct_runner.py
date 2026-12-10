@@ -183,6 +183,22 @@ def _enforce_inline_payload_budget(
         budget.consume_data_uri(u)
 
 
+def _extract_card_clean_aliases(card: dict[str, Any]) -> list[str]:
+    """Extract normalized non-empty unique aliases from a character card (excluding primary name)."""
+    cname_low = str(card.get("name") or "").strip().lstrip("@").strip().lower()
+    out: list[str] = []
+    seen_low: set[str] = {cname_low} if cname_low else set()
+    raw_aliases = card.get("aliases")
+    if isinstance(raw_aliases, (list, tuple)):
+        for ra in raw_aliases:
+            ca = re.sub(r"\s+", " ", str(ra or "").strip()).lstrip("@").strip()
+            ca = _RAW_ARK_ASSET_LEAK_RE.sub("", ca).strip()
+            if ca and ca.lower() not in seen_low:
+                seen_low.add(ca.lower())
+                out.append(ca)
+    return out
+
+
 def _dedup_labeled_urls(
     entries: Sequence[tuple[str, str | None, str | None]],
 ) -> list[tuple[str, list[str], list[str]]]:
@@ -2140,14 +2156,24 @@ async def execute_node_directly(
         character_ref_images: list[str] = []
         character_ref_entries_standard: list[tuple[str, str | None, str | None]] = []
         character_ref_entries_seedance: list[tuple[str, str | None, str | None]] = []
+        char_aliases_by_name_low: dict[str, list[str]] = {}
 
         raw_mode_pre = str(
             params.get("omni_reference_task_type") or params.get("video_mode") or ""
         ).strip().lower()
         if matched_cards and node.node_type in ("image", "video") and not draft_task_id_param:
             anchor_lines_img: list[str] = []
+            prompt_low_for_anchor = (prompt or "").lower()
             for mc in matched_cards:
-                cname = str(mc.get("name") or "").strip()
+                cname = str(mc.get("name") or "").strip().lstrip("@").strip()
+                c_aliases = _extract_card_clean_aliases(mc)
+                if cname and c_aliases:
+                    bucket_als = char_aliases_by_name_low.setdefault(cname.lower(), [])
+                    seen_b_low = {a.lower() for a in bucket_als}
+                    for al in c_aliases:
+                        if al.lower() not in seen_b_low:
+                            seen_b_low.add(al.lower())
+                            bucket_als.append(al)
                 cdesc = str(mc.get("description") or "").strip()
                 cneg = str(mc.get("negative_prompt") or "").strip()
                 if cdesc:
@@ -2155,7 +2181,16 @@ async def execute_node_directly(
                 if cneg:
                     cneg = _RAW_ARK_ASSET_LEAK_RE.sub("", cneg).strip()
                 if node.node_type == "image" and cname and (cdesc or cneg):
-                    inner = f"角色设定锚点 · {cname}：{cdesc}" if cdesc else f"角色设定锚点 · {cname}"
+                    if c_aliases:
+                        ordered_als = sorted(
+                            c_aliases,
+                            key=lambda a: (0 if a.lower() in prompt_low_for_anchor else 1),
+                        )
+                        alias_tag = f"（别名：{'/'.join(ordered_als[:6])}）"
+                    else:
+                        alias_tag = ""
+                    head_img = f"角色设定锚点 · {cname}{alias_tag}"
+                    inner = f"{head_img}：{cdesc}" if cdesc else head_img
                     if cneg:
                         inner = f"{inner}；禁止项：{cneg}"
                     anchor_lines_img.append(f"[{inner}]")
@@ -3249,27 +3284,54 @@ async def execute_node_directly(
                         limit_bytes=MAX_TOTAL_INLINE_BYTES_SEEDANCE,
                     )
 
-                    # Deterministic non-corrupting in-place `@<title>` / `@<character>` substitution (Seedance ONLY).
+                    # Deterministic non-corrupting in-place `@<title>` / `@<character>` / `@<alias>` substitution (Seedance ONLY).
                     char_first_img_idx: dict[str, int] = {}
                     vid_token_map: dict[str, str] = {}
+                    seen_vid_keys_low: set[str] = set()
                     for idx_i, (_u, ntitles, cnames) in enumerate(final_img_entries, start=1):
                         for nt in ntitles:
-                            vid_token_map.setdefault(nt, f"@图片{idx_i}")
+                            nt_low = nt.lower()
+                            if nt_low not in seen_vid_keys_low:
+                                seen_vid_keys_low.add(nt_low)
+                                vid_token_map[nt] = f"@图片{idx_i}"
                         for cn in cnames:
-                            char_first_img_idx.setdefault(cn.lower(), idx_i)
-                            vid_token_map.setdefault(cn, f"@图片{idx_i}")
+                            cn_low = cn.lower()
+                            char_first_img_idx.setdefault(cn_low, idx_i)
+                            if cn_low not in seen_vid_keys_low:
+                                seen_vid_keys_low.add(cn_low)
+                                vid_token_map[cn] = f"@图片{idx_i}"
                     skip_vid_token_sub = is_seedance_2_0 and raw_mode in ("edit", "extend")
                     if not skip_vid_token_sub:
                         for idx_v, (_u, ntitles, _cnames) in enumerate(final_vid_entries, start=1):
                             for nt in ntitles:
-                                vid_token_map.setdefault(nt, f"@视频{idx_v}")
+                                nt_low = nt.lower()
+                                if nt_low not in seen_vid_keys_low:
+                                    seen_vid_keys_low.add(nt_low)
+                                    vid_token_map[nt] = f"@视频{idx_v}"
                     for idx_a, (_u, ntitles, _cnames) in enumerate(final_aud_entries, start=1):
                         for nt in ntitles:
-                            vid_token_map.setdefault(nt, f"@音频{idx_a}")
+                            nt_low = nt.lower()
+                            if nt_low not in seen_vid_keys_low:
+                                seen_vid_keys_low.add(nt_low)
+                                vid_token_map[nt] = f"@音频{idx_a}"
+                    # Register bound card aliases after primary names & node titles so primary names win
+                    for idx_i, (_u, _ntitles, cnames) in enumerate(final_img_entries, start=1):
+                        for cn in cnames:
+                            for al in char_aliases_by_name_low.get(cn.lower(), ()):
+                                al_low = al.lower()
+                                if al_low not in seen_vid_keys_low:
+                                    seen_vid_keys_low.add(al_low)
+                                    vid_token_map[al] = f"@图片{idx_i}"
 
                     preserve_vid_tokens = [
                         *slotted_ctx.upstream_node_titles,
                         *(str(c.get("name") or "").strip() for c in all_cards if isinstance(c, dict)),
+                        *(
+                            al
+                            for c in all_cards
+                            if isinstance(c, dict)
+                            for al in _extract_card_clean_aliases(c)
+                        ),
                     ]
                     if is_seedance_provider and not use_frame_roles and vid_token_map:
                         vid_prompt_body = _substitute_at_tokens_in_place(
@@ -3658,6 +3720,7 @@ async def execute_node_directly(
                 )
                 voice_id_val: str | None = explicit_voice_id
                 voice_id_char_labels: list[str] = []
+                audio_char_aliases_by_name_low: dict[str, list[str]] = {}
                 audio_ref_entries = list(base_audio_ref_entries)
 
                 if (
@@ -3671,7 +3734,17 @@ async def execute_node_directly(
                         if not cand_v:
                             continue
                         mapped_v = VOICE_PRESET_MAP.get(cand_v, cand_v)
-                        cname = str(mc.get("name") or "").strip()
+                        cname = str(mc.get("name") or "").strip().lstrip("@").strip()
+                        c_aliases = _extract_card_clean_aliases(mc)
+                        if cname and c_aliases:
+                            bucket_aud = audio_char_aliases_by_name_low.setdefault(
+                                cname.lower(), []
+                            )
+                            seen_ab_low = {a.lower() for a in bucket_aud}
+                            for al in c_aliases:
+                                if al.lower() not in seen_ab_low:
+                                    seen_ab_low.add(al.lower())
+                                    bucket_aud.append(al)
                         char_voices.append((cname, mapped_v))
 
                     if char_voices:
@@ -3757,11 +3830,26 @@ async def execute_node_directly(
                                 mirrored_slots.append((v_uri_mirror, [], list(voice_id_char_labels)))
                     mirrored_slots = mirrored_slots[:6]
                     audio_token_map: dict[str, str] = {}
+                    seen_aud_keys_low: set[str] = set()
                     for idx_a, (_u, ntitles, cnames) in enumerate(mirrored_slots, start=1):
                         for nt in ntitles:
-                            audio_token_map.setdefault(nt, f"@音频{idx_a}")
+                            nt_low = nt.lower()
+                            if nt_low not in seen_aud_keys_low:
+                                seen_aud_keys_low.add(nt_low)
+                                audio_token_map[nt] = f"@音频{idx_a}"
                         for cn in cnames:
-                            audio_token_map.setdefault(cn, f"@音频{idx_a}")
+                            cn_low = cn.lower()
+                            if cn_low not in seen_aud_keys_low:
+                                seen_aud_keys_low.add(cn_low)
+                                audio_token_map[cn] = f"@音频{idx_a}"
+                    # Register bound card aliases after primary names & node titles so primary names win
+                    for idx_a, (_u, _ntitles, cnames) in enumerate(mirrored_slots, start=1):
+                        for cn in cnames:
+                            for al in audio_char_aliases_by_name_low.get(cn.lower(), ()):
+                                al_low = al.lower()
+                                if al_low not in seen_aud_keys_low:
+                                    seen_aud_keys_low.add(al_low)
+                                    audio_token_map[al] = f"@音频{idx_a}"
                     if audio_token_map:
                         preserve_aud_tokens = [
                             *slotted_ctx.upstream_node_titles,
@@ -3769,6 +3857,12 @@ async def execute_node_directly(
                                 str(c.get("name") or "").strip()
                                 for c in all_cards
                                 if isinstance(c, dict)
+                            ),
+                            *(
+                                al
+                                for c in all_cards
+                                if isinstance(c, dict)
+                                for al in _extract_card_clean_aliases(c)
                             ),
                         ]
                         tts_text = _substitute_at_tokens_in_place(

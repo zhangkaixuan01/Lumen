@@ -173,13 +173,29 @@ def _sanitize_reply_with_entity_links(
     return sanitize_reply_aliases(text, aliases), []
 
 
-def _is_pure_structural_turn(text: str, *, has_spatial_annotations: bool = False) -> bool:
+def _is_pure_structural_turn(
+    text: str,
+    *,
+    has_spatial_annotations: bool = False,
+    has_attachments: bool = False,
+) -> bool:
+    if has_attachments:
+        return False
     fn = getattr(_ds_llm, "is_pure_structural_canvas_goal", None)
     if callable(fn):
         try:
-            return bool(fn(text, has_spatial_annotations=has_spatial_annotations))
+            return bool(
+                fn(
+                    text,
+                    has_spatial_annotations=has_spatial_annotations,
+                    has_attachments=has_attachments,
+                )
+            )
         except TypeError:
-            return bool(fn(text))
+            try:
+                return bool(fn(text, has_spatial_annotations=has_spatial_annotations))
+            except TypeError:
+                return bool(fn(text))
     if has_spatial_annotations:
         return False
     t = (text or "").strip()
@@ -215,6 +231,19 @@ def _is_pure_structural_turn(text: str, *, has_spatial_annotations: bool = False
         "看看",
         "分析",
         "粗剪",
+        "素材",
+        "角色",
+        "模板",
+        "团队",
+        "目录",
+        "文件夹",
+        "别名",
+        "参考图",
+        "描述",
+        "标签",
+        "资产",
+        "历史",
+        "收藏",
     )
     return any(k in low for k in structural_kw) and not any(c in low for c in creative_kw)
 
@@ -238,6 +267,7 @@ def _call_resolve_effort(
     goal: str,
     resume_reason: str | None = None,
     has_media_or_attachments: bool = False,
+    has_attachments: bool = False,
     is_wrapup_step: bool = False,
     has_spatial_annotations: bool = False,
     selected_count: int = 0,
@@ -253,6 +283,7 @@ def _call_resolve_effort(
         "is_wrapup_step": is_wrapup_step,
     }
     optional_extra = {
+        "has_attachments": has_attachments,
         "has_spatial_annotations": has_spatial_annotations,
         "selected_count": selected_count,
         "canvas_node_count": canvas_node_count,
@@ -2212,6 +2243,7 @@ async def run_canvas_agent_session(
                     goal=repl_prompt,
                     resume_reason=resume_reason,
                     has_media_or_attachments=bool(has_new_repl_atts or perceive_repl),
+                    has_attachments=has_new_repl_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
                     selected_count=len(eff_sel_repl),
                     canvas_node_count=len(existing_nodes),
@@ -2224,7 +2256,9 @@ async def run_canvas_agent_session(
                         or (
                             clean_effort_pref == "auto"
                             and _is_pure_structural_turn(
-                                repl_prompt, has_spatial_annotations=turn_has_spatial_annotations
+                                repl_prompt,
+                                has_spatial_annotations=turn_has_spatial_annotations,
+                                has_attachments=has_new_repl_atts,
                             )
                         )
                     )
@@ -2401,6 +2435,7 @@ async def run_canvas_agent_session(
                     goal=active_turn_goal,
                     resume_reason=resume_reason,
                     has_media_or_attachments=bool(has_steer_atts or steer_ref_nodes),
+                    has_attachments=has_steer_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     canvas_node_count=len(existing_nodes),
@@ -2415,6 +2450,7 @@ async def run_canvas_agent_session(
                             and _is_pure_structural_turn(
                                 active_turn_goal,
                                 has_spatial_annotations=turn_has_spatial_annotations,
+                                has_attachments=has_steer_atts,
                             )
                         )
                     )
@@ -2549,7 +2585,8 @@ async def run_canvas_agent_session(
                     seen_init_ids.add(cand_n.id)
                     perceive_init.append(cand_n)
             has_any_atts = bool(
-                cfg_turn_atts
+                attachments
+                or cfg_turn_atts
                 or steer_trans_init
                 or any(bool(s.get("attachments")) for s in queued_steers_now)
             )
@@ -2559,6 +2596,7 @@ async def run_canvas_agent_session(
                 goal=active_turn_goal,
                 resume_reason=resume_reason,
                 has_media_or_attachments=bool(has_any_atts or perceive_init),
+                has_attachments=has_any_atts,
                 has_spatial_annotations=turn_has_spatial_annotations,
                 selected_count=len(eff_sel_init),
                 canvas_node_count=len(existing_nodes),
@@ -2573,6 +2611,7 @@ async def run_canvas_agent_session(
                         and _is_pure_structural_turn(
                             active_turn_goal,
                             has_spatial_annotations=turn_has_spatial_annotations,
+                            has_attachments=has_any_atts,
                         )
                     )
                 )
@@ -2667,6 +2706,7 @@ async def run_canvas_agent_session(
                 goal=active_turn_goal,
                 resume_reason=resume_reason,
                 has_media_or_attachments=bool(turn_new_attachments_present or has_media_context),
+                has_attachments=turn_new_attachments_present,
                 has_spatial_annotations=turn_has_spatial_annotations,
                 selected_count=len(deps.selected_node_ids),
                 canvas_node_count=len(existing_nodes),

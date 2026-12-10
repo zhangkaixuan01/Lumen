@@ -783,21 +783,54 @@ export function FloatingAgentReplyCard({
       a.action === 'compare_candidates',
   );
 
+  const summary = card.changesetSummary;
+  const hasNonGenChanges = Boolean(
+    summary &&
+      (summary.created > 0 ||
+        summary.updated > 0 ||
+        summary.deleted > 0 ||
+        summary.connected > 0 ||
+        summary.grouped > 0 ||
+        summary.layout > 0),
+  );
+  const hasChangesetTotal = Boolean(summary && summary.total > 0);
+  const isPureGenerationRun = Boolean(summary && summary.generated > 0 && !hasNonGenChanges);
+  const headerTitle =
+    (card.completedCount ?? 0) > 0
+      ? isPureGenerationRun
+        ? `已完成 ${card.completedCount} 项生成`
+        : `已完成 ${card.completedCount} 项变更`
+      : hasChangesetTotal
+        ? `已完成 ${summary!.total} 项变更`
+        : 'Agent 回复';
+  const showCheckIcon = (card.completedCount ?? 0) > 0 || hasChangesetTotal;
+  const hasScrollableBody = Boolean(
+    card.content.trim() ||
+      richActions.length > 0 ||
+      (card.clientActions && card.clientActions.length > 0),
+  );
+
   return (
     <div
       onClick={(e) => e.stopPropagation()}
       className="lumen-anim-pill-float pointer-events-auto flex min-h-0 max-h-[calc(100dvh-148px)] w-full flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-[18px] shadow-lm-md @container/copilot"
     >
       {/* Header Bar */}
-      <div className="mb-2.5 flex shrink-0 items-center justify-between gap-2">
+      <div
+        className={`flex shrink-0 items-center justify-between gap-2 ${
+          hasScrollableBody || (!readOnly && card.suggestions && card.suggestions.length > 0)
+            ? 'mb-2.5'
+            : ''
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-2">
-          {(card.completedCount ?? 0) > 0 ? (
+          {showCheckIcon ? (
             <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" strokeWidth={1.75} />
           ) : (
             <Sparkles className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
           )}
           <span className="truncate text-[13px] font-semibold text-fg tabular-nums">
-            {(card.completedCount ?? 0) > 0 ? `已完成 ${card.completedCount} 项生成` : 'Agent 回复'}
+            {headerTitle}
           </span>
           {card.lastNodeId && (
             <button
@@ -822,7 +855,9 @@ export function FloatingAgentReplyCard({
                 type="button"
                 disabled={revertingRunId === card.runId || isRunBusy}
                 title={
-                  isRunBusy ? '运行中无法撤销，请先停止' : '撤销本次任务对画布的所有更改'
+                  isRunBusy
+                    ? '运行中无法撤销，请先停止'
+                    : '撤销本次任务的所有更改（含画布、素材库、角色卡与模板）'
                 }
                 onClick={() => onRevertRun(card.runId!)}
                 className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-control px-2 text-[11px] font-medium text-fg-muted hover:border-line-strong hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
@@ -857,6 +892,7 @@ export function FloatingAgentReplyCard({
       </div>
 
       {/* Scrollable Body + Interactive Rich Cards + Client Actions */}
+      {hasScrollableBody && (
       <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
         {card.content.trim() && (
           <AssistantReplyBody
@@ -917,6 +953,7 @@ export function FloatingAgentReplyCard({
           />
         )}
       </div>
+      )}
 
       {/* Quick-Reply Suggestion Chips */}
       {!readOnly && card.suggestions && card.suggestions.length > 0 && (

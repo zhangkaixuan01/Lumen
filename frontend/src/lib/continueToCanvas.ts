@@ -19,11 +19,43 @@ interface PromptContinuationPayload {
   webSearch?: boolean;
 }
 
-function inferModalityFromFile(file: File): NodeModality {
+function inferModalityFromUpload(
+  file: File,
+  serverMediaType?: string | null,
+): NodeModality {
+  const srv = (serverMediaType || '').trim().toLowerCase();
+  if (srv === 'video' || srv === 'audio' || srv === 'image' || srv === 'text') {
+    return srv;
+  }
   const mime = (file.type || '').toLowerCase();
   if (mime.startsWith('video/')) return 'video';
   if (mime.startsWith('audio/')) return 'audio';
+  if (mime.startsWith('text/')) return 'text';
+  const ext = file.name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
+  if (['mp4', 'mov', 'webm'].includes(ext)) return 'video';
+  if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(ext)) return 'audio';
+  if (['txt', 'md', 'csv', 'json'].includes(ext)) return 'text';
   return 'image';
+}
+
+function resolveFallbackMimeType(file: File, modality: NodeModality): string {
+  if (file.type) return file.type;
+  const ext = file.name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
+  if (modality === 'video') {
+    if (ext === 'mov') return 'video/quicktime';
+    if (ext === 'webm') return 'video/webm';
+    return 'video/mp4';
+  }
+  if (modality === 'audio') {
+    if (ext === 'wav') return 'audio/wav';
+    if (ext === 'flac') return 'audio/flac';
+    if (ext === 'm4a') return 'audio/mp4';
+    if (ext === 'ogg') return 'audio/ogg';
+    if (ext === 'aac') return 'audio/aac';
+    return 'audio/mpeg';
+  }
+  if (modality === 'text') return 'text/plain';
+  return 'image/png';
 }
 
 /**
@@ -60,7 +92,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
 
   // Upload any pasted/dropped files onto the newly created canvas and bind them as selected refs
   const uploadedNodeIds: string[] = [];
-  const wireAttachments: Record<string, unknown>[] = [];
+  const wireAttachments: MessageAttachmentItem[] = [];
   const failedFileNames: string[] = [];
   let lastUploadError = '';
   if (payload.uploadedFiles && payload.uploadedFiles.length > 0) {
@@ -68,7 +100,8 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       const file = payload.uploadedFiles[i];
       try {
         const asset = await uploadAssetApi(file, { spaceType: created.space_type });
-        const modality = inferModalityFromFile(file);
+        const modality = inferModalityFromUpload(file, asset.media_type);
+        const resolvedMime = resolveFallbackMimeType(file, modality);
         const curNodes = useCanvasStore.getState().nodes;
         const pos = findNonOverlappingPosition({ x: 220, y: 180 }, curNodes, i);
         const cleanTitle = file.name.replace(/\.[^.]+$/, '') || '参考素材';
@@ -77,9 +110,10 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           executionMode: 'manual',
           params: { is_uploaded: true },
           output: {
+            asset_id: asset.id,
             url: asset.url,
             thumbnail_url: asset.thumbnail_url || asset.url,
-            mime_type: file.type,
+            mime_type: resolvedMime,
             active_version: 1,
             versions: [
               {
@@ -88,7 +122,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
                 created_at: new Date().toISOString(),
                 url: asset.url,
                 thumbnail_url: asset.thumbnail_url || asset.url,
-                mime_type: file.type,
+                mime_type: resolvedMime,
               },
             ],
           },
@@ -101,7 +135,8 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
             name: file.name,
             url: asset.url,
             thumbnail_url: asset.thumbnail_url || asset.url,
-            mime_type: file.type,
+            mime_type: resolvedMime,
+            media_type: modality,
             node_id: newId,
           });
         }
@@ -114,6 +149,8 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
 
   if (
     payload.attachedName &&
+    !(payload.uploadedFiles && payload.uploadedFiles.length > 0) &&
+    failedFileNames.length === 0 &&
     !wireAttachments.some((att) => att.name === payload.attachedName) &&
     uploadedNodeIds.length === 0
   ) {
@@ -192,6 +229,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     setLastSubmittedPrompt({
       text: finalPrompt,
       selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
+      attachments: wireAttachments.length > 0 ? wireAttachments : undefined,
     });
 
     setComposerBanner({
@@ -213,7 +251,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         thinkingEffort: payload.thinkingEffort,
         webSearch: payload.webSearch,
         selectedNodeIds: uploadedNodeIds,
-        attachments: wireAttachments,
+        attachments: wireAttachments as unknown as Record<string, unknown>[],
       });
       const targetTid = res.thread_id || receptionThreadId;
       if (res.thread_title && targetTid) {

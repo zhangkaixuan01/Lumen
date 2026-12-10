@@ -600,9 +600,17 @@ function parseMessageAttachments(raw: unknown): MessageAttachmentItem[] | undefi
     const thumbnail_url =
       typeof r.thumbnail_url === 'string' && r.thumbnail_url ? r.thumbnail_url : undefined;
     const mime_type = typeof r.mime_type === 'string' && r.mime_type ? r.mime_type : undefined;
+    const rawMediaType = typeof r.media_type === 'string' ? r.media_type.trim().toLowerCase() : '';
+    const media_type: MessageAttachmentItem['media_type'] =
+      rawMediaType === 'image' ||
+      rawMediaType === 'video' ||
+      rawMediaType === 'audio' ||
+      rawMediaType === 'text'
+        ? rawMediaType
+        : undefined;
     const node_id = typeof r.node_id === 'string' && r.node_id ? r.node_id : undefined;
     if (id || name || url || thumbnail_url || node_id) {
-      items.push({ id, name, url, thumbnail_url, mime_type, node_id });
+      items.push({ id, name, url, thumbnail_url, mime_type, media_type, node_id });
     }
   }
   return items.length > 0 ? items : undefined;
@@ -829,6 +837,7 @@ interface RuntimeStoreState {
     approved: boolean,
     opts?: { cancelled?: boolean },
   ) => void;
+  removePendingConfirmation: (requestId: string) => void;
   setRunCost: (runId: string, cost: AgentCostState) => void;
   addQueuedSteer: (steer: QueuedSteerItem) => void;
   removeQueuedSteer: (
@@ -2097,11 +2106,20 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         });
         nextByThread[tid] = listChanged ? nextList : list;
       }
+      let confirmsChanged = false;
+      const nextConfirms = state.pendingConfirmations.map((c) => {
+        if (c.runId === runId && c.status === 'pending') {
+          confirmsChanged = true;
+          return { ...c, status: 'cancelled' as const };
+        }
+        return c;
+      });
       const cardMatch =
         state.floatingAgentCard?.runId === runId && !state.floatingAgentCard.reverted;
-      if (!anyChanged && !cardMatch) return state;
+      if (!anyChanged && !cardMatch && !confirmsChanged) return state;
       return {
         ...(anyChanged ? { messagesByThread: nextByThread } : {}),
+        ...(confirmsChanged ? { pendingConfirmations: nextConfirms } : {}),
         ...(cardMatch && state.floatingAgentCard
           ? { floatingAgentCard: { ...state.floatingAgentCard, reverted: true } }
           : {}),
@@ -2112,6 +2130,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     set((state) => {
       if (!runId || !summary) return state;
       let anyChanged = false;
+      let matchedThreadId = '';
       const nextByThread: Record<string, ReceptionMessage[]> = {};
       for (const [tid, list] of Object.entries(state.messagesByThread)) {
         let targetIdx = -1;
@@ -2124,25 +2143,55 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         }
         if (targetIdx >= 0) {
           anyChanged = true;
+          if (!matchedThreadId) matchedThreadId = tid;
           nextByThread[tid] = list.map((m, idx) =>
-            idx === targetIdx ? { ...m, changesetSummary: summary } : m,
+            idx === targetIdx
+              ? {
+                  ...m,
+                  changesetSummary: summary,
+                  ...(summary.total > 0 ? { reverted: false } : {}),
+                }
+              : m,
           );
         } else {
           nextByThread[tid] = list;
         }
       }
-      const cardMatch = Boolean(
-        state.floatingAgentCard &&
-          state.floatingAgentCard.runId === runId &&
-          summary.total > 0 &&
-          !state.floatingAgentCard.canRevert,
-      );
-      if (!anyChanged && !cardMatch) return state;
+      const canvasSnap = useCanvasStore.getState();
+      const isPureCanvasMode = !canvasSnap.receptionOpen;
+      let nextFloatingCard: FloatingAgentReplyState | undefined;
+      if (state.floatingAgentCard && state.floatingAgentCard.runId === runId) {
+        if (
+          summary.total > 0 ||
+          state.floatingAgentCard.changesetSummary !== summary
+        ) {
+          nextFloatingCard = {
+            ...state.floatingAgentCard,
+            changesetSummary: summary,
+            ...(summary.total > 0 ? { canRevert: true, reverted: false } : {}),
+          };
+        }
+      } else if (summary.total > 0 && isPureCanvasMode) {
+        const confirmTid = state.pendingConfirmations.find(
+          (c) => c.runId === runId && c.threadId,
+        )?.threadId;
+        const fallbackThread =
+          canvasSnap.threads.find((th) => th.role === 'reception_desk') ?? canvasSnap.threads[0];
+        const resolvedTid =
+          matchedThreadId || confirmTid || canvasSnap.activeThreadId || fallbackThread?.id || '';
+        nextFloatingCard = {
+          runId,
+          threadId: resolvedTid,
+          content: '',
+          canRevert: true,
+          reverted: false,
+          changesetSummary: summary,
+        };
+      }
+      if (!anyChanged && !nextFloatingCard) return state;
       return {
         ...(anyChanged ? { messagesByThread: nextByThread } : {}),
-        ...(cardMatch && state.floatingAgentCard
-          ? { floatingAgentCard: { ...state.floatingAgentCard, canRevert: true } }
-          : {}),
+        ...(nextFloatingCard ? { floatingAgentCard: nextFloatingCard } : {}),
       };
     }),
 
@@ -2181,6 +2230,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
             }
           : c,
       ),
+    })),
+
+  removePendingConfirmation: (requestId) =>
+    set((state) => ({
+      pendingConfirmations: state.pendingConfirmations.filter((c) => c.requestId !== requestId),
     })),
 
   setRunCost: (runId, cost) =>
@@ -3129,7 +3183,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         });
       }
 
-      const nodeRuntime: Record<string, NodeRuntimeInfo> = {};
+      const nodeRuntime: Record<string, NodeRuntimeInfo> = initialNodeStatuses
+        ? {}
+        : preserveTransientUi
+          ? { ...prevState.nodeRuntime }
+          : {};
       if (initialNodeStatuses) {
         for (const [nid, st] of Object.entries(initialNodeStatuses)) {
           nodeRuntime[nid] = {
@@ -3301,6 +3359,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
                     latestMeaningful.changesetSummary.total > 0,
                 ),
                 reverted: latestMeaningful.reverted,
+                changesetSummary: latestMeaningful.changesetSummary,
               };
             }
           }

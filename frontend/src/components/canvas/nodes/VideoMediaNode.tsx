@@ -1569,6 +1569,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     setCtxMenuPos(null);
     try {
       await saveNodeToAssetsApi(id);
+      useRuntimeStore.getState().bumpLibraryRefresh('assets');
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 1800);
       showToast('已保存到素材库', 'success');
@@ -2597,6 +2598,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 >
                   <AtMentionMenu
                     candidates={mentionCandidates}
+                    query={atMatch.query}
                     activeIndex={atActiveIdx}
                     onHoverIndex={setAtActiveIdx}
                     onSelect={insertMentionCandidate}
