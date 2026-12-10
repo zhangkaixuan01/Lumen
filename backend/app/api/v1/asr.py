@@ -56,9 +56,17 @@ async def stream_asr_websocket(
         with contextlib.suppress(Exception):
             await websocket.close()
         return
-    audio_provider, _ = registry.resolve_audio(provider_spec)
+    try:
+        audio_provider, _ = registry.resolve_audio(provider_spec)
+        safe_sample_rate = min(48000, max(8000, int(sample_rate or 16000)))
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await websocket.send_json({"error": f"语音识别服务初始化失败：{exc}", "is_final": True})
+        with contextlib.suppress(Exception):
+            await websocket.close()
+        return
 
-    queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+    queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
 
     async def _receive_from_browser() -> None:
         try:
@@ -72,8 +80,16 @@ async def stream_asr_websocket(
                     break
         except WebSocketDisconnect:
             pass
+        except Exception:
+            pass
         finally:
-            await queue.put(None)
+            while queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(None)
 
     async def _chunk_iter() -> AsyncIterator[bytes]:
         while True:
@@ -82,7 +98,6 @@ async def stream_asr_websocket(
                 break
             yield item
 
-    safe_sample_rate = min(48000, max(8000, int(sample_rate or 16000)))
     receiver_task = asyncio.create_task(_receive_from_browser())
     try:
         async for chunk in audio_provider.stream_transcribe(

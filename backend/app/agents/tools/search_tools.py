@@ -19,6 +19,45 @@ def _escape_external_content(text: str) -> str:
     return _CLOSING_EXT_TAG_RE.sub("&lt;/external_content&gt;", text or "")
 
 
+def _coerce_lease_epoch(deps: AgentDeps) -> int | None:
+    raw = getattr(deps, "lease_epoch", None)
+    if raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
+def _reserve_tool_cost(deps: AgentDeps, amount: float) -> None:
+    cur_tool = float(getattr(deps, "_in_flight_tool_reserved_cny", 0.0) or 0.0)
+    deps._in_flight_tool_reserved_cny = round(cur_tool + amount, 6)  # type: ignore[attr-defined]
+    deps.cost.reserved_cny = round(deps.cost.reserved_cny + amount, 6)
+
+
+def _release_tool_cost(deps: AgentDeps, amount: float) -> None:
+    cur_tool = float(getattr(deps, "_in_flight_tool_reserved_cny", 0.0) or 0.0)
+    deps._in_flight_tool_reserved_cny = round(max(0.0, cur_tool - amount), 6)  # type: ignore[attr-defined]
+    deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - amount), 6)
+
+
+async def _persist_tool_run_state(deps: AgentDeps) -> None:
+    if not (deps.run_id and deps.db is not None):
+        return
+    from app.orchestration.lease import _persist_run_state
+
+    await _persist_run_state(deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps))
+    # `_persist_run_state` recomputes `reserved_cny` from TaskItems only; restore any parallel in-flight tool reserve.
+    in_flight = round(float(getattr(deps, "_in_flight_tool_reserved_cny", 0.0) or 0.0), 6)
+    if in_flight > 0:
+        deps.cost.reserved_cny = round(deps.cost.reserved_cny + in_flight, 6)
+
+
 def merge_search_results_round_robin(
     per_query_results: list[list[dict[str, Any]]],
     *,
@@ -92,7 +131,7 @@ async def web_search_tool(
         if not affordable_q:
             return "预算不足，已跳过本次联网搜索。"
         est_reserve = round(0.005 * len(affordable_q), 6)
-        deps.cost.reserved_cny = round(deps.cost.reserved_cny + est_reserve, 6)
+        _reserve_tool_cost(deps, est_reserve)
 
     try:
         outcomes = await asyncio.gather(
@@ -109,8 +148,7 @@ async def web_search_tool(
             return_exceptions=True,
         )
     except BaseException:
-        async with deps.op_lock:
-            deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - est_reserve), 6)
+        _release_tool_cost(deps, est_reserve)
         raise
 
     per_query_lists: list[list[dict[str, Any]]] = []
@@ -124,17 +162,22 @@ async def web_search_tool(
         per_query_lists.append(r_list)
         total_cost += c_val
 
-    if not per_query_lists and errors:
-        async with deps.op_lock:
-            deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - est_reserve), 6)
-        err_out = f"联网搜索失败：{errors[0]}"
-        return f"{err_out}\n\n{reminder}" if reminder else err_out
-
     results = merge_search_results_round_robin(
         per_query_lists, limit=max(5, min(20, int(count or 5) * len(affordable_q)))
     )
+
+    if not results and errors:
+        async with deps.op_lock:
+            _release_tool_cost(deps, est_reserve)
+            if total_cost > 0:
+                deps.cost.tools_cny = round(deps.cost.tools_cny + total_cost, 6)
+                await _emit_cost(deps)
+                await _persist_tool_run_state(deps)
+        err_out = f"联网搜索失败：{errors[0]}"
+        return f"{err_out}\n\n{reminder}" if reminder else err_out
+
     async with deps.op_lock:
-        deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - est_reserve), 6)
+        _release_tool_cost(deps, est_reserve)
         if total_cost > 0:
             deps.cost.tools_cny = round(deps.cost.tools_cny + total_cost, 6)
         seen = {s["url"] for s in deps.search_sources}
@@ -151,10 +194,7 @@ async def web_search_tool(
                 )
         if total_cost > 0:
             await _emit_cost(deps)
-        if deps.run_id and deps.db is not None:
-            from app.orchestration.lease import _persist_run_state
-
-            await _persist_run_state(deps.run_id, deps)
+        await _persist_tool_run_state(deps)
     label_q = (
         f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
         if len(affordable_q) > 1
@@ -194,7 +234,7 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
     async with deps.op_lock:
         if not deps.cost.can_spend(0.005):
             return "预算不足，已跳过本次网页抓取。"
-        deps.cost.reserved_cny = round(deps.cost.reserved_cny + 0.005, 6)
+        _reserve_tool_cost(deps, 0.005)
     try:
         page, cost = await call_deepseek_fetch_api(
             api_key=deps.models.settings.deepseek_api_key,
@@ -203,11 +243,14 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         )
     except Exception as exc:
         async with deps.op_lock:
-            deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - 0.005), 6)
+            _release_tool_cost(deps, 0.005)
         err_out = f"网页抓取失败：{exc}"
         return f"{err_out}\n\n{reminder}" if reminder else err_out
+    except BaseException:
+        _release_tool_cost(deps, 0.005)
+        raise
     async with deps.op_lock:
-        deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - 0.005), 6)
+        _release_tool_cost(deps, 0.005)
         if cost > 0:
             deps.cost.tools_cny = round(deps.cost.tools_cny + cost, 6)
         if (
@@ -226,10 +269,7 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
             )
         if cost > 0:
             await _emit_cost(deps)
-        if deps.run_id and deps.db is not None:
-            from app.orchestration.lease import _persist_run_state
-
-            await _persist_run_state(deps.run_id, deps)
+        await _persist_tool_run_state(deps)
     await emit_step(
         deps,
         tool="web_fetch",

@@ -483,14 +483,16 @@ export function StoryboardPlayerModal() {
     setSelectedSubtitleId(pickedSubtitle?.id ?? '');
     setMuteClipNativeAudio(Boolean(pickedAudio));
     setAddShotPickerOpen(false);
+    const latestCanvasTitle =
+      curState.canvases.find((c) => c.id === curState.activeCanvasId)?.title || '';
     setExportResolution('720p');
-    setExportTitle(`${canvasTitle || '分镜'} · 粗剪成片`);
+    setExportTitle(`${latestCanvasTitle || '分镜'} · 粗剪成片`);
     setSaveToCanvas(Boolean(curState.canEditActiveCanvas));
     setExporting(false);
     setPreparingPdf(false);
     setExportResult(null);
     setExportError(null);
-  }, [storyboardOpen, initialNodeIds, canvasTitle]);
+  }, [storyboardOpen, initialNodeIds]);
 
   useEffect(() => {
     if (!canEditActiveCanvas) {
@@ -593,28 +595,36 @@ export function StoryboardPlayerModal() {
     [selectedAudioNode],
   );
 
-  // Auto-play active shot when transitioning shots while playing
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const shotStartOffsetsRef = useRef(shotStartOffsets);
+  shotStartOffsetsRef.current = shotStartOffsets;
+  const syncBgmPlaybackRef = useRef(syncBgmPlayback);
+  syncBgmPlaybackRef.current = syncBgmPlayback;
+
+  // Auto-play active shot ONLY when opening or switching shots (never on pause/resume or loadedmetadata updates!)
+  const currentShotId = currentShot?.id ?? null;
   useEffect(() => {
-    if (!storyboardOpen || !currentShot) return;
+    if (!storyboardOpen || !currentShotId) return;
     const vid = videoRef.current;
     if (!vid) return;
     shotCurrentTimeRef.current = 0;
     setShotCurrentTime(0);
-    if (autoAdvancePlayRef.current || isPlaying) {
+    if (autoAdvancePlayRef.current || isPlayingRef.current) {
       autoAdvancePlayRef.current = false;
       vid.currentTime = 0;
       void vid
         .play()
         .then(() => {
           setIsPlaying(true);
-          syncBgmPlayback(true, shotStartOffsets[safeShotIdx] ?? 0);
+          syncBgmPlaybackRef.current(true, shotStartOffsetsRef.current[safeShotIdx] ?? 0);
         })
         .catch(() => {
           setIsPlaying(false);
-          syncBgmPlayback(false);
+          syncBgmPlaybackRef.current(false);
         });
     }
-  }, [currentShot, isPlaying, safeShotIdx, shotStartOffsets, storyboardOpen, syncBgmPlayback]);
+  }, [storyboardOpen, currentShotId, safeShotIdx]);
 
   // Sync audio track change (without re-firing 60Hz on shotCurrentTime ticks)
   useEffect(() => {
@@ -745,12 +755,13 @@ export function StoryboardPlayerModal() {
 
   const handleExportRoughCut = async () => {
     if (!isAuthenticated || !activeCanvasId || sequenceNodes.length === 0 || exporting) return;
+    const originCanvasId = activeCanvasId;
     setExporting(true);
     setExportError(null);
     setExportResult(null);
     try {
       const cleanTitle = exportTitle.trim() || `${canvasTitle || '分镜'} · 粗剪成片`;
-      const res = await exportCanvasRoughCutApi(activeCanvasId, {
+      const res = await exportCanvasRoughCutApi(originCanvasId, {
         video_node_ids: sequenceNodes.map((n) => n.id),
         audio_node_id: selectedAudioId || null,
         subtitle_node_id: selectedSubtitleId || null,
@@ -758,11 +769,13 @@ export function StoryboardPlayerModal() {
         save_to_canvas: canEditActiveCanvas ? saveToCanvas : false,
         title: cleanTitle,
       });
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       setExportResult(res);
 
       if (res.node_id) {
         try {
-          const detail = await fetchCanvasDetail(activeCanvasId);
+          const detail = await fetchCanvasDetail(originCanvasId);
+          if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
           upsertServerNodesAndEdges(
             (detail.nodes ?? []) as unknown as Record<string, unknown>[],
             (detail.edges ?? []) as unknown as Record<string, unknown>[],
@@ -772,12 +785,14 @@ export function StoryboardPlayerModal() {
         }
       }
 
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const summaryMsg = res.node_id
         ? `已合成 ${res.clip_count} 镜粗剪成片（${res.duration_seconds.toFixed(1)}s），并生成画布视频节点`
         : `已合成 ${res.clip_count} 镜粗剪成片（${res.duration_seconds.toFixed(1)}s），可直接下载 MP4`;
       showToast(summaryMsg, 'success');
       setComposerBanner({ kind: 'delivered', agentText: summaryMsg });
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const msg = err instanceof Error ? err.message : '粗剪合成导出失败';
       setExportError(msg);
       showToast(msg, 'warning');

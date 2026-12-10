@@ -81,8 +81,8 @@ def decode_access_token(token: str) -> str:
             algorithms=[settings.jwt_algorithm],
         )
         sub = payload.get("sub")
-        if not isinstance(sub, str) or not sub:
-            raise ValueError("Missing subject")
+        if not isinstance(sub, str) or not sub.strip():
+            raise jwt.InvalidTokenError("Missing subject")
         return sub
     except jwt.PyJWTError as exc:
         raise HTTPException(

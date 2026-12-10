@@ -47,6 +47,23 @@ _CJK_NEGATION_TOKENS = (
 _EN_NEGATION_PATTERNS = tuple(
     re.compile(rf"\b{tok}\b", re.IGNORECASE) for tok in ("never", "no", "not", "without")
 )
+_CJK_SINGLE_NEGATION_RE = re.compile(
+    r"不(?!错|仅|断|俗|失|凡|赖)|勿|莫|(?<![景特分区级类告个性识鉴差])别"
+)
+
+
+async def _can_edit_folder_memories(
+    db: AsyncSession,
+    folder: CanvasFolder,
+    requester_user_id: str | None,
+) -> bool:
+    """Verify edit permission on `folder` via `resolve_folder_access` (fail-closed)."""
+    from app.api.deps import resolve_folder_access
+
+    if requester_user_id:
+        can_edit, _ = await resolve_folder_access(db, folder, requester_user_id)
+        return bool(can_edit)
+    return folder.space_type != "team" and not folder.user_id
 
 
 def normalize_memory_category(category: str | None) -> str:
@@ -104,6 +121,8 @@ def _has_negation_flip(raw_a: str, raw_b: str) -> bool:
     for tok in _CJK_NEGATION_TOKENS:
         if (tok in low_a) != (tok in low_b):
             return True
+    if len(_CJK_SINGLE_NEGATION_RE.findall(low_a)) != len(_CJK_SINGLE_NEGATION_RE.findall(low_b)):
+        return True
     for pat in _EN_NEGATION_PATTERNS:
         if bool(pat.search(low_a)) != bool(pat.search(low_b)):
             return True
@@ -208,7 +227,7 @@ async def remove_memory_id_across_scopes(
         if is_pg:
             f_stmt = f_stmt.with_for_update()
         folder = await db.scalar(f_stmt)
-        if folder is not None:
+        if folder is not None and await _can_edit_folder_memories(db, folder, requester_user_id):
             f_settings = dict(folder.settings or {})
             next_mems, removed = remove_memory_id_from_list(f_settings.get("memories"), clean_rep)
             if removed:
@@ -331,9 +350,36 @@ async def persist_scoped_memory(
 
     effective_scope: MemoryScope = req_scope
     fallback_note = False
+    fallback_reason: str | None = None
     folder_id_val: str | None = canvas.folder_id if canvas is not None else None
     saved_item: dict[str, Any] | None = None
     replaced_in_target = False
+
+    async def _finalize_duplicate_replace() -> dict[str, Any] | None:
+        cross_cleaned: list[MemoryScope] = []
+        if clean_rep and not replaced_in_target:
+            cross_cleaned = await remove_memory_id_across_scopes(
+                db,
+                replaces_id=clean_rep,
+                exclude_scope=effective_scope,
+                canvas=canvas,
+                requester_user_id=requester_user_id,
+            )
+        if replaced_in_target or cross_cleaned:
+            return {
+                "duplicate_replaced": True,
+                "replaced_id": clean_rep,
+                "scope": effective_scope,
+                "effective_scope": effective_scope,
+                "fallback_note": fallback_note,
+                "fallback_reason": fallback_reason,
+                "folder_id": folder_id_val,
+                "cleaned_scopes": (
+                    [effective_scope, *cross_cleaned] if replaced_in_target else cross_cleaned
+                ),
+                "memory": None,
+            }
+        return None
 
     if req_scope == "user":
         if not requester_user_id:
@@ -363,7 +409,12 @@ async def persist_scoped_memory(
             max_items=MAX_USER_MEMORIES,
         )
         if mut_status == "duplicate":
-            return None
+            if replaced_in_target:
+                u_prefs["memories"] = memories
+                user.preferences = u_prefs
+                flag_modified(user, "preferences")
+                await db.commit()
+            return await _finalize_duplicate_replace()
         if mut_status == "paused_duplicate":
             return {"paused_duplicate": True, "scope": effective_scope, "effective_scope": effective_scope}
 
@@ -378,6 +429,7 @@ async def persist_scoped_memory(
         if not canvas.folder_id:
             effective_scope = "canvas"
             fallback_note = True
+            fallback_reason = "no_folder"
             folder_id_val = None
         else:
             f_stmt = (
@@ -391,6 +443,12 @@ async def persist_scoped_memory(
             if folder is None:
                 effective_scope = "canvas"
                 fallback_note = True
+                fallback_reason = "no_folder"
+                folder_id_val = None
+            elif not await _can_edit_folder_memories(db, folder, requester_user_id):
+                effective_scope = "canvas"
+                fallback_note = True
+                fallback_reason = "no_permission"
                 folder_id_val = None
             else:
                 effective_scope = "project"
@@ -409,7 +467,12 @@ async def persist_scoped_memory(
                     max_items=MAX_FOLDER_MEMORIES,
                 )
                 if mut_status == "duplicate":
-                    return None
+                    if replaced_in_target:
+                        f_settings["memories"] = memories
+                        folder.settings = f_settings
+                        flag_modified(folder, "settings")
+                        await db.commit()
+                    return await _finalize_duplicate_replace()
                 if mut_status == "paused_duplicate":
                     return {
                         "paused_duplicate": True,
@@ -448,7 +511,12 @@ async def persist_scoped_memory(
             max_items=MAX_PROJECT_MEMORIES,
         )
         if mut_status == "duplicate":
-            return None
+            if replaced_in_target:
+                c_settings["memories"] = memories
+                fresh_canvas.settings = c_settings
+                flag_modified(fresh_canvas, "settings")
+                await db.commit()
+            return await _finalize_duplicate_replace()
         if mut_status == "paused_duplicate":
             return {"paused_duplicate": True, "scope": effective_scope, "effective_scope": effective_scope}
 
@@ -495,6 +563,7 @@ async def persist_scoped_memory(
         "memory": saved_item,
         "effective_scope": effective_scope,
         "fallback_note": fallback_note,
+        "fallback_reason": fallback_reason,
         "folder_id": folder_id_val,
         "replaced_id": clean_rep,
     }
@@ -520,6 +589,6 @@ async def persist_semantic_project_memory(
         category="general",
         replaces_id=replaces_id,
     )
-    if res is None or res.get("paused_duplicate"):
+    if res is None or res.get("paused_duplicate") or res.get("duplicate_replaced"):
         return None
     return res["memory"]

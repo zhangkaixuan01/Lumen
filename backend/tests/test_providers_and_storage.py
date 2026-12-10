@@ -286,16 +286,6 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path, monkeypatch
     mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
     wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 24
 
-    img_obj = await storage.put_bytes(
-        png_bytes, object_key="uploads/ref.png", content_type="image/png"
-    )
-    vid_obj = await storage.put_bytes(
-        mp4_bytes, object_key="uploads/clip.mp4", content_type="video/mp4"
-    )
-    aud_obj = await storage.put_bytes(
-        wav_bytes, object_key="uploads/voice.wav", content_type="audio/wav"
-    )
-
     calls: list[tuple[str, str]] = []
 
     class FakeLLM(LLMProvider):
@@ -342,6 +332,16 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path, monkeypatch
             canvas = Canvas(user_id=user.id, title="多模态测试")
             db.add(canvas)
             await db.flush()
+
+            img_obj = await storage.put_bytes(
+                png_bytes, object_key=f"canvas/{canvas.id}/ref.png", content_type="image/png"
+            )
+            vid_obj = await storage.put_bytes(
+                mp4_bytes, object_key=f"canvas/{canvas.id}/clip.mp4", content_type="video/mp4"
+            )
+            aud_obj = await storage.put_bytes(
+                wav_bytes, object_key=f"canvas/{canvas.id}/voice.wav", content_type="audio/wav"
+            )
 
             img_node = CanvasNode(
                 id="nod_img",

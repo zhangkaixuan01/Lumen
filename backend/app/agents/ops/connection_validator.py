@@ -450,18 +450,26 @@ def validate_agent_connection(
 
             # Unslotted `Image -> Video`
             if is_first_last:
-                if not ff_edges and not str(t_params.get("first_frame_url") or "").strip():
-                    return AgentConnectionValidationResult(ok=True, resolved_slot=None)
-                if not lf_edges and not str(t_params.get("last_frame_url") or "").strip():
-                    return AgentConnectionValidationResult(ok=True, resolved_slot=None)
-                return AgentConnectionValidationResult(
-                    ok=False,
-                    reason=(
-                        "目标视频节点首尾帧槽位已满（已绑定首帧与尾帧）；"
-                        "如需替换请显式指定 slot='first_frame' 或 'last_frame'，"
-                        "如需多图参考请先用 update_node 切为 video_mode='reference' 并断开首尾帧连线。"
-                    ),
-                )
+                unslotted_img_edges = [
+                    e for e, sn in incoming if sn.node_type == "image" and _edge_slot(e) is None
+                ]
+                has_ff = bool(ff_edges) or bool(str(t_params.get("first_frame_url") or "").strip())
+                has_lf = bool(lf_edges) or bool(str(t_params.get("last_frame_url") or "").strip())
+                occupied_slots = (1 if has_ff else 0) + (1 if has_lf else 0) + len(unslotted_img_edges)
+                if occupied_slots >= 2:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=(
+                            "目标视频节点首尾帧槽位已满（已绑定首帧与尾帧）；"
+                            "如需替换请显式指定 slot='first_frame' 或 'last_frame'，"
+                            "如需多图参考请先用 update_node 切为 video_mode='reference' 并断开首尾帧连线。"
+                        ),
+                    )
+                if not has_ff and len(unslotted_img_edges) == 0:
+                    return AgentConnectionValidationResult(ok=True, resolved_slot="first_frame")
+                if not has_lf:
+                    return AgentConnectionValidationResult(ok=True, resolved_slot="last_frame")
+                return AgentConnectionValidationResult(ok=True, resolved_slot="first_frame")
             if img_ref_cnt >= max_img_refs:
                 return AgentConnectionValidationResult(
                     ok=False,
@@ -580,20 +588,19 @@ def validate_agent_connection(
         is_audio_1_5 = is_seed_audio_1_5_model(eff_aud_model)
         purpose = _resolve_effective_audio_purpose(target)
         raw_task_a = str(t_params.get("audio_task_type") or "").strip().lower()
-        if not is_audio_1_5:
-            eff_audio_task = "generate"
-        elif raw_task_a in ("generate", "separate", "dubbing"):
-            eff_audio_task = raw_task_a
+        if raw_task_a in ("generate", "separate", "dubbing"):
+            intended_audio_task = raw_task_a
         elif raw_task_a in ("split", "stem", "stems"):
-            eff_audio_task = "separate"
+            intended_audio_task = "separate"
         elif raw_task_a in ("dub", "translate_dub"):
-            eff_audio_task = "dubbing"
+            intended_audio_task = "dubbing"
         elif purpose in ("separate", "split", "stem", "stems"):
-            eff_audio_task = "separate"
+            intended_audio_task = "separate"
         elif purpose in ("dubbing", "dub", "translate_dub"):
-            eff_audio_task = "dubbing"
+            intended_audio_task = "dubbing"
         else:
-            eff_audio_task = "generate"
+            intended_audio_task = "generate"
+        eff_audio_task = intended_audio_task if is_audio_1_5 else "generate"
 
         if slot_val in ("first_frame", "last_frame", "audio_drive"):
             return AgentConnectionValidationResult(
@@ -612,7 +619,7 @@ def validate_agent_connection(
 
         if src_mod == "video":
             if not is_audio_1_5:
-                if purpose == "separate":
+                if intended_audio_task == "separate":
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason="Seed Audio 1.5 音频分轨模式仅支持接入 1 段音频，不支持接入视频",
@@ -622,7 +629,7 @@ def validate_agent_connection(
                         ok=False,
                         reason="Seed Audio 1.5 已接入参考图片，不能同时混用参考视频",
                     )
-                if purpose == "dubbing" and existing_aud_cnt > 0:
+                if intended_audio_task == "dubbing" and existing_aud_cnt > 0:
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason="Seed Audio 1.5 视频翻配模式仅支持接入 1 段源视频，不支持同时接入参考音频",
@@ -633,7 +640,9 @@ def validate_agent_connection(
                         reason="Seed Audio 1.5 最多支持接入 1 段参考/翻配视频",
                     )
                 patch_params: dict[str, Any] = {}
-                if purpose != "dubbing":
+                if intended_audio_task == "dubbing":
+                    patch_params["audio_task_type"] = "dubbing"
+                else:
                     patch_params["purpose"] = "voice"
                     patch_params["audio_task_type"] = "generate"
                 return AgentConnectionValidationResult(

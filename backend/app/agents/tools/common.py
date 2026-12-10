@@ -180,6 +180,26 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             await deps.db.commit()
     except Exception:
         return ""
+    if steers and deps.canvas_id:
+        steer_mids = [
+            str(s["message_id"])
+            for s in steers
+            if isinstance(s, dict) and s.get("message_id")
+        ]
+        await _safe_publish(
+            deps.canvas_id,
+            CanvasEvent(
+                type="run.steer.consumed",
+                canvas_id=deps.canvas_id,
+                run_id=deps.run_id or None,
+                thread_id=deps.thread_id,
+                data={
+                    "run_id": deps.run_id,
+                    "thread_id": deps.thread_id,
+                    "message_ids": steer_mids,
+                },
+            ),
+        )
     extra_node_ids: set[str] = set()
     for s in steers:
         for sid in list(s.get("selected_node_ids") or []):
@@ -273,6 +293,11 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             a_name = str(a.get("name") or a.get("title") or "图片")
             a_mime = str(a.get("mime_type") or "image")
             a_nid = str(a.get("node_id") or "").strip()
+            a_id = str(a.get("id") or a.get("asset_id") or "").strip()
+            att_meta_bits = [f"attachment_index={att_idx}"]
+            if a_id:
+                att_meta_bits.append(f"asset_id={a_id}")
+            att_meta_tag = ", ".join(att_meta_bits)
             if a_nid:
                 referenced_node_ids.add(a_nid)
             if a_nid and a_nid in deps.aliases.id_to_alias:
@@ -282,11 +307,14 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                 al = deps.aliases.alias_of(a_nid)
                 nd_title = deps.aliases.id_to_title.get(a_nid, a_name)
                 att_labels.append(
-                    f"附件 #{att_idx}: {a_name} → 已在画布创建参考节点 {al}「{nd_title}」（无需重复调用 create_node）"
+                    f"附件 #{att_idx} ({att_meta_tag}): {a_name} → 已在画布创建参考节点 "
+                    f"{al}「{nd_title}」（无需重复调用 create_node；"
+                    f"入库/建角色卡可直接传 attachment_index={att_idx}）"
                 )
             else:
                 att_labels.append(
-                    f"附件 #{att_idx}: {a_name} ({a_mime}) → 可用 create_node(attachment_index={att_idx}) 落到画布"
+                    f"附件 #{att_idx} ({att_meta_tag}): {a_name} ({a_mime}) → "
+                    f"可用 create_node(attachment_index={att_idx}) 落到画布（入库/建角色卡亦可直传 attachment_index={att_idx}）"
                 )
         if selected_changed:
             deps.aliases.preferred_ids = list(deps.selected_node_ids)
@@ -386,6 +414,9 @@ def reset_loop_breaker(deps: AgentDeps) -> None:
     deps.repeat_tool_key = ""
     deps.repeat_tool_count = 0
     deps.recent_op_signatures.clear()
+    all_sigs = getattr(deps, "_all_op_signatures", None)
+    if isinstance(all_sigs, list):
+        all_sigs.clear()
     deps._transparent_repeat_key = ""  # type: ignore[attr-defined]
     deps._transparent_repeat_count = 0  # type: ignore[attr-defined]
 
@@ -464,6 +495,23 @@ def record_op_signature(
     return _detect_ping_pong_cycle(deps.recent_op_signatures, min_cycles=3)
 
 
+def _record_all_tool_signature(
+    deps: AgentDeps,
+    tool_name: str,
+    canonical: str,
+) -> int | None:
+    """Track every tool call (including transparent tools) to catch ping-pong loops involving transparent tools."""
+    all_sigs = getattr(deps, "_all_op_signatures", None)
+    if not isinstance(all_sigs, list):
+        all_sigs = []
+        deps._all_op_signatures = all_sigs  # type: ignore[attr-defined]
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    all_sigs.append(f"{tool_name}:{digest}")
+    if len(all_sigs) > 18:
+        del all_sigs[:-18]
+    return _detect_ping_pong_cycle(all_sigs, min_cycles=3)
+
+
 def _check_loop_breaker(
     deps: AgentDeps,
     tool_name: str,
@@ -473,11 +521,23 @@ def _check_loop_breaker(
 ) -> str | None:
     """`[3, 5, 8]` escalating repeat-tool guard + 2/3-cycle ping-pong circuit breaker:
     - `ui_action` & `save_memory` do not disturb the main repeat-tool chain when interleaved,
-      but are capped at `TRANSPARENT_LOOP_MAX_CONSECUTIVE` (4) identical consecutive calls before tripping.
+      but are capped at `TRANSPARENT_LOOP_MAX_CONSECUTIVE` (4) identical consecutive calls AND
+      still participate in unified ping-pong cycle detection so they cannot bypass the circuit breaker.
     - Counts 3 and 5 NEVER set `deps.loop_breaker_triggered` so the model gets turns to self-correct.
     - Count `>= 8` or `>= 3` consecutive 2-cycle / 3-cycle ping-pong sets `deps.loop_breaker_triggered = True`.
     """
     canonical = canonicalize_tool_args(args_payload)
+    all_cycle_len = _record_all_tool_signature(deps, tool_name, canonical)
+    if all_cycle_len is not None:
+        deps.loop_breaker_triggered = True
+        all_sigs = list(getattr(deps, "_all_op_signatures", []) or [])
+        recent_tools = [s.split(":", 1)[0] for s in all_sigs[-all_cycle_len:]]
+        return (
+            f"检测到连续 3 轮周期性往复调用（{all_cycle_len} 步乒乓循环: {' -> '.join(recent_tools)}），"
+            "已自动触发确定性熔断停止。\n"
+            "请停止在相同工具与参数组合之间来回切换，直接基于当前画布最新状态向用户总结交付或说明阻塞原因。"
+        )
+
     if tool_name in TRANSPARENT_LOOP_TOOLS:
         t_key = json.dumps([tool_name, canonical], ensure_ascii=False)
         prev_t_key = str(getattr(deps, "_transparent_repeat_key", "") or "")

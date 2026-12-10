@@ -309,14 +309,16 @@ export function HomeAuroraCanvas() {
     let rafId = 0;
     const startMs = performance.now();
 
+    const MOTION_SPEED = 1.65;
+
     const renderFrame = (nowMs: number) => {
-      const t = reducedMotion ? 1.4 : (nowMs - startMs) * 0.001;
+      const t = reducedMotion ? 1.4 : (nowMs - startMs) * 0.001 * MOTION_SPEED;
       ctx.clearRect(0, 0, width, height);
 
       const centerX = width * (0.5 + 0.03 * Math.sin(t * 0.3) + 0.016 * Math.cos(t * 0.2));
       const centerY = height * (0.47 + 0.026 * Math.cos(t * 0.26) + 0.014 * Math.sin(t * 0.18));
       const baseRadius = Math.min(width * 0.235, height * 0.335);
-      const globalHue = t * 0.095;
+      const globalHue = t * 0.078;
 
       ctx.globalCompositeOperation = isDark ? 'screen' : 'source-over';
 

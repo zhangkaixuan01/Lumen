@@ -10,8 +10,7 @@ import {
   uploadAssetFile,
 } from '@/lib/api';
 import {
-  enqueueNodeMutation,
-  flushPendingNodeMutations,
+  enqueueBatchNodeMutation,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -19,11 +18,84 @@ import type { LumenNode, NodeModality } from '@/types/canvas';
 
 let temporalGraphSyncChain: Promise<void> = Promise.resolve();
 
-function enqueueTemporalGraphSync(task: () => Promise<void>): void {
-  temporalGraphSyncChain = temporalGraphSyncChain
-    .catch(() => {})
-    .then(task)
-    .catch(() => {});
+function isCanvasModalOpen(runtime: ReturnType<typeof useRuntimeStore.getState>): boolean {
+  return (
+    runtime.settingsModalOpen ||
+    Boolean(useRequestEditModalStore.getState().target) ||
+    Boolean(document.querySelector('[aria-modal="true"]')) ||
+    runtime.shortcutsModalOpen ||
+    runtime.shareModalOpen ||
+    runtime.searchModalOpen ||
+    runtime.commentsModalOpen ||
+    runtime.storyboardOpen ||
+    runtime.characterModalOpen ||
+    Boolean(runtime.saveTemplateModalNodeIds) ||
+    Boolean(runtime.imageStudioNodeId) ||
+    Boolean(runtime.videoStudioNodeId) ||
+    Boolean(runtime.audioStudioNodeId)
+  );
+}
+
+type PersistedNodeSnapshot =
+  | {
+      kind: 'group';
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      title: string;
+      groupConfigJson: string;
+    }
+  | {
+      kind: 'media';
+      x: number;
+      y: number;
+      w: number | undefined;
+      h: number | undefined;
+      title: string;
+      executionMode: 'manual' | 'agent';
+      configJson: string;
+      outputJson: string;
+    };
+
+function snapshotPersistedNode(n: LumenNode): PersistedNodeSnapshot {
+  if (n.type === 'groupNode') {
+    return {
+      kind: 'group',
+      x: n.position.x,
+      y: n.position.y,
+      w: Number(n.style?.width ?? 0),
+      h: Number(n.style?.height ?? 0),
+      title: n.data.title || '新建组',
+      groupConfigJson: JSON.stringify({
+        is_group: true,
+        group_color: n.data.color ?? 'slate',
+        member_node_ids: n.data.memberNodeIds ?? [],
+      }),
+    };
+  }
+  const d = n.data;
+  return {
+    kind: 'media',
+    x: n.position.x,
+    y: n.position.y,
+    w: d.cardWidth,
+    h: d.cardHeight,
+    title: d.title,
+    executionMode: d.executionMode ?? 'manual',
+    configJson: JSON.stringify({
+      prompt: d.prompt ?? '',
+      model: d.model ?? null,
+      params: d.params ?? {},
+      pin_color: d.pinColor ?? null,
+      pin_colors: d.pinColors ?? [],
+      card_color: d.cardColor ?? 'default',
+      locked: Boolean(d.locked),
+      agent_name: d.agentName,
+      agent_color: d.agentColor,
+    }),
+    outputJson: JSON.stringify(d.output ?? null),
+  };
 }
 
 function buildNodeCreatePayloadFromLumen(n: LumenNode) {
@@ -89,8 +161,6 @@ export function useCanvasHotkeys(opts: {
   const { getViewportCenter } = opts;
 
   useEffect(() => {
-    let pasteHandledInTick = false;
-
     const handleCaptureKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -130,25 +200,7 @@ export function useCanvasHotkeys(opts: {
       }
 
       // Modals and studio editors own the keyboard while open (prevent accidental canvas actions)
-      if (
-        runtime.settingsModalOpen ||
-        Boolean(useRequestEditModalStore.getState().target) ||
-        Boolean(document.querySelector('[aria-modal="true"]'))
-      ) {
-        return;
-      }
-      if (
-        runtime.shortcutsModalOpen ||
-        runtime.shareModalOpen ||
-        runtime.searchModalOpen ||
-        runtime.commentsModalOpen ||
-        runtime.storyboardOpen ||
-        runtime.characterModalOpen ||
-        Boolean(runtime.saveTemplateModalNodeIds) ||
-        Boolean(runtime.imageStudioNodeId) ||
-        Boolean(runtime.videoStudioNodeId) ||
-        Boolean(runtime.audioStudioNodeId)
-      ) {
+      if (isCanvasModalOpen(runtime)) {
         return;
       }
 
@@ -203,19 +255,8 @@ export function useCanvasHotkeys(opts: {
 
       const runTemporalHistoryStep = (mode: 'undo' | 'redo') => {
         const beforeCanvas = useCanvasStore.getState();
-        const prevNodes = new Map(
-          beforeCanvas.nodes.map((n) => [
-            n.id,
-            {
-              x: n.position.x,
-              y: n.position.y,
-              w: n.type === 'groupNode' ? Number(n.style?.width ?? 0) : undefined,
-              h: n.type === 'groupNode' ? Number(n.style?.height ?? 0) : undefined,
-              model: n.type === 'mediaNode' ? n.data.model : undefined,
-              paramsJson:
-                n.type === 'mediaNode' ? JSON.stringify(n.data.params ?? {}) : undefined,
-            },
-          ]),
+        const prevNodes = new Map<string, PersistedNodeSnapshot>(
+          beforeCanvas.nodes.map((n) => [n.id, snapshotPersistedNode(n)]),
         );
         const stripEdgeCreatedAt = (raw?: unknown): Record<string, unknown> => {
           const next =
@@ -256,48 +297,96 @@ export function useCanvasHotkeys(opts: {
         }
         const createdNodesSnapshot = afterState.nodes.filter((n) => !prevNodes.has(n.id));
 
+        const modifiedNodePatches: {
+          id: string;
+          payload: Parameters<typeof updateCanvasNodeApi>[2];
+        }[] = [];
+
         for (const n of afterState.nodes) {
           const prev = prevNodes.get(n.id);
           if (!prev) continue;
-          const gw = n.type === 'groupNode' ? Number(n.style?.width ?? 0) : undefined;
-          const gh = n.type === 'groupNode' ? Number(n.style?.height ?? 0) : undefined;
-          const posChanged = prev.x !== n.position.x || prev.y !== n.position.y;
-          const sizeChanged = n.type === 'groupNode' && (prev.w !== gw || prev.h !== gh);
-          const nextParamsJson =
-            n.type === 'mediaNode' ? JSON.stringify(n.data.params ?? {}) : undefined;
-          const cfgChanged =
-            n.type === 'mediaNode' &&
-            (prev.model !== n.data.model || prev.paramsJson !== nextParamsJson);
-          if (posChanged || sizeChanged || cfgChanged) {
-            const patchPayload = {
-              ...(posChanged ? { position_x: n.position.x, position_y: n.position.y } : {}),
-              ...(sizeChanged && gw && gh ? { width: gw, height: gh } : {}),
-              ...(cfgChanged && n.type === 'mediaNode'
-                ? {
-                    config: {
-                      prompt: n.data.prompt,
-                      model: n.data.model ?? null,
-                      params: n.data.params ?? {},
-                      pin_color: n.data.pinColor ?? null,
-                      pin_colors: n.data.pinColors ?? [],
-                      card_color: n.data.cardColor ?? 'default',
-                      locked: Boolean(n.data.locked),
-                      agent_name: n.data.agentName,
-                      agent_color: n.data.agentColor,
-                    },
-                  }
-                : {}),
-            };
-            void enqueueNodeMutation(n.id, () => updateCanvasNodeApi(cid, n.id, patchPayload));
+          const next = snapshotPersistedNode(n);
+
+          if (prev.kind === 'group' && next.kind === 'group' && n.type === 'groupNode') {
+            const posChanged = prev.x !== next.x || prev.y !== next.y;
+            const sizeChanged = prev.w !== next.w || prev.h !== next.h;
+            const titleChanged = prev.title !== next.title;
+            const cfgChanged = prev.groupConfigJson !== next.groupConfigJson;
+            if (posChanged || sizeChanged || titleChanged || cfgChanged) {
+              modifiedNodePatches.push({
+                id: n.id,
+                payload: {
+                  ...(posChanged ? { position_x: next.x, position_y: next.y } : {}),
+                  ...(sizeChanged && next.w > 0 && next.h > 0
+                    ? { width: next.w, height: next.h }
+                    : {}),
+                  ...(titleChanged ? { title: next.title } : {}),
+                  ...(cfgChanged
+                    ? {
+                        config: {
+                          is_group: true,
+                          group_color: n.data.color ?? 'slate',
+                          member_node_ids: n.data.memberNodeIds ?? [],
+                        },
+                      }
+                    : {}),
+                },
+              });
+            }
+          } else if (prev.kind === 'media' && next.kind === 'media' && n.type === 'mediaNode') {
+            const posChanged = prev.x !== next.x || prev.y !== next.y;
+            const sizeChanged = prev.w !== next.w || prev.h !== next.h;
+            const titleChanged = prev.title !== next.title;
+            const modeChanged = prev.executionMode !== next.executionMode;
+            const cfgChanged = prev.configJson !== next.configJson;
+            const outputChanged = prev.outputJson !== next.outputJson;
+            if (posChanged || sizeChanged || titleChanged || modeChanged || cfgChanged || outputChanged) {
+              const d = n.data;
+              const hasOutput = Boolean(
+                d.output && (d.output.url || d.output.thumbnail_url || d.output.text),
+              );
+              modifiedNodePatches.push({
+                id: n.id,
+                payload: {
+                  ...(posChanged ? { position_x: next.x, position_y: next.y } : {}),
+                  ...(sizeChanged && typeof next.w === 'number' && typeof next.h === 'number'
+                    ? { width: next.w, height: next.h }
+                    : {}),
+                  ...(titleChanged ? { title: next.title } : {}),
+                  ...(modeChanged ? { execution_mode: next.executionMode } : {}),
+                  ...(cfgChanged
+                    ? {
+                        config: {
+                          prompt: d.prompt ?? '',
+                          model: d.model ?? null,
+                          params: d.params ?? {},
+                          pin_color: d.pinColor ?? null,
+                          pin_colors: d.pinColors ?? [],
+                          card_color: d.cardColor ?? 'default',
+                          locked: Boolean(d.locked),
+                          agent_name: d.agentName,
+                          agent_color: d.agentColor,
+                        },
+                      }
+                    : {}),
+                  ...(outputChanged
+                    ? {
+                        status: hasOutput ? 'done' : 'idle',
+                        output: (d.output as Record<string, unknown> | undefined) ?? {},
+                      }
+                    : {}),
+                },
+              });
+            }
           }
         }
 
-        // Serialize node create/delete + edge delete/create/update strictly in causal order
+        // Serialize ALL node/edge undo/redo mutations strictly through nodePatchQueue in causal order
         const afterEdgeIds = new Set(afterState.edges.map((ed) => ed.id));
-        const removedEdgeIds: string[] = [];
-        for (const [oldId] of prevEdges) {
+        const removedEdges: { id: string; source: string; target: string }[] = [];
+        for (const [oldId, oldEd] of prevEdges) {
           if (!afterEdgeIds.has(oldId)) {
-            removedEdgeIds.push(oldId);
+            removedEdges.push({ id: oldId, source: oldEd.source, target: oldEd.target });
           }
         }
         const edgesSnapshot = afterState.edges
@@ -317,11 +406,44 @@ export function useCanvasHotkeys(opts: {
             };
           });
 
-        enqueueTemporalGraphSync(async () => {
-          await flushPendingNodeMutations();
+        const changedEdges = edgesSnapshot.filter(
+          (item) =>
+            !item.prevEd ||
+            item.prevEd.source !== item.source ||
+            item.prevEd.target !== item.target ||
+            item.prevEd.sourceHandle !== item.sourceHandle ||
+            item.prevEd.targetHandle !== item.targetHandle ||
+            item.prevEd.metaJson !== item.curMetaJson,
+        );
+
+        if (
+          removedEdges.length === 0 &&
+          removedNodeIds.length === 0 &&
+          createdNodesSnapshot.length === 0 &&
+          modifiedNodePatches.length === 0 &&
+          changedEdges.length === 0
+        ) {
+          return;
+        }
+
+        const affectedNodeIds: string[] = [
+          ...removedNodeIds,
+          ...createdNodesSnapshot.map((n) => n.id),
+          ...modifiedNodePatches.map((m) => m.id),
+        ];
+        for (const re of removedEdges) {
+          affectedNodeIds.push(re.source, re.target);
+        }
+        for (const ce of changedEdges) {
+          affectedNodeIds.push(ce.source, ce.target);
+        }
+
+        const prevChain = temporalGraphSyncChain;
+        const syncPromise = enqueueBatchNodeMutation(affectedNodeIds, async () => {
+          await prevChain.catch(() => {});
           // 1. Delete removed edges first
-          for (const oldEdgeId of removedEdgeIds) {
-            await deleteCanvasEdgeApi(cid, oldEdgeId).catch(() => {});
+          for (const oldEdge of removedEdges) {
+            await deleteCanvasEdgeApi(cid, oldEdge.id).catch(() => {});
           }
           // 2. Delete removed nodes (`force=true`)
           for (const oldNid of removedNodeIds) {
@@ -331,8 +453,12 @@ export function useCanvasHotkeys(opts: {
           for (const newNd of createdNodesSnapshot) {
             await createCanvasNodeApi(cid, buildNodeCreatePayloadFromLumen(newNd)).catch(() => {});
           }
-          // 4. Create / update restored or modified edges
-          for (const item of edgesSnapshot) {
+          // 4. Persist all modified persisted fields (position, size, title, prompt, pinColors, locked, output, model, params, group config, etc.)
+          for (const modItem of modifiedNodePatches) {
+            await updateCanvasNodeApi(cid, modItem.id, modItem.payload).catch(() => {});
+          }
+          // 5. Create / update restored or modified edges
+          for (const item of changedEdges) {
             if (!item.prevEd) {
               await createCanvasEdgeApi(cid, {
                 id: item.id,
@@ -345,9 +471,6 @@ export function useCanvasHotkeys(opts: {
             } else {
               const endpointDiff =
                 item.prevEd.source !== item.source || item.prevEd.target !== item.target;
-              const handleDiff =
-                item.prevEd.sourceHandle !== item.sourceHandle ||
-                item.prevEd.targetHandle !== item.targetHandle;
               if (endpointDiff) {
                 await deleteCanvasEdgeApi(cid, item.id).catch(() => {});
                 await createCanvasEdgeApi(cid, {
@@ -358,7 +481,7 @@ export function useCanvasHotkeys(opts: {
                   target_handle: item.targetHandle,
                   ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
                 }).catch(() => {});
-              } else if (handleDiff || item.prevEd.metaJson !== item.curMetaJson) {
+              } else {
                 await updateCanvasEdgeApi(cid, item.id, {
                   source_handle: item.sourceHandle,
                   target_handle: item.targetHandle,
@@ -368,6 +491,7 @@ export function useCanvasHotkeys(opts: {
             }
           }
         });
+        temporalGraphSyncChain = syncPromise;
       };
 
       // Undo / Redo via zundo temporal store
@@ -386,14 +510,11 @@ export function useCanvasHotkeys(opts: {
         return;
       }
 
-      // Copy selected canvas nodes (preserve native copy when user highlights text)
+      // Copy selected canvas nodes (preserve native copy when user highlights text; let 'copy' event tag clipboard synchronously)
       if (mod && e.key.toLowerCase() === 'c') {
         const selText = window.getSelection()?.toString() ?? '';
         if (!selText) {
-          const copied = canvas.copySelectedNodes();
-          if (copied > 0) {
-            e.preventDefault();
-          }
+          canvas.copySelectedNodes({ clearOsClipboard: false });
         }
         return;
       }
@@ -419,22 +540,6 @@ export function useCanvasHotkeys(opts: {
           e.preventDefault();
           canvas.groupSelectedNodes(selMediaIds);
         }
-        return;
-      }
-
-      // Paste canvas nodes fallback when browser does not fire a 'paste' event on canvas focus
-      if (mod && e.key.toLowerCase() === 'v') {
-        if (!canvas.canEditActiveCanvas) return;
-        pasteHandledInTick = false;
-        window.setTimeout(() => {
-          if (
-            !pasteHandledInTick &&
-            useCanvasStore.getState().canEditActiveCanvas &&
-            useCanvasStore.getState().clipboardNodes.length > 0
-          ) {
-            useCanvasStore.getState().pasteClipboardNodes();
-          }
-        }, 0);
         return;
       }
 
@@ -600,31 +705,63 @@ export function useCanvasHotkeys(opts: {
       }
     };
 
+    const handleCopy = (e: ClipboardEvent) => {
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      const runtime = useRuntimeStore.getState();
+      if (runtime.refPickSession || isCanvasModalOpen(runtime)) return;
+      const selText = window.getSelection()?.toString() ?? '';
+      if (selText) return;
+      const canvas = useCanvasStore.getState();
+      const hasSelectedMedia = canvas.nodes.some(
+        (n) => Boolean(n.selected) && n.type === 'mediaNode' && !n.hidden,
+      );
+      if (!hasSelectedMedia) return;
+      if (e.clipboardData) {
+        e.clipboardData.setData('text/plain', '');
+        e.clipboardData.setData('application/x-lumen-nodes', '1');
+        e.preventDefault();
+      }
+    };
+
     const handlePaste = async (e: ClipboardEvent) => {
-      if (isEditableElement(e.target)) return;
-      if (
-        useRuntimeStore.getState().settingsModalOpen ||
-        Boolean(useRequestEditModalStore.getState().target) ||
-        Boolean(document.querySelector('[aria-modal="true"]'))
-      ) {
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      const runtime = useRuntimeStore.getState();
+      if (runtime.refPickSession || isCanvasModalOpen(runtime)) {
         return;
       }
       if (!useCanvasStore.getState().canEditActiveCanvas) return;
-      pasteHandledInTick = true;
-      const files = Array.from(e.clipboardData?.files ?? []);
-      if (files.length > 0) {
+
+      const clipboardData = e.clipboardData;
+      const isLumenNodesClipboard =
+        clipboardData?.getData('application/x-lumen-nodes') === '1';
+
+      const directFiles = Array.from(clipboardData?.files ?? []);
+      const files: File[] =
+        directFiles.length > 0
+          ? directFiles
+          : Array.from(clipboardData?.items ?? [])
+              .filter((item) => item.kind === 'file')
+              .map((item) => item.getAsFile())
+              .filter((f): f is File => Boolean(f));
+
+      if (!isLumenNodesClipboard && files.length > 0) {
         e.preventDefault();
+        const originCanvasId = useCanvasStore.getState().activeCanvasId;
         const center = getViewportCenter();
         for (let idx = 0; idx < files.length; idx += 1) {
           const file = files[idx];
           try {
             const uploaded = await uploadAssetFile(file);
+            const latestCanvas = useCanvasStore.getState();
+            if (latestCanvas.activeCanvasId !== originCanvasId || !latestCanvas.canEditActiveCanvas) {
+              return;
+            }
             const mType: NodeModality = file.type.startsWith('video/')
               ? 'video'
               : file.type.startsWith('audio/')
                 ? 'audio'
                 : 'image';
-            const nid = useCanvasStore.getState().addNode(
+            const nid = latestCanvas.addNode(
               mType,
               { x: center.x + idx * 44, y: center.y + idx * 44 },
               {
@@ -657,9 +794,19 @@ export function useCanvasHotkeys(opts: {
         return;
       }
 
-      if (useCanvasStore.getState().clipboardNodes.length > 0) {
+      const plainText = clipboardData?.getData('text/plain')?.trim() ?? '';
+      const canvasSnapForPaste = useCanvasStore.getState();
+      if (
+        !isLumenNodesClipboard &&
+        !canvasSnapForPaste.clipboardInternalPriority &&
+        plainText.length > 0
+      ) {
+        return;
+      }
+
+      if (canvasSnapForPaste.clipboardNodes.length > 0) {
         e.preventDefault();
-        useCanvasStore.getState().pasteClipboardNodes();
+        canvasSnapForPaste.pasteClipboardNodes();
       }
     };
 
@@ -667,12 +814,14 @@ export function useCanvasHotkeys(opts: {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('copy', handleCopy);
     window.addEventListener('paste', handlePaste);
     return () => {
       window.removeEventListener('keydown', handleCaptureKeyDown, true);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('copy', handleCopy);
       window.removeEventListener('paste', handlePaste);
       if (useRuntimeStore.getState().spacePanning) {
         useRuntimeStore.getState().setSpacePanning(false);

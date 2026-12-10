@@ -13,15 +13,20 @@ import re
 import socket
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
+import httpcore
 import httpx
 
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_ORIG_HTTPX_CLIENT = httpx.Client
 _LOCAL_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_CLOUD_IMDS_IPS = frozenset({"169.254.169.254", "100.100.100.200", "fd00:ec2::254"})
 _MIME_EXT_FALLBACKS: dict[str, str] = {
     "video/mp4": ".mp4",
     "video/quicktime": ".mov",
@@ -33,15 +38,84 @@ _MIME_EXT_FALLBACKS: dict[str, str] = {
 }
 
 
+def _strip_url_scheme_host(raw: str) -> str:
+    val = (raw or "").strip().rstrip("/")
+    if not val:
+        return ""
+    if not val.startswith(("http://", "https://")):
+        val = f"https://{val}"
+    try:
+        parsed = urlparse(val)
+    except ValueError:
+        return ""
+    return (parsed.hostname or "").strip().rstrip(".").lower()
+
+
+def _configured_storage_hosts() -> set[str]:
+    """Collect configured storage/CDN hostnames (never allowing loopback/unspecified/cloud IMDS)."""
+    try:
+        from app.core.config import get_settings
+
+        s = get_settings()
+    except Exception:
+        return set()
+
+    hosts: set[str] = set()
+    raw_values: list[str] = [
+        getattr(s, "storage_public_base_url", ""),
+        getattr(s, "tos_cdn_domain", ""),
+        getattr(s, "tos_endpoint", ""),
+        getattr(s, "s3_cdn_domain", ""),
+        getattr(s, "s3_endpoint_url", ""),
+        getattr(s, "oss_cdn_domain", ""),
+        getattr(s, "oss_endpoint", ""),
+    ]
+    tos_bucket = str(getattr(s, "tos_bucket", "") or "").strip()
+    tos_ep_host = _strip_url_scheme_host(str(getattr(s, "tos_endpoint", "") or ""))
+    if tos_bucket and tos_ep_host:
+        raw_values.append(f"{tos_bucket}.{tos_ep_host}")
+    oss_bucket = str(getattr(s, "oss_bucket", "") or "").strip()
+    oss_ep_host = _strip_url_scheme_host(str(getattr(s, "oss_endpoint", "") or ""))
+    if oss_bucket and oss_ep_host:
+        raw_values.append(f"{oss_bucket}.{oss_ep_host}")
+
+    blocked_literals = {"localhost", "localhost.localdomain", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"}
+    for raw in raw_values:
+        host = _strip_url_scheme_host(raw)
+        if not host or host in blocked_literals or host in _CLOUD_IMDS_IPS:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(host.split("%", 1)[0])
+            mapped = getattr(ip_obj, "ipv4_mapped", None)
+            eff = mapped if mapped is not None else ip_obj
+            if (
+                eff.is_loopback
+                or eff.is_link_local
+                or eff.is_unspecified
+                or eff.is_multicast
+                or str(eff) in _CLOUD_IMDS_IPS
+                or str(ip_obj) in _CLOUD_IMDS_IPS
+            ):
+                continue
+        except ValueError:
+            pass
+        hosts.add(host)
+    return hosts
+
+
 def _is_global_public_ip(raw_ip: str) -> bool:
     """Strict allowlist: unwrap IPv4-mapped IPv6 and require `ip.is_global`."""
     try:
         ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
     except ValueError:
         return False
+    if str(ip) in _CLOUD_IMDS_IPS:
+        return False
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None:
         ip = mapped
+        if str(ip) in _CLOUD_IMDS_IPS:
+            return False
     return bool(
         ip.is_global
         and not (
@@ -52,6 +126,399 @@ def _is_global_public_ip(raw_ip: str) -> bool:
             or ip.is_multicast
             or ip.is_unspecified
         )
+    )
+
+
+def _is_dev_tun_fake_ip(raw_ip: str) -> bool:
+    """Return True if `raw_ip` is in RFC 2544 TUN fake-IP range 198.18.0.0/15."""
+    try:
+        ip_obj = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+    return bool(ip_obj.version == 4 and ip_obj in _LOCAL_TUN_FAKE_IP_NET)
+
+
+def _allow_dev_tun_for_host(host: str) -> bool:
+    """Allow RFC 2544 TUN proxy fake-IP ONLY for domain names in non-production/non-staging envs."""
+    try:
+        from app.core.config import get_settings
+
+        if get_settings().app_env in ("production", "staging"):
+            return False
+    except Exception:
+        return False
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return False
+    except ValueError:
+        return True
+
+
+def _is_ip_allowed_for_host(
+    raw_ip: str,
+    *,
+    host: str,
+    allow_configured_storage: bool = False,
+) -> bool:
+    """Check whether a resolved IP is safe to connect to for `host`."""
+    clean_ip = raw_ip.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return False
+    if str(ip_obj) in _CLOUD_IMDS_IPS:
+        return False
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    eff_ip = mapped if mapped is not None else ip_obj
+    if (
+        eff_ip.is_loopback
+        or eff_ip.is_link_local
+        or eff_ip.is_unspecified
+        or eff_ip.is_multicast
+        or str(eff_ip) in _CLOUD_IMDS_IPS
+    ):
+        return False
+    if _is_global_public_ip(clean_ip):
+        return True
+    if _allow_dev_tun_for_host(host) and _is_dev_tun_fake_ip(clean_ip):
+        return True
+    if allow_configured_storage:
+        clean_host = (host or "").strip().strip("[]").rstrip(".").lower()
+        if clean_host and clean_host in _configured_storage_hosts():
+            return True
+    return False
+
+
+def _resolve_and_validate_ips_sync(
+    host: str,
+    port: int,
+    *,
+    allow_configured_storage: bool = False,
+) -> list[str]:
+    """Resolve `host` once, verify EVERY resolved IP is safe, and return deduplicated pinned IPs."""
+    clean_host = (host or "").strip().strip("[]").rstrip(".")
+    lower_host = clean_host.lower()
+    if (
+        not lower_host
+        or lower_host in ("localhost", "localhost.localdomain", "0.0.0.0", "metadata.google.internal")
+        or lower_host.endswith(".localhost")
+        or lower_host.isdigit()
+        or lower_host.startswith("0x")
+    ):
+        raise ValueError(f"Refusing to connect to unsafe host: {host}")
+
+    configured_hosts = _configured_storage_hosts() if allow_configured_storage else set()
+    if lower_host.endswith((".local", ".internal")) and lower_host not in configured_hosts:
+        raise ValueError(f"Refusing to connect to internal host: {host}")
+
+    # Direct IP literal check (no DNS needed)
+    try:
+        lit_ip = ipaddress.ip_address(clean_host.split("%", 1)[0])
+        if not _is_ip_allowed_for_host(
+            str(lit_ip),
+            host=lower_host,
+            allow_configured_storage=allow_configured_storage,
+        ):
+            raise ValueError(f"Refusing to connect to unsafe IP address: {host}")
+        return [str(lit_ip)]
+    except ValueError as exc:
+        if "Refusing to connect" in str(exc):
+            raise
+
+    if "." not in lower_host and lower_host not in configured_hosts:
+        raise ValueError(f"Refusing to connect to unqualified host: {host}")
+
+    try:
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise httpcore.ConnectError(f"DNS resolution failed for host: {clean_host}") from exc
+
+    if not infos:
+        raise httpcore.ConnectError(f"No IP addresses resolved for host: {clean_host}")
+
+    validated_ips: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0])
+        if not _is_ip_allowed_for_host(
+            raw_ip,
+            host=lower_host,
+            allow_configured_storage=allow_configured_storage,
+        ):
+            raise ValueError(
+                f"Refusing to connect to unsafe resolved IP {raw_ip} for host {clean_host}"
+            )
+        pinned = raw_ip.split("%", 1)[0]
+        if pinned not in seen:
+            seen.add(pinned)
+            validated_ips.append(pinned)
+
+    if not validated_ips:
+        raise httpcore.ConnectError(f"No valid IP addresses resolved for host: {clean_host}")
+    return validated_ips
+
+
+class SSRFSafeAsyncNetworkBackend(httpcore.AnyIOBackend):
+    """Async network backend that resolves DNS once, validates every IP, and pins TCP connect to the verified IP."""
+
+    def __init__(self, *, allow_configured_storage: bool = False) -> None:
+        super().__init__()
+        self.allow_configured_storage = allow_configured_storage
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        pinned_ips = await asyncio.to_thread(
+            _resolve_and_validate_ips_sync,
+            host,
+            port,
+            allow_configured_storage=self.allow_configured_storage,
+        )
+        last_exc: Exception | None = None
+        for pinned_ip in pinned_ips:
+            try:
+                return await super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise ValueError("Refusing to connect to Unix domain socket on SSRF-safe backend")
+
+
+class SSRFSafeSyncNetworkBackend(httpcore.SyncBackend):
+    """Sync network backend that resolves DNS once, validates every IP, and pins TCP connect to the verified IP."""
+
+    def __init__(self, *, allow_configured_storage: bool = False) -> None:
+        super().__init__()
+        self.allow_configured_storage = allow_configured_storage
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        pinned_ips = _resolve_and_validate_ips_sync(
+            host,
+            port,
+            allow_configured_storage=self.allow_configured_storage,
+        )
+        last_exc: Exception | None = None
+        for pinned_ip in pinned_ips:
+            try:
+                return super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        raise ValueError("Refusing to connect to Unix domain socket on SSRF-safe backend")
+
+
+class _SSRFSafeAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    """`httpx.AsyncHTTPTransport` backed by `SSRFSafeAsyncNetworkBackend` (preserves HTTP Host & TLS SNI)."""
+
+    def __init__(
+        self,
+        *,
+        allow_configured_storage: bool = False,
+        verify: Any = True,
+        cert: Any = None,
+        http1: bool = True,
+        http2: bool = False,
+        limits: httpx.Limits | None = None,
+        local_address: str | None = None,
+        retries: int = 0,
+        socket_options: Iterable[Any] | None = None,
+    ) -> None:
+        eff_limits = limits or httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=5.0,
+        )
+        ssl_context = httpx.create_ssl_context(verify=verify, cert=cert, trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=eff_limits.max_connections,
+            max_keepalive_connections=eff_limits.max_keepalive_connections,
+            keepalive_expiry=eff_limits.keepalive_expiry,
+            http1=http1,
+            http2=http2,
+            local_address=local_address,
+            retries=retries,
+            socket_options=socket_options,
+            network_backend=SSRFSafeAsyncNetworkBackend(
+                allow_configured_storage=allow_configured_storage
+            ),
+        )
+
+
+class _SSRFSafeSyncHTTPTransport(httpx.HTTPTransport):
+    """`httpx.HTTPTransport` backed by `SSRFSafeSyncNetworkBackend` (preserves HTTP Host & TLS SNI)."""
+
+    def __init__(
+        self,
+        *,
+        allow_configured_storage: bool = False,
+        verify: Any = True,
+        cert: Any = None,
+        http1: bool = True,
+        http2: bool = False,
+        limits: httpx.Limits | None = None,
+        local_address: str | None = None,
+        retries: int = 0,
+        socket_options: Iterable[Any] | None = None,
+    ) -> None:
+        eff_limits = limits or httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=5.0,
+        )
+        ssl_context = httpx.create_ssl_context(verify=verify, cert=cert, trust_env=False)
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=eff_limits.max_connections,
+            max_keepalive_connections=eff_limits.max_keepalive_connections,
+            keepalive_expiry=eff_limits.keepalive_expiry,
+            http1=http1,
+            http2=http2,
+            local_address=local_address,
+            retries=retries,
+            socket_options=socket_options,
+            network_backend=SSRFSafeSyncNetworkBackend(
+                allow_configured_storage=allow_configured_storage
+            ),
+        )
+
+
+_FORBIDDEN_SSRF_CLIENT_KWARGS = ("proxy", "proxies", "mounts", "transport")
+
+
+def create_ssrf_safe_async_client(
+    *,
+    timeout: float | httpx.Timeout | None = 30.0,
+    follow_redirects: bool = False,
+    allow_configured_storage: bool = False,
+    **kwargs: Any,
+) -> httpx.AsyncClient:
+    """Create an `httpx.AsyncClient` pinned against DNS rebinding TOCTOU SSRF.
+
+    If tests monkeypatch `httpx.AsyncClient`, cleanly delegates to the patched class.
+    """
+    for forbidden in _FORBIDDEN_SSRF_CLIENT_KWARGS:
+        if forbidden in kwargs:
+            raise ValueError(
+                f"Overriding '{forbidden}' is forbidden on SSRF-safe HTTP clients"
+            )
+    kwargs["trust_env"] = False
+    if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+        return httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            **kwargs,
+        )
+    verify = kwargs.pop("verify", True)
+    cert = kwargs.pop("cert", None)
+    http1 = kwargs.pop("http1", True)
+    http2 = kwargs.pop("http2", False)
+    limits = kwargs.pop("limits", None)
+    retries = kwargs.pop("retries", 0)
+    kwargs["transport"] = _SSRFSafeAsyncHTTPTransport(
+        allow_configured_storage=allow_configured_storage,
+        verify=verify,
+        cert=cert,
+        http1=http1,
+        http2=http2,
+        limits=limits,
+        retries=retries,
+    )
+    return httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        **kwargs,
+    )
+
+
+def create_ssrf_safe_sync_client(
+    *,
+    timeout: float | httpx.Timeout | None = 30.0,
+    follow_redirects: bool = False,
+    allow_configured_storage: bool = False,
+    **kwargs: Any,
+) -> httpx.Client:
+    """Create a synchronous `httpx.Client` pinned against DNS rebinding TOCTOU SSRF.
+
+    If tests monkeypatch `httpx.Client`, cleanly delegates to the patched class.
+    """
+    for forbidden in _FORBIDDEN_SSRF_CLIENT_KWARGS:
+        if forbidden in kwargs:
+            raise ValueError(
+                f"Overriding '{forbidden}' is forbidden on SSRF-safe HTTP clients"
+            )
+    kwargs["trust_env"] = False
+    if httpx.Client is not _ORIG_HTTPX_CLIENT:
+        return httpx.Client(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            **kwargs,
+        )
+    verify = kwargs.pop("verify", True)
+    cert = kwargs.pop("cert", None)
+    http1 = kwargs.pop("http1", True)
+    http2 = kwargs.pop("http2", False)
+    limits = kwargs.pop("limits", None)
+    retries = kwargs.pop("retries", 0)
+    kwargs["transport"] = _SSRFSafeSyncHTTPTransport(
+        allow_configured_storage=allow_configured_storage,
+        verify=verify,
+        cert=cert,
+        http1=http1,
+        http2=http2,
+        limits=limits,
+        retries=retries,
+    )
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        **kwargs,
     )
 
 
@@ -157,7 +624,12 @@ class StoredObject:
 class StorageObjectTooLargeError(ValueError):
     """Raised when a storage object exceeds the caller-requested `max_bytes` bound."""
 
-    def __init__(self, message: str = "Storage object exceeds max_bytes limit", *, actual_size: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str = "Storage object exceeds max_bytes limit",
+        *,
+        actual_size: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.actual_size = actual_size
 
@@ -244,8 +716,8 @@ class StorageProvider(ABC):
         is_mocked_http = httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT
         content_type = "application/octet-stream"
         body = b""
-        async with httpx.AsyncClient(
-            timeout=timeout_seconds, follow_redirects=False, trust_env=False
+        async with create_ssrf_safe_async_client(
+            timeout=timeout_seconds, follow_redirects=False
         ) as client:
             is_mocked_client = is_mocked_http or not isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
             completed = False

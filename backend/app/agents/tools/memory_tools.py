@@ -68,7 +68,7 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
     sig_cache: dict[str, tuple[str, str, str, str]] = getattr(deps, "_save_memory_call_sigs", None)
     if sig_cache is None:
         sig_cache = {}
-        setattr(deps, "_save_memory_call_sigs", sig_cache)
+        deps._save_memory_call_sigs = sig_cache  # type: ignore[attr-defined]
     if tc_id and tc_id in deps.executed_tool_calls:
         prev_sig = sig_cache.get(tc_id)
         if prev_sig is None or prev_sig == call_sig:
@@ -138,6 +138,12 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
             )
         except ValueError as exc:
             return _record_result(f"无法保存记忆：{exc}")
+        except Exception as exc:
+            try:
+                await deps.db.rollback()
+            except Exception:
+                pass
+            return _record_result(f"保存记忆失败（数据库已安全回滚）：{exc}")
 
     if res is None:
         eff_dup_scope = (
@@ -153,6 +159,26 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
         )
 
     eff_scope = str(res.get("effective_scope") or norm_scope)
+    if res.get("duplicate_replaced"):
+        rep_id = str(res.get("replaced_id") or replaces or "").strip()
+        proj_mems = getattr(deps, "project_memories", None)
+        if isinstance(proj_mems, list) and rep_id:
+            proj_mems[:] = [
+                m
+                for m in proj_mems
+                if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
+            ]
+        noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
+        await emit_step(
+            deps,
+            tool="save_memory",
+            summary=f"清理旧冲突记忆 [{rep_id}]",
+            tool_call_id=tc_id,
+        )
+        return _record_result(
+            f"该偏好已存在于{noun}中，已同步清理旧冲突记忆 [{rep_id}]。"
+        )
+
     saved = res["memory"]
     proj_mems = getattr(deps, "project_memories", None)
     if isinstance(proj_mems, list):
@@ -175,9 +201,12 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
         summary=f"{step_prefix}「{saved['text'][:24]}」",
         tool_call_id=tc_id,
     )
-    fallback_suffix = (
-        "（当前画布未归属项目文件夹，已自动存入本画布记忆）" if res.get("fallback_note") else ""
-    )
+    fallback_suffix = ""
+    if res.get("fallback_note"):
+        if res.get("fallback_reason") == "no_permission":
+            fallback_suffix = "（当前无该项目文件夹编辑权限，已自动存入本画布记忆）"
+        else:
+            fallback_suffix = "（当前画布未归属项目文件夹，已自动存入本画布记忆）"
     noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
     return _record_result(
         f"已保存{noun} [{saved['id']}] ({saved['category']})：{saved['text']}{fallback_suffix}"
@@ -216,9 +245,17 @@ async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> s
         if target_run is None or target_run.canvas_id != deps.canvas_id:
             return _with_reminder("未找到可撤销的上一次操作记录。")
         try:
-            res = await revert_run_changeset(db=db, run=target_run)
-        except RuntimeError as exc:
+            res = await revert_run_changeset(
+                db=db, run=target_run, actor_user_id=deps.requester_user_id
+            )
+        except (PermissionError, RuntimeError) as exc:
             return _with_reminder(str(exc))
+        except Exception as exc:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            return _with_reminder(f"撤销操作失败（数据库已安全回滚）：{exc}")
     await emit_step(
         deps,
         tool="revert_run",

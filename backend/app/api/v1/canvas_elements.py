@@ -146,6 +146,8 @@ async def delete_canvas_thread(
                 status_code=409,
                 detail="当前对话有其他协作者的任务正在执行中，无法删除",
             )
+    node_status_events: list[CanvasEvent] = []
+    stop_events: list[CanvasEvent] = []
     for ar in active_runs:
         ar.status = "cancelled"
         ar_tasks = list(
@@ -162,26 +164,60 @@ async def delete_canvas_thread(
             pt.status = "cancelled"
             if pt.target_node_id:
                 nd = await db.get(CanvasNode, pt.target_node_id)
-                if nd and nd.status in ("queued", "needs_review"):
-                    nd.status = "idle"
+                if nd and nd.status in ("queued", "planning", "needs_review"):
+                    out = dict(nd.output or {})
+                    versions = out.get("versions")
+                    has_output = bool(
+                        out.get("url")
+                        or str(out.get("text") or "").strip()
+                        or (
+                            isinstance(versions, list)
+                            and any(
+                                isinstance(v, dict)
+                                and (v.get("url") or str(v.get("text") or "").strip())
+                                for v in versions
+                            )
+                        )
+                    )
+                    new_status = "done" if has_output else "idle"
+                    if nd.status != new_status:
+                        nd.status = new_status
+                        node_status_events.append(
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=canvas_id,
+                                run_id=ar.id,
+                                node_id=nd.id,
+                                data={
+                                    "status": new_status,
+                                    "progress": 0,
+                                    "message": "已停止",
+                                },
+                            )
+                        )
         try:
             await set_run_cancelled(ar.id)
-            await _canvases_api.publish_canvas_event(
-                canvas_id,
-                CanvasEvent(
-                    type="run.stopped",
-                    canvas_id=canvas_id,
-                    run_id=ar.id,
-                    thread_id=thread_id,
-                    data={"status": "cancelled", "run_id": ar.id},
-                ),
-            )
         except Exception:
             pass
+        stop_events.append(
+            CanvasEvent(
+                type="run.stopped",
+                canvas_id=canvas_id,
+                run_id=ar.id,
+                thread_id=thread_id,
+                data={"status": "cancelled", "run_id": ar.id},
+            )
+        )
 
     await db.delete(thread)
     canvas.updated_at = datetime.now(UTC)
     await db.commit()
+
+    for ev in (*node_status_events, *stop_events):
+        try:
+            await _canvases_api.publish_canvas_event(canvas_id, ev)
+        except Exception:
+            pass
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

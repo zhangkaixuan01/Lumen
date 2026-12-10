@@ -38,7 +38,12 @@ from app.orchestration.agent_runner import (
     recover_orphaned_work,
     run_canvas_agent_session,
 )
-from app.orchestration.direct_runner import execute_node_directly
+from app.orchestration.direct_runner import (
+    ExecutionCancelledError,
+    NodeLockBusyError,
+    NodeLockLostError,
+    execute_node_directly,
+)
 from app.storage import get_storage_provider
 
 logger = logging.getLogger(__name__)
@@ -184,8 +189,12 @@ async def job_run_reception(
 
                 friendly_err = f"任务执行遇到未预期的后台异常：{err_summary[:300]}"
                 can_insert_msg = bool(fresh_run.thread_id) and (
-                    not is_pg or (await db.get(Thread, fresh_run.thread_id)) is not None
-                )
+                    await db.scalar(
+                        select(Thread.id)
+                        .where(Thread.id == fresh_run.thread_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ) is not None
                 err_msg_id: str | None = None
                 if can_insert_msg and fresh_run.thread_id:
                     err_msg_row = Message(
@@ -334,6 +343,25 @@ async def job_execute_node_direct(
                 inject_upstream_text=True,
             )
             return {"status": "done", "node_id": node_id, "output": output}
+        except (NodeLockBusyError, NodeLockLostError) as lock_exc:
+            logger.info(
+                "Skipping direct execution for node_id=%s due to lock contention/loss: %s",
+                node_id,
+                lock_exc,
+            )
+            await db.rollback()
+            return {
+                "status": "lock_busy" if isinstance(lock_exc, NodeLockBusyError) else "lock_lost",
+                "node_id": node_id,
+            }
+        except ExecutionCancelledError as cancel_exc:
+            logger.info(
+                "Direct execution cancelled for node_id=%s: %s",
+                node_id,
+                cancel_exc,
+            )
+            await db.rollback()
+            return {"status": "cancelled", "node_id": node_id}
         except Exception as exc:
             logger.exception("Unhandled error in job_execute_node_direct for node_id=%s", node_id)
             await db.rollback()

@@ -831,7 +831,7 @@ async def test_review_regressions_cross_tenant_steer_dag_cycle_and_create_gen_re
                 )
             ).json()
             anon_res = await client.get(f"/api/v1/canvases/{team_cvs['id']}/shared")
-            assert anon_res.status_code == 403
+            assert anon_res.status_code == 404
 
             # Inject private settings -> share -> verify `/shared` strips `memories`/`thread_summaries`/`comments`
             await client.patch(
@@ -1055,13 +1055,15 @@ async def test_agent_v9_dag_edge_sync_ordered_frames_local_b64_and_step_limit(
         )
     )
     png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
-    stored_png = await storage.put_bytes(png_bytes, object_key="refs/frame_a.png", content_type="image/png")
     models = get_registry_for_credentials(deepseek_api_key="sk-test", ark_api_key="")
 
     async with maker() as db:
         cvs = Canvas(title="v9 Upgrade Canvas")
         db.add(cvs)
         await db.flush()
+        stored_png = await storage.put_bytes(
+            png_bytes, object_key=f"canvas/{cvs.id}/frame_a.png", content_type="image/png"
+        )
         thd = Thread(canvas_id=cvs.id, role="reception_desk", title="总台")
         db.add(thd)
         await db.flush()

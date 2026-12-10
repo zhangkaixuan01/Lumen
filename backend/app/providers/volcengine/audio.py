@@ -34,7 +34,11 @@ from app.providers.base import (
     ProgressCallback,
 )
 from app.providers.volcengine.client import translate_volcengine_error
-from app.storage.base import _is_public_http_url, is_safe_remote_http_url
+from app.storage.base import (
+    _is_public_http_url,
+    create_ssrf_safe_async_client,
+    is_safe_remote_http_url,
+)
 
 logger = logging.getLogger(__name__)
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
@@ -685,23 +689,77 @@ class VolcengineAudioProvider(AudioProvider):
                     return None, None
                 current_url = srt_url
                 try:
-                    for _hop in range(5):
-                        if not await is_safe_remote_http_url(
-                            current_url, allow_unresolvable_mock=is_mocked_client
-                        ):
-                            logger.warning(
-                                "Blocked unsafe Seed Audio 1.5 SRT URL: %s", current_url
-                            )
-                            return None, srt_url
-                        if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
-                            async with client.stream(
-                                "GET",
-                                current_url,
-                                timeout=20.0,
-                                follow_redirects=False,
-                            ) as srt_resp:
+                    async with create_ssrf_safe_async_client(
+                        timeout=20.0,
+                        follow_redirects=False,
+                        allow_configured_storage=False,
+                    ) as srt_client:
+                        srt_is_mocked = is_mocked_client or not isinstance(
+                            srt_client, _ORIG_HTTPX_ASYNC_CLIENT
+                        )
+                        for _hop in range(5):
+                            if not await is_safe_remote_http_url(
+                                current_url, allow_unresolvable_mock=srt_is_mocked
+                            ):
+                                logger.warning(
+                                    "Blocked unsafe Seed Audio 1.5 SRT URL: %s", current_url
+                                )
+                                return None, srt_url
+                            if isinstance(srt_client, _ORIG_HTTPX_ASYNC_CLIENT):
+                                async with srt_client.stream(
+                                    "GET",
+                                    current_url,
+                                    timeout=20.0,
+                                    follow_redirects=False,
+                                ) as srt_resp:
+                                    if srt_resp.status_code in (301, 302, 303, 307, 308):
+                                        loc = srt_resp.headers.get("location", "").strip()
+                                        if not loc or _hop == 4:
+                                            logger.warning(
+                                                "Seed Audio 1.5 SRT redirect limit or missing Location for %s",
+                                                srt_url,
+                                            )
+                                            return None, srt_url
+                                        current_url = urljoin(current_url, loc)
+                                        continue
+                                    if not (200 <= srt_resp.status_code < 300):
+                                        logger.warning(
+                                            "Failed to fetch Seed Audio 1.5 SRT from %s: HTTP %s",
+                                            current_url,
+                                            srt_resp.status_code,
+                                        )
+                                        return None, srt_url
+                                    clen_raw = srt_resp.headers.get("content-length")
+                                    if clen_raw and clen_raw.isdigit() and int(clen_raw) > _MAX_SRT_BYTES:
+                                        logger.warning(
+                                            "Seed Audio 1.5 SRT exceeded %d bytes from %s",
+                                            _MAX_SRT_BYTES,
+                                            current_url,
+                                        )
+                                        return None, srt_url
+                                    chunks: list[bytes] = []
+                                    total = 0
+                                    async for chunk in srt_resp.aiter_bytes(chunk_size=65536):
+                                        total += len(chunk)
+                                        if total > _MAX_SRT_BYTES:
+                                            logger.warning(
+                                                "Seed Audio 1.5 SRT stream exceeded %d bytes from %s",
+                                                _MAX_SRT_BYTES,
+                                                current_url,
+                                            )
+                                            return None, srt_url
+                                        chunks.append(chunk)
+                                    decoded = b"".join(chunks).decode("utf-8-sig", errors="replace").strip()
+                                    return (decoded or None), srt_url
+                            else:
+                                srt_resp = await srt_client.get(
+                                    current_url,
+                                    timeout=20.0,
+                                    follow_redirects=False,
+                                )
+                                resp_headers = getattr(srt_resp, "headers", None) or {}
                                 if srt_resp.status_code in (301, 302, 303, 307, 308):
-                                    loc = srt_resp.headers.get("location", "").strip()
+                                    loc = str(resp_headers.get("location") or "").strip()
                                     if not loc or _hop == 4:
                                         logger.warning(
                                             "Seed Audio 1.5 SRT redirect limit or missing Location for %s",
@@ -717,73 +775,27 @@ class VolcengineAudioProvider(AudioProvider):
                                         srt_resp.status_code,
                                     )
                                     return None, srt_url
-                                clen_raw = srt_resp.headers.get("content-length")
-                                if clen_raw and clen_raw.isdigit() and int(clen_raw) > _MAX_SRT_BYTES:
-                                    logger.warning(
-                                        "Seed Audio 1.5 SRT exceeded %d bytes from %s",
-                                        _MAX_SRT_BYTES,
-                                        current_url,
-                                    )
-                                    return None, srt_url
-                                chunks: list[bytes] = []
-                                total = 0
-                                async for chunk in srt_resp.aiter_bytes(chunk_size=65536):
-                                    total += len(chunk)
-                                    if total > _MAX_SRT_BYTES:
+                                raw_bytes = getattr(srt_resp, "content", None)
+                                if isinstance(raw_bytes, (bytes, bytearray)):
+                                    if len(raw_bytes) > _MAX_SRT_BYTES:
                                         logger.warning(
-                                            "Seed Audio 1.5 SRT stream exceeded %d bytes from %s",
+                                            "Seed Audio 1.5 SRT exceeded %d bytes from %s",
                                             _MAX_SRT_BYTES,
                                             current_url,
                                         )
                                         return None, srt_url
-                                    chunks.append(chunk)
-                                decoded = b"".join(chunks).decode("utf-8-sig", errors="replace").strip()
-                                return (decoded or None), srt_url
-                        else:
-                            srt_resp = await client.get(
-                                current_url,
-                                timeout=20.0,
-                                follow_redirects=False,
-                            )
-                            resp_headers = getattr(srt_resp, "headers", None) or {}
-                            if srt_resp.status_code in (301, 302, 303, 307, 308):
-                                loc = str(resp_headers.get("location") or "").strip()
-                                if not loc or _hop == 4:
-                                    logger.warning(
-                                        "Seed Audio 1.5 SRT redirect limit or missing Location for %s",
-                                        srt_url,
-                                    )
-                                    return None, srt_url
-                                current_url = urljoin(current_url, loc)
-                                continue
-                            if not (200 <= srt_resp.status_code < 300):
-                                logger.warning(
-                                    "Failed to fetch Seed Audio 1.5 SRT from %s: HTTP %s",
-                                    current_url,
-                                    srt_resp.status_code,
-                                )
-                                return None, srt_url
-                            raw_bytes = getattr(srt_resp, "content", None)
-                            if isinstance(raw_bytes, (bytes, bytearray)):
-                                if len(raw_bytes) > _MAX_SRT_BYTES:
+                                    decoded = bytes(raw_bytes).decode("utf-8-sig", errors="replace").strip()
+                                    return (decoded or None), srt_url
+                                raw_txt = str(getattr(srt_resp, "text", "") or "")
+                                if len(raw_txt.encode("utf-8")) > _MAX_SRT_BYTES:
                                     logger.warning(
                                         "Seed Audio 1.5 SRT exceeded %d bytes from %s",
                                         _MAX_SRT_BYTES,
                                         current_url,
                                     )
                                     return None, srt_url
-                                decoded = bytes(raw_bytes).decode("utf-8-sig", errors="replace").strip()
+                                decoded = raw_txt.lstrip("\ufeff").strip()
                                 return (decoded or None), srt_url
-                            raw_txt = str(getattr(srt_resp, "text", "") or "")
-                            if len(raw_txt.encode("utf-8")) > _MAX_SRT_BYTES:
-                                logger.warning(
-                                    "Seed Audio 1.5 SRT exceeded %d bytes from %s",
-                                    _MAX_SRT_BYTES,
-                                    current_url,
-                                )
-                                return None, srt_url
-                            decoded = raw_txt.lstrip("\ufeff").strip()
-                            return (decoded or None), srt_url
                 except Exception as exc:
                     logger.warning("Failed to fetch Seed Audio 1.5 SRT from %s: %s", srt_url, exc)
                 return None, srt_url

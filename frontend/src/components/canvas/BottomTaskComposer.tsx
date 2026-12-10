@@ -38,6 +38,7 @@ import {
 import {
   FloatingDeleteConfirmationCards,
   FloatingWaitingApprovalCard,
+  formatConfirmResolvedToast,
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
 import {
@@ -89,6 +90,8 @@ import {
 } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  markRunTerminated,
+  parseChangesetSummary,
   placeAgentCursorForSend,
   resolveThreadIdForRun,
   useRuntimeStore,
@@ -97,6 +100,7 @@ import type {
   AgentClientAction,
   CharacterCardItem,
   LumenNode,
+  MessageAttachmentItem,
   NodeModality,
 } from '@/types/canvas';
 
@@ -111,45 +115,125 @@ function extractReferencedCharacterIds(
 ): string[] {
   if (!messageText || activeCards.length === 0) return [];
   const cardById = new Map<string, CharacterCardItem>();
-  const validCards: CharacterCardItem[] = [];
+  const tokenEntries: { token: string; cardId: string; isPrimary: boolean }[] = [];
   for (const c of activeCards) {
-    const cleanName = (c?.name || '').trim();
+    const cleanName = (c?.name || '').trim().replace(/^@+/, '');
     if (!cleanName || !c.id) continue;
     cardById.set(c.id, c);
-    validCards.push(c);
+    tokenEntries.push({ token: cleanName, cardId: c.id, isPrimary: true });
+    for (const rawAlias of c.aliases ?? []) {
+      const alias = (rawAlias || '').trim().replace(/^@+/, '');
+      if (alias && alias.toLowerCase() !== cleanName.toLowerCase()) {
+        tokenEntries.push({ token: alias, cardId: c.id, isPrimary: false });
+      }
+    }
   }
-  if (validCards.length === 0) return [];
+  if (tokenEntries.length === 0) return [];
+
+  tokenEntries.sort((a, b) => {
+    if (b.token.length !== a.token.length) return b.token.length - a.token.length;
+    const aTracked = Number(trackedIds.has(a.cardId));
+    const bTracked = Number(trackedIds.has(b.cardId));
+    if (bTracked !== aTracked) return bTracked - aTracked;
+    return Number(b.isPrimary) - Number(a.isPrimary);
+  });
+
+  const tokenToCardId = new Map<string, string>();
+  for (const entry of tokenEntries) {
+    const lower = entry.token.toLowerCase();
+    if (!tokenToCardId.has(lower)) {
+      tokenToCardId.set(lower, entry.cardId);
+    }
+  }
+
+  const claimed = new Array<boolean>(messageText.length).fill(false);
+  const isClaimed = (start: number, end: number): boolean => {
+    for (let i = start; i < end; i += 1) {
+      if (claimed[i]) return true;
+    }
+    return false;
+  };
+  const claim = (start: number, end: number): void => {
+    for (let i = start; i < end; i += 1) {
+      claimed[i] = true;
+    }
+  };
 
   const matchedIds = new Set<string>();
-  for (const [cid, trackedName] of trackedIds.entries()) {
-    const card = cardById.get(cid);
-    const nameToCheck = (card?.name || trackedName || '').trim();
-    if (card && nameToCheck && countMentionOccurrences(messageText, nameToCheck) > 0) {
-      matchedIds.add(card.id);
-    }
-  }
-
-  const sortedByLen = [...validCards].sort((a, b) => b.name.trim().length - a.name.trim().length);
-  const altPattern = sortedByLen
-    .map((c) => {
-      const clean = c.name.trim();
-      return `${escapeRegExp(clean)}${buildMentionRightGuard(clean)}`;
-    })
+  const orderedTokens = Array.from(tokenToCardId.keys());
+  const altPattern = orderedTokens
+    .map((tok) => `${escapeRegExp(tok)}${buildMentionRightGuard(tok)}`)
     .join('|');
   if (altPattern) {
-    const atRe = new RegExp(`@(${altPattern})`, 'g');
+    const atRe = new RegExp(`@(${altPattern})`, 'gi');
     let m: RegExpExecArray | null;
     while ((m = atRe.exec(messageText)) !== null) {
-      const hitName = m[1];
-      const found = sortedByLen.find((c) => c.name.trim() === hitName);
-      if (found?.id) matchedIds.add(found.id);
+      const start = m.index;
+      const end = start + m[0].length;
+      if (isClaimed(start, end)) continue;
+      const hitToken = (m[1] || '').toLowerCase();
+      const cid = tokenToCardId.get(hitToken);
+      if (cid) {
+        claim(start, end);
+        matchedIds.add(cid);
+      }
     }
   }
 
-  for (const c of sortedByLen) {
-    const clean = c.name.trim();
-    if (messageText.includes(`[${clean}]`) || messageText.includes(`「${clean}」`)) {
-      matchedIds.add(c.id);
+  const delimAltPattern = orderedTokens.map((tok) => escapeRegExp(tok)).join('|');
+  if (delimAltPattern) {
+    for (const pat of [
+      `\\[(${delimAltPattern})\\]`,
+      `「(${delimAltPattern})」`,
+      `【(${delimAltPattern})】`,
+    ]) {
+      const delimRe = new RegExp(pat, 'gi');
+      let m: RegExpExecArray | null;
+      while ((m = delimRe.exec(messageText)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (isClaimed(start, end)) continue;
+        const hitToken = (m[1] || '').toLowerCase();
+        const cid = tokenToCardId.get(hitToken);
+        if (cid) {
+          claim(start, end);
+          matchedIds.add(cid);
+        }
+      }
+    }
+  }
+
+  // Fallback for trackedIds ONLY against unclaimed spans after longest-first span-claiming
+  for (const [cid, trackedName] of trackedIds.entries()) {
+    if (matchedIds.has(cid)) continue;
+    const card = cardById.get(cid);
+    if (!card) continue;
+    const namesToCheck = Array.from(
+      new Set(
+        [
+          (card.name || '').trim().replace(/^@+/, ''),
+          (trackedName || '').trim().replace(/^@+/, ''),
+          ...(card.aliases ?? []).map((a) => (a || '').trim().replace(/^@+/, '')),
+        ].filter(Boolean),
+      ),
+    );
+    let hitUnclaimed = false;
+    for (const tok of namesToCheck) {
+      const re = new RegExp(`@${escapeRegExp(tok)}${buildMentionRightGuard(tok)}`, 'gi');
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(messageText)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (!isClaimed(start, end)) {
+          claim(start, end);
+          hitUnclaimed = true;
+          break;
+        }
+      }
+      if (hitUnclaimed) break;
+    }
+    if (hitUnclaimed) {
+      matchedIds.add(card.id);
     }
   }
 
@@ -389,6 +473,11 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const mediaTierMenuRef = useRef<HTMLDivElement | null>(null);
   const mentionLinkedNodesRef = useRef<Map<string, string>>(new Map());
   const mentionedCharacterIdsRef = useRef<Map<string, string>>(new Map());
+  const uploadedAttachmentsByNodeIdRef = useRef<Map<string, MessageAttachmentItem>>(new Map());
+
+  useEffect(() => {
+    uploadedAttachmentsByNodeIdRef.current.clear();
+  }, [activeCanvasId]);
 
   const setText = useCallback(
     (next: string | ((prev: string) => string)) => {
@@ -931,6 +1020,23 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     [setCanvasToolMode, showToast],
   );
 
+  const pendingLaunchByThreadRef = useRef<Map<string, string>>(new Map());
+  const cancelledLaunchIdsRef = useRef<Set<string>>(new Set());
+  const submitTaskToReceptionRef = useRef<
+    (
+      rawMessage: string,
+      opts?: {
+        bypassByok?: boolean;
+        explicitNodeIds?: string[];
+        explicitAnchor?: { x: number; y: number } | null;
+        explicitCharacterIds?: string[];
+        explicitAnnotations?: Record<string, unknown>[];
+        explicitAttachments?: MessageAttachmentItem[];
+        explicitThreadId?: string;
+      },
+    ) => Promise<boolean>
+  >(async () => false);
+
   const submitTaskToReception = async (
     rawMessage: string,
     opts?: {
@@ -939,6 +1045,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       explicitAnchor?: { x: number; y: number } | null;
       explicitCharacterIds?: string[];
       explicitAnnotations?: Record<string, unknown>[];
+      explicitAttachments?: MessageAttachmentItem[];
       explicitThreadId?: string;
     },
   ): Promise<boolean> => {
@@ -956,11 +1063,38 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         : selIds.length > 1
           ? `基于所选 ${selIds.length} 个参考素材进行画布分析与创作`
           : '');
-    if (!clean || !activeCanvasId) return false;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!clean || !originCanvasId) return false;
 
     if (clean === '停下' || clean === '停止' || clean.toLowerCase() === 'stop') {
-      if (effectiveRunId && effectiveRunId !== 'pending') {
-        await stopReceptionRunApi(activeCanvasId, effectiveRunId).catch(() => {});
+      const stopTid =
+        effectiveRunThreadId || validActiveThreadId || receptionThread?.id || '__default__';
+      const rt = useRuntimeStore.getState();
+      const targetRid = effectiveRunId && effectiveRunId !== 'pending' ? effectiveRunId : null;
+      if (targetRid) {
+        markRunTerminated(targetRid);
+      }
+      const pendingLaunchId = pendingLaunchByThreadRef.current.get(stopTid);
+      if (pendingLaunchId) {
+        cancelledLaunchIdsRef.current.add(pendingLaunchId);
+        rt.markPendingLaunchCancelled(stopTid, pendingLaunchId);
+      } else {
+        rt.markPendingLaunchCancelled(stopTid);
+      }
+      clearThreadStreaming(stopTid);
+      rt.clearQueuedSteers(stopTid);
+      if (targetRid) {
+        for (const [tid, st] of Object.entries(useRuntimeStore.getState().streamingByThread)) {
+          if (st.runId === targetRid) {
+            clearThreadStreaming(tid);
+          }
+        }
+      }
+      rt.clearActiveRunAnnotations(targetRid || undefined);
+      rt.setAgentCursor(null);
+      setActiveRun(targetRid, 'cancelled', stopTid);
+      if (targetRid) {
+        await stopReceptionRunApi(originCanvasId, targetRid).catch(() => {});
       }
       setText('');
       return true;
@@ -979,16 +1113,40 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       opts?.explicitAnnotations && opts.explicitAnnotations.length > 0
         ? opts.explicitAnnotations
         : undefined;
+    const wireAttachments: MessageAttachmentItem[] = [];
+    const consumedUploadNodeIds = new Set<string>();
+    if (opts?.explicitAttachments && opts.explicitAttachments.length > 0) {
+      for (const att of opts.explicitAttachments) {
+        wireAttachments.push({ ...att });
+        if (att.node_id) {
+          consumedUploadNodeIds.add(att.node_id);
+        }
+      }
+    } else {
+      for (const nid of selIds) {
+        const att = uploadedAttachmentsByNodeIdRef.current.get(nid);
+        if (att) {
+          wireAttachments.push({ ...att });
+          consumedUploadNodeIds.add(nid);
+        }
+      }
+    }
+    for (const nid of selIds) {
+      if (uploadedAttachmentsByNodeIdRef.current.has(nid)) {
+        consumedUploadNodeIds.add(nid);
+      }
+    }
 
     const curProvider = useRuntimeStore.getState().providerStatus;
     if (!opts?.bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
       setPendingByokAction(() =>
-        submitTaskToReception(clean, {
+        submitTaskToReceptionRef.current(clean, {
           bypassByok: true,
           explicitNodeIds: selIds,
           explicitAnchor: anchor,
           explicitCharacterIds: referencedCharacterIds,
           explicitAnnotations: rawAnnotations,
+          explicitAttachments: wireAttachments.length > 0 ? wireAttachments : undefined,
           explicitThreadId: opts?.explicitThreadId,
         }).then(() => undefined),
       );
@@ -1010,6 +1168,11 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             targetRunState.status !== 'stopped')),
     );
 
+    const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const launchKey = targetThreadId || '__default__';
+    pendingLaunchByThreadRef.current.set(launchKey, launchId);
+    useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
+
     const tempMsgId = `msg_u_${Date.now()}`;
     if (targetThreadId) {
       clearThreadSuggestions(targetThreadId);
@@ -1018,6 +1181,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         role: 'user',
         content: clean,
         selectedNodeIds: selIds,
+        ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         pointAnchor: anchor ?? undefined,
         characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
         ...(rawAnnotations
@@ -1042,6 +1206,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       pointAnchor: anchor ?? undefined,
       characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
       ...(rawAnnotations ? { rawAnnotations } : {}),
+      ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
     });
     mentionLinkedNodesRef.current.clear();
     mentionedCharacterIdsRef.current.clear();
@@ -1062,15 +1227,47 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
     try {
       await flushPendingNodeMutations();
-      const res = await triggerReceptionRun(activeCanvasId, clean, {
+      const rtPreFlight = useRuntimeStore.getState();
+      if (
+        useCanvasStore.getState().activeCanvasId !== originCanvasId ||
+        cancelledLaunchIdsRef.current.has(launchId) ||
+        rtPreFlight.isPendingLaunchCancelled(launchKey, launchId)
+      ) {
+        return false;
+      }
+      const res = await triggerReceptionRun(originCanvasId, clean, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: selIds,
+        ...(wireAttachments.length > 0
+          ? { attachments: wireAttachments as unknown as Record<string, unknown>[] }
+          : {}),
         pointAnchor: anchor,
         viewportRect: resolveViewportFlowRect(),
         ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
         ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
       });
       const resolvedTid = res.thread_id || targetThreadId;
+      const rtNow = useRuntimeStore.getState();
+      const launchCancelled =
+        cancelledLaunchIdsRef.current.has(launchId) ||
+        rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
+        Boolean(
+          resolvedTid &&
+            resolvedTid !== launchKey &&
+            rtNow.isPendingLaunchCancelled(resolvedTid, launchId),
+        );
+      const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
+      if (launchCancelled) {
+        if (res.run_id) {
+          markRunTerminated(res.run_id);
+          void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
+        }
+        if (!canvasChanged && res.message_id && resolvedTid) {
+          reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+        }
+        return false;
+      }
+      if (canvasChanged) return false;
       dismissFloatingAgentCard();
       if (res.thread_title && res.thread_id) {
         updateThreadTitle(res.thread_id, res.thread_title);
@@ -1090,8 +1287,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }
         setActiveRun(res.run_id, res.status, resolvedTid || undefined);
       }
+      for (const nid of consumedUploadNodeIds) {
+        uploadedAttachmentsByNodeIdRef.current.delete(nid);
+      }
       return true;
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
       if (targetThreadId && !targetHasLiveRun) {
         clearThreadStreaming(targetThreadId);
@@ -1111,8 +1312,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         });
       }
       return false;
+    } finally {
+      cancelledLaunchIdsRef.current.delete(launchId);
+      if (pendingLaunchByThreadRef.current.get(launchKey) === launchId) {
+        pendingLaunchByThreadRef.current.delete(launchKey);
+      }
     }
   };
+  submitTaskToReceptionRef.current = submitTaskToReception;
 
   const handleToggleDictation = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -1138,16 +1345,32 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       if (validItems.length === 0) return;
 
       setUploadingCount((c) => c + validItems.length);
+      const originCanvasId = useCanvasStore.getState().activeCanvasId;
       const createdIds: string[] = [];
       const baseCenter = getViewportCenter();
 
       for (let i = 0; i < validItems.length; i += 1) {
         const { file, modality } = validItems[i];
         try {
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+            continue;
+          }
           const uploaded = await uploadAssetApi(file, { spaceType: activeSpaceType });
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+            continue;
+          }
           const curNodes = useCanvasStore.getState().nodes;
           const pos = findNonOverlappingPosition(baseCenter, curNodes, i);
           const cleanName = file.name.replace(/\.[^.]+$/, '').slice(0, 28) || '上传素材';
+          const fallbackMime =
+            modality === 'video'
+              ? 'video/mp4'
+              : modality === 'audio'
+                ? 'audio/mpeg'
+                : modality === 'text'
+                  ? 'text/markdown'
+                  : 'image/png';
+          const resolvedMime = file.type || fallbackMime;
           const nid = addNode(modality, pos, {
             title: cleanName,
             executionMode: 'manual',
@@ -1155,7 +1378,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             output: {
               url: uploaded.url,
               thumbnail_url: uploaded.thumbnail_url || uploaded.url,
-              mime_type: file.type,
+              mime_type: resolvedMime,
               active_version: 1,
               versions: [
                 {
@@ -1164,25 +1387,40 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                   created_at: new Date().toISOString(),
                   url: uploaded.url,
                   thumbnail_url: uploaded.thumbnail_url || uploaded.url,
-                  mime_type: file.type,
+                  mime_type: resolvedMime,
                 },
               ],
             },
           });
           if (!nid) continue;
           setNodeRuntime(nid, { status: 'done', progress: 100 });
+          uploadedAttachmentsByNodeIdRef.current.set(nid, {
+            id: uploaded.id,
+            name: file.name,
+            url: uploaded.url,
+            thumbnail_url: uploaded.thumbnail_url || uploaded.url,
+            mime_type: resolvedMime,
+            media_type: uploaded.media_type || modality,
+            node_id: nid,
+          });
           createdIds.push(nid);
         } catch (err) {
-          setComposerBanner({
-            kind: 'error',
-            text: err instanceof Error ? err.message : '上传素材失败',
-          });
+          if (!originCanvasId || useCanvasStore.getState().activeCanvasId === originCanvasId) {
+            setComposerBanner({
+              kind: 'error',
+              text: err instanceof Error ? err.message : '上传素材失败',
+            });
+          }
         } finally {
           setUploadingCount((c) => Math.max(0, c - 1));
         }
       }
 
-      if (attachToComposer && createdIds.length > 0) {
+      if (
+        attachToComposer &&
+        createdIds.length > 0 &&
+        (!originCanvasId || useCanvasStore.getState().activeCanvasId === originCanvasId)
+      ) {
         const latestRefs = useRuntimeStore.getState().composerRefNodeIds;
         setComposerRefNodes(Array.from(new Set([...latestRefs, ...createdIds])));
         setExpanded(true);
@@ -1246,9 +1484,18 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     const targetTid = effectiveRunThreadId || validActiveThreadId || receptionThread?.id || undefined;
     const targetRid = effectiveRunId && effectiveRunId !== 'pending' ? effectiveRunId : null;
     const rt = useRuntimeStore.getState();
+    const launchKey = targetTid || '__default__';
+    const pendingLaunchId = pendingLaunchByThreadRef.current.get(launchKey);
+    if (pendingLaunchId) {
+      cancelledLaunchIdsRef.current.add(pendingLaunchId);
+      rt.markPendingLaunchCancelled(launchKey, pendingLaunchId);
+    } else {
+      rt.markPendingLaunchCancelled(launchKey);
+    }
     setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }));
     if (targetTid) {
       clearThreadStreaming(targetTid);
@@ -1276,10 +1523,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     rt.clearActiveRunAnnotations(targetRid || undefined);
     rt.setAgentCursor(null);
     setActiveRun(targetRid, 'cancelled', targetTid);
-    if (!activeCanvasId || !targetRid || stoppingRun) return;
+    if (!originCanvasId || !targetRid || stoppingRun) return;
     setStoppingRun(true);
     try {
-      await stopReceptionRunApi(activeCanvasId, targetRid);
+      await stopReceptionRunApi(originCanvasId, targetRid);
     } catch {
       // ignore if already finished
     } finally {
@@ -1292,7 +1539,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
     if (opts?.approvedTaskIds && opts.approvedTaskIds.length === 0) {
       await handleRejectWaitingRun(runId);
       return;
@@ -1301,7 +1549,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     setApprovingRunId(runId);
     try {
       await flushPendingNodeMutations();
-      const res = await approveRunGenerationsApi(activeCanvasId, runId, opts);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const res = await approveRunGenerationsApi(originCanvasId, runId, opts);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -1328,6 +1578,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             : '已确认，正在启动全部生成…',
       });
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
     } finally {
       setApprovingRunId((cur) => (cur === runId ? null : cur));
@@ -1339,11 +1590,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
     const targetTid = resolveThreadIdForRun(runId, validActiveThreadId || receptionThread?.id);
     setRejectingRunId(runId);
     try {
-      await rejectRunGenerationsApi(activeCanvasId, runId);
+      await rejectRunGenerationsApi(originCanvasId, runId);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -1367,6 +1620,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       });
       showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
     } finally {
       setRejectingRunId((cur) => (cur === runId ? null : cur));
@@ -1382,18 +1636,28 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || confirmingRequestId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || confirmingRequestId) return;
+    const conf = useRuntimeStore
+      .getState()
+      .pendingConfirmations.find((c) => c.requestId === requestId);
     setConfirmingRequestId(requestId);
     try {
-      const res = await confirmAgentActionApi(activeCanvasId, runId, requestId, approve);
+      const res = await confirmAgentActionApi(originCanvasId, runId, requestId, approve);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       resolvePendingConfirmation(requestId, res.approved);
-      if (res.approved) {
-        const cnt = res.deleted_node_ids?.length ?? 0;
-        showToast(cnt > 0 ? `已删除 ${cnt} 个节点（支持撤销）` : '已确认删除节点', 'success');
-      } else {
-        showToast('已取消该删除请求', 'info');
+      const summary = parseChangesetSummary(res.changeset_summary);
+      if (summary && summary.total > 0) {
+        useRuntimeStore.getState().patchRunChangesetSummary(runId, summary);
       }
+      const deletedCount =
+        res.deleted_count ?? res.deleted_ids?.length ?? res.deleted_node_ids?.length ?? 0;
+      showToast(
+        formatConfirmResolvedToast(res.kind ?? conf?.kind, deletedCount, res.approved),
+        res.approved ? 'success' : 'info',
+      );
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '处理确认失败', 'warning');
     } finally {
       setConfirmingRequestId(null);
@@ -1405,14 +1669,16 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || revertingRunId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || revertingRunId) return;
     if (hasActualLiveRun) {
       showToast('任务正在运行中，请先停止后再撤销', 'warning');
       return;
     }
     setRevertingRunId(runId);
     try {
-      const res = await revertReceptionRunApi(activeCanvasId, runId);
+      const res = await revertReceptionRunApi(originCanvasId, runId);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const skippedList = res.skipped ?? [];
       const skippedSummary =
         skippedList.length > 0
@@ -1422,7 +1688,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         showToast(
           skippedSummary
             ? `未能撤销任何变更（跳过 ${skippedList.length} 项：${skippedSummary}）`
-            : '没有可撤销的画布变更',
+            : '没有可撤销的变更',
           'warning',
         );
         return;
@@ -1430,11 +1696,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       markRunMessagesReverted(runId);
       showToast(
         skippedSummary
-          ? `已撤销 ${res.reverted} 项画布变更；跳过 ${skippedList.length} 项（${skippedSummary}）`
-          : `已撤销 ${res.reverted} 项画布变更`,
+          ? `已撤销 ${res.reverted} 项变更；跳过 ${skippedList.length} 项（${skippedSummary}）`
+          : `已撤销 ${res.reverted} 项变更`,
         skippedList.length > 0 ? 'warning' : 'success',
       );
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
     } finally {
       setRevertingRunId(null);
@@ -1666,7 +1933,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                 downloadingActionKey={downloadingActionKey}
                 nodesById={nodesById}
                 nodesByTitle={nodesByTitle}
-                isRunBusy={hasActualLiveRun}
+                isRunBusy={floatingHasInteractivePrompt ? false : hasActualLiveRun}
                 readOnly={!canEditActiveCanvas}
                 onFocusNode={onFocusNode}
                 onPreviewNode={(nodeId) => {
@@ -1826,6 +2093,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                       explicitAnchor: errorBannerMeta.retryInfo!.pointAnchor,
                       explicitCharacterIds: errorBannerMeta.retryInfo!.characterIds,
                       explicitAnnotations: errorBannerMeta.retryInfo!.rawAnnotations,
+                      explicitAttachments: errorBannerMeta.retryInfo!.attachments,
                     })
                   }
                   className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:text-accent cursor-pointer"

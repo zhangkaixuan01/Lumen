@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
+  Bookmark,
   Check,
   Clock,
   Crosshair,
   HelpCircle,
+  LayoutTemplate,
   Loader2,
   Lock,
   Sparkles,
   Trash2,
+  UserRound,
   X,
   Zap,
 } from 'lucide-react';
@@ -34,7 +37,13 @@ import {
 } from '@/lib/connectionValidator';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { AgentConfirmItem, NodeModality, TaskBoardItem } from '@/types/canvas';
+import type {
+  AgentConfirmDisplayItem,
+  AgentConfirmItem,
+  AgentConfirmKind,
+  NodeModality,
+  TaskBoardItem,
+} from '@/types/canvas';
 
 export interface SelectiveApproveOptions {
   approvedTaskIds?: string[];
@@ -500,6 +509,12 @@ export function InlineWaitingApprovalBanner({
       return acc;
     }
     const targetModel = resolveTierTargetModel(info.modality, info.modelSpec, targetTier);
+    if (
+      targetModel === info.modelSpec ||
+      (targetTier === 'economy' && isFlashNodeModel(info.modality, info.modelSpec))
+    ) {
+      return acc;
+    }
     const targetEst = estimateGenerationCostCny(info.modality, targetModel, info.mergedParams);
     return acc + (targetEst - info.estimatedCny);
   }, 0);
@@ -905,6 +920,191 @@ export function InlineWaitingApprovalBanner({
   );
 }
 
+export function formatConfirmResolvedToast(
+  kind: AgentConfirmKind | string | undefined,
+  deletedCount: number,
+  approved: boolean,
+): string {
+  if (!approved) {
+    return '已取消删除';
+  }
+  const count = Math.max(0, Math.floor(deletedCount || 0));
+  switch (kind) {
+    case 'delete_assets':
+      return count > 0 ? `已删除 ${count} 项素材（支持撤销）` : '已删除素材（支持撤销）';
+    case 'delete_character_cards':
+      return count > 1 ? `已删除 ${count} 张角色卡（支持撤销）` : '已删除角色卡（支持撤销）';
+    case 'delete_templates':
+      return count > 0 ? `已删除 ${count} 个模板（支持撤销）` : '已删除模板（支持撤销）';
+    case 'delete_nodes':
+    default:
+      return count > 0 ? `已删除 ${count} 个节点（支持撤销）` : '已确认执行删除';
+  }
+}
+
+function getConfirmCardMeta(conf: AgentConfirmItem) {
+  switch (conf.kind) {
+    case 'delete_assets': {
+      const count = conf.items?.length || conf.assetIds?.length || conf.titles.length || 1;
+      const isHistory = conf.deleteScope === 'history';
+      return {
+        Icon: Bookmark,
+        drawerTitle: isHistory ? '确认删除生成历史' : '确认删除素材',
+        floatingTitle: isHistory
+          ? `确认删除 ${count} 条生成历史？`
+          : `确认删除 ${count} 项素材？`,
+        confirmLabel: isHistory ? '删除历史' : '删除素材',
+      };
+    }
+    case 'delete_character_cards': {
+      const count = conf.items?.length || conf.cardIds?.length || conf.titles.length || 1;
+      const isProject = conf.scope === 'project' || conf.scope === 'folder';
+      return {
+        Icon: UserRound,
+        drawerTitle: isProject ? '确认删除项目角色卡' : '确认删除角色卡',
+        floatingTitle: isProject
+          ? `确认删除 ${count} 张项目角色卡？`
+          : `确认删除 ${count} 张角色卡？`,
+        confirmLabel: '删除角色卡',
+      };
+    }
+    case 'delete_templates': {
+      const count = conf.items?.length || conf.templateIds?.length || conf.titles.length || 1;
+      return {
+        Icon: LayoutTemplate,
+        drawerTitle: '确认删除工作流模板',
+        floatingTitle: `确认删除 ${count} 个工作流模板？`,
+        confirmLabel: '删除模板',
+      };
+    }
+    case 'delete_nodes':
+    default: {
+      const count = conf.items?.length || conf.nodeIds.length || conf.titles.length || 1;
+      return {
+        Icon: Trash2,
+        drawerTitle: '确认删除有内容的节点',
+        floatingTitle: `确认删除 ${count} 个有内容的节点？`,
+        confirmLabel: '确认删除',
+      };
+    }
+  }
+}
+
+function resolveConfirmDisplayItems(conf: AgentConfirmItem): AgentConfirmDisplayItem[] {
+  if (conf.items && conf.items.length > 0) {
+    return conf.items;
+  }
+  const fallbackIds =
+    conf.kind === 'delete_assets'
+      ? (conf.assetIds ?? [])
+      : conf.kind === 'delete_character_cards'
+        ? (conf.cardIds ?? [])
+        : conf.kind === 'delete_templates'
+          ? (conf.templateIds ?? [])
+          : conf.nodeIds;
+  const normalizedScope = conf.scope === 'folder' ? 'project' : conf.scope;
+  return conf.titles.map((title, idx) => ({
+    id: fallbackIds[idx] ?? '',
+    title,
+    ...(normalizedScope ? { scope: normalizedScope } : {}),
+  }));
+}
+
+function getConfirmItemBadges(
+  item: AgentConfirmDisplayItem,
+  conf: AgentConfirmItem,
+): string[] {
+  const badges: string[] = [];
+  if (item.scope === 'project' || item.scope === 'folder') {
+    badges.push('项目');
+  } else if (item.scope === 'canvas') {
+    badges.push('画布');
+  } else if (item.spaceType === 'team') {
+    badges.push('团队');
+  } else if (item.spaceType === 'personal') {
+    badges.push('个人');
+  } else if (
+    conf.kind === 'delete_character_cards' &&
+    (conf.scope === 'project' || conf.scope === 'folder')
+  ) {
+    badges.push('项目');
+  } else if (conf.kind === 'delete_character_cards' && conf.scope === 'canvas') {
+    badges.push('画布');
+  }
+
+  if (item.folder) {
+    badges.push(item.folder);
+  } else if (badges.length === 0 && item.subtitle) {
+    badges.push(item.subtitle);
+  }
+  return badges;
+}
+
+function ConfirmTargetChips({
+  conf,
+  onFocusNode,
+  compact = false,
+}: {
+  conf: AgentConfirmItem;
+  onFocusNode: (nodeId: string) => void;
+  compact?: boolean;
+}) {
+  const displayItems = resolveConfirmDisplayItems(conf);
+  if (displayItems.length === 0) return null;
+  const isClickableNode = conf.kind === 'delete_nodes';
+  const textSizeClass = compact ? 'text-[11px]' : 'text-[12px]';
+
+  return (
+    <div className="mt-2 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
+      {displayItems.map((item, idx) => {
+        const badges = getConfirmItemBadges(item, conf);
+        const content = (
+          <>
+            {item.thumbnailUrl && (
+              <img
+                src={item.thumbnailUrl}
+                alt={item.title}
+                className="h-4 w-4 shrink-0 rounded-[3px] object-cover"
+              />
+            )}
+            <span className="max-w-[160px] truncate">{item.title}</span>
+            {badges.map((badge, bIdx) => (
+              <span
+                key={`${conf.requestId}_b_${idx}_${bIdx}`}
+                className="max-w-[84px] shrink-0 truncate rounded-[4px] bg-panel/80 px-1 py-0.2 text-[10px] font-normal text-fg-faint"
+              >
+                {badge}
+              </span>
+            ))}
+          </>
+        );
+
+        if (isClickableNode && item.id) {
+          return (
+            <button
+              key={`${conf.requestId}_it_${idx}`}
+              type="button"
+              onClick={() => onFocusNode(item.id)}
+              className={`inline-flex max-w-full items-center gap-1.5 rounded-[6px] border border-line bg-control px-2 py-0.5 ${textSizeClass} font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer`}
+            >
+              {content}
+            </button>
+          );
+        }
+
+        return (
+          <span
+            key={`${conf.requestId}_it_${idx}`}
+            className={`inline-flex max-w-full items-center gap-1.5 rounded-[6px] border border-line bg-control px-2 py-0.5 ${textSizeClass} font-medium text-fg`}
+          >
+            {content}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export function DrawerDeleteConfirmationCards({
   confirmations,
   confirmingRequestId,
@@ -938,11 +1138,16 @@ export function DrawerDeleteConfirmationCards({
                     : 'border-line bg-control text-fg-faint'
                 }`}
               >
-                {conf.status === 'approved' ? '已确认删除' : '已取消'}
+                {conf.status === 'approved'
+                  ? '已确认删除'
+                  : conf.status === 'cancelled'
+                    ? '已自动取消'
+                    : '已取消'}
               </span>
             </div>
           );
         }
+        const { Icon, drawerTitle, confirmLabel } = getConfirmCardMeta(conf);
         return (
           <div
             key={conf.requestId}
@@ -950,34 +1155,14 @@ export function DrawerDeleteConfirmationCards({
           >
             <div className="flex items-start gap-2.5">
               <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-warn/14 text-warn">
-                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
               </span>
               <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-semibold text-fg">
-                  确认删除有内容的节点
-                </div>
+                <div className="text-[13px] font-semibold text-fg">{drawerTitle}</div>
                 <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
                   {conf.message}
                 </p>
-                {conf.titles.length > 0 && (
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {conf.titles.map((title, tIdx) => {
-                      const nid = conf.nodeIds[tIdx];
-                      return (
-                        <button
-                          key={`${conf.requestId}_t_${tIdx}`}
-                          type="button"
-                          onClick={() => {
-                            if (nid) onFocusNode(nid);
-                          }}
-                          className="rounded-[6px] border border-line bg-control px-2 py-0.5 text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer"
-                        >
-                          {title}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                <ConfirmTargetChips conf={conf} onFocusNode={onFocusNode} />
                 <div className="mt-3 flex items-center justify-end gap-2">
                   {readOnly ? (
                     <span className="text-[12px] font-medium text-warn">
@@ -1000,7 +1185,7 @@ export function DrawerDeleteConfirmationCards({
                         className="lm-press inline-flex h-7 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:opacity-50 cursor-pointer"
                       >
                         {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
-                        <span>确认删除</span>
+                        <span>{confirmLabel}</span>
                       </button>
                     </>
                   )}
@@ -1031,7 +1216,7 @@ export function FloatingDeleteConfirmationCards({
     <>
       {confirmations.map((conf) => {
         const isBusy = confirmingRequestId === conf.requestId;
-        const nodeCount = conf.nodeIds.length || conf.titles.length || 1;
+        const { Icon, floatingTitle, confirmLabel } = getConfirmCardMeta(conf);
         return (
           <div
             key={conf.requestId}
@@ -1039,36 +1224,18 @@ export function FloatingDeleteConfirmationCards({
             className="lumen-anim-pill-float pointer-events-auto w-full rounded-[12px] border border-warn/35 bg-elevated p-3.5 shadow-lm-md"
           >
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-2.5">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-warn/14 text-warn">
-                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </span>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-semibold text-fg tabular-nums">
-                    确认删除 {nodeCount} 个有内容的节点？
+                    {floatingTitle}
                   </div>
                   <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
                     {conf.message}
                   </p>
-                  {conf.titles.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {conf.titles.map((t, idx) => {
-                        const nid = conf.nodeIds[idx];
-                        return (
-                          <button
-                            key={`${conf.requestId}_${idx}`}
-                            type="button"
-                            onClick={() => {
-                              if (nid) onFocusNode(nid);
-                            }}
-                            className="rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg hover:border-line-strong hover:bg-hover cursor-pointer"
-                          >
-                            {t}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                  <ConfirmTargetChips conf={conf} onFocusNode={onFocusNode} compact />
                 </div>
               </div>
 
@@ -1094,7 +1261,7 @@ export function FloatingDeleteConfirmationCards({
                       className="lm-press inline-flex h-8 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:opacity-50 cursor-pointer"
                     >
                       {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
-                      <span>确认删除</span>
+                      <span>{confirmLabel}</span>
                     </button>
                   </>
                 )}
@@ -1315,7 +1482,12 @@ export function FloatingWaitingApprovalCard({
       return acc;
     }
     const targetM = resolveTierTargetModel(it.modality, it.modelSpec, targetTier);
-    if (targetM === it.modelSpec) return acc;
+    if (
+      targetM === it.modelSpec ||
+      (targetTier === 'economy' && isFlashNodeModel(it.modality, it.modelSpec))
+    ) {
+      return acc;
+    }
     return acc + (estimateGenerationCostCny(it.modality, targetM, it.mergedParams) - it.estimatedCny);
   }, 0);
 

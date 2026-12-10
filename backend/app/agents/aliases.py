@@ -170,6 +170,38 @@ class AliasRegistry:
         if ref and ref.strip() and node_id:
             self.ref_to_id[ref.strip()] = node_id
 
+    def unregister_node(self, node_id: str) -> None:
+        """Remove a deleted or ungrouped node ID from all internal alias, title, ref, and preference maps."""
+        nid = str(node_id or "").strip()
+        if not nid:
+            return
+        old_alias = self.id_to_alias.pop(nid, None)
+        if old_alias and self.alias_to_id.get(old_alias) == nid:
+            self.alias_to_id.pop(old_alias, None)
+        for al_k in [k for k, v in self.alias_to_id.items() if v == nid]:
+            self.alias_to_id.pop(al_k, None)
+        old_title = self.id_to_title.pop(nid, None)
+        if old_title and old_title in self.title_to_ids:
+            rem = [x for x in self.title_to_ids[old_title] if x != nid]
+            if rem:
+                self.title_to_ids[old_title] = rem
+            else:
+                self.title_to_ids.pop(old_title, None)
+        for t_k in list(self.title_to_ids.keys()):
+            if nid in self.title_to_ids[t_k]:
+                rem = [x for x in self.title_to_ids[t_k] if x != nid]
+                if rem:
+                    self.title_to_ids[t_k] = rem
+                else:
+                    self.title_to_ids.pop(t_k, None)
+        self.id_to_updated_ts.pop(nid, None)
+        for r_k in [k for k, v in self.ref_to_id.items() if v == nid]:
+            self.ref_to_id.pop(r_k, None)
+        if nid in self.node_order:
+            self.node_order = [x for x in self.node_order if x != nid]
+        if nid in self.preferred_ids:
+            self.preferred_ids = [x for x in self.preferred_ids if x != nid]
+
     def alias_of(self, node_id: str) -> str:
         return self.id_to_alias.get(node_id, node_id)
 
@@ -294,6 +326,7 @@ def sanitize_reply_aliases_with_links(
                 continue
 
         wrap_s, wrap_e = s, e
+        matched_brackets = False
         while (
             wrap_s > last_end
             and src[wrap_s - 1] == "["
@@ -302,14 +335,37 @@ def sanitize_reply_aliases_with_links(
         ):
             wrap_s -= 1
             wrap_e += 1
+            matched_brackets = True
 
         seg = src[last_end:wrap_s]
         out_parts.append(seg)
         cur_len += len(seg)
-        bracketed_title = f"[{title}]"
-        pass1_span_to_nid[(cur_len, cur_len + len(bracketed_title))] = nid
-        out_parts.append(bracketed_title)
-        cur_len += len(bracketed_title)
+        if (
+            not matched_brackets
+            and wrap_s == 0
+            and wrap_e < len(src)
+            and src[wrap_e] == "]"
+        ):
+            # Streaming boundary case: prior chunk already flushed `[` and held back the alias/ID,
+            # leaving `n1a2]` at index 0 of this chunk — emit `Title]` so stream stays `[Title]`.
+            wrap_e += 1
+            emitted = f"{title}]"
+            out_parts.append(emitted)
+            cur_len += len(emitted)
+        else:
+            if (
+                not matched_brackets
+                and wrap_s > last_end
+                and src[wrap_s - 1] == "["
+                and wrap_e == len(src)
+            ):
+                # Trailing `[n1a2` without closing `]` — absorb leading `[` to avoid `[[Title]`.
+                out_parts[-1] = seg[:-1]
+                cur_len -= 1
+            bracketed_title = f"[{title}]"
+            pass1_span_to_nid[(cur_len, cur_len + len(bracketed_title))] = nid
+            out_parts.append(bracketed_title)
+            cur_len += len(bracketed_title)
         last_end = wrap_e
 
     out_parts.append(src[last_end:])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,7 @@ from app.api.deps import (
     can_access_canvas,
     can_manage_canvas,
     can_manage_folder,
+    cancel_user_runs_on_canvases,
     cleanup_resource_permissions,
     get_accessible_canvas,
     get_editable_canvas,
@@ -46,11 +48,13 @@ from app.core.redis import (
     get_latest_stream_id,
     get_redis,
     publish_canvas_event,
+    set_run_cancelled,
 )
 from app.core.security import get_current_user
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
+from app.models.task import AgentRun, TaskItem
 from app.models.team import Team, TeamMember
 from app.models.thread import Thread
 from app.models.user import User
@@ -80,6 +84,157 @@ router = APIRouter(prefix="/canvases", tags=["canvases"])
 
 _LOCAL_PRESENCE_FALLBACK: dict[str, dict[str, dict[str, Any]]] = {}
 PRESENCE_TTL_SEC = 45.0
+
+
+async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
+    try:
+        await publish_canvas_event(canvas_id, event)
+    except Exception:
+        pass
+
+
+async def _get_team_member_and_owner_ids(db: AsyncSession, team_id: str | None) -> set[str]:
+    if not team_id:
+        return set()
+    uids: set[str] = set()
+    team = await db.get(Team, team_id)
+    if team is not None and team.owner_id:
+        uids.add(team.owner_id)
+    member_ids = (
+        await db.scalars(select(TeamMember.user_id).where(TeamMember.team_id == team_id))
+    ).all()
+    uids.update(uid for uid in member_ids if uid)
+    return uids
+
+
+async def cancel_runs_for_revoked_access(
+    db: AsyncSession,
+    canvas_ids: Sequence[str],
+    *,
+    keep_user_ids: set[str] | None = None,
+) -> list[CanvasEvent]:
+    """Cancel active AgentRuns on `canvas_ids` for users NOT in `keep_user_ids` (or all if None)."""
+    cids = [c for c in set(canvas_ids) if c]
+    if not cids:
+        return []
+
+    active_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun).where(
+                    AgentRun.canvas_id.in_(cids),
+                    AgentRun.status.in_(
+                        ("planning", "running", "waiting_generation", "waiting_approval")
+                    ),
+                )
+            )
+        ).all()
+    )
+    if not active_runs:
+        return []
+
+    events: list[CanvasEvent] = []
+    uids_to_cancel: set[str] = set()
+    unattributed_runs: list[AgentRun] = []
+
+    for run in active_runs:
+        req_uid = ((run.state or {}).get("run_config") or {}).get("requester_user_id")
+        if isinstance(req_uid, str) and req_uid:
+            if keep_user_ids is None or req_uid not in keep_user_ids:
+                uids_to_cancel.add(req_uid)
+        elif keep_user_ids is None:
+            unattributed_runs.append(run)
+
+    for uid in uids_to_cancel:
+        events.extend(await cancel_user_runs_on_canvases(db, user_id=uid, canvas_ids=cids))
+
+    for run in unattributed_runs:
+        try:
+            await set_run_cancelled(run.id)
+        except Exception:
+            pass
+        pending_tasks = list(
+            (
+                await db.scalars(
+                    select(TaskItem).where(
+                        TaskItem.run_id == run.id,
+                        TaskItem.status.in_(("pending", "ready")),
+                    )
+                )
+            ).all()
+        )
+        for pt in pending_tasks:
+            pt.status = "cancelled"
+        run.status = "cancelled"
+        events.append(
+            CanvasEvent(
+                type="run.stopped",
+                canvas_id=run.canvas_id,
+                run_id=run.id,
+                thread_id=run.thread_id,
+                data={"status": "cancelled", "run_id": run.id},
+            )
+        )
+
+    return events
+
+
+async def _prepare_relocated_canvas_revocations(
+    db: AsyncSession,
+    relocated_canvases: Sequence[Canvas],
+) -> tuple[list[CanvasEvent], list[CanvasEvent]]:
+    """Cancel active runs for users losing edit access and build SSE `canvas.access.revoked` events."""
+    cancel_events: list[CanvasEvent] = []
+    revoke_events: list[CanvasEvent] = []
+    team_members_cache: dict[str, set[str]] = {}
+    team_owner_cache: dict[str, str | None] = {}
+    folder_owner_cache: dict[str, str | None] = {}
+
+    for c in relocated_canvases:
+        keep_edit_uids: set[str] = set()
+        if c.user_id:
+            keep_edit_uids.add(c.user_id)
+        if c.folder_id:
+            if c.folder_id not in folder_owner_cache:
+                fld = await db.get(CanvasFolder, c.folder_id)
+                folder_owner_cache[c.folder_id] = fld.user_id if fld is not None else None
+            if folder_owner_cache[c.folder_id]:
+                keep_edit_uids.add(str(folder_owner_cache[c.folder_id]))
+
+        if c.space_type == "team" and c.team_id:
+            if c.team_id not in team_members_cache:
+                team_members_cache[c.team_id] = await _get_team_member_and_owner_ids(db, c.team_id)
+                tm = await db.get(Team, c.team_id)
+                team_owner_cache[c.team_id] = tm.owner_id if tm is not None else None
+            if team_owner_cache[c.team_id]:
+                keep_edit_uids.add(str(team_owner_cache[c.team_id]))
+            keep_view_uids = set(team_members_cache[c.team_id])
+            if c.user_id:
+                keep_view_uids.add(c.user_id)
+            revoke_data: dict[str, Any] = {
+                "revoke_all": True,
+                "except_user_id": c.user_id,
+                "except_user_ids": sorted(keep_view_uids),
+                "reason": "canvas_team_changed",
+            }
+        else:
+            revoke_data = {
+                "revoke_all": True,
+                "except_user_id": c.user_id,
+                "reason": "canvas_moved_to_personal",
+            }
+
+        cancel_events.extend(
+            await cancel_runs_for_revoked_access(db, [c.id], keep_user_ids=keep_edit_uids)
+        )
+        revoke_events.append(
+            CanvasEvent(
+                type="canvas.access.revoked",
+                canvas_id=c.id,
+                data=revoke_data,
+            )
+        )
+    return cancel_events, revoke_events
 
 
 class CanvasCharacterCardsUpdate(BaseModel):
@@ -283,9 +438,23 @@ async def batch_canvas_action(
                     detail="仅画布创建者可删除画布",
                 )
         del_cids = [c.id for c in canvases]
+        cancel_events = await cancel_runs_for_revoked_access(
+            db, del_cids, keep_user_ids=None
+        )
         await cleanup_resource_permissions(db, canvas_ids=del_cids)
         await db.execute(delete(Canvas).where(Canvas.id.in_(del_cids)))
         await db.commit()
+        for ev in cancel_events:
+            await _safe_publish(ev.canvas_id, ev)
+        for cid in del_cids:
+            await _safe_publish(
+                cid,
+                CanvasEvent(
+                    type="canvas.access.revoked",
+                    canvas_id=cid,
+                    data={"revoke_all": True, "reason": "canvas_deleted"},
+                ),
+            )
         return {"affected": len(canvases)}
 
     if payload.action == "move_to_folder":
@@ -319,7 +488,7 @@ async def batch_canvas_action(
                         require_canvas_owner(c, current_user.id)
             folder.updated_at = datetime.now(UTC)
 
-        cleanup_cids: list[str] = []
+        cleanup_canvases: list[Canvas] = []
         for c in canvases:
             old_space = c.space_type
             old_tid = c.team_id
@@ -333,12 +502,21 @@ async def batch_canvas_action(
             if (old_space == "team" and c.space_type == "personal") or (
                 old_tid is not None and old_tid != c.team_id
             ):
-                cleanup_cids.append(c.id)
+                cleanup_canvases.append(c)
             c.updated_at = datetime.now(UTC)
 
-        if cleanup_cids:
-            await cleanup_resource_permissions(db, canvas_ids=cleanup_cids)
+        cancel_events: list[CanvasEvent] = []
+        revoke_events: list[CanvasEvent] = []
+        if cleanup_canvases:
+            await cleanup_resource_permissions(
+                db, canvas_ids=[c.id for c in cleanup_canvases]
+            )
+            cancel_events, revoke_events = await _prepare_relocated_canvas_revocations(
+                db, cleanup_canvases
+            )
         await db.commit()
+        for ev in (*cancel_events, *revoke_events):
+            await _safe_publish(ev.canvas_id, ev)
         return {"affected": len(canvases)}
 
     if payload.action == "move_to_space":
@@ -361,7 +539,7 @@ async def batch_canvas_action(
                 if resolved_move_team_id != c.team_id and c.user_id != current_user.id:
                     require_canvas_owner(c, current_user.id)
 
-        cleanup_cids = []
+        cleanup_canvases = []
         for c in canvases:
             old_space = c.space_type
             old_tid = c.team_id
@@ -372,11 +550,20 @@ async def batch_canvas_action(
             if (old_space == "team" and c.space_type == "personal") or (
                 old_tid is not None and old_tid != c.team_id
             ):
-                cleanup_cids.append(c.id)
+                cleanup_canvases.append(c)
 
-        if cleanup_cids:
-            await cleanup_resource_permissions(db, canvas_ids=cleanup_cids)
+        cancel_events = []
+        revoke_events = []
+        if cleanup_canvases:
+            await cleanup_resource_permissions(
+                db, canvas_ids=[c.id for c in cleanup_canvases]
+            )
+            cancel_events, revoke_events = await _prepare_relocated_canvas_revocations(
+                db, cleanup_canvases
+            )
         await db.commit()
+        for ev in (*cancel_events, *revoke_events):
+            await _safe_publish(ev.canvas_id, ev)
         return {"affected": len(canvases)}
 
     raise HTTPException(status_code=400, detail="不支持的批量操作")
@@ -1000,15 +1187,23 @@ async def update_canvas(
         fallback_team = await resolve_accessible_team(db, current_user, None)
         canvas.team_id = fallback_team.id
 
+    cancel_events: list[CanvasEvent] = []
+    revoke_events: list[CanvasEvent] = []
     if (old_space_type == "team" and canvas.space_type == "personal") or (
         old_team_id is not None and old_team_id != canvas.team_id
     ):
         await cleanup_resource_permissions(db, canvas_ids=[canvas.id])
+        cancel_events, revoke_events = await _prepare_relocated_canvas_revocations(
+            db, [canvas]
+        )
 
     canvas.updated_at = datetime.now(UTC)
 
     await db.commit()
     await db.refresh(canvas)
+
+    for ev in (*cancel_events, *revoke_events):
+        await _safe_publish(ev.canvas_id, ev)
 
     if production_bible_changed:
         try:
@@ -1055,7 +1250,21 @@ async def delete_canvas(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="仅画布创建者可删除画布",
         )
-    await cleanup_resource_permissions(db, canvas_ids=[canvas.id])
+    cid = canvas.id
+    cancel_events = await cancel_runs_for_revoked_access(
+        db, [cid], keep_user_ids=None
+    )
+    await cleanup_resource_permissions(db, canvas_ids=[cid])
     await db.delete(canvas)
     await db.commit()
+    for ev in cancel_events:
+        await _safe_publish(ev.canvas_id, ev)
+    await _safe_publish(
+        cid,
+        CanvasEvent(
+            type="canvas.access.revoked",
+            canvas_id=cid,
+            data={"revoke_all": True, "reason": "canvas_deleted"},
+        ),
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -924,35 +924,98 @@ export function WorkspacePage() {
 
   const handleBatchDelete = async (targetCanvasIds: string[], targetFolderIds: string[] = []) => {
     if (targetCanvasIds.length === 0 && targetFolderIds.length === 0) return;
-    try {
-      if (targetFolderIds.length > 0) {
-        await Promise.all(targetFolderIds.map((fid) => deleteFolderApi(fid)));
-        for (const fid of targetFolderIds) {
-          cleanupDeletedFolder(fid);
+
+    const succeededFolderIds: string[] = [];
+    const failedFolderIds: string[] = [];
+    const errorMessages: string[] = [];
+
+    if (targetFolderIds.length > 0) {
+      const folderResults = await Promise.allSettled(
+        targetFolderIds.map(async (fid) => {
+          await deleteFolderApi(fid);
+          return fid;
+        }),
+      );
+      folderResults.forEach((res, idx) => {
+        const fid = targetFolderIds[idx];
+        if (res.status === 'fulfilled') {
+          succeededFolderIds.push(fid);
+        } else {
+          failedFolderIds.push(fid);
+          const msg =
+            res.reason instanceof Error ? res.reason.message : t.workspace.toastFolderDeleteFailed;
+          if (!errorMessages.includes(msg)) errorMessages.push(msg);
         }
+      });
+      for (const fid of succeededFolderIds) {
+        cleanupDeletedFolder(fid);
       }
-      if (targetCanvasIds.length > 0) {
+      if (succeededFolderIds.length > 0) {
+        const deletedFolderSet = new Set(succeededFolderIds);
+        setFolders((prev) => prev.filter((f) => !deletedFolderSet.has(f.id)));
+        setSelectedFolderIds((prev) => {
+          const next = new Set(prev);
+          for (const fid of succeededFolderIds) next.delete(fid);
+          return next;
+        });
+      }
+    }
+
+    let canvasesDeletedCount = 0;
+    let canvasesFailedCount = 0;
+    if (targetCanvasIds.length > 0) {
+      try {
         await batchCanvasesApi({ canvas_ids: targetCanvasIds, action: 'delete' });
+        canvasesDeletedCount = targetCanvasIds.length;
+        const deletedCanvasSet = new Set(targetCanvasIds);
+        setCanvases((prev) => prev.filter((c) => !deletedCanvasSet.has(c.id)));
+        setSelectedCanvasIds((prev) => {
+          const next = new Set(prev);
+          for (const cid of targetCanvasIds) next.delete(cid);
+          return next;
+        });
+      } catch (err) {
+        canvasesFailedCount = targetCanvasIds.length;
+        const msg = err instanceof Error ? err.message : t.workspace.toastBatchDeleteFailed;
+        if (!errorMessages.includes(msg)) errorMessages.push(msg);
       }
+    }
+
+    const totalSucceeded = succeededFolderIds.length + canvasesDeletedCount;
+    const totalFailed = failedFolderIds.length + canvasesFailedCount;
+
+    if (totalFailed === 0) {
       setSelectionMode(false);
       setSelectedCanvasIds(new Set());
       setSelectedFolderIds(new Set());
+    }
+
+    if (totalSucceeded > 0) {
       await loadWorkspaceData();
-      const totalDeleted = targetCanvasIds.length + targetFolderIds.length;
+    }
+
+    if (totalFailed > 0 && totalSucceeded > 0) {
+      const detail = errorMessages[0] ? `（${errorMessages[0]}）` : '';
+      showToast(
+        locale === 'en'
+          ? `Deleted ${totalSucceeded} items, ${totalFailed} failed${detail}`
+          : locale === 'zh-TW'
+            ? `已刪除 ${totalSucceeded} 項，${totalFailed} 項失敗${detail}`
+            : `已删除 ${totalSucceeded} 项，${totalFailed} 项失败${detail}`,
+        'warning',
+      );
+    } else if (totalFailed > 0) {
+      showToast(errorMessages[0] || t.workspace.toastBatchDeleteFailed, 'warning');
+    } else {
       showToast(
         targetFolderIds.length > 0
           ? locale === 'en'
-            ? `Deleted ${totalDeleted} items`
+            ? `Deleted ${totalSucceeded} items`
             : locale === 'zh-TW'
-              ? `已刪除 ${totalDeleted} 項`
-              : `已删除 ${totalDeleted} 项`
-          : t.workspace.toastBatchDeleted(targetCanvasIds.length),
+              ? `已刪除 ${totalSucceeded} 項`
+              : `已删除 ${totalSucceeded} 项`
+          : t.workspace.toastBatchDeleted(canvasesDeletedCount),
         'info',
-      );
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t.workspace.toastBatchDeleteFailed,
-        'warning',
       );
     }
   };

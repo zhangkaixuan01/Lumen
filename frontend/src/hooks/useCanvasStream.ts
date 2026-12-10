@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { bumpUserMemSeq } from '@/components/chat/CanvasMemoryPopover';
 import { formatTokens } from '@/components/chat/chatHelpers';
-import { fetchCanvasDetail, subscribeCanvasEvents } from '@/lib/api';
+import { fetchCanvasBootstrap, fetchCanvasDetail, subscribeCanvasEvents } from '@/lib/api';
 import { getClientId } from '@/lib/clientId';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
@@ -129,6 +129,7 @@ function wakeUpFromWaitingGeneration(
   runtime: ReturnType<typeof useRuntimeStore.getState>,
   threadId: string,
   runId: string,
+  isCurrentUser = true,
 ) {
   if (isRunTerminated(runId)) return;
   if (runId) {
@@ -141,7 +142,7 @@ function wakeUpFromWaitingGeneration(
       runtime.setActiveRun(runId, 'running', threadId || undefined);
     }
   }
-  if (useRuntimeStore.getState().composerBanner?.kind === 'waiting_generation') {
+  if (isCurrentUser && useRuntimeStore.getState().composerBanner?.kind === 'waiting_generation') {
     runtime.setComposerBanner(null);
   }
 }
@@ -194,10 +195,199 @@ export function useCanvasStream(canvasId: string) {
   useEffect(() => {
     if (!canvasId) return;
 
+    const originCanvasId = canvasId;
+    let disposed = false;
+    const isCanvasStillActive = () =>
+      !disposed && useCanvasStore.getState().activeCanvasId === originCanvasId;
+
+    let streamDisconnected = false;
+    let hiddenAt: number | null = null;
+    let reconcileTimer: number | null = null;
+    let reconcileInFlight = false;
+    let pendingReconcile = false;
+    let lastReconcileAt = 0;
+
+    const clearReconcileTimer = () => {
+      if (reconcileTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(reconcileTimer);
+        reconcileTimer = null;
+      }
+    };
+
+    const runReconcile = async () => {
+      if (!isCanvasStillActive()) return;
+      if (reconcileInFlight) {
+        pendingReconcile = true;
+        return;
+      }
+      reconcileInFlight = true;
+      pendingReconcile = false;
+      lastReconcileAt = Date.now();
+      try {
+        const boot = await fetchCanvasBootstrap(originCanvasId);
+        if (!isCanvasStillActive()) return;
+
+        const detail = boot.canvas;
+        const snapshot = boot.runtime;
+        const latestCanvas = useCanvasStore.getState();
+
+        // Remove nodes/edges deleted on server while disconnected (preserving in-flight local mutations)
+        const serverNodeIds = new Set((detail.nodes ?? []).map((n) => n.id));
+        const serverEdgeIds = new Set((detail.edges ?? []).map((e) => e.id));
+        const removedNodeIds = latestCanvas.nodes
+          .filter((n) => !serverNodeIds.has(n.id) && !latestCanvas.hasPendingNodeMutation(n.id))
+          .map((n) => n.id);
+        const removedEdgeIds = latestCanvas.edges
+          .filter(
+            (e) =>
+              !serverEdgeIds.has(e.id) &&
+              !latestCanvas.hasPendingNodeMutation(e.target) &&
+              !latestCanvas.hasPendingNodeMutation(e.source),
+          )
+          .map((e) => e.id);
+        if (removedNodeIds.length > 0 || removedEdgeIds.length > 0) {
+          latestCanvas.applyServerRemovals(removedNodeIds, removedEdgeIds);
+        }
+
+        const safeServerNodes = (detail.nodes ?? []).filter(
+          (n) => !latestCanvas.hasPendingNodeMutation(n.id),
+        );
+        const safeServerEdges = (detail.edges ?? []).filter(
+          (e) =>
+            !latestCanvas.hasPendingNodeMutation(e.source_node_id) &&
+            !latestCanvas.hasPendingNodeMutation(e.target_node_id),
+        );
+        latestCanvas.upsertServerNodesAndEdges(
+          safeServerNodes as unknown as Record<string, unknown>[],
+          safeServerEdges as unknown as Record<string, unknown>[],
+        );
+
+        const allThreads = snapshot?.threads ?? detail.threads;
+        runWithoutTemporalHistory(() => {
+          useCanvasStore.setState((s) => {
+            if (s.activeCanvasId !== originCanvasId) return s;
+            const nextThreads =
+              Array.isArray(allThreads) && allThreads.length > 0 ? allThreads : s.threads;
+            const activeStillExists = nextThreads.some((t) => t.id === s.activeThreadId);
+            const fallbackThread =
+              nextThreads.find((t) => t.role === 'reception_desk') ?? nextThreads[0];
+            const nextCanvases = detail.title
+              ? s.canvases.map((c) =>
+                  c.id === originCanvasId ? { ...c, title: detail.title } : c,
+                )
+              : s.canvases;
+            const hasFolderMems = Boolean(
+              detail.folder_id && Array.isArray(snapshot?.folder_memories),
+            );
+            const nextFolderMemsById =
+              hasFolderMems && detail.folder_id && snapshot?.folder_memories
+                ? { ...s.folderMemoriesById, [detail.folder_id]: snapshot.folder_memories }
+                : s.folderMemoriesById;
+            return {
+              canvases: nextCanvases,
+              threads: nextThreads,
+              activeThreadId: activeStillExists
+                ? s.activeThreadId
+                : (fallbackThread?.id ?? ''),
+              ...(hasFolderMems && detail.folder_id && snapshot?.folder_memories
+                ? {
+                    folderMemoriesById: nextFolderMemsById,
+                    activeFolderMemories:
+                      s.activeFolderId === detail.folder_id
+                        ? snapshot.folder_memories
+                        : s.activeFolderMemories,
+                  }
+                : {}),
+              ...(detail.folder_id && Array.isArray(snapshot?.folder_character_cards)
+                ? { folderCharacterCards: snapshot.folder_character_cards }
+                : {}),
+              ...(Array.isArray(snapshot?.canvas_character_cards)
+                ? { canvasCharacterCards: snapshot.canvas_character_cards }
+                : {}),
+            };
+          });
+        });
+
+        const resolvedCanEdit = detail.can_edit ?? snapshot?.can_edit;
+        if (resolvedCanEdit !== undefined) {
+          const resolvedRole: AccessRole =
+            detail.access_role ??
+            snapshot?.access_role ??
+            (resolvedCanEdit ? 'editor' : 'viewer');
+          useCanvasStore.getState().setActiveCanvasPermissions({
+            canEdit: resolvedCanEdit,
+            accessRole: resolvedRole,
+            pendingRequestId: resolvedCanEdit
+              ? null
+              : (detail.pending_request_id ?? snapshot?.pending_request_id ?? null),
+            ...(detail.folder_id &&
+            snapshot?.folder_can_edit !== undefined &&
+            snapshot.folder_can_edit !== null
+              ? {
+                  folderCanEdit: snapshot.folder_can_edit,
+                  ...(snapshot.folder_access_role
+                    ? { folderAccessRole: snapshot.folder_access_role }
+                    : {}),
+                  folderPendingRequestId: snapshot.folder_can_edit
+                    ? null
+                    : (snapshot.folder_pending_request_id ?? null),
+                }
+              : {}),
+          });
+        }
+
+        if (Array.isArray(snapshot?.comments)) {
+          useCanvasStore.getState().setServerComments(snapshot.comments);
+        }
+
+        if (snapshot) {
+          const initialStatuses: Record<string, NodeStatus> = {};
+          for (const n of detail.nodes ?? []) {
+            initialStatuses[n.id] = n.status;
+          }
+          useRuntimeStore
+            .getState()
+            .hydrateFromSnapshot(snapshot, initialStatuses, { preserveTransientUi: true });
+        }
+      } catch (err) {
+        if (!isCanvasStillActive()) return;
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 403 || status === 404) {
+          const msg =
+            status === 403
+              ? '该画布访问权限已变更，已返回工作台'
+              : '该画布不存在或已被删除，已返回工作台';
+          const rt = useRuntimeStore.getState();
+          rt.setComposerBanner({ kind: 'error', text: msg });
+          rt.showToast(msg, 'warning');
+          const latestCanvas = useCanvasStore.getState();
+          latestCanvas.setWorkspaceFolder(null);
+          latestCanvas.enterWorkspace({ space: 'personal', folder: null });
+        }
+      } finally {
+        reconcileInFlight = false;
+        if (pendingReconcile && isCanvasStillActive()) {
+          pendingReconcile = false;
+          scheduleReconcile(400);
+        }
+      }
+    };
+
+    const scheduleReconcile = (delayMs = 350) => {
+      if (!isCanvasStillActive() || typeof window === 'undefined') return;
+      clearReconcileTimer();
+      const cooldownRemaining = Math.max(0, 1500 - (Date.now() - lastReconcileAt));
+      reconcileTimer = window.setTimeout(() => {
+        reconcileTimer = null;
+        void runReconcile();
+      }, Math.max(delayMs, cooldownRemaining));
+    };
+
     const initialLastEventId = useRuntimeStore.getState().latestStreamId;
     const unsubscribe = subscribeCanvasEvents(
-      canvasId,
+      originCanvasId,
       (evt) => {
+        if (!isCanvasStillActive()) return;
         const runtime = useRuntimeStore.getState();
         const canvasStore = useCanvasStore.getState();
         const currentUserId = useAuthStore.getState().user?.id;
@@ -348,7 +538,12 @@ export function useCanvasStream(canvasId: string) {
           if (threadId && delta) {
             runtime.appendStreamingThinking(threadId, runId, delta);
           }
-          wakeUpFromWaitingGeneration(runtime, threadId, runId);
+          wakeUpFromWaitingGeneration(
+            runtime,
+            threadId,
+            runId,
+            isEventForCurrentUser(evt.data, currentUserId),
+          );
         } else if (evt.type === 'reception.message.delta') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const delta = String(evt.data.delta ?? '');
@@ -358,7 +553,12 @@ export function useCanvasStream(canvasId: string) {
           if (threadId && (delta || newSegment)) {
             runtime.appendStreamingText(threadId, runId, delta, newSegment);
           }
-          wakeUpFromWaitingGeneration(runtime, threadId, runId);
+          wakeUpFromWaitingGeneration(
+            runtime,
+            threadId,
+            runId,
+            isEventForCurrentUser(evt.data, currentUserId),
+          );
         } else if (evt.type === 'reception.message.reset_step') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const runId = resolveEventRunId(evt, threadId, runtime);
@@ -388,7 +588,12 @@ export function useCanvasStream(canvasId: string) {
           if (threadId && stepItem) {
             runtime.upsertStreamingStep(threadId, runId, stepItem);
           }
-          wakeUpFromWaitingGeneration(runtime, threadId, runId);
+          wakeUpFromWaitingGeneration(
+            runtime,
+            threadId,
+            runId,
+            isEventForCurrentUser(evt.data, currentUserId),
+          );
 
           const nodeIds = stepItem?.nodeIds ?? [];
           if (nodeIds.length > 0) {
@@ -481,11 +686,25 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'agent.confirm.resolved') {
           const requestId = String(evt.data.request_id ?? '');
           if (requestId) {
-            runtime.resolvePendingConfirmation(requestId, Boolean(evt.data.approved));
+            runtime.resolvePendingConfirmation(requestId, Boolean(evt.data.approved), {
+              cancelled: Boolean(evt.data.cancelled),
+            });
+          }
+          const threadId = resolveEventThreadId(
+            evt.thread_id ?? (typeof evt.data.thread_id === 'string' ? evt.data.thread_id : null),
+            canvasStore,
+            evt.run_id,
+            runtime,
+          );
+          const runId = resolveEventRunId(evt, threadId, runtime);
+          const parsedSummary = parseChangesetSummary(evt.data.changeset_summary);
+          if (runId && parsedSummary) {
+            runtime.patchRunChangesetSummary(runId, parsedSummary);
           }
         } else if (evt.type === 'run.waiting_generation') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const runId = resolveEventRunId(evt, threadId, runtime);
+          if (runId && isRunTerminated(runId)) return;
           const pendingTaskIds = Array.isArray(evt.data.pending_task_ids)
             ? evt.data.pending_task_ids.map(String)
             : [];
@@ -495,7 +714,9 @@ export function useCanvasStream(canvasId: string) {
           if (threadId) {
             runtime.setStreamingWaitingGeneration(threadId, runId, { pendingTaskIds, titles });
           }
-          runtime.setComposerBanner({ kind: 'waiting_generation', titles });
+          if (isEventForCurrentUser(evt.data, currentUserId)) {
+            runtime.setComposerBanner({ kind: 'waiting_generation', titles });
+          }
         } else if (evt.type === 'run.cost') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const runId = resolveEventRunId(evt, threadId, runtime);
@@ -557,13 +778,20 @@ export function useCanvasStream(canvasId: string) {
             });
           }
         } else if (evt.type === 'task.plan.created') {
+          const planRunId =
+            (evt.run_id ? String(evt.run_id) : '') ||
+            (typeof evt.data.run_id === 'string' ? evt.data.run_id : '');
+          if (planRunId && isRunTerminated(planRunId)) return;
           const rawTasks = (evt.data.tasks as Record<string, unknown>[] | undefined) ?? [];
           const mappedTasks: TaskBoardItem[] = rawTasks
             .map((t) => mapRawTaskBoardItem(t, evt.run_id, evt.thread_id, false))
             .filter((t) => Boolean(t.id));
           if (mappedTasks.length > 0) {
             runtime.upsertTaskBoardItems(mappedTasks);
-            if (!mappedTasks.some((t) => t.awaitingApproval)) {
+            if (
+              !mappedTasks.some((t) => t.awaitingApproval) &&
+              isEventForCurrentUser(evt.data, currentUserId)
+            ) {
               runtime.setComposerBanner({
                 kind: 'delivered',
                 agentText: `已派发 ${mappedTasks.length} 项并行生成任务`,
@@ -573,8 +801,7 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'reception.message.done') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const reply = String(evt.data.reply ?? evt.data.content ?? '');
-          const runId =
-            evt.run_id ?? (typeof evt.data.run_id === 'string' ? evt.data.run_id : undefined);
+          const runId = resolveEventRunId(evt, threadId, runtime) || undefined;
           const errorCode =
             typeof evt.data.error_code === 'string' && evt.data.error_code
               ? evt.data.error_code
@@ -696,7 +923,9 @@ export function useCanvasStream(canvasId: string) {
           }
 
           if (isInterim && !isError) {
-            runtime.setActiveRun(runId || null, 'waiting_generation', threadId || undefined);
+            if (!runId || !isRunTerminated(runId)) {
+              runtime.setActiveRun(runId || null, 'waiting_generation', threadId || undefined);
+            }
           } else {
             runtime.clearQueuedSteers(threadId || undefined);
             runtime.clearActiveRunAnnotations(runId || undefined);
@@ -806,6 +1035,7 @@ export function useCanvasStream(canvasId: string) {
             runtime.startThreadStreaming(threadId, evt.run_id);
           }
         } else if (evt.type === 'run.waiting_approval' && evt.run_id) {
+          if (isRunTerminated(evt.run_id)) return;
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const rawApprovalTasks = Array.isArray(evt.data.tasks)
             ? (evt.data.tasks as Record<string, unknown>[])
@@ -890,9 +1120,11 @@ export function useCanvasStream(canvasId: string) {
           runtime.clearQueuedSteers(threadId || undefined);
           runtime.clearActiveRunAnnotations(completedRunId || undefined);
           runtime.setActiveRun(completedRunId || null, 'completed', threadId || undefined);
-          runtime.setWaitingApprovalMinimized(false);
 
           const isInitiator = isEventForCurrentUser(evt.data, currentUserId);
+          if (isInitiator) {
+            runtime.setWaitingApprovalMinimized(false);
+          }
           const curCard = useRuntimeStore.getState().floatingAgentCard;
           const hasMatchingFloatingCard = Boolean(
             curCard && (!evt.run_id || !curCard.runId || curCard.runId === evt.run_id),
@@ -916,10 +1148,12 @@ export function useCanvasStream(canvasId: string) {
               nodeId: lastNodeId,
             });
           } else if (
+            isInitiator &&
             curBanner &&
             (curBanner.kind === 'delivered' ||
               curBanner.kind === 'waiting_generation' ||
-              curBanner.kind === 'waiting_approval')
+              (curBanner.kind === 'waiting_approval' &&
+                (!completedRunId || !curBanner.runId || curBanner.runId === completedRunId)))
           ) {
             runtime.setComposerBanner(null);
           }
@@ -947,7 +1181,6 @@ export function useCanvasStream(canvasId: string) {
           runtime.setActiveRun(evtRunId || null, 'failed', threadId || undefined);
           runtime.clearQueuedSteers(threadId || undefined);
           runtime.clearActiveRunAnnotations(evtRunId || undefined);
-          runtime.setWaitingApprovalMinimized(false);
           if (threadId) {
             const existingMsgs = useRuntimeStore.getState().messagesByThread[threadId] ?? [];
             const existingErr = existingMsgs.find(
@@ -976,6 +1209,7 @@ export function useCanvasStream(canvasId: string) {
             }
           }
           if (isEventForCurrentUser(evt.data, currentUserId)) {
+            runtime.setWaitingApprovalMinimized(false);
             runtime.setComposerBanner({
               kind: 'error',
               text: errMsg,
@@ -1005,10 +1239,13 @@ export function useCanvasStream(canvasId: string) {
               createdAt: evt.timestamp || new Date().toISOString(),
             });
           }
-          runtime.setComposerBanner({
-            kind: 'delivered',
-            agentText: '已停止后续未开始的任务',
-          });
+          if (isEventForCurrentUser(evt.data, currentUserId)) {
+            runtime.setWaitingApprovalMinimized(false);
+            runtime.setComposerBanner({
+              kind: 'delivered',
+              agentText: '已停止后续未开始的任务',
+            });
+          }
         } else if (evt.type === 'run.reverted') {
           const revertedRunId = String(evt.data.run_id || evt.run_id || '');
           if (revertedRunId) {
@@ -1154,6 +1391,10 @@ export function useCanvasStream(canvasId: string) {
               (evt.data.production_bible as ProductionBibleData | null | undefined) ?? null,
             );
           }
+        } else if (evt.type === 'library.assets.updated') {
+          runtime.bumpLibraryRefresh('assets');
+        } else if (evt.type === 'library.templates.updated') {
+          runtime.bumpLibraryRefresh('templates');
         } else if (evt.type === 'notification.created') {
           const targetUid =
             (typeof evt.data.user_id === 'string' && evt.data.user_id.trim()) ||
@@ -1212,7 +1453,9 @@ export function useCanvasStream(canvasId: string) {
               nextPendingId: string | null,
               isFolderScope: boolean,
             ) => {
+              if (!isCanvasStillActive()) return;
               const latestCanvas = useCanvasStore.getState();
+              const latestRuntime = useRuntimeStore.getState();
               const prevCanEdit = latestCanvas.canEditActiveCanvas;
               const explicitFolderCanEdit =
                 typeof evt.data.folder_can_edit === 'boolean'
@@ -1241,25 +1484,25 @@ export function useCanvasStream(canvasId: string) {
 
               if (!prevCanEdit && nextCanEdit) {
                 const unlockMsg = '作者已同意你的编辑申请，画布已解锁可编辑！';
-                runtime.setComposerBanner({ kind: 'delivered', agentText: unlockMsg });
-                runtime.showToast(unlockMsg, 'success');
+                latestRuntime.setComposerBanner({ kind: 'delivered', agentText: unlockMsg });
+                latestRuntime.showToast(unlockMsg, 'success');
                 playAgentChime('done');
               } else if (prevCanEdit && !nextCanEdit) {
                 const revokeMsg = '作者已将你的权限调整为只读浏览模式';
-                runtime.setCanvasToolMode('select');
-                runtime.cancelRefPickSession();
-                runtime.openImageStudio(null);
-                runtime.openVideoStudio(null);
-                runtime.openAudioStudio(null);
-                runtime.openSaveTemplateModal(null);
-                if (runtime.fullscreenNodeId) {
-                  runtime.openFullscreenNode(runtime.fullscreenNodeId, false);
+                latestRuntime.setCanvasToolMode('select');
+                latestRuntime.cancelRefPickSession();
+                latestRuntime.openImageStudio(null);
+                latestRuntime.openVideoStudio(null);
+                latestRuntime.openAudioStudio(null);
+                latestRuntime.openSaveTemplateModal(null);
+                if (latestRuntime.fullscreenNodeId) {
+                  latestRuntime.openFullscreenNode(latestRuntime.fullscreenNodeId, false);
                 }
-                runtime.setAssetDrawerOpen(false);
-                runtime.dismissFloatingAgentCard();
-                runtime.setMemorySavedBanner(null);
-                runtime.clearComposerRefNodes();
-                runtime.setPointAnchor(null);
+                latestRuntime.setAssetDrawerOpen(false);
+                latestRuntime.dismissFloatingAgentCard();
+                latestRuntime.setMemorySavedBanner(null);
+                latestRuntime.clearComposerRefNodes();
+                latestRuntime.setPointAnchor(null);
                 runWithoutTemporalHistory(() => {
                   useCanvasStore.setState((s) => ({
                     nodes: s.nodes.some((n) => n.selected)
@@ -1270,8 +1513,8 @@ export function useCanvasStream(canvasId: string) {
                       : s.edges,
                   }));
                 });
-                runtime.setComposerBanner({ kind: 'error', text: revokeMsg });
-                runtime.showToast(revokeMsg, 'warning');
+                latestRuntime.setComposerBanner({ kind: 'error', text: revokeMsg });
+                latestRuntime.showToast(revokeMsg, 'warning');
               }
             };
 
@@ -1295,8 +1538,9 @@ export function useCanvasStream(canvasId: string) {
                 evt.data.scope === 'folder',
               );
             } else {
-              void fetchCanvasDetail(canvasId)
+              void fetchCanvasDetail(originCanvasId)
                 .then((fresh) => {
+                  if (!isCanvasStillActive()) return;
                   const nextCanEdit = fresh.can_edit ?? true;
                   const nextRole: AccessRole =
                     fresh.access_role ?? (nextCanEdit ? 'editor' : 'viewer');
@@ -1314,10 +1558,61 @@ export function useCanvasStream(canvasId: string) {
       },
       initialLastEventId,
       (evId) => {
+        if (!isCanvasStillActive()) return;
         useRuntimeStore.getState().setLatestStreamId(evId);
+      },
+      {
+        onOpen: ({ isReconnect }) => {
+          if (!isCanvasStillActive()) return;
+          const shouldReconcile = streamDisconnected || isReconnect;
+          streamDisconnected = false;
+          if (shouldReconcile) {
+            scheduleReconcile(350);
+          }
+        },
+        onError: () => {
+          if (!isCanvasStillActive()) return;
+          streamDisconnected = true;
+        },
       },
     );
 
-    return unsubscribe;
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        hiddenAt = Date.now();
+        return;
+      }
+      const wasHiddenLongEnough = hiddenAt !== null && Date.now() - hiddenAt >= 5000;
+      hiddenAt = null;
+      if ((streamDisconnected || wasHiddenLongEnough) && isCanvasStillActive()) {
+        scheduleReconcile(350);
+      }
+    };
+
+    const handleOnline = () => {
+      if (isCanvasStillActive()) {
+        scheduleReconcile(400);
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline);
+    }
+
+    return () => {
+      disposed = true;
+      clearReconcileTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+      }
+      unsubscribe();
+    };
   }, [canvasId]);
 }

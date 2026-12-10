@@ -19,7 +19,7 @@ from app.agents.character_cards import (
 from app.agents.ops.serializers import sync_video_mode_params
 from app.api.deps import get_accessible_node, get_editable_node
 from app.core.database import get_db
-from app.core.redis import get_arq_pool
+from app.core.redis import get_arq_pool, is_node_locked
 from app.core.security import get_current_user
 from app.core.user_credentials import (
     require_user_credentials_for_generation,
@@ -648,7 +648,8 @@ async def polish_node_prompt_endpoint(
             i_names = "、".join((in_n.title or "参考图") for in_n in upstream_img_nodes[:2])
             if is_sa15:
                 a_ctx_bits.append(
-                    f"- 已连接上游参考图片：「{i_names}」（TI2A 模式，声音氛围与情绪须贴合画面场景，勿额外绑定参考音色）"
+                    f"- 已连接上游参考图片：「{i_names}」"
+                    "（TI2A 模式，声音氛围与情绪须贴合画面场景，勿额外绑定参考音色）"
                 )
             else:
                 a_ctx_bits.append(
@@ -786,6 +787,12 @@ async def execute_node_direct_endpoint(
     require_user_credentials_for_generation(
         current_user, modality=node.node_type, model_spec=eff_model
     )
+
+    if await is_node_locked(node.id, default_on_error=False):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该节点正在生成中，请勿重复提交",
+        )
 
     pool = await get_arq_pool()
     job = await pool.enqueue_job(

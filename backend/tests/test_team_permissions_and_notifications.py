@@ -1157,11 +1157,16 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             assert "撤权后绝密重命名" in owner_sse.text
 
             # 4. Cross-team `batch-zip`, asset listing/duplication, and `perception.py` isolation
+            tiny_png_a = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00"
+                b"\x00\x02\x00\x01\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
             team_up = await client.post(
                 "/api/v1/assets/upload",
                 headers=h_owner,
                 data={"space_type": "team", "team_id": team_a_id, "folder": "A组内部"},
-                files={"file": ("secret_ref.svg", b"<svg id='teamA'></svg>", "image/svg+xml")},
+                files={"file": ("secret_ref.png", tiny_png_a, "image/png")},
             )
             assert team_up.status_code == 201
             team_a_asset_id = team_up.json()["id"]
@@ -1169,12 +1174,12 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
 
             canvas_file_dir = storage_root / "canvas" / owner_root_cid
             canvas_file_dir.mkdir(parents=True, exist_ok=True)
-            (canvas_file_dir / "board.svg").write_bytes(b"<svg id='canvasA'></svg>")
-            canvas_local_url = f"/static/storage/canvas/{owner_root_cid}/board.svg"
+            (canvas_file_dir / "board.png").write_bytes(tiny_png_a)
+            canvas_local_url = f"/static/storage/canvas/{owner_root_cid}/board.png"
             await client.patch(
                 f"/api/v1/canvases/{owner_root_cid}/nodes/{owner_node_id}",
                 headers=h_owner,
-                json={"output": {"url": canvas_local_url, "mime_type": "image/svg+xml"}},
+                json={"output": {"url": canvas_local_url, "mime_type": "image/png"}},
             )
 
             # Outsider (has their own default team, NOT in `team_a`) gets empty list, 404 duplicate, and 400 batch-zip!

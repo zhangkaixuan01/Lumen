@@ -40,6 +40,11 @@ from app.services.video_clip import (
     resolve_subtitle_text_and_node,
 )
 from app.storage import StorageProvider, get_storage_provider
+from app.storage.auth import (
+    extract_storage_object_key,
+    is_internal_storage_url,
+    is_storage_object_key_authorized,
+)
 
 ROUGH_CUT_MAX_BYTES = 150 * 1024 * 1024
 UNGENERATED_VIDEO_DETAIL = (
@@ -94,6 +99,16 @@ class RoughCutExportRequest(BaseModel):
     clip_audio_mode: Literal["keep", "duck", "mute"] = "duck"
     save_to_canvas: bool = True
     title: str = Field(default="分镜粗剪成片", max_length=200)
+
+
+def _safe_finite_float(val: Any, default: float) -> float:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _is_svg_output(out: dict[str, Any]) -> bool:
@@ -236,6 +251,8 @@ def _run_ffmpeg_pipeline_sync(
 
     norm_paths: list[Path] = []
     fallback_dur_sum = 0.0
+    has_vo_track = audio_path is not None and audio_path.is_file()
+    has_bgm_track = bgm_path is not None and bgm_path.is_file()
 
     for idx, clip_path in enumerate(clip_paths):
         has_audio, _ = probed_clips[idx]
@@ -332,12 +349,13 @@ def _run_ffmpeg_pipeline_sync(
                     "128k",
                     str(norm_path),
                 ]
-        elif has_audio:
-            af_args = (
-                ["-af", f"apad=whole_dur={target_seg_dur:.3f},atrim=0:{target_seg_dur:.3f}"]
-                if pad_sec > 0.05
-                else []
-            )
+        elif has_audio and clip_audio_mode != "mute":
+            af_parts: list[str] = []
+            if clip_audio_mode == "duck" and has_bgm_track and not has_vo_track:
+                af_parts.append("volume=-14dB")
+            if pad_sec > 0.05:
+                af_parts.append(f"apad=whole_dur={target_seg_dur:.3f},atrim=0:{target_seg_dur:.3f}")
+            af_args = ["-af", ",".join(af_parts)] if af_parts else []
             cmd = [
                 ffmpeg_exe,
                 "-y",
@@ -415,8 +433,6 @@ def _run_ffmpeg_pipeline_sync(
     concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
     final_path = work_dir / "final.mp4"
-    has_vo_track = audio_path is not None and audio_path.is_file()
-    has_bgm_track = bgm_path is not None and bgm_path.is_file()
 
     if not has_vo_track and not has_bgm_track:
         concat_cmd = [
@@ -470,7 +486,7 @@ def _run_ffmpeg_pipeline_sync(
         timeline_dur = max(1.0, joined_dur if joined_dur > 0 else fallback_dur_sum, global_vo_dur)
         fade_out_d = min(1.2, max(0.2, timeline_dur * 0.15))
         fade_out_st = max(0.0, timeline_dur - fade_out_d)
-        clamped_bgm_db = max(-36.0, min(0.0, float(bgm_volume_db)))
+        clamped_bgm_db = max(-36.0, min(0.0, _safe_finite_float(bgm_volume_db, -12.0)))
 
         if has_vo_track and not has_bgm_track:
             assert audio_path is not None
@@ -525,51 +541,8 @@ def _run_ffmpeg_pipeline_sync(
                 f"[1:a]atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,"
                 f"afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}"
             )
-            mix_succeeded = False
-            if has_any_clip_vo or any(ha for ha, _ in probed_clips):
-                base_trim_db = min(-3.0, clamped_bgm_db + 6.0)
-                duck_fc = (
-                    f"{bgm_prep},volume={base_trim_db:.1f}dB[bgm_pre];"
-                    f"[0:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_fg];"
-                    "[bgm_pre][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=35:release=350[bgm_duck];"
-                    "[vo_fg][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
-                )
-                sc_res = run_ffmpeg_killable(
-                    [
-                        ffmpeg_exe,
-                        "-y",
-                        "-hide_banner",
-                        "-i",
-                        str(joined_path),
-                        "-stream_loop",
-                        "-1",
-                        "-i",
-                        str(bgm_path),
-                        "-filter_complex",
-                        duck_fc,
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "[aout]",
-                        "-c:v",
-                        "copy",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "160k",
-                        "-movflags",
-                        "+faststart",
-                        str(final_path),
-                    ],
-                    timeout=180,
-                )
-                mix_succeeded = sc_res.returncode == 0 and final_path.is_file()
-
-            if not mix_succeeded:
-                fallback_fc = (
-                    f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];"
-                    "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
-                )
+            if clip_audio_mode == "mute" and not has_any_clip_vo:
+                pure_bgm_fc = f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[aout]"
                 mres = run_ffmpeg_killable(
                     [
                         ffmpeg_exe,
@@ -582,7 +555,7 @@ def _run_ffmpeg_pipeline_sync(
                         "-i",
                         str(bgm_path),
                         "-filter_complex",
-                        fallback_fc,
+                        pure_bgm_fc,
                         "-map",
                         "0:v:0",
                         "-map",
@@ -602,6 +575,87 @@ def _run_ffmpeg_pipeline_sync(
                 if mres.returncode != 0 or not final_path.is_file():
                     err_tail = (mres.stderr or "").strip()[-300:]
                     raise RuntimeError(f"BGM 混音合成失败：{err_tail}")
+            else:
+                mix_succeeded = False
+                should_sidechain_bgm = has_any_clip_vo or (
+                    clip_audio_mode == "keep" and any(ha for ha, _ in probed_clips)
+                )
+                if should_sidechain_bgm:
+                    base_trim_db = min(-3.0, clamped_bgm_db + 6.0)
+                    duck_fc = (
+                        f"{bgm_prep},volume={base_trim_db:.1f}dB[bgm_pre];"
+                        f"[0:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_fg];"
+                        "[bgm_pre][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=35:release=350[bgm_duck];"
+                        "[vo_fg][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                    )
+                    sc_res = run_ffmpeg_killable(
+                        [
+                            ffmpeg_exe,
+                            "-y",
+                            "-hide_banner",
+                            "-i",
+                            str(joined_path),
+                            "-stream_loop",
+                            "-1",
+                            "-i",
+                            str(bgm_path),
+                            "-filter_complex",
+                            duck_fc,
+                            "-map",
+                            "0:v:0",
+                            "-map",
+                            "[aout]",
+                            "-c:v",
+                            "copy",
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            "160k",
+                            "-movflags",
+                            "+faststart",
+                            str(final_path),
+                        ],
+                        timeout=180,
+                    )
+                    mix_succeeded = sc_res.returncode == 0 and final_path.is_file()
+
+                if not mix_succeeded:
+                    fallback_fc = (
+                        f"{bgm_prep},volume={clamped_bgm_db:.1f}dB[bgm];"
+                        "[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                    )
+                    mres = run_ffmpeg_killable(
+                        [
+                            ffmpeg_exe,
+                            "-y",
+                            "-hide_banner",
+                            "-i",
+                            str(joined_path),
+                            "-stream_loop",
+                            "-1",
+                            "-i",
+                            str(bgm_path),
+                            "-filter_complex",
+                            fallback_fc,
+                            "-map",
+                            "0:v:0",
+                            "-map",
+                            "[aout]",
+                            "-c:v",
+                            "copy",
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            "160k",
+                            "-movflags",
+                            "+faststart",
+                            str(final_path),
+                        ],
+                        timeout=180,
+                    )
+                    if mres.returncode != 0 or not final_path.is_file():
+                        err_tail = (mres.stderr or "").strip()[-300:]
+                        raise RuntimeError(f"BGM 混音合成失败：{err_tail}")
         else:
             # Dual-Track Voiceover (`[1:a]`) + Loop/Fade BGM (`[2:a]`) with automatic ducking!
             assert audio_path is not None and bgm_path is not None
@@ -983,15 +1037,30 @@ async def export_storyboard_rough_cut(
                         await asyncio.to_thread(tmp_bgm.write_bytes, bmedia.data)
                         bgm_path = tmp_bgm
                 elif eff_bgm_url and str(eff_bgm_url).strip():
+                    bgm_url_clean = str(eff_bgm_url).strip()
+                    bgm_authorized_internal = False
+                    if is_internal_storage_url(bgm_url_clean, storage=store):
+                        bgm_obj_key = extract_storage_object_key(bgm_url_clean, storage=store)
+                        if not bgm_obj_key or not await is_storage_object_key_authorized(
+                            bgm_obj_key,
+                            db=db,
+                            requester_user_id=requester_user_id,
+                            canvas_id=canvas_id,
+                        ):
+                            raise HTTPException(
+                                status_code=403, detail="无权访问该内部存储 BGM 音频文件"
+                            )
+                        bgm_authorized_internal = True
                     try:
                         bgm_path = await asyncio.to_thread(
                             load_studio_media_to_path_sync,
-                            str(eff_bgm_url).strip(),
+                            bgm_url_clean,
                             tmpdir,
                             filename_prefix="src_bgm_url",
                             default_ext=".mp3",
                             storage=store,
                             max_bytes=ROUGH_CUT_MAX_BYTES,
+                            authorized_internal=bgm_authorized_internal,
                         )
                     except Exception as exc:
                         raise HTTPException(status_code=400, detail=f"无法加载 BGM 链接：{exc}") from exc
@@ -1004,11 +1073,8 @@ async def export_storyboard_rough_cut(
                     r_hint = str(v_out.get("ratio") or v_params.get("ratio") or "").strip()
                     if r_hint:
                         node_ratio_hints.append(r_hint)
-                    try:
-                        ow = float(v_out.get("width") or 0)
-                        oh = float(v_out.get("height") or 0)
-                    except (TypeError, ValueError):
-                        ow, oh = 0.0, 0.0
+                    ow = _safe_finite_float(v_out.get("width"), 0.0)
+                    oh = _safe_finite_float(v_out.get("height"), 0.0)
                     if ow > 0 and oh > 0:
                         node_dim_hints.append((int(round(ow)), int(round(oh))))
 
@@ -1042,8 +1108,14 @@ async def export_storyboard_rough_cut(
     finally:
         reset_subprocess_cancel_token(ctx_tok)
 
+    is_personal_export = (not payload.save_to_canvas) and bool(requester_user_id)
+    export_category = (
+        f"users/{requester_user_id}/exports/rough_cuts"
+        if is_personal_export
+        else f"canvas/{canvas_id}/rough_cuts"
+    )
     obj_key = store.build_object_key(
-        category=f"canvas/{canvas_id}/rough_cuts",
+        category=export_category,
         filename="rough_cut.mp4",
         content_type="video/mp4",
     )
@@ -1056,7 +1128,7 @@ async def export_storyboard_rough_cut(
     new_node_id = generate_id("nod") if payload.save_to_canvas else None
 
     asset = Asset(
-        canvas_id=canvas_id,
+        canvas_id=None if is_personal_export else canvas_id,
         media_type="video",
         storage_provider=stored.provider,
         object_key=stored.object_key,
@@ -1066,10 +1138,11 @@ async def export_storyboard_rough_cut(
         file_size=stored.size,
         meta={
             "user_id": requester_user_id,
-            "source_node_id": new_node_id,
+            "source_node_id": None if is_personal_export else new_node_id,
             "title": clean_title,
             "prompt": prompt_desc,
             "saved": False,
+            **({"export_only": True} if is_personal_export else {}),
         },
     )
     db.add(asset)

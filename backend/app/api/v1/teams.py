@@ -497,12 +497,13 @@ async def remove_team_member(
         )
     )
 
-    cids = list(
-        (await db.scalars(select(Canvas.id).where(Canvas.team_id == team.id))).all()
-    )
     fids = list(
         (await db.scalars(select(CanvasFolder.id).where(CanvasFolder.team_id == team.id))).all()
     )
+    cid_clauses = [Canvas.team_id == team.id]
+    if fids:
+        cid_clauses.append(Canvas.folder_id.in_(fids))
+    cids = list(dict.fromkeys((await db.scalars(select(Canvas.id).where(or_(*cid_clauses)))).all()))
 
     # Reassign team-scoped folders & canvases created by departing member to `team.owner_id`
     await db.execute(
@@ -678,6 +679,8 @@ async def delete_team(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    from app.api.v1.canvases import cancel_runs_for_revoked_access
+
     team = await db.get(Team, team_id)
     if team is None or team.owner_id != current_user.id:
         raise HTTPException(status_code=404, detail="团队不存在")
@@ -687,8 +690,24 @@ async def delete_team(
     team_fids = list(
         (await db.scalars(select(CanvasFolder.id).where(CanvasFolder.team_id == team.id))).all()
     )
+    cid_clauses = [Canvas.team_id == team.id]
+    if team_fids:
+        cid_clauses.append(Canvas.folder_id.in_(team_fids))
     team_cids = list(
-        (await db.scalars(select(Canvas.id).where(Canvas.team_id == team.id))).all()
+        dict.fromkeys((await db.scalars(select(Canvas.id).where(or_(*cid_clauses)))).all())
+    )
+    member_uids = list(
+        (
+            await db.scalars(
+                select(TeamMember.user_id).where(
+                    TeamMember.team_id == team.id,
+                    TeamMember.user_id != team.owner_id,
+                )
+            )
+        ).all()
+    )
+    cancel_events = await cancel_runs_for_revoked_access(
+        db, team_cids, keep_user_ids=None
     )
     await cleanup_resource_permissions(
         db,
@@ -697,4 +716,25 @@ async def delete_team(
     )
     await db.delete(team)
     await db.commit()
+
+    for ev in cancel_events:
+        await _safe_publish(ev.canvas_id, ev)
+    for cid in team_cids:
+        await _safe_publish(
+            cid,
+            CanvasEvent(
+                type="canvas.access.revoked",
+                canvas_id=cid,
+                data={"revoke_all": True, "reason": "team_deleted"},
+            ),
+        )
+    for uid in member_uids:
+        await publish_user_notification_event(
+            uid,
+            {
+                "type": "notification.updated",
+                "reason": "team_deleted",
+                "team_id": team_id,
+            },
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -34,9 +34,11 @@ interface NotificationStoreState {
 
 let activeStreamUnsub: (() => void) | null = null;
 let activeStreamUserId: string | null = null;
+let activeStreamGeneration = 0;
 let streamSubscribers = 0;
 
 function stopSingletonStream() {
+  activeStreamGeneration += 1;
   if (activeStreamUnsub) {
     activeStreamUnsub();
     activeStreamUnsub = null;
@@ -61,13 +63,15 @@ export const useNotificationStore = create<NotificationStoreState>()((set, get) 
       stopSingletonStream();
     }
 
-    streamSubscribers += 1;
-
     if (!activeStreamUnsub) {
+      activeStreamGeneration += 1;
+      const streamGen = activeStreamGeneration;
       activeStreamUserId = userId;
+      streamSubscribers = 0;
       void get().refreshNotifications();
 
       activeStreamUnsub = subscribeNotificationStream((evt) => {
+        if (activeStreamGeneration !== streamGen) return;
         if (evt.type === 'notification.sync') {
           if (typeof evt.unread_count === 'number') {
             set({ unreadCount: Math.max(0, evt.unread_count) });
@@ -82,6 +86,7 @@ export const useNotificationStore = create<NotificationStoreState>()((set, get) 
             void get()
               .refreshNotifications()
               .then((latestItems) => {
+                if (activeStreamGeneration !== streamGen) return;
                 const nextUnread = get().unreadCount;
                 if (nextUnread > prevUnread || evt.type === 'notification.new') {
                   const newestUnread =
@@ -98,6 +103,7 @@ export const useNotificationStore = create<NotificationStoreState>()((set, get) 
             void get()
               .refreshUnreadCount()
               .then((nextUnread) => {
+                if (activeStreamGeneration !== streamGen) return;
                 if (nextUnread > prevUnread) {
                   useRuntimeStore.getState().showToast('收到新的协作通知', 'info');
                 }
@@ -107,10 +113,15 @@ export const useNotificationStore = create<NotificationStoreState>()((set, get) 
       });
     }
 
+    const subGeneration = activeStreamGeneration;
+    streamSubscribers += 1;
+
     let released = false;
     return () => {
       if (released) return;
       released = true;
+      // Ignore stale cleanup from a previous account/generation so it cannot close the new stream
+      if (activeStreamGeneration !== subGeneration) return;
       streamSubscribers = Math.max(0, streamSubscribers - 1);
       if (streamSubscribers === 0) {
         stopSingletonStream();
@@ -119,6 +130,7 @@ export const useNotificationStore = create<NotificationStoreState>()((set, get) 
   },
 
   refreshNotifications: async () => {
+    const genAtStart = activeStreamGeneration;
     const isInitial = get().items.length === 0;
     if (isInitial) {
       set({ loading: true });
@@ -128,6 +140,9 @@ export const useNotificationStore = create<NotificationStoreState>()((set, get) 
         fetchNotificationsApi(40),
         fetchUnreadNotificationCountApi().catch(() => null),
       ]);
+      if (activeStreamGeneration !== genAtStart) {
+        return get().items;
+      }
       const items = listRes.items ?? [];
       const computedUnread = items.filter((n) => !n.is_read).length;
       const unreadCount =
@@ -143,14 +158,20 @@ export const useNotificationStore = create<NotificationStoreState>()((set, get) 
       });
       return items;
     } catch {
-      set({ loading: false });
+      if (activeStreamGeneration === genAtStart) {
+        set({ loading: false });
+      }
       return get().items;
     }
   },
 
   refreshUnreadCount: async () => {
+    const genAtStart = activeStreamGeneration;
     try {
       const res = await fetchUnreadNotificationCountApi();
+      if (activeStreamGeneration !== genAtStart) {
+        return get().unreadCount;
+      }
       const next = Math.max(0, Number(res.unread_count ?? 0) || 0);
       set({ unreadCount: next });
       return next;

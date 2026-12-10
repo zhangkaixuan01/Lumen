@@ -338,6 +338,9 @@ export function CanvasWorkspaceShell() {
 
   const [dragging, setDragging] = useState<'sidebar' | 'reception' | null>(null);
   const [willCollapse, setWillCollapse] = useState<'sidebar' | 'reception' | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+  );
   const willCollapseRef = useRef<'sidebar' | 'reception' | null>(null);
   const startWidthsRef = useRef<{ sidebar: number; reception: number }>({
     sidebar: 220,
@@ -388,6 +391,7 @@ export function CanvasWorkspaceShell() {
       const rt = useRuntimeStore.getState();
       const cvs = useCanvasStore.getState();
       const vw = window.innerWidth;
+      setViewportWidth(vw);
       const clamped = clampPanelWidthsToViewport(rt.sidebarWidth, rt.receptionWidth, vw);
       if (clamped.sidebarWidth !== rt.sidebarWidth) {
         rt.setSidebarWidth(clamped.sidebarWidth);
@@ -466,11 +470,12 @@ export function CanvasWorkspaceShell() {
         } else {
           willCollapseRef.current = null;
           setWillCollapse(null);
+          const minCanvasReserve = vw < 690 ? 120 : 440;
           const maxAllowed = Math.max(
             RECEPTION_MIN_WIDTH,
             Math.min(
               RECEPTION_MAX_WIDTH,
-              vw - (rt.sidebarCollapsed ? 0 : rt.sidebarWidth) - 440,
+              vw - (rt.sidebarCollapsed ? 0 : rt.sidebarWidth) - minCanvasReserve,
             ),
           );
           rt.setReceptionWidth(Math.min(maxAllowed, Math.max(RECEPTION_MIN_WIDTH, rawW)));
@@ -507,6 +512,12 @@ export function CanvasWorkspaceShell() {
       window.removeEventListener('blur', finishDrag);
     };
   }, [dragging, setReceptionOpen, setSidebarCollapsed]);
+
+  const renderedReceptionWidth = receptionOpen
+    ? viewportWidth < 690
+      ? Math.min(receptionWidth, Math.min(viewportWidth, Math.max(240, viewportWidth - 120)))
+      : receptionWidth
+    : 0;
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-shell text-fg">
@@ -553,7 +564,7 @@ export function CanvasWorkspaceShell() {
       {/* 4. Central Infinite Canvas Stage */}
       <div
         ref={stageMainRef}
-        className="@container/stage relative flex min-w-[380px] flex-1 overflow-hidden bg-canvas"
+        className="@container/stage relative flex min-w-0 flex-1 overflow-hidden bg-canvas"
       >
         <InfiniteCanvas />
       </div>
@@ -595,7 +606,7 @@ export function CanvasWorkspaceShell() {
         inert={!receptionOpen || undefined}
         aria-hidden={!receptionOpen}
         style={{
-          width: receptionOpen ? receptionWidth : 0,
+          width: renderedReceptionWidth,
           zIndex: LAYERS.DOCK_DRAWER,
           contain: receptionOpen ? undefined : 'layout paint',
         }}

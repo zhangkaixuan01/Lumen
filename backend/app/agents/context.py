@@ -34,7 +34,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -219,7 +219,7 @@ def get_zone1_token_estimates() -> tuple[int, int]:
             model="test",
             deps_type=AgentDeps,
             output_type=str,
-            system_prompt=CANVAS_AGENT_SYSTEM_PROMPT,
+            instructions=CANVAS_AGENT_SYSTEM_PROMPT,
         )
         register_canvas_agent_tools(probe_agent)
         tool_blobs: list[str] = []
@@ -305,6 +305,36 @@ def resolve_compact_spec(
     }
 
 
+MAX_ZONE4_ANCHOR_OVERHEAD_TOKENS = 16_000
+
+
+def clamp_anchor_input_tokens(
+    anchor_input_tokens: int,
+    anchor_zone23_tokens: int,
+    *,
+    sys_tokens: int | None = None,
+    tools_tokens: int | None = None,
+) -> int:
+    """Clamp transient Zone-5 image/tool-observation token spikes before persisting `anchor_input_tokens`."""
+    raw_anchor = int(anchor_input_tokens or 0)
+    if raw_anchor <= 0:
+        return 0
+    if sys_tokens is None or tools_tokens is None:
+        s_tok, t_tok = get_zone1_token_estimates()
+        sys_tokens = s_tok if sys_tokens is None else sys_tokens
+        tools_tokens = t_tok if tools_tokens is None else tools_tokens
+    z23 = max(0, int(anchor_zone23_tokens or 0))
+    # Preserve Zone 1 + realistic Zone 4 blackboard overhead + up to 1.5x tokenizer variance on Zone 2/3,
+    # stripping out transient single-run Zone 5 image/tool-return spikes that are discarded after the run.
+    max_plausible = (
+        sys_tokens
+        + tools_tokens
+        + MAX_ZONE4_ANCHOR_OVERHEAD_TOKENS
+        + max(z23, int(z23 * 1.5))
+    )
+    return min(raw_anchor, max_plausible)
+
+
 def project_thread_context_tokens(
     est_zone23: int,
     entry: dict[str, Any],
@@ -333,6 +363,26 @@ def _to_utc_ts(dt: datetime | None) -> float:
     return dt.astimezone(UTC).timestamp()
 
 
+def _clamp_persisted_summary_anchor(entry: dict[str, Any]) -> dict[str, Any]:
+    """Clamp transient Zone-5 spikes on `anchor_input_tokens` / `last_input_tokens` before committing."""
+    if not isinstance(entry, dict):
+        return entry
+    orig_anchor = int(entry.get("anchor_input_tokens") or 0)
+    if orig_anchor <= 0:
+        return entry
+    raw_az23 = entry.get("anchor_zone23_tokens")
+    anchor_z23 = int(raw_az23 if raw_az23 is not None else (entry.get("last_tokens") or 0))
+    clamped_anchor = clamp_anchor_input_tokens(orig_anchor, anchor_z23)
+    if clamped_anchor >= orig_anchor:
+        return entry
+    next_entry = {**entry, "anchor_input_tokens": clamped_anchor}
+    last_z23 = int(next_entry.get("last_tokens") or anchor_z23)
+    reproj, _, _ = project_thread_context_tokens(last_z23, next_entry, has_messages=True)
+    if int(next_entry.get("last_input_tokens") or 0) > reproj:
+        next_entry["last_input_tokens"] = reproj
+    return next_entry
+
+
 async def _atomic_update_thread_summary(
     db: AsyncSession,
     canvas: Canvas | str,
@@ -348,11 +398,11 @@ async def _atomic_update_thread_summary(
         stmt = stmt.with_for_update()
     fresh_canvas = await db.scalar(stmt)
     if fresh_canvas is None:
-        return updater({})
+        return _clamp_persisted_summary_anchor(updater({}))
     c_settings = dict(fresh_canvas.settings or {})
     smap = dict(c_settings.get("thread_summaries") or {})
     cur_entry = dict(smap.get(thread_id) or {})
-    next_entry = updater(cur_entry)
+    next_entry = _clamp_persisted_summary_anchor(updater(cur_entry))
     smap[thread_id] = next_entry
     c_settings["thread_summaries"] = smap
     fresh_canvas.settings = c_settings
@@ -514,21 +564,116 @@ def _format_user_history_message(
         if att_names:
             notes.append("附带图片/文件(已降级为引用): " + "、".join(att_names))
     if notes:
-        return f"{body}\n（{'；'.join(notes)}）"
+        return f"{body}\n（{'；'.join(notes)}）" if body else f"（{'；'.join(notes)}）"
     return body
 
 
+def _has_renderable_history_content(msg: Message) -> bool:
+    """Return True if a user/assistant message has text OR attachments, annotations, selection, or action log."""
+    if (msg.content or "").strip():
+        return True
+    if msg.sender_role == "user":
+        if list(msg.attachments or []):
+            return True
+        meta = dict(msg.metadata_json or {})
+        return bool(
+            meta.get("selected_node_ids")
+            or meta.get("annotations")
+            or meta.get("spatial_annotations")
+            or meta.get("point_anchor")
+        )
+    return bool(_format_folded_assistant_message(msg).strip())
+
+
+_PROTECTED_SUMMARY_HEADING_RE = re.compile(
+    r"^##\s*(?:全片创作规格|视觉圣经|制片圣经|production\s*bible|已确认风格|角色|资产定妆|已否决方向|审美避坑|已解决与避坑)",
+    re.IGNORECASE,
+)
+
+
+def _extract_protected_summary_sections(prev_summary: str, *, max_chars: int = 2800) -> tuple[str, str]:
+    """Split `prev_summary` into `(protected_anchors, remainder)` so fallback compaction keeps anchors."""
+    clean = (prev_summary or "").strip()
+    if not clean:
+        return "", ""
+    lines = clean.splitlines()
+    protected_lines: list[str] = []
+    other_lines: list[str] = []
+    in_protected = False
+    has_headings = any(ln.strip().startswith("##") for ln in lines)
+    if has_headings:
+        for ln in lines:
+            s = ln.strip()
+            if s.startswith("##"):
+                in_protected = bool(_PROTECTED_SUMMARY_HEADING_RE.match(s))
+            if in_protected:
+                protected_lines.append(ln)
+            else:
+                other_lines.append(ln)
+    else:
+        for ln in lines:
+            s = ln.strip()
+            if any(
+                kw in s.lower()
+                for kw in (
+                    "制片圣经",
+                    "production_bible",
+                    "production bible",
+                    "角色定妆",
+                    "角色锚点",
+                    "视觉圣经",
+                    "审美禁区",
+                )
+            ):
+                protected_lines.append(ln)
+            else:
+                other_lines.append(ln)
+
+    prot_text = "\n".join(protected_lines).strip()
+    if len(prot_text) > max_chars:
+        prot_text = prot_text[:max_chars].rstrip()
+    return prot_text, "\n".join(other_lines).strip()
+
+
 def _deterministic_compact(prev_summary: str, msgs: list[Message]) -> str:
-    bullets: list[str] = []
-    if prev_summary.strip():
-        bullets.append(prev_summary.strip())
+    """Deterministic fallback compaction that pins Production Bible & character anchors while keeping newest turns."""
+    max_total = 6000
+    protected_head, prev_rest = _extract_protected_summary_sections(prev_summary, max_chars=2800)
+
+    tail_lines: list[str] = []
+    if prev_rest:
+        tail_lines.extend(ln for ln in prev_rest.splitlines() if ln.strip())
     for m in msgs:
         tag = "用户" if m.sender_role == "user" else "助手"
-        snippet = re.sub(r"\s+", " ", (m.content or "").strip())[:160]
+        rendered = (
+            _format_user_history_message(m)
+            if m.sender_role == "user"
+            else _format_folded_assistant_message(m)
+        )
+        snippet = re.sub(r"\s+", " ", rendered.strip())[:160]
         if snippet:
-            bullets.append(f"- [{tag}] {snippet}")
-    joined = "\n".join(bullets)
-    return joined[-6000:] if len(joined) > 6000 else joined
+            tail_lines.append(f"- [{tag}] {snippet}")
+
+    if not protected_head:
+        joined = "\n".join(tail_lines)
+        return joined[-max_total:] if len(joined) > max_total else joined
+
+    sep = "\n" if tail_lines else ""
+    rem_budget = max(0, max_total - len(protected_head) - len(sep))
+    kept_tail_rev: list[str] = []
+    used = 0
+    for ln in reversed(tail_lines):
+        add_len = len(ln) + (1 if kept_tail_rev else 0)
+        if used + add_len > rem_budget:
+            if not kept_tail_rev and rem_budget > 0:
+                kept_tail_rev.append(ln[-rem_budget:])
+            break
+        kept_tail_rev.append(ln)
+        used += add_len
+    kept_tail_rev.reverse()
+    if kept_tail_rev:
+        return f"{protected_head}\n" + "\n".join(kept_tail_rev)
+    return protected_head[:max_total]
 
 
 def _build_zone23_model_messages(
@@ -825,7 +970,7 @@ async def compact_thread_history(
             continue
         if exclude_run_id and dict(m.metadata_json or {}).get("run_id") == exclude_run_id:
             continue
-        if not (m.content or "").strip():
+        if not _has_renderable_history_content(m):
             continue
         valid_msgs.append(m)
 
@@ -1036,7 +1181,7 @@ async def build_thread_history_messages(
         meta = dict(m.metadata_json or {})
         if exclude_run_id and meta.get("run_id") == exclude_run_id:
             continue
-        if not (m.content or "").strip():
+        if not _has_renderable_history_content(m):
             continue
         prior_msgs.append(m)
 
@@ -1244,7 +1389,7 @@ async def run_background_precompact(
             valid = [
                 m
                 for m in all_msgs
-                if m.sender_role in ("user", "assistant") and (m.content or "").strip()
+                if m.sender_role in ("user", "assistant") and _has_renderable_history_content(m)
             ]
             c_settings = dict(canvas.settings or {})
             entry = dict((c_settings.get("thread_summaries") or {}).get(thread_id) or {})
@@ -1381,6 +1526,77 @@ def _build_explicit_character_anchor_tokens(
     return tokens
 
 
+_IMAGE_DESCRIPTOR_LINE_RE = re.compile(
+    r"(?:已直接附带高清视觉输入|已附带局部放大原图|已附带用于对比核查)"
+)
+
+
+def _text_matches_anchor(text: str, explicit_anchor_tokens: set[str]) -> bool:
+    if not text:
+        return False
+    if _ANCHOR_REF_IMAGE_RE.search(text):
+        return True
+    return bool(explicit_anchor_tokens and any(tok in text for tok in explicit_anchor_tokens))
+
+
+def _resolve_sequence_item_anchor_flags(
+    seq_content: Sequence[Any],
+    req: ModelRequest,
+    part: UserPromptPart | ToolReturnPart,
+    explicit_anchor_tokens: set[str],
+) -> dict[int, bool]:
+    """Determine `is_explicit_anchor` per image element inside a multimodal `Sequence` part."""
+    img_indices = [
+        si
+        for si, sub in enumerate(seq_content)
+        if (isinstance(sub, BinaryContent) and str(sub.media_type).startswith("image/"))
+        or isinstance(sub, ImageUrl)
+    ]
+    if not img_indices:
+        return {}
+
+    if len(img_indices) == 1:
+        ctx_txt = _extract_part_text_context(req, part)
+        return {img_indices[0]: _text_matches_anchor(ctx_txt, explicit_anchor_tokens)}
+
+    # Case 1: Interleaved `[label0, img0, label1, img1, ...]` where strings sit between images
+    has_interleaved_str = any(
+        isinstance(seq_content[k], str) and seq_content[k].strip()
+        for k in range(img_indices[0] + 1, img_indices[-1])
+    )
+    if has_interleaved_str:
+        flags: dict[int, bool] = {}
+        last_label = ""
+        for si, sub in enumerate(seq_content):
+            if isinstance(sub, str):
+                if sub.strip():
+                    last_label = sub
+            elif si in img_indices:
+                flags[si] = _text_matches_anchor(last_label, explicit_anchor_tokens)
+                last_label = ""
+        return flags
+
+    # Case 2: Combined perception text before all images (`[prompt_with_descriptors, img0, img1, ...]`)
+    combined_txt = "\n".join(sub for sub in seq_content if isinstance(sub, str))
+    desc_lines = [
+        ln.strip()
+        for ln in combined_txt.splitlines()
+        if _IMAGE_DESCRIPTOR_LINE_RE.search(ln)
+    ]
+    if desc_lines:
+        return {
+            si: (
+                _text_matches_anchor(desc_lines[pos], explicit_anchor_tokens)
+                if pos < len(desc_lines)
+                else False
+            )
+            for pos, si in enumerate(img_indices)
+        }
+
+    # No per-image anchor labels: do NOT assume every image in a multi-image bundle is an anchor!
+    return {si: False for si in img_indices}
+
+
 def _offload_quantum_inline_images(
     messages: list[ModelMessage],
     *,
@@ -1388,14 +1604,13 @@ def _offload_quantum_inline_images(
     character_cards: Sequence[dict[str, Any]] | None = None,
 ) -> list[ModelMessage]:
     """Offload oldest batch (quantum of 4) of inline `BinaryContent` / `ImageUrl` images when > 8 images or > 12 MiB.
-    Pins up to 2 character/style reference blocks so FIFO eviction only evicts shot inspection images.
+    Pins ONLY up to 2 explicitly tagged character/style/crop reference anchors so non-anchor images evict FIFO.
     """
     explicit_anchor_tokens = _build_explicit_character_anchor_tokens(
         explicit_character_ids, character_cards
     )
     img_locs: list[tuple[int, int, int | None, int, bool, bool]] = []
     total_bytes = 0
-    has_tool_return_images = False
     for mi, m in enumerate(messages):
         if not isinstance(m, ModelRequest):
             continue
@@ -1405,32 +1620,30 @@ def _offload_quantum_inline_images(
         for pi, part in enumerate(m.parts):
             if isinstance(part, (UserPromptPart, ToolReturnPart)):
                 is_user_turn_part = isinstance(part, UserPromptPart) and not has_tool_return_part
-                ctx_txt = _extract_part_text_context(m, part)
-                is_explicit_anchor = bool(_ANCHOR_REF_IMAGE_RE.search(ctx_txt)) or (
-                    bool(explicit_anchor_tokens)
-                    and any(tok in ctx_txt for tok in explicit_anchor_tokens)
-                )
                 c = part.content
                 if isinstance(c, BinaryContent) and str(c.media_type).startswith("image/"):
                     sz = len(c.data)
                     total_bytes += sz
-                    if not is_user_turn_part:
-                        has_tool_return_images = True
+                    ctx_txt = _extract_part_text_context(m, part)
+                    is_explicit_anchor = _text_matches_anchor(ctx_txt, explicit_anchor_tokens)
                     img_locs.append((mi, pi, None, sz, is_explicit_anchor, is_user_turn_part))
                 elif isinstance(c, ImageUrl):
                     sz = (len(c.url) * 3) // 4 if str(c.url or "").startswith("data:") else 0
                     total_bytes += sz
-                    if not is_user_turn_part:
-                        has_tool_return_images = True
+                    ctx_txt = _extract_part_text_context(m, part)
+                    is_explicit_anchor = _text_matches_anchor(ctx_txt, explicit_anchor_tokens)
                     img_locs.append((mi, pi, None, sz, is_explicit_anchor, is_user_turn_part))
                 elif isinstance(c, Sequence) and not isinstance(c, (str, bytes, bytearray)):
+                    seq_anchor_flags = _resolve_sequence_item_anchor_flags(
+                        c, m, part, explicit_anchor_tokens
+                    )
                     for si, sub in enumerate(c):
                         if isinstance(sub, BinaryContent) and str(sub.media_type).startswith("image/"):
                             sz = len(sub.data)
                             total_bytes += sz
-                            if not is_user_turn_part:
-                                has_tool_return_images = True
-                            img_locs.append((mi, pi, si, sz, is_explicit_anchor, is_user_turn_part))
+                            img_locs.append(
+                                (mi, pi, si, sz, seq_anchor_flags.get(si, False), is_user_turn_part)
+                            )
                         elif isinstance(sub, ImageUrl):
                             sz = (
                                 (len(sub.url) * 3) // 4
@@ -1438,14 +1651,14 @@ def _offload_quantum_inline_images(
                                 else 0
                             )
                             total_bytes += sz
-                            if not is_user_turn_part:
-                                has_tool_return_images = True
-                            img_locs.append((mi, pi, si, sz, is_explicit_anchor, is_user_turn_part))
+                            img_locs.append(
+                                (mi, pi, si, sz, seq_anchor_flags.get(si, False), is_user_turn_part)
+                            )
 
     if len(img_locs) <= MAX_INLINE_RUN_IMAGES and total_bytes <= MAX_INLINE_RUN_IMAGE_BYTES:
         return messages
 
-    # Pin up to 2 character/style reference blocks so shot inspection images evict first
+    # Pin strictly up to 2 explicitly marked character/style/crop anchor images (NEVER non-anchor user images!)
     pinned_keys: set[tuple[int, int, int | None]] = set()
     pinned_bytes = 0
     max_pin_bytes = MAX_INLINE_RUN_IMAGE_BYTES // 2
@@ -1455,17 +1668,6 @@ def _offload_quantum_inline_images(
         if is_explicit_anchor and pinned_bytes + sz <= max_pin_bytes:
             pinned_keys.add((mi, pi, si))
             pinned_bytes += sz
-    if has_tool_return_images and len(pinned_keys) < 2:
-        for mi, pi, si, sz, _is_explicit, is_user_turn_part in img_locs:
-            if len(pinned_keys) >= 2:
-                break
-            if (
-                is_user_turn_part
-                and (mi, pi, si) not in pinned_keys
-                and pinned_bytes + sz <= max_pin_bytes
-            ):
-                pinned_keys.add((mi, pi, si))
-                pinned_bytes += sz
 
     evict_order = [
         (mi, pi, si, sz)
@@ -1726,26 +1928,41 @@ def score_search_relevance(query: str, text: str, *, title_text: str = "") -> in
     return 0
 
 
+def _escape_sql_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 async def search_thread_history(
     db: AsyncSession,
     thread_id: str | None,
     query: str,
     limit: int = 8,
 ) -> list[dict[str, str]]:
-    """Retrieve original pre-compaction details with CJK bigram scoring and match-centered snippets."""
+    """Retrieve original pre-compaction details across the FULL thread with CJK bigram scoring."""
     if not thread_id or not (query or "").strip():
         return []
     words, bigrams = _extract_search_grams(query)
     if not words and not bigrams:
         return []
 
+    sql_terms = list(dict.fromkeys([*words[:20], *bigrams[:28]]))
+    like_clauses = [
+        Message.content.ilike(f"%{_escape_sql_like(term)}%", escape="\\")
+        for term in sql_terms
+        if term
+    ]
+    base_stmt = select(Message).where(
+        Message.thread_id == thread_id,
+        Message.sender_role.in_(("user", "assistant")),
+    )
+    if like_clauses:
+        base_stmt = base_stmt.where(or_(*like_clauses))
     msgs = list(
         (
             await db.scalars(
-                select(Message)
-                .where(Message.thread_id == thread_id)
-                .order_by(Message.created_at.desc())
-                .limit(400)
+                base_stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(
+                    max(400, int(limit or 8) * 10)
+                )
             )
         ).all()
     )
@@ -1947,6 +2164,7 @@ def _render_unresolved_comments_block(
     *,
     by_id: dict[str, CanvasNode],
     aliases: AliasRegistry,
+    focus_node_ids: set[str] | None = None,
 ) -> str:
     """Render up to 10 unresolved review comments safely inside `<external_content>` for Zone 4."""
     unresolved = [
@@ -1958,6 +2176,11 @@ def _render_unresolved_comments_block(
     ]
     if not unresolved:
         return ""
+    if focus_node_ids:
+        unresolved = sorted(
+            unresolved,
+            key=lambda c: 0 if str(c.get("node_id") or "").strip() in focus_node_ids else 1,
+        )
 
     lines: list[str] = []
     for c in unresolved[:10]:
@@ -2270,7 +2493,7 @@ async def build_canvas_blackboard_and_diff(
                     if sid:
                         explicit_char_anchor_node_ids.add(sid)
 
-    char_cards_block = render_character_cards_blackboard(character_cards)
+    char_cards_block = render_character_cards_blackboard(character_cards, aliases=aliases)
     if explicit_char_names:
         lock_line = (
             "本轮已显式选定锁定角色: "
@@ -2280,6 +2503,8 @@ async def build_canvas_blackboard_and_diff(
         char_cards_block = f"{char_cards_block}\n{lock_line}" if char_cards_block else lock_line
     if char_cards_block:
         sections.append(char_cards_block)
+
+    touch_set = {str(x).strip() for x in (touched_node_ids or ()) if str(x or "").strip()}
 
     if thread_id:
         last_asst = await db.scalar(
@@ -2320,16 +2545,18 @@ async def build_canvas_blackboard_and_diff(
                             if sp_nid:
                                 own_async_node_ids.add(str(sp_nid))
 
+            # Exclude both prior run's async nodes AND current run's touched nodes (e.g. on suspend-resume)
+            own_diff_excluded_ids = own_async_node_ids | touch_set
             cur_ids = {n.id for n in nodes}
             added_since = [
-                n for n in nodes if _to_utc_ts(n.created_at) > since_ts and n.id not in own_async_node_ids
+                n for n in nodes if _to_utc_ts(n.created_at) > since_ts and n.id not in own_diff_excluded_ids
             ]
             updated_since = [
                 n
                 for n in nodes
                 if _to_utc_ts(n.updated_at) > since_ts
                 and n not in added_since
-                and n.id not in own_async_node_ids
+                and n.id not in own_diff_excluded_ids
             ]
             own_completed_since = [
                 n for n in nodes if n.id in own_async_node_ids and _to_utc_ts(n.updated_at) > since_ts
@@ -2433,11 +2660,25 @@ async def build_canvas_blackboard_and_diff(
     sections.append("【画布 L0 空间概览】\n" + "\n".join(l0_lines))
 
     sel_set = set(selected_node_ids)
-    touch_set = set(touched_node_ids or [])
     active_set = set(active_node_ids or set())
     lower_focus = (focus_text or "").lower()
 
-    seed_ids: set[str] = set(sel_set | touch_set | (explicit_char_anchor_node_ids & set(by_id.keys())))
+    # Expand any selected Group node's `member_node_ids` into L1 focus so group contents are visible!
+    selected_group_member_ids: set[str] = set()
+    for sid in sel_set:
+        sel_nd = by_id.get(sid)
+        if sel_nd is not None and is_group_node(sel_nd):
+            for mid in list(dict(sel_nd.config or {}).get("member_node_ids") or []):
+                mid_s = str(mid or "").strip()
+                if mid_s and mid_s in by_id and not is_group_node(by_id[mid_s]):
+                    selected_group_member_ids.add(mid_s)
+
+    seed_ids: set[str] = set(
+        sel_set
+        | selected_group_member_ids
+        | touch_set
+        | (explicit_char_anchor_node_ids & set(by_id.keys()))
+    )
     for n in media_nodes:
         al = aliases.alias_of(n.id)
         t_clean = (n.title or "").strip().lower()
@@ -2446,11 +2687,13 @@ async def build_canvas_blackboard_and_diff(
         elif t_clean and len(t_clean) >= 2 and t_clean not in DEFAULT_GENERIC_TITLES and t_clean in lower_focus:
             seed_ids.add(n.id)
 
-    focus_ids: set[str] = set(seed_ids)
+    focus_ids: set[str] = {fid for fid in seed_ids if fid in by_id and not is_group_node(by_id[fid])}
     for e in edges:
         if e.source_node_id in seed_ids or e.target_node_id in seed_ids:
-            focus_ids.add(e.source_node_id)
-            focus_ids.add(e.target_node_id)
+            if e.source_node_id in by_id and not is_group_node(by_id[e.source_node_id]):
+                focus_ids.add(e.source_node_id)
+            if e.target_node_id in by_id and not is_group_node(by_id[e.target_node_id]):
+                focus_ids.add(e.target_node_id)
 
     # Bounding-box intersection check for viewport inclusion
     if viewport_rect and len(focus_ids) < L1_MAX_FOCUS_NODES:
@@ -2481,7 +2724,7 @@ async def build_canvas_blackboard_and_diff(
         ordered = sorted(
             [by_id[fid] for fid in focus_ids if fid in by_id and not is_group_node(by_id[fid])],
             key=lambda n: (
-                0 if n.id in sel_set else 1,
+                0 if n.id in sel_set else (1 if n.id in selected_group_member_ids else 2),
                 0 if n.id in touch_set else 1,
                 -_to_utc_ts(n.updated_at or n.created_at),
             ),
@@ -2489,17 +2732,14 @@ async def build_canvas_blackboard_and_diff(
         focus_ids = {n.id for n in ordered[:L1_MAX_FOCUS_NODES]}
 
     comments = list((canvas.settings or {}).get("comments") or []) if canvas is not None else []
-    open_comments_by_node: dict[str, list[str]] = {}
+    # Keep untrusted comment body text strictly inside `<external_content>` below; L1 only references comment IDs!
+    open_comment_ids_by_node: dict[str, list[str]] = {}
     for c in comments:
-        if not isinstance(c, dict) or c.get("resolved"):
+        if not isinstance(c, dict) or c.get("resolved") or not str(c.get("text") or "").strip():
             continue
-        safe_cid = _escape_memory_guidance_tags(str(c.get("id") or "")[:48])
-        safe_ctxt = _escape_memory_guidance_tags(
-            re.sub(r"\s+", " ", str(c.get("text") or "").strip())[:80]
-        )
-        txt = f"[{safe_cid}] {safe_ctxt}"
+        safe_cid = _escape_memory_guidance_tags(str(c.get("id") or "cmt").strip()[:48])
         if c.get("node_id"):
-            open_comments_by_node.setdefault(str(c["node_id"]), []).append(txt)
+            open_comment_ids_by_node.setdefault(str(c["node_id"]), []).append(f"[{safe_cid}]")
 
     incoming_by_target: dict[str, list[CanvasEdge]] = {}
     for e in edges:
@@ -2519,6 +2759,8 @@ async def build_canvas_blackboard_and_diff(
         tags: list[str] = []
         if n.id in sel_set:
             tags.append("已选中")
+        elif n.id in selected_group_member_ids:
+            tags.append("所属组已选中")
         if n.id in explicit_char_anchor_node_ids:
             tags.append("角色定妆参考锚点")
         if n.id in touch_set:
@@ -2676,8 +2918,9 @@ async def build_canvas_blackboard_and_diff(
             desc = media_or_text_desc or prompt_preview or "(空)"
 
         cmt_note = ""
-        if n.id in open_comments_by_node:
-            cmt_note = " | 批注: " + "; ".join(open_comments_by_node[n.id][:2])
+        if n.id in open_comment_ids_by_node:
+            cmt_ids = open_comment_ids_by_node[n.id][:2]
+            cmt_note = " | 待处理批注: " + ", ".join(cmt_ids) + "（内容见下方批注区）"
         input_map_note = ""
         if n.node_type in ("video", "audio"):
             in_edges_n = incoming_by_target.get(n.id) or []
@@ -2766,7 +3009,7 @@ async def build_canvas_blackboard_and_diff(
         sections.append("焦点连线拓扑:\n" + "\n".join(e_lines))
 
     unresolved_comments_block = _render_unresolved_comments_block(
-        comments, by_id=by_id, aliases=aliases
+        comments, by_id=by_id, aliases=aliases, focus_node_ids=focus_ids
     )
     if unresolved_comments_block:
         sections.append(unresolved_comments_block)

@@ -534,17 +534,16 @@ async def test_video_3frame_contact_sheet_extraction_and_perception(tmp_path: Pa
     registry = ModelRegistry(settings)
     registry.register_llm("deepseek", _MockDeepSeekFlashLLM())
 
-    stored_vid = await storage.put_bytes(
-        mp4_file.read_bytes(),
-        object_key="uploads/rgb_3s.mp4",
-        content_type="video/mp4",
-    )
-
     try:
         async with maker() as db:
             cvs = Canvas(title="审片画布")
             db.add(cvs)
             await db.flush()
+            stored_vid = await storage.put_bytes(
+                mp4_file.read_bytes(),
+                object_key=f"canvas/{cvs.id}/rgb_3s.mp4",
+                content_type="video/mp4",
+            )
             vid_nd = CanvasNode(
                 canvas_id=cvs.id,
                 node_type="video",
@@ -679,15 +678,15 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
     reg = ModelRegistry(settings)
     reg.register_image("volcengine", _CapImageProvider())
 
-    base_stored = await local_storage.put_bytes(
-        TINY_PNG, object_key="uploads/base_poster.png", content_type="image/png"
-    )
-
     try:
         async with maker() as db:
             cvs = Canvas(title="局部重绘画布")
             db.add(cvs)
             await db.flush()
+
+            base_stored = await local_storage.put_bytes(
+                TINY_PNG, object_key=f"canvas/{cvs.id}/base_poster.png", content_type="image/png"
+            )
 
             src_img = CanvasNode(
                 canvas_id=cvs.id,

@@ -413,8 +413,9 @@ def _extract_duration_int(raw_dur: Any) -> int:
     if s == "-1":
         return -1
     try:
-        return int(float(s))
-    except (TypeError, ValueError):
+        f = float(s)
+        return int(f) if math.isfinite(f) else 0
+    except (TypeError, ValueError, OverflowError):
         m = re.search(r"\d+", s)
         return int(m.group(0)) if m else 0
 
@@ -990,9 +991,9 @@ def resolve_smart_default_node_model(
         bg_low = str(p.get("background") or "").strip().lower()
         seq_opt = p.get("sequential_image_generation_options")
         seq_cnt = (
-            int(seq_opt.get("max_images") or 1)
+            _safe_int(seq_opt.get("max_images"), 1)
             if isinstance(seq_opt, dict)
-            else int(p.get("sequential_count") or 1)
+            else _safe_int(p.get("sequential_count"), 1)
         )
         if (
             "4K" in size_up
@@ -1321,12 +1322,19 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 def _safe_int(val: Any, default: int = 1) -> int:
     if val is None:
         return default
-    if isinstance(val, (int, float)):
+    if isinstance(val, bool):
         return int(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
     if isinstance(val, str):
         m = re.search(r"-?\d+", val)
         if m:
-            return int(m.group(0))
+            try:
+                return int(m.group(0))
+            except (ValueError, TypeError):
+                return default
     return default
 
 
@@ -1354,6 +1362,16 @@ async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
         pass
 
 
+def _safe_opt_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (ValueError, TypeError):
+        return None
+
+
 def serialize_node_for_sse(n: CanvasNode) -> dict[str, Any]:
     return {
         "id": n.id,
@@ -1361,14 +1379,14 @@ def serialize_node_for_sse(n: CanvasNode) -> dict[str, Any]:
         "title": n.title,
         "status": n.status,
         "execution_mode": n.execution_mode,
-        "position_x": float(n.position_x),
-        "position_y": float(n.position_y),
-        "width": float(n.width) if n.width is not None else None,
-        "height": float(n.height) if n.height is not None else None,
+        "position_x": _safe_float(n.position_x, 0.0),
+        "position_y": _safe_float(n.position_y, 0.0),
+        "width": _safe_opt_float(n.width),
+        "height": _safe_opt_float(n.height),
         "config": dict(n.config or {}),
         "output": dict(n.output or {}),
         "summary": n.summary or "",
-        "version": int(n.version or 1),
+        "version": _safe_int(n.version, 1),
     }
 
 
@@ -1393,14 +1411,14 @@ def _node_snapshot(n: CanvasNode) -> dict[str, Any]:
         "title": n.title,
         "status": n.status,
         "execution_mode": n.execution_mode,
-        "position_x": float(n.position_x),
-        "position_y": float(n.position_y),
-        "width": float(n.width) if n.width is not None else None,
-        "height": float(n.height) if n.height is not None else None,
+        "position_x": _safe_float(n.position_x, 0.0),
+        "position_y": _safe_float(n.position_y, 0.0),
+        "width": _safe_opt_float(n.width),
+        "height": _safe_opt_float(n.height),
         "config": dict(n.config or {}),
         "output": dict(n.output or {}),
         "summary": n.summary or "",
-        "version": int(n.version or 1),
+        "version": _safe_int(n.version, 1),
         "updated_at": n.updated_at.isoformat() if n.updated_at else "",
     }
 
@@ -1487,10 +1505,14 @@ def _is_asset_authorized(
     ):
         if accessible_team_ids is not None and str(canvas.team_id) not in accessible_team_ids:
             return False
-        eff_tid = (
+        eff_tid = str(meta.get("team_id") or "").strip() or (
             str(asset_canvas.team_id).strip()
-            if (asset_canvas is not None and asset_canvas.team_id)
-            else str(meta.get("team_id") or "").strip()
+            if (
+                asset_canvas is not None
+                and asset_canvas.space_type == "team"
+                and asset_canvas.team_id
+            )
+            else ""
         )
         return bool(eff_tid) and str(eff_tid) == str(canvas.team_id)
     return False

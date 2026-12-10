@@ -53,6 +53,10 @@ CANVAS_AGENT_SYSTEM_PROMPT = (
     "更新旧设定传 replaces=<ID>；切勿把当轮一次性临时动作存为记忆。\n"
     "11. **导演视觉连戏心法**：多镜头立项优先建立或对齐 `ProductionBible`（统一画幅、光影色温、镜头风格与审美禁区）；"
     "分镜须具备景别演进（建置远景→关系中景→情绪特写）与主光方向/色温/视线轴线连戏，"
-    "确保前后镜头的角色服化道、空间关系与光影质感自然衔接。\n\n"
+    "确保前后镜头的角色服化道、空间关系与光影质感自然衔接。\n"
+    "12. **素材库、角色卡与模板直操**：若用户只要求将聊天附件存进素材库或新增/更新角色卡、未要求放上画布或生成，"
+    "优先直接传 `attachment_index` 给 `save_to_assets` / `upsert_character_card`（原地升级/直绑，不重复建画布节点）；"
+    "删除素材、角色卡或模板时直接调用对应删除 op（`delete_assets` / `delete_character_card` / `delete_templates`）"
+    "弹出确认卡片，不做多余口头二次追问。\n\n"
     f"{SKILL_INDEX_LINES}"
 )

@@ -21,6 +21,8 @@ GROUP_PAD_X = 24.0
 GROUP_PAD_TOP = 44.0
 GROUP_PAD_BOTTOM = 24.0
 GROUP_GUTTER = 120.0
+MAX_VIEWPORT_DIM = 20000.0
+MAX_VIEWPORT_CANDIDATES = 400
 
 _SHOT_NUM_RE = re.compile(r"(?:第|镜头|分镜|shot\s*|scene\s*|#)\s*0*(\d+)", re.IGNORECASE)
 _SUBTITLE_HINT_RE = re.compile(r"(?:字幕|subtitle|\.srt\b|时间轴|台词轴)", re.IGNORECASE)
@@ -193,32 +195,59 @@ def _find_non_overlapping_pos(
     return round(x + step_x, 1), round(y + step_y, 1)
 
 
+def _parse_finite_viewport_num(val: Any) -> tuple[float | None, bool]:
+    if val is None:
+        return None, True
+    if isinstance(val, bool):
+        return None, False
+    try:
+        f = float(val)
+    except (ValueError, TypeError):
+        return None, False
+    if not math.isfinite(f):
+        return None, False
+    return f, True
+
+
 def _parse_viewport_rect(
     viewport_rect: dict[str, Any] | None,
 ) -> tuple[float, float, float, float, float, float] | None:
-    """Normalize `viewport_rect` (`{x, y, w, h}` or `{cx, cy, w, h}`) to `(vx, vy, vw, vh, cx, cy)`."""
+    """Normalize `viewport_rect` (`{x, y, w, h}` or `{cx, cy, w, h}`) to `(vx, vy, vw, vh, cx, cy)`.
+
+    Rejects non-finite (`NaN`/`Inf`) coordinates and clamps viewport width/height to `MAX_VIEWPORT_DIM`.
+    """
     if not isinstance(viewport_rect, dict) or not viewport_rect:
         return None
     raw_w = viewport_rect.get("w", viewport_rect.get("width"))
     raw_h = viewport_rect.get("h", viewport_rect.get("height"))
-    vw = _safe_float(raw_w, 1280.0)
-    vh = _safe_float(raw_h, 800.0)
-    if vw <= 0:
-        vw = 1280.0
-    if vh <= 0:
-        vh = 800.0
+    parsed_w, ok_w = _parse_finite_viewport_num(raw_w)
+    parsed_h, ok_h = _parse_finite_viewport_num(raw_h)
+    if not ok_w or not ok_h:
+        return None
+    vw = 1280.0 if (parsed_w is None or parsed_w <= 0.0) else min(MAX_VIEWPORT_DIM, parsed_w)
+    vh = 800.0 if (parsed_h is None or parsed_h <= 0.0) else min(MAX_VIEWPORT_DIM, parsed_h)
 
     has_xy = "x" in viewport_rect and "y" in viewport_rect
     has_cxy = "cx" in viewport_rect and "cy" in viewport_rect
     if has_xy:
-        vx = _safe_float(viewport_rect.get("x"), 0.0)
-        vy = _safe_float(viewport_rect.get("y"), 0.0)
-        cx = _safe_float(viewport_rect.get("cx"), vx + vw / 2.0)
-        cy = _safe_float(viewport_rect.get("cy"), vy + vh / 2.0)
+        vx_p, ok_x = _parse_finite_viewport_num(viewport_rect.get("x"))
+        vy_p, ok_y = _parse_finite_viewport_num(viewport_rect.get("y"))
+        cx_p, ok_cx = _parse_finite_viewport_num(viewport_rect.get("cx"))
+        cy_p, ok_cy = _parse_finite_viewport_num(viewport_rect.get("cy"))
+        if not (ok_x and ok_y and ok_cx and ok_cy):
+            return None
+        vx = 0.0 if vx_p is None else vx_p
+        vy = 0.0 if vy_p is None else vy_p
+        cx = (vx + vw / 2.0) if cx_p is None else cx_p
+        cy = (vy + vh / 2.0) if cy_p is None else cy_p
         return vx, vy, vw, vh, cx, cy
     if has_cxy:
-        cx = _safe_float(viewport_rect.get("cx"), 240.0)
-        cy = _safe_float(viewport_rect.get("cy"), 200.0)
+        cx_p, ok_cx = _parse_finite_viewport_num(viewport_rect.get("cx"))
+        cy_p, ok_cy = _parse_finite_viewport_num(viewport_rect.get("cy"))
+        if not (ok_cx and ok_cy):
+            return None
+        cx = 240.0 if cx_p is None else cx_p
+        cy = 200.0 if cy_p is None else cy_p
         return cx - vw / 2.0, cy - vh / 2.0, vw, vh, cx, cy
     return None
 
@@ -231,7 +260,7 @@ def _find_pos_inside_viewport(
     h: float,
     prefer_center: bool = False,
 ) -> tuple[float, float] | None:
-    """Search for a non-overlapping `(x, y)` strictly inside `viewport_rect`."""
+    """Search for a non-overlapping `(x, y)` strictly inside `viewport_rect` (bounded candidate budget)."""
     parsed = _parse_viewport_rect(viewport_rect)
     if parsed is None:
         return None
@@ -250,37 +279,50 @@ def _find_pos_inside_viewport(
         max_cx = max(min_cx, vx + vw - w - pad_x * 0.5)
         min_cy = vy + pad_y
         max_cy = max(min_cy, vy + vh - h - pad_y * 0.5)
+        span_x = max(0.0, max_cx - min_cx)
+        span_y = max(0.0, max_cy - min_cy)
+
+        def _append_bounded_grid(base_sx: float, base_sy: float, pass_budget: int) -> None:
+            sx = max(1.0, base_sx)
+            sy = max(1.0, base_sy)
+            cols = int(span_x / sx) + 1
+            rows = int(span_y / sy) + 1
+            if cols * rows > pass_budget:
+                scale = math.sqrt((cols * rows) / float(pass_budget))
+                sx *= scale
+                sy *= scale
+            added = 0
+            ry = min_cy
+            while ry <= max_cy + 0.5 and added < pass_budget and len(candidates) < MAX_VIEWPORT_CANDIDATES:
+                rx = min_cx
+                while rx <= max_cx + 0.5 and added < pass_budget and len(candidates) < MAX_VIEWPORT_CANDIDATES:
+                    candidates.append((rx, ry))
+                    added += 1
+                    rx += sx
+                ry += sy
 
         # Pass 1: clean grid steps `(w + GAP_X, h + GAP_Y)` starting near top-left of viewport
-        step_x_full = max(120.0, w + GAP_X)
-        step_y_full = max(100.0, h + GAP_Y)
-        ry = min_cy
-        while ry <= max_cy + 0.5:
-            rx = min_cx
-            while rx <= max_cx + 0.5:
-                candidates.append((rx, ry))
-                rx += step_x_full
-            ry += step_y_full
+        _append_bounded_grid(max(120.0, w + GAP_X), max(100.0, h + GAP_Y), 200)
 
-        if not prefer_center:
-            candidates.append((max(min_cx, min(max_cx, center_x)), max(min_cy, min(max_cy, center_y))))
+        if not prefer_center and len(candidates) < MAX_VIEWPORT_CANDIDATES:
+            candidates.append(
+                (max(min_cx, min(max_cx, center_x)), max(min_cy, min(max_cy, center_y)))
+            )
 
         # Pass 2: finer half-grid scan inside viewport before giving up
-        step_x_fine = max(80.0, (w + GAP_X) * 0.5)
-        step_y_fine = max(72.0, (h + GAP_Y) * 0.5)
-        ry = min_cy
-        while ry <= max_cy + 0.5:
-            rx = min_cx
-            while rx <= max_cx + 0.5:
-                candidates.append((rx, ry))
-                rx += step_x_fine
-            ry += step_y_fine
+        remaining_budget = max(0, MAX_VIEWPORT_CANDIDATES - len(candidates))
+        if remaining_budget > 0:
+            _append_bounded_grid(
+                max(80.0, (w + GAP_X) * 0.5),
+                max(72.0, (h + GAP_Y) * 0.5),
+                min(190, remaining_budget),
+            )
     else:
         # Zoomed tightly: test viewport center directly
         candidates.append((center_x, center_y))
 
     seen: set[tuple[float, float]] = set()
-    for cand_x, cand_y in candidates:
+    for cand_x, cand_y in candidates[:MAX_VIEWPORT_CANDIDATES]:
         rx_r, ry_r = round(cand_x, 1), round(cand_y, 1)
         if (rx_r, ry_r) in seen:
             continue
@@ -553,6 +595,7 @@ def _recompute_group_bounds(
     push_apart: bool = True,
     removed_ids: set[str] | None = None,
     on_before_push: Callable[[CanvasNode], None] | None = None,
+    is_new_group: bool | None = None,
 ) -> list[CanvasNode]:
     """Recompute `group` bounding box from its `member_node_ids` and push apart overlapping neighbors.
 
@@ -569,7 +612,15 @@ def _recompute_group_bounds(
         return []
 
     old_gx, old_gy, old_gw, old_gh = _node_box(group)
-    was_uninitialized = old_gx == 0.0 and old_gy == 0.0
+    if is_new_group is not None:
+        was_uninitialized = bool(is_new_group)
+    else:
+        was_uninitialized = (
+            group.position_x is None
+            or group.position_y is None
+            or group.width is None
+            or group.height is None
+        )
 
     min_x = min(m.position_x for m in members) - GROUP_PAD_X
     min_y = min(m.position_y for m in members) - GROUP_PAD_TOP
@@ -669,15 +720,23 @@ def _recompute_group_bounds(
             # Opposite direction of expansion gets higher bonus (`exp_r` -> prefer moving left, etc.)
             opp_bonus = {"left": exp_r, "right": exp_l, "up": exp_b, "down": exp_t}
 
-            def _score_group_escape(item: tuple[str, float, float]) -> tuple[int, float, float]:
+            def _score_group_escape(
+                item: tuple[str, float, float],
+                *,
+                _gx: float = cur_gx,
+                _gy: float = cur_gy,
+                _gw: float = cur_gw,
+                _gh: float = cur_gh,
+                _opp: dict[str, float] = opp_bonus,
+            ) -> tuple[int, float, float]:
                 dname, ddx, ddy = item
-                nx, ny = cur_gx + ddx, cur_gy + ddy
+                nx, ny = _gx + ddx, _gy + ddy
                 colls = sum(
                     1
                     for ob in locked_boxes
-                    if _rects_overlap(nx, ny, cur_gw, cur_gh, ob[0], ob[1], ob[2], ob[3], pad=0.0)
+                    if _rects_overlap(nx, ny, _gw, _gh, ob[0], ob[1], ob[2], ob[3], pad=0.0)
                 )
-                return (colls, -round(opp_bonus[dname], 1), round(abs(ddx) + abs(ddy), 1))
+                return (colls, -round(_opp[dname], 1), round(abs(ddx) + abs(ddy), 1))
 
             _, shift_dx, shift_dy = min(cand_deltas, key=_score_group_escape)
             if abs(shift_dx) < 0.1 and abs(shift_dy) < 0.1:

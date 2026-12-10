@@ -14,9 +14,11 @@ from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.library import WorkflowTemplate
 from app.models.user import User
+from app.services.library_ops import can_modify_template
 
 __all__ = [
     "TemplateCreatePayload",
+    "TemplateUpdatePayload",
     "router",
 ]
 
@@ -30,6 +32,11 @@ class TemplateCreatePayload(BaseModel):
     team_id: str | None = None
     cover_url: str | None = None
     graph_data: dict[str, Any]
+
+
+class TemplateUpdatePayload(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
 
 
 class BatchDeleteTemplatesRequest(BaseModel):
@@ -196,7 +203,7 @@ async def batch_delete_templates(
     deleted_count = 0
     skipped_count = 0
     for tpl in rows:
-        if tpl.space_type == "public" or tpl.user_id != current_user.id:
+        if not can_modify_template(tpl, current_user.id):
             skipped_count += 1
             continue
         await db.delete(tpl)
@@ -208,6 +215,31 @@ async def batch_delete_templates(
     return {"deleted_count": deleted_count, "skipped_count": skipped_count}
 
 
+@router.patch("/templates/{template_id}")
+async def update_template(
+    template_id: str,
+    payload: TemplateUpdatePayload,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    tpl = await db.get(WorkflowTemplate, template_id)
+    if tpl is None:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if not can_modify_template(tpl, current_user.id):
+        detail = "系统预置模板不可修改" if tpl.space_type == "public" else "仅模板创建者可编辑"
+        raise HTTPException(status_code=403, detail=detail)
+    if payload.name is not None:
+        clean_name = payload.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="模板名称不能为空")
+        tpl.name = clean_name
+    if payload.description is not None:
+        tpl.description = payload.description.strip()
+    await db.commit()
+    await db.refresh(tpl)
+    return _serialize_template(tpl)
+
+
 @router.delete("/templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_template(
     template_id: str,
@@ -217,8 +249,9 @@ async def delete_template(
     tpl = await db.get(WorkflowTemplate, template_id)
     if tpl is None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-    if tpl.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="仅模板创建者可删除")
+    if not can_modify_template(tpl, current_user.id):
+        detail = "系统预置模板不可删除" if tpl.space_type == "public" else "仅模板创建者可删除"
+        raise HTTPException(status_code=403, detail=detail)
     await db.delete(tpl)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

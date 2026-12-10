@@ -147,36 +147,35 @@ async def _hydrate_character_cards_live_urls(
 
 
 async def canvas_ops(ctx: RunContext[AgentDeps], ops: list[dict[str, Any]]) -> str:
-    """批量执行画布操作（最多 100 项）。支持：
-        - create_node: {op:"create_node", ref?, node_type:"text"|"image"|"video"|"audio", \
+    """批量执行画布操作（最多 100 项，每项含 op 字段）。支持：
+- create_node: {op:"create_node", ref?, node_type:"text"|"image"|"video"|"audio", \
 title, text?, prompt?, model?, params?, placement?:"right_of"|"left_of"|"below"|"above"|\
 "in_group"|"near_selection"|"at_anchor"|"in_view", anchor?, attachment_index?, asset_id?, \
 card_color?, pin_color?}
-        - update_node: {op:"update_node", target, title?, text?, prompt?, model?, params?, card_color?}
-        - duplicate_node: {op:"duplicate_node", target, ref?, title?, placement?}
-        - move_nodes: {op:"move_nodes", targets:[], placement?, anchor?, dx?, dy?}
-        - delete_nodes: {op:"delete_nodes", targets:[], delete_members?:false}（空节点直接删，有内容节点弹确认卡片）
-        - connect / disconnect: {op:"connect"|"disconnect", source, target, slot?}
-        - group / ungroup / update_group: {op:"group", ref?, title, color?, members:[]} / \
-{op:"ungroup", target} / {op:"update_group", target, title?, color?, add_members?:[], remove_members?:[]}
-        - auto_layout: {op:"auto_layout", mode:"flow"|"grid"|"row"|"storyboard"|"ab_compare"|\
-"moodboard"|"scenes", targets?:[], group?}
-        - set_active_version / split_version: {op:"set_active_version"|"split_version", target, version, ref?, title?}
-        - lock / pin: {op:"lock", targets:[], locked?:bool} / {op:"pin", target, color|colors}
-        - add_comment / reply_comment / resolve_comment: {op:"add_comment", text, target?} / \
-{op:"reply_comment", comment_id, text, resolve?} / {op:"resolve_comment", comment_id}
-        - save_to_assets / save_template / apply_template: {op:"save_to_assets", target, title?} / \
-{op:"save_template", name, targets?:[], group?} / {op:"apply_template", template_id?, query?}
-        - upsert_character_card / upsert_production_bible: {op:"upsert_character_card", name, \
-scope?:"canvas"|"project", role_tag?, description?, negative_prompt?, voice_id?, ark_asset_id?, \
-source_nodes?:[], reference_image_urls?:[]} / {op:"upsert_production_bible", ...}
-        - export_rough_cut: {op:"export_rough_cut", ref?, video_targets?:[], group?, audio_target?, \
-bgm_target?, subtitle_target?, clip_audio_mode?:"duck"|"keep"|"mute", ratio?:"auto", transition?, \
-resolution?:"720p"|"1080p", title?}
-        - 精修工坊操作: video_breakdown | video_clip | extract_video_frame | \
-extend_video(mode?:"native"|"last_frame", direction?:"forward"|"backward") | audio_clip | \
-image_process | image_studio_prompt | rename_canvas（model 同 generate；详细参数调 load_skill 查阅）
-        """
+- update_node / duplicate_node / move_nodes: {target, title?, text?, prompt?, model?, params?, card_color?} / \
+{target, ref?, title?, placement?} / {targets:[], placement?, anchor?, dx?, dy?}
+- delete_nodes: {targets:[], delete_members?:false}（空节点直删，有内容弹确认卡）
+- connect / disconnect: {source, target, slot?}
+- group / ungroup / update_group: {ref?, title, color?, members:[]} / {target} / \
+{target, title?, color?, add_members?:[], remove_members?:[]}
+- auto_layout: {mode:"flow"|"grid"|"row"|"storyboard"|"ab_compare"|"moodboard"|"scenes", targets?:[], group?}
+- set_active_version / split_version: {target, version, ref?, title?}
+- lock / pin: {targets:[], locked?:bool} / {target, color|colors}
+- add_comment / reply_comment / resolve_comment: {text, target?} / {comment_id, text, resolve?} / {comment_id}
+- 素材库: save_to_assets({target?|attachment_index?, title?, folder?, space_type?}) | \
+update_asset({asset_id, title?, folder?, space_type?}) | delete_assets({asset_ids:[], scope?})（弹确认卡） | \
+manage_asset_folder({action:"create"|"delete", name, space_type?})
+- 模板库: save_template({name, targets?:[], group?, overwrite_template_id?}) | \
+apply_template({template_id?, query?}) | update_template({template_id, name?, description?}) | \
+delete_templates({template_ids:[]})（弹确认卡）
+- 角色卡/圣经: upsert_character_card({card_id?, name?, aliases?:[], scope?:"canvas"|"project", \
+role_tag?, description?, negative_prompt?, voice_id?, ark_asset_id?, source_nodes?:[], \
+attachment_index?, asset_id?, add_*/remove_*, copy_from_card_id?}) | \
+delete_character_card({card_id?, name?, cards?:[], scope?})（弹确认卡） | upsert_production_bible({...})
+- export_rough_cut: {ref?, video_targets?:[], group?, audio_target?, bgm_target?, subtitle_target?, \
+clip_audio_mode?, ratio?:"auto", transition?, resolution?, title?}
+- 精修工坊: video_breakdown | video_clip | extract_video_frame | extend_video(mode?, direction?) | \
+audio_clip | image_process | image_studio_prompt | rename_canvas（详细参数调 load_skill）"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     deps.canvas_ops_in_flight += 1
@@ -399,9 +398,8 @@ async def inspect(
                         folder_cards = list(
                             (fld_for_cards.settings or {}).get("character_cards") or []
                         )
-            merged_db_cards = merge_character_cards(folder_cards, canvas_cards)
-            if merged_db_cards:
-                eff_cards = merge_character_cards(eff_cards, merged_db_cards)
+            if cvs_for_cards is not None:
+                eff_cards = merge_character_cards(folder_cards, canvas_cards)
             if eff_cards:
                 eff_cards = await _hydrate_character_cards_live_urls(
                     db, canvas_id=deps.canvas_id, cards=eff_cards

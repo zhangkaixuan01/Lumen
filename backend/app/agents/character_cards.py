@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 MAX_CHARACTER_CARDS = 30
 MAX_CARD_REF_IMAGES = 6
 MAX_CARD_SOURCE_NODES = 8
+MAX_CARD_ALIASES = 12
 ALLOWED_PRODUCTION_BIBLE_RATIOS = frozenset(
     {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "2:3", "3:2", "4:5"}
 )
@@ -47,6 +48,7 @@ def _is_video_url_or_same_as_video(cand: str, video_url: str) -> bool:
 class CharacterCardItem(TypedDict, total=False):
     id: str
     name: str
+    aliases: list[str]
     role_tag: str
     description: str
     reference_image_urls: list[str]
@@ -155,7 +157,11 @@ def sanitize_character_cards(
     *,
     max_items: int = MAX_CHARACTER_CARDS,
 ) -> list[dict[str, Any]]:
-    """Sanitize & deduplicate `CharacterCardItem` list (case-insensitive by `name`, keeping latest)."""
+    """Sanitize & deduplicate `CharacterCardItem` list (case-insensitive by `name`, keeping latest).
+
+    All internal runtime keys prefixed with `_` (such as `_scope`) are stripped so they never
+    persist to database JSON or `WorkflowTemplate.graph_data`.
+    """
     if not isinstance(raw_items, list):
         return []
 
@@ -163,9 +169,10 @@ def sanitize_character_cards(
     by_lower_name: dict[str, dict[str, Any]] = {}
     ordered_keys: list[str] = []
 
-    for item in raw_items:
-        if not isinstance(item, dict):
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
             continue
+        item = {k: v for k, v in raw_item.items() if not str(k).startswith("_")}
         raw_name = re.sub(r"\s+", " ", str(item.get("name") or "").strip()).lstrip("@").strip()
         name = raw_name[:48]
         if not name:
@@ -174,11 +181,42 @@ def sanitize_character_cards(
         name_key = name.lower()
         prev = by_lower_name.get(name_key)
 
-        raw_id = str(item.get("id") or "").strip()[:64]
+        raw_id = re.sub(r"[<>\r\n]+", "", str(item.get("id") or "")).strip()[:64]
         card_id = raw_id or (str(prev["id"]) if prev else generate_id("chr"))
 
         role_tag = re.sub(r"\s+", " ", str(item.get("role_tag") or "").strip())[:32]
         description = str(item.get("description") or "").strip()[:800]
+
+        aliases_list: list[str] = []
+        raw_aliases_src = (
+            item.get("aliases")
+            if "aliases" in item
+            else (prev.get("aliases") if prev and isinstance(prev.get("aliases"), list) else None)
+        )
+        if isinstance(raw_aliases_src, (list, tuple)):
+            seen_aliases: set[str] = {name_key}
+            for raw_al in raw_aliases_src:
+                clean_al = (
+                    re.sub(r"\s+", " ", str(raw_al or "").strip()).lstrip("@").strip()[:48]
+                )
+                al_low = clean_al.lower()
+                if clean_al and al_low not in seen_aliases:
+                    seen_aliases.add(al_low)
+                    aliases_list.append(clean_al)
+                    if len(aliases_list) >= MAX_CARD_ALIASES:
+                        break
+        elif isinstance(raw_aliases_src, str) and raw_aliases_src.strip():
+            seen_aliases = {name_key}
+            for raw_al in re.split(r"[,，、;/|]+", raw_aliases_src):
+                clean_al = (
+                    re.sub(r"\s+", " ", str(raw_al or "").strip()).lstrip("@").strip()[:48]
+                )
+                al_low = clean_al.lower()
+                if clean_al and al_low not in seen_aliases:
+                    seen_aliases.add(al_low)
+                    aliases_list.append(clean_al)
+                    if len(aliases_list) >= MAX_CARD_ALIASES:
+                        break
 
         ref_urls: list[str] = []
         raw_refs = item.get("reference_image_urls")
@@ -235,6 +273,7 @@ def sanitize_character_cards(
         entry: dict[str, Any] = {
             "id": card_id,
             "name": name,
+            "aliases": aliases_list,
             "role_tag": role_tag,
             "description": description,
             "reference_image_urls": ref_urls,
@@ -270,12 +309,19 @@ def sanitize_character_cards(
 def merge_character_cards(
     folder_cards: list[dict[str, Any]] | None,
     canvas_cards: list[dict[str, Any]] | None,
+    *,
+    include_scope: bool = False,
 ) -> list[dict[str, Any]]:
-    """Merge project (`folder`) and `canvas` character cards; canvas cards override folder cards by lowercase `name`."""
+    """Merge project (`folder`) and `canvas` character cards; canvas cards override folder cards by lowercase `name`.
+
+    When `include_scope=False` (default), strips any `_*` runtime keys so `_scope` never leaks
+    into DB JSON or `WorkflowTemplate.graph_data`. When `include_scope=True`, stamps
+    `_scope = "project"` on folder cards and `_scope = "canvas"` on canvas cards.
+    """
     merged_by_name: dict[str, dict[str, Any]] = {}
     ordered_keys: list[str] = []
 
-    for src in (folder_cards or [], canvas_cards or []):
+    for scope_label, src in (("project", folder_cards or []), ("canvas", canvas_cards or [])):
         if not isinstance(src, list):
             continue
         for raw in src:
@@ -287,7 +333,10 @@ def merge_character_cards(
             key = name.lower()
             if key not in merged_by_name:
                 ordered_keys.append(key)
-            merged_by_name[key] = dict(raw)
+            cleaned = {k: v for k, v in raw.items() if not str(k).startswith("_")}
+            if include_scope:
+                cleaned["_scope"] = scope_label
+            merged_by_name[key] = cleaned
 
     return [merged_by_name[k] for k in ordered_keys]
 
@@ -297,93 +346,94 @@ async def resolve_character_card_live_urls(
     canvas_id: str,
     card: dict[str, Any] | None,
 ) -> list[str]:
-    """Resolve static `reference_image_urls` plus live `output.url` from completed `source_node_ids`."""
+    """Resolve live `output.url` from completed `source_node_ids` FIRST, then static `reference_image_urls`."""
     if not isinstance(card, dict):
         return []
     urls: list[str] = []
     seen: set[str] = set()
-    for raw_u in list(card.get("reference_image_urls") or []):
-        u = str(raw_u or "").strip()[:2048]
-        if u and u not in seen:
-            seen.add(u)
-            urls.append(u)
-            if len(urls) >= MAX_CARD_REF_IMAGES:
-                return urls
 
     src_nids = [
         str(nid).strip()[:64]
         for nid in list(card.get("source_node_ids") or [])
         if str(nid or "").strip()
     ][:MAX_CARD_SOURCE_NODES]
-    if not src_nids or not canvas_id:
-        return urls
-
-    rows = list(
-        (
-            await db.scalars(
-                select(CanvasNode)
-                .where(CanvasNode.canvas_id == canvas_id, CanvasNode.id.in_(src_nids))
-                .execution_options(populate_existing=True)
-            )
-        ).all()
-    )
-    by_id = {n.id: n for n in rows}
-    missing_nids = [sid for sid in src_nids if sid not in by_id]
-    if missing_nids:
-        cur_canvas = await db.get(Canvas, canvas_id)
-        if cur_canvas is not None:
-            scope_clauses = []
-            if cur_canvas.folder_id:
-                scope_clauses.append(Canvas.folder_id == cur_canvas.folder_id)
-            if cur_canvas.space_type != "team" and cur_canvas.user_id:
-                scope_clauses.append(
-                    (Canvas.user_id == cur_canvas.user_id) & (Canvas.space_type != "team")
+    if src_nids and canvas_id:
+        rows = list(
+            (
+                await db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.canvas_id == canvas_id, CanvasNode.id.in_(src_nids))
+                    .execution_options(populate_existing=True)
                 )
-            if scope_clauses:
-                sibling_rows = list(
-                    (
-                        await db.scalars(
-                            select(CanvasNode)
-                            .join(Canvas, CanvasNode.canvas_id == Canvas.id)
-                            .where(
-                                CanvasNode.id.in_(missing_nids),
-                                or_(*scope_clauses),
+            ).all()
+        )
+        by_id = {n.id: n for n in rows}
+        missing_nids = [sid for sid in src_nids if sid not in by_id]
+        if missing_nids:
+            cur_canvas = await db.get(Canvas, canvas_id)
+            if cur_canvas is not None:
+                scope_clauses = []
+                if cur_canvas.folder_id:
+                    scope_clauses.append(Canvas.folder_id == cur_canvas.folder_id)
+                if cur_canvas.space_type != "team" and cur_canvas.user_id:
+                    scope_clauses.append(
+                        (Canvas.user_id == cur_canvas.user_id) & (Canvas.space_type != "team")
+                    )
+                if scope_clauses:
+                    sibling_rows = list(
+                        (
+                            await db.scalars(
+                                select(CanvasNode)
+                                .join(Canvas, CanvasNode.canvas_id == Canvas.id)
+                                .where(
+                                    CanvasNode.id.in_(missing_nids),
+                                    or_(*scope_clauses),
+                                )
+                                .execution_options(populate_existing=True)
                             )
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                )
-                for nd in sibling_rows:
-                    by_id.setdefault(nd.id, nd)
-    for sid in src_nids:
-        nd = by_id.get(sid)
-        if nd is None:
-            continue
-        out = dict(nd.output or {})
-        live_u = ""
-        if nd.node_type == "image":
-            live_u = str(out.get("url") or "").strip()
-        elif nd.node_type == "video":
-            raw_vid_u = str(out.get("url") or "").strip()
-            cand_lf = str(out.get("last_frame_url") or "").strip()
-            cand_thumb = str(out.get("thumbnail_url") or "").strip()
-            if (
-                cand_lf
-                and "x-tos-process=" not in cand_lf.lower()
-                and "x-oss-process=" not in cand_lf.lower()
-                and not _is_video_url_or_same_as_video(cand_lf, raw_vid_u)
-            ):
-                live_u = cand_lf
-            elif (
-                cand_thumb
-                and "x-tos-process=" not in cand_thumb.lower()
-                and "x-oss-process=" not in cand_thumb.lower()
-                and not _is_video_url_or_same_as_video(cand_thumb, raw_vid_u)
-            ):
-                live_u = cand_thumb
-        if live_u and live_u not in seen:
-            seen.add(live_u)
-            urls.append(live_u[:2048])
+                        ).all()
+                    )
+                    for nd in sibling_rows:
+                        by_id.setdefault(nd.id, nd)
+        for sid in src_nids:
+            nd = by_id.get(sid)
+            if nd is None:
+                continue
+            out = dict(nd.output or {})
+            live_u = ""
+            if nd.node_type == "image":
+                live_u = str(out.get("url") or "").strip()
+            elif nd.node_type == "video":
+                raw_vid_u = str(out.get("url") or "").strip()
+                cand_lf = str(out.get("last_frame_url") or "").strip()
+                cand_thumb = str(out.get("thumbnail_url") or "").strip()
+                if (
+                    cand_lf
+                    and "x-tos-process=" not in cand_lf.lower()
+                    and "x-oss-process=" not in cand_lf.lower()
+                    and not _is_video_url_or_same_as_video(cand_lf, raw_vid_u)
+                ):
+                    live_u = cand_lf
+                elif (
+                    cand_thumb
+                    and "x-tos-process=" not in cand_thumb.lower()
+                    and "x-oss-process=" not in cand_thumb.lower()
+                    and not _is_video_url_or_same_as_video(cand_thumb, raw_vid_u)
+                ):
+                    live_u = cand_thumb
+            if live_u:
+                clean_live = live_u[:2048]
+                if clean_live not in seen:
+                    seen.add(clean_live)
+                    urls.append(clean_live)
+                    if len(urls) >= MAX_CARD_REF_IMAGES:
+                        return urls
+
+    for raw_u in list(card.get("reference_image_urls") or []):
+        u = str(raw_u or "").strip()[:2048]
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
             if len(urls) >= MAX_CARD_REF_IMAGES:
                 break
     return urls
@@ -403,43 +453,61 @@ def _stringify_bible_value(raw_val: Any, max_len: int) -> str:
     return str(raw_val).strip()[:max_len]
 
 
+PRODUCTION_BIBLE_SYNONYM_MAP: dict[str, str] = {
+    "aspect_ratio": "default_ratio",
+    "ratio": "default_ratio",
+    "art_style": "visual_style",
+    "style": "visual_style",
+    "negative_prompt": "negative_constraints",
+    "forbidden": "negative_constraints",
+    "taboos": "negative_constraints",
+    "sound": "audio_pacing",
+    "music_style": "audio_pacing",
+}
+
+
+def normalize_production_bible_keys(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize LLM synonym keys (`style`, `negative_prompt`, `ratio`, `music_style`, etc.) to canonical keys.
+
+    Preserves insertion order so later synonym updates (e.g. `style=...` merged on top of an existing
+    `visual_style=...`) cleanly overwrite earlier canonical keys instead of being shadowed.
+    """
+    normalized: dict[str, Any] = {}
+    for raw_k, raw_v in raw.items():
+        k_str = str(raw_k or "").strip()
+        if not k_str:
+            continue
+        canon = PRODUCTION_BIBLE_SYNONYM_MAP.get(k_str.lower(), k_str)
+        if canon == "default_ratio":
+            cand_ratio = str(raw_v or "").strip().replace("：", ":")
+            if cand_ratio not in ALLOWED_PRODUCTION_BIBLE_RATIOS and canon in normalized:
+                continue
+        if (
+            raw_v in (None, "", [], {})
+            and canon in normalized
+            and normalized[canon] not in (None, "", [], {})
+        ):
+            continue
+        normalized[canon] = raw_v
+    return normalized
+
+
 def sanitize_production_bible(raw: Any) -> dict[str, Any] | None:
-    """Validate & truncate canvas/project `ProductionBible`, mapping LLM synonyms and preserving extra director fields."""
+    """Validate & truncate `ProductionBible`, mapping LLM synonyms and preserving extra director fields."""
     if not isinstance(raw, dict):
         return None
-    raw_ratio_val = (
-        raw.get("default_ratio")
-        if raw.get("default_ratio") not in (None, "")
-        else (
-            raw.get("aspect_ratio")
-            if raw.get("aspect_ratio") not in (None, "")
-            else raw.get("ratio")
-        )
-    )
-    raw_ratio = str(raw_ratio_val or "").strip().replace("：", ":")
+    norm_raw = normalize_production_bible_keys(raw)
+    raw_ratio = str(norm_raw.get("default_ratio") or "").strip().replace("：", ":")
     default_ratio: str | None = (
         raw_ratio if raw_ratio in ALLOWED_PRODUCTION_BIBLE_RATIOS else None
     )
 
-    visual_style = (
-        _stringify_bible_value(raw.get("visual_style"), 600)
-        or _stringify_bible_value(raw.get("art_style"), 600)
-        or _stringify_bible_value(raw.get("style"), 600)
-    )
-    negative_constraints = (
-        _stringify_bible_value(raw.get("negative_constraints"), 600)
-        or _stringify_bible_value(raw.get("negative_prompt"), 600)
-        or _stringify_bible_value(raw.get("forbidden"), 600)
-        or _stringify_bible_value(raw.get("taboos"), 600)
-    )
-    audio_pacing = (
-        _stringify_bible_value(raw.get("audio_pacing"), 400)
-        or _stringify_bible_value(raw.get("sound"), 400)
-        or _stringify_bible_value(raw.get("music_style"), 400)
-    )
+    visual_style = _stringify_bible_value(norm_raw.get("visual_style"), 600)
+    negative_constraints = _stringify_bible_value(norm_raw.get("negative_constraints"), 600)
+    audio_pacing = _stringify_bible_value(norm_raw.get("audio_pacing"), 400)
 
     extra_fields: dict[str, str] = {}
-    for raw_k, raw_v in raw.items():
+    for raw_k, raw_v in norm_raw.items():
         k_norm = str(raw_k or "").strip().lower()
         if not k_norm or k_norm in _BIBLE_SKIP_EXTRA_KEYS:
             continue
@@ -453,7 +521,7 @@ def sanitize_production_bible(raw: Any) -> dict[str, Any] | None:
 
     if not any((default_ratio, visual_style, negative_constraints, audio_pacing)) and not extra_fields:
         return None
-    updated_at = str(raw.get("updated_at") or "").strip()[:64] or datetime.now(UTC).isoformat()
+    updated_at = str(norm_raw.get("updated_at") or "").strip()[:64] or datetime.now(UTC).isoformat()
     return {
         "default_ratio": default_ratio,
         "visual_style": visual_style,
@@ -606,13 +674,19 @@ def match_character_cards_in_prompt(
     return [item[1] for item in matched_entries]
 
 
-def render_character_cards_blackboard(character_cards: list[dict[str, Any]] | None) -> str:
+def render_character_cards_blackboard(
+    character_cards: list[dict[str, Any]] | None,
+    *,
+    aliases: Any = None,
+) -> str:
     """Render concise Character Asset Cards index block for Agent Zone 4 blackboard."""
     if not character_cards:
         return ""
     lines = [
         "【项目/画布角色资产卡（提示词写 @角色名 执行生成时将自动注入参考图、外貌锚点与绑定音色）】"
     ]
+    id_to_alias = getattr(aliases, "id_to_alias", None)
+    has_alias_map = isinstance(id_to_alias, dict)
     added = 0
     for c in character_cards[:MAX_CHARACTER_CARDS]:
         if not isinstance(c, dict):
@@ -620,29 +694,82 @@ def render_character_cards_blackboard(character_cards: list[dict[str, Any]] | No
         name = str(c.get("name") or "").strip().lstrip("@").strip()
         if not name:
             continue
-        role_tag = str(c.get("role_tag") or "").strip()
+        name = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", name)
+        raw_scope = str(c.get("_scope") or "").strip().lower()
+        scope_tag = (
+            "[项目] "
+            if raw_scope == "project"
+            else ("[画布] " if raw_scope == "canvas" else "")
+        )
+        card_id = str(c.get("id") or "").strip()
+        role_tag = _RAW_ARK_ASSET_TOKEN_RE.sub(
+            "[已绑方舟AssetID]", str(c.get("role_tag") or "").strip()
+        )
         desc = re.sub(r"\s+", " ", str(c.get("description") or "").strip())[:160]
         if desc:
             desc = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", desc)
-        ref_cnt = len([u for u in list(c.get("reference_image_urls") or []) if str(u or "").strip()])
-        src_cnt = len([s for s in list(c.get("source_node_ids") or []) if str(s or "").strip()])
+        ref_cnt = len(
+            [u for u in list(c.get("reference_image_urls") or []) if str(u or "").strip()]
+        )
+        src_nids = [
+            str(s).strip()
+            for s in list(c.get("source_node_ids") or [])
+            if str(s or "").strip()
+        ]
+        src_cnt = len(src_nids)
         voice_id = str(c.get("voice_id") or "").strip()
         ark_asset_id = normalize_ark_asset_id(c.get("ark_asset_id"))
 
+        clean_aliases: list[str] = []
+        raw_aliases = c.get("aliases")
+        if isinstance(raw_aliases, (list, tuple)):
+            for ra in raw_aliases:
+                ca = re.sub(r"\s+", " ", str(ra or "").strip()).lstrip("@").strip()
+                ca = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", ca)
+                if ca and ca.lower() != name.lower() and ca not in clean_aliases:
+                    clean_aliases.append(ca)
+                    if len(clean_aliases) >= 3:
+                        break
+
         meta_bits: list[str] = []
+        if card_id:
+            meta_bits.append(f"id:{card_id}")
+        if clean_aliases:
+            meta_bits.append(f"别名:{'/'.join(clean_aliases)}")
         if role_tag:
             meta_bits.append(f"定位:{role_tag}")
         if ref_cnt == 0 and src_cnt > 0:
             meta_bits.append(f"参考图:绑定{src_cnt}节点")
         else:
             meta_bits.append(f"参考图:{ref_cnt}张")
+        if src_nids and has_alias_map:
+            local_als: list[str] = []
+            cross_cnt = 0
+            for sid in src_nids:
+                al = id_to_alias.get(sid)
+                if al:
+                    al_s = str(al)
+                    if al_s not in local_als:
+                        local_als.append(al_s)
+                else:
+                    cross_cnt += 1
+            node_parts: list[str] = []
+            if local_als:
+                shown_als = ",".join(local_als[:4])
+                if len(local_als) > 4:
+                    shown_als += f"+{len(local_als) - 4}"
+                node_parts.append(shown_als)
+            if cross_cnt > 0:
+                node_parts.append(f"跨画布节点×{cross_cnt}")
+            if node_parts:
+                meta_bits.append(f"源节点:{'/'.join(node_parts)}")
         if ark_asset_id:
             meta_bits.append("[已绑方舟AssetID]")
         if voice_id and voice_id.lower() != "auto":
             meta_bits.append(f"音色:{voice_id}")
         meta_str = f"（{' · '.join(meta_bits)}）"
         desc_str = f": {desc}" if desc else ""
-        lines.append(f"- @{name}{meta_str}{desc_str}")
+        lines.append(f"- {scope_tag}@{name}{meta_str}{desc_str}")
         added += 1
 
     return "\n".join(lines) if added > 0 else ""

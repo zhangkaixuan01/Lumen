@@ -64,7 +64,11 @@ async def test_snapshot_thread_id_and_180s_orphan_cleanup(tmp_path: Path, monkey
     maker = async_sessionmaker(engine, expire_on_commit=False)
 
     monkeypatch.setattr("app.api.v1.canvases.get_latest_stream_id", lambda _cid: _async_val("0-0"))
-    monkeypatch.setattr("app.services.runtime_snapshot.get_redis", lambda: _FakeUnleasedRedis())
+    monkeypatch.setattr("app.orchestration.agent_runner.get_session_factory", lambda: maker)
+    monkeypatch.setattr("app.orchestration.agent_runner.is_run_cancelled", lambda _rid: _async_val(False))
+    monkeypatch.setattr("app.orchestration.recovery.is_run_lease_held", lambda _rid, **_kw: _async_val(False))
+    monkeypatch.setattr("app.orchestration.recovery.is_node_locked", lambda _nid, **_kw: _async_val(False))
+    monkeypatch.setattr("app.orchestration.recovery._safe_publish", lambda *_a, **_kw: _async_val(None))
 
     now = datetime.now(UTC)
     try:
@@ -76,7 +80,7 @@ async def test_snapshot_thread_id_and_180s_orphan_cleanup(tmp_path: Path, monkey
             db.add(thd)
             await db.flush()
 
-            # 1) A 45s-old unleased `planning` run must NOT be prematurely cancelled (< 180s)
+            # 1) A 45s-old unleased `planning` run must NOT be prematurely touched (< 90s)
             fresh_run = AgentRun(
                 canvas_id=cvs.id,
                 thread_id=thd.id,
@@ -94,13 +98,17 @@ async def test_snapshot_thread_id_and_180s_orphan_cleanup(tmp_path: Path, monkey
             db.add_all([fresh_run, stuck_node])
             await db.flush()
 
-            # 2) A 220s-old unleased `running` run MUST be cancelled along with stuck tasks/nodes/reserved_cny
+            # 2) A 220s-old unleased `running` run MUST NOT be mutated by read-only GET snapshot,
+            #    and MUST be cleaned up by locked `recover_orphaned_work` once recovery attempts exhaust!
             dead_run = AgentRun(
                 canvas_id=cvs.id,
                 thread_id=thd.id,
                 goal="Stale crashed run",
                 status="running",
-                state={"cost": {"llm_cny": 0.05, "generation_cny": 0.0, "reserved_cny": 1.2}},
+                state={
+                    "cost": {"llm_cny": 0.05, "generation_cny": 0.0, "reserved_cny": 1.2},
+                    "crash_recovery_count": 3,
+                },
                 created_at=now - timedelta(seconds=220),
                 updated_at=now - timedelta(seconds=220),
             )
@@ -129,16 +137,27 @@ async def test_snapshot_thread_id_and_180s_orphan_cleanup(tmp_path: Path, monkey
             db.add_all([dead_task, active_task])
             await db.commit()
 
-            snap = await build_canvas_runtime_snapshot(db, cvs)
-            assert snap["latest_run"]["id"] == fresh_run.id
-            assert snap["latest_run"]["thread_id"] == thd.id
-            assert snap["latest_run"]["status"] == "planning"
-            assert all(t["thread_id"] == thd.id for t in snap["tasks"])
+            # Read-only snapshot MUST NOT mutate/kill runs!
+            snap_before = await build_canvas_runtime_snapshot(db, cvs)
+            assert snap_before["latest_run"]["id"] == fresh_run.id
+            assert snap_before["latest_run"]["thread_id"] == thd.id
+            assert snap_before["latest_run"]["status"] == "planning"
+            assert all(t["thread_id"] == thd.id for t in snap_before["tasks"])
+            await db.refresh(dead_run)
+            assert dead_run.status == "running"
 
+            # Orphan recovery worker cleans up the >90s unleased exhausted run, leaving fresh_run untouched
+            from app.orchestration.recovery import recover_orphaned_work
+
+            await recover_orphaned_work()
+
+            db.expire_all()
+            await db.refresh(fresh_run)
             await db.refresh(dead_run)
             await db.refresh(dead_task)
             await db.refresh(stuck_node)
-            assert dead_run.status == "cancelled"
+            assert fresh_run.status == "planning"
+            assert dead_run.status in ("cancelled", "failed")
             assert dead_task.status == "cancelled"
             assert stuck_node.status == "idle"
             assert dead_run.state["cost"]["reserved_cny"] == 0.0

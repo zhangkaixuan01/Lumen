@@ -7,19 +7,56 @@ IMPORTANT: Auth & Canvas lookup run inside a short-lived DB session that closes 
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import AsyncIterator
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 
-from app.api.deps import get_accessible_canvas
+from app.api.deps import get_accessible_canvas, has_canvas_access
 from app.core.database import get_db
 from app.core.redis import normalize_stream_cursor, stream_canvas_events
 from app.core.security import bearer_scheme, decode_access_token
+from app.models.canvas import Canvas
 from app.models.user import User
 
 router = APIRouter(prefix="/canvases", tags=["events"])
+
+_ACCESS_RECHECK_INTERVAL_SEC = 30.0
+
+
+async def _has_live_canvas_access(db_dep: Any, canvas_id: str, user_id: str) -> bool:
+    """Short-lived read check verifying `user_id` still has active access to `canvas_id`."""
+    gen = db_dep()
+    try:
+        db = await anext(gen)
+        user = await db.get(User, user_id)
+        if user is None or not user.is_active:
+            return False
+        canvas = await db.get(Canvas, canvas_id)
+        return await has_canvas_access(db, canvas, user_id)
+    finally:
+        await gen.aclose()
+
+
+def _is_access_revoked_for_user(ev_data: Any, user_id: str) -> bool:
+    if not isinstance(ev_data, dict):
+        return False
+    target_uid = ev_data.get("user_id") or ev_data.get("revoked_user_id")
+    target_uids = ev_data.get("revoked_user_ids")
+    if target_uid == user_id or (isinstance(target_uids, list) and user_id in target_uids):
+        return True
+    if bool(ev_data.get("revoke_all")):
+        except_uid = ev_data.get("except_user_id")
+        except_uids = ev_data.get("except_user_ids")
+        if except_uid and user_id == except_uid:
+            return False
+        if isinstance(except_uids, list) and user_id in except_uids:
+            return False
+        return True
+    return False
 
 
 @router.get("/{canvas_id}/events")
@@ -39,8 +76,8 @@ async def subscribe_canvas_events(
 
     db_dep = request.app.dependency_overrides.get(get_db, get_db)
     gen = db_dep()
-    db = await anext(gen)
     try:
+        db = await anext(gen)
         user = await db.get(User, user_id)
         if user is None or not user.is_active:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在或已被禁用")
@@ -48,14 +85,30 @@ async def subscribe_canvas_events(
             db, canvas_id, user.id, not_found_detail="Canvas not found"
         )
     finally:
-        try:
-            await anext(gen)
-        except StopAsyncIteration:
-            pass
+        await gen.aclose()
 
     cursor = normalize_stream_cursor(last_event_id_header or last_event_id_query or "$")
 
     async def event_generator() -> AsyncIterator[str]:
+        last_recheck = time.monotonic()
+
+        async def _recheck_and_maybe_revoke() -> str | None:
+            nonlocal last_recheck
+            last_recheck = time.monotonic()
+            try:
+                still_ok = await _has_live_canvas_access(db_dep, canvas_id, user_id)
+            except Exception:
+                return None
+            if not still_ok:
+                revoke_payload = {
+                    "type": "canvas.access.revoked",
+                    "canvas_id": canvas_id,
+                    "data": {"user_id": user_id, "reason": "access_revoked"},
+                }
+                data_str = json.dumps(revoke_payload, ensure_ascii=False)
+                return f"event: canvas.access.revoked\ndata: {data_str}\n\n"
+            return None
+
         async for event_id, payload in stream_canvas_events(canvas_id, last_event_id=cursor):
             if await request.is_disconnected():
                 break
@@ -63,8 +116,24 @@ async def subscribe_canvas_events(
             if ptype == "noop":
                 continue
             if ptype == "heartbeat":
+                if (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC:
+                    revoked_frame = await _recheck_and_maybe_revoke()
+                    if revoked_frame is not None:
+                        yield revoked_frame
+                        break
                 yield ": heartbeat\n\n"
                 continue
+            if ptype == "canvas.access.revoked":
+                if _is_access_revoked_for_user(payload.get("data"), user_id):
+                    data_str = json.dumps(payload, ensure_ascii=False)
+                    yield f"id: {event_id}\nevent: {ptype}\ndata: {data_str}\n\n"
+                    break
+                continue
+            if (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC:
+                revoked_frame = await _recheck_and_maybe_revoke()
+                if revoked_frame is not None:
+                    yield revoked_frame
+                    break
             if ptype == "memory.saved":
                 ev_data = payload.get("data") or {}
                 if (
@@ -74,13 +143,6 @@ async def subscribe_canvas_events(
                     and ev_data.get("user_id") != user_id
                 ):
                     continue
-            if ptype == "canvas.access.revoked":
-                ev_data = payload.get("data") or {}
-                if isinstance(ev_data, dict) and ev_data.get("user_id") == user_id:
-                    data_str = json.dumps(payload, ensure_ascii=False)
-                    yield f"id: {event_id}\nevent: {ptype}\ndata: {data_str}\n\n"
-                    break
-                continue
             if ptype == "notification.created":
                 ev_data = payload.get("data") or {}
                 if (
@@ -89,6 +151,20 @@ async def subscribe_canvas_events(
                     and ev_data.get("recipient_user_id") != user_id
                 ):
                     continue
+            if ptype in ("agent.confirm.request", "agent.confirm.resolved"):
+                ev_data = payload.get("data") or {}
+                if isinstance(ev_data, dict):
+                    explicit_req_uid = (
+                        str(ev_data.get("requester_user_id") or "").strip() or None
+                    )
+                    ev_kind = str(ev_data.get("kind") or "delete_nodes").strip().lower()
+                    if explicit_req_uid is not None and explicit_req_uid != user_id:
+                        continue
+                    if (
+                        ev_kind in ("delete_assets", "delete_templates")
+                        and explicit_req_uid != user_id
+                    ):
+                        continue
             data_str = json.dumps(payload, ensure_ascii=False)
             yield f"id: {event_id}\nevent: {ptype or 'message'}\ndata: {data_str}\n\n"
 

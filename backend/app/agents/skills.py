@@ -8,7 +8,7 @@ SKILL_INDEX_LINES = (
     "- `image_edit`: 图像生成、组图连出(sequential)、写实人像纯T2I合规、网格切图/裁剪/多角度/重打光/智能消除(image_process/multi_angle/relight/erase)规范\n"
     "- `video_motion`: Seedance 2.5/2.0/HappyWan 能力边界、导演四段式与避坑、槽位互斥/编辑延长(extend_video)、写实人像合规与抽帧剪辑(extract_video_frame/video_clip)规范\n"
     "- `audio_voice`: Seed Audio 1.5/1.0 三档声音脚本、音色6要素、多模态配音、音频分轨7铁律(separate)、视频翻配(dubbing)与音频裁剪(audio_clip)规范\n"
-    "- `storyboard`: 制片圣经(upsert_production_bible)、角色锚点(含ark_asset_id/拆图避坑)、多轨转场粗剪(export_rough_cut)与存模板规范\n"
+    "- `storyboard`: 制片圣经(upsert_production_bible)、角色卡增改删/跨画布复用(upsert/delete_character_card)、素材库与目录管理、模板改删与多轨粗剪(export_rough_cut)规范\n"
     "- `layout`: 多模式专业排版(storyboard/ab_compare/moodboard/scenes)、审片钉色与批注回复规范"
 )
 
@@ -180,11 +180,16 @@ SKILL_CARDS: dict[str, str] = {
         'default_ratio:"9:16", visual_style:"...", negative_constraints:"...", audio_pacing:"..."}])`'
         '（跨集/多画布项目传 `scope:"project"` 共享至项目文件夹）；'
         "圣经常驻黑板 Zone 4，确保全片多镜色调、镜头语言与审美禁区前后如一。\n"
-        "- **角色/资产锚点固化 (`upsert_character_card`)**：\n"
-        '  - 先用纯零图 Seedream T2I 生成核心定妆图（拟入 Seedance 2.0 或多人场景时**勿直接喂整张合并三视图**，易致双胞胎/串脸；请拆为独立「大头特写 + 全身定妆」单图，2.0 超 4 人场景先合 `<=4` 人群像图）；\n'
-        '  - 满意后调用 `canvas_ops([{op:"upsert_character_card", name:"角色名", scope:"project"|"canvas", '
-        "source_node_ids:[定妆图别名], ark_asset_id?:\"asset://...\", description:..., negative_prompt:..., voice_id:...}])`；\n"
-        "  - 后续提示词写 `@角色名` 或在 `generate` 单项传 `character_ids:[...]` 自动注入锁脸参考与绑定音色（写实真人已授权资产可填 `ark_asset_id`）。\n"
+        "- **角色/资产锚点固化与全生命周期管理 (`upsert_character_card` / `delete_character_card`)**：\n"
+        "  - 先用纯零图 Seedream T2I 生成核心定妆图（拟入 Seedance 2.0 或多人场景时**勿直接喂整张合并三视图**，易致双胞胎/串脸；请拆为独立「大头特写 + 全身定妆」单图，2.0 超 4 人场景先合 `<=4` 人群像图）；\n"
+        '  - 创建/更新：`{op:"upsert_character_card", card_id?, name?, aliases?:["小雨","Rain"], scope?:"project"|"canvas", '
+        'source_nodes?:[定妆图别名], attachment_index?, asset_id?, ark_asset_id?:"asset://...", '
+        "role_tag?, description?, negative_prompt?, voice_id?}`；\n"
+        "  - 精确改名/改别名：传黑板或 `search_workspace(scope=\"characters\")` 返回的 `card_id` + 新 `name`/`aliases`（避免重复建卡）；\n"
+        "  - 增量增删参考图：`add_source_nodes` / `remove_source_nodes` / `add_reference_image_urls` / `remove_reference_image_urls`（上限 6 张，直绑上传图优先用 `attachment_index` 或 `asset_id`）；\n"
+        '  - 跨画布/项目复用：先 `search_workspace(scope="characters", query=...)` 查到 `card_id` 与来源 ID，再 `{op:"upsert_character_card", copy_from_card_id:"chr_xxx", from_canvas_id?|from_folder_id?, scope?:"canvas"|"project"}`；\n'
+        '  - 删除角色卡：`{op:"delete_character_card", card_id?, name?, cards?:[], scope?:"canvas"|"project"}`（弹确认卡片，支持一键撤销）；\n'
+        "  - 后续提示词写 `@角色名` 或 `@别名` 或在 `generate` 单项传 `character_ids:[...]` 自动注入锁脸参考与绑定音色（写实真人已授权资产可填 `ark_asset_id`）。\n"
         "- **文本分镜与无缝接戏**：\n"
         '  - 文本分镜节点由 `create_node(..., node_type:"text", text=...)` 写明景别、动作、单一主导运镜、台词与时长；\n'
         '  - 单场景连续声画优先 `extend_video(mode="native")`，跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
@@ -194,9 +199,16 @@ SKILL_CARDS: dict[str, str] = {
         'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"cut"|"fade", resolution?:"720p"|"1080p", title?}`\n'
         '  - `clip_audio_mode` 控制视频片段原声去留（默认 `"duck"` 遇配音自动避让，有独立配音替声时常用 `"mute"`，保留完整环境声用 `"keep"`）；'
         '支持人声主音轨 (`audio_target`) + 背景配乐轨 (`bgm_target` 自动压限混音) + `ratio:"auto"` 自适应画幅！\n'
-        "- **沉淀工作流模板 (`save_template`)**：\n"
-        '  - `{op:"save_template", name:"模板名称", description:"...", targets?:[...], group?}` '
-        "将成熟管线保存为可复用模板。"
+        "- **素材库与目录管理 (`save_to_assets` / `update_asset` / `delete_assets` / `manage_asset_folder`)**：\n"
+        '  - 检索素材与目录：`search_workspace(scope="assets", folder?, query?)`；\n'
+        '  - 入库/原地归类：`{op:"save_to_assets", target?|attachment_index?, title?, folder?, space_type?:"personal"|"team"}`（聊天附件已有入库记录时自动原地升级，零重复）；\n'
+        '  - 编辑素材：`{op:"update_asset", asset_id, title?, folder?, space_type?}`（`folder:""` 移出目录，仅限本人素材）；\n'
+        '  - 建/删目录：`{op:"manage_asset_folder", action:"create"|"delete", name, space_type?:"personal"|"team"}`（删目录仅移除标签，保留素材）；\n'
+        '  - 删除素材：`{op:"delete_assets", asset_ids:[...], scope?:"library"|"history"}`（弹确认卡片软删，支持撤销）。\n'
+        "- **工作流模板全链路管理 (`save_template` / `update_template` / `delete_templates`)**：\n"
+        '  - 新建或覆写：`{op:"save_template", name:"模板名称", description:"...", targets?:[...], group?, overwrite_template_id?}`；\n'
+        '  - 编辑名称/描述：`{op:"update_template", template_id, name?, description?}`；\n'
+        '  - 删除模板：`{op:"delete_templates", template_ids:[...]}`（弹确认卡片，仅限创建者本人且非公开系统模板）。'
     ),
     "layout": (
         "【Skill · layout 画布空间排版、审片标记与协作批注规范】\n"

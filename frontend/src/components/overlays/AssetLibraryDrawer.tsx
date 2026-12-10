@@ -12,6 +12,7 @@ import {
   History,
   LayoutTemplate,
   Music,
+  Pencil,
   Search,
   Trash2,
   Upload,
@@ -31,6 +32,7 @@ import {
   fetchAssetsApi,
   fetchTemplatesApi,
   updateAssetApi,
+  updateTemplateApi,
   uploadAssetFile,
 } from '@/api';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
@@ -125,6 +127,7 @@ export function AssetLibraryDrawer({
   const sidebarCollapsed = useRuntimeStore((s) => s.sidebarCollapsed);
   const sidebarWidth = useRuntimeStore((s) => s.sidebarWidth);
   const activeTab = useRuntimeStore((s) => s.libraryTab);
+  const libraryRefreshTicks = useRuntimeStore((s) => s.libraryRefreshTicks);
   const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
@@ -164,18 +167,36 @@ export function AssetLibraryDrawer({
   const [batchDeleting, setBatchDeleting] = useState(false);
 
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [pendingLibraryAction, setPendingLibraryAction] = useState<PendingLibraryAction | null>(
     null,
   );
+  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
+  const [editTemplateName, setEditTemplateName] = useState('');
+  const [editTemplateDesc, setEditTemplateDesc] = useState('');
+  const [savingTemplateEdit, setSavingTemplateEdit] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const newFolderWrapRef = useRef<HTMLDivElement | null>(null);
   const creatingFolderRef = useRef(false);
   const cancellingFolderRef = useRef(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const reloadSeqRef = useRef(0);
+  const searchKwRef = useRef(searchKw);
+  searchKwRef.current = searchKw;
+  const lastAssetsTickRef = useRef(libraryRefreshTicks.assets);
+  const lastTemplatesTickRef = useRef(libraryRefreshTicks.templates);
 
   useEscapeLayer(
     assetDrawerOpen,
     () => {
+      if (editingTemplateId) {
+        if (!savingTemplateEdit) {
+          setEditingTemplateId(null);
+          setEditTemplateName('');
+          setEditTemplateDesc('');
+        }
+        return true;
+      }
       if (addingFolder) {
         cancellingFolderRef.current = true;
         setAddingFolder(false);
@@ -198,6 +219,9 @@ export function AssetLibraryDrawer({
     if (!assetDrawerOpen) {
       setAddingFolder(false);
       setNewFolderName('');
+      setEditingTemplateId(null);
+      setEditTemplateName('');
+      setEditTemplateDesc('');
       setPendingLibraryAction(null);
       setMultiSelectMode(false);
       setSelectedAssetIds([]);
@@ -249,47 +273,152 @@ export function AssetLibraryDrawer({
     });
   }, [assetDrawerOpen, isAuthenticated, teams.length, loadTeams]);
 
-  const reloadCurrentTab = async (overrideQuery?: string) => {
-    const effectiveKw = (overrideQuery !== undefined ? overrideQuery : searchKw).trim();
-    setLoading(true);
+  const reloadCurrentTab = async (overrideQuery?: string, opts?: { silent?: boolean }) => {
+    const reqSeq = ++reloadSeqRef.current;
+    const silent = Boolean(opts?.silent);
+    const effectiveKw = (overrideQuery !== undefined ? overrideQuery : searchKwRef.current).trim();
+    const tab = activeTab;
+    const scope = spaceScope;
+    const filter = mediaFilter;
+    const folder = activeFolder;
+    const histScope = historyProjectScope;
+    const tplScope = templateScope;
+    const teamId = effectiveTeamId;
+    const canvasId = activeCanvasId;
+
+    if (!silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
-      if (activeTab === 'assets') {
+      if (tab === 'assets') {
         const [flds, list] = await Promise.all([
-          fetchAssetFoldersApi(spaceScope),
+          fetchAssetFoldersApi(scope),
           fetchAssetsApi({
-            mediaType: mediaFilter || undefined,
-            spaceType: spaceScope,
-            folder: activeFolder,
+            mediaType: filter || undefined,
+            spaceType: scope,
+            folder,
             savedOnly: true,
             q: effectiveKw || undefined,
           }),
         ]);
+        if (reqSeq !== reloadSeqRef.current) return;
+        const validIds = new Set(list.map((a) => a.id));
         setFolders(flds);
         setAssets(list);
-      } else if (activeTab === 'history') {
+        setLoadError(null);
+        setSelectedAssetIds((prev) => {
+          const next = prev.filter((id) => validIds.has(id));
+          return next.length === prev.length ? prev : next;
+        });
+        if (folder !== null && !flds.includes(folder)) {
+          setActiveFolder(null);
+        }
+        setPendingLibraryAction((prev) => {
+          if (!prev) return null;
+          if (prev.kind === 'asset' || prev.kind === 'move_asset_team') {
+            return validIds.has(prev.id) ? prev : null;
+          }
+          if (prev.kind === 'asset_folder') {
+            return flds.includes(prev.id) ? prev : null;
+          }
+          if (prev.kind === 'batch_assets') {
+            const remaining = prev.ids.filter((id) => validIds.has(id));
+            return remaining.length > 0
+              ? remaining.length === prev.ids.length
+                ? prev
+                : { ...prev, ids: remaining }
+              : null;
+          }
+          return prev;
+        });
+      } else if (tab === 'history') {
         const list = await fetchAssetsApi({
-          mediaType: mediaFilter || undefined,
-          canvasId: historyProjectScope === 'current' ? activeCanvasId : undefined,
+          mediaType: filter || undefined,
+          canvasId: histScope === 'current' ? canvasId : undefined,
           savedOnly: false,
           q: effectiveKw || undefined,
         });
+        if (reqSeq !== reloadSeqRef.current) return;
+        const validIds = new Set(list.map((a) => a.id));
         setAssets(list);
-      } else if (activeTab === 'templates') {
-        const list = await fetchTemplatesApi(templateScope, effectiveTeamId || null);
+        setLoadError(null);
+        setSelectedAssetIds((prev) => {
+          const next = prev.filter((id) => validIds.has(id));
+          return next.length === prev.length ? prev : next;
+        });
+        setPendingLibraryAction((prev) => {
+          if (!prev) return null;
+          if (prev.kind === 'history_item') {
+            return validIds.has(prev.id) ? prev : null;
+          }
+          if (prev.kind === 'batch_history') {
+            const remaining = prev.ids.filter((id) => validIds.has(id));
+            return remaining.length > 0
+              ? remaining.length === prev.ids.length
+                ? prev
+                : { ...prev, ids: remaining }
+              : null;
+          }
+          return prev;
+        });
+      } else if (tab === 'templates') {
+        const list = await fetchTemplatesApi(tplScope, teamId || null);
+        if (reqSeq !== reloadSeqRef.current) return;
+        const validIds = new Set(list.map((t) => t.id));
         setTemplates(list);
+        setLoadError(null);
+        setSelectedTemplateIds((prev) => {
+          const next = prev.filter((id) => validIds.has(id));
+          return next.length === prev.length ? prev : next;
+        });
+        setEditingTemplateId((cur) => (cur && !validIds.has(cur) ? null : cur));
+        setPendingLibraryAction((prev) => {
+          if (!prev) return null;
+          if (prev.kind === 'template') {
+            return validIds.has(prev.id) ? prev : null;
+          }
+          if (prev.kind === 'batch_templates') {
+            const remaining = prev.ids.filter((id) => validIds.has(id));
+            return remaining.length > 0
+              ? remaining.length === prev.ids.length
+                ? prev
+                : { ...prev, ids: remaining }
+              : null;
+          }
+          return prev;
+        });
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      if (reqSeq !== reloadSeqRef.current) return;
+      if (!silent) {
+        const msg = err instanceof Error ? err.message : '加载列表失败，请重试';
+        setLoadError(msg);
+        showToast(msg, 'warning');
+      }
     } finally {
-      setLoading(false);
+      if (reqSeq === reloadSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
+  const reloadCurrentTabRef = useRef(reloadCurrentTab);
+  reloadCurrentTabRef.current = reloadCurrentTab;
+
   useEffect(() => {
-    if (!assetDrawerOpen) return;
+    if (!assetDrawerOpen) {
+      reloadSeqRef.current += 1;
+      setLoading(false);
+      setLoadError(null);
+      return;
+    }
     setSelectedAssetIds([]);
     setSelectedTemplateIds([]);
     void reloadCurrentTab();
+    return () => {
+      reloadSeqRef.current += 1;
+    };
   }, [
     assetDrawerOpen,
     activeTab,
@@ -299,7 +428,22 @@ export function AssetLibraryDrawer({
     historyProjectScope,
     templateScope,
     effectiveTeamId,
+    activeCanvasId,
   ]);
+
+  useEffect(() => {
+    if (libraryRefreshTicks.assets === lastAssetsTickRef.current) return;
+    lastAssetsTickRef.current = libraryRefreshTicks.assets;
+    if (!assetDrawerOpen || (activeTab !== 'assets' && activeTab !== 'history')) return;
+    void reloadCurrentTabRef.current(searchKwRef.current, { silent: true });
+  }, [libraryRefreshTicks.assets, assetDrawerOpen, activeTab]);
+
+  useEffect(() => {
+    if (libraryRefreshTicks.templates === lastTemplatesTickRef.current) return;
+    lastTemplatesTickRef.current = libraryRefreshTicks.templates;
+    if (!assetDrawerOpen || activeTab !== 'templates') return;
+    void reloadCurrentTabRef.current(searchKwRef.current, { silent: true });
+  }, [libraryRefreshTicks.templates, assetDrawerOpen, activeTab]);
 
   const filteredTemplates = useMemo(() => {
     const kw = searchKw.trim().toLowerCase();
@@ -349,6 +493,7 @@ export function AssetLibraryDrawer({
     setMultiSelectMode((v) => !v);
     setSelectedAssetIds([]);
     setSelectedTemplateIds([]);
+    setEditingTemplateId(null);
   };
 
   const handleToggleSelectAll = () => {
@@ -583,6 +728,7 @@ export function AssetLibraryDrawer({
             setSelectedTemplateIds([]);
             setAddingFolder(false);
             setNewFolderName('');
+            setEditingTemplateId(null);
             openLibraryDrawer(true, next);
           }}
           options={[
@@ -921,6 +1067,18 @@ export function AssetLibraryDrawer({
 
       {/* Main Scrollable Content */}
       <div className="mt-3 min-h-0 flex-1 overflow-y-auto pr-0.5">
+        {loadError && !loading && (
+          <div className="mb-2.5 flex items-center justify-between gap-2 rounded-[8px] border border-danger/30 bg-danger/10 px-2.5 py-2 text-[12px] text-danger">
+            <span className="min-w-0 flex-1 truncate">{loadError}</span>
+            <button
+              type="button"
+              onClick={() => void reloadCurrentTab()}
+              className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+            >
+              重试
+            </button>
+          </div>
+        )}
         {loading ? (
           activeTab === 'templates' ? (
             <div className="space-y-2.5">
@@ -952,6 +1110,7 @@ export function AssetLibraryDrawer({
             <div className="space-y-2">
               {filteredTemplates.map((tpl) => {
                 const canDeleteTpl = isTemplateDeletable(tpl);
+                const isEditingTpl = editingTemplateId === tpl.id;
                 const checked = selectedTemplateIds.includes(tpl.id);
                 const nodeCount = tpl.graph_data?.nodes?.length ?? 0;
                 const edgeCount = tpl.graph_data?.edges?.length ?? 0;
@@ -960,6 +1119,36 @@ export function AssetLibraryDrawer({
                   tpl.graph_data?.group_color && tpl.graph_data.group_color !== 'slate'
                     ? (GROUP_DOT_COLOR[tpl.graph_data.group_color] ?? 'var(--lm-fg-faint)')
                     : null;
+
+                const handleSaveTemplateEdit = async () => {
+                  if (savingTemplateEdit) return;
+                  const cleanName = editTemplateName.trim();
+                  if (!cleanName) {
+                    showToast('模板名称不能为空', 'warning');
+                    return;
+                  }
+                  setSavingTemplateEdit(true);
+                  try {
+                    const updated = await updateTemplateApi(tpl.id, {
+                      name: cleanName,
+                      description: editTemplateDesc.trim(),
+                    });
+                    setTemplates((prev) =>
+                      prev.map((item) => (item.id === updated.id ? updated : item)),
+                    );
+                    setEditingTemplateId(null);
+                    setEditTemplateName('');
+                    setEditTemplateDesc('');
+                    showToast('已更新模板信息', 'success');
+                  } catch (err) {
+                    showToast(
+                      err instanceof Error ? err.message : '更新模板失败',
+                      'warning',
+                    );
+                  } finally {
+                    setSavingTemplateEdit(false);
+                  }
+                };
 
                 return (
                   <div
@@ -983,108 +1172,189 @@ export function AssetLibraryDrawer({
                             ? 'border-accent ring-2 ring-accent-ring cursor-pointer'
                             : 'border-line hover:border-line-strong cursor-pointer'
                           : 'border-line opacity-60 cursor-not-allowed'
-                        : 'border-line hover:border-line-strong'
+                        : isEditingTpl
+                          ? 'border-accent'
+                          : 'border-line hover:border-line-strong'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 flex-1 items-start gap-2">
-                        {multiSelectMode && (
-                          <span
-                            className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
-                              checked
-                                ? 'border-accent bg-accent text-white'
-                                : canDeleteTpl
-                                  ? 'border-line-strong bg-control'
-                                  : 'border-line bg-control/50'
-                            }`}
+                    {isEditingTpl ? (
+                      <div
+                        className="space-y-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          maxLength={80}
+                          disabled={savingTemplateEdit}
+                          value={editTemplateName}
+                          onChange={(e) => setEditTemplateName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSaveTemplateEdit();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (!savingTemplateEdit) setEditingTemplateId(null);
+                            }
+                          }}
+                          placeholder="模板名称"
+                          className="h-8 w-full rounded-[7px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg outline-none transition-colors focus:border-accent focus:bg-panel"
+                        />
+                        <textarea
+                          rows={2}
+                          maxLength={300}
+                          disabled={savingTemplateEdit}
+                          value={editTemplateDesc}
+                          onChange={(e) => setEditTemplateDesc(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (!savingTemplateEdit) setEditingTemplateId(null);
+                            }
+                          }}
+                          placeholder="模板说明（可选）..."
+                          className="w-full resize-none rounded-[7px] border border-line bg-control px-2.5 py-1.5 text-[12px] text-fg outline-none transition-colors focus:border-accent focus:bg-panel"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={savingTemplateEdit}
+                            onClick={() => setEditingTemplateId(null)}
                           >
-                            {checked && <Check className="h-3 w-3" strokeWidth={2.5} />}
-                          </span>
-                        )}
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
-                            {groupColorDot && (
-                              <span
-                                style={{ backgroundColor: groupColorDot }}
-                                className="inline-block h-2 w-2 shrink-0 rounded-full"
-                              />
-                            )}
-                            <span className="truncate">{tpl.name}</span>
-                          </div>
-
-                          <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                            {tpl.space_type === 'team' ? (
-                              <Badge tone="info">
-                                <Users className="h-2.5 w-2.5" />
-                                <span>团队共享</span>
-                              </Badge>
-                            ) : tpl.space_type === 'public' ? (
-                              <Badge tone="neutral">官方模板</Badge>
-                            ) : (
-                              <Badge tone="neutral">我的模板</Badge>
-                            )}
-
-                            <Badge tone="neutral">
-                              {nodeCount} 节点{edgeCount > 0 ? ` · ${edgeCount} 连线` : ''}
-                            </Badge>
-
-                            {modalitySummary && <Badge tone="neutral">{modalitySummary}</Badge>}
-                          </div>
-                        </div>
-                      </div>
-
-                      {!multiSelectMode && (
-                        <div className="flex shrink-0 items-center gap-1">
-                          {canDeleteTpl && (
-                            <IconButton
-                              size="xs"
-                              tone="danger"
-                              title="删除自定义模板"
-                              onClick={() =>
-                                setPendingLibraryAction({
-                                  kind: 'template',
-                                  id: tpl.id,
-                                  name: tpl.name,
-                                })
-                              }
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </IconButton>
-                          )}
+                            取消
+                          </Button>
                           <Button
                             variant="primary"
                             size="sm"
-                            disabled={!canEditActiveCanvas}
-                            title={
-                              !canEditActiveCanvas
-                                ? '当前画布为只读浏览模式，申请编辑权限后可应用模板'
-                                : '应用此工作流模板到当前画布'
-                            }
-                            onClick={() => {
-                              if (!canEditActiveCanvas) {
-                                showToast(
-                                  '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布',
-                                  'warning',
-                                );
-                                return;
-                              }
-                              applyWorkflowTemplate(tpl, getViewportCenter());
-                              setComposerBanner({
-                                kind: 'delivered',
-                                agentText: `已将模板「${tpl.name}」作为节点组添加到画布`,
-                              });
-                            }}
+                            loading={savingTemplateEdit}
+                            disabled={savingTemplateEdit || !editTemplateName.trim()}
+                            onClick={() => void handleSaveTemplateEdit()}
                           >
-                            应用
+                            保存
                           </Button>
                         </div>
-                      )}
-                    </div>
-                    {tpl.description && (
-                      <p className="mt-2 text-[12px] leading-relaxed text-fg-muted">
-                        {tpl.description}
-                      </p>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex min-w-0 flex-1 items-start gap-2">
+                            {multiSelectMode && (
+                              <span
+                                className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                                  checked
+                                    ? 'border-accent bg-accent text-white'
+                                    : canDeleteTpl
+                                      ? 'border-line-strong bg-control'
+                                      : 'border-line bg-control/50'
+                                }`}
+                              >
+                                {checked && <Check className="h-3 w-3" strokeWidth={2.5} />}
+                              </span>
+                            )}
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
+                                {groupColorDot && (
+                                  <span
+                                    style={{ backgroundColor: groupColorDot }}
+                                    className="inline-block h-2 w-2 shrink-0 rounded-full"
+                                  />
+                                )}
+                                <span className="truncate">{tpl.name}</span>
+                              </div>
+
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                {tpl.space_type === 'team' ? (
+                                  <Badge tone="info">
+                                    <Users className="h-2.5 w-2.5" />
+                                    <span>团队共享</span>
+                                  </Badge>
+                                ) : tpl.space_type === 'public' ? (
+                                  <Badge tone="neutral">官方模板</Badge>
+                                ) : (
+                                  <Badge tone="neutral">我的模板</Badge>
+                                )}
+
+                                <Badge tone="neutral">
+                                  {nodeCount} 节点{edgeCount > 0 ? ` · ${edgeCount} 连线` : ''}
+                                </Badge>
+
+                                {modalitySummary && <Badge tone="neutral">{modalitySummary}</Badge>}
+                              </div>
+                            </div>
+                          </div>
+
+                          {!multiSelectMode && (
+                            <div className="flex shrink-0 items-center gap-1">
+                              {canDeleteTpl && (
+                                <>
+                                  <IconButton
+                                    size="xs"
+                                    title="编辑模板名称和说明"
+                                    onClick={() => {
+                                      setEditingTemplateId(tpl.id);
+                                      setEditTemplateName(tpl.name || '');
+                                      setEditTemplateDesc(tpl.description || '');
+                                    }}
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </IconButton>
+                                  <IconButton
+                                    size="xs"
+                                    tone="danger"
+                                    title="删除自定义模板"
+                                    onClick={() =>
+                                      setPendingLibraryAction({
+                                        kind: 'template',
+                                        id: tpl.id,
+                                        name: tpl.name,
+                                      })
+                                    }
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </IconButton>
+                                </>
+                              )}
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                disabled={!canEditActiveCanvas}
+                                title={
+                                  !canEditActiveCanvas
+                                    ? '当前画布为只读浏览模式，申请编辑权限后可应用模板'
+                                    : '应用此工作流模板到当前画布'
+                                }
+                                onClick={() => {
+                                  if (!canEditActiveCanvas) {
+                                    showToast(
+                                      '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布',
+                                      'warning',
+                                    );
+                                    return;
+                                  }
+                                  applyWorkflowTemplate(tpl, getViewportCenter());
+                                  setComposerBanner({
+                                    kind: 'delivered',
+                                    agentText: `已将模板「${tpl.name}」作为节点组添加到画布`,
+                                  });
+                                }}
+                              >
+                                应用
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                        {tpl.description && (
+                          <p className="mt-2 text-[12px] leading-relaxed text-fg-muted">
+                            {tpl.description}
+                          </p>
+                        )}
+                      </>
                     )}
                   </div>
                 );
@@ -1197,9 +1467,18 @@ export function AssetLibraryDrawer({
                       <button
                         type="button"
                         title="创建副本"
-                        onClick={() =>
-                          void duplicateAssetApi(ast.id).then(() => reloadCurrentTab())
-                        }
+                        onClick={() => {
+                          void duplicateAssetApi(ast.id)
+                            .then(() => reloadCurrentTab())
+                            .catch((err) => {
+                              useRuntimeStore
+                                .getState()
+                                .showToast(
+                                  err instanceof Error ? err.message : '创建副本失败',
+                                  'warning',
+                                );
+                            });
+                        }}
                         className="rounded-[6px] p-1 text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                       >
                         <Copy className="h-3 w-3" />

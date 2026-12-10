@@ -60,7 +60,12 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.user import User
 from app.providers import ModelRegistry, TextGenerationRequest
-from app.services.image_studio import run_ffmpeg_killable
+from app.services.image_studio import (
+    SubprocessCancelToken,
+    activate_subprocess_cancel_token,
+    reset_subprocess_cancel_token,
+    run_ffmpeg_killable,
+)
 from app.services.video_clip import (
     VIDEO_CLIP_MAX_BYTES,
     _run_video_clips_pipeline_sync,
@@ -993,42 +998,49 @@ async def analyze_node_video_breakdown(
         await db.rollback()
 
     uploaded_keys: list[str] = []
+    cancel_token = SubprocessCancelToken()
+    ctx_tok = activate_subprocess_cancel_token(cancel_token)
     try:
         with tempfile.TemporaryDirectory(prefix="lumen_vbreakdown_") as tmp_dir_str:
-            work_dir = Path(tmp_dir_str)
-            ext = mimetypes.guess_extension(loaded.mime_type or "") or ".mp4"
-            if ext not in (".mp4", ".mov", ".webm", ".mkv"):
-                ext = ".mp4"
+            try:
+                work_dir = Path(tmp_dir_str)
+                ext = mimetypes.guess_extension(loaded.mime_type or "") or ".mp4"
+                if ext not in (".mp4", ".mov", ".webm", ".mkv"):
+                    ext = ".mp4"
 
-            if loaded.local_path is not None and loaded.local_path.is_file():
-                src_video_path = loaded.local_path
-            else:
-                src_video_path = work_dir / f"source{ext}"
-                assert loaded.data is not None
-                src_video_path.write_bytes(loaded.data)
+                if loaded.local_path is not None and loaded.local_path.is_file():
+                    src_video_path = loaded.local_path
+                else:
+                    src_video_path = work_dir / f"source{ext}"
+                    assert loaded.data is not None
+                    src_video_path.write_bytes(loaded.data)
 
-            res = await run_video_breakdown_pipeline_lockfree(
-                canvas_id=canvas_id,
-                raw_url=raw_url,
-                vout=vout,
-                fallback_ratio=fallback_ratio,
-                src_video_path=src_video_path,
-                src_mime_type=loaded.mime_type or "video/mp4",
-                src_video_bytes=loaded.data,
-                payload=payload,
-                models=models,
-                store=store,
-                work_dir=work_dir,
-                uploaded_keys_out=uploaded_keys,
-                total_budget_sec=105.0,
-            )
+                res = await run_video_breakdown_pipeline_lockfree(
+                    canvas_id=canvas_id,
+                    raw_url=raw_url,
+                    vout=vout,
+                    fallback_ratio=fallback_ratio,
+                    src_video_path=src_video_path,
+                    src_mime_type=loaded.mime_type or "video/mp4",
+                    src_video_bytes=loaded.data,
+                    payload=payload,
+                    models=models,
+                    store=store,
+                    work_dir=work_dir,
+                    uploaded_keys_out=uploaded_keys,
+                    total_budget_sec=105.0,
+                )
+            finally:
+                cancel_token.cancel_and_kill_all(3.0 if cancel_token.has_active_procs() else 0.2)
     except BaseException:
         for k in dict.fromkeys(uploaded_keys):
             try:
-                await store.delete(k)
+                await asyncio.shield(store.delete(k))
             except Exception:
                 pass
         raise
+    finally:
+        reset_subprocess_cancel_token(ctx_tok)
 
     # Do NOT persist `Asset` rows during preview (`analyze`) — Asset rows are created only on `apply`
     # so discarded previews never clutter Generation History or Agent `search_workspace`!
@@ -1266,518 +1278,532 @@ async def apply_video_breakdown_to_canvas(
     # Optional: slice per-shot MP4 sub-clips via FFmpeg before opening write transaction
     sliced_clips: list[tuple[str, str, str, int, float]] = []
     clip_uploaded_keys: list[str] = []
-    if payload.extract_shot_clips:
-        vout = dict(node.output or {})
-        raw_url = str(vout.get("url") or "").strip()
-        if raw_url and not is_svg_video_output(vout):
-            loaded = await load_node_media(
-                node,
-                store,
-                target_url=raw_url,
-                max_inline_bytes=VIDEO_CLIP_MAX_BYTES,
-                db=db,
-                requester_user_id=requester_user_id,
-            )
-            if (
-                commit
-                and db.in_transaction()
-                and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
-            ):
-                await db.rollback()
-            if loaded is not None and (loaded.data or loaded.local_path):
-                ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                try:
-                    with tempfile.TemporaryDirectory(prefix="lumen_vb_clips_") as tmp_c:
-                        c_dir = Path(tmp_c)
-                        src_p = (
-                            loaded.local_path
-                            if (loaded.local_path is not None and loaded.local_path.is_file())
-                            else (c_dir / "src.mp4")
-                        )
-                        if not src_p.is_file() and loaded.data:
-                            src_p.write_bytes(loaded.data)
-                        has_aud_c, probed_dur_c = await asyncio.to_thread(
-                            probe_video_stream_sync, ffmpeg_exe, src_p
-                        )
-                        max_dur_c = probed_dur_c if probed_dur_c > 0.2 else 600.0
-                        clip_specs = [
-                            (
-                                max(0.0, min(s.start_sec, max_dur_c - 0.15)),
-                                max(
-                                    min(s.start_sec, max_dur_c - 0.15) + 0.15,
-                                    min(s.end_sec, max_dur_c),
-                                ),
-                                f"镜{s.index:02d} · 原片片段",
-                            )
-                            for s in payload.shots
-                        ]
-                        raw_clips = await asyncio.to_thread(
-                            _run_video_clips_pipeline_sync,
-                            ffmpeg_exe=ffmpeg_exe,
-                            src_video_path=src_p,
-                            has_audio=has_aud_c,
-                            clip_specs=clip_specs,
-                            raw_subtitle_text="",
-                            work_dir=c_dir,
-                        )
-                        for c_idx, (_ctitle, mp4_b, _th_b, c_dur) in enumerate(raw_clips, start=1):
-                            ck = store.build_object_key(
-                                category=f"canvas/{canvas_id}/video_breakdown/clips",
-                                filename=f"shot_{c_idx:02d}_clip.mp4",
-                                content_type="video/mp4",
-                            )
-                            st_mp4 = await store.put_bytes(
-                                mp4_b, object_key=ck, content_type="video/mp4"
-                            )
-                            clip_uploaded_keys.append(st_mp4.object_key)
-                            sliced_clips.append(
-                                (
-                                    st_mp4.public_url,
-                                    st_mp4.object_key,
-                                    st_mp4.provider,
-                                    st_mp4.size,
-                                    c_dur,
+    db_persisted = False
+    try:
+        if payload.extract_shot_clips:
+            vout = dict(node.output or {})
+            raw_url = str(vout.get("url") or "").strip()
+            if raw_url and not is_svg_video_output(vout):
+                loaded = await load_node_media(
+                    node,
+                    store,
+                    target_url=raw_url,
+                    max_inline_bytes=VIDEO_CLIP_MAX_BYTES,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                )
+                if (
+                    commit
+                    and db.in_transaction()
+                    and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
+                ):
+                    await db.rollback()
+                if loaded is not None and (loaded.data or loaded.local_path):
+                    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                    clip_cancel_token = SubprocessCancelToken()
+                    clip_ctx_tok = activate_subprocess_cancel_token(clip_cancel_token)
+                    try:
+                        with tempfile.TemporaryDirectory(prefix="lumen_vb_clips_") as tmp_c:
+                            try:
+                                c_dir = Path(tmp_c)
+                                src_p = (
+                                    loaded.local_path
+                                    if (loaded.local_path is not None and loaded.local_path.is_file())
+                                    else (c_dir / "src.mp4")
                                 )
-                            )
-                except subprocess.TimeoutExpired as exc:
-                    for k in clip_uploaded_keys:
-                        try:
-                            await store.delete(k)
-                        except Exception:
-                            pass
-                    raise HTTPException(status_code=504, detail="切分原片视频片段超时，请关闭切片开关后重试") from exc
-                except RuntimeError as exc:
-                    for k in clip_uploaded_keys:
-                        try:
-                            await store.delete(k)
-                        except Exception:
-                            pass
-                    raise HTTPException(status_code=400, detail=f"切分原片视频片段失败：{exc}") from exc
+                                if not src_p.is_file() and loaded.data:
+                                    src_p.write_bytes(loaded.data)
+                                has_aud_c, probed_dur_c = await asyncio.to_thread(
+                                    probe_video_stream_sync, ffmpeg_exe, src_p
+                                )
+                                max_dur_c = probed_dur_c if probed_dur_c > 0.2 else 600.0
+                                clip_specs = [
+                                    (
+                                        max(0.0, min(s.start_sec, max_dur_c - 0.15)),
+                                        max(
+                                            min(s.start_sec, max_dur_c - 0.15) + 0.15,
+                                            min(s.end_sec, max_dur_c),
+                                        ),
+                                        f"镜{s.index:02d} · 原片片段",
+                                    )
+                                    for s in payload.shots
+                                ]
+                                raw_clips = await asyncio.to_thread(
+                                    _run_video_clips_pipeline_sync,
+                                    ffmpeg_exe=ffmpeg_exe,
+                                    src_video_path=src_p,
+                                    has_audio=has_aud_c,
+                                    clip_specs=clip_specs,
+                                    raw_subtitle_text="",
+                                    work_dir=c_dir,
+                                )
+                                for c_idx, (_ctitle, mp4_b, _th_b, c_dur) in enumerate(raw_clips, start=1):
+                                    ck = store.build_object_key(
+                                        category=f"canvas/{canvas_id}/video_breakdown/clips",
+                                        filename=f"shot_{c_idx:02d}_clip.mp4",
+                                        content_type="video/mp4",
+                                    )
+                                    st_mp4 = await store.put_bytes(
+                                        mp4_b, object_key=ck, content_type="video/mp4"
+                                    )
+                                    clip_uploaded_keys.append(st_mp4.object_key)
+                                    sliced_clips.append(
+                                        (
+                                            st_mp4.public_url,
+                                            st_mp4.object_key,
+                                            st_mp4.provider,
+                                            st_mp4.size,
+                                            c_dur,
+                                        )
+                                    )
+                            finally:
+                                clip_cancel_token.cancel_and_kill_all(
+                                    3.0 if clip_cancel_token.has_active_procs() else 0.2
+                                )
+                    except subprocess.TimeoutExpired as exc:
+                        raise HTTPException(
+                            status_code=504, detail="切分原片视频片段超时，请关闭切片开关后重试"
+                        ) from exc
+                    except RuntimeError as exc:
+                        raise HTTPException(
+                            status_code=400, detail=f"切分原片视频片段失败：{exc}"
+                        ) from exc
+                    finally:
+                        reset_subprocess_cancel_token(clip_ctx_tok)
 
-    # Re-fetch live nodes in fresh transaction to compute clean non-overlapping placement
-    existing_nodes = (
-        list(existing_nodes_override)
-        if existing_nodes_override is not None
-        else list(
-            (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
-        )
-    )
-    live_anchor = next((n for n in existing_nodes if n.id == node.id), node)
-
-    # Compute column X offsets inside the group
-    pad_x, pad_top, pad_bottom = 28.0, 52.0, 28.0
-    col_widths: list[float] = [img_wh[0]]
-    if sliced_clips:
-        col_widths.append(vid_wh[0])
-    col_widths.append(script_w)
-    if payload.include_replication_skeleton:
-        col_widths.extend([img_wh[0], vid_wh[0]])
-
-    total_inner_w = sum(col_widths) + col_gap * max(0, len(col_widths) - 1)
-    summary_w, summary_h = max(540.0, min(total_inner_w, 720.0)), 224.0
-    row_h = max(img_wh[1], vid_wh[1], script_h)
-    has_sum = bool(payload.include_summary_card and payload.summary is not None)
-    header_block_h = (summary_h + row_gap) if has_sum else 0.0
-
-    group_w = round(max(total_inner_w, summary_w if has_sum else 0.0) + pad_x * 2, 1)
-    group_h = round(
-        pad_top
-        + header_block_h
-        + len(payload.shots) * row_h
-        + max(0, len(payload.shots) - 1) * row_gap
-        + pad_bottom,
-        1,
-    )
-    gx, gy = _find_clean_group_origin(live_anchor, existing_nodes, group_w, group_h)
-
-    canvas_row = await db.get(Canvas, canvas_id)
-    accessible_tids = (
-        await get_user_accessible_team_ids(db, requester_user_id)
-        if requester_user_id
-        else None
-    )
-    exec_mode = "agent" if return_orm else "manual"
-
-    def _agent_badge_fields(mod: str) -> dict[str, Any]:
-        if not return_orm:
-            return {}
-        b = MODALITY_BADGES.get(mod, MODALITY_BADGES["text"])
-        return {
-            "agent_name": b["name"],
-            "agent_color": b["color"],
-            "agent_role": b["role_label"],
-        }
-
-    created_nodes: list[CanvasNode] = []
-    created_edges: list[CanvasEdge] = []
-    member_ids: list[str] = []
-
-    # 1. Optional Top Summary Card
-    if has_sum and payload.summary is not None:
-        sum_id = generate_id("nod")
-        sum_md = format_summary_card_markdown(
-            source_title=source_title,
-            duration_seconds=sum(max(0.3, s.end_sec - s.start_sec) for s in payload.shots),
-            aspect_ratio=ratio,
-            shot_count=len(payload.shots),
-            summary=payload.summary,
-        )
-        sum_ver = {
-            "version": 1,
-            "text": sum_md,
-            "prompt": f"拉片总纲: {source_title}",
-            "created_at": now_iso,
-        }
-        sum_node = CanvasNode(
-            id=sum_id,
-            canvas_id=canvas_id,
-            node_type="text",
-            title=f"拉片总纲 · {source_title[:24]}",
-            status="done",
-            execution_mode=exec_mode,
-            position_x=round(gx + pad_x, 1),
-            position_y=round(gy + pad_top, 1),
-            width=summary_w,
-            height=summary_h,
-            config={
-                "model": "volcengine:doubao-seed-2-1-pro-260915",
-                "prompt": "",
-                "card_color": "violet",
-                "params": {},
-                **_agent_badge_fields("text"),
-            },
-            output={
-                "text": sum_md,
-                "active_version": 1,
-                "versions": [sum_ver],
-                "error": None,
-            },
-            summary=sum_md.replace("\n", " ")[:110],
-            version=1,
-        )
-        db.add(sum_node)
-        created_nodes.append(sum_node)
-        member_ids.append(sum_id)
-
-        ed_sum = CanvasEdge(
-            id=generate_id("edg"),
-            canvas_id=canvas_id,
-            source_node_id=live_anchor.id,
-            target_node_id=sum_id,
-            edge_meta={"slot": "video_ref"},
-        )
-        db.add(ed_sum)
-        created_edges.append(ed_sum)
-
-    # 2. Per-Shot Rows
-    for row_idx, shot in enumerate(payload.shots):
-        row_y = round(gy + pad_top + header_block_h + row_idx * (row_h + row_gap), 1)
-        cur_x = round(gx + pad_x, 1)
-        dur_sec = round(max(0.3, shot.end_sec - shot.start_sec), 1)
-        tag_num = f"镜{shot.index:02d}"
-        time_label = f"{_format_mmss(shot.start_sec)}-{_format_mmss(shot.end_sec)}"
-
-        # Col 1: Extracted Original First-Frame Image Node (`is_uploaded: True` -> static reference source)
-        ff_id = generate_id("nod")
-        eff_ff_url, ff_thumb, eff_ff_key, eff_ff_ast_id = await _authorize_and_resolve_shot_frame(
-            db,
-            canvas=canvas_row,
-            canvas_id=canvas_id,
-            requester_user_id=requester_user_id,
-            accessible_team_ids=accessible_tids,
-            shot=shot,
-            ff_node_id=ff_id,
-            tag_num=tag_num,
-            time_label=time_label,
-            store=store,
-        )
-        ff_base = {
-            "url": eff_ff_url,
-            "thumbnail_url": ff_thumb,
-            **({"object_key": eff_ff_key} if eff_ff_key else {}),
-            **({"asset_id": eff_ff_ast_id} if eff_ff_ast_id else {}),
-            "mime_type": "image/jpeg",
-            "ratio": ratio,
-        }
-        ff_ver = {
-            "version": 1,
-            "prompt": f"本地上传: {tag_num}原片首帧 ({time_label})",
-            "created_at": now_iso,
-            **ff_base,
-        }
-        ff_node = CanvasNode(
-            id=ff_id,
-            canvas_id=canvas_id,
-            node_type="image",
-            title=f"{tag_num} · 原片首帧 ({time_label})",
-            status="done",
-            execution_mode="manual",
-            position_x=cur_x,
-            position_y=row_y,
-            width=img_wh[0],
-            height=img_wh[1],
-            config={
-                "prompt": "",
-                "model": default_img_model,
-                "params": {"ratio": ratio, "is_uploaded": True},
-                **_agent_badge_fields("image"),
-            },
-            output={
-                **ff_base,
-                "active_version": 1,
-                "versions": [ff_ver],
-                "error": None,
-            },
-            summary=f"{tag_num} 原片首帧 [{time_label}]",
-            version=1,
-        )
-        db.add(ff_node)
-        created_nodes.append(ff_node)
-        member_ids.append(ff_id)
-        cur_x = round(cur_x + img_wh[0] + col_gap, 1)
-
-        # Optional Col 1b: Sliced Original Shot Video Sub-Clip
-        if row_idx < len(sliced_clips):
-            c_url, c_key, c_prov, c_size, c_dur = sliced_clips[row_idx]
-            clip_nid = generate_id("nod")
-            c_asset = Asset(
-                canvas_id=canvas_id,
-                media_type="video",
-                storage_provider=c_prov,
-                object_key=c_key,
-                public_url=c_url,
-                thumbnail_url=ff_thumb,
-                mime_type="video/mp4",
-                file_size=c_size,
-                meta={
-                    "user_id": requester_user_id,
-                    "source_node_id": clip_nid,
-                    "title": f"{tag_num} · 原片片段",
-                    "prompt": f"拉片切片: {time_label}",
-                    "saved": False,
-                },
+        # Re-fetch live nodes in fresh transaction to compute clean non-overlapping placement
+        existing_nodes = (
+            list(existing_nodes_override)
+            if existing_nodes_override is not None
+            else list(
+                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
             )
-            db.add(c_asset)
-            await db.flush()
-            c_base = {
-                "url": c_url,
-                "thumbnail_url": ff_thumb,
-                "object_key": c_key,
-                "asset_id": c_asset.id,
-                "mime_type": "video/mp4",
-                "duration": c_dur,
-                "ratio": ratio,
+        )
+        live_anchor = next((n for n in existing_nodes if n.id == node.id), node)
+
+        # Compute column X offsets inside the group
+        pad_x, pad_top, pad_bottom = 28.0, 52.0, 28.0
+        col_widths: list[float] = [img_wh[0]]
+        if sliced_clips:
+            col_widths.append(vid_wh[0])
+        col_widths.append(script_w)
+        if payload.include_replication_skeleton:
+            col_widths.extend([img_wh[0], vid_wh[0]])
+
+        total_inner_w = sum(col_widths) + col_gap * max(0, len(col_widths) - 1)
+        summary_w, summary_h = max(540.0, min(total_inner_w, 720.0)), 224.0
+        row_h = max(img_wh[1], vid_wh[1], script_h)
+        has_sum = bool(payload.include_summary_card and payload.summary is not None)
+        header_block_h = (summary_h + row_gap) if has_sum else 0.0
+
+        group_w = round(max(total_inner_w, summary_w if has_sum else 0.0) + pad_x * 2, 1)
+        group_h = round(
+            pad_top
+            + header_block_h
+            + len(payload.shots) * row_h
+            + max(0, len(payload.shots) - 1) * row_gap
+            + pad_bottom,
+            1,
+        )
+        gx, gy = _find_clean_group_origin(live_anchor, existing_nodes, group_w, group_h)
+
+        canvas_row = await db.get(Canvas, canvas_id)
+        accessible_tids = (
+            await get_user_accessible_team_ids(db, requester_user_id)
+            if requester_user_id
+            else None
+        )
+        exec_mode = "agent" if return_orm else "manual"
+
+        def _agent_badge_fields(mod: str) -> dict[str, Any]:
+            if not return_orm:
+                return {}
+            b = MODALITY_BADGES.get(mod, MODALITY_BADGES["text"])
+            return {
+                "agent_name": b["name"],
+                "agent_color": b["color"],
+                "agent_role": b["role_label"],
             }
-            clip_node = CanvasNode(
-                id=clip_nid,
+
+        created_nodes: list[CanvasNode] = []
+        created_edges: list[CanvasEdge] = []
+        member_ids: list[str] = []
+
+        # 1. Optional Top Summary Card
+        if has_sum and payload.summary is not None:
+            sum_id = generate_id("nod")
+            sum_md = format_summary_card_markdown(
+                source_title=source_title,
+                duration_seconds=sum(max(0.3, s.end_sec - s.start_sec) for s in payload.shots),
+                aspect_ratio=ratio,
+                shot_count=len(payload.shots),
+                summary=payload.summary,
+            )
+            sum_ver = {
+                "version": 1,
+                "text": sum_md,
+                "prompt": f"拉片总纲: {source_title}",
+                "created_at": now_iso,
+            }
+            sum_node = CanvasNode(
+                id=sum_id,
                 canvas_id=canvas_id,
-                node_type="video",
-                title=f"{tag_num} · 原片片段 ({c_dur:.1f}s)",
+                node_type="text",
+                title=f"拉片总纲 · {source_title[:24]}",
                 status="done",
-                execution_mode="manual",
-                position_x=cur_x,
-                position_y=row_y,
-                width=vid_wh[0],
-                height=vid_wh[1],
+                execution_mode=exec_mode,
+                position_x=round(gx + pad_x, 1),
+                position_y=round(gy + pad_top, 1),
+                width=summary_w,
+                height=summary_h,
                 config={
+                    "model": "volcengine:doubao-seed-2-1-pro-260915",
                     "prompt": "",
-                    "model": default_vid_model,
-                    "params": {"ratio": ratio, "is_uploaded": True},
+                    "card_color": "violet",
+                    "params": {},
+                    **_agent_badge_fields("text"),
                 },
                 output={
-                    **c_base,
+                    "text": sum_md,
                     "active_version": 1,
-                    "versions": [{**c_base, "version": 1, "prompt": f"本地上传: {tag_num}切片", "created_at": now_iso}],
+                    "versions": [sum_ver],
                     "error": None,
                 },
-                summary=f"{tag_num} 原片切片 ({c_dur:.1f}s)",
+                summary=sum_md.replace("\n", " ")[:110],
                 version=1,
             )
-            db.add(clip_node)
-            created_nodes.append(clip_node)
-            member_ids.append(clip_nid)
-            cur_x = round(cur_x + vid_wh[0] + col_gap, 1)
+            db.add(sum_node)
+            created_nodes.append(sum_node)
+            member_ids.append(sum_id)
 
-        # Col 2: Structured Shot Script & Reverse-Engineered Prompts Text Node
-        sc_id = generate_id("nod")
-        sc_md = format_shot_script_markdown(shot, dur_sec)
-        sc_ver = {
-            "version": 1,
-            "text": sc_md,
-            "prompt": f"{tag_num} 拉片脚本",
-            "created_at": now_iso,
-        }
-        sc_node = CanvasNode(
-            id=sc_id,
-            canvas_id=canvas_id,
-            node_type="text",
-            title=f"{tag_num} · {shot.title} ({dur_sec:.1f}s)",
-            status="done",
-            execution_mode=exec_mode,
-            position_x=cur_x,
-            position_y=row_y,
-            width=script_w,
-            height=script_h,
-            config={
-                "model": "deepseek:deepseek-flash",
-                "prompt": "",
-                "card_color": "default",
-                "params": {},
-                **_agent_badge_fields("text"),
-            },
-            output={
-                "text": sc_md,
-                "active_version": 1,
-                "versions": [sc_ver],
-                "error": None,
-            },
-            summary=f"{shot.shot_scale}·{shot.camera_movement}: {shot.action_desc[:72]}",
-            version=1,
-        )
-        db.add(sc_node)
-        created_nodes.append(sc_node)
-        member_ids.append(sc_id)
-        cur_x = round(cur_x + script_w + col_gap, 1)
-
-        ed_ff_sc = CanvasEdge(
-            id=generate_id("edg"),
-            canvas_id=canvas_id,
-            source_node_id=ff_id,
-            target_node_id=sc_id,
-            edge_meta={"slot": "reference"},
-        )
-        db.add(ed_ff_sc)
-        created_edges.append(ed_ff_sc)
-
-        # Optional Cols 3 & 4: Ready-to-Generate Replication Skeleton (`复刻首帧 -> 复刻镜头`)
-        if payload.include_replication_skeleton:
-            rep_img_id = generate_id("nod")
-            rep_img_prompt = (
-                shot.image_prompt.strip()
-                or shot.action_desc.strip()
-                or f"{shot.shot_scale}，{shot.title}"
+            ed_sum = CanvasEdge(
+                id=generate_id("edg"),
+                canvas_id=canvas_id,
+                source_node_id=live_anchor.id,
+                target_node_id=sum_id,
+                edge_meta={"slot": "video_ref"},
             )
-            rep_img_node = CanvasNode(
-                id=rep_img_id,
+            db.add(ed_sum)
+            created_edges.append(ed_sum)
+
+        # 2. Per-Shot Rows
+        for row_idx, shot in enumerate(payload.shots):
+            row_y = round(gy + pad_top + header_block_h + row_idx * (row_h + row_gap), 1)
+            cur_x = round(gx + pad_x, 1)
+            dur_sec = round(max(0.3, shot.end_sec - shot.start_sec), 1)
+            tag_num = f"镜{shot.index:02d}"
+            time_label = f"{_format_mmss(shot.start_sec)}-{_format_mmss(shot.end_sec)}"
+
+            # Col 1: Extracted Original First-Frame Image Node (`is_uploaded: True` -> static reference source)
+            ff_id = generate_id("nod")
+            eff_ff_url, ff_thumb, eff_ff_key, eff_ff_ast_id = await _authorize_and_resolve_shot_frame(
+                db,
+                canvas=canvas_row,
+                canvas_id=canvas_id,
+                requester_user_id=requester_user_id,
+                accessible_team_ids=accessible_tids,
+                shot=shot,
+                ff_node_id=ff_id,
+                tag_num=tag_num,
+                time_label=time_label,
+                store=store,
+            )
+            ff_base = {
+                "url": eff_ff_url,
+                "thumbnail_url": ff_thumb,
+                **({"object_key": eff_ff_key} if eff_ff_key else {}),
+                **({"asset_id": eff_ff_ast_id} if eff_ff_ast_id else {}),
+                "mime_type": "image/jpeg",
+                "ratio": ratio,
+            }
+            ff_ver = {
+                "version": 1,
+                "prompt": f"本地上传: {tag_num}原片首帧 ({time_label})",
+                "created_at": now_iso,
+                **ff_base,
+            }
+            ff_node = CanvasNode(
+                id=ff_id,
                 canvas_id=canvas_id,
                 node_type="image",
-                title=f"{tag_num} · 复刻首帧",
-                status="idle",
-                execution_mode=exec_mode,
+                title=f"{tag_num} · 原片首帧 ({time_label})",
+                status="done",
+                execution_mode="manual",
                 position_x=cur_x,
                 position_y=row_y,
                 width=img_wh[0],
                 height=img_wh[1],
                 config={
-                    "prompt": rep_img_prompt,
+                    "prompt": "",
                     "model": default_img_model,
-                    "model_source": "auto",
-                    "params": {"ratio": ratio, "size": "2K", "resolution": "2K"},
+                    "params": {"ratio": ratio, "is_uploaded": True},
                     **_agent_badge_fields("image"),
                 },
-                output={},
-                summary="",
+                output={
+                    **ff_base,
+                    "active_version": 1,
+                    "versions": [ff_ver],
+                    "error": None,
+                },
+                summary=f"{tag_num} 原片首帧 [{time_label}]",
                 version=1,
             )
-            db.add(rep_img_node)
-            created_nodes.append(rep_img_node)
-            member_ids.append(rep_img_id)
+            db.add(ff_node)
+            created_nodes.append(ff_node)
+            member_ids.append(ff_id)
             cur_x = round(cur_x + img_wh[0] + col_gap, 1)
 
-            if payload.connect_original_frame_to_replica:
-                ed_orig_rep = CanvasEdge(
-                    id=generate_id("edg"),
+            # Optional Col 1b: Sliced Original Shot Video Sub-Clip
+            if row_idx < len(sliced_clips):
+                c_url, c_key, c_prov, c_size, c_dur = sliced_clips[row_idx]
+                clip_nid = generate_id("nod")
+                c_asset = Asset(
                     canvas_id=canvas_id,
-                    source_node_id=ff_id,
-                    target_node_id=rep_img_id,
-                    edge_meta={"slot": "reference"},
+                    media_type="video",
+                    storage_provider=c_prov,
+                    object_key=c_key,
+                    public_url=c_url,
+                    thumbnail_url=ff_thumb,
+                    mime_type="video/mp4",
+                    file_size=c_size,
+                    meta={
+                        "user_id": requester_user_id,
+                        "source_node_id": clip_nid,
+                        "title": f"{tag_num} · 原片片段",
+                        "prompt": f"拉片切片: {time_label}",
+                        "saved": False,
+                    },
                 )
-                db.add(ed_orig_rep)
-                created_edges.append(ed_orig_rep)
+                db.add(c_asset)
+                await db.flush()
+                c_base = {
+                    "url": c_url,
+                    "thumbnail_url": ff_thumb,
+                    "object_key": c_key,
+                    "asset_id": c_asset.id,
+                    "mime_type": "video/mp4",
+                    "duration": c_dur,
+                    "ratio": ratio,
+                }
+                clip_node = CanvasNode(
+                    id=clip_nid,
+                    canvas_id=canvas_id,
+                    node_type="video",
+                    title=f"{tag_num} · 原片片段 ({c_dur:.1f}s)",
+                    status="done",
+                    execution_mode="manual",
+                    position_x=cur_x,
+                    position_y=row_y,
+                    width=vid_wh[0],
+                    height=vid_wh[1],
+                    config={
+                        "prompt": "",
+                        "model": default_vid_model,
+                        "params": {"ratio": ratio, "is_uploaded": True},
+                    },
+                    output={
+                        **c_base,
+                        "active_version": 1,
+                        "versions": [{**c_base, "version": 1, "prompt": f"本地上传: {tag_num}切片", "created_at": now_iso}],
+                        "error": None,
+                    },
+                    summary=f"{tag_num} 原片切片 ({c_dur:.1f}s)",
+                    version=1,
+                )
+                db.add(clip_node)
+                created_nodes.append(clip_node)
+                member_ids.append(clip_nid)
+                cur_x = round(cur_x + vid_wh[0] + col_gap, 1)
 
-            rep_vid_id = generate_id("nod")
-            seedance_dur = max(4, min(30, int(round(dur_sec))))
-            rep_vid_prompt = (
-                shot.video_prompt.strip()
-                or f"{shot.camera_movement}，{shot.action_desc.strip() or shot.title}"
-            )
-            rep_vid_node = CanvasNode(
-                id=rep_vid_id,
+            # Col 2: Structured Shot Script & Reverse-Engineered Prompts Text Node
+            sc_id = generate_id("nod")
+            sc_md = format_shot_script_markdown(shot, dur_sec)
+            sc_ver = {
+                "version": 1,
+                "text": sc_md,
+                "prompt": f"{tag_num} 拉片脚本",
+                "created_at": now_iso,
+            }
+            sc_node = CanvasNode(
+                id=sc_id,
                 canvas_id=canvas_id,
-                node_type="video",
-                title=f"{tag_num} · 复刻镜头 ({seedance_dur}s)",
-                status="idle",
+                node_type="text",
+                title=f"{tag_num} · {shot.title} ({dur_sec:.1f}s)",
+                status="done",
                 execution_mode=exec_mode,
                 position_x=cur_x,
                 position_y=row_y,
-                width=vid_wh[0],
-                height=vid_wh[1],
+                width=script_w,
+                height=script_h,
                 config={
-                    "prompt": rep_vid_prompt,
-                    "model": default_vid_model,
-                    "model_source": "auto",
-                    "params": {
-                        "ratio": ratio,
-                        "resolution": "720p",
-                        "duration": seedance_dur,
-                        "video_mode": "first_last",
-                        "generate_audio": True,
-                    },
-                    **_agent_badge_fields("video"),
+                    "model": "deepseek:deepseek-flash",
+                    "prompt": "",
+                    "card_color": "default",
+                    "params": {},
+                    **_agent_badge_fields("text"),
                 },
-                output={},
-                summary="",
+                output={
+                    "text": sc_md,
+                    "active_version": 1,
+                    "versions": [sc_ver],
+                    "error": None,
+                },
+                summary=f"{shot.shot_scale}·{shot.camera_movement}: {shot.action_desc[:72]}",
                 version=1,
             )
-            db.add(rep_vid_node)
-            created_nodes.append(rep_vid_node)
-            member_ids.append(rep_vid_id)
+            db.add(sc_node)
+            created_nodes.append(sc_node)
+            member_ids.append(sc_id)
+            cur_x = round(cur_x + script_w + col_gap, 1)
 
-            ed_rep_ff = CanvasEdge(
+            ed_ff_sc = CanvasEdge(
                 id=generate_id("edg"),
                 canvas_id=canvas_id,
-                source_node_id=rep_img_id,
-                target_node_id=rep_vid_id,
-                edge_meta={"slot": "first_frame"},
+                source_node_id=ff_id,
+                target_node_id=sc_id,
+                edge_meta={"slot": "reference"},
             )
-            db.add(ed_rep_ff)
-            created_edges.append(ed_rep_ff)
+            db.add(ed_ff_sc)
+            created_edges.append(ed_ff_sc)
 
-    # 3. Group Container enclosing the entire breakdown & replication pipeline
-    grp_id = generate_id("nod_grp")
-    grp_title = (
-        (payload.group_title or "").strip()
-        or f"分镜拉片 · {source_title[:24]} (共 {len(payload.shots)} 镜)"
-    )
-    grp_node = CanvasNode(
-        id=grp_id,
-        canvas_id=canvas_id,
-        node_type="text",
-        title=grp_title,
-        status="idle",
-        execution_mode="manual",
-        position_x=gx,
-        position_y=gy,
-        width=group_w,
-        height=group_h,
-        config={
-            "is_group": True,
-            "group_color": "violet",
-            "member_node_ids": member_ids,
-        },
-        output={},
-        summary="",
-        version=1,
-    )
-    db.add(grp_node)
-    all_persisted_nodes = [grp_node, *created_nodes]
+            # Optional Cols 3 & 4: Ready-to-Generate Replication Skeleton (`复刻首帧 -> 复刻镜头`)
+            if payload.include_replication_skeleton:
+                rep_img_id = generate_id("nod")
+                rep_img_prompt = (
+                    shot.image_prompt.strip()
+                    or shot.action_desc.strip()
+                    or f"{shot.shot_scale}，{shot.title}"
+                )
+                rep_img_node = CanvasNode(
+                    id=rep_img_id,
+                    canvas_id=canvas_id,
+                    node_type="image",
+                    title=f"{tag_num} · 复刻首帧",
+                    status="idle",
+                    execution_mode=exec_mode,
+                    position_x=cur_x,
+                    position_y=row_y,
+                    width=img_wh[0],
+                    height=img_wh[1],
+                    config={
+                        "prompt": rep_img_prompt,
+                        "model": default_img_model,
+                        "model_source": "auto",
+                        "params": {"ratio": ratio, "size": "2K", "resolution": "2K"},
+                        **_agent_badge_fields("image"),
+                    },
+                    output={},
+                    summary="",
+                    version=1,
+                )
+                db.add(rep_img_node)
+                created_nodes.append(rep_img_node)
+                member_ids.append(rep_img_id)
+                cur_x = round(cur_x + img_wh[0] + col_gap, 1)
 
-    if commit:
-        if canvas_row is not None:
-            canvas_row.updated_at = datetime.now(UTC)
-        await db.commit()
-    else:
-        await db.flush()
+                if payload.connect_original_frame_to_replica:
+                    ed_orig_rep = CanvasEdge(
+                        id=generate_id("edg"),
+                        canvas_id=canvas_id,
+                        source_node_id=ff_id,
+                        target_node_id=rep_img_id,
+                        edge_meta={"slot": "reference"},
+                    )
+                    db.add(ed_orig_rep)
+                    created_edges.append(ed_orig_rep)
+
+                rep_vid_id = generate_id("nod")
+                seedance_dur = max(4, min(30, int(round(dur_sec))))
+                rep_vid_prompt = (
+                    shot.video_prompt.strip()
+                    or f"{shot.camera_movement}，{shot.action_desc.strip() or shot.title}"
+                )
+                rep_vid_node = CanvasNode(
+                    id=rep_vid_id,
+                    canvas_id=canvas_id,
+                    node_type="video",
+                    title=f"{tag_num} · 复刻镜头 ({seedance_dur}s)",
+                    status="idle",
+                    execution_mode=exec_mode,
+                    position_x=cur_x,
+                    position_y=row_y,
+                    width=vid_wh[0],
+                    height=vid_wh[1],
+                    config={
+                        "prompt": rep_vid_prompt,
+                        "model": default_vid_model,
+                        "model_source": "auto",
+                        "params": {
+                            "ratio": ratio,
+                            "resolution": "720p",
+                            "duration": seedance_dur,
+                            "video_mode": "first_last",
+                            "generate_audio": True,
+                        },
+                        **_agent_badge_fields("video"),
+                    },
+                    output={},
+                    summary="",
+                    version=1,
+                )
+                db.add(rep_vid_node)
+                created_nodes.append(rep_vid_node)
+                member_ids.append(rep_vid_id)
+
+                ed_rep_ff = CanvasEdge(
+                    id=generate_id("edg"),
+                    canvas_id=canvas_id,
+                    source_node_id=rep_img_id,
+                    target_node_id=rep_vid_id,
+                    edge_meta={"slot": "first_frame"},
+                )
+                db.add(ed_rep_ff)
+                created_edges.append(ed_rep_ff)
+
+        # 3. Group Container enclosing the entire breakdown & replication pipeline
+        grp_id = generate_id("nod_grp")
+        grp_title = (
+            (payload.group_title or "").strip()
+            or f"分镜拉片 · {source_title[:24]} (共 {len(payload.shots)} 镜)"
+        )
+        grp_node = CanvasNode(
+            id=grp_id,
+            canvas_id=canvas_id,
+            node_type="text",
+            title=grp_title,
+            status="idle",
+            execution_mode="manual",
+            position_x=gx,
+            position_y=gy,
+            width=group_w,
+            height=group_h,
+            config={
+                "is_group": True,
+                "group_color": "violet",
+                "member_node_ids": member_ids,
+            },
+            output={},
+            summary="",
+            version=1,
+        )
+        db.add(grp_node)
+        all_persisted_nodes = [grp_node, *created_nodes]
+
+        if commit:
+            if canvas_row is not None:
+                canvas_row.updated_at = datetime.now(UTC)
+            await db.commit()
+        else:
+            await db.flush()
+        db_persisted = True
+    except BaseException:
+        if not db_persisted and clip_uploaded_keys:
+            for k in dict.fromkeys(clip_uploaded_keys):
+                try:
+                    await asyncio.shield(store.delete(k))
+                except Exception:
+                    pass
+        raise
 
     if return_orm:
         return {

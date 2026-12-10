@@ -38,6 +38,8 @@ EventType = Literal[
     "run.reverted",
     "memory.saved",
     "canvas.character_cards.updated",
+    "library.assets.updated",
+    "library.templates.updated",
     "canvas.comments.updated",
     "canvas.settings.updated",
     "collab.presence",

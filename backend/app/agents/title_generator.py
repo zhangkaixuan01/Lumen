@@ -77,22 +77,29 @@ def clean_generated_title(raw_text: str) -> str:
         return ""
 
     changed = True
-    while changed and len(line) >= 2:
+    while changed and line:
         changed = False
-        m = _EMPHASIS_WRAPPER_RE.match(line)
-        if m is not None:
-            marker = m.group("marker")
-            inner = m.group("inner")
-            if marker not in inner:
-                line = inner.strip()
-                changed = True
-        for left, right in _SURROUNDING_QUOTES:
-            if len(line) >= 2 and line.startswith(left) and line.endswith(right):
-                line = line[len(left) : len(line) - len(right)].strip()
-                changed = True
+        next_line = re.sub(r"^#+\s*", "", line).strip()
+        if next_line != line:
+            line = next_line
+            changed = True
+        next_line = re.sub(r"^(?:标题|Title)\s*[:：]\s*", "", line, flags=re.IGNORECASE).strip()
+        if next_line != line:
+            line = next_line
+            changed = True
+        if len(line) >= 2:
+            m = _EMPHASIS_WRAPPER_RE.match(line)
+            if m is not None:
+                marker = m.group("marker")
+                inner = m.group("inner")
+                if marker not in inner:
+                    line = inner.strip()
+                    changed = True
+            for left, right in _SURROUNDING_QUOTES:
+                if len(line) >= 2 and line.startswith(left) and line.endswith(right):
+                    line = line[len(left) : len(line) - len(right)].strip()
+                    changed = True
 
-    line = re.sub(r"^#+\s*", "", line)
-    line = re.sub(r"^(?:标题|Title)\s*[:：]\s*", "", line, flags=re.IGNORECASE)
     line = re.sub(r"\s+", " ", line).strip()
     return line[:40]
 

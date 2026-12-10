@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from app.core.config import Settings
@@ -17,10 +18,12 @@ class VolcengineTOSProvider(StorageProvider):
     def __init__(self, settings: Settings) -> None:
         self.access_key = settings.tos_access_key
         self.secret_key = settings.tos_secret_key
-        self.endpoint = settings.tos_endpoint
+        self.endpoint = re.sub(
+            r"^https?://", "", (settings.tos_endpoint or "").strip(), flags=re.IGNORECASE
+        ).rstrip("/")
         self.region = settings.tos_region
         self.bucket = settings.tos_bucket
-        self.cdn_domain = settings.tos_cdn_domain.rstrip("/")
+        self.cdn_domain = (settings.tos_cdn_domain or "").strip().rstrip("/")
         self._client: Any = None
 
     def _get_client(self) -> Any:

@@ -66,8 +66,13 @@ import { useCanvasStream } from '@/hooks/useCanvasStream';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import {
+  createCanvasCommentApi,
+  deleteCanvasCommentApi,
+  fetchCanvasCommentsApi,
   fetchCanvasPresenceApi,
+  replyCanvasCommentApi,
   reportCanvasPresenceApi,
+  stopReceptionRunApi,
   triggerReceptionRun,
   uploadAssetFile,
 } from '@/lib/api';
@@ -86,6 +91,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  markRunTerminated,
   placeAgentCursorForSend,
   useRuntimeStore,
   type WireDragNodeEligibility,
@@ -1053,6 +1059,7 @@ function CanvasInner() {
   const clipboardCount = useCanvasStore((s) => s.clipboardNodes.length);
   const canvasSettings = useCanvasStore((s) => s.canvasSettings);
   const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
+  const setServerComments = useCanvasStore((s) => s.setServerComments);
   const persistNodePosition = useCanvasStore((s) => s.persistNodePosition);
   const addNode = useCanvasStore((s) => s.addNode);
   const pasteClipboardNodes = useCanvasStore((s) => s.pasteClipboardNodes);
@@ -1135,6 +1142,13 @@ function CanvasInner() {
   const lastWireDropOpenedAtRef = useRef<number>(0);
   const reconnectHandledRef = useRef<boolean>(false);
   const reconnectingEdgeIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      pendingDragArmCleanupRef.current?.();
+      pendingDragArmCleanupRef.current = null;
+    };
+  }, []);
 
   // Comment / Annotation draft pin & active discussion popover
   const [draftPin, setDraftPin] = useState<{
@@ -1358,10 +1372,17 @@ function CanvasInner() {
 
   // Ensure every newly entered / switched canvas starts at a comfortable, non-exaggerated zoom
   useEffect(() => {
+    pendingDragArmCleanupRef.current?.();
+    pendingDragArmCleanupRef.current = null;
     if (!activeCanvasId) return;
     setPaneMenu(null);
+    setWireDropMenu(null);
     setDraftPin(null);
+    setDraftPinText('');
     setActiveCommentId(null);
+    setEditingCommentId(null);
+    setEditingCommentText('');
+    setReplyText('');
 
     const raf = window.requestAnimationFrame(() => {
       const curNodes = useCanvasStore.getState().nodes;
@@ -1548,9 +1569,12 @@ function CanvasInner() {
   });
 
   const handleAutoLayout = useCallback(async () => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) return;
-    const { nodes: curNodes, edges: curEdges } = useCanvasStore.getState();
+    const stateBefore = useCanvasStore.getState();
+    if (!stateBefore.canEditActiveCanvas) return;
+    const originCanvasId = stateBefore.activeCanvasId;
+    const { nodes: curNodes, edges: curEdges } = stateBefore;
     const laidOut = await layoutGraphWithElk(curNodes, curEdges, 'RIGHT');
+    if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
     setGraph(laidOut, curEdges);
     requestAnimationFrame(() =>
       void fitView({ padding: 0.26, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 300 }),
@@ -1935,13 +1959,16 @@ function CanvasInner() {
 
   // Drag local files directly onto the canvas
   const handleDropOnCanvas = async (e: DragEvent<HTMLElement>) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) return;
+    const stateBefore = useCanvasStore.getState();
+    if (!stateBefore.canEditActiveCanvas) return;
+    const originCanvasId = stateBefore.activeCanvasId;
     const files = Array.from(e.dataTransfer.files ?? []);
     if (files.length === 0) return;
     e.preventDefault();
     const basePos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
 
     for (let idx = 0; idx < files.length; idx += 1) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const file = files[idx];
       const check = validateMediaUploadFile(file);
       if (!check.ok) {
@@ -1950,6 +1977,7 @@ function CanvasInner() {
       }
       try {
         const uploaded = await uploadAssetFile(file);
+        if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const nid = addNode(
           check.modality,
           { x: basePos.x + idx * 48, y: basePos.y + idx * 48 },
@@ -1977,6 +2005,7 @@ function CanvasInner() {
           setNodeRuntime(nid, { status: 'done', progress: 100 });
         }
       } catch (err) {
+        if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         setComposerBanner({
           kind: 'error',
           text: err instanceof Error ? err.message : '上传文件失败',
@@ -1986,49 +2015,100 @@ function CanvasInner() {
   };
 
   const handleSubmitPin = async (sendToAgent: boolean) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
+    const stateBefore = useCanvasStore.getState();
+    if (!stateBefore.canEditActiveCanvas) {
       setDraftPin(null);
       setDraftPinText('');
       return;
     }
-    if (!draftPin) return;
+    const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
+    if (!draftPin || !originCanvasId) return;
+    const pinSnapshot = draftPin;
     const clean = draftPinText.trim().slice(0, 200);
-    const pinItem: CanvasCommentItem = {
-      id: `cmt_${Date.now()}`,
-      x: draftPin.flowX,
-      y: draftPin.flowY,
-      text: clean || (draftPin.kind === 'annotate' ? '在此处生成' : '评论标记'),
-      author: user?.nickname || user?.username || '我',
-      author_id: user?.id,
-      created_at: new Date().toISOString(),
-      kind: draftPin.kind,
-      replies: [],
-    };
+    const commentText = clean || (pinSnapshot.kind === 'annotate' ? '在此处生成' : '评论标记');
 
-    const existingComments = canvasSettings.comments ?? [];
-    await updateCanvasSettings({ comments: [...existingComments, pinItem] });
+    let createdPin: CanvasCommentItem;
+    try {
+      const res = await createCanvasCommentApi(originCanvasId, {
+        text: commentText,
+        x: Math.round(pinSnapshot.flowX),
+        y: Math.round(pinSnapshot.flowY),
+      });
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      createdPin = res.comment
+        ? { ...res.comment, kind: pinSnapshot.kind }
+        : {
+            id: `cmt_${Date.now()}`,
+            x: pinSnapshot.flowX,
+            y: pinSnapshot.flowY,
+            text: commentText,
+            author: user?.nickname || user?.username || '我',
+            author_id: user?.id,
+            created_at: new Date().toISOString(),
+            kind: pinSnapshot.kind,
+            replies: [],
+          };
+      if (Array.isArray(res.items)) {
+        setServerComments(res.items);
+      } else {
+        const prevComments = useCanvasStore.getState().canvasSettings.comments ?? [];
+        setServerComments([...prevComments, createdPin]);
+      }
+    } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+        useRuntimeStore
+          .getState()
+          .showToast(err instanceof Error ? err.message : '发布画布批注失败', 'warning');
+      }
+      return;
+    }
 
-    if (sendToAgent && activeCanvasId) {
+    setDraftPin(null);
+    setDraftPinText('');
+    setCanvasToolMode('select');
+
+    if (sendToAgent) {
       const selIds = useCanvasStore
         .getState()
         .nodes.filter((n) => n.selected)
         .map((n) => n.id);
+      const curThreadId = useCanvasStore.getState().activeThreadId || undefined;
+      const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const launchKey = curThreadId || '__default__';
+      useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
       try {
-        const curThreadId = useCanvasStore.getState().activeThreadId || undefined;
         placeAgentCursorForSend({
-          pointAnchor: { x: draftPin.flowX, y: draftPin.flowY },
+          pointAnchor: { x: pinSnapshot.flowX, y: pinSnapshot.flowY },
           nodeIds: selIds,
         });
         const res = await triggerReceptionRun(
-          activeCanvasId,
+          originCanvasId,
           clean || '请按照我在画布上标注的位置生成对应内容',
           {
             threadId: curThreadId,
             selectedNodeIds: selIds,
-            pointAnchor: { x: draftPin.flowX, y: draftPin.flowY },
-            annotations: [pinItem as unknown as Record<string, unknown>],
+            pointAnchor: { x: pinSnapshot.flowX, y: pinSnapshot.flowY },
+            annotations: [createdPin as unknown as Record<string, unknown>],
           },
         );
+        const resolvedTid = res.thread_id || curThreadId;
+        const rtNow = useRuntimeStore.getState();
+        const launchCancelled =
+          rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
+          Boolean(
+            resolvedTid &&
+              resolvedTid !== launchKey &&
+              rtNow.isPendingLaunchCancelled(resolvedTid, launchId),
+          );
+        const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
+        if (launchCancelled) {
+          if (res.run_id) {
+            markRunTerminated(res.run_id);
+            void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
+          }
+          return;
+        }
+        if (canvasChanged) return;
         if (res.status === 'queued') {
           useRuntimeStore.getState().showToast('已排队，将在下一步处理你的插话', 'info');
           setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步处理你的插话' });
@@ -2037,62 +2117,107 @@ function CanvasInner() {
           setComposerBanner({ kind: 'delivered', agentText: '已将标注与备注发送给 Agent 处理' });
         }
       } catch (err) {
+        if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         setComposerBanner({
           kind: 'error',
           text: err instanceof Error ? err.message : '发送给 Agent 失败',
         });
       }
     }
-
-    setDraftPin(null);
-    setDraftPinText('');
-    setCanvasToolMode('select');
   };
 
   const handleAddCommentReply = async (cmtId: string) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) return;
+    const stateBefore = useCanvasStore.getState();
+    const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
+    if (!stateBefore.canEditActiveCanvas || !originCanvasId) return;
     const clean = replyText.trim().slice(0, 200);
     if (!clean) return;
-    const next = (canvasSettings.comments ?? []).map((c) =>
-      c.id === cmtId
-        ? {
-            ...c,
-            replies: [
-              ...(c.replies ?? []),
-              {
-                id: `rep_${Date.now()}`,
-                author: user?.nickname || user?.username || '我',
-                author_id: user?.id,
-                text: clean,
-                created_at: new Date().toISOString(),
-              },
-            ],
-          }
-        : c,
-    );
-    setReplyText('');
-    await updateCanvasSettings({ comments: next });
+    try {
+      const res = await replyCanvasCommentApi(originCanvasId, cmtId, clean);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (Array.isArray(res.items)) {
+        setServerComments(res.items);
+      } else {
+        const prev = useCanvasStore.getState().canvasSettings.comments ?? [];
+        setServerComments(
+          prev.map((c) =>
+            c.id === cmtId
+              ? (res.comment ?? {
+                  ...c,
+                  replies: [
+                    ...(c.replies ?? []),
+                    {
+                      id: `rep_${Date.now()}`,
+                      author: user?.nickname || user?.username || '我',
+                      author_id: user?.id,
+                      text: clean,
+                      created_at: new Date().toISOString(),
+                    },
+                  ],
+                })
+              : c,
+          ),
+        );
+      }
+      setReplyText('');
+    } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+        useRuntimeStore
+          .getState()
+          .showToast(err instanceof Error ? err.message : '回复评论失败', 'warning');
+      }
+    }
   };
 
   const handleSaveEditedComment = async (cmtId: string) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
+    const stateBefore = useCanvasStore.getState();
+    const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
+    if (!stateBefore.canEditActiveCanvas || !originCanvasId) {
       setEditingCommentId(null);
       return;
     }
     const clean = editingCommentText.trim().slice(0, 200);
     setEditingCommentId(null);
     if (!clean) return;
-    const next = (canvasSettings.comments ?? []).map((c) =>
-      c.id === cmtId ? { ...c, text: clean } : c,
-    );
-    await updateCanvasSettings({ comments: next });
+    try {
+      const latest = await fetchCanvasCommentsApi(originCanvasId);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!latest.some((c) => c.id === cmtId)) {
+        setServerComments(latest);
+        return;
+      }
+      const next = latest.map((c) => (c.id === cmtId ? { ...c, text: clean } : c));
+      await updateCanvasSettings({ comments: next });
+    } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+        useRuntimeStore
+          .getState()
+          .showToast(err instanceof Error ? err.message : '保存评论修改失败', 'warning');
+      }
+    }
   };
 
   const handleDeleteComment = async (cid: string) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) return;
-    const rest = (canvasSettings.comments ?? []).filter((c) => c.id !== cid);
-    if (activeCommentId === cid) setActiveCommentId(null);
-    await updateCanvasSettings({ comments: rest });
+    const stateBefore = useCanvasStore.getState();
+    const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
+    if (!stateBefore.canEditActiveCanvas || !originCanvasId) return;
+    try {
+      const res = await deleteCanvasCommentApi(originCanvasId, cid);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (Array.isArray(res.items)) {
+        setServerComments(res.items);
+      } else {
+        const prev = useCanvasStore.getState().canvasSettings.comments ?? [];
+        setServerComments(prev.filter((c) => c.id !== cid));
+      }
+      setActiveCommentId((cur) => (cur === cid ? null : cur));
+    } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+        useRuntimeStore
+          .getState()
+          .showToast(err instanceof Error ? err.message : '删除评论失败', 'warning');
+      }
+    }
   };
 
   const clampFixedLeftToStage = (rawX: number, menuWidth: number) => {
@@ -2129,7 +2254,7 @@ function CanvasInner() {
         if (canEditActiveCanvas && e.dataTransfer.types.includes('Files')) e.preventDefault();
       }}
       onDrop={(e) => void handleDropOnCanvas(e)}
-      className={`relative h-full min-w-[380px] flex-1 overflow-hidden bg-canvas ${
+      className={`relative h-full min-w-0 flex-1 overflow-hidden bg-canvas ${
         canvasToolMode !== 'select' ? 'cursor-crosshair' : ''
       } ${isDragging ? 'lumen-canvas-dragging' : ''} ${
         hasMultiSelect ? 'lumen-multi-selected' : ''

@@ -404,6 +404,8 @@ export function HomeLanding() {
     }
   };
 
+  const executeHomeSubmitRef = useRef<(bypassByok?: boolean) => Promise<void>>(async () => {});
+
   const executeHomeSubmit = async (bypassByok = false) => {
     if (submitting) return;
     const trimmed = prompt.trim();
@@ -441,32 +443,7 @@ export function HomeLanding() {
     if (hasPayload) {
       const curProvider = useRuntimeStore.getState().providerStatus;
       if (!bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
-        const snapshotFiles = [...attachedFiles];
-        const snapshotPrompt = trimmed;
-        const snapshotModel = agentModel;
-        const snapshotModelLabel = activeModelOption.label;
-        const snapshotEffort = agentThinkingEffort;
-        const snapshotWeb = agentWebSearch;
-        setPendingByokAction(async () => {
-          try {
-            await continuePromptIntoCanvas({
-              prompt: snapshotPrompt,
-              uploadedFiles: snapshotFiles,
-              attachedName: snapshotFiles[0]?.name ?? null,
-              modelId: snapshotModel,
-              modelLabel: snapshotModelLabel,
-              thinkingEffort: snapshotEffort,
-              webSearch: snapshotWeb,
-            });
-          } catch (err) {
-            useRuntimeStore
-              .getState()
-              .showToast(
-                err instanceof Error ? err.message : t.workspace.toastCreateFailed,
-                'warning',
-              );
-          }
-        });
+        setPendingByokAction(() => executeHomeSubmitRef.current(true));
         openSettingsModal(true, 'providers');
         return;
       }
@@ -512,6 +489,7 @@ export function HomeLanding() {
       }
     }
   };
+  executeHomeSubmitRef.current = executeHomeSubmit;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();

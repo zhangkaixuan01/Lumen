@@ -1,5 +1,7 @@
 import type {
   AccessRole,
+  AgentChangesetSummary,
+  AgentConfirmKind,
   CanvasCommentItem,
   CanvasEventPayload,
   CanvasMemoryItem,
@@ -76,10 +78,29 @@ export interface RuntimeSnapshotResponse {
         run_id?: string;
         thread_id?: string | null;
         action?: string;
-        kind?: string;
+        kind?: AgentConfirmKind | string;
+        requester_user_id?: string | null;
         message?: string;
-        node_ids: string[];
+        node_ids?: string[];
+        asset_ids?: string[];
+        card_ids?: string[];
+        template_ids?: string[];
+        scope?: string;
+        delete_scope?: string;
         titles: string[];
+        items?: {
+          id?: string;
+          title?: string;
+          subtitle?: string;
+          media_type?: string;
+          mediaType?: string;
+          thumbnail_url?: string | null;
+          thumbnailUrl?: string | null;
+          folder?: string | null;
+          space_type?: string;
+          spaceType?: string;
+          scope?: string;
+        }[];
         status?: string;
       }[]
     | null;
@@ -268,8 +289,13 @@ export async function confirmAgentActionApi(
   approve: boolean,
 ): Promise<{
   request_id: string;
+  kind?: AgentConfirmKind;
   approved: boolean;
+  deleted_count?: number;
+  deleted_ids?: string[];
   deleted_node_ids?: string[];
+  titles?: string[];
+  changeset_summary?: AgentChangesetSummary;
 }> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/confirm`, {
     method: 'POST',
@@ -377,20 +403,18 @@ export async function polishNodePromptApi(
   return res.json();
 }
 
+export interface CanvasStreamLifecycleCallbacks {
+  onOpen?: (info: { isReconnect: boolean }) => void;
+  onError?: (info: { readyState: number }) => void;
+}
+
 export function subscribeCanvasEvents(
   canvasId: string,
   onEvent: (event: CanvasEventPayload) => void,
   initialLastEventId?: string | null,
   onEventId?: (eventId: string) => void,
+  lifecycle?: CanvasStreamLifecycleCallbacks,
 ): () => void {
-  const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
-  const qs = new URLSearchParams();
-  if (token) qs.set('token', token);
-  if (initialLastEventId && initialLastEventId !== '$') {
-    qs.set('last_event_id', initialLastEventId);
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  const source = new EventSource(`${API_BASE}/canvases/${canvasId}/events${suffix}`);
   const eventTypes: CanvasEventPayload['type'][] = [
     'canvas.patch',
     'canvas.remove',
@@ -428,24 +452,101 @@ export function subscribeCanvasEvents(
     'canvas.character_cards.updated',
     'canvas.comments.updated',
     'canvas.settings.updated',
+    'library.assets.updated',
+    'library.templates.updated',
     'notification.created',
   ];
 
-  for (const type of eventTypes) {
-    source.addEventListener(type, (raw) => {
-      try {
-        const msgEvt = raw as MessageEvent;
-        const evId = msgEvt.lastEventId;
-        if (evId) {
-          onEventId?.(evId);
-        }
-        const parsed = JSON.parse(msgEvt.data) as CanvasEventPayload;
-        onEvent(parsed);
-      } catch {
-        // Ignore malformed frames
-      }
-    });
-  }
+  let closedByCaller = false;
+  let currentSource: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let retryAttempt = 0;
+  let hasOpenedOnce = false;
+  let sawError = false;
+  let lastSeenEventId: string | null =
+    initialLastEventId && initialLastEventId !== '$' ? initialLastEventId : null;
 
-  return () => source.close();
+  const clearRetryTimer = () => {
+    if (retryTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const connect = () => {
+    if (closedByCaller) return;
+    clearRetryTimer();
+    if (currentSource) {
+      currentSource.close();
+      currentSource = null;
+    }
+
+    const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    const qs = new URLSearchParams();
+    if (token) qs.set('token', token);
+    if (lastSeenEventId && lastSeenEventId !== '$') {
+      qs.set('last_event_id', lastSeenEventId);
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const source = new EventSource(`${API_BASE}/canvases/${canvasId}/events${suffix}`);
+    currentSource = source;
+
+    source.onopen = () => {
+      if (closedByCaller || currentSource !== source) return;
+      const isReconnect = hasOpenedOnce || sawError;
+      hasOpenedOnce = true;
+      sawError = false;
+      retryAttempt = 0;
+      lifecycle?.onOpen?.({ isReconnect });
+    };
+
+    source.onerror = () => {
+      if (closedByCaller || currentSource !== source) return;
+      sawError = true;
+      const readyState = source.readyState;
+      lifecycle?.onError?.({ readyState });
+      // Browser EventSource stops auto-reconnecting when readyState transitions to CLOSED (e.g. HTTP 502/503 on restart)
+      if (readyState === EventSource.CLOSED && typeof window !== 'undefined') {
+        source.close();
+        if (currentSource === source) {
+          currentSource = null;
+        }
+        const delayMs = Math.min(15_000, 1500 * 2 ** Math.min(retryAttempt, 4));
+        retryAttempt += 1;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          connect();
+        }, delayMs);
+      }
+    };
+
+    for (const type of eventTypes) {
+      source.addEventListener(type, (raw) => {
+        if (closedByCaller || currentSource !== source) return;
+        try {
+          const msgEvt = raw as MessageEvent;
+          const evId = msgEvt.lastEventId;
+          if (evId) {
+            lastSeenEventId = evId;
+            onEventId?.(evId);
+          }
+          const parsed = JSON.parse(msgEvt.data) as CanvasEventPayload;
+          onEvent(parsed);
+        } catch {
+          // Ignore malformed frames
+        }
+      });
+    }
+  };
+
+  connect();
+
+  return () => {
+    closedByCaller = true;
+    clearRetryTimer();
+    if (currentSource) {
+      currentSource.close();
+      currentSource = null;
+    }
+  };
 }

@@ -53,6 +53,7 @@ type CardScopeTab = 'project' | 'canvas';
 interface DraftCardForm {
   id: string;
   name: string;
+  aliasesText: string;
   role_tag: string;
   description: string;
   reference_image_urls: string[];
@@ -60,6 +61,38 @@ interface DraftCardForm {
   voice_id: string | null;
   ark_asset_id: string;
   negative_prompt: string;
+}
+
+function parseAliasesInput(raw: string, primaryName?: string): string[] {
+  const primaryNorm = (primaryName || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^@+/, '')
+    .trim()
+    .slice(0, 48)
+    .toLowerCase();
+  const tokens = raw
+    .split(/[,，、;；/|]+/)
+    .map((s) => s.replace(/\s+/g, ' ').trim().replace(/^@+/, '').trim().slice(0, 48))
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    if ((primaryNorm && lower === primaryNorm) || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(tok);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function formatAliasesInput(aliases?: string[]): string {
+  if (!Array.isArray(aliases) || aliases.length === 0) return '';
+  return aliases
+    .map((a) => (a || '').trim().replace(/^@+/, ''))
+    .filter(Boolean)
+    .join('、');
 }
 
 function normalizeArkAssetIdInput(raw: string): string | null {
@@ -79,6 +112,7 @@ function emptyDraftForm(): DraftCardForm {
   return {
     id: makeCharId(),
     name: '',
+    aliasesText: '',
     role_tag: '主角',
     description: '',
     reference_image_urls: [],
@@ -87,6 +121,38 @@ function emptyDraftForm(): DraftCardForm {
     ark_asset_id: '',
     negative_prompt: '',
   };
+}
+
+function cardToDraft(card: CharacterCardItem): DraftCardForm {
+  return {
+    id: card.id,
+    name: card.name || '',
+    aliasesText: formatAliasesInput(card.aliases),
+    role_tag: card.role_tag || '主角',
+    description: card.description || '',
+    reference_image_urls: [...(card.reference_image_urls ?? [])],
+    avatar_url: card.avatar_url ?? card.reference_image_urls?.[0] ?? null,
+    voice_id: card.voice_id ?? null,
+    ark_asset_id: card.ark_asset_id ?? '',
+    negative_prompt: card.negative_prompt || '',
+  };
+}
+
+function draftFingerprint(d: DraftCardForm): string {
+  const cleanName = d.name.trim().replace(/^@+/, '').replace(/\s+/g, '');
+  const aliases = parseAliasesInput(d.aliasesText, cleanName);
+  const avatar = d.avatar_url || d.reference_image_urls[0] || null;
+  return JSON.stringify({
+    name: cleanName,
+    aliases,
+    role_tag: d.role_tag.trim() || '主角',
+    description: d.description.trim(),
+    reference_image_urls: d.reference_image_urls,
+    avatar_url: avatar,
+    voice_id: d.voice_id || null,
+    ark_asset_id: normalizeArkAssetIdInput(d.ark_asset_id) ?? null,
+    negative_prompt: d.negative_prompt.trim(),
+  });
 }
 
 function cleanAutoNodeTitle(raw?: string): string {
@@ -143,11 +209,18 @@ export function CharacterCardsModal() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const backdropPointerDownRef = useRef(false);
+  const draftBaselineRef = useRef<string>('');
+  const draftRef = useRef<DraftCardForm>(draft);
+  draftRef.current = draft;
 
   const canEditProject = Boolean(activeFolderId) && activeFolderCanEdit;
   const canEditCanvas = canEditActiveCanvas;
   const canEditCurrentTab = scope === 'project' ? canEditProject : canEditCanvas;
   const currentCards = scope === 'project' ? folderCards : canvasCards;
+  const persistedEditingCard =
+    editingKey && editingKey !== 'new'
+      ? (currentCards.find((c) => c.id === editingKey) ?? null)
+      : null;
 
   const canvasImageNodes = useMemo(
     () =>
@@ -206,10 +279,12 @@ export function CharacterCardsModal() {
       const cleanDesc = /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(rawPrompt)
         ? ''
         : rawPrompt;
+      draftBaselineRef.current = '';
       setEditingKey('new');
       setDraft({
         id: makeCharId(),
         name: cleanAutoNodeTitle(srcNode?.data.title),
+        aliasesText: '',
         role_tag: '主角',
         description: cleanDesc,
         reference_image_urls: imgUrl ? [imgUrl] : [],
@@ -219,6 +294,7 @@ export function CharacterCardsModal() {
         negative_prompt: '',
       });
     } else {
+      draftBaselineRef.current = '';
       setEditingKey(null);
       setDraft(emptyDraftForm());
     }
@@ -245,12 +321,42 @@ export function CharacterCardsModal() {
     loadCanvasCharacterCards,
   ]);
 
+  // SSE safety: sync clean drafts with server updates, and close editor if the open card was deleted externally
+  useEffect(() => {
+    if (!open || !editingKey || editingKey === 'new' || loading || saving) return;
+    if (!persistedEditingCard) {
+      draftBaselineRef.current = '';
+      setEditingKey(null);
+      setFormError('');
+      showToast('当前查看的角色卡已被删除', 'info');
+      return;
+    }
+    const serverDraft = cardToDraft(persistedEditingCard);
+    const serverFp = draftFingerprint(serverDraft);
+    const currentFp = draftFingerprint(draftRef.current);
+    const isLocallyDirty =
+      Boolean(draftBaselineRef.current) && currentFp !== draftBaselineRef.current;
+    if (!isLocallyDirty && serverFp !== draftBaselineRef.current) {
+      draftBaselineRef.current = serverFp;
+      setDraft(serverDraft);
+    }
+  }, [open, editingKey, persistedEditingCard, loading, saving, showToast]);
+
+  // Auto-close delete confirmation dialog if the target card disappeared via SSE
+  useEffect(() => {
+    if (!open || !pendingDeleteCard || saving) return;
+    if (!currentCards.some((c) => c.id === pendingDeleteCard.id)) {
+      setPendingDeleteCard(null);
+    }
+  }, [open, pendingDeleteCard, currentCards, saving]);
+
   if (!presence.mounted || typeof document === 'undefined') return null;
 
   const handleStartNew = () => {
     if (!canEditCurrentTab) return;
     setFormError('');
     setCanvasPickerOpen(false);
+    draftBaselineRef.current = '';
     setEditingKey('new');
     setDraft(emptyDraftForm());
   };
@@ -258,18 +364,10 @@ export function CharacterCardsModal() {
   const handleStartEdit = (card: CharacterCardItem) => {
     setFormError('');
     setCanvasPickerOpen(false);
+    const nextDraft = cardToDraft(card);
+    draftBaselineRef.current = draftFingerprint(nextDraft);
     setEditingKey(card.id);
-    setDraft({
-      id: card.id,
-      name: card.name || '',
-      role_tag: card.role_tag || '主角',
-      description: card.description || '',
-      reference_image_urls: [...(card.reference_image_urls ?? [])],
-      avatar_url: card.avatar_url ?? card.reference_image_urls?.[0] ?? null,
-      voice_id: card.voice_id ?? null,
-      ark_asset_id: card.ark_asset_id ?? '',
-      negative_prompt: card.negative_prompt || '',
-    });
+    setDraft(nextDraft);
   };
 
   const handleDeleteCard = async (card: CharacterCardItem) => {
@@ -284,6 +382,7 @@ export function CharacterCardsModal() {
         await saveCanvasCharacterCards(nextList, activeCanvasId);
       }
       if (editingKey === card.id) {
+        draftBaselineRef.current = '';
         setEditingKey(null);
       }
       setPendingDeleteCard(null);
@@ -367,9 +466,11 @@ export function CharacterCardsModal() {
 
     const nowIso = new Date().toISOString();
     const existing = currentCards.find((c) => c.id === draft.id);
+    const parsedAliases = parseAliasesInput(draft.aliasesText, cleanName);
     const nextItem: CharacterCardItem = {
       id: draft.id || makeCharId(),
       name: cleanName,
+      ...(parsedAliases.length > 0 ? { aliases: parsedAliases } : {}),
       role_tag: draft.role_tag.trim() || '主角',
       description: draft.description.trim(),
       reference_image_urls: draft.reference_image_urls,
@@ -394,6 +495,7 @@ export function CharacterCardsModal() {
       } else {
         await saveCanvasCharacterCards(nextList, activeCanvasId);
       }
+      draftBaselineRef.current = '';
       setEditingKey(null);
       if (!opts?.silentToast) {
         showToast(
@@ -417,30 +519,11 @@ export function CharacterCardsModal() {
     await saveDraftInternal();
   };
 
-  const persistedEditingCard =
-    editingKey && editingKey !== 'new'
-      ? (currentCards.find((c) => c.id === editingKey) ?? null)
-      : null;
-
-  const isEditingDirty = (() => {
-    if (!persistedEditingCard) return false;
-    const cleanName = draft.name.trim().replace(/^@+/, '').replace(/\s+/g, '');
-    const origRefs = persistedEditingCard.reference_image_urls ?? [];
-    const origAvatar = persistedEditingCard.avatar_url ?? origRefs[0] ?? null;
-    const draftAvatar = draft.avatar_url || draft.reference_image_urls[0] || null;
-    return (
-      cleanName !== (persistedEditingCard.name || '') ||
-      (draft.role_tag.trim() || '主角') !== (persistedEditingCard.role_tag || '主角') ||
-      draft.description.trim() !== (persistedEditingCard.description || '') ||
-      (draft.voice_id || null) !== (persistedEditingCard.voice_id ?? null) ||
-      (normalizeArkAssetIdInput(draft.ark_asset_id) ?? null) !==
-        (persistedEditingCard.ark_asset_id ?? null) ||
-      draft.negative_prompt.trim() !== (persistedEditingCard.negative_prompt || '') ||
-      draftAvatar !== origAvatar ||
-      draft.reference_image_urls.length !== origRefs.length ||
-      draft.reference_image_urls.some((u, idx) => u !== origRefs[idx])
-    );
-  })();
+  const isEditingDirty = Boolean(
+    persistedEditingCard &&
+      draftBaselineRef.current &&
+      draftFingerprint(draft) !== draftBaselineRef.current,
+  );
 
   const persistedOrDraftName = (
     canEditCurrentTab && isEditingDirty
@@ -568,6 +651,7 @@ export function CharacterCardsModal() {
               value={scope}
               onChange={(next) => {
                 setScope(next);
+                draftBaselineRef.current = '';
                 setEditingKey(null);
                 setFormError('');
               }}
@@ -714,6 +798,13 @@ export function CharacterCardsModal() {
                           <p className="mt-1.5 line-clamp-2 text-[12px] leading-relaxed text-fg-muted">
                             {card.description || '暂未填写外观描述'}
                           </p>
+
+                          {card.aliases && card.aliases.length > 0 && (
+                            <p className="mt-1 truncate text-[11px] text-fg-faint">
+                              别名：{card.aliases.slice(0, 3).join('、')}
+                              {card.aliases.length > 3 ? ` +${card.aliases.length - 3}` : ''}
+                            </p>
+                          )}
 
                           <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex items-center gap-1.5 text-[11px] text-fg-faint tabular-nums">
@@ -863,6 +954,25 @@ export function CharacterCardsModal() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Aliases */}
+                  <label className="block">
+                    <span className="mb-1.5 flex items-center justify-between gap-2 text-[12px] font-medium text-fg">
+                      <span>别名 / 昵称（可选）</span>
+                      <span className="text-[11px] font-normal text-fg-faint">
+                        支持用 @别名 触发同一角色，逗号、顿号或分号分隔，最多 12 个
+                      </span>
+                    </span>
+                    <Input
+                      type="text"
+                      disabled={!canEditCurrentTab}
+                      value={draft.aliasesText}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, aliasesText: e.target.value }))
+                      }
+                      placeholder="例如：阿夏、女主、LinXia"
+                    />
+                  </label>
 
                   {/* Appearance & Outfit Description */}
                   <label className="block">
@@ -1087,6 +1197,7 @@ export function CharacterCardsModal() {
                       variant="secondary"
                       disabled={saving}
                       onClick={() => {
+                        draftBaselineRef.current = '';
                         setEditingKey(null);
                         setFormError('');
                       }}

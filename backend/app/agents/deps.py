@@ -88,6 +88,7 @@ class AgentDeps:
 
     # Run identity & requester isolation
     run_id: str = ""
+    lease_epoch: int | str | None = None
     thread_id: str | None = None
     requester_user_id: str | None = None
     client_id: str | None = None

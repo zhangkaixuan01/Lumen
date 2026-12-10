@@ -177,6 +177,15 @@ export function CreativeSpecsCard({
     [fromNext, submittedRows],
   );
 
+  const recommendedSelections = useMemo(() => {
+    const recMap: Record<string, string[]> = {};
+    for (const q of questions) {
+      const rec = q.options.find((opt) => isRecommendedLabel(opt.label)) ?? q.options[0];
+      recMap[q.id] = rec ? [rec.label] : [];
+    }
+    return recMap;
+  }, [questions]);
+
   if (questions.length === 0) return null;
 
   const toggleOption = (q: CreativeSpecQuestion, label: string) => {
@@ -193,15 +202,6 @@ export function CreativeSpecsCard({
       return { ...prev, [q.id]: next };
     });
   };
-
-  const recommendedSelections = useMemo(() => {
-    const recMap: Record<string, string[]> = {};
-    for (const q of questions) {
-      const rec = q.options.find((opt) => isRecommendedLabel(opt.label)) ?? q.options[0];
-      recMap[q.id] = rec ? [rec.label] : [];
-    }
-    return recMap;
-  }, [questions]);
 
   const hasAnySelection =
     questions.some((q) => (selectedByQ[q.id]?.length ?? 0) > 0) || Boolean(note.trim());
@@ -228,10 +228,14 @@ export function CreativeSpecsCard({
       .map((r) => `- ${r.header}：${r.value}`)
       .join('\n')}`;
 
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
     setSubmitting(true);
     try {
       const result = await onSendPrompt(formatted, action.nodeIds);
       if (result === false) {
+        return;
+      }
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
         return;
       }
       setSubmittedRows(rows);
@@ -245,6 +249,7 @@ export function CreativeSpecsCard({
       if (
         canvasStore.canEditActiveCanvas &&
         canvasStore.activeCanvasId &&
+        (!originCanvasId || canvasStore.activeCanvasId === originCanvasId) &&
         Object.keys(extractedBible).length > 0
       ) {
         const prevBible = canvasStore.canvasSettings.production_bible ?? {};

@@ -405,14 +405,16 @@ async def test_deepseek_vision_grid_math_and_pillow_normalization(tmp_path: Path
         deepseek_api_key="sk-test",
     )
     storage = LocalStorageProvider(settings)
-    stored = await storage.put_bytes(
-        opaque_buf.getvalue(), object_key="uploads/big.png", content_type="image/png"
-    )
     try:
         async with maker() as db:
             cvs = Canvas(title="Vision Grid")
             db.add(cvs)
             await db.flush()
+            stored = await storage.put_bytes(
+                opaque_buf.getvalue(),
+                object_key=f"canvas/{cvs.id}/big.png",
+                content_type="image/png",
+            )
             nd = CanvasNode(
                 canvas_id=cvs.id,
                 node_type="image",
@@ -1357,9 +1359,6 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
             deepseek_api_key="sk-test",
         )
     )
-    stored_att = await store.put_bytes(
-        png_buf.getvalue(), object_key="uploads/att.png", content_type="image/png"
-    )
     models = ModelRegistry(
         Settings(
             storage_local_root=str(tmp_path / "store"),
@@ -1373,6 +1372,11 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
             cvs = Canvas(title="未命名畫布")
             db.add(cvs)
             await db.flush()
+            stored_att = await store.put_bytes(
+                png_buf.getvalue(),
+                object_key=f"canvas/{cvs.id}/att.png",
+                content_type="image/png",
+            )
             thd = Thread(canvas_id=cvs.id, role="reception_desk", title="主对话")
             db.add(thd)
             await db.flush()

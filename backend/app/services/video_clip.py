@@ -319,6 +319,7 @@ def _run_video_clips_pipeline_sync(
         seg_dir.mkdir(parents=True, exist_ok=True)
 
         vf_parts = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+        has_subtitles = False
         if raw_subtitle_text.strip():
             srt_body = build_normalized_srt(
                 raw_subtitle_text,
@@ -329,33 +330,102 @@ def _run_video_clips_pipeline_sync(
             if srt_body.strip():
                 (seg_dir / "subs.srt").write_text(srt_body, encoding="utf-8")
                 vf_parts.append(SUBTITLE_FORCE_STYLE)
+                has_subtitles = True
 
         out_mp4 = seg_dir / f"clip_{idx:02d}.mp4"
-        cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-hide_banner",
-            "-ss",
-            f"{st_sec:.3f}",
-            "-t",
-            f"{seg_dur:.3f}",
-            "-i",
-            str(src_video_path.resolve()),
-            "-vf",
-            ",".join(vf_parts),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "21",
-            "-pix_fmt",
-            "yuv420p",
-            *(["-c:a", "aac", "-b:a", "128k"] if has_audio else ["-an"]),
-            "-movflags",
-            "+faststart",
-            str(out_mp4.resolve()),
-        ]
+        if has_subtitles:
+            # Frame-accurate trim + PTS reset BEFORE burning `subs.srt` avoids `-ss` before `-i` keyframe drift!
+            v_trim_prefix = (
+                f"trim=start={st_sec:.3f}:duration={seg_dur:.3f},setpts=PTS-STARTPTS"
+                if st_sec > 0.001
+                else f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS"
+            )
+            if has_audio:
+                a_trim_expr = (
+                    f"atrim=start={st_sec:.3f}:duration={seg_dur:.3f},asetpts=PTS-STARTPTS"
+                    if st_sec > 0.001
+                    else f"atrim=duration={seg_dur:.3f},asetpts=PTS-STARTPTS"
+                )
+                fc_sub = (
+                    f"[0:v]{v_trim_prefix},{','.join(vf_parts)}[vout];"
+                    f"[0:a]{a_trim_expr}[aout]"
+                )
+                cmd = [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(src_video_path.resolve()),
+                    "-filter_complex",
+                    fc_sub,
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "21",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-movflags",
+                    "+faststart",
+                    str(out_mp4.resolve()),
+                ]
+            else:
+                cmd = [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(src_video_path.resolve()),
+                    "-vf",
+                    f"{v_trim_prefix},{','.join(vf_parts)}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "21",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                    "-movflags",
+                    "+faststart",
+                    str(out_mp4.resolve()),
+                ]
+        else:
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-hide_banner",
+                "-ss",
+                f"{st_sec:.3f}",
+                "-t",
+                f"{seg_dur:.3f}",
+                "-i",
+                str(src_video_path.resolve()),
+                "-vf",
+                ",".join(vf_parts),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "21",
+                "-pix_fmt",
+                "yuv420p",
+                *(["-c:a", "aac", "-b:a", "128k"] if has_audio else ["-an"]),
+                "-movflags",
+                "+faststart",
+                str(out_mp4.resolve()),
+            ]
         proc = run_ffmpeg_killable(
             cmd,
             cwd=str(seg_dir),
@@ -522,9 +592,21 @@ async def execute_node_video_clip(
         vout.get("resolution") or (node.config or {}).get("params", {}).get("resolution") or "720p"
     )
 
+    is_personal_export = (not payload.save_to_canvas) and bool(requester_user_id)
+    clip_category = (
+        f"users/{requester_user_id}/exports/video_clips"
+        if is_personal_export
+        else f"canvas/{canvas_id}/video_clips"
+    )
+    thumb_category = (
+        f"users/{requester_user_id}/exports/video_clips/thumbs"
+        if is_personal_export
+        else f"canvas/{canvas_id}/video_clips/thumbs"
+    )
+
     for idx, (seg_title, mp4_bytes, thumb_bytes, dur_sec) in enumerate(rendered_clips):
         mp4_key = store.build_object_key(
-            category=f"canvas/{canvas_id}/video_clips",
+            category=clip_category,
             filename=f"clip_{idx + 1}.mp4",
             content_type="video/mp4",
         )
@@ -533,7 +615,7 @@ async def execute_node_video_clip(
         thumb_url = str(vout.get("thumbnail_url") or stored_mp4.public_url)
         if thumb_bytes:
             thumb_key = store.build_object_key(
-                category=f"canvas/{canvas_id}/video_clips/thumbs",
+                category=thumb_category,
                 filename=f"clip_{idx + 1}.png",
                 content_type="image/png",
             )
@@ -544,7 +626,7 @@ async def execute_node_video_clip(
 
         new_nid = generate_id("nod") if payload.save_to_canvas else None
         asset = Asset(
-            canvas_id=canvas_id,
+            canvas_id=None if is_personal_export else canvas_id,
             media_type="video",
             storage_provider=stored_mp4.provider,
             object_key=stored_mp4.object_key,
@@ -554,10 +636,11 @@ async def execute_node_video_clip(
             file_size=stored_mp4.size,
             meta={
                 "user_id": requester_user_id,
-                "source_node_id": new_nid or node.id,
+                "source_node_id": None if is_personal_export else (new_nid or node.id),
                 "title": seg_title,
                 "prompt": f"视频剪辑 ({payload.mode})",
                 "saved": False,
+                **({"export_only": True} if is_personal_export else {}),
             },
         )
         db.add(asset)

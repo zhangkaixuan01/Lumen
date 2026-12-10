@@ -25,6 +25,8 @@ from app.api.deps import (
 )
 from app.api.v1.teams import resolve_accessible_team
 from app.core.database import get_db
+from app.core.events import CanvasEvent
+from app.core.redis import publish_canvas_event
 from app.core.security import get_current_user
 from app.models.canvas import Canvas
 from app.models.folder import CanvasFolder
@@ -313,6 +315,8 @@ async def delete_folder(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    from app.api.v1.canvases import cancel_runs_for_revoked_access
+
     folder = await _get_accessible_folder(db, folder_id, current_user)
     if not await can_manage_folder(db, folder, current_user.id):
         if folder.space_type == "team":
@@ -322,6 +326,9 @@ async def delete_folder(
     child_cids = list(
         (await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all()
     )
+    cancel_events = await cancel_runs_for_revoked_access(
+        db, child_cids, keep_user_ids=None
+    )
     await cleanup_resource_permissions(
         db,
         canvas_ids=child_cids,
@@ -329,4 +336,22 @@ async def delete_folder(
     )
     await db.delete(folder)
     await db.commit()
+
+    for ev in cancel_events:
+        try:
+            await publish_canvas_event(ev.canvas_id, ev)
+        except Exception:
+            pass
+    for cid in child_cids:
+        try:
+            await publish_canvas_event(
+                cid,
+                CanvasEvent(
+                    type="canvas.access.revoked",
+                    canvas_id=cid,
+                    data={"revoke_all": True, "reason": "folder_deleted"},
+                ),
+            )
+        except Exception:
+            pass
     return Response(status_code=status.HTTP_204_NO_CONTENT)

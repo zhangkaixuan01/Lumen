@@ -125,8 +125,16 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
         usePreferencesStore.getState().hydrateUserMediaTier(freshUser.preferences.media_tier);
       }
       set({ user: freshUser });
-    } catch {
+    } catch (err) {
       if (get().token !== token) return;
+      const status =
+        err && typeof err === 'object' && 'status' in err
+          ? (err as { status?: unknown }).status
+          : undefined;
+      // Preserve cached session on transient 5xx or offline/network errors; only log out on HTTP 401
+      if (status !== 401) {
+        return;
+      }
       localStorage.removeItem(TOKEN_STORAGE_KEY);
       localStorage.removeItem(USER_STORAGE_KEY);
       usePreferencesStore.getState().resetAgentComposerDefaults();

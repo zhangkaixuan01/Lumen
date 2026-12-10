@@ -374,19 +374,8 @@ export function useVoiceAsr({
           }
         }
         if (payload.is_final) {
-          clearCloseTimer();
-          closingGracefullyRef.current = false;
-          stoppedTextSnapshotRef.current = null;
-          lastEmittedTextRef.current = null;
-          if (wsRef.current === ws) {
-            wsRef.current = null;
-          }
+          hardCleanupStreaming();
           setDictating(false);
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
         }
       } catch {
         // ignore non-JSON frames
@@ -415,7 +404,7 @@ export function useVoiceAsr({
         }
       }
     };
-  }, [clearCloseTimer, hardCleanupStreaming, startBrowserFallback]);
+  }, [hardCleanupStreaming, startBrowserFallback]);
 
   const startDictation = useCallback(() => {
     stopDictation({ discardPending: true });

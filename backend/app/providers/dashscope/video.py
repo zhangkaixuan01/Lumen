@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -34,6 +36,36 @@ BAILIAN_CONSOLE_URL = "https://bailian.console.aliyun.com/"
 DEFAULT_DASHSCOPE_REGION = "cn-beijing"
 HAPPYWAN_SYNTHESIS_PATH = "/api/v1/services/aigc/video-generation/video-synthesis"
 HAPPYWAN_TASK_PATH_PREFIX = "/api/v1/tasks"
+
+logger = logging.getLogger(__name__)
+_MAX_CONSECUTIVE_POLL_ERRORS = 10
+_TRANSIENT_POLL_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+async def _raise_if_cancelled(cancel_check: Callable[[], Awaitable[bool]] | None) -> None:
+    if cancel_check is not None and await cancel_check():
+        from app.orchestration.direct_runner import ExecutionCancelledError
+
+        raise ExecutionCancelledError("任务已手动停止，中止视频生成轮询")
+
+
+async def _sleep_with_cancel(
+    delay_seconds: float,
+    cancel_check: Callable[[], Awaitable[bool]] | None,
+) -> None:
+    if delay_seconds <= 0:
+        await _raise_if_cancelled(cancel_check)
+        return
+    if cancel_check is None or delay_seconds <= 1.0:
+        await asyncio.sleep(delay_seconds)
+        await _raise_if_cancelled(cancel_check)
+        return
+    remaining = delay_seconds
+    while remaining > 0:
+        step = min(1.0, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+        await _raise_if_cancelled(cancel_check)
 
 HAPPYWAN_MODELS: tuple[tuple[str, str], ...] = (
     ("happywan", "HappyWan"),
@@ -349,13 +381,16 @@ class DashScopeVideoProvider(VideoGenProvider):
         on_progress: ProgressCallback | None = None,
         poll_interval_seconds: float = 10.0,
         timeout_seconds: float = 1800.0,
+        cancel_check: Callable[[], Awaitable[bool]] | None = None,
+        on_task_created: Callable[[str], Awaitable[None]] | None = None,
+        resume_task_id: str | None = None,
     ) -> MediaGenerationResult:
         api_key, base_url = self._resolve_credentials()
-        create_url = f"{base_url}{HAPPYWAN_SYNTHESIS_PATH}"
-        payload = self.build_create_payload(req)
+        await _raise_if_cancelled(cancel_check)
 
-        if on_progress:
-            await on_progress(8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务...")
+        create_url = f"{base_url}{HAPPYWAN_SYNTHESIS_PATH}"
+        clean_resume_id = (resume_task_id or "").strip()
+        payload = self.build_create_payload(req)
 
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -367,35 +402,51 @@ class DashScopeVideoProvider(VideoGenProvider):
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False
         ) as client:
-            try:
-                create_resp = await client.post(create_url, headers=headers, json=payload)
-            except httpx.HTTPError as exc:
-                raise RuntimeError(
-                    f"连接阿里云百炼服务失败（{base_url}）：{exc}"
-                ) from exc
+            if clean_resume_id:
+                task_id = clean_resume_id
+                if on_progress:
+                    await on_progress(12, f"正在恢复轮询已有阿里云百炼视频任务 ({task_id})...")
+            else:
+                if on_progress:
+                    await on_progress(8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务...")
+                try:
+                    create_resp = await client.post(create_url, headers=headers, json=payload)
+                except httpx.HTTPError as exc:
+                    raise RuntimeError(
+                        f"连接阿里云百炼服务失败（{base_url}）：{exc}"
+                    ) from exc
 
-            try:
-                create_body: Any = create_resp.json()
-            except ValueError:
-                create_body = create_resp.text
+                try:
+                    create_body: Any = create_resp.json()
+                except ValueError:
+                    create_body = create_resp.text
 
-            if create_resp.status_code >= 400:
-                raise translate_dashscope_error(
-                    create_resp.status_code,
-                    create_body,
-                    model_id=req.model_id,
-                    base_url=base_url,
-                )
+                if create_resp.status_code >= 400:
+                    raise translate_dashscope_error(
+                        create_resp.status_code,
+                        create_body,
+                        model_id=req.model_id,
+                        base_url=base_url,
+                    )
 
-            output_obj = create_body.get("output") if isinstance(create_body, dict) else None
-            task_id = str((output_obj or {}).get("task_id") or "").strip()
-            if not task_id:
-                raise translate_dashscope_error(
-                    create_resp.status_code,
-                    create_body,
-                    model_id=req.model_id,
-                    base_url=base_url,
-                )
+                output_obj = create_body.get("output") if isinstance(create_body, dict) else None
+                task_id = str((output_obj or {}).get("task_id") or "").strip()
+                if not task_id:
+                    raise translate_dashscope_error(
+                        create_resp.status_code,
+                        create_body,
+                        model_id=req.model_id,
+                        base_url=base_url,
+                    )
+                if on_task_created is not None:
+                    try:
+                        await on_task_created(task_id)
+                    except Exception as cb_exc:
+                        logger.warning(
+                            "on_task_created callback failed for DashScope video task %s: %s",
+                            task_id,
+                            cb_exc,
+                        )
 
             poll_url = f"{base_url}{HAPPYWAN_TASK_PATH_PREFIX}/{task_id}"
             poll_headers = {
@@ -405,25 +456,69 @@ class DashScopeVideoProvider(VideoGenProvider):
 
             deadline = time.monotonic() + timeout_seconds
             attempt = 0
+            consecutive_poll_errors = 0
             while time.monotonic() < deadline:
                 attempt += 1
-                await asyncio.sleep(poll_interval_seconds)
+                await _raise_if_cancelled(cancel_check)
+                await _sleep_with_cancel(poll_interval_seconds, cancel_check)
 
                 poll_resp: httpx.Response | None = None
-                for poll_try in range(3):
+                poll_body: Any = None
+                while True:
+                    await _raise_if_cancelled(cancel_check)
                     try:
                         poll_resp = await client.get(poll_url, headers=poll_headers)
-                        break
-                    except httpx.HTTPError:
-                        if poll_try == 2:
+                    except httpx.HTTPError as poll_exc:
+                        consecutive_poll_errors += 1
+                        if (
+                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
+                            or time.monotonic() >= deadline
+                        ):
                             raise
-                        await asyncio.sleep(2)
-                assert poll_resp is not None
+                        backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
+                        logger.warning(
+                            "Transient poll error (%d/%d) for DashScope video task %s: %s; retrying in %.1fs",
+                            consecutive_poll_errors,
+                            _MAX_CONSECUTIVE_POLL_ERRORS,
+                            task_id,
+                            poll_exc,
+                            backoff,
+                        )
+                        await _sleep_with_cancel(backoff, cancel_check)
+                        continue
 
-                try:
-                    poll_body: Any = poll_resp.json()
-                except ValueError:
-                    poll_body = poll_resp.text
+                    try:
+                        poll_body = poll_resp.json()
+                    except ValueError:
+                        poll_body = poll_resp.text
+
+                    if poll_resp.status_code in _TRANSIENT_POLL_HTTP_STATUSES:
+                        consecutive_poll_errors += 1
+                        if (
+                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
+                            or time.monotonic() >= deadline
+                        ):
+                            raise translate_dashscope_error(
+                                poll_resp.status_code,
+                                poll_body,
+                                model_id=req.model_id,
+                                base_url=base_url,
+                            )
+                        backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
+                        logger.warning(
+                            "Transient HTTP %s poll status (%d/%d) for DashScope video task %s; retrying in %.1fs",
+                            poll_resp.status_code,
+                            consecutive_poll_errors,
+                            _MAX_CONSECUTIVE_POLL_ERRORS,
+                            task_id,
+                            backoff,
+                        )
+                        await _sleep_with_cancel(backoff, cancel_check)
+                        continue
+
+                    consecutive_poll_errors = 0
+                    break
+                assert poll_resp is not None
 
                 if poll_resp.status_code >= 400:
                     raise translate_dashscope_error(
@@ -476,13 +571,15 @@ class DashScopeVideoProvider(VideoGenProvider):
                         metadata=raw_meta,
                     )
 
-                if status in ("FAILED", "CANCELED", "CANCELLED", "UNKNOWN"):
-                    raise translate_dashscope_error(
+                if status in ("FAILED", "CANCELED", "CANCELLED", "EXPIRED", "UNKNOWN"):
+                    err = translate_dashscope_error(
                         None,
                         poll_body,
                         model_id=req.model_id,
                         base_url=base_url,
                     )
+                    err._vendor_task_terminal = True  # type: ignore[attr-defined]
+                    raise err
 
                 if on_progress:
                     est_progress = min(85, 12 + attempt * 3)

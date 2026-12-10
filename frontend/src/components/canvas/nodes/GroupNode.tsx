@@ -16,10 +16,11 @@ import { isSeedAudio15Model } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { createTemplateApi, executeNodeDirect } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { serializeTemplateGraphData } from '@/lib/templateSerializer';
+import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
-import type { LumenGroupNode, LumenMediaNode, WorkflowTemplateNodeSpec } from '@/types/canvas';
+import type { LumenGroupNode, LumenMediaNode } from '@/types/canvas';
 
 const GROUP_COLOR_THEMES: Record<
   string,
@@ -226,6 +227,7 @@ function collectGroupTopologicalWaves(groupId: string): LumenMediaNode[][] {
 
 function waitForWaveSettlement(
   nodeIds: string[],
+  originCanvasId: string | null,
   signal?: AbortSignal,
   timeoutMs = 600_000,
 ): Promise<void> {
@@ -241,14 +243,20 @@ function waitForWaveSettlement(
       finish();
     };
     const timer = window.setInterval(() => {
-      if (signal?.aborted) {
+      const cvsState = useCanvasStore.getState();
+      if (signal?.aborted || (originCanvasId && cvsState.activeCanvasId !== originCanvasId)) {
         finish();
         return;
       }
+      const liveNodeIdSet = new Set(
+        cvsState.nodes.filter((n) => !n.hidden).map((n) => n.id),
+      );
       const rtMap = useRuntimeStore.getState().nodeRuntime;
       const allSettled = nodeIds.every((nid) => {
+        // Treat deleted or cancelled/reset nodes as settled immediately instead of waiting until timeout
+        if (!liveNodeIdSet.has(nid)) return true;
         const st = rtMap[nid]?.status;
-        return st === 'done' || st === 'failed';
+        return st === 'done' || st === 'failed' || st === 'idle';
       });
       if (allSettled || Date.now() - started >= timeoutMs) {
         finish();
@@ -419,6 +427,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
   const handleConfirmRunGroup = async () => {
     if (runningGroup) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId || null;
     const waves = collectGroupTopologicalWaves(id);
     const totalExecCount = waves.reduce((acc, w) => acc + w.length, 0);
     setActivePopover(null);
@@ -458,18 +467,28 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
     try {
       for (let wi = 0; wi < waves.length; wi += 1) {
-        if (abortCtrl.signal.aborted) break;
+        if (
+          abortCtrl.signal.aborted ||
+          (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
+        ) {
+          break;
+        }
         const wave = waves[wi];
         const latestNodesById = new Map(
           useCanvasStore
             .getState()
-            .nodes.filter((n): n is LumenMediaNode => n.type === 'mediaNode')
+            .nodes.filter((n): n is LumenMediaNode => n.type === 'mediaNode' && !n.hidden)
             .map((n) => [n.id, n]),
         );
 
         const runnableNodes: LumenMediaNode[] = [];
         for (const nd of wave) {
-          const fresh = latestNodesById.get(nd.id) ?? nd;
+          const fresh = latestNodesById.get(nd.id);
+          if (!fresh || fresh.data.locked) {
+            failedOrSkippedIds.add(nd.id);
+            skippedCount += 1;
+            continue;
+          }
           const parents = parentsByNodeId.get(fresh.id) ?? [];
           if (parents.some((pid) => failedOrSkippedIds.has(pid))) {
             failedOrSkippedIds.add(fresh.id);
@@ -527,6 +546,9 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
               dispatchFailedIds.add(nd.id);
               failedOrSkippedIds.add(nd.id);
               failedCount += 1;
+              if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+                return;
+              }
               setNodeRuntime(nd.id, {
                 status: 'failed',
                 progress: 0,
@@ -538,15 +560,38 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           }),
         );
 
+        if (
+          abortCtrl.signal.aborted ||
+          (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
+        ) {
+          break;
+        }
+
         const enqueuedIds = runnableNodes
           .map((nd) => nd.id)
           .filter((nid) => !dispatchFailedIds.has(nid));
 
         if (enqueuedIds.length > 0) {
-          await waitForWaveSettlement(enqueuedIds, abortCtrl.signal);
-          if (abortCtrl.signal.aborted) break;
+          await waitForWaveSettlement(enqueuedIds, originCanvasId, abortCtrl.signal);
+          if (
+            abortCtrl.signal.aborted ||
+            (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
+          ) {
+            break;
+          }
+          const liveAfterSet = new Set(
+            useCanvasStore
+              .getState()
+              .nodes.filter((n) => !n.hidden)
+              .map((n) => n.id),
+          );
           const rtAfter = useRuntimeStore.getState().nodeRuntime;
           for (const nid of enqueuedIds) {
+            if (!liveAfterSet.has(nid)) {
+              failedOrSkippedIds.add(nid);
+              skippedCount += 1;
+              continue;
+            }
             const st = rtAfter[nid]?.status;
             if (st === 'done') {
               succeededCount += 1;
@@ -559,7 +604,12 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         }
       }
 
-      if (abortCtrl.signal.aborted) return;
+      if (
+        abortCtrl.signal.aborted ||
+        (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
+      ) {
+        return;
+      }
 
       if (succeededCount > 0 && failedCount === 0 && skippedCount === 0) {
         setComposerBanner({
@@ -586,41 +636,33 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   const handleSaveAsTemplate = async () => {
     const insideMedia = collectGroupMediaNodes(id);
     if (!tplName.trim() || insideMedia.length === 0 || savingTpl) return;
+    const canvasState = useCanvasStore.getState();
+    const originCanvasId = canvasState.activeCanvasId || activeCanvasId || null;
     setSavingTpl(true);
     try {
-      const latestGrp = useCanvasStore
-        .getState()
-        .nodes.find((n): n is LumenGroupNode => n.id === id && n.type === 'groupNode');
+      const latestGrp = canvasState.nodes.find(
+        (n): n is LumenGroupNode => n.id === id && n.type === 'groupNode',
+      );
       const savedGroupColor =
         latestGrp?.data.color && latestGrp.data.color in GROUP_COLOR_THEMES
           ? latestGrp.data.color
           : colorKey;
 
-      const minX = Math.min(...insideMedia.map((n) => n.position.x));
-      const minY = Math.min(...insideMedia.map((n) => n.position.y));
-      const insideSet = new Set(insideMedia.map((n) => n.id));
-      const allEdges = useCanvasStore.getState().edges;
-
-      const nodeSpecs: WorkflowTemplateNodeSpec[] = insideMedia.map((n) => ({
-        key: n.id,
-        node_type: n.data.modality,
-        title: n.data.title,
-        dx: Math.round(n.position.x - minX),
-        dy: Math.round(n.position.y - minY),
-        prompt: n.data.prompt || '',
-        ...(n.data.model ? { model: n.data.model } : {}),
-        text: n.data.output?.text,
-        url: n.data.output?.url,
-        card_color: n.data.cardColor,
-        params: n.data.params ?? {},
-      }));
-
-      const edgeSpecs = allEdges
-        .filter((e) => insideSet.has(e.source) && insideSet.has(e.target))
-        .map((e) => ({ source: e.source, target: e.target }));
-
       const cleanName = tplName.trim();
-      const canvasState = useCanvasStore.getState();
+      const activeCharacterCards = mergeActiveCharacterCards(
+        canvasState.folderCharacterCards,
+        canvasState.canvasCharacterCards,
+      );
+      const { graphData, coverUrl } = serializeTemplateGraphData({
+        mediaNodes: insideMedia,
+        edges: canvasState.edges,
+        groupTitle: cleanName,
+        groupColor: savedGroupColor,
+        keepTextBody: true,
+        keepMediaUrls: false,
+        activeCharacterCards,
+      });
+
       const teamState = useTeamStore.getState();
       const isTeamScope = canvasState.activeSpaceType === 'team';
       const resolvedTeamId = teamState.activeTeamId || teamState.teams[0]?.id || null;
@@ -630,13 +672,12 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         description: tplDesc.trim(),
         space_type: isTeamScope && resolvedTeamId ? 'team' : 'personal',
         ...(isTeamScope && resolvedTeamId ? { team_id: resolvedTeamId } : {}),
-        graph_data: {
-          nodes: nodeSpecs,
-          edges: edgeSpecs,
-          group_color: savedGroupColor,
-          group_title: cleanName,
-        },
+        cover_url: coverUrl,
+        graph_data: graphData,
       });
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+        return;
+      }
       setActivePopover(null);
       setTplName('');
       setTplDesc('');
@@ -645,6 +686,9 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         agentText: `已创建模板「${cleanName}」（已保存分组背景色），可在左侧素材库 -> 模板中随时复用`,
       });
     } catch (err) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+        return;
+      }
       setComposerBanner({
         kind: 'error',
         text: err instanceof Error ? err.message : '创建模板失败',

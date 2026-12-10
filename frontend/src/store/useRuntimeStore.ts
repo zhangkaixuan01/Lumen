@@ -4,7 +4,9 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import {
   type AgentChangesetSummary,
   type AgentClientAction,
+  type AgentConfirmDisplayItem,
   type AgentConfirmItem,
+  type AgentConfirmKind,
   type AgentCostBreakdown,
   type AgentCostState,
   type AgentCursorState,
@@ -156,6 +158,7 @@ export interface LastSubmittedPromptInfo {
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
   rawAnnotations?: Record<string, unknown>[];
+  attachments?: MessageAttachmentItem[];
 }
 
 interface ProviderRuntimeStatus {
@@ -230,6 +233,74 @@ export function parseAgentStep(raw: unknown, fallbackStep = 1): AgentStepItem | 
   };
 }
 
+function normalizeConfirmKind(raw: unknown): AgentConfirmKind {
+  if (
+    raw === 'delete_assets' ||
+    raw === 'delete_character_cards' ||
+    raw === 'delete_templates' ||
+    raw === 'delete_nodes'
+  ) {
+    return raw;
+  }
+  return 'delete_nodes';
+}
+
+function normalizeConfirmScope(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'folder' || lower === 'project') return 'project';
+  if (lower === 'canvas') return 'canvas';
+  return trimmed;
+}
+
+function parseConfirmDisplayItems(raw: unknown): AgentConfirmDisplayItem[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const items: AgentConfirmDisplayItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const it = entry as Record<string, unknown>;
+    const id = typeof it.id === 'string' ? it.id : it.id != null ? String(it.id) : '';
+    const rawTitle = it.title ?? it.name ?? '';
+    const title = typeof rawTitle === 'string' ? rawTitle.trim() : String(rawTitle ?? '').trim();
+    if (!id && !title) continue;
+    const subtitle =
+      typeof it.subtitle === 'string' && it.subtitle.trim() ? it.subtitle.trim() : undefined;
+    const rawMediaType = it.mediaType ?? it.media_type;
+    const mediaType =
+      typeof rawMediaType === 'string' && rawMediaType.trim() ? rawMediaType.trim() : undefined;
+    const rawThumb = it.thumbnailUrl ?? it.thumbnail_url;
+    const thumbnailUrl =
+      typeof rawThumb === 'string' && rawThumb.trim()
+        ? rawThumb.trim()
+        : rawThumb === null
+          ? null
+          : undefined;
+    const folder =
+      typeof it.folder === 'string' && it.folder.trim()
+        ? it.folder.trim()
+        : it.folder === null
+          ? null
+          : undefined;
+    const rawSpaceType = it.spaceType ?? it.space_type;
+    const spaceType =
+      typeof rawSpaceType === 'string' && rawSpaceType.trim() ? rawSpaceType.trim() : undefined;
+    const scope = normalizeConfirmScope(it.scope);
+    items.push({
+      id,
+      title: title || id,
+      ...(subtitle !== undefined ? { subtitle } : {}),
+      ...(mediaType !== undefined ? { mediaType } : {}),
+      ...(thumbnailUrl !== undefined ? { thumbnailUrl } : {}),
+      ...(folder !== undefined ? { folder } : {}),
+      ...(spaceType !== undefined ? { spaceType } : {}),
+      ...(scope !== undefined ? { scope } : {}),
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
 export function parseConfirmItem(
   raw: unknown,
   defaultRunId = '',
@@ -239,28 +310,79 @@ export function parseConfirmItem(
   const r = raw as Record<string, unknown>;
   const requestId = String(r.request_id ?? r.requestId ?? '');
   if (!requestId) return null;
+  const kind = normalizeConfirmKind(r.kind ?? r.action);
+  const rawReqUser = r.requester_user_id ?? r.requesterUserId;
+  const requesterUserId =
+    typeof rawReqUser === 'string' && rawReqUser.trim() ? rawReqUser.trim() : null;
   const rawNodeIds = Array.isArray(r.node_ids)
     ? r.node_ids
     : Array.isArray(r.nodeIds)
       ? r.nodeIds
       : [];
+  const rawAssetIds = Array.isArray(r.asset_ids)
+    ? r.asset_ids
+    : Array.isArray(r.assetIds)
+      ? r.assetIds
+      : undefined;
+  const rawCardIds = Array.isArray(r.card_ids)
+    ? r.card_ids
+    : Array.isArray(r.cardIds)
+      ? r.cardIds
+      : undefined;
+  const rawTemplateIds = Array.isArray(r.template_ids)
+    ? r.template_ids
+    : Array.isArray(r.templateIds)
+      ? r.templateIds
+      : undefined;
+  const items = parseConfirmDisplayItems(r.items);
   const rawTitles = Array.isArray(r.titles) ? r.titles : [];
-  const titles = rawTitles.map(String);
+  const titles =
+    rawTitles.length > 0
+      ? rawTitles.map(String)
+      : (items ?? []).map((it) => it.title).filter(Boolean);
   const st = r.status;
   const status: AgentConfirmItem['status'] =
-    st === 'approved' || st === 'rejected' || st === 'pending' ? st : 'pending';
+    st === 'approved' || st === 'rejected' || st === 'cancelled' || st === 'pending'
+      ? st
+      : 'pending';
   const rawTid = r.thread_id ?? r.threadId ?? defaultThreadId;
   const threadId = typeof rawTid === 'string' && rawTid ? rawTid : null;
+  const scope = normalizeConfirmScope(r.scope);
+  const rawDeleteScope = r.delete_scope ?? r.deleteScope;
+  const deleteScope =
+    typeof rawDeleteScope === 'string' && rawDeleteScope.trim()
+      ? rawDeleteScope.trim()
+      : undefined;
+
+  const targetNoun =
+    kind === 'delete_assets'
+      ? deleteScope === 'history'
+        ? '生成历史'
+        : '素材'
+      : kind === 'delete_character_cards'
+        ? '角色卡'
+        : kind === 'delete_templates'
+          ? '工作流模板'
+          : '节点';
   const fallbackMsg =
     titles.length > 0
-      ? `确认删除以下节点：${titles.join('、')}？`
-      : '确认执行该删除操作？';
+      ? `确认删除以下${targetNoun}：${titles.slice(0, 6).join('、')}${titles.length > 6 ? ` 等 ${titles.length} 项` : ''}？`
+      : `确认删除所选${targetNoun}？`;
+
   return {
     runId: String(r.run_id ?? r.runId ?? defaultRunId),
     threadId,
     requestId,
+    kind,
+    ...(requesterUserId !== null ? { requesterUserId } : {}),
     nodeIds: rawNodeIds.map(String),
+    ...(rawAssetIds ? { assetIds: rawAssetIds.map(String) } : {}),
+    ...(rawCardIds ? { cardIds: rawCardIds.map(String) } : {}),
+    ...(rawTemplateIds ? { templateIds: rawTemplateIds.map(String) } : {}),
+    ...(scope ? { scope } : {}),
+    ...(deleteScope ? { deleteScope } : {}),
     titles,
+    ...(items ? { items } : {}),
     message: typeof r.message === 'string' && r.message.trim() ? r.message : fallbackMsg,
     status,
   };
@@ -564,6 +686,7 @@ interface RuntimeStoreState {
   latestStreamId: string | null;
   streamingByThread: Record<string, StreamingThreadState>;
   pendingConfirmations: AgentConfirmItem[];
+  libraryRefreshTicks: { assets: number; templates: number };
   runCostByRunId: Record<string, AgentCostState>;
   queuedSteers: QueuedSteerItem[];
   threadContextUsage: Record<string, ThreadContextUsage>;
@@ -666,6 +789,9 @@ interface RuntimeStoreState {
   setProviderStatus: (patch: Partial<ProviderRuntimeStatus>) => void;
   setPendingByokAction: (fn: (() => void | Promise<void>) | null) => void;
   consumePendingByokAction: () => (() => void | Promise<void>) | null;
+  markPendingLaunchCancelled: (threadId: string, launchId?: string) => void;
+  isPendingLaunchCancelled: (threadId: string, launchId?: string) => boolean;
+  clearPendingLaunchCancelled: (threadId: string) => void;
 
   // AI-Native Agent actions
   setLatestStreamId: (streamId: string | null) => void;
@@ -695,8 +821,14 @@ interface RuntimeStoreState {
   finalizeThreadStreamMessage: (threadId: string, msg: ReceptionMessage) => void;
   clearThreadStreaming: (threadId?: string) => void;
   markRunMessagesReverted: (runId: string) => void;
+  patchRunChangesetSummary: (runId: string, summary: AgentChangesetSummary) => void;
+  bumpLibraryRefresh: (kind: 'assets' | 'templates' | 'all') => void;
   upsertPendingConfirmation: (item: AgentConfirmItem) => void;
-  resolvePendingConfirmation: (requestId: string, approved: boolean) => void;
+  resolvePendingConfirmation: (
+    requestId: string,
+    approved: boolean,
+    opts?: { cancelled?: boolean },
+  ) => void;
   setRunCost: (runId: string, cost: AgentCostState) => void;
   addQueuedSteer: (steer: QueuedSteerItem) => void;
   removeQueuedSteer: (
@@ -796,6 +928,7 @@ interface RuntimeStoreState {
   hydrateFromSnapshot: (
     snapshot: RuntimeSnapshotResponse,
     initialNodeStatuses?: Record<string, NodeStatus>,
+    opts?: { preserveTransientUi?: boolean },
   ) => void;
   resetRuntime: () => void;
   resetRuntimeSession: () => void;
@@ -881,6 +1014,47 @@ let toastClearTimer: number | null = null;
 let memoryBannerTimer: number | null = null;
 
 const terminatedRunIds = new Set<string>();
+
+interface PendingLaunchCancelEntry {
+  wildcard: boolean;
+  launchIds: Set<string>;
+}
+
+const pendingLaunchCancellations = new Map<string, PendingLaunchCancelEntry>();
+
+export function markPendingLaunchCancelled(threadId: string, launchId?: string): void {
+  if (!threadId) return;
+  const entry = pendingLaunchCancellations.get(threadId) ?? {
+    wildcard: false,
+    launchIds: new Set<string>(),
+  };
+  if (launchId) {
+    entry.launchIds.add(launchId);
+    if (entry.launchIds.size > 50) {
+      const oldest = entry.launchIds.values().next().value;
+      if (oldest) entry.launchIds.delete(oldest);
+    }
+  } else {
+    entry.wildcard = true;
+  }
+  pendingLaunchCancellations.set(threadId, entry);
+}
+
+export function isPendingLaunchCancelled(threadId: string, launchId?: string): boolean {
+  if (!threadId) return false;
+  const entry = pendingLaunchCancellations.get(threadId);
+  if (!entry) return false;
+  if (entry.wildcard) return true;
+  if (launchId) {
+    return entry.launchIds.has(launchId);
+  }
+  return entry.launchIds.size > 0;
+}
+
+export function clearPendingLaunchCancelled(threadId: string): void {
+  if (!threadId) return;
+  pendingLaunchCancellations.delete(threadId);
+}
 
 export function markRunTerminated(runId: string | null | undefined): void {
   if (!runId || runId === 'pending') return;
@@ -1038,6 +1212,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   latestStreamId: null,
   streamingByThread: {},
   pendingConfirmations: [],
+  libraryRefreshTicks: { assets: 0, templates: 0 },
   runCostByRunId: {},
   queuedSteers: [],
   threadContextUsage: {},
@@ -1170,10 +1345,12 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       };
     }),
 
-  removeThreadMessages: (threadId) =>
+  removeThreadMessages: (threadId) => {
+    clearPendingLaunchCancelled(threadId);
     set((state) => {
       const next = { ...state.messagesByThread };
       delete next[threadId];
+      const removedStream = state.streamingByThread[threadId];
       const nextStream = { ...state.streamingByThread };
       delete nextStream[threadId];
       const nextUsage = { ...state.threadContextUsage };
@@ -1184,9 +1361,42 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       const nextSteers = state.queuedSteers.filter((s) => s.threadId !== threadId);
       const nextConfs = state.pendingConfirmations.filter((c) => c.threadId !== threadId);
 
+      const removedRunIds = new Set<string>();
+      if (removedActive?.runId && removedActive.runId !== 'pending') {
+        removedRunIds.add(removedActive.runId);
+        markRunTerminated(removedActive.runId);
+      }
+      if (removedStream?.runId && removedStream.runId !== 'pending') {
+        removedRunIds.add(removedStream.runId);
+        markRunTerminated(removedStream.runId);
+      }
+
+      const nextTaskBoard = state.taskBoard.filter(
+        (t) =>
+          t.threadId !== threadId &&
+          (!t.runId || !removedRunIds.has(t.runId)),
+      );
+
+      let nextRunCost = state.runCostByRunId;
+      if (removedRunIds.size > 0) {
+        let costChanged = false;
+        const clonedCost = { ...state.runCostByRunId };
+        for (const rid of removedRunIds) {
+          if (rid in clonedCost) {
+            delete clonedCost[rid];
+            costChanged = true;
+          }
+        }
+        if (costChanged) nextRunCost = clonedCost;
+      }
+
       let nextActiveRunId = state.activeRunId;
       let nextActiveRunStatus = state.activeRunStatus;
-      if (removedActive && removedActive.runId === state.activeRunId) {
+      const removedPrimaryActive = Boolean(
+        (removedActive && removedActive.runId === state.activeRunId) ||
+          (removedStream && removedStream.runId === state.activeRunId),
+      );
+      if (removedPrimaryActive) {
         const remaining = Object.values(nextActiveByThread);
         if (remaining.length > 0) {
           const fallback = remaining[remaining.length - 1];
@@ -1198,6 +1408,29 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         }
       }
 
+      const shouldClearFloating = Boolean(
+        state.floatingAgentCard &&
+          (state.floatingAgentCard.threadId === threadId ||
+            (state.floatingAgentCard.runId &&
+              removedRunIds.has(state.floatingAgentCard.runId))),
+      );
+
+      const shouldClearAnnotations = Boolean(
+        state.activeRunAnnotations &&
+          (state.activeRunAnnotations.threadId === threadId ||
+            (state.activeRunAnnotations.runId &&
+              removedRunIds.has(state.activeRunAnnotations.runId))),
+      );
+
+      const shouldClearBanner = Boolean(
+        state.composerBanner &&
+          ((state.composerBanner.kind === 'waiting_approval' &&
+            removedRunIds.has(state.composerBanner.runId)) ||
+            (removedPrimaryActive &&
+              (state.composerBanner.kind === 'waiting_generation' ||
+                state.composerBanner.kind === 'waiting_approval'))),
+      );
+
       return {
         messagesByThread: next,
         streamingByThread: nextStream,
@@ -1205,10 +1438,27 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         activeRunsByThread: nextActiveByThread,
         queuedSteers: nextSteers,
         pendingConfirmations: nextConfs,
+        taskBoard: nextTaskBoard,
+        runCostByRunId: nextRunCost,
         activeRunId: nextActiveRunId,
         activeRunStatus: nextActiveRunStatus,
+        ...(shouldClearFloating ? { floatingAgentCard: null } : {}),
+        ...(shouldClearAnnotations ? { activeRunAnnotations: null } : {}),
+        ...(shouldClearBanner ? { composerBanner: null, waitingApprovalMinimized: false } : {}),
       };
-    }),
+    });
+    const after = get();
+    if (
+      after.agentCursor &&
+      !isAgentActivelyWorking(
+        after.activeRunStatus,
+        after.activeRunsByThread,
+        after.streamingByThread,
+      )
+    ) {
+      scheduleCursorFadeOut(set, after.agentCursor.updatedAt, 3200);
+    }
+  },
 
   upsertTaskBoardItems: (items) =>
     set((state) => {
@@ -1241,40 +1491,54 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   setActiveRun: (runId, status, threadId) => {
     set((state) => {
       const nextByThread = { ...state.activeRunsByThread };
-      if (runId && isLiveRunStatus(status)) {
-        if (isRunTerminated(runId)) {
+      if (isLiveRunStatus(status)) {
+        // Resolve missing runId from current thread/active run instead of falling into termination
+        const liveRunId =
+          runId ||
+          (threadId ? state.activeRunsByThread[threadId]?.runId : null) ||
+          (threadId ? state.streamingByThread[threadId]?.runId : null) ||
+          (!threadId ? state.activeRunId : null) ||
+          null;
+        if (!liveRunId || isRunTerminated(liveRunId)) {
           return state;
         }
         if (threadId) {
-          nextByThread[threadId] = { runId, status: status! };
+          nextByThread[threadId] = { runId: liveRunId, status: status! };
         } else {
           for (const [tid, info] of Object.entries(nextByThread)) {
-            if (info.runId === runId) {
-              nextByThread[tid] = { runId, status: status! };
+            if (info.runId === liveRunId) {
+              nextByThread[tid] = { runId: liveRunId, status: status! };
             }
           }
         }
         return {
           activeRunsByThread: nextByThread,
-          activeRunId: runId,
+          activeRunId: liveRunId,
           activeRunStatus: status,
         };
       }
 
-      if (runId) {
-        markRunTerminated(runId);
-      }
-      if (threadId && nextByThread[threadId]?.runId) {
-        markRunTerminated(nextByThread[threadId].runId);
-      }
-      if (!threadId && state.activeRunId) {
-        markRunTerminated(state.activeRunId);
+      const threadActiveRunId = threadId ? nextByThread[threadId]?.runId : null;
+      const targetRunId =
+        runId ||
+        threadActiveRunId ||
+        (!threadId ? state.activeRunId : null) ||
+        null;
+
+      if (targetRunId) {
+        markRunTerminated(targetRunId);
       }
 
-      if (threadId) {
+      if (
+        threadId &&
+        (!runId || !threadActiveRunId || threadActiveRunId === runId || threadActiveRunId === 'pending')
+      ) {
+        if (threadActiveRunId) {
+          markRunTerminated(threadActiveRunId);
+        }
         delete nextByThread[threadId];
       }
-      const targetRunId = runId || (!threadId ? state.activeRunId : null);
+
       if (targetRunId) {
         for (const [tid, info] of Object.entries(nextByThread)) {
           if (info.runId === targetRunId) {
@@ -1284,7 +1548,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       }
       const remaining = Object.values(nextByThread);
       if (remaining.length > 0) {
-        const fallback = remaining[remaining.length - 1];
+        const stillActive =
+          state.activeRunId &&
+          state.activeRunId !== targetRunId &&
+          remaining.find((r) => r.runId === state.activeRunId);
+        const fallback = stillActive || remaining[remaining.length - 1];
         return {
           activeRunsByThread: nextByThread,
           activeRunId: fallback.runId,
@@ -1349,6 +1617,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     }
     return fn;
   },
+  markPendingLaunchCancelled: (threadId, launchId) =>
+    markPendingLaunchCancelled(threadId, launchId),
+  isPendingLaunchCancelled: (threadId, launchId) =>
+    isPendingLaunchCancelled(threadId, launchId),
+  clearPendingLaunchCancelled: (threadId) => clearPendingLaunchCancelled(threadId),
 
   setLatestStreamId: (latestStreamId) => set({ latestStreamId }),
 
@@ -1835,6 +2108,58 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       };
     }),
 
+  patchRunChangesetSummary: (runId, summary) =>
+    set((state) => {
+      if (!runId || !summary) return state;
+      let anyChanged = false;
+      const nextByThread: Record<string, ReceptionMessage[]> = {};
+      for (const [tid, list] of Object.entries(state.messagesByThread)) {
+        let targetIdx = -1;
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const m = list[i];
+          if (m.role === 'assistant' && m.runId === runId) {
+            targetIdx = i;
+            break;
+          }
+        }
+        if (targetIdx >= 0) {
+          anyChanged = true;
+          nextByThread[tid] = list.map((m, idx) =>
+            idx === targetIdx ? { ...m, changesetSummary: summary } : m,
+          );
+        } else {
+          nextByThread[tid] = list;
+        }
+      }
+      const cardMatch = Boolean(
+        state.floatingAgentCard &&
+          state.floatingAgentCard.runId === runId &&
+          summary.total > 0 &&
+          !state.floatingAgentCard.canRevert,
+      );
+      if (!anyChanged && !cardMatch) return state;
+      return {
+        ...(anyChanged ? { messagesByThread: nextByThread } : {}),
+        ...(cardMatch && state.floatingAgentCard
+          ? { floatingAgentCard: { ...state.floatingAgentCard, canRevert: true } }
+          : {}),
+      };
+    }),
+
+  bumpLibraryRefresh: (kind) =>
+    set((state) => ({
+      libraryRefreshTicks: {
+        assets:
+          kind === 'assets' || kind === 'all'
+            ? state.libraryRefreshTicks.assets + 1
+            : state.libraryRefreshTicks.assets,
+        templates:
+          kind === 'templates' || kind === 'all'
+            ? state.libraryRefreshTicks.templates + 1
+            : state.libraryRefreshTicks.templates,
+      },
+    })),
+
   upsertPendingConfirmation: (item) =>
     set((state) => {
       const idx = state.pendingConfirmations.findIndex((c) => c.requestId === item.requestId);
@@ -1846,11 +2171,14 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       return { pendingConfirmations: [...state.pendingConfirmations, item] };
     }),
 
-  resolvePendingConfirmation: (requestId, approved) =>
+  resolvePendingConfirmation: (requestId, approved, opts) =>
     set((state) => ({
       pendingConfirmations: state.pendingConfirmations.map((c) =>
         c.requestId === requestId
-          ? { ...c, status: approved ? 'approved' : 'rejected' }
+          ? {
+              ...c,
+              status: opts?.cancelled ? 'cancelled' : approved ? 'approved' : 'rejected',
+            }
           : c,
       ),
     })),
@@ -2426,8 +2754,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   triggerAddMenu: () => set((s) => ({ addMenuTick: s.addMenuTick + 1 })),
   triggerCanvasUpload: () => set((s) => ({ uploadTriggerTick: s.uploadTriggerTick + 1 })),
 
-  hydrateFromSnapshot: (snapshot, initialNodeStatuses) => {
-    set(() => {
+  hydrateFromSnapshot: (snapshot, initialNodeStatuses, opts) => {
+    const preserveTransientUi = Boolean(opts?.preserveTransientUi);
+    if (!preserveTransientUi) {
+      terminatedRunIds.clear();
+      pendingLaunchCancellations.clear();
+    }
+    set((prevState) => {
       const revertedRunIds = new Set<string>();
       if (snapshot.latest_run?.reverted && snapshot.latest_run.id) {
         revertedRunIds.add(snapshot.latest_run.id);
@@ -2559,7 +2892,12 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         }
 
         if (isLiveRunStatus(ar.status) && targetTid) {
-          unmarkRunTerminated(ar.id);
+          if (preserveTransientUi && isRunTerminated(ar.id)) {
+            continue;
+          }
+          if (!preserveTransientUi) {
+            unmarkRunTerminated(ar.id);
+          }
           nextActiveRuns[targetTid] = { runId: ar.id, status: ar.status };
           const steps = Array.isArray(ar.steps)
             ? ar.steps
@@ -2802,18 +3140,23 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         }
       }
 
+      const liveActiveRunsList = preserveTransientUi
+        ? activeRunsList.filter((r) => !isRunTerminated(r.id))
+        : activeRunsList;
       const primaryActiveRun =
-        (snapshot.active_run && isLiveRunStatus(snapshot.active_run.status)
+        (snapshot.active_run &&
+        isLiveRunStatus(snapshot.active_run.status) &&
+        !(preserveTransientUi && isRunTerminated(snapshot.active_run.id))
           ? snapshot.active_run
           : null) ??
-        activeRunsList.find((r) => isLiveRunStatus(r.status)) ??
+        liveActiveRunsList.find((r) => isLiveRunStatus(r.status)) ??
         null;
       const effectiveRunId = primaryActiveRun?.id ?? null;
       const effectiveRunStatus = primaryActiveRun?.status ?? snapshot.latest_run?.status ?? null;
 
       let composerBanner: ComposerBanner | null = null;
-      const approvalRun = activeRunsList.find((r) => r.status === 'waiting_approval');
-      const waitGenRun = activeRunsList.find((r) => r.status === 'waiting_generation');
+      const approvalRun = liveActiveRunsList.find((r) => r.status === 'waiting_approval');
+      const waitGenRun = liveActiveRunsList.find((r) => r.status === 'waiting_generation');
       if (approvalRun) {
         const waitingTasks = taskBoard.filter(
           (t) =>
@@ -2890,13 +3233,15 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         }
       }
 
-      if (memoryBannerTimer !== null && typeof window !== 'undefined') {
-        window.clearTimeout(memoryBannerTimer);
-        memoryBannerTimer = null;
+      if (!preserveTransientUi) {
+        if (memoryBannerTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(memoryBannerTimer);
+          memoryBannerTimer = null;
+        }
+        clearCursorFadeTimer();
       }
-      clearCursorFadeTimer();
 
-      if (effectiveRunId) {
+      if (effectiveRunId && !preserveTransientUi) {
         unmarkRunTerminated(effectiveRunId);
       }
 
@@ -2962,6 +3307,15 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         }
       }
 
+      const resolvedFloatingCard =
+        restoredFloatingCard ??
+        (preserveTransientUi &&
+        prevState.floatingAgentCard &&
+        prevState.floatingAgentCard.threadId in messagesByThread &&
+        !hasPendingInteractiveAction(prevState.floatingAgentCard.clientActions)
+          ? prevState.floatingAgentCard
+          : null);
+
       return {
         messagesByThread,
         taskBoard,
@@ -2970,9 +3324,9 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         activeRunStatus: effectiveRunStatus,
         activeRunsByThread,
         composerBanner,
-        memorySavedBanner: null,
-        floatingAgentCard: restoredFloatingCard,
-        waitingApprovalMinimized: false,
+        memorySavedBanner: preserveTransientUi ? prevState.memorySavedBanner : null,
+        floatingAgentCard: resolvedFloatingCard,
+        waitingApprovalMinimized: preserveTransientUi ? prevState.waitingApprovalMinimized : false,
         latestStreamId:
           typeof snapshot.latest_stream_id === 'string' && snapshot.latest_stream_id
             ? snapshot.latest_stream_id
@@ -2982,13 +3336,53 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         runCostByRunId,
         queuedSteers,
         threadContextUsage,
-        flashingNodeIds: {},
-        agentCursor: null,
-        activeRunAnnotations: null,
-        hoveredAnnotations: null,
-        excludedSelectedIds: [],
-        viewportSuggestion: null,
-        viewportFocusRequest: null,
+        flashingNodeIds: preserveTransientUi ? prevState.flashingNodeIds : {},
+        agentCursor: preserveTransientUi ? prevState.agentCursor : null,
+        activeRunAnnotations: preserveTransientUi ? prevState.activeRunAnnotations : null,
+        hoveredAnnotations: preserveTransientUi ? prevState.hoveredAnnotations : null,
+        viewportSuggestion: preserveTransientUi ? prevState.viewportSuggestion : null,
+        viewportFocusRequest: preserveTransientUi ? prevState.viewportFocusRequest : null,
+        ...(!preserveTransientUi
+          ? {
+              lastSubmittedPrompt: null,
+              pendingByokAction: null,
+              spacePanning: false,
+              canvasInteractiveLocked: false,
+              pointAnchor: null,
+              canvasToolMode: 'select' as const,
+              fullscreenNodeId: null,
+              fullscreenStartEdit: false,
+              assetDrawerOpen: false,
+              settingsModalOpen: false,
+              settingsMemoryScope: null,
+              shareModalOpen: false,
+              shortcutsModalOpen: false,
+              searchModalOpen: false,
+              imageStudioNodeId: null,
+              videoStudioNodeId: null,
+              audioStudioNodeId: null,
+              commentsModalOpen: false,
+              commentsTargetNodeId: null,
+              storyboardOpen: false,
+              storyboardInitialNodeIds: [],
+              characterModalOpen: false,
+              characterModalDraftFromNodeId: null,
+              saveTemplateModalNodeIds: null,
+              saveTemplateDefaultName: '',
+              localEditingNodeId: null,
+              pendingComposerInsertText: null,
+              highlightedNodeId: null,
+              collaborators: [],
+              followingUserId: null,
+              spotlightInvite: null,
+              composerDraft: '',
+              composerRefNodeIds: [],
+              composerMentionLinkedNodeIds: [],
+              excludedSelectedIds: [],
+              refPickSession: null,
+              wireDragSession: null,
+            }
+          : {}),
       };
     });
     if (snapshot.production_bible !== undefined) {
@@ -3000,10 +3394,15 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   resetRuntime: () => {
     terminatedRunIds.clear();
+    pendingLaunchCancellations.clear();
     clearCursorFadeTimer();
     if (memoryBannerTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(memoryBannerTimer);
       memoryBannerTimer = null;
+    }
+    if (toastClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(toastClearTimer);
+      toastClearTimer = null;
     }
     set({
       nodeRuntime: {},
@@ -3017,6 +3416,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       floatingAgentCard: null,
       waitingApprovalMinimized: false,
       lastSubmittedPrompt: null,
+      pendingByokAction: null,
       latestStreamId: null,
       streamingByThread: {},
       pendingConfirmations: [],
@@ -3033,6 +3433,18 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       pointAnchor: null,
       spacePanning: false,
       canvasInteractiveLocked: false,
+      canvasToolMode: 'select',
+      fullscreenNodeId: null,
+      fullscreenStartEdit: false,
+      assetDrawerOpen: false,
+      settingsModalOpen: false,
+      settingsMemoryScope: null,
+      shareModalOpen: false,
+      shortcutsModalOpen: false,
+      searchModalOpen: false,
+      imageStudioNodeId: null,
+      videoStudioNodeId: null,
+      audioStudioNodeId: null,
       collaborators: [],
       followingUserId: null,
       spotlightInvite: null,
@@ -3046,18 +3458,19 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       storyboardInitialNodeIds: [],
       commentsModalOpen: false,
       commentsTargetNodeId: null,
-      audioStudioNodeId: null,
       characterModalOpen: false,
       characterModalDraftFromNodeId: null,
       saveTemplateModalNodeIds: null,
       saveTemplateDefaultName: '',
       localEditingNodeId: null,
       pendingComposerInsertText: null,
+      highlightedNodeId: null,
     });
   },
 
   resetRuntimeSession: () => {
     terminatedRunIds.clear();
+    pendingLaunchCancellations.clear();
     get().resetRuntime();
     set({
       providerStatus: {

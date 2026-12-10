@@ -532,7 +532,8 @@ async def test_character_cards_crud_rbac_inpaint_direct_runner_and_blackboard(
                     character_cards=merged,
                 )
                 assert "【项目/画布角色资产卡" in bb_str
-                assert "@LinWan（定位:女主·夜行装 · 参考图:1张 · 音色:zh_female_warm）" in bb_str
+                assert "@LinWan（" in bb_str
+                assert "定位:女主·夜行装 · 参考图:1张 · 音色:zh_female_warm）" in bb_str
                 assert "夜行披风配银色暗纹护腕" in bb_str
                 assert "@沈墨" in bb_str
 

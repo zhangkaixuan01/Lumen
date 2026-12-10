@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+import asyncio
+import inspect
+import logging
+from collections import OrderedDict, deque
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 from app.core.config import Settings, get_settings
 from app.providers.base import (
@@ -33,6 +36,30 @@ ALLOWED_AGENT_SPECS: set[str] = {
     "deepseek:deepseek-v4-pro",
     "deepseek:deepseek-flash",
 }
+
+logger = logging.getLogger(__name__)
+
+
+def _current_loop_id() -> int | None:
+    try:
+        return id(asyncio.get_running_loop())
+    except RuntimeError:
+        return None
+
+
+async def _close_client_safely(obj: Any) -> None:
+    if obj is None:
+        return
+    for method_name in ("aclose", "close"):
+        fn = getattr(obj, method_name, None)
+        if callable(fn):
+            try:
+                res = fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.debug("Ignored error closing evicted provider client %r: %s", obj, exc)
+            return
 
 
 def parse_model_spec(spec: str) -> tuple[str, str]:
@@ -218,6 +245,28 @@ class ModelRegistry:
             )
         return provider, model_id
 
+    async def aclose(self) -> None:
+        """Close underlying async HTTP/SDK clients held by registered providers."""
+        seen_ids: set[int] = set()
+        clients_to_close: list[Any] = []
+        for bucket in (self._llm, self._image, self._video, self._audio):
+            for prov in bucket.values():
+                if prov is None:
+                    continue
+                for attr in ("_client", "_openai", "_ark", "_http_client"):
+                    cli = getattr(prov, attr, None)
+                    if cli is not None and id(cli) not in seen_ids:
+                        seen_ids.add(id(cli))
+                        clients_to_close.append(cli)
+                if (
+                    id(prov) not in seen_ids
+                    and (callable(getattr(prov, "aclose", None)) or callable(getattr(prov, "close", None)))
+                ):
+                    seen_ids.add(id(prov))
+                    clients_to_close.append(prov)
+        for cli in clients_to_close:
+            await _close_client_safely(cli)
+
 
 @lru_cache(maxsize=1)
 def get_model_registry() -> ModelRegistry:
@@ -225,8 +274,42 @@ def get_model_registry() -> ModelRegistry:
     return ModelRegistry(get_settings())
 
 
-_CREDENTIAL_REGISTRY_CACHE: OrderedDict[tuple[str, str, str, str, str], ModelRegistry] = OrderedDict()
+_CREDENTIAL_REGISTRY_CACHE: OrderedDict[
+    tuple[int | None, str, str, str, str, str], ModelRegistry
+] = OrderedDict()
 _CREDENTIAL_REGISTRY_MAX = 64
+_RETIRED_REGISTRY_MAX = 256
+_RETIRED_REGISTRIES: deque[tuple[int | None, ModelRegistry]] = deque(
+    maxlen=_RETIRED_REGISTRY_MAX
+)
+
+
+async def close_cached_registries() -> None:
+    """Drain & close cached and retired per-credential registries bound to the current event loop."""
+    cur_loop_id = _current_loop_id()
+    to_close: list[ModelRegistry] = []
+    seen_ids: set[int] = set()
+
+    for key in list(_CREDENTIAL_REGISTRY_CACHE.keys()):
+        if key[0] == cur_loop_id:
+            reg = _CREDENTIAL_REGISTRY_CACHE.pop(key, None)
+            if reg is not None and id(reg) not in seen_ids:
+                seen_ids.add(id(reg))
+                to_close.append(reg)
+
+    remaining_retired: list[tuple[int | None, ModelRegistry]] = []
+    while _RETIRED_REGISTRIES:
+        ret_loop_id, ret_reg = _RETIRED_REGISTRIES.popleft()
+        if ret_loop_id == cur_loop_id:
+            if id(ret_reg) not in seen_ids:
+                seen_ids.add(id(ret_reg))
+                to_close.append(ret_reg)
+        else:
+            remaining_retired.append((ret_loop_id, ret_reg))
+    _RETIRED_REGISTRIES.extend(remaining_retired)
+
+    for reg in to_close:
+        await reg.aclose()
 
 
 def get_registry_for_credentials(
@@ -241,8 +324,14 @@ def get_registry_for_credentials(
 
     Personal keys are never mixed with the server `.env` keys: an unconfigured user
     runs in local sandbox mode only in tests when `allow_sandbox=True`.
+    Cached per running event loop ID so async clients are never reused across loops.
+    Evicted entries are retired without eagerly closing clients mid-request (protecting
+    in-flight streams and long video polling tasks) and closed on shutdown via
+    `close_cached_registries()`.
     """
+    loop_id = _current_loop_id()
     cache_key = (
+        loop_id,
         deepseek_api_key or "",
         ark_api_key or "",
         speech_api_key or "",
@@ -255,18 +344,19 @@ def get_registry_for_credentials(
         return cached
     scoped = get_settings().model_copy(
         update={
-            "deepseek_api_key": cache_key[0],
-            "volcengine_ark_api_key": cache_key[1],
-            "volcengine_speech_api_key": cache_key[2],
+            "deepseek_api_key": cache_key[1],
+            "volcengine_ark_api_key": cache_key[2],
+            "volcengine_speech_api_key": cache_key[3],
             "volcengine_speech_app_id": "",
             "volcengine_speech_access_token": "",
-            "dashscope_api_key": cache_key[3],
-            "dashscope_base_url": cache_key[4],
+            "dashscope_api_key": cache_key[4],
+            "dashscope_base_url": cache_key[5],
             "openai_api_key": "",
         }
     )
     registry = ModelRegistry(scoped)
     _CREDENTIAL_REGISTRY_CACHE[cache_key] = registry
     while len(_CREDENTIAL_REGISTRY_CACHE) > _CREDENTIAL_REGISTRY_MAX:
-        _CREDENTIAL_REGISTRY_CACHE.popitem(last=False)
+        evicted_key, evicted_registry = _CREDENTIAL_REGISTRY_CACHE.popitem(last=False)
+        _RETIRED_REGISTRIES.append((evicted_key[0], evicted_registry))
     return registry

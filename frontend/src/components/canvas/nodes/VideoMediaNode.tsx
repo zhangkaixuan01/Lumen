@@ -811,6 +811,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   // Auto-sync connected upstream image/slotted-video nodes into 首帧 / 尾帧, honoring edge.data?.slot first
   useEffect(() => {
     if (
+      data.locked ||
       videoMode !== 'first_last' ||
       resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe) !== 'first_last'
     ) {
@@ -1025,7 +1026,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ? curLastUrl
         : rawNextLastUrl;
 
-    if (canEditActiveCanvas && (nextFirstUrl !== curFirstUrl || nextLastUrl !== curLastUrl)) {
+    if (canMutateNode && (nextFirstUrl !== curFirstUrl || nextLastUrl !== curLastUrl)) {
       prevParamsFirstUrlRef.current = nextFirstUrl;
       prevParamsLastUrlRef.current = nextLastUrl;
       runWithoutTemporalHistory(() => {
@@ -1039,12 +1040,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
     }
   }, [
+    data.locked,
     videoMode,
     upstreamRefs,
     upstreamVideoFrameSig,
     firstFrame,
     lastFrame,
-    canEditActiveCanvas,
+    canMutateNode,
     data.params,
     id,
     updateNodeData,

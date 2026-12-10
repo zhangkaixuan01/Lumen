@@ -19,6 +19,7 @@ from app.core.redis import (
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
+from app.orchestration.approvals import _refresh_changeset_node_timestamps
 from app.orchestration.lease import (
     _recompute_task_costs_ssot,
     _safe_publish,
@@ -401,6 +402,41 @@ async def recover_orphaned_work() -> dict[str, int]:
 
             if await _try_wake_run_if_ready(wr.id):
                 resumed_runs += 1
+            elif (wr.state or {}).get("queued_steers") and not await _check_run_lease_fail_closed(
+                wr.id
+            ):
+                # Recover queued steers left behind on a `waiting_generation` Run (e.g., after a Redis blip)
+                is_pg_wr = (
+                    db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+                )
+                wr_stmt = (
+                    select(AgentRun)
+                    .where(AgentRun.id == wr.id)
+                    .execution_options(populate_existing=True)
+                )
+                if is_pg_wr:
+                    wr_stmt = wr_stmt.with_for_update()
+                wr_locked = await db.scalar(wr_stmt)
+                if (
+                    wr_locked is not None
+                    and wr_locked.status == "waiting_generation"
+                    and (wr_locked.state or {}).get("queued_steers")
+                    and not await _ar.is_run_cancelled(wr_locked.id)
+                    and not await _check_run_lease_fail_closed(wr_locked.id)
+                ):
+                    wr_st = dict(wr_locked.state or {})
+                    wr_st["pending_wake_reason"] = "user_steer"
+                    wr_locked.status = "running"
+                    wr_locked.state = wr_st
+                    flag_modified(wr_locked, "state")
+                    await db.commit()
+                    wr_uid = (wr_st.get("run_config") or {}).get("requester_user_id")
+                    try:
+                        pool = await get_arq_pool()
+                        await pool.enqueue_job("job_run_reception", wr_locked.id, wr_uid, "user_steer")
+                        resumed_runs += 1
+                    except Exception:
+                        pass
 
         # Heal orphan `CanvasNode.status == "generating"` (>10 min old, no active TaskItem, no Redis lock)
         orphan_node_cutoff = now - timedelta(minutes=10)
@@ -466,6 +502,17 @@ async def recover_orphaned_work() -> dict[str, int]:
             ).all()
         )
         for ar in stale_approval_runs:
+            is_pg_ar = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+            ar_stmt = (
+                select(AgentRun)
+                .where(AgentRun.id == ar.id)
+                .execution_options(populate_existing=True)
+            )
+            if is_pg_ar:
+                ar_stmt = ar_stmt.with_for_update()
+            ar = await db.scalar(ar_stmt)
+            if ar is None or ar.status != "waiting_approval":
+                continue
             ar_st = dict(ar.state or {})
             ar_ts_candidates: list[datetime] = []
             ar_hb_raw = str(ar_st.get("heartbeat_at") or "").strip()
@@ -502,6 +549,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                         end.status = _reset_cancelled_node_status(end)
                         exp_reset_nodes.append(end)
             await db.flush()
+            _refresh_changeset_node_timestamps(ar_st, exp_reset_nodes)
             ar_st["waiting_approval_task_ids"] = []
             ar_st["queued_steers"] = []
             ar_st["lease_epoch"] = int(ar_st.get("lease_epoch") or 0) + 1
@@ -567,35 +615,46 @@ async def recover_orphaned_work() -> dict[str, int]:
                 ),
             )
 
-        # Resume stale `running` or `planning` AgentRuns without an active Redis lease (capped at <= 3 retries)
-        active_runs = list(
+        # Resume stale `running`/`planning`/`queued` AgentRuns without an active Redis lease (<= 3 retries)
+        is_pg_rec = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+        active_run_ids = list(
             (
                 await db.scalars(
-                    select(AgentRun)
-                    .where(AgentRun.status.in_(("running", "planning")))
-                    .execution_options(populate_existing=True)
+                    select(AgentRun.id).where(AgentRun.status.in_(("running", "planning", "queued")))
                 )
             ).all()
         )
-        for r in active_runs:
-            if await _ar.is_run_cancelled(r.id) or await _check_run_lease_fail_closed(r.id):
+        for cand_rid in active_run_ids:
+            if await _ar.is_run_cancelled(cand_rid) or await _check_run_lease_fail_closed(cand_rid):
+                continue
+            r_stmt = (
+                select(AgentRun)
+                .where(AgentRun.id == cand_rid)
+                .execution_options(populate_existing=True)
+            )
+            if is_pg_rec:
+                r_stmt = r_stmt.with_for_update()
+            r = await db.scalar(r_stmt)
+            if (
+                r is None
+                or r.status not in ("running", "planning", "queued")
+                or await _ar.is_run_cancelled(r.id)
+                or await _check_run_lease_fail_closed(r.id)
+            ):
                 continue
             st = dict(r.state or {})
-            hb_raw = str(st.get("heartbeat_at") or "")
+            hb_raw = str(st.get("heartbeat_at") or "").strip()
             is_stale = False
             if hb_raw:
                 try:
                     hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
-                    if hb_dt.tzinfo is None:
-                        hb_dt = hb_dt.replace(tzinfo=UTC)
-                    is_stale = hb_dt < stale_cutoff
+                    is_stale = _as_utc(hb_dt) < stale_cutoff
                 except ValueError:
                     is_stale = True
             else:
-                ts = r.updated_at or r.created_at
-                if ts is not None:
-                    ts_utc = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
-                    is_stale = ts_utc < stale_cutoff
+                row_ts = r.updated_at or r.created_at
+                if row_ts is not None:
+                    is_stale = _as_utc(row_ts) < stale_cutoff
             if not is_stale:
                 continue
 
@@ -626,6 +685,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                             snd.status = _reset_cancelled_node_status(snd)
                             cap_reset_nodes.append(snd)
                 await db.flush()
+                _refresh_changeset_node_timestamps(st, cap_reset_nodes)
                 cost_obj = RunCostTracker.from_dict(st.get("cost"))
                 gen_cny, res_cny = await _recompute_task_costs_ssot(db, r.id)
                 cost_obj.generation_cny = gen_cny
@@ -637,12 +697,13 @@ async def recover_orphaned_work() -> dict[str, int]:
                 r.summary = cap_err
                 flag_modified(r, "state")
 
-                is_pg_db = (
-                    db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-                )
                 can_insert_msg = bool(r.thread_id) and (
-                    not is_pg_db or (await db.get(Thread, r.thread_id)) is not None
-                )
+                    await db.scalar(
+                        select(Thread.id)
+                        .where(Thread.id == r.thread_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ) is not None
                 cap_msg_id: str | None = None
                 if can_insert_msg and r.thread_id:
                     err_msg_row = Message(

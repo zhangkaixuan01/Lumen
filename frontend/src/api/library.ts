@@ -178,7 +178,10 @@ export async function downloadBatchZipApi(payload: {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(objUrl);
+  // Defer revoking object URL so Safari/Firefox can finish initiating the ZIP download
+  window.setTimeout(() => {
+    URL.revokeObjectURL(objUrl);
+  }, 60_000);
 }
 
 export async function fetchTemplatesApi(
@@ -210,6 +213,19 @@ export async function createTemplateApi(payload: {
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '保存模板失败'));
+  return res.json();
+}
+
+export async function updateTemplateApi(
+  templateId: string,
+  payload: { name?: string; description?: string },
+): Promise<WorkflowTemplateItem> {
+  const res = await fetch(`${API_BASE}/library/templates/${encodeURIComponent(templateId)}`, {
+    method: 'PATCH',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '更新模板失败'));
   return res.json();
 }
 

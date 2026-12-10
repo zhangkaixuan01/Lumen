@@ -15,9 +15,7 @@ from collections import defaultdict, deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal
-from urllib.parse import unquote
 
 import imageio_ffmpeg
 from PIL import Image
@@ -28,6 +26,17 @@ from app.agents.aliases import AliasRegistry, is_group_node
 from app.agents.deps import AgentDeps
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.connection_validator import validate_agent_connection
+from app.agents.ops.library_handlers import (
+    dedupe_deferred_sse_events,
+    handle_delete_assets,
+    handle_delete_character_card,
+    handle_delete_templates,
+    handle_manage_asset_folder,
+    handle_save_to_assets,
+    handle_update_asset,
+    handle_update_template,
+    handle_upsert_character_card,
+)
 from app.agents.ops.serializers import (
     MODALITY_BADGES,
     VALID_GROUP_COLORS,
@@ -79,6 +88,12 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.library import WorkflowTemplate
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
+from app.storage.auth import (
+    extract_storage_object_key,
+    is_internal_storage_url,
+    is_storage_object_key_authorized,
+    normalize_storage_object_key,
+)
 
 MAX_CANVAS_OPS_PER_BATCH = 100
 STAGE_B_OP_TIMEOUT_SEC = 90.0
@@ -103,8 +118,17 @@ CANVAS_SETTINGS_OPS = frozenset(
         "reopen_comment",
         "reply_comment",
         "upsert_character_card",
+        "delete_character_card",
         "upsert_production_bible",
         "apply_template",
+    }
+)
+FOLDER_SETTINGS_OPS = frozenset(
+    {
+        "upsert_character_card",
+        "delete_character_card",
+        "upsert_production_bible",
+        "save_template",
     }
 )
 EPHEMERAL_TEMPLATE_PARAM_KEYS = (
@@ -398,19 +422,48 @@ def _sanitize_production_bible_merge(
     prev_bible: dict[str, Any] | None,
     raw_op: dict[str, Any],
 ) -> dict[str, Any]:
-    """Merge & sanitize canvas/project `ProductionBible` via `sanitize_production_bible` (preserving expanded director fields)."""
+    """Merge & sanitize canvas/project `ProductionBible` via `sanitize_production_bible` (normalizing synonyms before merge)."""
     from app.agents.character_cards import sanitize_production_bible
 
-    candidate: dict[str, Any] = copy.deepcopy(prev_bible) if isinstance(prev_bible, dict) else {}
+    prev_sanitized = sanitize_production_bible(prev_bible) if isinstance(prev_bible, dict) else None
+    candidate: dict[str, Any] = copy.deepcopy(prev_sanitized) if isinstance(prev_sanitized, dict) else {}
+
+    # Normalize ALL synonym keys in `raw_op` to canonical keys BEFORE merging so updates via
+    # synonym keys (`style`, `art_style`, `negative_prompt`, `forbidden`, `taboos`, `sound`,
+    # `music_style`, `ratio`, `aspect_ratio`) cleanly override stale canonical values!
+    _SYNONYM_TO_CANONICAL: dict[str, str] = {
+        "ratio": "default_ratio",
+        "aspect_ratio": "default_ratio",
+        "art_style": "visual_style",
+        "style": "visual_style",
+        "negative_prompt": "negative_constraints",
+        "forbidden": "negative_constraints",
+        "taboos": "negative_constraints",
+        "sound": "audio_pacing",
+        "music_style": "audio_pacing",
+    }
+    normalized_updates: dict[str, Any] = {}
     for k, v in raw_op.items():
         if k in ("op", "type", "scope") or v is None:
             continue
-        if k == "negative_constraints" and isinstance(v, (list, tuple)):
-            candidate[k] = "；".join(str(x).strip() for x in v if str(x or "").strip())
-        elif k in ("ratio", "aspect_ratio") and "default_ratio" not in raw_op:
-            candidate["default_ratio"] = v
+        k_low = str(k).strip().lower()
+        canonical_k = _SYNONYM_TO_CANONICAL.get(k_low)
+        if canonical_k is not None:
+            # Explicit canonical key in `raw_op` wins over a synonym in the same op
+            if raw_op.get(canonical_k) is not None:
+                continue
+            target_k = canonical_k
         else:
-            candidate[k] = v
+            target_k = k
+        if target_k == "negative_constraints" and isinstance(v, (list, tuple)):
+            normalized_updates[target_k] = "；".join(
+                str(x).strip() for x in v if str(x or "").strip()
+            )
+        else:
+            normalized_updates[target_k] = v
+
+    for k, v in normalized_updates.items():
+        candidate[k] = v
 
     now_iso = datetime.now(UTC).isoformat()
     candidate["updated_at"] = now_iso
@@ -590,7 +643,6 @@ async def _stage_a_and_b_prepare_media(
     from app.agents.perception import (
         MAX_MEDIA_INLINE_BYTES,
         LoadedMedia,
-        _is_local_object_key_authorized,
         _is_local_storage_backed,
         _is_public_http_url,
     )
@@ -696,6 +748,7 @@ async def _stage_a_and_b_prepare_media(
         }
         for e in stage_a_edges
     ]
+    sim_removed_ids: set[str] = set()
     stage_a_jobs: dict[int, dict[str, Any]] = {}
 
     stage_a_accessible_tids: set[str] | None = None
@@ -739,64 +792,103 @@ async def _stage_a_and_b_prepare_media(
             return None
         tok = str(token).strip()
         if tok in virtual_nodes:
-            return virtual_nodes[tok]
+            sp = virtual_nodes[tok]
+            return None if str(sp.get("id") or "") in sim_removed_ids else sp
         nid = sim_aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None)
-        if nid and nid in virtual_nodes:
+        if nid and nid not in sim_removed_ids and nid in virtual_nodes:
             return virtual_nodes[nid]
         return None
 
-    def _extract_local_candidate_keys(url: str, object_key: str | None) -> list[str]:
-        local_root: Path | None = getattr(deps.storage, "root", None)
-        cands: list[str] = []
-        if local_root is not None and object_key and str(object_key).strip():
-            cands.append(str(object_key).strip().lstrip("/"))
-        clean_url = str(url or "").strip()
-        if clean_url:
-            url_no_q = clean_url.split("?", 1)[0].split("#", 1)[0]
-            if local_root is not None:
-                pub_base = str(getattr(deps.storage, "public_base_url", "") or "").rstrip("/")
-                if pub_base and url_no_q.startswith(f"{pub_base}/"):
-                    cands.append(unquote(url_no_q[len(pub_base) + 1 :]).lstrip("/"))
-            marker = "/static/storage/"
-            if marker in url_no_q:
-                m_idx = url_no_q.find(marker)
-                cands.append(unquote(url_no_q[m_idx + len(marker) :]).lstrip("/"))
-            elif url_no_q.startswith("static/storage/"):
-                cands.append(unquote(url_no_q[len("static/storage/") :]).lstrip("/"))
-        return [c for c in dict.fromkeys(cands) if c]
+    def _sim_spec_has_content(sp: dict[str, Any]) -> bool:
+        if sp.get("is_group"):
+            return False
+        if sp.get("url") or sp.get("text") or sp.get("from_stage_b_ref"):
+            return True
+        if list((sp.get("output") or {}).get("versions") or []):
+            return True
+        return False
+
+    def _sim_remove_node_id(rid: str) -> None:
+        nonlocal sim_edges
+        sim_removed_ids.add(rid)
+        removed_sp = virtual_nodes.pop(rid, None)
+        if removed_sp is not None and removed_sp.get("ref"):
+            ref_k = str(removed_sp["ref"])
+            if virtual_nodes.get(ref_k) is removed_sp:
+                virtual_nodes.pop(ref_k, None)
+        if hasattr(sim_aliases, "unregister_node"):
+            sim_aliases.unregister_node(rid)
+        for gk, gv in list(virtual_nodes.items()):
+            if gv.get("is_group") and gk == str(gv.get("id") or ""):
+                mids_g = [str(m) for m in list((gv.get("config") or {}).get("member_node_ids") or [])]
+                if rid in mids_g:
+                    upd_gv = _clone_vspec(gv)
+                    upd_gv["config"]["member_node_ids"] = [m for m in mids_g if m != rid]
+                    virtual_nodes[gk] = upd_gv
+                    if upd_gv.get("ref"):
+                        virtual_nodes[str(upd_gv["ref"])] = upd_gv
+        sim_edges = [
+            e
+            for e in sim_edges
+            if e["source_node_id"] != rid and e["target_node_id"] != rid
+        ]
 
     async def _verify_stage_a_url_or_key_authorized(
         url: str,
         object_key: str | None,
         auth_node: Any,
     ) -> str | None:
-        cands = _extract_local_candidate_keys(url, object_key)
-        if not cands:
+        _ = auth_node
+        clean_u = str(url or "").strip()
+        raw_ok = str(object_key or "").strip() if object_key is not None else ""
+        is_int_u = bool(clean_u and is_internal_storage_url(clean_u, storage=deps.storage))
+        if not raw_ok and not is_int_u:
             return None
+
+        cands: list[str] = []
+        if raw_ok:
+            norm_ok = extract_storage_object_key(object_key=raw_ok, storage=deps.storage)
+            if norm_ok is None:
+                return "拒绝越界或非法存储路径访问"
+            cands.append(norm_ok)
+        if is_int_u:
+            norm_u = extract_storage_object_key(clean_u, storage=deps.storage)
+            if norm_u is None:
+                return "拒绝越界或非法内部存储链接"
+            cands.append(norm_u)
+
         local_root: Path | None = getattr(deps.storage, "root", None)
         root_resolved = local_root.resolve() if local_root is not None else None
-        node_ref = auth_node if auth_node is not None else SimpleNamespace(canvas_id=deps.canvas_id)
-        for cand_key in cands:
+        is_unowned_canvas = bool(not canvas.user_id and not canvas.team_id)
+        allow_anon_same = bool(deps.requester_user_id is None or is_unowned_canvas)
+        for cand_key in dict.fromkeys(cands):
+            if normalize_storage_object_key(cand_key) is None:
+                return "拒绝越界存储路径访问"
             if root_resolved is not None:
-                try:
-                    (root_resolved / cand_key).resolve().relative_to(root_resolved)
-                except ValueError:
-                    return "拒绝越界存储路径访问"
-            norm_ck = cand_key.replace("\\", "/").lstrip("/")
+                if hasattr(deps.storage, "_resolve_safe_path"):
+                    try:
+                        deps.storage._resolve_safe_path(cand_key)  # type: ignore[attr-defined]
+                    except ValueError:
+                        return "拒绝越界存储路径访问"
+                else:
+                    try:
+                        (root_resolved / cand_key).resolve().relative_to(root_resolved)
+                    except ValueError:
+                        return "拒绝越界存储路径访问"
             eff_req_uid = (
                 None
                 if (
-                    norm_ck.startswith(f"canvas/{deps.canvas_id}/")
-                    and not canvas.user_id
-                    and not canvas.team_id
+                    cand_key.lower().startswith(f"canvas/{deps.canvas_id.lower()}/")
+                    and is_unowned_canvas
                 )
                 else deps.requester_user_id
             )
-            allowed = await _is_local_object_key_authorized(
+            allowed = await is_storage_object_key_authorized(
                 cand_key,
-                node=node_ref,  # type: ignore[arg-type]
                 db=db,
                 requester_user_id=eff_req_uid,
+                canvas_id=deps.canvas_id,
+                allow_unauthenticated_same_canvas=allow_anon_same,
             )
             if not allowed:
                 return "无权访问目标节点的本地媒体文件"
@@ -842,11 +934,16 @@ async def _stage_a_and_b_prepare_media(
             v_text = str(raw_op.get("text") or raw_op.get("content") or "").strip()
             att_idx = raw_op.get("attachment_index")
             if att_idx is not None:
+                if isinstance(att_idx, bool):
+                    continue
                 try:
-                    att = deps.attachments[int(att_idx)]
+                    att_idx_int = int(att_idx)
+                    if att_idx_int < 0 or att_idx_int >= len(deps.attachments):
+                        continue
+                    att = deps.attachments[att_idx_int]
                     v_url = str(att.get("url") or att.get("public_url") or "").strip()
                 except (ValueError, IndexError, TypeError):
-                    pass
+                    continue
             ast_id = str(raw_op.get("asset_id") or "").strip()
             if ast_id and not v_url:
                 ast = await db.get(Asset, ast_id)
@@ -872,6 +969,9 @@ async def _stage_a_and_b_prepare_media(
                     authorized_canvas_ids=authorized_cids,
                     accessible_team_ids=acc_tids,
                 ):
+                    continue
+                ast_mod_a = str(ast.media_type or "").strip().lower()
+                if ast_mod_a in VALID_MODALITIES and ast_mod_a != mod:
                     continue
                 if not str(ast.public_url or "").startswith("node://"):
                     v_url = str(ast.public_url or "").strip()
@@ -1135,9 +1235,67 @@ async def _stage_a_and_b_prepare_media(
         if op_name == "ungroup":
             gsp = _sim_resolve_spec(str(raw_op.get("target") or ""))
             if gsp is not None and gsp["is_group"]:
-                virtual_nodes.pop(str(gsp["id"]), None)
-                if gsp.get("ref"):
-                    virtual_nodes.pop(str(gsp["ref"]), None)
+                if gsp.get("orm_node") is not None and (
+                    await _check_node_writable(gsp["orm_node"], deps) is not None
+                ):
+                    continue
+                _sim_remove_node_id(str(gsp["id"]))
+            continue
+
+        if op_name == "delete_nodes":
+            raw_del_toks = _as_str_list(
+                raw_op.get("targets") if "targets" in raw_op else raw_op.get("target")
+            )
+            del_members_sim = bool(raw_op.get("delete_members", False))
+            resolved_del_specs: list[dict[str, Any]] = []
+            seen_del_res: set[str] = set()
+            for dtok in raw_del_toks:
+                dsp = _sim_resolve_spec(dtok)
+                if dsp is not None and str(dsp["id"]) not in seen_del_res:
+                    seen_del_res.add(str(dsp["id"]))
+                    resolved_del_specs.append(dsp)
+            resolved_del_specs.sort(key=lambda sp_item: 0 if sp_item.get("is_group") else 1)
+
+            seen_del_sim: set[str] = set()
+            imm_del_ids: list[str] = []
+            for dsp in resolved_del_specs:
+                did = str(dsp["id"])
+                if did in seen_del_sim or did in sim_removed_ids:
+                    continue
+                if dsp.get("orm_node") is not None and (
+                    await _check_node_writable(dsp["orm_node"], deps) is not None
+                ):
+                    continue
+                if dsp.get("is_group"):
+                    seen_del_sim.add(did)
+                    if del_members_sim:
+                        has_content_mem = False
+                        empty_mems: list[str] = []
+                        for mid in list((dsp.get("config") or {}).get("member_node_ids") or []):
+                            msp = _sim_resolve_spec(str(mid))
+                            if msp is None or str(msp["id"]) in seen_del_sim:
+                                continue
+                            if msp.get("orm_node") is not None and (
+                                await _check_node_writable(msp["orm_node"], deps) is not None
+                            ):
+                                continue
+                            seen_del_sim.add(str(msp["id"]))
+                            if _sim_spec_has_content(msp):
+                                has_content_mem = True
+                            else:
+                                empty_mems.append(str(msp["id"]))
+                        if not has_content_mem:
+                            imm_del_ids.append(did)
+                            imm_del_ids.extend(empty_mems)
+                    else:
+                        imm_del_ids.append(did)
+                else:
+                    seen_del_sim.add(did)
+                    if not _sim_spec_has_content(dsp):
+                        imm_del_ids.append(did)
+
+            for rid in imm_del_ids:
+                _sim_remove_node_id(rid)
             continue
 
         if op_name == "move_nodes":
@@ -1379,7 +1537,11 @@ async def _stage_a_and_b_prepare_media(
                     sim_aliases.bind_ref(ref_vc_a, str(upd_inp["id"]))
                     virtual_nodes[ref_vc_a] = upd_inp
             else:
-                for seg_i, r_tok in enumerate(([ref_vc_a] if ref_vc_a else []) + refs_vc_a):
+                seg_primary_refs: list[str | None] = (
+                    list(refs_vc_a) if refs_vc_a else ([ref_vc_a] if ref_vc_a else [])
+                )
+                seg0_vspec: dict[str, Any] | None = None
+                for seg_i, r_tok in enumerate(seg_primary_refs):
                     if r_tok:
                         v_seg = {
                             "id": f"virt_{idx}_{r_tok}",
@@ -1406,6 +1568,15 @@ async def _stage_a_and_b_prepare_media(
                             "auth_orm_node": None,
                         }
                         _register_virtual_spec(v_seg, ref=r_tok)
+                        if seg_i == 0:
+                            seg0_vspec = v_seg
+                if (
+                    ref_vc_a
+                    and seg0_vspec is not None
+                    and ref_vc_a != seg0_vspec.get("ref")
+                ):
+                    sim_aliases.bind_ref(ref_vc_a, str(seg0_vspec["id"]))
+                    virtual_nodes[ref_vc_a] = seg0_vspec
 
         elif op_name == "extract_video_frame":
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
@@ -2216,6 +2387,15 @@ async def _stage_a_and_b_prepare_media(
             return merged
         return spec
 
+    def _is_stage_b_internal_authorized(
+        src_url: str | None,
+        src_obj_key: str | None = None,
+    ) -> bool:
+        return bool(
+            is_internal_storage_url(str(src_url or ""), deps.storage)
+            or str(src_obj_key or "").strip()
+        )
+
     for idx in sorted(stage_a_jobs.keys()):
         job = stage_a_jobs[idx]
         op_type = job["op"]
@@ -2248,6 +2428,9 @@ async def _stage_a_and_b_prepare_media(
                                 default_ext=".mp4",
                                 storage=deps.storage,
                                 object_key=tspec.get("object_key"),
+                                authorized_internal=_is_stage_b_internal_authorized(
+                                    tspec["url"], tspec.get("object_key")
+                                ),
                             )
                             has_audio, total_dur = probe_video_stream_sync(ffmpeg_exe, src_path)
                             eff_total = total_dur if total_dur > 0 else 5.0
@@ -2391,6 +2574,9 @@ async def _stage_a_and_b_prepare_media(
                                     img_bytes, mime = load_studio_media_bytes_sync(
                                         fast_last_url,
                                         storage=deps.storage,
+                                        authorized_internal=_is_stage_b_internal_authorized(
+                                            fast_last_url
+                                        ),
                                     )
                                     Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
                                     with Image.open(io.BytesIO(img_bytes)) as im:
@@ -2406,6 +2592,9 @@ async def _stage_a_and_b_prepare_media(
                                 default_ext=".mp4",
                                 storage=deps.storage,
                                 object_key=tspec.get("object_key"),
+                                authorized_internal=_is_stage_b_internal_authorized(
+                                    tspec["url"], tspec.get("object_key")
+                                ),
                             )
                             png_bytes, w, h = extract_video_frame_sync(
                                 src_path,
@@ -2467,6 +2656,9 @@ async def _stage_a_and_b_prepare_media(
                                     default_ext=".wav",
                                     storage=deps.storage,
                                     object_key=tspec.get("object_key"),
+                                    authorized_internal=_is_stage_b_internal_authorized(
+                                        tspec["url"], tspec.get("object_key")
+                                    ),
                                 )
                                 dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
                                 eff_total = dur if dur > 0 else 10.0
@@ -2538,6 +2730,9 @@ async def _stage_a_and_b_prepare_media(
                                         default_ext=".wav",
                                         storage=deps.storage,
                                         object_key=tspec.get("object_key"),
+                                        authorized_internal=_is_stage_b_internal_authorized(
+                                            tspec["url"], tspec.get("object_key")
+                                        ),
                                     )
                                     dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
                                     eff_d = dur if dur > 0 else max(
@@ -2721,6 +2916,9 @@ async def _stage_a_and_b_prepare_media(
                                 tspec["url"],
                                 storage=deps.storage,
                                 object_key=tspec.get("object_key"),
+                                authorized_internal=_is_stage_b_internal_authorized(
+                                    tspec["url"], tspec.get("object_key")
+                                ),
                             )
                             return process_image_studio_sync(
                                 img_bytes,
@@ -2842,6 +3040,9 @@ async def _stage_a_and_b_prepare_media(
                                     default_ext=".mp4",
                                     storage=deps.storage,
                                     object_key=cs.get("object_key"),
+                                    authorized_internal=_is_stage_b_internal_authorized(
+                                        cs["url"], cs.get("object_key")
+                                    ),
                                 )
                                 c_paths.append(cp)
 
@@ -2855,6 +3056,9 @@ async def _stage_a_and_b_prepare_media(
                                         default_ext=".wav",
                                         storage=deps.storage,
                                         object_key=vs.get("object_key"),
+                                        authorized_internal=_is_stage_b_internal_authorized(
+                                            vs["url"], vs.get("object_key")
+                                        ),
                                     )
                                     vo_paths.append(vp)
                                 else:
@@ -2869,6 +3073,9 @@ async def _stage_a_and_b_prepare_media(
                                     default_ext=".wav",
                                     storage=deps.storage,
                                     object_key=hydrated_aud.get("object_key"),
+                                    authorized_internal=_is_stage_b_internal_authorized(
+                                        hydrated_aud["url"], hydrated_aud.get("object_key")
+                                    ),
                                 )
 
                             b_path: Path | None = None
@@ -2880,6 +3087,9 @@ async def _stage_a_and_b_prepare_media(
                                     default_ext=".mp3",
                                     storage=deps.storage,
                                     object_key=hydrated_bgm.get("object_key"),
+                                    authorized_internal=_is_stage_b_internal_authorized(
+                                        hydrated_bgm["url"], hydrated_bgm.get("object_key")
+                                    ),
                                 )
                             elif job["bgm_url"]:
                                 b_path = load_studio_media_to_path_sync(
@@ -2888,6 +3098,9 @@ async def _stage_a_and_b_prepare_media(
                                     filename_prefix="rc_bgm_url",
                                     default_ext=".mp3",
                                     storage=deps.storage,
+                                    authorized_internal=_is_stage_b_internal_authorized(
+                                        job["bgm_url"]
+                                    ),
                                 )
 
                             return render_rough_cut_media_sync(
@@ -2999,6 +3212,9 @@ async def _stage_a_and_b_prepare_media(
                                 default_ext=".mp4",
                                 storage=deps.storage,
                                 object_key=tspec_vb.get("object_key"),
+                                authorized_internal=_is_stage_b_internal_authorized(
+                                    tspec_vb["url"], tspec_vb.get("object_key")
+                                ),
                             )
                             vout_vb = dict(tspec_vb.get("output") or {})
                             fb_ratio_vb = str(
@@ -3094,6 +3310,20 @@ async def execute_canvas_ops_batch(
     }
     has_media_ops = bool(op_names_in_batch & MEDIA_STUDIO_OPS)
     has_settings_ops = bool(op_names_in_batch & CANVAS_SETTINGS_OPS)
+    has_folder_settings_ops = bool(op_names_in_batch & FOLDER_SETTINGS_OPS)
+    has_user_folder_ops = any(
+        isinstance(item, dict)
+        and (
+            str(item.get("op") or item.get("type") or "").strip().lower()
+            == "manage_asset_folder"
+            or (
+                str(item.get("op") or item.get("type") or "").strip().lower()
+                in ("save_to_assets", "update_asset")
+                and bool(str(item.get("folder") or "").strip())
+            )
+        )
+        for item in executable_ops
+    )
 
     staged_media: dict[int, dict[str, Any]] = {}
     stage_b_uploaded_keys: list[str] = []
@@ -3106,6 +3336,7 @@ async def execute_canvas_ops_batch(
         await _refresh_active_node_ids(deps)
 
     # ---------------- STAGE C: Fast Single Atomic Commit ----------------
+    # Enforce canonical PG lock order: Canvas -> CanvasFolder -> User -> Asset
     canvas_stmt = (
         select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
     )
@@ -3115,6 +3346,26 @@ async def execute_canvas_ops_batch(
     if canvas is None:
         await _cleanup_uploaded_keys(deps, stage_b_uploaded_keys)
         return {"ok": False, "error": "画布不存在"}
+
+    if is_pg:
+        if canvas.folder_id and has_folder_settings_ops:
+            from app.models.folder import CanvasFolder
+
+            await db.scalar(
+                select(CanvasFolder)
+                .where(CanvasFolder.id == canvas.folder_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        if deps.requester_user_id and has_user_folder_ops:
+            from app.models.user import User
+
+            await db.scalar(
+                select(User)
+                .where(User.id == deps.requester_user_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
 
     all_nodes = list(
         (
@@ -3536,7 +3787,10 @@ async def execute_canvas_ops_batch(
                 att_idx = raw_op.get("attachment_index")
                 if att_idx is not None:
                     try:
-                        att = deps.attachments[int(att_idx)]
+                        att_idx_int = int(att_idx)
+                        if att_idx_int < 0:
+                            raise ValueError("negative attachment_index")
+                        att = deps.attachments[att_idx_int]
                         att_url = str(att.get("url") or att.get("public_url") or "").strip()
                         if att_url:
                             out = {
@@ -3587,6 +3841,12 @@ async def execute_canvas_ops_batch(
                     ):
                         results_lines.append(
                             f"#{idx + 1} create_node 失败: 素材不存在或无权访问 ({asset_id})"
+                        )
+                        continue
+                    ast_media_type = str(ast.media_type or "").strip().lower()
+                    if ast_media_type in ("image", "video", "audio", "text") and ast_media_type != modality:
+                        results_lines.append(
+                            f"#{idx + 1} create_node 失败: 素材类型 ({ast_media_type}) 与目标节点类型 ({modality}) 不匹配 ({asset_id})"
                         )
                         continue
                     ast_meta = dict(ast.meta or {})
@@ -4208,9 +4468,20 @@ async def execute_canvas_ops_batch(
                 confirm_nodes: list[CanvasNode] = []
                 seen_del: set[str] = set()
 
+                resolved_del_nodes: list[CanvasNode] = []
+                seen_resolve_del: set[str] = set()
                 for tok in raw_targets:
                     nd = _resolve_node(tok)
-                    if nd is None or nd.id in seen_del:
+                    if nd is None or nd.id in seen_resolve_del:
+                        continue
+                    seen_resolve_del.add(nd.id)
+                    resolved_del_nodes.append(nd)
+                # Process group nodes BEFORE member nodes so `delete_members=True` cannot be bypassed
+                # by member-first ordering and Revert restores group membership cleanly!
+                resolved_del_nodes.sort(key=lambda n: 0 if is_group_node(n) else 1)
+
+                for nd in resolved_del_nodes:
+                    if nd.id in seen_del:
                         continue
                     err = await _check_node_writable(nd, deps)
                     if err:
@@ -4285,6 +4556,8 @@ async def execute_canvas_ops_batch(
                         affected_groups_del.add(grp.id)
                     removed_node_ids.add(nd.id)
                     upserted_nodes.pop(nd.id, None)
+                    if hasattr(deps.aliases, "unregister_node"):
+                        deps.aliases.unregister_node(nd.id)
                     await db.delete(nd)
 
                 for gid in affected_groups_del:
@@ -4309,6 +4582,7 @@ async def execute_canvas_ops_batch(
                         "thread_id": deps.thread_id,
                         "request_id": req_id,
                         "kind": "delete_nodes",
+                        "requester_user_id": deps.requester_user_id,
                         "node_ids": c_ids,
                         "titles": titles,
                         "message": f"Agent 请求删除 {len(confirm_nodes)} 个包含内容的节点：{joined_titles}",
@@ -4635,6 +4909,7 @@ async def execute_canvas_ops_batch(
                     push_apart=True,
                     removed_ids=removed_node_ids,
                     on_before_push=_record_pushed_entity_before_once,
+                    is_new_group=True,
                 )
                 upserted_nodes[grp.id] = grp
                 for pnd in pushed_from_grp:
@@ -4674,6 +4949,8 @@ async def execute_canvas_ops_batch(
                 )
                 removed_node_ids.add(grp.id)
                 upserted_nodes.pop(grp.id, None)
+                if hasattr(deps.aliases, "unregister_node"):
+                    deps.aliases.unregister_node(grp.id)
                 await db.delete(grp)
                 results_lines.append(f"#{idx + 1} 已解组「{grp.title}」（成员节点已保留）")
                 summary_tags.append("解组")
@@ -5301,92 +5578,92 @@ async def execute_canvas_ops_batch(
                 summary_tags.append("回复批注")
 
             elif op_name == "save_to_assets":
-                target = _resolve_node(str(raw_op.get("target") or ""))
-                if target is None or is_group_node(target):
-                    hint = _format_missing_node_hint(
-                        raw_op.get("target"),
-                        all_nodes,
-                        removed_node_ids,
-                        deps.aliases,
-                        want_group=False,
-                    )
-                    results_lines.append(f"#{idx + 1} save_to_assets 失败: 未找到目标节点{hint}")
-                    continue
-                cfg_sta = dict(target.config or {})
-                out = dict(target.output or {})
-                url = str(out.get("url") or "").strip()
-                txt_body = str(out.get("text") or "").strip()
-                if not url and not txt_body:
-                    results_lines.append(f"#{idx + 1} save_to_assets 失败: 节点暂无可保存的内容")
-                    continue
-                storage_provider_name = "local"
-                raw_out_obj_key = str(out.get("object_key") or "").strip()
-                if raw_out_obj_key:
-                    from app.agents.perception import _is_local_object_key_authorized
+                await handle_save_to_assets(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    canvas=canvas,
+                    resolve_node=_resolve_node,
+                    format_missing_hint=lambda tok: _format_missing_node_hint(
+                        tok, all_nodes, removed_node_ids, deps.aliases, want_group=False
+                    ),
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_changeset_entries=new_changeset_entries,
+                    deferred_sse_events=deferred_sse_events,
+                )
 
-                    key_ok = await _is_local_object_key_authorized(
-                        raw_out_obj_key,
-                        node=target,
-                        db=db,
-                        requester_user_id=deps.requester_user_id,
-                    )
-                    if not key_ok:
-                        results_lines.append(
-                            f"#{idx + 1} save_to_assets 拒绝: 无权绑定目标节点的本地存储对象"
-                        )
-                        continue
-                obj_key = raw_out_obj_key or f"node/{target.id}"
-                pub_url = url
-                mime_val = str(
-                    out.get("mime_type")
-                    or (
-                        "text/markdown"
-                        if target.node_type == "text"
-                        else "application/octet-stream"
-                    )
+            elif op_name == "update_asset":
+                await handle_update_asset(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    canvas=canvas,
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_changeset_entries=new_changeset_entries,
+                    deferred_sse_events=deferred_sse_events,
                 )
-                file_sz = int(out.get("size_bytes") or 0)
-                if target.node_type == "text" and txt_body and not pub_url:
-                    body_bytes = txt_body.encode("utf-8")
-                    gen_key = deps.storage.build_object_key(
-                        category=f"users/{deps.requester_user_id or 'anon'}/assets",
-                        filename=f"{target.id}.md",
-                        content_type="text/markdown",
-                    )
-                    stored = await deps.storage.put_bytes(
-                        body_bytes,
-                        object_key=gen_key,
-                        content_type="text/markdown; charset=utf-8",
-                    )
-                    storage_provider_name = stored.provider
-                    obj_key = stored.object_key
-                    pub_url = stored.public_url
-                    file_sz = stored.size
-                asset = Asset(
-                    id=generate_id("ast"),
-                    canvas_id=deps.canvas_id,
-                    media_type=target.node_type,
-                    storage_provider=storage_provider_name,
-                    object_key=obj_key,
-                    public_url=pub_url or f"node://{target.id}",
-                    thumbnail_url=str(out.get("thumbnail_url") or pub_url) or None,
-                    mime_type=mime_val,
-                    file_size=file_sz,
-                    meta={
-                        "title": str(raw_op.get("title") or target.title or target.node_type),
-                        "prompt": str(cfg_sta.get("prompt") or out.get("prompt") or "")[:1000],
-                        "user_id": deps.requester_user_id,
-                        "space_type": canvas.space_type,
-                        "team_id": canvas.team_id,
-                        "saved": True,
-                        "source_node_id": target.id,
-                        "text": txt_body[:4000] if target.node_type == "text" else None,
-                    },
+
+            elif op_name == "manage_asset_folder":
+                await handle_manage_asset_folder(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_changeset_entries=new_changeset_entries,
+                    deferred_sse_events=deferred_sse_events,
                 )
-                db.add(asset)
-                await db.flush()
-                results_lines.append(f"#{idx + 1} 已将「{target.title}」存入素材库 ({asset.id})")
-                summary_tags.append("存入素材库")
+
+            elif op_name == "delete_assets":
+                await handle_delete_assets(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_confirmations=new_confirmations,
+                )
+
+            elif op_name == "delete_character_card":
+                await handle_delete_character_card(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    canvas=canvas,
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_confirmations=new_confirmations,
+                )
+
+            elif op_name == "update_template":
+                await handle_update_template(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_changeset_entries=new_changeset_entries,
+                    deferred_sse_events=deferred_sse_events,
+                )
+
+            elif op_name == "delete_templates":
+                await handle_delete_templates(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_confirmations=new_confirmations,
+                )
 
             elif op_name == "save_template":
                 from app.agents.character_cards import (
@@ -5395,22 +5672,87 @@ async def execute_canvas_ops_batch(
                     resolve_character_card_live_urls,
                 )
                 from app.models.folder import CanvasFolder
+                from app.services.library_ops import (
+                    can_modify_template,
+                    resolve_team_id_for_asset_write,
+                )
 
-                tpl_name = str(raw_op.get("name") or raw_op.get("title") or "").strip()[:120]
+                overwrite_tpl_id = str(raw_op.get("overwrite_template_id") or "").strip()
+                existing_tpl: WorkflowTemplate | None = None
+                before_tpl_snap: dict[str, Any] | None = None
+                if overwrite_tpl_id:
+                    existing_tpl = await db.get(WorkflowTemplate, overwrite_tpl_id)
+                    if existing_tpl is None:
+                        results_lines.append(
+                            f"#{idx + 1} save_template 失败: 未找到要覆写的模板 ({overwrite_tpl_id})"
+                        )
+                        continue
+                    if not can_modify_template(existing_tpl, deps.requester_user_id):
+                        reason_ov = (
+                            "系统预置模板不可覆写"
+                            if existing_tpl.space_type == "public"
+                            else "仅模板创建者本人可覆写"
+                        )
+                        results_lines.append(
+                            f"#{idx + 1} save_template 拒绝: {reason_ov} ({overwrite_tpl_id})"
+                        )
+                        continue
+                    before_tpl_snap = {
+                        "id": existing_tpl.id,
+                        "user_id": existing_tpl.user_id,
+                        "space_type": existing_tpl.space_type,
+                        "name": existing_tpl.name,
+                        "description": existing_tpl.description,
+                        "cover_url": existing_tpl.cover_url,
+                        "graph_data": copy.deepcopy(dict(existing_tpl.graph_data or {})),
+                    }
+
+                raw_tpl_name = str(raw_op.get("name") or raw_op.get("title") or "").strip()[:120]
+                tpl_name = raw_tpl_name or (existing_tpl.name if existing_tpl is not None else "")
                 if not tpl_name:
                     results_lines.append(f"#{idx + 1} save_template 失败: 模板名称不能为空")
                     continue
-                tpl_desc = str(raw_op.get("description") or "").strip()[:500]
-                req_space = str(raw_op.get("space_type") or "personal").strip().lower()
-                if req_space == "team":
-                    if canvas.space_type != "team" or not canvas.team_id:
-                        results_lines.append(
-                            f"#{idx + 1} save_template 失败: 当前画布不在团队空间内，无法保存为团队模板"
-                        )
-                        continue
-                    eff_space_type = "team"
+                if existing_tpl is not None and (
+                    "description" not in raw_op or raw_op.get("description") is None
+                ):
+                    tpl_desc = existing_tpl.description
                 else:
-                    eff_space_type = "personal"
+                    tpl_desc = str(raw_op.get("description") or "").strip()[:500]
+
+                has_explicit_space = (
+                    "space_type" in raw_op and raw_op.get("space_type") is not None
+                )
+                eff_tpl_team_id: str | None = None
+                if existing_tpl is not None and not has_explicit_space:
+                    eff_space_type = existing_tpl.space_type
+                    eff_tpl_team_id = (
+                        str((existing_tpl.graph_data or {}).get("team_id") or "").strip() or None
+                    )
+                else:
+                    req_space = str(raw_op.get("space_type") or "personal").strip().lower()
+                    if req_space == "team":
+                        if canvas.space_type == "team" and canvas.team_id:
+                            eff_tpl_team_id = canvas.team_id
+                        elif deps.requester_user_id and existing_tpl is not None:
+                            try:
+                                eff_tpl_team_id = await resolve_team_id_for_asset_write(
+                                    db,
+                                    deps.requester_user_id,
+                                    str(raw_op.get("team_id") or "").strip()
+                                    or (existing_tpl.graph_data or {}).get("team_id"),
+                                    fallback_canvas=canvas,
+                                    raise_http=False,
+                                )
+                            except ValueError:
+                                eff_tpl_team_id = None
+                        if not eff_tpl_team_id:
+                            results_lines.append(
+                                f"#{idx + 1} save_template 失败: 当前画布不在团队空间内，无法保存为团队模板"
+                            )
+                            continue
+                        eff_space_type = "team"
+                    else:
+                        eff_space_type = "personal"
 
                 raw_targets = _as_str_list(raw_op.get("targets"))
                 if not raw_targets:
@@ -5550,7 +5892,11 @@ async def execute_canvas_ops_batch(
                         if str(card.get("id") or "") in matched_ids or (
                             cname and f"@{cname}" in full_prompt_blob
                         ):
-                            card_copy = copy.deepcopy(card)
+                            card_copy = {
+                                k: v
+                                for k, v in copy.deepcopy(card).items()
+                                if not str(k).startswith("_")
+                            }
                             live_urls = await resolve_character_card_live_urls(
                                 db, canvas.id, card_copy
                             )
@@ -5566,35 +5912,87 @@ async def execute_canvas_ops_batch(
                     "edges": tpl_edges_data,
                     "source_canvas_id": deps.canvas_id,
                 }
-                if eff_space_type == "team" and canvas.team_id:
-                    graph_data["team_id"] = canvas.team_id
+                if eff_space_type == "team" and eff_tpl_team_id:
+                    graph_data["team_id"] = eff_tpl_team_id
                 if bundled_cards:
                     graph_data["character_cards"] = bundled_cards
 
-                new_tpl = WorkflowTemplate(
-                    id=generate_id("tpl"),
-                    user_id=deps.requester_user_id or canvas.user_id,
-                    space_type=eff_space_type,
-                    name=tpl_name,
-                    description=tpl_desc,
-                    cover_url=cover_url,
-                    graph_data=graph_data,
-                )
-                db.add(new_tpl)
-                await db.flush()
-                new_changeset_entries.append(
-                    {
-                        "kind": "save_template",
-                        "template_id": new_tpl.id,
-                        "name": tpl_name,
-                    }
-                )
                 char_note = f"，打包角色卡 {len(bundled_cards)} 张" if bundled_cards else ""
-                results_lines.append(
-                    f"#{idx + 1} 已保存工作流模板「{tpl_name}」({new_tpl.id}，"
-                    f"节点 {len(media_subset)} 个、连线 {len(tpl_edges_data)} 条{char_note})"
-                )
-                summary_tags.append("保存模板")
+                if existing_tpl is not None and before_tpl_snap is not None:
+                    existing_tpl.name = tpl_name
+                    existing_tpl.description = tpl_desc
+                    existing_tpl.space_type = eff_space_type
+                    if cover_url is not None:
+                        existing_tpl.cover_url = cover_url
+                    existing_tpl.graph_data = graph_data
+                    flag_modified(existing_tpl, "graph_data")
+                    existing_tpl.updated_at = datetime.now(UTC)
+                    await db.flush()
+                    new_changeset_entries.append(
+                        {
+                            "kind": "update_template",
+                            "template_id": existing_tpl.id,
+                            "before_template": before_tpl_snap,
+                            "after_updated_at": (
+                                existing_tpl.updated_at.isoformat()
+                                if existing_tpl.updated_at
+                                else ""
+                            ),
+                        }
+                    )
+                    deferred_sse_events.append(
+                        (
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="library.templates.updated",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                thread_id=deps.thread_id,
+                                data={"action": "update", "template_id": existing_tpl.id},
+                            ),
+                        )
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} 已覆写更新工作流模板「{tpl_name}」({existing_tpl.id}，"
+                        f"节点 {len(media_subset)} 个、连线 {len(tpl_edges_data)} 条{char_note})"
+                    )
+                    summary_tags.append("更新模板")
+                else:
+                    new_tpl = WorkflowTemplate(
+                        id=generate_id("tpl"),
+                        user_id=deps.requester_user_id or canvas.user_id,
+                        space_type=eff_space_type,
+                        name=tpl_name,
+                        description=tpl_desc,
+                        cover_url=cover_url,
+                        graph_data=graph_data,
+                    )
+                    db.add(new_tpl)
+                    await db.flush()
+                    new_changeset_entries.append(
+                        {
+                            "kind": "save_template",
+                            "template_id": new_tpl.id,
+                            "name": tpl_name,
+                        }
+                    )
+                    deferred_sse_events.append(
+                        (
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="library.templates.updated",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                thread_id=deps.thread_id,
+                                data={"action": "create", "template_id": new_tpl.id},
+                            ),
+                        )
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} 已保存工作流模板「{tpl_name}」({new_tpl.id}，"
+                        f"节点 {len(media_subset)} 个、连线 {len(tpl_edges_data)} 条{char_note})"
+                    )
+                    summary_tags.append("保存模板")
 
             elif op_name == "apply_template":
                 from app.agents.character_cards import (
@@ -5844,7 +6242,7 @@ async def execute_canvas_ops_batch(
                             nd_cfg["model"] = str(model_val) or None
 
                     nd_out: dict[str, Any] = dict(tn.get("output") or {}) if not is_grp else {}
-                    if not is_grp and mod != "text":
+                    if not is_grp:
                         for stale_out_k in (
                             "url",
                             "thumbnail_url",
@@ -5866,17 +6264,51 @@ async def execute_canvas_ops_batch(
                             "media_caption_url",
                         ):
                             nd_out.pop(stale_out_k, None)
-                    elif not is_grp and mod == "text":
-                        for stale_out_k in ("object_key", "asset_id", "spawned_subtitle_node_id"):
-                            nd_out.pop(stale_out_k, None)
                     top_url = str(tn.get("url") or "").strip()
                     top_text = str(tn.get("text") or "").strip()
                     if not is_grp:
                         if top_url and not str(nd_out.get("url") or "").strip():
-                            nd_out["url"] = top_url
-                            nd_out.setdefault(
-                                "thumbnail_url", str(tn.get("thumbnail_url") or top_url)
-                            )
+                            from app.storage.base import _is_public_http_url
+
+                            top_url_allowed = False
+                            if is_internal_storage_url(top_url, deps.storage):
+                                top_key = extract_storage_object_key(top_url, storage=deps.storage)
+                                if top_key:
+                                    top_url_allowed = await is_storage_object_key_authorized(
+                                        top_key,
+                                        db=db,
+                                        requester_user_id=deps.requester_user_id,
+                                        canvas_id=deps.canvas_id,
+                                        allow_unauthenticated_same_canvas=(
+                                            deps.requester_user_id is None
+                                        ),
+                                    )
+                            elif _is_public_http_url(top_url):
+                                top_url_allowed = True
+                            if top_url_allowed:
+                                nd_out["url"] = top_url
+                                raw_top_thumb = str(tn.get("thumbnail_url") or "").strip()
+                                thumb_ok = False
+                                if raw_top_thumb:
+                                    if is_internal_storage_url(raw_top_thumb, deps.storage):
+                                        tk = extract_storage_object_key(
+                                            raw_top_thumb, storage=deps.storage
+                                        )
+                                        if tk:
+                                            thumb_ok = await is_storage_object_key_authorized(
+                                                tk,
+                                                db=db,
+                                                requester_user_id=deps.requester_user_id,
+                                                canvas_id=deps.canvas_id,
+                                                allow_unauthenticated_same_canvas=(
+                                                    deps.requester_user_id is None
+                                                ),
+                                            )
+                                    elif _is_public_http_url(raw_top_thumb):
+                                        thumb_ok = True
+                                nd_out.setdefault(
+                                    "thumbnail_url", raw_top_thumb if thumb_ok else top_url
+                                )
                         if top_text and not str(nd_out.get("text") or "").strip():
                             nd_out["text"] = top_text
                             if mod == "text":
@@ -5994,6 +6426,7 @@ async def execute_canvas_ops_batch(
                         push_apart=True,
                         removed_ids=removed_node_ids,
                         on_before_push=_record_pushed_entity_before_once,
+                        is_new_group=True,
                     )
                     for pnd in pushed_tpl:
                         upserted_nodes[pnd.id] = pnd
@@ -6036,6 +6469,7 @@ async def execute_canvas_ops_batch(
                         push_apart=True,
                         removed_ids=removed_node_ids,
                         on_before_push=_record_pushed_entity_before_once,
+                        is_new_group=True,
                     )
                     upserted_nodes[wrap_grp.id] = wrap_grp
                     for pnd in pushed_w:
@@ -6265,7 +6699,11 @@ async def execute_canvas_ops_batch(
                     deferred_sse_events = [
                         ev_pair
                         for ev_pair in deferred_sse_events
-                        if ev_pair[1].type != "canvas.settings.updated"
+                        if not (
+                            ev_pair[0] == deps.canvas_id
+                            and ev_pair[1].type == "canvas.settings.updated"
+                            and (ev_pair[1].data or {}).get("scope") != "folder"
+                        )
                     ]
                     from app.agents.character_cards import merge_production_bible
 
@@ -6311,239 +6749,23 @@ async def execute_canvas_ops_batch(
                     summary_tags.append("更新创作圣经")
 
             elif op_name == "upsert_character_card":
-                from app.agents.character_cards import MAX_CHARACTER_CARDS, sanitize_character_cards
-                from app.api.deps import resolve_folder_access
-                from app.models.folder import CanvasFolder
-
-                clean_name = (
-                    re.sub(r"\s+", " ", str(raw_op.get("name") or "").strip())
-                    .lstrip("@")
-                    .strip()[:48]
+                did_touch_cards = await handle_upsert_character_card(
+                    idx=idx,
+                    raw_op=raw_op,
+                    deps=deps,
+                    db=db,
+                    canvas=canvas,
+                    is_pg=is_pg,
+                    resolve_node=_resolve_node,
+                    touch_node=_touch,
+                    get_accessible_tids=_get_stage_c_accessible_tids,
+                    results_lines=results_lines,
+                    summary_tags=summary_tags,
+                    new_changeset_entries=new_changeset_entries,
+                    deferred_sse_events=deferred_sse_events,
                 )
-                if not clean_name:
-                    results_lines.append(
-                        f"#{idx + 1} upsert_character_card 失败: 角色名称不能为空"
-                    )
-                    continue
-
-                req_scope = str(raw_op.get("scope") or "canvas").strip().lower()
-                is_folder = False
-                target_folder: CanvasFolder | None = None
-                if req_scope in ("project", "folder") and canvas.folder_id:
-                    fld_stmt = (
-                        select(CanvasFolder)
-                        .where(CanvasFolder.id == canvas.folder_id)
-                        .execution_options(populate_existing=True)
-                    )
-                    if is_pg:
-                        fld_stmt = fld_stmt.with_for_update()
-                    fld_cand = await db.scalar(fld_stmt)
-                    if fld_cand is not None:
-                        if deps.requester_user_id:
-                            can_edit_fld, _ = await resolve_folder_access(
-                                db, fld_cand, deps.requester_user_id
-                            )
-                        else:
-                            can_edit_fld = True
-                        if can_edit_fld:
-                            is_folder = True
-                            target_folder = fld_cand
-
-                has_src_node_param = any(
-                    k in raw_op for k in ("source_node_ids", "source_nodes", "source_node")
-                )
-                src_node_tokens = [
-                    *_as_str_list(raw_op.get("source_node_ids")),
-                    *_as_str_list(
-                        raw_op.get("source_nodes")
-                        if "source_nodes" in raw_op
-                        else raw_op.get("source_node")
-                    ),
-                ]
-                resolved_source_node_ids: list[str] = []
-                source_node_urls: list[str] = []
-                for stok in src_node_tokens:
-                    snd = _resolve_node(stok)
-                    if snd is not None and not is_group_node(snd):
-                        if snd.id not in resolved_source_node_ids:
-                            resolved_source_node_ids.append(snd.id)
-                        surl = str((snd.output or {}).get("url") or "").strip()
-                        if surl and surl not in source_node_urls:
-                            source_node_urls.append(surl)
-                        _touch(snd.id)
-
-                explicit_ref_urls = [
-                    u for u in _as_str_list(raw_op.get("reference_image_urls")) if u
-                ]
-                combined_ref_urls = list(dict.fromkeys([*source_node_urls, *explicit_ref_urls]))
-
-                if is_folder and target_folder is not None:
-                    prev_cards = copy.deepcopy(
-                        [
-                            dict(c)
-                            for c in list(
-                                (target_folder.settings or {}).get("character_cards") or []
-                            )
-                            if isinstance(c, dict)
-                        ]
-                    )
-                else:
-                    prev_cards = copy.deepcopy(
-                        [
-                            dict(c)
-                            for c in list((canvas.settings or {}).get("character_cards") or [])
-                            if isinstance(c, dict)
-                        ]
-                    )
-
-                existing_card = next(
-                    (
-                        c
-                        for c in prev_cards
-                        if str(c.get("name") or "").strip().lstrip("@").strip().lower()
-                        == clean_name.lower()
-                    ),
-                    None,
-                )
-                before_card_snap = copy.deepcopy(existing_card) if existing_card is not None else None
-
-                merged_card: dict[str, Any] = dict(existing_card) if existing_card else {}
-                merged_card["name"] = clean_name
-                for field_key in ("role_tag", "description", "negative_prompt", "voice_id"):
-                    if raw_op.get(field_key) is not None:
-                        merged_card[field_key] = raw_op.get(field_key)
-                if "ark_asset_id" in raw_op:
-                    merged_card["ark_asset_id"] = raw_op.get("ark_asset_id")
-
-                eff_src_nids: list[str] = (
-                    resolved_source_node_ids
-                    if has_src_node_param
-                    else _as_str_list(merged_card.get("source_node_ids"))
-                )
-                if eff_src_nids:
-                    merged_card["source_node_ids"] = eff_src_nids
-                elif has_src_node_param:
-                    merged_card["source_node_ids"] = []
-
-                if combined_ref_urls:
-                    merged_card["reference_image_urls"] = combined_ref_urls
-                    if raw_op.get("avatar_url") is None:
-                        merged_card["avatar_url"] = combined_ref_urls[0]
-                elif "reference_image_urls" in raw_op and raw_op.get("reference_image_urls") == []:
-                    merged_card["reference_image_urls"] = []
-                    if raw_op.get("avatar_url") is None:
-                        merged_card["avatar_url"] = None
-                if raw_op.get("avatar_url") is not None:
-                    merged_card["avatar_url"] = raw_op.get("avatar_url")
-
-                sanitized = sanitize_character_cards(
-                    [*prev_cards, merged_card], max_items=MAX_CHARACTER_CARDS
-                )
-                saved_entry = next(
-                    (
-                        c
-                        for c in sanitized
-                        if str(c.get("name") or "").strip().lower() == clean_name.lower()
-                    ),
-                    merged_card,
-                )
-                # Ensure `source_node_ids` and optional `ark_asset_id` are retained on sanitized entry
-                if eff_src_nids or "source_node_ids" in merged_card:
-                    saved_entry["source_node_ids"] = list(eff_src_nids)
-                if "ark_asset_id" not in saved_entry and "ark_asset_id" in merged_card:
-                    raw_ark_id = str(merged_card.get("ark_asset_id") or "").strip()
-                    if raw_ark_id.startswith("asset://"):
-                        ark_body = raw_ark_id[len("asset://") :].strip()
-                        saved_entry["ark_asset_id"] = f"asset://{ark_body}"[:128] if ark_body else None
-                    elif raw_ark_id.startswith("asset-"):
-                        saved_entry["ark_asset_id"] = f"asset://{raw_ark_id}"[:128]
-                    else:
-                        saved_entry["ark_asset_id"] = None
-                for prev_c in prev_cards:
-                    prev_sids = _as_str_list(prev_c.get("source_node_ids"))
-                    prev_ark = prev_c.get("ark_asset_id")
-                    for sc in sanitized:
-                        if sc is not saved_entry and str(sc.get("id") or "") == str(
-                            prev_c.get("id") or ""
-                        ):
-                            if prev_sids and "source_node_ids" not in sc:
-                                sc["source_node_ids"] = prev_sids
-                            if prev_ark and "ark_asset_id" not in sc:
-                                sc["ark_asset_id"] = prev_ark
-
-                card_id_val = str(saved_entry.get("id") or "")
-                ref_cnt = len(list(saved_entry.get("reference_image_urls") or []))
-                src_cnt = len(eff_src_nids)
-
-                if is_folder and target_folder is not None:
-                    f_settings = dict(target_folder.settings or {})
-                    f_settings["character_cards"] = sanitized
-                    target_folder.settings = f_settings
-                    target_folder.updated_at = datetime.now(UTC)
-                    flag_modified(target_folder, "settings")
-                    sibling_cids = list(
-                        (
-                            await db.scalars(
-                                select(Canvas.id).where(Canvas.folder_id == target_folder.id)
-                            )
-                        ).all()
-                    )
-                    ev_payload = {
-                        "scope": "folder",
-                        "folder_id": target_folder.id,
-                        "items": sanitized,
-                    }
-                    for cid in list(dict.fromkeys([deps.canvas_id, *sibling_cids])):
-                        deferred_sse_events.append(
-                            (
-                                cid,
-                                CanvasEvent(
-                                    type="canvas.character_cards.updated",
-                                    canvas_id=cid,
-                                    run_id=deps.run_id or None,
-                                    thread_id=deps.thread_id if cid == deps.canvas_id else None,
-                                    data=ev_payload,
-                                ),
-                            )
-                        )
-                else:
-                    c_settings = dict(canvas.settings or {})
-                    c_settings["character_cards"] = sanitized
-                    canvas.settings = c_settings
-                    flag_modified(canvas, "settings")
-                    deferred_sse_events.append(
-                        (
-                            deps.canvas_id,
-                            CanvasEvent(
-                                type="canvas.character_cards.updated",
-                                canvas_id=deps.canvas_id,
-                                run_id=deps.run_id or None,
-                                thread_id=deps.thread_id,
-                                data={"scope": "canvas", "items": sanitized},
-                            ),
-                        )
-                    )
-
-                touched_character_cards = True
-                new_changeset_entries.append(
-                    {
-                        "kind": "upsert_character_card",
-                        "scope": "folder" if is_folder else "canvas",
-                        "folder_id": target_folder.id
-                        if (is_folder and target_folder is not None)
-                        else None,
-                        "card_id": card_id_val,
-                        "before_card": before_card_snap,
-                        "before_cards": prev_cards,
-                    }
-                )
-                scope_label = "项目角色库" if is_folder else "当前画布角色库"
-                dyn_note = f"，绑定源节点 {src_cnt} 个" if src_cnt and not ref_cnt else ""
-                ark_note = "，已绑定方舟人像资产" if saved_entry.get("ark_asset_id") else ""
-                results_lines.append(
-                    f"#{idx + 1} 已保存角色卡 @{clean_name} 至{scope_label}（参考图 {ref_cnt} 张{dyn_note}{ark_note}）"
-                )
-                summary_tags.append("保存角色卡")
+                if did_touch_cards:
+                    touched_character_cards = True
 
             elif op_name == "video_clip":
                 s_res = staged_media.get(idx)
@@ -6651,6 +6873,14 @@ async def execute_canvas_ops_batch(
                     upserted_nodes[target.id] = target
                     _record_op_node(idx, target.id)
                     _touch(target.id)
+                    new_changeset_entries.append(
+                        {
+                            "kind": "create_asset",
+                            "asset_id": ast.id,
+                            "linked_node_id": target.id,
+                            "created_storage_object": True,
+                        }
+                    )
                     new_changeset_entries.append(
                         {
                             "kind": "update_node",
@@ -6762,12 +6992,22 @@ async def execute_canvas_ops_batch(
                         al_seg = deps.aliases.register_node(seg_nd, ref=seg_ref)
                         if seg_ref:
                             deps.aliases.bind_ref(seg_ref, seg_nd.id)
+                        if s_i == 0 and ref_vc and ref_vc != seg_ref:
+                            deps.aliases.bind_ref(ref_vc, seg_nd.id)
                         upserted_nodes[seg_nd.id] = seg_nd
                         _touch(seg_nd.id)
                         _create_edge_internal(target.id, seg_nd.id)
                         if sub_nid_vc and sub_nid_vc in by_id and sub_nid_vc not in removed_node_ids:
                             _create_edge_internal(sub_nid_vc, seg_nd.id)
                         _auto_enroll_derived_node(target, seg_nd, placement_vc)
+                        new_changeset_entries.append(
+                            {
+                                "kind": "create_asset",
+                                "asset_id": ast.id,
+                                "linked_node_id": seg_nd.id,
+                                "created_storage_object": True,
+                            }
+                        )
                         new_changeset_entries.append(
                             {"kind": "create_node", "node_id": seg_nd.id, "title": seg_nd.title}
                         )
@@ -6902,6 +7142,14 @@ async def execute_canvas_ops_batch(
                 _touch(frame_nd.id)
                 _create_edge_internal(target.id, frame_nd.id)
                 _auto_enroll_derived_node(target, frame_nd, placement_f)
+                new_changeset_entries.append(
+                    {
+                        "kind": "create_asset",
+                        "asset_id": ast.id,
+                        "linked_node_id": frame_nd.id,
+                        "created_storage_object": True,
+                    }
+                )
                 new_changeset_entries.append(
                     {"kind": "create_node", "node_id": frame_nd.id, "title": frame_nd.title}
                 )
@@ -7255,6 +7503,14 @@ async def execute_canvas_ops_batch(
                 _create_edge_internal(target.id, frame_nd.id)
                 _auto_enroll_derived_node(target, frame_nd, placement_ev)
                 new_changeset_entries.append(
+                    {
+                        "kind": "create_asset",
+                        "asset_id": ast_ev.id,
+                        "linked_node_id": frame_nd.id,
+                        "created_storage_object": True,
+                    }
+                )
+                new_changeset_entries.append(
                     {"kind": "create_node", "node_id": frame_nd.id, "title": frame_nd.title}
                 )
 
@@ -7562,6 +7818,14 @@ async def execute_canvas_ops_batch(
                         _touch(target.id)
                         new_changeset_entries.append(
                             {
+                                "kind": "create_asset",
+                                "asset_id": ast.id,
+                                "linked_node_id": target.id,
+                                "created_storage_object": True,
+                            }
+                        )
+                        new_changeset_entries.append(
+                            {
                                 "kind": "update_node",
                                 "node_id": target.id,
                                 "title": target.title,
@@ -7662,6 +7926,14 @@ async def execute_canvas_ops_batch(
                         _touch(aud_nd.id)
                         _create_edge_internal(target.id, aud_nd.id)
                         _auto_enroll_derived_node(target, aud_nd, placement_ac)
+                        new_changeset_entries.append(
+                            {
+                                "kind": "create_asset",
+                                "asset_id": ast.id,
+                                "linked_node_id": aud_nd.id,
+                                "created_storage_object": True,
+                            }
+                        )
                         new_changeset_entries.append(
                             {"kind": "create_node", "node_id": aud_nd.id, "title": aud_nd.title}
                         )
@@ -7962,6 +8234,14 @@ async def execute_canvas_ops_batch(
                         tile_nodes.append(t_nd)
                         tile_alias_labels.append(al_t)
                         new_changeset_entries.append(
+                            {
+                                "kind": "create_asset",
+                                "asset_id": ast.id,
+                                "linked_node_id": t_nd.id,
+                                "created_storage_object": True,
+                            }
+                        )
+                        new_changeset_entries.append(
                             {"kind": "create_node", "node_id": t_nd.id, "title": t_nd.title}
                         )
 
@@ -8000,6 +8280,7 @@ async def execute_canvas_ops_batch(
                         push_apart=True,
                         removed_ids=removed_node_ids,
                         on_before_push=_record_pushed_entity_before_once,
+                        is_new_group=True,
                     )
                     upserted_nodes[sg_grp.id] = sg_grp
                     for pnd in pushed_sg:
@@ -8110,6 +8391,14 @@ async def execute_canvas_ops_batch(
                         parent_g = _find_containing_group(target.id, all_nodes, removed_node_ids)
                         if parent_g is not None:
                             _sync_group_bounds(parent_g, push_apart=True)
+                        new_changeset_entries.append(
+                            {
+                                "kind": "create_asset",
+                                "asset_id": ast.id,
+                                "linked_node_id": target.id,
+                                "created_storage_object": True,
+                            }
+                        )
                         new_changeset_entries.append(
                             {
                                 "kind": "update_node",
@@ -8225,6 +8514,14 @@ async def execute_canvas_ops_batch(
                         _create_edge_internal(target.id, img_nd.id)
                         _auto_enroll_derived_node(target, img_nd, placement_ip)
                         new_changeset_entries.append(
+                            {
+                                "kind": "create_asset",
+                                "asset_id": ast.id,
+                                "linked_node_id": img_nd.id,
+                                "created_storage_object": True,
+                            }
+                        )
+                        new_changeset_entries.append(
                             {"kind": "create_node", "node_id": img_nd.id, "title": img_nd.title}
                         )
                         results_lines.append(
@@ -8320,7 +8617,9 @@ async def execute_canvas_ops_batch(
                                     and str((mnd_rc.output or {}).get("url") or "").strip()
                                 ):
                                     m_vids.append(mnd_rc)
-                            for mnd_rc in _sort_storyboard_video_nodes(m_vids):
+                            for mnd_rc in _sort_storyboard_video_nodes(
+                                m_vids, all_edges, removed_edge_ids
+                            ):
                                 seen_valid_clip_ids.add(mnd_rc.id)
                                 valid_clip_nodes.append(mnd_rc)
 
@@ -8452,6 +8751,14 @@ async def execute_canvas_ops_batch(
                 upserted_nodes[cut_node.id] = cut_node
                 _touch(cut_node.id)
                 new_changeset_entries.append(
+                    {
+                        "kind": "create_asset",
+                        "asset_id": ast.id,
+                        "linked_node_id": cut_node.id,
+                        "created_storage_object": True,
+                    }
+                )
+                new_changeset_entries.append(
                     {"kind": "create_node", "node_id": cut_node.id, "title": cut_node.title}
                 )
 
@@ -8525,6 +8832,14 @@ async def execute_canvas_ops_batch(
                     )
                     db.add(ast)
                     await db.flush()
+                    new_changeset_entries.append(
+                        {
+                            "kind": "create_asset",
+                            "asset_id": ast.id,
+                            "linked_node_id": None,
+                            "created_storage_object": True,
+                        }
+                    )
                     apply_shots.append(
                         VideoBreakdownShotApplyItem(
                             index=s_idx,
@@ -8666,7 +8981,11 @@ async def execute_canvas_ops_batch(
 
             refreshed_folder_cards: list[dict[str, Any]] = []
             if canvas.folder_id:
-                rfld = await db.get(CanvasFolder, canvas.folder_id)
+                rfld = await db.scalar(
+                    select(CanvasFolder)
+                    .where(CanvasFolder.id == canvas.folder_id)
+                    .execution_options(populate_existing=True)
+                )
                 if rfld is not None:
                     refreshed_folder_cards = [
                         dict(c)
@@ -8679,7 +8998,7 @@ async def execute_canvas_ops_batch(
                 if isinstance(c, dict)
             ]
             deps.character_cards = merge_character_cards(
-                refreshed_folder_cards, refreshed_canvas_cards
+                refreshed_folder_cards, refreshed_canvas_cards, include_scope=True
             )
         except Exception:
             pass
@@ -8689,7 +9008,7 @@ async def execute_canvas_ops_batch(
 
         await _emit_cost(deps)
 
-    for sse_cid, sse_ev in deferred_sse_events:
+    for sse_cid, sse_ev in dedupe_deferred_sse_events(deferred_sse_events):
         await _safe_publish(sse_cid, sse_ev)
 
     # Record unique `entry_id` + post-commit `updated_at` & `version` on ALL touched changeset entries

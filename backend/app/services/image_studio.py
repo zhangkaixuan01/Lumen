@@ -6,6 +6,7 @@ import base64
 import contextvars
 import io
 import ipaddress
+import math
 import mimetypes
 import re
 import socket
@@ -15,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 import httpx
 import imageio_ffmpeg
@@ -23,6 +24,12 @@ from PIL import Image, ImageChops, ImageEnhance, ImageOps
 
 from app.core.config import get_settings
 from app.storage import StorageProvider, get_storage_provider
+from app.storage.auth import (
+    extract_storage_object_key,
+    is_internal_storage_url,
+    normalize_storage_object_key,
+)
+from app.storage.base import create_ssrf_safe_sync_client
 
 MAX_STUDIO_IMAGE_PIXELS = 64_000_000
 STUDIO_MAX_MEDIA_BYTES = 150 * 1024 * 1024
@@ -30,7 +37,7 @@ Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
 
 _GRID_RE = re.compile(r"^\s*(\d+)\s*[xX×*]\s*(\d+)\s*$")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
-_CLOUD_IMDS_IPS = frozenset({"169.254.169.254", "100.100.100.200"})
+_CLOUD_IMDS_IPS = frozenset({"169.254.169.254", "100.100.100.200", "fd00:ec2::254"})
 
 
 class SubprocessCancelToken:
@@ -183,22 +190,56 @@ def _is_disallowed_ip(ip_str: str) -> bool:
     )
 
 
-def _configured_public_storage_origins() -> list[str]:
+def _configured_public_storage_origins(storage: StorageProvider | None = None) -> list[str]:
     """Collect configured external object-storage base URLs allowed for internal bucket fetches."""
+    raw_values: list[str] = []
+    if storage is not None:
+        for attr in ("public_base_url", "cdn_domain"):
+            val = str(getattr(storage, attr, "") or "").strip()
+            if val:
+                raw_values.append(val)
+        try:
+            probe = storage.get_public_url("__lumen_probe__")
+            if probe and probe.endswith("/__lumen_probe__"):
+                raw_values.append(probe[: -len("/__lumen_probe__")])
+        except Exception:
+            pass
     try:
         s = get_settings()
     except Exception:
-        return []
+        s = None
+    if s is not None:
+        for raw in (
+            getattr(s, "storage_public_base_url", ""),
+            getattr(s, "tos_cdn_domain", ""),
+            getattr(s, "tos_endpoint", ""),
+            getattr(s, "s3_cdn_domain", ""),
+            getattr(s, "oss_cdn_domain", ""),
+            getattr(s, "s3_endpoint_url", ""),
+            getattr(s, "oss_endpoint", ""),
+        ):
+            raw_values.append(str(raw or ""))
+        tos_bucket = str(getattr(s, "tos_bucket", "") or "").strip()
+        tos_ep = str(getattr(s, "tos_endpoint", "") or "").strip()
+        if tos_bucket and tos_ep:
+            ep_p = urlparse(
+                tos_ep if tos_ep.startswith(("http://", "https://")) else f"https://{tos_ep}"
+            )
+            if ep_p.hostname:
+                raw_values.append(f"{ep_p.scheme or 'https'}://{tos_bucket}.{ep_p.netloc}")
+        oss_bucket = str(getattr(s, "oss_bucket", "") or "").strip()
+        oss_ep = str(getattr(s, "oss_endpoint", "") or "").strip()
+        if oss_bucket and oss_ep:
+            ep_p = urlparse(
+                oss_ep if oss_ep.startswith(("http://", "https://")) else f"https://{oss_ep}"
+            )
+            if ep_p.hostname:
+                raw_values.append(f"{ep_p.scheme or 'https'}://{oss_bucket}.{ep_p.netloc}")
+
     candidates: list[str] = []
-    for raw in (
-        getattr(s, "storage_public_base_url", ""),
-        getattr(s, "s3_cdn_domain", ""),
-        getattr(s, "oss_cdn_domain", ""),
-        getattr(s, "s3_endpoint_url", ""),
-        getattr(s, "oss_endpoint", ""),
-    ):
+    for raw in raw_values:
         val = str(raw or "").strip().rstrip("/")
-        if not val:
+        if not val or val.startswith("/"):
             continue
         if not val.startswith(("http://", "https://")):
             val = f"https://{val}"
@@ -206,14 +247,59 @@ def _configured_public_storage_origins() -> list[str]:
         host = (parsed.hostname or "").strip().lower()
         if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", *_CLOUD_IMDS_IPS):
             continue
-        candidates.append(val)
+        try:
+            ip_obj = ipaddress.ip_address(host.split("%", 1)[0])
+            eff_ip = (
+                ip_obj.ipv4_mapped
+                if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped
+                else ip_obj
+            )
+            if (
+                eff_ip.is_loopback
+                or eff_ip.is_link_local
+                or eff_ip.is_unspecified
+                or eff_ip.is_multicast
+                or str(eff_ip) in _CLOUD_IMDS_IPS
+                or str(ip_obj) in _CLOUD_IMDS_IPS
+            ):
+                continue
+        except ValueError:
+            pass
+        if val not in candidates:
+            candidates.append(val)
     return candidates
+
+
+def _matches_configured_storage_origin(
+    url: str,
+    *,
+    allowed_public_bases: list[str] | None = None,
+    storage: StorageProvider | None = None,
+) -> bool:
+    clean = str(url or "").strip()
+    if not clean:
+        return False
+    clean_no_q = clean.split("?", 1)[0].split("#", 1)[0].lower()
+    bases = (
+        allowed_public_bases
+        if allowed_public_bases is not None
+        else _configured_public_storage_origins(storage=storage)
+    )
+    for base in bases:
+        if not base:
+            continue
+        base_low = str(base).strip().rstrip("/").lower()
+        if clean_no_q == base_low or clean_no_q.startswith(f"{base_low}/"):
+            return True
+    return False
 
 
 def validate_safe_studio_url(
     url: str,
     *,
     allowed_public_bases: list[str] | None = None,
+    storage: StorageProvider | None = None,
+    allow_configured_storage: bool = False,
 ) -> str:
     """Validate an external `http(s)://` URL against SSRF (rejecting `file://`, loopback, metadata, RFC1918)."""
     clean = str(url or "").strip()
@@ -232,9 +318,13 @@ def validate_safe_studio_url(
     if hostname in ("localhost", "localhost.localdomain", "metadata.google.internal"):
         raise ValueError("拒绝访问本地回环或元数据主机")
 
-    bases = allowed_public_bases if allowed_public_bases is not None else _configured_public_storage_origins()
-    matches_configured_storage = any(
-        clean == base or clean.startswith(f"{base}/") for base in bases if base
+    matches_configured_storage = bool(
+        allow_configured_storage
+        and _matches_configured_storage_origin(
+            clean,
+            allowed_public_bases=allowed_public_bases,
+            storage=storage,
+        )
     )
 
     # Check literal IP first
@@ -297,39 +387,57 @@ def resolve_internal_storage_path(
     *,
     storage: StorageProvider | None = None,
     object_key: str | None = None,
+    authorized_internal: bool = False,
 ) -> Path | None:
-    """If backed by `LocalStorageProvider`, safely resolve to a verified file inside `storage.root`."""
+    """If backed by `LocalStorageProvider`, safely resolve to a verified file inside `storage.root`.
+
+    Fail-closed by default: callers MUST explicitly authorize the storage object key (via
+    `app.storage.auth.is_storage_object_key_authorized`) and pass `authorized_internal=True`
+    before resolving any internal storage URL or object key.
+    """
     store = storage or get_storage_provider()
+    clean_url = str(url or "").strip()
+    raw_obj_key = str(object_key or "").strip() if object_key is not None else ""
+    is_internal_url = bool(clean_url and is_internal_storage_url(clean_url, storage=store))
+
+    if not authorized_internal:
+        if is_internal_url or raw_obj_key:
+            raise ValueError("拒绝未授权访问内部存储媒体资源")
+        return None
+
+    rel_candidates: list[str] = []
+    if raw_obj_key:
+        norm_ok = extract_storage_object_key(object_key=raw_obj_key, storage=store)
+        if norm_ok is None:
+            raise ValueError("拒绝越界或非法存储路径访问")
+        rel_candidates.append(norm_ok)
+
+    if is_internal_url:
+        url_key = extract_storage_object_key(clean_url, storage=store)
+        if url_key is None:
+            raise ValueError("拒绝越界或非法内部存储链接")
+        rel_candidates.append(url_key)
+
     local_root: Path | None = getattr(store, "root", None)
     if local_root is None:
         return None
     root_resolved = local_root.resolve()
 
-    rel_candidates: list[str] = []
-    if object_key and str(object_key).strip():
-        rel_candidates.append(str(object_key).strip().lstrip("/"))
-
-    clean_url = str(url or "").strip()
-    if clean_url:
-        url_no_q = clean_url.split("?", 1)[0].split("#", 1)[0]
-        pub_base = str(getattr(store, "public_base_url", "") or "").rstrip("/")
-        if pub_base and url_no_q.startswith(f"{pub_base}/"):
-            rel_candidates.append(unquote(url_no_q[len(pub_base) + 1 :]).lstrip("/"))
-        marker = "/static/storage/"
-        if marker in url_no_q:
-            idx = url_no_q.find(marker)
-            rel_candidates.append(unquote(url_no_q[idx + len(marker) :]).lstrip("/"))
-        elif url_no_q.startswith("static/storage/"):
-            rel_candidates.append(unquote(url_no_q[len("static/storage/") :]).lstrip("/"))
-
-    for rel in rel_candidates:
-        if not rel:
-            continue
-        cand = (root_resolved / rel).resolve()
-        try:
-            cand.relative_to(root_resolved)
-        except ValueError:
-            raise ValueError("拒绝越界存储路径访问") from None
+    for rel in dict.fromkeys(rel_candidates):
+        norm_rel = normalize_storage_object_key(rel)
+        if norm_rel is None:
+            raise ValueError("拒绝越界存储路径访问")
+        if hasattr(store, "_resolve_safe_path"):
+            try:
+                cand = store._resolve_safe_path(norm_rel)  # type: ignore[attr-defined]
+            except ValueError:
+                raise ValueError("拒绝越界存储路径访问") from None
+        else:
+            cand = (root_resolved / norm_rel).resolve()
+            try:
+                cand.relative_to(root_resolved)
+            except ValueError:
+                raise ValueError("拒绝越界存储路径访问") from None
         if cand.is_file():
             return cand
     return None
@@ -342,9 +450,16 @@ def load_studio_media_bytes_sync(
     object_key: str | None = None,
     max_bytes: int = STUDIO_MAX_MEDIA_BYTES,
     timeout_sec: float = 45.0,
+    authorized_internal: bool = False,
 ) -> tuple[bytes, str]:
-    """Synchronously load media `(bytes, mime_type)` via internal storage or SSRF-safe HTTP(S)."""
-    local_file = resolve_internal_storage_path(url, storage=storage, object_key=object_key)
+    """Synchronously load media `(bytes, mime_type)` via authorized internal storage or pinned SSRF-safe HTTP(S)."""
+    store = storage or get_storage_provider()
+    local_file = resolve_internal_storage_path(
+        url,
+        storage=store,
+        object_key=object_key,
+        authorized_internal=authorized_internal,
+    )
     if local_file is not None:
         sz = local_file.stat().st_size
         if sz > max_bytes:
@@ -353,18 +468,44 @@ def load_studio_media_bytes_sync(
         return local_file.read_bytes(), mime
 
     clean_url = str(url or "").strip()
+    orig_was_internal = bool(clean_url and is_internal_storage_url(clean_url, storage=store))
+    orig_key = (
+        extract_storage_object_key(clean_url, storage=store) if orig_was_internal else None
+    )
+    if orig_was_internal:
+        if not authorized_internal:
+            raise ValueError("拒绝未授权访问内部存储媒体资源")
+        if orig_key is None:
+            raise ValueError("拒绝越界或非法内部存储链接")
+        if getattr(store, "root", None) is not None:
+            raise ValueError("内部存储媒体文件不存在")
+
     if clean_url.startswith("data:"):
         header, _, b64_part = clean_url.partition(",")
         if ";base64" not in header or not b64_part:
             raise ValueError("不支持的 data URI 格式")
+        max_b64_len = ((max_bytes + 2) // 3) * 4 + 1024
+        if len(b64_part) > max_b64_len:
+            raise ValueError(f"内联媒体大小超出上限 ({max_bytes // (1024 * 1024)}MB)")
         mime = header[5:].split(";", 1)[0].strip() or "application/octet-stream"
-        raw = base64.b64decode(b64_part, validate=False)
+        try:
+            raw = base64.b64decode(b64_part, validate=False)
+        except Exception as exc:
+            raise ValueError("无效的 base64 内联媒体数据") from exc
         if len(raw) > max_bytes:
             raise ValueError(f"内联媒体大小超出上限 ({max_bytes // (1024 * 1024)}MB)")
         return raw, mime
 
-    current_url = validate_safe_studio_url(clean_url)
-    with httpx.Client(timeout=timeout_sec, follow_redirects=False, trust_env=False) as client:
+    current_url = validate_safe_studio_url(
+        clean_url,
+        storage=store,
+        allow_configured_storage=authorized_internal,
+    )
+    with create_ssrf_safe_sync_client(
+        timeout=timeout_sec,
+        follow_redirects=False,
+        allow_configured_storage=authorized_internal,
+    ) as client:
         for _hop in range(4):
             with client.stream("GET", current_url) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
@@ -372,9 +513,29 @@ def load_studio_media_bytes_sync(
                     if not loc:
                         raise ValueError("媒体重定向缺少目标地址")
                     next_url = str(httpx.URL(current_url).join(loc))
-                    current_url = validate_safe_studio_url(next_url)
+                    next_is_storage = is_internal_storage_url(
+                        next_url, storage=store
+                    ) or _matches_configured_storage_origin(next_url, storage=store)
+                    if next_is_storage:
+                        next_key = extract_storage_object_key(next_url, storage=store)
+                        if (
+                            not authorized_internal
+                            or not orig_was_internal
+                            or orig_key is None
+                            or next_key is None
+                            or next_key != orig_key
+                        ):
+                            raise ValueError("拒绝重定向至未授权内部存储地址")
+                    current_url = validate_safe_studio_url(
+                        next_url,
+                        storage=store,
+                        allow_configured_storage=bool(authorized_internal and orig_was_internal),
+                    )
                     continue
                 resp.raise_for_status()
+                clen_raw = (resp.headers.get("content-length") or "").strip()
+                if clen_raw.isdigit() and int(clen_raw) > max_bytes:
+                    raise ValueError(f"下载媒体超过大小上限 ({max_bytes // (1024 * 1024)}MB)")
                 chunks: list[bytes] = []
                 total = 0
                 for chunk in resp.iter_bytes(chunk_size=65536):
@@ -399,9 +560,15 @@ def load_studio_media_to_path_sync(
     object_key: str | None = None,
     max_bytes: int = STUDIO_MAX_MEDIA_BYTES,
     timeout_sec: float = 60.0,
+    authorized_internal: bool = False,
 ) -> Path:
-    """Resolve media to a local `Path` (reusing `LocalStorageProvider` file directly when available)."""
-    local_file = resolve_internal_storage_path(url, storage=storage, object_key=object_key)
+    """Resolve media to a local `Path` (reusing `LocalStorageProvider` file directly when authorized)."""
+    local_file = resolve_internal_storage_path(
+        url,
+        storage=storage,
+        object_key=object_key,
+        authorized_internal=authorized_internal,
+    )
     if local_file is not None:
         if local_file.stat().st_size > max_bytes:
             raise ValueError(f"媒体文件大小超出上限 ({max_bytes // (1024 * 1024)}MB)")
@@ -413,6 +580,7 @@ def load_studio_media_to_path_sync(
         object_key=object_key,
         max_bytes=max_bytes,
         timeout_sec=timeout_sec,
+        authorized_internal=authorized_internal,
     )
     ext = mimetypes.guess_extension(mime) or default_ext
     out_path = dest_dir / f"{filename_prefix}{ext}"
@@ -429,12 +597,30 @@ def _encode_pil_image(img: Image.Image) -> tuple[bytes, int, int, str]:
 
 
 def _opt_float(val: Any, default: float) -> float:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     try:
-        return float(val)
+        f = float(val)
+        return f if math.isfinite(f) else default
     except (TypeError, ValueError):
         return default
+
+
+def _require_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"无效的数值参数 {name}")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"无效的数值参数 {name}: {val!r}") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"参数 {name} 必须为有限数值")
+    return f
+
+
+def _require_finite_int(val: Any, name: str) -> int:
+    f = _require_finite_float(val, name)
+    return int(round(f))
 
 
 def _apply_2d_relight_sync(img: Image.Image, opts: dict[str, Any] | None) -> Image.Image:
@@ -537,19 +723,36 @@ def process_image_studio_sync(
 
     if mode == "crop":
         spec = crop_pct or {}
-        raw_x = float(spec.get("x", spec.get("left", 0.0)) or 0.0)
-        raw_y = float(spec.get("y", spec.get("top", 0.0)) or 0.0)
+        raw_x_in = spec.get("x", spec.get("left"))
+        raw_y_in = spec.get("y", spec.get("top"))
+        raw_x = 0.0 if raw_x_in in (None, "") else _require_finite_float(raw_x_in, "crop_pct.x")
+        raw_y = 0.0 if raw_y_in in (None, "") else _require_finite_float(raw_y_in, "crop_pct.y")
         raw_w_val = spec.get("w", spec.get("width"))
         raw_h_val = spec.get("h", spec.get("height"))
+        parsed_w = (
+            _require_finite_float(raw_w_val, "crop_pct.w")
+            if raw_w_val not in (None, "")
+            else None
+        )
+        parsed_h = (
+            _require_finite_float(raw_h_val, "crop_pct.h")
+            if raw_h_val not in (None, "")
+            else None
+        )
         present_vals = [raw_x, raw_y]
-        if raw_w_val is not None:
-            present_vals.append(float(raw_w_val))
-        if raw_h_val is not None:
-            present_vals.append(float(raw_h_val))
-        # Auto-detect `0..1` normalized coordinates (e.g. `{x:0.1, y:0.1, w:0.8, h:0.8}`) vs `0..100` pct
+        if parsed_w is not None:
+            present_vals.append(parsed_w)
+        if parsed_h is not None:
+            present_vals.append(parsed_h)
+        # Auto-detect `0..1` normalized coordinates (e.g. `{x:0.1, y:0.1, w:0.8, h:0.8}`) vs `0..100` pct,
+        # requiring at least one strictly fractional `(0, 1)` coordinate so `{w:1, h:1}` means 1%, NOT 100%!
         scale = (
             100.0
-            if (any(v > 0.0 for v in present_vals) and max(present_vals) <= 1.0)
+            if (
+                any(0.0 < v < 1.0 for v in present_vals)
+                and min(present_vals) >= 0.0
+                and max(present_vals) <= 1.0
+            )
             else 1.0
         )
         px = max(0.0, min(99.0, raw_x * scale))
@@ -558,14 +761,14 @@ def process_image_studio_sync(
             1.0,
             min(
                 100.0 - px,
-                float(raw_w_val) * scale if raw_w_val is not None else (100.0 - px),
+                parsed_w * scale if parsed_w is not None else (100.0 - px),
             ),
         )
         ph = max(
             1.0,
             min(
                 100.0 - py,
-                float(raw_h_val) * scale if raw_h_val is not None else (100.0 - py),
+                parsed_h * scale if parsed_h is not None else (100.0 - py),
             ),
         )
 
@@ -580,17 +783,16 @@ def process_image_studio_sync(
         ts = target_size or {}
         raw_tw = ts.get("w", ts.get("width"))
         raw_th = ts.get("h", ts.get("height"))
-        if raw_tw is None and raw_th is None:
+        if raw_tw in (None, "") and raw_th in (None, ""):
             raise ValueError("resize 模式需要提供 target_size={'w': ..., 'h': ...}")
-        if raw_tw is not None and raw_th is not None:
-            tw = int(raw_tw)
-            th = int(raw_th)
-        elif raw_tw is not None:
-            tw = int(raw_tw)
+        if raw_tw not in (None, "") and raw_th not in (None, ""):
+            tw = _require_finite_int(raw_tw, "target_size.w")
+            th = _require_finite_int(raw_th, "target_size.h")
+        elif raw_tw not in (None, ""):
+            tw = _require_finite_int(raw_tw, "target_size.w")
             th = round(tw * orig_h / orig_w)
         else:
-            assert raw_th is not None
-            th = int(raw_th)
+            th = _require_finite_int(raw_th, "target_size.h")
             tw = round(th * orig_w / orig_h)
         tw = max(16, min(4096, tw))
         th = max(16, min(4096, th))
@@ -628,7 +830,7 @@ def extract_video_frame_sync(
     if which == "first":
         attempts.append(["-ss", "0.000", "-i", str(video_path.resolve())])
     elif which == "timestamp" or (timestamp_sec is not None and which != "last"):
-        ts = max(0.0, float(timestamp_sec or 0.0))
+        ts = max(0.0, _opt_float(timestamp_sec, 0.0))
         if duration > 0.0:
             ts = min(ts, max(0.0, duration - 0.05))
         attempts.append(["-ss", f"{ts:.3f}", "-i", str(video_path.resolve())])

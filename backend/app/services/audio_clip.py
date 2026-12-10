@@ -316,10 +316,16 @@ async def execute_node_audio_clip(
         reset_subprocess_cancel_token(ctx_tok)
 
     if payload.mode == "process":
+        is_personal_export = (not payload.save_to_canvas) and bool(requester_user_id)
+        audio_category = (
+            f"users/{requester_user_id}/exports/audio_clips"
+            if is_personal_export
+            else f"canvas/{canvas_id}/audio_clips"
+        )
         out_mime = "audio/mpeg" if payload.output_format == "mp3" else "audio/wav"
         out_ext = ".mp3" if payload.output_format == "mp3" else ".wav"
         obj_key = store.build_object_key(
-            category=f"canvas/{canvas_id}/audio_clips",
+            category=audio_category,
             filename=f"audio_clip{out_ext}",
             content_type=out_mime,
         )
@@ -328,7 +334,7 @@ async def execute_node_audio_clip(
         new_nid = generate_id("nod") if payload.save_to_canvas else None
         new_title = f"{base_title} · 音频精修"[:200]
         asset = Asset(
-            canvas_id=canvas_id,
+            canvas_id=None if is_personal_export else canvas_id,
             media_type="audio",
             storage_provider=stored.provider,
             object_key=stored.object_key,
@@ -338,10 +344,11 @@ async def execute_node_audio_clip(
             file_size=stored.size,
             meta={
                 "user_id": requester_user_id,
-                "source_node_id": new_nid or node.id,
+                "source_node_id": None if is_personal_export else (new_nid or node.id),
                 "title": new_title,
                 "prompt": "FFmpeg 音频精修",
                 "saved": False,
+                **({"export_only": True} if is_personal_export else {}),
             },
         )
         db.add(asset)

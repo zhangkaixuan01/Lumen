@@ -38,6 +38,7 @@ import {
 } from '@/api';
 import {
   DrawerDeleteConfirmationCards,
+  formatConfirmResolvedToast,
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
 import {
@@ -111,6 +112,8 @@ import {
 } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  markRunTerminated,
+  parseChangesetSummary,
   placeAgentCursorForSend,
   type QueuedSteerItem,
   resolveThreadIdForRun,
@@ -169,6 +172,10 @@ function shouldPreferNodeForTitle(
   return candIdx >= existIdx;
 }
 
+function escapeMentionPattern(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function resolvePromptCharacterIds(
   text: string,
   cards: CharacterCardItem[],
@@ -184,38 +191,111 @@ function resolvePromptCharacterIds(
   }
 
   const pickedSet = new Set(composerPickedIds);
-  const sortedCards = [...cards]
-    .filter((c) => Boolean(c.id && c.name?.trim()))
-    .sort((a, b) => b.name.trim().length - a.name.trim().length);
-
-  const consumedSpans: [number, number][] = [];
-  const isOverlapping = (start: number, end: number) =>
-    consumedSpans.some(([s, e]) => start < e && end > s);
-
-  for (const card of sortedCards) {
-    const name = card.name.trim();
-    if (!name) continue;
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const tokenRe = new RegExp(`@${escaped}${buildMentionRightGuard(name)}`, 'g');
-    let matchedAt = false;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(text)) !== null) {
-      const idx = m.index;
-      const end = idx + m[0].length;
-      if (!isOverlapping(idx, end)) {
-        consumedSpans.push([idx, end]);
-        matchedAt = true;
+  const tokenEntries: { token: string; cardId: string; isPrimary: boolean }[] = [];
+  for (const card of cards) {
+    if (!card?.id) continue;
+    const primary = (card.name || '').trim().replace(/^@+/, '');
+    if (primary) {
+      tokenEntries.push({ token: primary, cardId: card.id, isPrimary: true });
+    }
+    for (const rawAlias of card.aliases ?? []) {
+      const alias = (rawAlias || '').trim().replace(/^@+/, '');
+      if (alias && alias.toLowerCase() !== primary.toLowerCase()) {
+        tokenEntries.push({ token: alias, cardId: card.id, isPrimary: false });
       }
     }
-    if (matchedAt) {
-      resolved.add(card.id);
-      continue;
+  }
+  if (tokenEntries.length === 0) {
+    return Array.from(resolved);
+  }
+
+  tokenEntries.sort((a, b) => {
+    if (b.token.length !== a.token.length) return b.token.length - a.token.length;
+    const aPicked = Number(pickedSet.has(a.cardId));
+    const bPicked = Number(pickedSet.has(b.cardId));
+    if (bPicked !== aPicked) return bPicked - aPicked;
+    return Number(b.isPrimary) - Number(a.isPrimary);
+  });
+
+  const tokenToCardId = new Map<string, string>();
+  for (const entry of tokenEntries) {
+    const lower = entry.token.toLowerCase();
+    if (!tokenToCardId.has(lower)) {
+      tokenToCardId.set(lower, entry.cardId);
     }
-    if (
-      pickedSet.has(card.id) &&
-      (text.includes(`[${name}]`) || text.includes(`「${name}」`) || text.includes(name))
-    ) {
-      resolved.add(card.id);
+  }
+
+  const claimed = new Array<boolean>(text.length).fill(false);
+  const isClaimed = (start: number, end: number): boolean => {
+    for (let i = start; i < end; i += 1) {
+      if (claimed[i]) return true;
+    }
+    return false;
+  };
+  const claim = (start: number, end: number): void => {
+    for (let i = start; i < end; i += 1) {
+      claimed[i] = true;
+    }
+  };
+
+  const orderedTokens = Array.from(tokenToCardId.keys());
+  const atAltPattern = orderedTokens
+    .map((tok) => `${escapeMentionPattern(tok)}${buildMentionRightGuard(tok)}`)
+    .join('|');
+  if (atAltPattern) {
+    const atRe = new RegExp(`@(${atAltPattern})`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = atRe.exec(text)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (isClaimed(start, end)) continue;
+      const cid = tokenToCardId.get((m[1] || '').toLowerCase());
+      if (cid) {
+        claim(start, end);
+        resolved.add(cid);
+      }
+    }
+  }
+
+  const delimAltPattern = orderedTokens.map((tok) => escapeMentionPattern(tok)).join('|');
+  if (delimAltPattern) {
+    for (const pat of [
+      `\\[(${delimAltPattern})\\]`,
+      `「(${delimAltPattern})」`,
+      `【(${delimAltPattern})】`,
+    ]) {
+      const delimRe = new RegExp(pat, 'gi');
+      let m: RegExpExecArray | null;
+      while ((m = delimRe.exec(text)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (isClaimed(start, end)) continue;
+        const cid = tokenToCardId.get((m[1] || '').toLowerCase());
+        if (cid) {
+          claim(start, end);
+          resolved.add(cid);
+        }
+      }
+    }
+  }
+
+  // Fallback for composer-picked characters ONLY against unclaimed text spans
+  if (pickedSet.size > 0) {
+    for (const { token, cardId } of tokenEntries) {
+      if (!pickedSet.has(cardId)) continue;
+      const escaped = escapeMentionPattern(token);
+      const leftGuard = /^[A-Za-z0-9_]/.test(token) ? '(?<![A-Za-z0-9_])' : '';
+      const rightGuard = buildMentionRightGuard(token);
+      const tokRe = new RegExp(`${leftGuard}${escaped}${rightGuard}`, 'gi');
+      let m: RegExpExecArray | null;
+      while ((m = tokRe.exec(text)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (!isClaimed(start, end)) {
+          claim(start, end);
+          resolved.add(cardId);
+        }
+      }
     }
   }
 
@@ -1137,14 +1217,16 @@ export function MainChatDrawer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || revertingRunId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || revertingRunId) return;
     if (isRunBusy) {
       showToast('任务正在运行中，请先停止后再撤销', 'warning');
       return;
     }
     setRevertingRunId(runId);
     try {
-      const res = await revertReceptionRunApi(activeCanvasId, runId);
+      const res = await revertReceptionRunApi(originCanvasId, runId);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const skippedList = res.skipped ?? [];
       const skippedSummary =
         skippedList.length > 0
@@ -1154,7 +1236,7 @@ export function MainChatDrawer({
         showToast(
           skippedSummary
             ? `未能撤销任何变更（跳过 ${skippedList.length} 项：${skippedSummary}）`
-            : '没有可撤销的画布操作',
+            : '没有可撤销的操作',
           'warning',
         );
         return;
@@ -1162,11 +1244,12 @@ export function MainChatDrawer({
       markRunMessagesReverted(runId);
       showToast(
         skippedSummary
-          ? `已撤销 ${res.reverted} 项画布操作；跳过 ${skippedList.length} 项（${skippedSummary}）`
-          : `已撤销 ${res.reverted} 项画布操作`,
+          ? `已撤销 ${res.reverted} 项操作；跳过 ${skippedList.length} 项（${skippedSummary}）`
+          : `已撤销 ${res.reverted} 项操作`,
         skippedList.length > 0 ? 'warning' : 'success',
       );
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
     } finally {
       setRevertingRunId(null);
@@ -1181,7 +1264,8 @@ export function MainChatDrawer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
     if (opts?.approvedTaskIds && opts.approvedTaskIds.length === 0) {
       await handleRejectRun(runId);
       return;
@@ -1193,7 +1277,9 @@ export function MainChatDrawer({
     setApprovingRunId(runId);
     try {
       await flushPendingNodeMutations();
-      const res = await approveRunGenerationsApi(activeCanvasId, runId, opts);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const res = await approveRunGenerationsApi(originCanvasId, runId, opts);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const rt = useRuntimeStore.getState();
       rt.setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -1214,6 +1300,7 @@ export function MainChatDrawer({
             : '已确认，继续生成...',
       });
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
     } finally {
       setApprovingRunId((cur) => (cur === runId ? null : cur));
@@ -1225,14 +1312,16 @@ export function MainChatDrawer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
     const targetTid = resolveThreadIdForRun(
       runId,
       currentThread?.id ?? activeThreadId ?? receptionThread?.id,
     );
     setRejectingRunId(runId);
     try {
-      await rejectRunGenerationsApi(activeCanvasId, runId);
+      await rejectRunGenerationsApi(originCanvasId, runId);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const rt = useRuntimeStore.getState();
       rt.setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -1250,6 +1339,7 @@ export function MainChatDrawer({
       });
       showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
     } finally {
       setRejectingRunId((cur) => (cur === runId ? null : cur));
@@ -1261,18 +1351,28 @@ export function MainChatDrawer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !runId || confirmingRequestId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !runId || confirmingRequestId) return;
+    const conf = useRuntimeStore
+      .getState()
+      .pendingConfirmations.find((c) => c.requestId === requestId);
     setConfirmingRequestId(requestId);
     try {
-      const res = await confirmAgentActionApi(activeCanvasId, runId, requestId, approve);
+      const res = await confirmAgentActionApi(originCanvasId, runId, requestId, approve);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       resolvePendingConfirmation(requestId, res.approved);
-      if (res.approved) {
-        const cnt = res.deleted_node_ids?.length ?? 0;
-        showToast(cnt > 0 ? `已删除 ${cnt} 个节点（支持撤销）` : '已确认执行删除', 'success');
-      } else {
-        showToast('已取消该删除请求', 'info');
+      const summary = parseChangesetSummary(res.changeset_summary);
+      if (summary && summary.total > 0) {
+        useRuntimeStore.getState().patchRunChangesetSummary(runId, summary);
       }
+      const deletedCount =
+        res.deleted_count ?? res.deleted_ids?.length ?? res.deleted_node_ids?.length ?? 0;
+      showToast(
+        formatConfirmResolvedToast(res.kind ?? conf?.kind, deletedCount, res.approved),
+        res.approved ? 'success' : 'info',
+      );
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '处理确认失败', 'warning');
     } finally {
       setConfirmingRequestId(null);
@@ -1284,11 +1384,13 @@ export function MainChatDrawer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (!activeCanvasId || !currentThread || compactingThread || isRunBusy) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || !currentThread || compactingThread || isRunBusy) return;
     const tid = currentThread.id;
     setCompactingThread(true);
     try {
-      const res = await compactThreadMemoryApi(activeCanvasId, tid);
+      const res = await compactThreadMemoryApi(originCanvasId, tid);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const freshPrev = useRuntimeStore.getState().threadContextUsage[tid];
       const nextCompactedCount =
         typeof res.compacted_count === 'number'
@@ -1338,6 +1440,7 @@ export function MainChatDrawer({
       }
       setThreadMenuOpen(false);
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '压缩整理记忆失败', 'warning');
     } finally {
       setCompactingThread(false);
@@ -1353,6 +1456,7 @@ export function MainChatDrawer({
       return;
     }
     if (busySteerId) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     const targetRunId =
       steer.runId ||
       (threadRunId && threadRunId !== 'pending' ? threadRunId : null) ||
@@ -1361,9 +1465,10 @@ export function MainChatDrawer({
 
     setBusySteerId(steer.id);
     try {
-      if (activeCanvasId && targetRunId && !steer.id.startsWith('steer_')) {
-        await deleteQueuedSteerApi(activeCanvasId, targetRunId, steer.id);
+      if (originCanvasId && targetRunId && !steer.id.startsWith('steer_')) {
+        await deleteQueuedSteerApi(originCanvasId, targetRunId, steer.id);
       }
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       removeQueuedSteer(steer.id, { threadId: targetTid, content: steer.content });
       if (restoreToInput) {
         setInput((prev) =>
@@ -1379,6 +1484,7 @@ export function MainChatDrawer({
         });
       }
     } catch (err) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const errMsg = err instanceof Error ? err.message : '移除排队插话失败';
       const isAlreadyConsumed =
         errMsg.includes('409') ||
@@ -1587,6 +1693,18 @@ export function MainChatDrawer({
     });
   };
 
+  const pendingLaunchByThreadRef = useRef<Map<string, string>>(new Map());
+  const cancelledLaunchIdsRef = useRef<Set<string>>(new Set());
+  const sendPromptRef = useRef<
+    (
+      rawText: string,
+      explicitNodeIds?: string[],
+      bypassByok?: boolean,
+      fromComposer?: boolean,
+      retryOpts?: SendPromptOptions,
+    ) => Promise<boolean>
+  >(async () => false);
+
   const sendPrompt = async (
     rawText: string,
     explicitNodeIds?: string[],
@@ -1614,7 +1732,8 @@ export function MainChatDrawer({
       (firstFileName
         ? `基于参考素材「${firstFileName}」进行画布分析与创作`
         : '');
-    if (!text || !activeCanvasId) return false;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!text || !originCanvasId) return false;
 
     const baseNodeIds = explicitNodeIds ?? effectiveComposerRefIds;
     const submittedAnchor =
@@ -1639,7 +1758,9 @@ export function MainChatDrawer({
       useRuntimeStore
         .getState()
         .setPendingByokAction(() =>
-          sendPrompt(rawText, explicitNodeIds, true, fromComposer, retryOpts).then(() => undefined),
+          sendPromptRef.current(rawText, explicitNodeIds, true, fromComposer, retryOpts).then(
+            () => undefined,
+          ),
         );
       showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
       openSettingsModal(true, 'providers');
@@ -1667,6 +1788,9 @@ export function MainChatDrawer({
             return uploaded ? { item, asset: uploaded } : null;
           }),
         );
+        if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+          return false;
+        }
         if (results.some((r) => r === null)) {
           showToast('部分素材上传失败，请点击重试后再发送', 'warning');
           return false;
@@ -1679,6 +1803,10 @@ export function MainChatDrawer({
           setAwaitingSendUploads(false);
         }
       }
+    }
+
+    if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+      return false;
     }
 
     const uploadedNodeIds: string[] = [];
@@ -1754,12 +1882,20 @@ export function MainChatDrawer({
     isNearBottomRef.current = true;
 
     const targetThreadId = currentThread?.id ?? receptionThread?.id ?? '';
+    const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const launchKey = targetThreadId || '__default__';
+    pendingLaunchByThreadRef.current.set(launchKey, launchId);
+    useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
+
     useRuntimeStore.getState().setLastSubmittedPrompt({
       text,
       selectedNodeIds: boundNodeIds,
       pointAnchor: submittedAnchor ?? undefined,
       characterIds: resolvedCharacterIds.length > 0 ? resolvedCharacterIds : undefined,
       ...(submittedAnnotations ? { rawAnnotations: submittedAnnotations } : {}),
+      ...(wireAttachments.length > 0
+        ? { attachments: wireAttachments as unknown as MessageAttachmentItem[] }
+        : {}),
     });
     useRuntimeStore.getState().dismissFloatingAgentCard();
 
@@ -1798,8 +1934,16 @@ export function MainChatDrawer({
 
     try {
       await flushPendingNodeMutations();
+      const rtPreFlight = useRuntimeStore.getState();
+      if (
+        useCanvasStore.getState().activeCanvasId !== originCanvasId ||
+        cancelledLaunchIdsRef.current.has(launchId) ||
+        rtPreFlight.isPendingLaunchCancelled(launchKey, launchId)
+      ) {
+        return false;
+      }
       const viewportRect = resolveViewportFlowRect();
-      const res = await triggerReceptionRun(activeCanvasId, text, {
+      const res = await triggerReceptionRun(originCanvasId, text, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: boundNodeIds,
         attachments: wireAttachments,
@@ -1808,16 +1952,37 @@ export function MainChatDrawer({
         ...(viewportRect ? { viewportRect } : {}),
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       });
+      const resolvedTid = res.thread_id || targetThreadId;
+      const rtNow = useRuntimeStore.getState();
+      const launchCancelled =
+        cancelledLaunchIdsRef.current.has(launchId) ||
+        rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
+        Boolean(
+          resolvedTid &&
+            resolvedTid !== launchKey &&
+            rtNow.isPendingLaunchCancelled(resolvedTid, launchId),
+        );
+      const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
+      if (launchCancelled) {
+        if (res.run_id) {
+          markRunTerminated(res.run_id);
+          void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
+        }
+        if (!canvasChanged && res.message_id && resolvedTid) {
+          reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+        }
+        return false;
+      }
+      if (canvasChanged) return false;
       if (res.thread_title && res.thread_id) {
         updateThreadTitle(res.thread_id, res.thread_title);
       }
-      if (res.message_id && (res.thread_id || targetThreadId)) {
-        reconcileUserMessageId(res.thread_id || targetThreadId, tempMsgId, res.message_id);
+      if (res.message_id && resolvedTid) {
+        reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
       if (res.status === 'queued') {
         showToast('已排队，将在下一步处理你的插话', 'info');
       } else {
-        const resolvedTid = res.thread_id || targetThreadId;
         setActiveRun(res.run_id, res.status, resolvedTid || undefined);
         if (resolvedTid) {
           startThreadStreaming(resolvedTid, res.run_id);
@@ -1825,6 +1990,7 @@ export function MainChatDrawer({
       }
       return true;
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const msg = err instanceof Error ? err.message : '发送失败，请检查配置后重试';
       if (targetThreadId && !isRunBusy) {
         clearThreadStreaming(targetThreadId);
@@ -1840,6 +2006,11 @@ export function MainChatDrawer({
         });
       }
       return false;
+    } finally {
+      cancelledLaunchIdsRef.current.delete(launchId);
+      if (pendingLaunchByThreadRef.current.get(launchKey) === launchId) {
+        pendingLaunchByThreadRef.current.delete(launchKey);
+      }
     }
   };
 
@@ -1848,9 +2019,18 @@ export function MainChatDrawer({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     const targetTid = currentThread?.id;
     const targetRid = threadRunId && threadRunId !== 'pending' ? threadRunId : null;
     const rt = useRuntimeStore.getState();
+    const launchKey = targetTid || '__default__';
+    const pendingLaunchId = pendingLaunchByThreadRef.current.get(launchKey);
+    if (pendingLaunchId) {
+      cancelledLaunchIdsRef.current.add(pendingLaunchId);
+      rt.markPendingLaunchCancelled(launchKey, pendingLaunchId);
+    } else {
+      rt.markPendingLaunchCancelled(launchKey);
+    }
     if (targetTid) {
       rt.clearThreadStreaming(targetTid);
       rt.clearQueuedSteers(targetTid);
@@ -1867,11 +2047,10 @@ export function MainChatDrawer({
     rt.clearActiveRunAnnotations(targetRid || undefined);
     rt.setAgentCursor(null);
     setActiveRun(targetRid, 'cancelled', targetTid);
-    if (!activeCanvasId || !targetRid) return;
-    await stopReceptionRunApi(activeCanvasId, targetRid).catch(() => {});
+    if (!originCanvasId || !targetRid) return;
+    await stopReceptionRunApi(originCanvasId, targetRid).catch(() => {});
   };
 
-  const sendPromptRef = useRef(sendPrompt);
   sendPromptRef.current = sendPrompt;
 
   const handleRevertRunRef = useRef(handleRevertRun);

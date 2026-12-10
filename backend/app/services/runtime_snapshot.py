@@ -1,14 +1,12 @@
-"""Canvas Runtime Snapshot assembly and orphan-run auto-healing service."""
+"""Canvas Runtime Snapshot assembly service (strictly read-only)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.character_cards import merge_production_bible
 from app.agents.context import (
@@ -16,39 +14,30 @@ from app.agents.context import (
     project_thread_context_tokens,
     resolve_compact_spec,
 )
-from app.agents.deps import RunCostTracker
-from app.core.events import CanvasEvent
-from app.core.redis import (
-    get_redis,
-    is_node_locked,
-    node_lock_key,
-    run_lease_key,
-    set_run_cancelled,
-)
-from app.models.canvas import Canvas, CanvasNode
+from app.models.canvas import Canvas
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
-from app.orchestration.lease import _recompute_task_costs_ssot
 from app.schemas.canvas import MessageRead, ThreadRead
 
-_ORIG_IS_NODE_LOCKED = is_node_locked
-_ORIG_GET_REDIS = get_redis
 
-
-async def _check_node_locked_fail_closed(node_id: str, redis_conn: Any = None) -> bool:
-    if is_node_locked is not _ORIG_IS_NODE_LOCKED or (
-        get_redis is _ORIG_GET_REDIS and redis_conn is None
-    ):
-        try:
-            return await is_node_locked(node_id, default_on_error=True)
-        except TypeError:
-            return await is_node_locked(node_id)
-    try:
-        conn = redis_conn if redis_conn is not None else get_redis()
-        return bool(await conn.exists(node_lock_key(node_id)))
-    except Exception:
+def _is_confirm_visible_to_user(
+    cfm: dict[str, Any],
+    *,
+    run_requester_user_id: str | None,
+    current_user_id: str | None,
+) -> bool:
+    """Enforce requester privacy isolation on pending confirmation cards in shared team canvases."""
+    if not current_user_id:
         return True
+    kind = str(cfm.get("kind") or "delete_nodes").strip().lower()
+    explicit_req_uid = str(cfm.get("requester_user_id") or "").strip() or None
+    if explicit_req_uid is not None:
+        return explicit_req_uid == current_user_id
+    if kind in ("delete_assets", "delete_templates"):
+        fallback_req_uid = str(run_requester_user_id or "").strip() or None
+        return bool(fallback_req_uid and fallback_req_uid == current_user_id)
+    return True
 
 
 async def build_canvas_runtime_snapshot(
@@ -107,200 +96,9 @@ async def build_canvas_runtime_snapshot(
             )
         ).all()
     )
-    now_utc = datetime.now(UTC)
-    healed_orphan = False
-    redis_conn = None
-    healed_node_events: list[tuple[str, str, str]] = []
-    healed_task_events: list[tuple[str, str | None, str]] = []
-    healed_run_events: list[tuple[str, str | None, str | None]] = []
-    for r in recent_runs:
-        if r.status in ("planning", "running"):
-            upd_ts = r.updated_at or r.created_at
-            if upd_ts and upd_ts.tzinfo is None:
-                upd_ts = upd_ts.replace(tzinfo=UTC)
-            age_sec = (now_utc - upd_ts).total_seconds() if upd_ts else 999.0
-            if age_sec > 180.0:
-                try:
-                    if redis_conn is None:
-                        redis_conn = get_redis()
-                    has_lease = bool(await redis_conn.exists(run_lease_key(r.id)))
-                except Exception:
-                    has_lease = True
-                if not has_lease:
-                    try:
-                        await set_run_cancelled(r.id)
-                    except Exception:
-                        pass
-                    r.status = "cancelled"
-                    orphan_tasks = list(
-                        (
-                            await db.scalars(
-                                select(TaskItem).where(
-                                    TaskItem.run_id == r.id,
-                                    TaskItem.status.in_(("pending", "ready", "running")),
-                                )
-                            )
-                        ).all()
-                    )
-                    for ot in orphan_tasks:
-                        if (
-                            ot.status == "running"
-                            and ot.target_node_id
-                            and await _check_node_locked_fail_closed(ot.target_node_id, redis_conn)
-                        ):
-                            continue
-                        ot.status = "cancelled"
-                        healed_task_events.append((r.id, ot.target_node_id, ot.id))
-                        if ot.target_node_id:
-                            nd = await db.get(CanvasNode, ot.target_node_id)
-                            if nd is not None and nd.status in (
-                                "queued",
-                                "planning",
-                                "needs_review",
-                                "generating",
-                            ):
-                                nd.status = (
-                                    "done"
-                                    if bool(
-                                        (nd.output or {}).get("url")
-                                        or str((nd.output or {}).get("text") or "").strip()
-                                    )
-                                    else "idle"
-                                )
-                                healed_node_events.append((r.id, nd.id, nd.status))
-                    await db.flush()
-                    rst = dict(r.state or {})
-                    rst["lease_epoch"] = int(rst.get("lease_epoch") or 0) + 1
-                    cost_obj = RunCostTracker.from_dict(rst.get("cost"))
-                    gen_cny, res_cny = await _recompute_task_costs_ssot(db, r.id)
-                    cost_obj.generation_cny = gen_cny
-                    cost_obj.reserved_cny = res_cny
-                    rst["cost"] = cost_obj.to_dict()
-                    r.state = rst
-                    flag_modified(r, "state")
-                    req_uid = (rst.get("run_config") or {}).get("requester_user_id")
-                    healed_run_events.append((r.id, r.thread_id, req_uid))
-                    healed_orphan = True
-    # Heal stale (>10m, unlocked, no active TaskItem) orphan `CanvasNode.status == "generating"` nodes
-    if graph_preloaded:
-        has_generating_in_mem = any(nd.status == "generating" for nd in (canvas.nodes or ()))
-        stale_gen_nodes = (
-            list(
-                (
-                    await db.scalars(
-                        select(CanvasNode)
-                        .where(CanvasNode.canvas_id == canvas_id, CanvasNode.status == "generating")
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            if has_generating_in_mem
-            else []
-        )
-    else:
-        stale_gen_nodes = list(
-            (
-                await db.scalars(
-                    select(CanvasNode)
-                    .where(CanvasNode.canvas_id == canvas_id, CanvasNode.status == "generating")
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
-    healed_orphan_gen_nodes: list[tuple[str, str, str]] = []
-    for gnd in stale_gen_nodes:
-        g_ts = gnd.updated_at or gnd.created_at
-        if g_ts and g_ts.tzinfo is None:
-            g_ts = g_ts.replace(tzinfo=UTC)
-        g_age_sec = (now_utc - g_ts).total_seconds() if g_ts else 999.0
-        if g_age_sec <= 600.0:
-            continue
-        if await _check_node_locked_fail_closed(gnd.id, redis_conn):
-            continue
-        active_ti_id = await db.scalar(
-            select(TaskItem.id)
-            .where(
-                TaskItem.target_node_id == gnd.id,
-                TaskItem.status.in_(("pending", "ready", "running")),
-            )
-            .limit(1)
-        )
-        if active_ti_id is not None:
-            continue
-        g_out = dict(gnd.output or {})
-        orphan_err = "后台任务异常中断，已自动解除占用"
-        gnd.status = "failed"
-        gnd.output = {**g_out, "error": orphan_err}
-        flag_modified(gnd, "output")
-        healed_orphan_gen_nodes.append((gnd.id, gnd.status, orphan_err))
-        healed_orphan = True
-
-    if healed_orphan:
-        await db.commit()
-        for g_nid, g_status, g_err in healed_orphan_gen_nodes:
-            try:
-                await _canvases_api.publish_canvas_event(
-                    canvas_id,
-                    CanvasEvent(
-                        type="node.status",
-                        canvas_id=canvas_id,
-                        node_id=g_nid,
-                        data={
-                            "status": g_status,
-                            "progress": 0,
-                            "error": g_err,
-                            "message": g_err,
-                        },
-                    ),
-                )
-            except Exception:
-                pass
-        for rid, nid, n_status in healed_node_events:
-            try:
-                await _canvases_api.publish_canvas_event(
-                    canvas_id,
-                    CanvasEvent(
-                        type="node.status",
-                        canvas_id=canvas_id,
-                        run_id=rid,
-                        node_id=nid,
-                        data={"status": n_status, "progress": 0, "message": "超时未响应已自动清理"},
-                    ),
-                )
-            except Exception:
-                pass
-        for rid, nid, tid in healed_task_events:
-            try:
-                await _canvases_api.publish_canvas_event(
-                    canvas_id,
-                    CanvasEvent(
-                        type="task.item.updated",
-                        canvas_id=canvas_id,
-                        run_id=rid,
-                        node_id=nid,
-                        data={"task_id": tid, "status": "cancelled", "progress": 0},
-                    ),
-                )
-            except Exception:
-                pass
-        for rid, thd_id, req_uid in healed_run_events:
-            try:
-                await _canvases_api.publish_canvas_event(
-                    canvas_id,
-                    CanvasEvent(
-                        type="run.stopped",
-                        canvas_id=canvas_id,
-                        run_id=rid,
-                        thread_id=thd_id,
-                        data={
-                            "status": "cancelled",
-                            "run_id": rid,
-                            "requester_user_id": req_uid,
-                        },
-                    ),
-                )
-            except Exception:
-                pass
+    # Read-only snapshot: never mutate Run/Task/Node state on GET /bootstrap or GET /runtime!
+    # Orphan cleanup is exclusively owned by leader-locked `cron_recover_orphaned_work`.
+    _ = graph_preloaded
 
     run_thread_map = {r.id: r.thread_id for r in recent_runs}
     latest_run = recent_runs[0] if recent_runs else None
@@ -363,10 +161,18 @@ async def build_canvas_runtime_snapshot(
             scoped_items = pending_items
         p_titles = [ti["title"] for ti in scoped_items]
         p_ids = [ti["id"] for ti in scoped_items]
+        ar_run_cfg = ar_state.get("run_config") if isinstance(ar_state.get("run_config"), dict) else {}
+        ar_req_uid = str(ar_run_cfg.get("requester_user_id") or "").strip() or None
         ar_cfms = [
             {**c, "run_id": ar.id, "thread_id": ar.thread_id}
             for c in list(ar_state.get("pending_confirmations") or [])
-            if c.get("status") == "pending"
+            if isinstance(c, dict)
+            and c.get("status") == "pending"
+            and _is_confirm_visible_to_user(
+                c,
+                run_requester_user_id=ar_req_uid,
+                current_user_id=current_user_id,
+            )
         ]
         ar_steers = [
             {
@@ -410,9 +216,22 @@ async def build_canvas_runtime_snapshot(
         rst = dict(r.state or {})
         if rst.get("reverted"):
             continue
+        r_run_cfg = rst.get("run_config") if isinstance(rst.get("run_config"), dict) else {}
+        r_req_uid = str(r_run_cfg.get("requester_user_id") or "").strip() or None
         for c in list(rst.get("pending_confirmations") or []):
+            if not isinstance(c, dict):
+                continue
             req_id = str(c.get("request_id") or "")
-            if c.get("status") == "pending" and req_id and req_id not in seen_cfm_ids:
+            if (
+                c.get("status") == "pending"
+                and req_id
+                and req_id not in seen_cfm_ids
+                and _is_confirm_visible_to_user(
+                    c,
+                    run_requester_user_id=r_req_uid,
+                    current_user_id=current_user_id,
+                )
+            ):
                 seen_cfm_ids.add(req_id)
                 all_pending_confirmations.append({**c, "run_id": r.id, "thread_id": r.thread_id})
 
@@ -457,24 +276,25 @@ async def build_canvas_runtime_snapshot(
     folder_access_role: str | None = None
     folder_pending_request_id: str | None = None
     if folder is not None:
-        eff_uid = current_user_id if current_user_id is not None else canvas.user_id
-        if eff_uid:
-            folder_can_edit, folder_access_role = await resolve_folder_access(db, folder, eff_uid)
+        if current_user_id:
+            folder_can_edit, folder_access_role = await resolve_folder_access(
+                db, folder, current_user_id
+            )
             if not folder_can_edit and folder.space_type == "team":
                 folder_pending_request_id = await db.scalar(
                     select(EditPermissionRequest.id)
                     .where(
                         EditPermissionRequest.resource_type == "folder",
                         EditPermissionRequest.resource_id == folder.id,
-                        EditPermissionRequest.requester_user_id == eff_uid,
+                        EditPermissionRequest.requester_user_id == current_user_id,
                         EditPermissionRequest.status == "pending",
                     )
                     .order_by(EditPermissionRequest.created_at.desc())
                     .limit(1)
                 )
         else:
-            folder_can_edit = True
-            folder_access_role = "owner"
+            folder_can_edit = False
+            folder_access_role = "viewer"
 
     return {
         "latest_stream_id": latest_stream_id,

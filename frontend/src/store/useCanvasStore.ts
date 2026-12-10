@@ -169,6 +169,87 @@ function stripEdgeMetaForApi(
   return next;
 }
 
+function buildNewMediaNode(
+  existingNodes: LumenNode[],
+  modality: NodeModality,
+  pos: { x: number; y: number },
+  initialPatch?: Partial<MediaNodeData>,
+  selected?: boolean,
+): {
+  node: LumenMediaNode;
+  apiPayload: Parameters<typeof createCanvasNodeApi>[1];
+} {
+  const nodeId = makeId('nod');
+  const rawTitle = initialPatch?.title || MODALITY_LABELS[modality];
+  const title = resolveUniqueDefaultTitle(existingNodes, rawTitle);
+  const pinColors =
+    initialPatch?.pinColors ?? (initialPatch?.pinColor ? [initialPatch.pinColor] : []);
+  let defaultTierModel =
+    (initialPatch?.model
+      ? tryNormalizeNodeModel(modality, initialPatch.model)
+      : undefined) ??
+    resolveDefaultModelForTier(
+      modality,
+      usePreferencesStore.getState().mediaQualityTier,
+    );
+  const resolvedParams: Record<string, unknown> = { ...(initialPatch?.params ?? {}) };
+  if (modality === 'audio' && !initialPatch?.model) {
+    const pStatus = useRuntimeStore.getState().providerStatus;
+    if (pStatus?.arkEnabled && !pStatus?.speechEnabled) {
+      defaultTierModel = SEED_AUDIO_1_5_MODEL_ID;
+      if (!resolvedParams.purpose && !resolvedParams.audio_task_type) {
+        resolvedParams.purpose = 'voice';
+      }
+    }
+  }
+  const nodeData: MediaNodeData = {
+    modality,
+    title,
+    executionMode: initialPatch?.executionMode ?? 'agent',
+    prompt: initialPatch?.prompt ?? '',
+    model: defaultTierModel,
+    params: resolvedParams,
+    pinColor: pinColors[0] ?? initialPatch?.pinColor ?? null,
+    pinColors,
+    cardColor: initialPatch?.cardColor ?? 'default',
+    cardWidth: initialPatch?.cardWidth,
+    cardHeight: initialPatch?.cardHeight,
+    locked: initialPatch?.locked ?? false,
+    created_at: initialPatch?.created_at ?? new Date().toISOString(),
+    output: initialPatch?.output,
+  };
+  const node: LumenMediaNode = {
+    id: nodeId,
+    type: 'mediaNode',
+    position: pos,
+    ...(selected !== undefined ? { selected } : {}),
+    draggable: Boolean(nodeData.locked) ? false : undefined,
+    data: nodeData,
+  };
+  const apiPayload: Parameters<typeof createCanvasNodeApi>[1] = {
+    id: nodeId,
+    node_type: modality,
+    title,
+    status: initialPatch?.output?.url || initialPatch?.output?.text ? 'done' : 'idle',
+    execution_mode: nodeData.executionMode,
+    position_x: pos.x,
+    position_y: pos.y,
+    ...(nodeData.cardWidth ? { width: nodeData.cardWidth } : {}),
+    ...(nodeData.cardHeight ? { height: nodeData.cardHeight } : {}),
+    config: {
+      prompt: nodeData.prompt,
+      model: nodeData.model,
+      params: nodeData.params,
+      pin_color: nodeData.pinColor,
+      pin_colors: nodeData.pinColors,
+      card_color: nodeData.cardColor,
+      locked: nodeData.locked,
+    },
+    output: (nodeData.output as Record<string, unknown> | undefined) ?? {},
+  };
+  return { node, apiPayload };
+}
+
 function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
   const cfg = r.config ?? {};
   if (cfg.is_group) {
@@ -452,8 +533,9 @@ interface CanvasStoreState {
     template: WorkflowTemplateItem,
     centerPos: { x: number; y: number },
   ) => void;
-  copySelectedNodes: () => number;
-  copyNodes: (nodeIds: string[]) => number;
+  clipboardInternalPriority: boolean;
+  copySelectedNodes: (opts?: { clearOsClipboard?: boolean }) => number;
+  copyNodes: (nodeIds: string[], opts?: { clearOsClipboard?: boolean }) => number;
   pasteClipboardNodes: (position?: { x: number; y: number }) => string[];
   setGraph: (nodes: LumenNode[], edges: LumenEdge[]) => void;
 }
@@ -521,6 +603,32 @@ export function enqueueNodeMutation(nodeId: string, task: () => Promise<unknown>
   return tracked;
 }
 
+export function enqueueBatchNodeMutation(
+  nodeIds: string[],
+  task: () => Promise<unknown>,
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(nodeIds.filter(Boolean)));
+  const prevPromises = uniqueIds
+    .map((id) => nodePatchQueue.get(id))
+    .filter((p): p is Promise<void> => Boolean(p));
+  const next = Promise.allSettled(prevPromises)
+    .then(async () => {
+      await task();
+    })
+    .catch(() => {});
+  const tracked = next.finally(() => {
+    for (const id of uniqueIds) {
+      if (nodePatchQueue.get(id) === tracked) {
+        nodePatchQueue.delete(id);
+      }
+    }
+  });
+  for (const id of uniqueIds) {
+    nodePatchQueue.set(id, tracked);
+  }
+  return tracked;
+}
+
 export function hasPendingNodeMutation(nodeId: string): boolean {
   return nodePatchQueue.has(nodeId);
 }
@@ -583,6 +691,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
       clipboardNodes: [],
       clipboardEdges: [],
       clipboardPasteCount: 0,
+      clipboardInternalPriority: false,
 
       setActiveCanvasPermissions: (patch) => {
         runWithoutTemporalHistory(() => {
@@ -627,6 +736,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       enterAuth: (mode = 'login') => {
         set((state) => {
+          state.openingCanvasId = null;
           state.currentView = 'auth';
         });
         const targetHash = mode === 'register' ? '#register' : '#login';
@@ -637,6 +747,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       enterWorkspace: (opts) => {
         set((state) => {
+          state.openingCanvasId = null;
           if (opts?.space) state.workspaceSpace = opts.space;
           if (opts && 'folder' in opts) {
             state.workspaceFolder = opts.folder ?? null;
@@ -656,6 +767,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       enterSharedCanvas: (canvasId) => {
         set((state) => {
+          state.openingCanvasId = null;
           state.sharedCanvasId = canvasId;
           state.currentView = 'shared';
         });
@@ -667,6 +779,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       goHome: () => {
         set((state) => {
+          state.openingCanvasId = null;
           state.currentView = 'home';
         });
         if (window.location.hash !== '') {
@@ -720,6 +833,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         if (!cid) return null;
         try {
           const created = await createCanvasThreadApi(cid);
+          if (get().activeCanvasId !== cid) return null;
           set((state) => {
             if (state.activeCanvasId !== cid) return;
             if (!state.threads.some((t) => t.id === created.id)) {
@@ -786,8 +900,9 @@ export const useCanvasStore = create<CanvasStoreState>()(
         try {
           await updateCanvasThreadApi(cid, threadId, clean);
         } catch {
-          if (prevTitle !== undefined) {
+          if (prevTitle !== undefined && get().activeCanvasId === cid) {
             set((state) => {
+              if (state.activeCanvasId !== cid) return;
               const target = state.threads.find((t) => t.id === threadId);
               if (target) target.title = prevTitle;
             });
@@ -826,24 +941,36 @@ export const useCanvasStore = create<CanvasStoreState>()(
           }
           try {
             const detail = await fetchCanvasDetail(curId);
+            if (get().activeCanvasId !== curId) return [];
             const singleList = detail.folder_id === null ? [detail] : [];
             set((state) => {
+              if (state.activeCanvasId !== curId) return;
               state.canvases = singleList;
             });
             return singleList;
           } catch {
+            if (get().activeCanvasId !== curId) return [];
             set((state) => {
+              if (state.activeCanvasId !== curId) return;
               state.canvases = [];
             });
             return [];
           }
         }
 
+        const originCanvasId = get().activeCanvasId;
         const list = await fetchCanvases({
           spaceType,
           teamId: spaceType === 'team' ? useTeamStore.getState().activeTeamId : null,
           folderId,
         });
+        if (
+          get().activeFolderId !== folderId ||
+          get().activeSpaceType !== spaceType ||
+          (originCanvasId && get().activeCanvasId !== originCanvasId)
+        ) {
+          return list;
+        }
         set((state) => {
           state.canvases = list;
         });
@@ -882,6 +1009,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
           detail = boot.canvas;
           snapshot = boot.runtime;
         } catch (err) {
+          const wasStillOpening = get().openingCanvasId === cleanId;
           runWithoutTemporalHistory(() => {
             set((state) => {
               if (state.openingCanvasId === cleanId) {
@@ -889,6 +1017,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
               }
             });
           });
+          if (!wasStillOpening) return;
           const status = (err as { status?: number } | null)?.status;
           if (status === 404 || status === 403) {
             const errMsg =
@@ -948,11 +1077,6 @@ export const useCanvasStore = create<CanvasStoreState>()(
         for (const n of detail.nodes ?? []) {
           initialStatuses[n.id] = n.status;
         }
-        if (snapshot) {
-          useRuntimeStore.getState().hydrateFromSnapshot(snapshot, initialStatuses);
-        } else {
-          useRuntimeStore.getState().resetRuntime();
-        }
 
         const allThreads = snapshot?.threads ?? detail.threads ?? [];
         const matchedThread = targetThreadId
@@ -982,6 +1106,21 @@ export const useCanvasStore = create<CanvasStoreState>()(
           ? (initialFolderCanEdit ? null : (snapshot?.folder_pending_request_id ?? null))
           : null;
 
+        const baseSettings = normalizeCanvasSettings(detail.settings);
+        const mergedSettings: CanvasSettingsData = {
+          ...baseSettings,
+          ...(Array.isArray(snapshot?.comments) ? { comments: snapshot.comments } : {}),
+          ...(snapshot?.production_bible !== undefined
+            ? {
+                production_bible:
+                  (snapshot.production_bible as ProductionBibleData | null) ?? undefined,
+              }
+            : {}),
+        };
+
+        // Commit activeCanvasId & canvas graph state BEFORE hydrating runtime so Canvas B
+        // never pollutes Canvas A's canvasSettingsSeq or reads Canvas A's activeThreadId
+        bumpCanvasSettingsSeq(detail.id, mergedSettings);
         runWithoutTemporalHistory(() => {
           set((state) => {
             state.openingCanvasId = null;
@@ -1019,17 +1158,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             if (state.currentView !== 'canvas' || matchedThread) {
               state.receptionOpen = true;
             }
-            const baseSettings = normalizeCanvasSettings(detail.settings);
-            state.canvasSettings = {
-              ...baseSettings,
-              ...(Array.isArray(snapshot?.comments) ? { comments: snapshot.comments } : {}),
-              ...(snapshot?.production_bible !== undefined
-                ? {
-                    production_bible:
-                      (snapshot.production_bible as ProductionBibleData | null) ?? undefined,
-                  }
-                : {}),
-            };
+            state.canvasSettings = mergedSettings;
             state.nodes = matchedNodeExists
               ? mappedNodes.map((n) => ({ ...n, selected: n.id === targetNodeId }))
               : mappedNodes;
@@ -1037,6 +1166,12 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.currentView = 'canvas';
           });
         });
+
+        if (snapshot) {
+          useRuntimeStore.getState().hydrateFromSnapshot(snapshot, initialStatuses);
+        } else {
+          useRuntimeStore.getState().resetRuntime();
+        }
 
         // Hydrate sibling canvases & any missing auxiliary metadata asynchronously without blocking entry
         if (detail.folder_id) {
@@ -1051,9 +1186,14 @@ export const useCanvasStore = create<CanvasStoreState>()(
             folderId: targetFolderId,
           })
             .then((list) => {
-              if (get().activeFolderId !== targetFolderId) return;
+              if (get().activeCanvasId !== detail.id || get().activeFolderId !== targetFolderId) {
+                return;
+              }
               runWithoutTemporalHistory(() => {
                 set((state) => {
+                  if (state.activeCanvasId !== detail.id || state.activeFolderId !== targetFolderId) {
+                    return;
+                  }
                   state.canvases = list;
                 });
               });
@@ -1177,9 +1317,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const scopedList =
           created.folder_id === null ? [created] : [created, ...existingSiblings];
 
-        usePreferencesStore.getState().resetAgentComposerDefaults();
-        useRuntimeStore.getState().resetRuntime();
-
+        const normalizedCreatedSettings = normalizeCanvasSettings(created.settings);
+        bumpCanvasSettingsSeq(created.id, normalizedCreatedSettings);
         runWithoutTemporalHistory(() => {
           set((state) => {
             state.openingCanvasId = null;
@@ -1214,12 +1353,14 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.threads = created.threads ?? [];
             state.activeThreadId = created.threads[0]?.id ?? '';
             state.receptionOpen = true;
-            state.canvasSettings = normalizeCanvasSettings(created.settings);
+            state.canvasSettings = normalizedCreatedSettings;
             state.nodes = mapApiNodes(created.nodes);
             state.edges = mapApiEdges(created.edges);
             state.currentView = 'canvas';
           });
         });
+        usePreferencesStore.getState().resetAgentComposerDefaults();
+        useRuntimeStore.getState().resetRuntime();
         if (created.folder_id) {
           const targetFolderId = created.folder_id;
           void fetchCanvases({
@@ -1228,9 +1369,14 @@ export const useCanvasStore = create<CanvasStoreState>()(
             folderId: targetFolderId,
           })
             .then((list) => {
-              if (get().activeFolderId !== targetFolderId) return;
+              if (get().activeCanvasId !== created.id || get().activeFolderId !== targetFolderId) {
+                return;
+              }
               runWithoutTemporalHistory(() => {
                 set((state) => {
+                  if (state.activeCanvasId !== created.id || state.activeFolderId !== targetFolderId) {
+                    return;
+                  }
                   state.canvases = list;
                 });
               });
@@ -1401,10 +1547,13 @@ export const useCanvasStore = create<CanvasStoreState>()(
           });
           try {
             await updateCanvasApi(activeCanvasId, { title: clean });
-            await get().loadScopedCanvases(activeSpaceType, null).catch(() => {});
+            if (get().activeCanvasId === activeCanvasId) {
+              await get().loadScopedCanvases(activeSpaceType, null).catch(() => {});
+            }
           } catch (err) {
-            if (prevTitle !== undefined) {
+            if (prevTitle !== undefined && get().activeCanvasId === activeCanvasId) {
               set((state) => {
+                if (state.activeCanvasId !== activeCanvasId) return;
                 const target = state.canvases.find((c) => c.id === activeCanvasId);
                 if (target) target.title = prevTitle;
               });
@@ -2198,9 +2347,11 @@ export const useCanvasStore = create<CanvasStoreState>()(
               ...(Object.keys(nextMeta).length > 0 ? { edge_meta: nextMeta } : {}),
             });
             if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
+              if (get().activeCanvasId !== canvasId) return;
               let edgeFound = false;
               runWithoutTemporalHistory(() => {
                 set((state) => {
+                  if (state.activeCanvasId !== canvasId) return;
                   const idx = state.edges.findIndex((e) => e.id === edgeId);
                   if (idx >= 0) {
                     edgeFound = true;
@@ -2216,7 +2367,12 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   }
                 });
               });
-              if (!edgeFound && createdEdge.id && createdEdge.id !== edgeId) {
+              if (
+                !edgeFound &&
+                get().activeCanvasId === canvasId &&
+                createdEdge.id &&
+                createdEdge.id !== edgeId
+              ) {
                 deleteCanvasEdgeApi(canvasId, createdEdge.id).catch(() => {});
               }
             }
@@ -2446,9 +2602,11 @@ export const useCanvasStore = create<CanvasStoreState>()(
               ...(Object.keys(nextMeta).length > 0 ? { edge_meta: nextMeta } : {}),
             });
             if (createdEdge && (createdEdge.id !== newEdgeId || createdEdge.created_at)) {
+              if (get().activeCanvasId !== canvasId) return;
               let edgeFound = false;
               runWithoutTemporalHistory(() => {
                 set((state) => {
+                  if (state.activeCanvasId !== canvasId) return;
                   const idx = state.edges.findIndex((e) => e.id === newEdgeId);
                   if (idx >= 0) {
                     edgeFound = true;
@@ -2464,7 +2622,12 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   }
                 });
               });
-              if (!edgeFound && createdEdge.id && createdEdge.id !== newEdgeId) {
+              if (
+                !edgeFound &&
+                get().activeCanvasId === canvasId &&
+                createdEdge.id &&
+                createdEdge.id !== newEdgeId
+              ) {
                 deleteCanvasEdgeApi(canvasId, createdEdge.id).catch(() => {});
               }
             }
@@ -2671,7 +2834,9 @@ export const useCanvasStore = create<CanvasStoreState>()(
         if (!get().canEditActiveCanvas) return;
         const canvasId = get().activeCanvasId;
         if (canvasId) {
-          updateCanvasNodeApi(canvasId, nodeId, { position_x: x, position_y: y }).catch(() => {});
+          void enqueueNodeMutation(nodeId, () =>
+            updateCanvasNodeApi(canvasId, nodeId, { position_x: x, position_y: y }),
+          );
         }
       },
 
@@ -2701,92 +2866,29 @@ export const useCanvasStore = create<CanvasStoreState>()(
         }
         const canvasId = get().activeCanvasId;
         if (canvasId) {
-          updateCanvasNodeApi(canvasId, nodeId, { width, height }).catch(() => {});
+          void enqueueNodeMutation(nodeId, () =>
+            updateCanvasNodeApi(canvasId, nodeId, { width, height }),
+          );
         }
       },
 
       addNode: (modality, position, initialPatch) => {
         if (!get().canEditActiveCanvas) return '';
-        const nodeId = makeId('nod');
-        const rawTitle = initialPatch?.title || MODALITY_LABELS[modality];
-        const title = resolveUniqueDefaultTitle(get().nodes, rawTitle);
-        let pos = position ?? { x: 260, y: 180 };
-        const pinColors =
-          initialPatch?.pinColors ?? (initialPatch?.pinColor ? [initialPatch.pinColor] : []);
-        let defaultTierModel =
-          (initialPatch?.model
-            ? tryNormalizeNodeModel(modality, initialPatch.model)
-            : undefined) ??
-          resolveDefaultModelForTier(
-            modality,
-            usePreferencesStore.getState().mediaQualityTier,
-          );
-        const resolvedParams: Record<string, unknown> = { ...(initialPatch?.params ?? {}) };
-        if (modality === 'audio' && !initialPatch?.model) {
-          const pStatus = useRuntimeStore.getState().providerStatus;
-          if (pStatus?.arkEnabled && !pStatus?.speechEnabled) {
-            defaultTierModel = SEED_AUDIO_1_5_MODEL_ID;
-            if (!resolvedParams.purpose && !resolvedParams.audio_task_type) {
-              resolvedParams.purpose = 'voice';
-            }
-          }
-        }
-        const nodeData: MediaNodeData = {
-          modality,
-          title,
-          executionMode: initialPatch?.executionMode ?? 'agent',
-          prompt: initialPatch?.prompt ?? '',
-          model: defaultTierModel,
-          params: resolvedParams,
-          pinColor: pinColors[0] ?? initialPatch?.pinColor ?? null,
-          pinColors,
-          cardColor: initialPatch?.cardColor ?? 'default',
-          cardWidth: initialPatch?.cardWidth,
-          cardHeight: initialPatch?.cardHeight,
-          locked: initialPatch?.locked ?? false,
-          created_at: initialPatch?.created_at ?? new Date().toISOString(),
-          output: initialPatch?.output,
+        const existingNodes = get().nodes;
+        const pos = position ?? {
+          x: 240 + (existingNodes.length % 4) * 290,
+          y: 160 + Math.floor(existingNodes.length / 4) * 270,
         };
+        const { node, apiPayload } = buildNewMediaNode(existingNodes, modality, pos, initialPatch);
+        const nodeId = node.id;
 
         set((state) => {
-          if (!position) {
-            const mediaCount = state.nodes.length;
-            pos = { x: 240 + (mediaCount % 4) * 290, y: 160 + Math.floor(mediaCount / 4) * 270 };
-          }
-          state.nodes.push({
-            id: nodeId,
-            type: 'mediaNode',
-            position: pos,
-            draggable: Boolean(nodeData.locked) ? false : undefined,
-            data: nodeData,
-          });
+          state.nodes.push(node);
         });
 
         const canvasId = get().activeCanvasId;
         if (canvasId) {
-          void enqueueNodeMutation(nodeId, () =>
-            createCanvasNodeApi(canvasId, {
-              id: nodeId,
-              node_type: modality,
-              title,
-              status: initialPatch?.output?.url || initialPatch?.output?.text ? 'done' : 'idle',
-              execution_mode: nodeData.executionMode,
-              position_x: pos.x,
-              position_y: pos.y,
-              ...(nodeData.cardWidth ? { width: nodeData.cardWidth } : {}),
-              ...(nodeData.cardHeight ? { height: nodeData.cardHeight } : {}),
-              config: {
-                prompt: nodeData.prompt,
-                model: nodeData.model,
-                params: nodeData.params,
-                pin_color: nodeData.pinColor,
-                pin_colors: nodeData.pinColors,
-                card_color: nodeData.cardColor,
-                locked: nodeData.locked,
-              },
-              output: (nodeData.output as Record<string, unknown> | undefined) ?? {},
-            }),
-          );
+          void enqueueNodeMutation(nodeId, () => createCanvasNodeApi(canvasId, apiPayload));
         }
         return nodeId;
       },
@@ -2887,14 +2989,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
             ? sources.reduce((acc, s) => acc + s.position.y, 0) / sources.length
             : 200;
         const newNodeId = get().addNode(modality, { x: maxX + 330, y: avgY });
-        for (const sid of sourceNodeIds) {
-          get().onConnect({
-            source: sid,
-            target: newNodeId,
-            sourceHandle: null,
-            targetHandle: null,
-          });
-        }
+        runWithoutTemporalHistory(() => {
+          for (const sid of sourceNodeIds) {
+            get().onConnect({
+              source: sid,
+              target: newNodeId,
+              sourceHandle: null,
+              targetHandle: null,
+            });
+          }
+        });
         return newNodeId;
       },
 
@@ -2915,14 +3019,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const canvasId = get().activeCanvasId;
         if (canvasId && snapshot) {
           const snap: { title: string; color: string; memberNodeIds: string[] } = snapshot;
-          updateCanvasNodeApi(canvasId, nodeId, {
-            title: snap.title,
-            config: {
-              is_group: true,
-              group_color: snap.color,
-              member_node_ids: snap.memberNodeIds,
-            },
-          }).catch(() => {});
+          void enqueueNodeMutation(nodeId, () =>
+            updateCanvasNodeApi(canvasId, nodeId, {
+              title: snap.title,
+              config: {
+                is_group: true,
+                group_color: snap.color,
+                member_node_ids: snap.memberNodeIds,
+              },
+            }),
+          );
         }
       },
 
@@ -3705,20 +3811,22 @@ export const useCanvasStore = create<CanvasStoreState>()(
         });
 
         if (canvasId) {
-          createCanvasNodeApi(canvasId, {
-            id: groupId,
-            node_type: 'text',
-            title: groupTitle,
-            position_x: minX,
-            position_y: minY,
-            width,
-            height,
-            config: {
-              is_group: true,
-              group_color: groupColor,
-              member_node_ids: memberIds,
-            },
-          }).catch(() => {});
+          void enqueueNodeMutation(groupId, () =>
+            createCanvasNodeApi(canvasId, {
+              id: groupId,
+              node_type: 'text',
+              title: groupTitle,
+              position_x: minX,
+              position_y: minY,
+              width,
+              height,
+              config: {
+                is_group: true,
+                group_color: groupColor,
+                member_node_ids: memberIds,
+              },
+            }),
+          );
         }
       },
 
@@ -3739,7 +3847,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         });
 
         if (canvasId) {
-          deleteCanvasNodeApi(canvasId, groupId, true).catch(() => {});
+          void enqueueNodeMutation(groupId, () => deleteCanvasNodeApi(canvasId, groupId, true));
         }
       },
 
@@ -3803,7 +3911,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
         if (canvasId) {
           for (const nid of delSet) {
-            deleteCanvasNodeApi(canvasId, nid, true).catch(() => {});
+            void enqueueNodeMutation(nid, () => deleteCanvasNodeApi(canvasId, nid, true));
           }
         }
       },
@@ -3901,17 +4009,23 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
         const canvasId = get().activeCanvasId;
         if (canvasId) {
-          updateCanvasNodeApi(canvasId, groupId, {
-            position_x: Math.round(newGrpX),
-            position_y: Math.round(newGrpY),
-            width: totalW,
-            height: totalH,
-          }).catch(() => {});
+          const roundedGrpX = Math.round(newGrpX);
+          const roundedGrpY = Math.round(newGrpY);
+          void enqueueNodeMutation(groupId, () =>
+            updateCanvasNodeApi(canvasId, groupId, {
+              position_x: roundedGrpX,
+              position_y: roundedGrpY,
+              width: totalW,
+              height: totalH,
+            }),
+          );
           for (const [mid, pos] of nextPosById.entries()) {
-            updateCanvasNodeApi(canvasId, mid, {
-              position_x: pos.x,
-              position_y: pos.y,
-            }).catch(() => {});
+            void enqueueNodeMutation(mid, () =>
+              updateCanvasNodeApi(canvasId, mid, {
+                position_x: pos.x,
+                position_y: pos.y,
+              }),
+            );
           }
         }
       },
@@ -3937,13 +4051,15 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
         if (canvasId) {
           for (const g of updatedGroups) {
-            updateCanvasNodeApi(canvasId, g.id, {
-              config: {
-                is_group: true,
-                group_color: g.color ?? 'slate',
-                member_node_ids: g.members,
-              },
-            }).catch(() => {});
+            void enqueueNodeMutation(g.id, () =>
+              updateCanvasNodeApi(canvasId, g.id, {
+                config: {
+                  is_group: true,
+                  group_color: g.color ?? 'slate',
+                  member_node_ids: g.members,
+                },
+              }),
+            );
           }
         }
       },
@@ -3959,12 +4075,14 @@ export const useCanvasStore = create<CanvasStoreState>()(
         });
         const canvasId = get().activeCanvasId;
         if (canvasId) {
-          updateCanvasNodeApi(canvasId, groupId, {
-            position_x: x,
-            position_y: y,
-            width,
-            height,
-          }).catch(() => {});
+          void enqueueNodeMutation(groupId, () =>
+            updateCanvasNodeApi(canvasId, groupId, {
+              position_x: x,
+              position_y: y,
+              width,
+              height,
+            }),
+          );
         }
       },
 
@@ -4029,6 +4147,13 @@ export const useCanvasStore = create<CanvasStoreState>()(
             rawMemberIds: rawMembers,
           });
         }
+
+        const titlePool: LumenNode[] = [...get().nodes];
+        const pendingMediaNodes: {
+          node: LumenMediaNode;
+          apiPayload: Parameters<typeof createCanvasNodeApi>[1];
+          hasSeedOutput: boolean;
+        }[] = [];
 
         for (const sp of specs) {
           const spRec = sp as unknown as Record<string, unknown>;
@@ -4099,7 +4224,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
               ? (spCfg.card_color as TextCardColor)
               : 'default');
 
-          const nid = get().addNode(sp.node_type, pos, {
+          const built = buildNewMediaNode(titlePool, sp.node_type, pos, {
             title: sp.title,
             executionMode: 'manual',
             prompt: resolvedPrompt,
@@ -4124,9 +4249,9 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 }
               : {}),
           });
-          if (hasSeedOutput && nid) {
-            useRuntimeStore.getState().setNodeRuntime(nid, { status: 'done', progress: 100 });
-          }
+          const nid = built.node.id;
+          titlePool.push(built.node);
+          pendingMediaNodes.push({ ...built, hasSeedOutput });
           if (specKey && nid) {
             keyToId[specKey] = nid;
           }
@@ -4138,7 +4263,14 @@ export const useCanvasStore = create<CanvasStoreState>()(
           }
         }
 
-        const canvasId = get().activeCanvasId;
+        const pendingEdges: {
+          edge: LumenEdge;
+          source: string;
+          target: string;
+          sourceHandle: string | null;
+          targetHandle: string | null;
+          edgeMeta: Record<string, unknown>;
+        }[] = [];
 
         for (const es of edgeSpecs) {
           const sId = keyToId[es.source];
@@ -4147,8 +4279,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
             const newEdgeId = makeId('edg');
             const createdAtIso = new Date().toISOString();
             const edgeMeta = stripEdgeMetaForApi(es.edge_meta);
-            set((state) => {
-              state.edges.push({
+            pendingEdges.push({
+              edge: {
                 id: newEdgeId,
                 type: 'scissorEdge',
                 source: sId,
@@ -4157,77 +4289,46 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 targetHandle: es.target_handle ?? undefined,
                 animated: false,
                 data: { ...edgeMeta, created_at: createdAtIso } as LumenEdgeData,
-              });
+              },
+              source: sId,
+              target: tId,
+              sourceHandle: es.source_handle ?? null,
+              targetHandle: es.target_handle ?? null,
+              edgeMeta,
             });
-            if (canvasId) {
-              const prevSrcMutation = nodePatchQueue.get(sId);
-              void enqueueNodeMutation(tId, async () => {
-                if (prevSrcMutation) {
-                  await prevSrcMutation.catch(() => {});
-                }
-                const createdEdge = await createCanvasEdgeApi(canvasId, {
-                  id: newEdgeId,
-                  source_node_id: sId,
-                  target_node_id: tId,
-                  source_handle: es.source_handle ?? null,
-                  target_handle: es.target_handle ?? null,
-                  ...(Object.keys(edgeMeta).length > 0 ? { edge_meta: edgeMeta } : {}),
-                });
-                if (createdEdge && (createdEdge.id !== newEdgeId || createdEdge.created_at)) {
-                  let edgeFound = false;
-                  runWithoutTemporalHistory(() => {
-                    set((state) => {
-                      const idx = state.edges.findIndex((e) => e.id === newEdgeId);
-                      if (idx >= 0) {
-                        edgeFound = true;
-                        if (createdEdge.id && createdEdge.id !== newEdgeId) {
-                          state.edges[idx].id = createdEdge.id;
-                        }
-                        if (createdEdge.created_at) {
-                          state.edges[idx].data = {
-                            ...(state.edges[idx].data ?? {}),
-                            created_at: createdEdge.created_at,
-                          };
-                        }
-                      }
-                    });
-                  });
-                  if (!edgeFound && createdEdge.id && createdEdge.id !== newEdgeId) {
-                    deleteCanvasEdgeApi(canvasId, createdEdge.id).catch(() => {});
-                  }
-                }
-              });
-            }
           }
         }
+
+        const pendingGroups: {
+          node: LumenGroupNode;
+          apiPayload: Parameters<typeof createCanvasNodeApi>[1];
+        }[] = [];
+        let deselectExistingForAutoWrap = false;
 
         if (embeddedGroupSpecs.length > 0) {
           for (const gs of embeddedGroupSpecs) {
             const groupId = makeId('nod_grp');
-            const groupTitle = resolveUniqueDefaultTitle(get().nodes, gs.title);
+            const groupTitle = resolveUniqueDefaultTitle(titlePool, gs.title);
             const mappedMembers = gs.rawMemberIds
               .map((m) => keyToId[m])
               .filter((x): x is string => Boolean(x));
             const gx = centerPos.x + gs.dx;
             const gy = centerPos.y + gs.dy;
-            set((state) => {
-              state.nodes.unshift({
-                id: groupId,
-                type: 'groupNode',
-                position: { x: gx, y: gy },
-                style: { width: gs.width, height: gs.height, zIndex: -1 },
-                data: {
-                  title: groupTitle,
-                  color: gs.color,
-                  memberNodeIds: mappedMembers,
-                },
-              });
-            });
-            if (gs.rawKey) {
-              keyToId[gs.rawKey] = groupId;
-            }
-            if (canvasId) {
-              createCanvasNodeApi(canvasId, {
+            const grpNode: LumenGroupNode = {
+              id: groupId,
+              type: 'groupNode',
+              position: { x: gx, y: gy },
+              style: { width: gs.width, height: gs.height, zIndex: -1 },
+              data: {
+                title: groupTitle,
+                color: gs.color,
+                memberNodeIds: mappedMembers,
+              },
+            };
+            titlePool.push(grpNode);
+            pendingGroups.push({
+              node: grpNode,
+              apiPayload: {
                 id: groupId,
                 node_type: 'text',
                 title: groupTitle,
@@ -4240,16 +4341,143 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   group_color: gs.color,
                   member_node_ids: mappedMembers,
                 },
-              }).catch(() => {});
+              },
+            });
+            if (gs.rawKey) {
+              keyToId[gs.rawKey] = groupId;
             }
           }
         } else if (createdIds.length > 0 && graphDataRec.wrap_group !== false) {
           // 模板中的节点和连线作为一个节点组加入当前画布（连带保留模板分组标题与背景色）
-          get().groupSelectedNodes(createdIds, {
-            title: template.graph_data?.group_title || template.name || '新建组',
-            color: template.graph_data?.group_color || 'slate',
-            allowSingle: true,
+          const targets = pendingMediaNodes.map((item) => item.node);
+          const minX = Math.min(...targets.map((n) => n.position.x)) - 20;
+          const minY = Math.min(...targets.map((n) => n.position.y)) - 38;
+          const maxX = Math.max(...targets.map((n) => n.position.x + 272)) + 20;
+          const maxY = Math.max(...targets.map((n) => n.position.y + 255)) + 20;
+          const width = Math.max(360, maxX - minX);
+          const height = Math.max(290, maxY - minY);
+          const groupId = makeId('nod_grp');
+          const rawGroupTitle =
+            (template.graph_data?.group_title || template.name || '新建组').trim() || '新建组';
+          const groupTitle = resolveUniqueDefaultTitle(titlePool, rawGroupTitle);
+          const groupColor = template.graph_data?.group_color || 'slate';
+          const grpNode: LumenGroupNode = {
+            id: groupId,
+            type: 'groupNode',
+            position: { x: minX, y: minY },
+            selected: true,
+            style: { width, height, zIndex: -1 },
+            data: {
+              title: groupTitle,
+              color: groupColor,
+              memberNodeIds: createdIds,
+            },
+          };
+          deselectExistingForAutoWrap = true;
+          pendingGroups.push({
+            node: grpNode,
+            apiPayload: {
+              id: groupId,
+              node_type: 'text',
+              title: groupTitle,
+              position_x: minX,
+              position_y: minY,
+              width,
+              height,
+              config: {
+                is_group: true,
+                group_color: groupColor,
+                member_node_ids: createdIds,
+              },
+            },
           });
+        }
+
+        // Batch all template nodes, edges, and groups into a SINGLE undo snapshot entry
+        set((state) => {
+          if (deselectExistingForAutoWrap) {
+            for (const nd of state.nodes) {
+              if (nd.selected) nd.selected = false;
+            }
+          }
+          for (const item of pendingMediaNodes) {
+            state.nodes.push(item.node);
+          }
+          for (const item of pendingEdges) {
+            state.edges.push(item.edge);
+          }
+          for (const item of pendingGroups) {
+            state.nodes.unshift(item.node);
+          }
+        });
+
+        for (const item of pendingMediaNodes) {
+          if (item.hasSeedOutput) {
+            useRuntimeStore
+              .getState()
+              .setNodeRuntime(item.node.id, { status: 'done', progress: 100 });
+          }
+        }
+
+        const canvasId = get().activeCanvasId;
+        if (canvasId) {
+          for (const item of pendingMediaNodes) {
+            void enqueueNodeMutation(item.node.id, () =>
+              createCanvasNodeApi(canvasId, item.apiPayload),
+            );
+          }
+          for (const item of pendingEdges) {
+            const newEdgeId = item.edge.id;
+            const prevSrcMutation = nodePatchQueue.get(item.source);
+            void enqueueNodeMutation(item.target, async () => {
+              if (prevSrcMutation) {
+                await prevSrcMutation.catch(() => {});
+              }
+              const createdEdge = await createCanvasEdgeApi(canvasId, {
+                id: newEdgeId,
+                source_node_id: item.source,
+                target_node_id: item.target,
+                source_handle: item.sourceHandle,
+                target_handle: item.targetHandle,
+                ...(Object.keys(item.edgeMeta).length > 0 ? { edge_meta: item.edgeMeta } : {}),
+              });
+              if (createdEdge && (createdEdge.id !== newEdgeId || createdEdge.created_at)) {
+                if (get().activeCanvasId !== canvasId) return;
+                let edgeFound = false;
+                runWithoutTemporalHistory(() => {
+                  set((state) => {
+                    if (state.activeCanvasId !== canvasId) return;
+                    const idx = state.edges.findIndex((e) => e.id === newEdgeId);
+                    if (idx >= 0) {
+                      edgeFound = true;
+                      if (createdEdge.id && createdEdge.id !== newEdgeId) {
+                        state.edges[idx].id = createdEdge.id;
+                      }
+                      if (createdEdge.created_at) {
+                        state.edges[idx].data = {
+                          ...(state.edges[idx].data ?? {}),
+                          created_at: createdEdge.created_at,
+                        };
+                      }
+                    }
+                  });
+                });
+                if (
+                  !edgeFound &&
+                  get().activeCanvasId === canvasId &&
+                  createdEdge.id &&
+                  createdEdge.id !== newEdgeId
+                ) {
+                  deleteCanvasEdgeApi(canvasId, createdEdge.id).catch(() => {});
+                }
+              }
+            });
+          }
+          for (const item of pendingGroups) {
+            void enqueueNodeMutation(item.node.id, () =>
+              createCanvasNodeApi(canvasId, item.apiPayload),
+            );
+          }
         }
 
         const tplCards = template.graph_data?.character_cards;
@@ -4300,7 +4528,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         }
       },
 
-      copyNodes: (nodeIds) => {
+      copyNodes: (nodeIds, opts) => {
         const idSet = new Set(nodeIds);
         const curState = get();
         const targets = curState.nodes.filter(
@@ -4322,29 +4550,43 @@ export const useCanvasStore = create<CanvasStoreState>()(
             ...(e.data ? { data: JSON.parse(JSON.stringify(e.data)) as LumenEdgeData } : {}),
           }));
 
+        const shouldClearOs = opts?.clearOsClipboard !== false;
         set((state) => {
           state.clipboardNodes = clonedNodes;
           state.clipboardEdges = clonedEdges;
           state.clipboardPasteCount = 0;
+          state.clipboardInternalPriority = shouldClearOs;
         });
 
-        // Clear any stale OS screenshot/file from system clipboard so Ctrl+V pastes these nodes
-        try {
-          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText('').catch(() => {});
+        // Clear any stale OS screenshot/file from system clipboard on toolbar copies so Ctrl+V
+        // pastes these nodes; skip during Ctrl+C where the synchronous `copy` event owns clipboardData.
+        if (shouldClearOs) {
+          try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+              void navigator.clipboard
+                .writeText('')
+                .then(() => {
+                  set((state) => {
+                    state.clipboardInternalPriority = false;
+                  });
+                })
+                .catch(() => {
+                  // Keep `clipboardInternalPriority = true` on non-HTTPS / permission-denied origins
+                });
+            }
+          } catch {
+            // Keep `clipboardInternalPriority = true` on non-HTTPS / permission-denied origins
           }
-        } catch {
-          // ignore clipboard permission errors
         }
 
         return clonedNodes.length;
       },
 
-      copySelectedNodes: () => {
+      copySelectedNodes: (opts) => {
         const selectedIds = get()
           .nodes.filter((n) => Boolean(n.selected) && n.type === 'mediaNode' && !n.hidden)
           .map((n) => n.id);
-        return get().copyNodes(selectedIds);
+        return get().copyNodes(selectedIds, opts);
       },
 
       pasteClipboardNodes: (position) => {
@@ -4358,6 +4600,12 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
         const idMap = new Map<string, string>();
         const newIds: string[] = [];
+        const titlePool: LumenNode[] = [...get().nodes];
+        const pendingNodes: {
+          node: LumenMediaNode;
+          apiPayload: Parameters<typeof createCanvasNodeApi>[1];
+          hasDoneOutput: boolean;
+        }[] = [];
 
         for (const n of copied) {
           const clonedData = JSON.parse(JSON.stringify(n.data)) as MediaNodeData;
@@ -4365,18 +4613,36 @@ export const useCanvasStore = create<CanvasStoreState>()(
           const pos = position
             ? { x: position.x + (n.position.x - minX), y: position.y + (n.position.y - minY) }
             : { x: n.position.x + cascadeStep, y: n.position.y + cascadeStep };
-          const newId = get().addNode(clonedData.modality, pos, {
-            ...clonedData,
-            locked: false,
+          const built = buildNewMediaNode(
+            titlePool,
+            clonedData.modality,
+            pos,
+            {
+              ...clonedData,
+              locked: false,
+            },
+            true,
+          );
+          const newId = built.node.id;
+          titlePool.push(built.node);
+          pendingNodes.push({
+            ...built,
+            hasDoneOutput: Boolean(clonedData.output?.url || clonedData.output?.text),
           });
           idMap.set(n.id, newId);
           newIds.push(newId);
-          if (clonedData.output?.url || clonedData.output?.text) {
-            useRuntimeStore.getState().setNodeRuntime(newId, { status: 'done', progress: 100 });
-          }
         }
 
-        const canvasId = get().activeCanvasId;
+        const pendingEdges: {
+          edge: LumenEdge;
+          source: string;
+          target: string;
+          sourceHandle: string | null;
+          targetHandle: string | null;
+          apiEdgeMeta: Record<string, unknown>;
+          hasEdgeMeta: boolean;
+        }[] = [];
+
         for (const edge of clipboardEdges) {
           const newSource = idMap.get(edge.source);
           const newTarget = idMap.get(edge.target);
@@ -4390,8 +4656,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
             const apiEdgeMeta = stripEdgeMetaForApi(rawClonedMeta);
             const hasEdgeMeta = Object.keys(apiEdgeMeta).length > 0;
             const edgeId = makeId('edg');
-            set((state) => {
-              state.edges.push({
+            pendingEdges.push({
+              edge: {
                 id: edgeId,
                 type: 'scissorEdge',
                 source: newSource,
@@ -4400,59 +4666,96 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 targetHandle: normTargetHandle ?? undefined,
                 animated: false,
                 data: { ...apiEdgeMeta, created_at: createdAtIso } as LumenEdgeData,
-              });
+              },
+              source: newSource,
+              target: newTarget,
+              sourceHandle: normSourceHandle,
+              targetHandle: normTargetHandle,
+              apiEdgeMeta,
+              hasEdgeMeta,
             });
-            if (canvasId) {
-              const prevSrcMutation = nodePatchQueue.get(newSource);
-              void enqueueNodeMutation(newTarget, async () => {
-                if (prevSrcMutation) {
-                  await prevSrcMutation.catch(() => {});
-                }
-                const createdEdge = await createCanvasEdgeApi(canvasId, {
-                  id: edgeId,
-                  source_node_id: newSource,
-                  target_node_id: newTarget,
-                  source_handle: normSourceHandle,
-                  target_handle: normTargetHandle,
-                  ...(hasEdgeMeta ? { edge_meta: apiEdgeMeta } : {}),
-                });
-                if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
-                  let edgeFound = false;
-                  runWithoutTemporalHistory(() => {
-                    set((state) => {
-                      const idx = state.edges.findIndex((e) => e.id === edgeId);
-                      if (idx >= 0) {
-                        edgeFound = true;
-                        if (createdEdge.id && createdEdge.id !== edgeId) {
-                          state.edges[idx].id = createdEdge.id;
-                        }
-                        if (createdEdge.created_at) {
-                          state.edges[idx].data = {
-                            ...(state.edges[idx].data ?? {}),
-                            created_at: createdEdge.created_at,
-                          };
-                        }
-                      }
-                    });
-                  });
-                  if (!edgeFound && createdEdge.id && createdEdge.id !== edgeId) {
-                    deleteCanvasEdgeApi(canvasId, createdEdge.id).catch(() => {});
-                  }
-                }
-              });
-            }
           }
         }
 
-        const newIdSet = new Set(newIds);
+        // Batch all pasted nodes and edges into a SINGLE undo snapshot entry
         set((state) => {
           if (!position) {
             state.clipboardPasteCount += 1;
           }
           for (const nd of state.nodes) {
-            nd.selected = newIdSet.has(nd.id);
+            if (nd.selected) nd.selected = false;
+          }
+          for (const item of pendingNodes) {
+            state.nodes.push(item.node);
+          }
+          for (const item of pendingEdges) {
+            state.edges.push(item.edge);
           }
         });
+
+        for (const item of pendingNodes) {
+          if (item.hasDoneOutput) {
+            useRuntimeStore
+              .getState()
+              .setNodeRuntime(item.node.id, { status: 'done', progress: 100 });
+          }
+        }
+
+        const canvasId = get().activeCanvasId;
+        if (canvasId) {
+          for (const item of pendingNodes) {
+            void enqueueNodeMutation(item.node.id, () =>
+              createCanvasNodeApi(canvasId, item.apiPayload),
+            );
+          }
+          for (const item of pendingEdges) {
+            const edgeId = item.edge.id;
+            const prevSrcMutation = nodePatchQueue.get(item.source);
+            void enqueueNodeMutation(item.target, async () => {
+              if (prevSrcMutation) {
+                await prevSrcMutation.catch(() => {});
+              }
+              const createdEdge = await createCanvasEdgeApi(canvasId, {
+                id: edgeId,
+                source_node_id: item.source,
+                target_node_id: item.target,
+                source_handle: item.sourceHandle,
+                target_handle: item.targetHandle,
+                ...(item.hasEdgeMeta ? { edge_meta: item.apiEdgeMeta } : {}),
+              });
+              if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
+                if (get().activeCanvasId !== canvasId) return;
+                let edgeFound = false;
+                runWithoutTemporalHistory(() => {
+                  set((state) => {
+                    if (state.activeCanvasId !== canvasId) return;
+                    const idx = state.edges.findIndex((e) => e.id === edgeId);
+                    if (idx >= 0) {
+                      edgeFound = true;
+                      if (createdEdge.id && createdEdge.id !== edgeId) {
+                        state.edges[idx].id = createdEdge.id;
+                      }
+                      if (createdEdge.created_at) {
+                        state.edges[idx].data = {
+                          ...(state.edges[idx].data ?? {}),
+                          created_at: createdEdge.created_at,
+                        };
+                      }
+                    }
+                  });
+                });
+                if (
+                  !edgeFound &&
+                  get().activeCanvasId === canvasId &&
+                  createdEdge.id &&
+                  createdEdge.id !== edgeId
+                ) {
+                  deleteCanvasEdgeApi(canvasId, createdEdge.id).catch(() => {});
+                }
+              }
+            });
+          }
+        }
 
         return newIds;
       },
@@ -4473,7 +4776,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             ) {
               continue;
             }
-            updateCanvasNodeApi(canvasId, n.id, {
+            const payload = {
               position_x: n.position.x,
               position_y: n.position.y,
               ...(n.type === 'groupNode' &&
@@ -4481,7 +4784,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
               typeof n.style?.height === 'number'
                 ? { width: n.style.width, height: n.style.height }
                 : {}),
-            }).catch(() => {});
+            };
+            void enqueueNodeMutation(n.id, () => updateCanvasNodeApi(canvasId, n.id, payload));
           }
         }
       },

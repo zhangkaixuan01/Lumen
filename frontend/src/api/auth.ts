@@ -53,12 +53,20 @@ export async function loginUser(username: string, password: string): Promise<Aut
   return res.json();
 }
 
+export interface HttpStatusError extends Error {
+  status?: number;
+}
+
 export async function fetchCurrentUser(): Promise<AuthUser> {
   const res = await fetch(`${API_BASE}/auth/me`, {
     headers: authHeaders(),
   });
   if (!res.ok) {
-    throw new Error('Unauthorized');
+    const fallback =
+      res.status === 401 ? 'Unauthorized' : `获取用户信息失败 (${res.status})`;
+    const err = new Error(await parseErrorMessage(res, fallback)) as HttpStatusError;
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }

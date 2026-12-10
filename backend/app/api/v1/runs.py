@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -41,8 +41,10 @@ from app.core.user_credentials import (
     registry_for_user,
     require_user_credentials_for_generation,
 )
-from app.models.canvas import CanvasEdge, CanvasNode
+from app.models.canvas import Canvas, CanvasEdge, CanvasNode
+from app.models.collaboration import EditPermissionGrant
 from app.models.task import AgentRun, TaskItem
+from app.models.team import Team, TeamMember
 from app.models.thread import Message, Thread
 from app.models.user import User
 from app.orchestration.agent_runner import (
@@ -51,7 +53,11 @@ from app.orchestration.agent_runner import (
     approve_run_pending_generations,
     reject_run_pending_generations,
 )
-from app.orchestration.approvals import select_approval_scoped_tasks
+from app.orchestration.approvals import (
+    _refresh_changeset_node_timestamps,
+    _rollback_rejected_auto_edges,
+    select_approval_scoped_tasks,
+)
 from app.schemas.execution import (
     ReceptionPromptRequest,
     ReceptionRunResponse,
@@ -80,33 +86,69 @@ def _require_run_requester(run: AgentRun, user: User) -> None:
         raise HTTPException(status_code=403, detail="仅该任务的发起人可执行此操作（密钥与计费严格按个人隔离）")
 
 
+_MAX_VIEWPORT_DIM = 20000.0
+_MAX_VIEWPORT_COORD = 1_000_000.0
+
+
 def _sanitize_viewport_rect(raw: Any) -> dict[str, float] | None:
     if not isinstance(raw, dict):
         return None
+    raw_x = raw.get("x", 0.0)
+    raw_y = raw.get("y", 0.0)
+    raw_w = raw.get("w", raw.get("width", 0.0))
+    raw_h = raw.get("h", raw.get("height", 0.0))
+    if any(isinstance(v, bool) for v in (raw_x, raw_y, raw_w, raw_h)):
+        return None
     try:
-        x = float(raw.get("x", 0.0))
-        y = float(raw.get("y", 0.0))
-        w = float(raw.get("w", raw.get("width", 0.0)))
-        h = float(raw.get("h", raw.get("height", 0.0)))
+        x = float(raw_x)
+        y = float(raw_y)
+        w = float(raw_w)
+        h = float(raw_h)
     except (TypeError, ValueError):
         return None
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
         return None
     if w <= 0.0 or h <= 0.0:
         return None
+    clamped_w = min(w, _MAX_VIEWPORT_DIM)
+    clamped_h = min(h, _MAX_VIEWPORT_DIM)
     raw_cx = raw.get("cx")
     raw_cy = raw.get("cy")
-    cx = (
-        float(raw_cx)
-        if isinstance(raw_cx, (int, float)) and math.isfinite(float(raw_cx))
-        else (x + w / 2.0)
-    )
-    cy = (
-        float(raw_cy)
-        if isinstance(raw_cy, (int, float)) and math.isfinite(float(raw_cy))
-        else (y + h / 2.0)
-    )
-    return {"x": x, "y": y, "w": w, "h": h, "cx": cx, "cy": cy}
+    has_cx = isinstance(raw_cx, (int, float)) and not isinstance(raw_cx, bool) and math.isfinite(float(raw_cx))
+    has_cy = isinstance(raw_cy, (int, float)) and not isinstance(raw_cy, bool) and math.isfinite(float(raw_cy))
+    x = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, x))
+    y = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, y))
+    if has_cx:
+        cx = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, float(raw_cx)))
+        if clamped_w < w:
+            x = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, cx - clamped_w / 2.0))
+    else:
+        cx = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, x + clamped_w / 2.0))
+    if has_cy:
+        cy = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, float(raw_cy)))
+        if clamped_h < h:
+            y = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, cy - clamped_h / 2.0))
+    else:
+        cy = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, y + clamped_h / 2.0))
+    return {"x": x, "y": y, "w": clamped_w, "h": clamped_h, "cx": cx, "cy": cy}
+
+
+def _validate_request_viewport_rect(raw: Any) -> dict[str, float] | None:
+    """Validate incoming request `viewport_rect` (reject non-finite or excessive dimensions > 20000)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=422, detail="Invalid viewport_rect format")
+    for k, val in raw.items():
+        if isinstance(val, bool):
+            raise HTTPException(status_code=422, detail=f"Invalid viewport_rect value for {k}")
+        try:
+            fval = float(val)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid viewport_rect value for {k}") from exc
+        if not math.isfinite(fval):
+            raise HTTPException(status_code=422, detail=f"Non-finite viewport_rect coordinate: {k}")
+    return _sanitize_viewport_rect(raw)
 
 
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
@@ -231,7 +273,7 @@ async def start_reception_run(
                 detail="当前对话有其他协作者的任务正在执行中，请等待其完成或新建独立对话标签页。",
             )
 
-    clean_viewport_rect = _sanitize_viewport_rect(getattr(payload, "viewport_rect", None))
+    clean_viewport_rect = _validate_request_viewport_rect(getattr(payload, "viewport_rect", None))
     clean_character_ids = [
         str(cid).strip()[:64]
         for cid in list(getattr(payload, "character_ids", None) or [])
@@ -328,6 +370,7 @@ async def start_reception_run(
                     if tid not in cancelled_task_ids
                 ]
             cancelled_node_ids = {pt.target_node_id for pt in cancelled_tasks_sse if pt.target_node_id}
+            _refresh_changeset_node_timestamps(st, reset_nodes_sse)
             if (cancelled_task_ids or cancelled_node_ids) and st.get("changeset"):
                 st["changeset"] = [
                     cs
@@ -341,6 +384,16 @@ async def start_reception_run(
                         )
                     )
                 ]
+            removed_auto_edge_ids: list[str] = []
+            if cancelled_task_ids or cancelled_node_ids:
+                removed_auto_edge_ids = await _rollback_rejected_auto_edges(
+                    db,
+                    canvas_id=canvas_id,
+                    state=st,
+                    cancelled_tasks=cancelled_tasks_sse,
+                    cancelled_task_ids=cancelled_task_ids,
+                    cancelled_node_ids=cancelled_node_ids,
+                )
             gen_cny, res_cny = await _recompute_task_costs_ssot(db, active_run.id)
             cost_obj = RunCostTracker.from_dict(st.get("cost"))
             cost_obj.generation_cny = gen_cny
@@ -350,6 +403,22 @@ async def start_reception_run(
             flag_modified(active_run, "state")
             await db.commit()
 
+            if removed_auto_edge_ids:
+                await _safe_publish(
+                    canvas_id,
+                    CanvasEvent(
+                        type="canvas.remove",
+                        canvas_id=canvas_id,
+                        run_id=active_run.id,
+                        thread_id=target_thread.id,
+                        data={
+                            "actor": "agent",
+                            "run_id": active_run.id,
+                            "node_ids": [],
+                            "edge_ids": removed_auto_edge_ids,
+                        },
+                    ),
+                )
             for pt in cancelled_tasks_sse:
                 await _safe_publish(
                     canvas_id,
@@ -452,10 +521,17 @@ async def start_reception_run(
                     "job_run_reception", active_run.id, current_user.id, "user_steer"
                 )
             except Exception as exc:
-                await db.refresh(active_run)
-                active_run.status = "failed"
-                active_run.summary = f"后台队列连接失败: {exc}"
-                await db.commit()
+                # Never kill a live `waiting_generation` Run on a transient Redis blip!
+                # Restore `waiting_generation` (keeping `queued_steers` durable for cron wake) and return 503.
+                try:
+                    await db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.id == active_run.id, AgentRun.status == "running")
+                        .values(status="waiting_generation")
+                    )
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
                 raise HTTPException(status_code=503, detail=f"后台任务队列不可用: {exc}") from exc
             return ReceptionRunResponse(
                 run_id=active_run.id,
@@ -522,13 +598,39 @@ async def start_reception_run(
             status="queued",
         )
 
-    # Enforce per-user active Run concurrency cap (<= 3), ignoring >180s dead unleased runs
+    # Enforce per-user active Run concurrency cap (<= 3), avoiding full-table scans via indexed canvas/status filters
+    owned_team_ids_subq = select(Team.id).where(Team.owner_id == current_user.id)
+    member_team_ids_subq = select(TeamMember.team_id).where(TeamMember.user_id == current_user.id)
+    perm_canvas_ids_subq = select(EditPermissionGrant.resource_id).where(
+        EditPermissionGrant.grantee_user_id == current_user.id,
+        EditPermissionGrant.resource_type == "canvas",
+    )
+    perm_folder_ids_subq = select(EditPermissionGrant.resource_id).where(
+        EditPermissionGrant.grantee_user_id == current_user.id,
+        EditPermissionGrant.resource_type == "folder",
+    )
+    accessible_canvas_ids_subq = select(Canvas.id).where(
+        or_(
+            Canvas.user_id == current_user.id,
+            Canvas.team_id.in_(owned_team_ids_subq),
+            Canvas.team_id.in_(member_team_ids_subq),
+            Canvas.id.in_(perm_canvas_ids_subq),
+            Canvas.folder_id.in_(perm_folder_ids_subq),
+        )
+    )
     user_active_runs = list(
         (
             await db.scalars(
-                select(AgentRun).where(
-                    AgentRun.status.in_(("planning", "running", "waiting_generation"))
+                select(AgentRun)
+                .where(
+                    AgentRun.status.in_(("planning", "running", "waiting_generation")),
+                    or_(
+                        AgentRun.canvas_id == canvas_id,
+                        AgentRun.canvas_id.in_(accessible_canvas_ids_subq),
+                    ),
                 )
+                .order_by(AgentRun.created_at.desc())
+                .limit(200)
             )
         ).all()
     )
@@ -575,6 +677,8 @@ async def start_reception_run(
                 if not has_live_task:
                     continue
         my_active_count += 1
+        if my_active_count >= MAX_ACTIVE_RUNS_PER_USER:
+            break
     if my_active_count >= MAX_ACTIVE_RUNS_PER_USER:
         raise HTTPException(
             status_code=429,
@@ -691,7 +795,7 @@ async def stop_reception_run(
             await db.scalars(
                 select(TaskItem).where(
                     TaskItem.run_id == run_id,
-                    TaskItem.status.in_(("pending", "ready")),
+                    TaskItem.status.in_(("pending", "ready", "running")),
                 )
             )
         ).all()
@@ -699,13 +803,16 @@ async def stop_reception_run(
     reset_nodes: list[CanvasNode] = []
     for pt in pending_tasks:
         pt.status = "cancelled"
+        pt.error_message = pt.error_message or "任务已手动停止"
         if pt.target_node_id:
             nd = await db.get(CanvasNode, pt.target_node_id)
-            if nd and nd.status in ("queued", "planning", "needs_review"):
+            if nd and nd.status in ("queued", "planning", "needs_review", "generating"):
                 nd.status = _reset_cancelled_node_status(nd)
                 reset_nodes.append(nd)
 
+    await db.flush()
     st = dict(run.state or {})
+    _refresh_changeset_node_timestamps(st, reset_nodes)
     st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
     st["queued_steers"] = []
     st["waiting_approval_task_ids"] = []
@@ -1060,7 +1167,9 @@ async def revert_reception_run(
         _require_run_requester(run, current_user)
 
     try:
-        res = await revert_run_changeset(db=db, run=run)
+        res = await revert_run_changeset(db=db, run=run, actor_user_id=current_user.id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return RunRevertResponse.model_validate(res)
@@ -1086,8 +1195,14 @@ async def confirm_agent_request(
 
     try:
         return await execute_confirmed_delete(
-            db=db, run=run, request_id=payload.request_id, approve=payload.approve
+            db=db,
+            run=run,
+            request_id=payload.request_id,
+            approve=payload.approve,
+            actor_user_id=current_user.id,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

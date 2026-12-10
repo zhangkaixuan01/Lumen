@@ -111,7 +111,7 @@ def build_unified_canvas_agent(
         model=ai_model,
         deps_type=AgentDeps,
         output_type=str,
-        system_prompt=CANVAS_AGENT_SYSTEM_PROMPT,
+        instructions=CANVAS_AGENT_SYSTEM_PROMPT,
         model_settings=model_settings or None,  # type: ignore[arg-type]
         retries=2,
     )

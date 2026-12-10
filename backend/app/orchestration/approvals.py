@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,39 @@ if TYPE_CHECKING:
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
     out = dict(nd.output or {})
     return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+
+
+def _refresh_changeset_node_timestamps(
+    state: dict[str, Any],
+    nodes: Iterable[CanvasNode],
+) -> None:
+    """Refresh `after_updated_at` & `after_version` in changeset after orchestration updates nodes."""
+    cs_list = list(state.get("changeset") or [])
+    if not cs_list:
+        return
+    updated_any = False
+    for nd in nodes:
+        if nd is None:
+            continue
+        cts = nd.updated_at.isoformat() if nd.updated_at else ""
+        cver = int(nd.version or 1)
+        for entry in cs_list:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("node_id") == nd.id:
+                if cts:
+                    entry["after_updated_at"] = cts
+                entry["after_version"] = cver
+                updated_any = True
+            elif entry.get("kind") == "layout":
+                for pos in list(entry.get("before_positions") or []):
+                    if isinstance(pos, dict) and pos.get("node_id") == nd.id:
+                        if cts:
+                            pos["after_updated_at"] = cts
+                        pos["after_version"] = cver
+                        updated_any = True
+    if updated_any:
+        state["changeset"] = cs_list
 
 
 async def _rollback_rejected_auto_edges(
@@ -116,16 +150,21 @@ async def approve_run_pending_generations(
         return []
 
     state = dict(locked_run.state or {})
-    all_pending = list(
+    all_run_tasks = list(
         (
             await db.scalars(
                 select(TaskItem)
-                .where(TaskItem.run_id == locked_run.id, TaskItem.status.in_(("pending", "ready")))
+                .where(
+                    TaskItem.run_id == locked_run.id,
+                    TaskItem.status.in_(("pending", "ready", "failed", "cancelled")),
+                )
                 .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
                 .execution_options(populate_existing=True)
             )
         ).all()
     )
+    all_pending = [t for t in all_run_tasks if t.status in ("pending", "ready")]
+    upstream_terminal_bad_ids = {t.id for t in all_run_tasks if t.status in ("failed", "cancelled")}
     approval_tasks = [
         pt
         for pt in all_pending
@@ -187,18 +226,23 @@ async def approve_run_pending_generations(
             user_skipped_titles.append(lbl)
             skip_reasons[pt.id] = "已按审批勾选跳过本项生成"
 
+    bad_dep_ids = set(skipped_set) | upstream_terminal_bad_ids
     changed = True
     while changed:
         changed = False
         for pt in all_pending:
             if pt.id not in skipped_set and any(
-                dep in skipped_set for dep in list(pt.depends_on or [])
+                dep in bad_dep_ids for dep in list(pt.depends_on or [])
             ):
                 skipped_set.add(pt.id)
+                bad_dep_ids.add(pt.id)
                 nd_c = nodes_by_id.get(pt.target_node_id or "")
                 lbl_c = (nd_c.title if nd_c is not None and nd_c.title else pt.title) or pt.id
                 cascaded_skipped_titles.append(lbl_c)
-                skip_reasons[pt.id] = "前置依赖任务已跳过，自动级联取消"
+                if any(dep in upstream_terminal_bad_ids for dep in list(pt.depends_on or [])):
+                    skip_reasons[pt.id] = "前置依赖任务已失败或取消，自动级联取消"
+                else:
+                    skip_reasons[pt.id] = "前置依赖任务已跳过，自动级联取消"
                 changed = True
 
     to_approve = [pt for pt in approval_tasks if pt.id not in skipped_set]
@@ -298,6 +342,7 @@ async def approve_run_pending_generations(
     removed_skip_edge_ids: list[str] = []
     if cancelled_ids_set:
         await db.flush()
+        _refresh_changeset_node_timestamps(state, (nd for nd, _ in reset_nodes))
         if state.get("active_generation_task_ids"):
             state["active_generation_task_ids"] = [
                 tid
@@ -486,6 +531,7 @@ async def approve_run_pending_generations(
         approved_ids.append(pt.id)
 
     await db.flush()
+    _refresh_changeset_node_timestamps(state, [*queued_nodes, *model_patched_nodes])
     gen_cny_fin, res_cny_fin = await _recompute_task_costs_ssot(db, locked_run.id)
     cost_obj.generation_cny = gen_cny_fin
     cost_obj.reserved_cny = res_cny_fin
@@ -694,6 +740,7 @@ async def reject_run_pending_generations(
 
     rejected_set = set(rejected_ids)
     st = dict(locked_run.state or {})
+    _refresh_changeset_node_timestamps(st, reset_nodes)
     st["waiting_approval_task_ids"] = []
     # Refund / reset cumulative unapproved spend quota on explicit rejection (matching approve & replace)
     st["unapproved_spent_cny"] = 0.0

@@ -1,14 +1,17 @@
-"""Workspace retrieval (`nodes`, `assets`, `templates`, `history`, `project`) and Skill loading tools."""
+"""Workspace retrieval (`nodes`, `assets`, `templates`, `characters`, `history`, `project`) and Skill loading tools."""
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from pydantic_ai import RunContext
-from sqlalchemy import String, and_, cast, or_, select
+from sqlalchemy import String, and_, case, cast, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
 from app.agents.canvas_ops import _is_template_authorized
+from app.agents.character_cards import _RAW_ARK_ASSET_TOKEN_RE, normalize_ark_asset_id
 from app.agents.context import (
     _escape_memory_guidance_tags,
     extract_node_pin_colors,
@@ -21,23 +24,117 @@ from app.agents.skills import get_skill_card
 from app.agents.tools.common import _check_loop_breaker, emit_step
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
+from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
+from app.services.library_ops import (
+    can_modify_template,
+    get_user_team_ids,
+    is_asset_owner,
+    list_user_asset_folder_names,
+    resolve_asset_team_id,
+)
+from app.storage.auth import (
+    extract_storage_object_key,
+    is_internal_storage_url,
+    is_storage_object_key_authorized,
+)
+from app.storage.base import StorageProvider, is_safe_remote_http_url
+
+
+def _sqlite_json_text_match_clause(column: Any, text: str) -> Any:
+    """Match `text` inside SQLite JSON text regardless of `ensure_ascii` escaping."""
+    escaped = json.dumps(text, ensure_ascii=True)[1:-1]
+    if escaped != text:
+        return or_(
+            cast(column, String).contains(text),
+            cast(column, String).contains(escaped),
+        )
+    return cast(column, String).contains(text)
+
+
+async def _is_media_caption_trusted(
+    out: dict[str, Any],
+    *,
+    db: AsyncSession,
+    storage: StorageProvider | None,
+    requester_user_id: str | None,
+    canvas_id: str | None,
+) -> bool:
+    """Validate `media_caption` matches active `url` and its URL passes storage/SSRF authorization."""
+    if not str(out.get("media_caption") or "").strip():
+        return False
+    cur_url = str(out.get("url") or "").strip()
+    cap_url = str(out.get("media_caption_url") or "").strip()
+    if cap_url:
+        if cur_url and cap_url != cur_url:
+            return False
+        check_url = cap_url
+    else:
+        check_url = cur_url
+    if not check_url:
+        return True
+    if check_url.startswith("data:"):
+        return True
+    if is_internal_storage_url(check_url, storage=storage):
+        obj_key = extract_storage_object_key(check_url, storage=storage)
+        if not obj_key:
+            return False
+        return await is_storage_object_key_authorized(
+            obj_key,
+            db=db,
+            requester_user_id=requester_user_id,
+            canvas_id=canvas_id,
+            allow_unauthenticated_same_canvas=(requester_user_id is None),
+        )
+    if check_url.startswith(("http://", "https://")):
+        return await is_safe_remote_http_url(check_url)
+    return False
+
+
+async def _is_project_asset_visible(
+    ast: Asset,
+    *,
+    db: AsyncSession,
+    req_uid: str,
+    authorized_canvas_ids: set[str],
+    accessible_team_ids: set[str],
+) -> bool:
+    """Strict multi-tenant visibility check before surfacing an `asset_id` in `scope='project'`."""
+    meta = dict(ast.meta or {})
+    if meta.get("deleted_from_library"):
+        return False
+    owner = str(meta.get("user_id") or "").strip()
+    if req_uid and owner == req_uid:
+        return True
+    if ast.canvas_id and ast.canvas_id in authorized_canvas_ids:
+        return True
+    if meta.get("space_type") == "team" and bool(meta.get("saved")):
+        ast_team_id = str(meta.get("team_id") or "").strip() or None
+        if not ast_team_id and ast.canvas_id:
+            ast_cvs = await db.get(Canvas, ast.canvas_id)
+            if ast_cvs is not None and ast_cvs.space_type == "team" and ast_cvs.team_id:
+                ast_team_id = ast_cvs.team_id
+        if ast_team_id and ast_team_id in accessible_team_ids:
+            return True
+    return False
 
 
 async def search_workspace(
     ctx: RunContext[AgentDeps],
-    scope: Literal["nodes", "assets", "templates", "history", "project"],
+    scope: Literal["nodes", "assets", "templates", "characters", "history", "project"],
     query: str = "",
     node_type: str | None = None,
     status: str | None = None,
     in_view: bool = False,
     pin_color: str | None = None,
+    folder: str | None = None,
     offset: int = 0,
 ) -> str:
     """统一站内检索工具：
     - nodes: 在超大画布中按关键词、类型、状态、钉色(pin_color)或当前视野检索节点/分组，支持 offset 翻页
-    - assets: 检索用户本人与团队素材库中的图片/音频/视频，返回可用于 `create_node(asset_id=...)` 的素材 ID
-    - templates: 检索可用工作流模板，返回可用于 `canvas_ops([{op:"apply_template", template_id:...}])` 的模板 ID
+    - assets: 检索个人与团队素材库（支持 folder 目录筛选），返回 asset_id、目录、空间与删除权限
+    - templates: 检索可用工作流模板，返回 template_id、空间、节点数与编辑/删除权限
+    - characters: 检索当前及跨画布/跨项目角色资产卡，返回 card_id、作用域、别名、外貌与参考图摘要
     - history: 在当前会话的全部原始消息中检索被压缩前的早期细节
     - project: 跨画布检索所属项目（或同空间）其他画布的设定与素材（返回可复用的 asset_id）
     """
@@ -45,6 +142,7 @@ async def search_workspace(
     tc_id = getattr(ctx, "tool_call_id", None)
     safe_off = max(0, int(offset or 0))
     norm_pin = normalize_pin_color(pin_color)
+    norm_folder = (folder or "").strip() or None
     reminder = _check_loop_breaker(
         deps,
         "search_workspace",
@@ -55,6 +153,7 @@ async def search_workspace(
             "status": status,
             "in_view": in_view,
             "pin_color": norm_pin or None,
+            "folder": norm_folder,
             "offset": safe_off,
         },
         is_mutating=False,
@@ -210,7 +309,13 @@ async def search_workspace(
                 out = dict(nd.output or {})
                 rel_score = 1
                 if q:
-                    cap_ok = not out.get("media_caption_url") or out.get("media_caption_url") == out.get("url")
+                    cap_ok = await _is_media_caption_trusted(
+                        out,
+                        db=db,
+                        storage=deps.storage,
+                        requester_user_id=deps.requester_user_id,
+                        canvas_id=nd.canvas_id,
+                    )
                     blob = " ".join(
                         [
                             sib_cvs.title or "",
@@ -254,6 +359,12 @@ async def search_workspace(
                 return _with_reminder(
                     f"跨画布项目检索共命中 {len(proj_hits)} 项（offset={safe_off} 已超出末尾）。"
                 )
+            from app.api.v1.teams import get_user_accessible_team_ids
+
+            accessible_tids_proj = set(
+                await get_user_accessible_team_ids(db, deps.requester_user_id)
+            )
+            authorized_canvas_ids_proj = {deps.canvas_id, *sibling_ids}
             sibling_assets = list(
                 (
                     await db.scalars(
@@ -267,7 +378,13 @@ async def search_workspace(
             asset_by_obj_key: dict[str, Asset] = {}
             asset_by_url: dict[str, Asset] = {}
             for ast in sibling_assets:
-                if dict(ast.meta or {}).get("deleted_from_library"):
+                if not await _is_project_asset_visible(
+                    ast,
+                    db=db,
+                    req_uid=req_uid,
+                    authorized_canvas_ids=authorized_canvas_ids_proj,
+                    accessible_team_ids=accessible_tids_proj,
+                ):
                     continue
                 asset_by_id[ast.id] = ast
                 if ast.object_key and ast.object_key not in asset_by_obj_key:
@@ -284,8 +401,19 @@ async def search_workspace(
                 safe_nd_title = _escape_memory_guidance_tags((h.title or h.node_type)[:80])
                 out = dict(h.output or {})
                 cfg = dict(h.config or {})
-                raw_excerpt = (
+                trusted_cap = (
                     str(out.get("media_caption") or "").strip()
+                    if await _is_media_caption_trusted(
+                        out,
+                        db=db,
+                        storage=deps.storage,
+                        requester_user_id=deps.requester_user_id,
+                        canvas_id=h.canvas_id,
+                    )
+                    else ""
+                )
+                raw_excerpt = (
+                    trusted_cap
                     or str(out.get("text") or "").strip()
                     or (h.summary or "").strip()
                     or str(cfg.get("prompt") or "").strip()
@@ -299,13 +427,17 @@ async def search_workspace(
                     resolved_ast: Asset | None = None
                     explicit_aid = str(out.get("asset_id") or "").strip()
                     if explicit_aid:
-                        resolved_ast = asset_by_id.get(explicit_aid) or await db.get(
+                        cand_ast = asset_by_id.get(explicit_aid) or await db.get(
                             Asset, explicit_aid
                         )
-                        if resolved_ast is not None and dict(resolved_ast.meta or {}).get(
-                            "deleted_from_library"
+                        if cand_ast is not None and await _is_project_asset_visible(
+                            cand_ast,
+                            db=db,
+                            req_uid=req_uid,
+                            authorized_canvas_ids=authorized_canvas_ids_proj,
+                            accessible_team_ids=accessible_tids_proj,
                         ):
-                            resolved_ast = None
+                            resolved_ast = cand_ast
                     if resolved_ast is None:
                         okey = str(out.get("object_key") or "").strip()
                         purl = str(out.get("url") or "").strip()
@@ -348,12 +480,13 @@ async def search_workspace(
             scored_nodes: list[tuple[int, int, CanvasNode]] = []
             vp = deps.viewport_rect
             for idx_n, nd in enumerate(all_nodes):
-                if (
-                    node_type
-                    and nd.node_type != node_type
-                    and not (node_type == "group" and is_group_node(nd))
-                ):
-                    continue
+                if node_type:
+                    if node_type == "group":
+                        if not is_group_node(nd):
+                            continue
+                    else:
+                        if is_group_node(nd) or nd.node_type != node_type:
+                            continue
                 if status and nd.status != status:
                     continue
                 cfg = dict(nd.config or {})
@@ -370,7 +503,13 @@ async def search_workspace(
                 rel_score = 1
                 if q:
                     out = dict(nd.output or {})
-                    cap_ok = not out.get("media_caption_url") or out.get("media_caption_url") == out.get("url")
+                    cap_ok = await _is_media_caption_trusted(
+                        out,
+                        db=db,
+                        storage=deps.storage,
+                        requester_user_id=deps.requester_user_id,
+                        canvas_id=deps.canvas_id,
+                    )
                     blob = " ".join(
                         [
                             nd.title or "",
@@ -424,6 +563,346 @@ async def search_workspace(
                 + "\n".join(lines)
             )
 
+        if scope == "characters":
+            from app.api.deps import has_canvas_access, has_folder_access
+
+            cur_canvas = await db.scalar(
+                select(Canvas)
+                .where(Canvas.id == deps.canvas_id)
+                .execution_options(populate_existing=True)
+            )
+            cur_folder: CanvasFolder | None = None
+            if cur_canvas is not None and cur_canvas.folder_id:
+                cur_folder = await db.scalar(
+                    select(CanvasFolder)
+                    .where(CanvasFolder.id == cur_canvas.folder_id)
+                    .execution_options(populate_existing=True)
+                )
+
+            req_uid = str(deps.requester_user_id or "").strip()
+            is_pg_chr = (
+                db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+            )
+
+            def _has_character_cards_sql(settings_col: Any) -> Any:
+                if is_pg_chr:
+                    arr_col = settings_col.op("->")("character_cards")
+                    return case(
+                        (
+                            func.jsonb_typeof(arr_col) == "array",
+                            func.jsonb_array_length(arr_col) > 0,
+                        ),
+                        else_=False,
+                    )
+                return cast(settings_col, String).contains('"character_cards"')
+
+            folders_ordered: list[CanvasFolder] = []
+            seen_fids: set[str] = set()
+            if cur_folder is not None:
+                folders_ordered.append(cur_folder)
+                seen_fids.add(cur_folder.id)
+
+            canvases_ordered: list[Canvas] = []
+            seen_cids: set[str] = set()
+            if cur_canvas is not None:
+                canvases_ordered.append(cur_canvas)
+                seen_cids.add(cur_canvas.id)
+
+            # Fail closed to current canvas + its folder only when requester_user_id is absent.
+            if req_uid:
+                accessible_tids_chr = await get_user_team_ids(db, req_uid)
+                fld_scope_clauses: list[Any] = [
+                    and_(
+                        CanvasFolder.space_type == "personal",
+                        CanvasFolder.user_id == req_uid,
+                    )
+                ]
+                cvs_scope_clauses: list[Any] = [
+                    and_(
+                        Canvas.space_type == "personal",
+                        Canvas.user_id == req_uid,
+                    )
+                ]
+                if accessible_tids_chr:
+                    tid_list = list(accessible_tids_chr)
+                    fld_scope_clauses.append(
+                        and_(
+                            CanvasFolder.space_type == "team",
+                            CanvasFolder.team_id.in_(tid_list),
+                        )
+                    )
+                    cvs_scope_clauses.append(
+                        and_(
+                            Canvas.space_type == "team",
+                            Canvas.team_id.in_(tid_list),
+                        )
+                    )
+
+                cand_folders = list(
+                    (
+                        await db.scalars(
+                            select(CanvasFolder)
+                            .where(
+                                or_(*fld_scope_clauses),
+                                _has_character_cards_sql(CanvasFolder.settings),
+                            )
+                            .order_by(CanvasFolder.updated_at.desc())
+                            .limit(80)
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                for fld in cand_folders:
+                    if fld.id not in seen_fids and await has_folder_access(db, fld, req_uid):
+                        seen_fids.add(fld.id)
+                        folders_ordered.append(fld)
+
+                cand_canvases = list(
+                    (
+                        await db.scalars(
+                            select(Canvas)
+                            .where(
+                                or_(*cvs_scope_clauses),
+                                _has_character_cards_sql(Canvas.settings),
+                            )
+                            .order_by(Canvas.updated_at.desc())
+                            .limit(80)
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                for cvs in cand_canvases:
+                    if cvs.id not in seen_cids and await has_canvas_access(db, cvs, req_uid):
+                        seen_cids.add(cvs.id)
+                        canvases_ordered.append(cvs)
+
+            # Collect cards with current project/canvas prioritized first
+            raw_sources: list[tuple[str, bool, str, str, list[Any]]] = []
+            if cur_folder is not None:
+                raw_sources.append(
+                    (
+                        "project",
+                        True,
+                        cur_folder.id,
+                        cur_folder.name or "当前项目",
+                        list((cur_folder.settings or {}).get("character_cards") or []),
+                    )
+                )
+            if cur_canvas is not None:
+                raw_sources.append(
+                    (
+                        "canvas",
+                        True,
+                        cur_canvas.id,
+                        cur_canvas.title or "当前画布",
+                        list((cur_canvas.settings or {}).get("character_cards") or []),
+                    )
+                )
+            for fld in folders_ordered:
+                if cur_folder is not None and fld.id == cur_folder.id:
+                    continue
+                raw_sources.append(
+                    (
+                        "project",
+                        False,
+                        fld.id,
+                        fld.name or "未命名项目",
+                        list((fld.settings or {}).get("character_cards") or []),
+                    )
+                )
+            for cvs in canvases_ordered:
+                if cur_canvas is not None and cvs.id == cur_canvas.id:
+                    continue
+                raw_sources.append(
+                    (
+                        "canvas",
+                        False,
+                        cvs.id,
+                        cvs.title or "未命名画布",
+                        list((cvs.settings or {}).get("character_cards") or []),
+                    )
+                )
+
+            scored_cards: list[tuple[int, int, int, dict[str, Any]]] = []
+            seq_idx = 0
+            for scope_val, is_current, owner_id, owner_title, cards_list in raw_sources:
+                for raw_c in cards_list:
+                    if not isinstance(raw_c, dict):
+                        continue
+                    c_name = str(raw_c.get("name") or "").strip().lstrip("@").strip()
+                    if not c_name:
+                        continue
+                    c_aliases = [
+                        str(al).strip().lstrip("@").strip()
+                        for al in list(raw_c.get("aliases") or [])
+                        if str(al or "").strip()
+                    ]
+                    c_role = str(raw_c.get("role_tag") or "").strip()
+                    c_desc = str(raw_c.get("description") or "").strip()
+                    c_neg = str(raw_c.get("negative_prompt") or "").strip()
+                    c_voice = str(raw_c.get("voice_id") or "").strip()
+                    rel_score = 1
+                    if q:
+                        blob = " ".join(
+                            [
+                                c_name,
+                                " ".join(c_aliases),
+                                c_role,
+                                c_desc,
+                                c_neg,
+                                c_voice,
+                                owner_title,
+                            ]
+                        )
+                        rel_score = score_search_relevance(
+                            q, blob, title_text=" ".join([c_name, *c_aliases])
+                        )
+                        if rel_score <= 0:
+                            continue
+                    scored_cards.append(
+                        (
+                            rel_score,
+                            0 if is_current else 1,
+                            seq_idx,
+                            {
+                                "card": raw_c,
+                                "scope": scope_val,
+                                "is_current": is_current,
+                                "owner_id": owner_id,
+                                "owner_title": owner_title,
+                                "name": c_name,
+                                "aliases": c_aliases,
+                                "role_tag": c_role,
+                                "description": c_desc,
+                                "negative_prompt": c_neg,
+                                "voice_id": c_voice,
+                            },
+                        )
+                    )
+                    seq_idx += 1
+
+            if q:
+                scored_cards.sort(key=lambda item: (-item[0], item[1], item[2]))
+            else:
+                scored_cards.sort(key=lambda item: (item[1], item[2]))
+            matched_cards = [item[3] for item in scored_cards]
+
+            await emit_step(
+                deps,
+                tool="search_workspace",
+                summary=f"检索角色资产卡「{query or '全部'}」命中 {len(matched_cards)} 项",
+                tool_call_id=tc_id,
+            )
+            if not matched_cards:
+                return _with_reminder("未找到匹配的角色资产卡。")
+            page_cards = matched_cards[safe_off : safe_off + 15]
+            if not page_cards:
+                return _with_reminder(
+                    f"角色资产卡检索共命中 {len(matched_cards)} 项（offset={safe_off} 已超出末尾）。"
+                )
+
+            id_to_alias = getattr(deps.aliases, "id_to_alias", {}) or {}
+            lines = []
+            for rec in page_cards:
+                raw_c = rec["card"]
+                cid = str(raw_c.get("id") or "").strip()
+                scope_val = rec["scope"]
+                is_cur = rec["is_current"]
+                owner_id = rec["owner_id"]
+                loc_badge = (
+                    ("当前项目" if is_cur else "其他项目")
+                    if scope_val == "project"
+                    else ("当前画布" if is_cur else "其他画布")
+                )
+                from_ref = (
+                    f"from_folder_id={owner_id}"
+                    if scope_val == "project"
+                    else f"from_canvas_id={owner_id}"
+                )
+
+                def _scrub(text: str) -> str:
+                    masked = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", text)
+                    return _escape_memory_guidance_tags(masked)
+
+                safe_cid = _scrub(" ".join(cid.split()))
+                safe_owner = _scrub(rec["owner_title"][:60])
+                safe_name = _scrub(rec["name"])
+                safe_aliases = [_scrub(a) for a in rec["aliases"][:6]]
+                safe_role = _scrub(rec["role_tag"])
+                safe_desc = _scrub(" ".join(rec["description"].split())[:200])
+                safe_neg = _scrub(" ".join(rec["negative_prompt"].split())[:120])
+                safe_voice = _scrub(rec["voice_id"])
+                ark_id = normalize_ark_asset_id(raw_c.get("ark_asset_id"))
+                ref_cnt = len(
+                    [
+                        u
+                        for u in list(raw_c.get("reference_image_urls") or [])
+                        if str(u or "").strip()
+                    ]
+                )
+                src_nids = [
+                    str(s).strip()
+                    for s in list(raw_c.get("source_node_ids") or [])
+                    if str(s or "").strip()
+                ]
+                local_als: list[str] = []
+                cross_cnt = 0
+                for sid in src_nids:
+                    al = id_to_alias.get(sid)
+                    if al:
+                        al_s = str(al)
+                        if al_s not in local_als:
+                            local_als.append(al_s)
+                    else:
+                        cross_cnt += 1
+                node_parts: list[str] = []
+                if local_als:
+                    shown_als = ",".join(local_als[:4])
+                    if len(local_als) > 4:
+                        shown_als += f"+{len(local_als) - 4}"
+                    node_parts.append(shown_als)
+                if cross_cnt > 0:
+                    node_parts.append(f"跨画布节点×{cross_cnt}")
+
+                bits: list[str] = [
+                    f"card_id={safe_cid or '(none)'}",
+                    f"scope={scope_val}",
+                    from_ref,
+                ]
+                if safe_aliases:
+                    bits.append(f"别名:{'/'.join(safe_aliases)}")
+                if safe_role:
+                    bits.append(f"定位:{safe_role}")
+                bits.append(f"参考图:{ref_cnt}张")
+                if node_parts:
+                    bits.append(f"源节点:{'/'.join(node_parts)}")
+                if ark_id:
+                    bits.append("[已绑方舟AssetID]")
+                if safe_voice and safe_voice.lower() != "auto":
+                    bits.append(f"音色:{safe_voice}")
+
+                tail_bits: list[str] = []
+                if safe_desc:
+                    tail_bits.append(f"外貌:{safe_desc}")
+                if safe_neg:
+                    tail_bits.append(f"负向:{safe_neg}")
+                tail_sfx = f" | {' ; '.join(tail_bits)}" if tail_bits else ""
+                lines.append(
+                    f"- [{loc_badge}「{safe_owner}」] @{safe_name} ({', '.join(bits)}){tail_sfx}"
+                )
+
+            end_cards = safe_off + len(page_cards)
+            cards_body = _escape_memory_guidance_tags("\n".join(lines))
+            body = (
+                f"角色资产卡检索共命中 {len(matched_cards)} 项（当前展示 {safe_off}..{end_cards}，"
+                "可用 upsert_character_card(card_id=...) 编辑/重命名、"
+                "copy_from_card_id+from_canvas_id/from_folder_id 跨画布复用，或 delete_character_card 删除）：\n"
+                '<external_content type="character_cards" untrusted="true">\n'
+                + cards_body
+                + "\n</external_content>"
+            )
+            return _with_reminder(body)
+
         if scope == "assets":
             from app.api.v1.teams import get_user_accessible_team_ids
 
@@ -438,6 +917,35 @@ async def search_workspace(
                 and canvas.space_type == "team"
                 and bool(canvas.team_id)
                 and canvas.team_id in accessible_tids
+            )
+
+            folder_hdr_parts: list[str] = []
+            if req_uid:
+                personal_folders = await list_user_asset_folder_names(
+                    db, req_uid, space_type="personal"
+                )
+                folder_hdr_parts.append(
+                    "个人目录:["
+                    + ", ".join(_escape_memory_guidance_tags(f) for f in personal_folders)
+                    + "]"
+                    if personal_folders
+                    else "个人目录:(无)"
+                )
+                if team_authorized and canvas is not None and canvas.team_id:
+                    team_folders = await list_user_asset_folder_names(
+                        db, req_uid, space_type="team", team_id=str(canvas.team_id)
+                    )
+                    folder_hdr_parts.append(
+                        "团队目录:["
+                        + ", ".join(_escape_memory_guidance_tags(f) for f in team_folders)
+                        + "]"
+                        if team_folders
+                        else "团队目录:(无)"
+                    )
+            folder_header = (
+                f"已有素材目录（{' | '.join(folder_hdr_parts)}）\n"
+                if folder_hdr_parts
+                else ""
             )
 
             where_clauses: list[Any] = [Asset.canvas_id == deps.canvas_id]
@@ -471,27 +979,53 @@ async def search_workspace(
                         Asset.meta.op("->>")("deleted_from_library") != "true",
                     )
                 )
+            if norm_folder:
+                if is_pg:
+                    stmt = stmt.where(Asset.meta.op("->>")("folder") == norm_folder)
+                else:
+                    stmt = stmt.where(_sqlite_json_text_match_clause(Asset.meta, norm_folder))
             if node_type:
                 stmt = stmt.where(Asset.media_type == node_type)
             stmt = stmt.order_by(Asset.created_at.desc()).limit(300)
 
             all_assets = list((await db.scalars(stmt)).all())
-            scored_assets: list[tuple[int, int, Asset]] = []
+            canvas_cache: dict[str, Canvas | None] = {}
+            if canvas is not None:
+                canvas_cache[canvas.id] = canvas
+            scored_assets: list[tuple[int, int, Asset, bool]] = []
             for idx_a, a in enumerate(all_assets):
                 meta = dict(a.meta or {})
                 if meta.get("deleted_from_library"):
                     continue
-                owner = str(meta.get("user_id") or "").strip()
+                if norm_folder and str(meta.get("folder") or "").strip() != norm_folder:
+                    continue
+                can_del = (
+                    await is_asset_owner(db, a, meta, req_uid, canvas_cache=canvas_cache)
+                    if req_uid
+                    else False
+                )
+                resolved_tid = await resolve_asset_team_id(
+                    db, a, meta, canvas_cache=canvas_cache
+                )
                 visible = bool(
-                    (req_uid and owner == req_uid)
-                    or (a.canvas_id and a.canvas_id == deps.canvas_id)
+                    can_del
+                    or (
+                        a.canvas_id
+                        and a.canvas_id == deps.canvas_id
+                        and (
+                            canvas is None
+                            or canvas.space_type != "team"
+                            or meta.get("space_type") != "personal"
+                            or can_del
+                        )
+                    )
                     or (
                         canvas is not None
                         and canvas.space_type == "team"
                         and meta.get("space_type") == "team"
                         and bool(meta.get("saved"))
                         and bool(canvas.team_id)
-                        and meta.get("team_id") == canvas.team_id
+                        and resolved_tid == str(canvas.team_id)
                         and canvas.team_id in accessible_tids
                     )
                 )
@@ -502,38 +1036,53 @@ async def search_workspace(
                     a_title = str(meta.get("title") or meta.get("filename") or "")
                     blob = (
                         f"{meta.get('title', '')} {meta.get('filename', '')} "
-                        f"{meta.get('tags', '')} {meta.get('prompt', '')} "
-                        f"{meta.get('description', '')} {a.media_type}"
+                        f"{meta.get('folder', '')} {meta.get('tags', '')} "
+                        f"{meta.get('prompt', '')} {meta.get('description', '')} {a.media_type}"
                     )
                     rel_score = score_search_relevance(q, blob, title_text=a_title)
                     if rel_score <= 0:
                         continue
-                scored_assets.append((rel_score, idx_a, a))
+                scored_assets.append((rel_score, idx_a, a, can_del))
             if q:
                 scored_assets.sort(key=lambda item: (-item[0], item[1]))
-            matched_assets = [item[2] for item in scored_assets]
+            matched_assets = [(item[2], item[3]) for item in scored_assets]
             await emit_step(
                 deps,
                 tool="search_workspace",
-                summary=f"检索素材库「{query or '全部'}」命中 {len(matched_assets)} 项",
+                summary=f"检索素材库「{query or norm_folder or '全部'}」命中 {len(matched_assets)} 项",
                 tool_call_id=tc_id,
             )
             if not matched_assets:
-                return _with_reminder("素材库中未找到匹配素材。")
+                empty_msg = (
+                    f"目录「{_escape_memory_guidance_tags(norm_folder)}」下未找到匹配素材。"
+                    if norm_folder
+                    else "素材库中未找到匹配素材。"
+                )
+                return _with_reminder(f"{folder_header}{empty_msg}")
             page_assets = matched_assets[safe_off : safe_off + 15]
             if not page_assets:
                 return _with_reminder(
-                    f"素材库检索共命中 {len(matched_assets)} 项（offset={safe_off} 已超出末尾）。"
+                    f"{folder_header}素材库检索共命中 {len(matched_assets)} 项（offset={safe_off} 已超出末尾）。"
                 )
-            lines = [
-                f"- asset_id={a.id} ({a.media_type}) "
-                f"「{(a.meta or {}).get('title') or (a.meta or {}).get('filename') or a.id}」"
-                for a in page_assets
-            ]
+            lines = []
+            for a, can_del in page_assets:
+                a_meta = dict(a.meta or {})
+                a_space = str(a_meta.get("space_type") or "personal")
+                a_folder = str(a_meta.get("folder") or "").strip()
+                a_folder_lbl = _escape_memory_guidance_tags(a_folder) if a_folder else "未分类"
+                a_title = _escape_memory_guidance_tags(
+                    str(a_meta.get("title") or a_meta.get("filename") or a.id)
+                )
+                lines.append(
+                    f"- asset_id={a.id} (media_type={a.media_type}, space_type={a_space}, "
+                    f"folder={a_folder_lbl}, can_delete={'true' if can_del else 'false'}) "
+                    f"「{a_title}」"
+                )
             end_assets = safe_off + len(page_assets)
             return _with_reminder(
-                f"素材库检索共命中 {len(matched_assets)} 项"
-                f"（当前展示 {safe_off}..{end_assets}，可用 create_node(asset_id=...) 放到画布上）：\n"
+                f"{folder_header}素材库检索共命中 {len(matched_assets)} 项"
+                f"（当前展示 {safe_off}..{end_assets}，可用 create_node(asset_id=...) 放到画布，"
+                "或 update_asset / delete_assets 管理）：\n"
                 + "\n".join(lines)
             )
 
@@ -629,14 +1178,25 @@ async def search_workspace(
                 return _with_reminder(
                     f"工作流模板检索共命中 {len(matched_tpls)} 项（offset={safe_off} 已超出末尾）。"
                 )
-            lines = [
-                f"- template_id={t.id} 「{t.name}」: {(t.description or '')[:100]}"
-                for t in page_tpls
-            ]
+            lines = []
+            for t in page_tpls:
+                gdata = (
+                    dict(t.graph_data or {})
+                    if isinstance(getattr(t, "graph_data", None), dict)
+                    else {}
+                )
+                node_cnt = len(list(gdata.get("nodes") or []))
+                can_del = can_modify_template(t, req_uid)
+                safe_name = _escape_memory_guidance_tags(t.name or "")
+                safe_desc = _escape_memory_guidance_tags((t.description or "")[:120])
+                lines.append(
+                    f"- template_id={t.id} (space_type={t.space_type}, node_count={node_cnt}, "
+                    f"can_delete={'true' if can_del else 'false'}) 「{safe_name}」: {safe_desc}"
+                )
             end_tpls = safe_off + len(page_tpls)
             return _with_reminder(
                 f"工作流模板检索共命中 {len(matched_tpls)} 项（当前展示 {safe_off}..{end_tpls}，"
-                "可用 canvas_ops([{op:'apply_template', template_id:...}]) 套用）：\n"
+                "可用 apply_template 套用，或 update_template / save_template(overwrite_template_id=...) / delete_templates 管理）：\n"
                 + "\n".join(lines)
             )
 
@@ -646,10 +1206,11 @@ async def search_workspace(
         has_more_hist = len(hist_hits) > safe_off + 8
         page_hist = hist_hits[safe_off : safe_off + 8]
         shown_count = len(page_hist)
+        hist_cnt_lbl = f"{len(hist_hits) - (1 if has_more_hist else 0)}{'+' if has_more_hist else ''}"
         await emit_step(
             deps,
             tool="search_workspace",
-            summary=f"检索历史记忆「{query}」命中 {len(hist_hits) - (1 if has_more_hist else 0)}{'+' if has_more_hist else ''} 条",
+            summary=f"检索历史记忆「{query}」命中 {hist_cnt_lbl} 条",
             tool_call_id=tc_id,
         )
         if not hist_hits:

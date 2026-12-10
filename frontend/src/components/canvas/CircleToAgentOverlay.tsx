@@ -15,7 +15,12 @@ import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
 import { buildMentionRightGuard } from '@/components/common/AtMentionMenu';
 import { Badge, Button, IconButton, Kbd, SegmentedControl, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
-import { triggerReceptionRun, uploadAssetApi, uploadAssetFile } from '@/lib/api';
+import {
+  stopReceptionRunApi,
+  triggerReceptionRun,
+  uploadAssetApi,
+  uploadAssetFile,
+} from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
@@ -25,38 +30,102 @@ import {
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
-import { placeAgentCursorForSend, useRuntimeStore } from '@/store/useRuntimeStore';
+import {
+  markRunTerminated,
+  placeAgentCursorForSend,
+  useRuntimeStore,
+} from '@/store/useRuntimeStore';
 import type { CharacterCardItem, LumenNode, NodeModality } from '@/types/canvas';
+
+function escapeMentionPattern(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function resolveMarkupCharacterIds(text: string, cards: CharacterCardItem[]): string[] {
   if (!text.trim() || cards.length === 0) return [];
-  const sorted = [...cards]
-    .filter((c) => Boolean(c.id && c.name?.trim()))
-    .sort((a, b) => b.name.trim().length - a.name.trim().length);
-  if (sorted.length === 0) return [];
-  const resolved = new Set<string>();
-  const consumedSpans: [number, number][] = [];
-  const overlaps = (start: number, end: number) =>
-    consumedSpans.some(([s, e]) => start < e && end > s);
-
-  for (const card of sorted) {
-    const name = card.name.trim();
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const tokenRe = new RegExp(`@${escaped}${buildMentionRightGuard(name)}`, 'g');
-    let matchedAt = false;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(text)) !== null) {
-      const idx = m.index;
-      const end = idx + m[0].length;
-      if (!overlaps(idx, end)) {
-        consumedSpans.push([idx, end]);
-        matchedAt = true;
+  const tokenEntries: { token: string; cardId: string; isPrimary: boolean }[] = [];
+  for (const card of cards) {
+    if (!card?.id) continue;
+    const primary = (card.name || '').trim().replace(/^@+/, '');
+    if (primary) {
+      tokenEntries.push({ token: primary, cardId: card.id, isPrimary: true });
+    }
+    for (const rawAlias of card.aliases ?? []) {
+      const alias = (rawAlias || '').trim().replace(/^@+/, '');
+      if (alias && alias.toLowerCase() !== primary.toLowerCase()) {
+        tokenEntries.push({ token: alias, cardId: card.id, isPrimary: false });
       }
     }
-    if (matchedAt || text.includes(`[${name}]`) || text.includes(`「${name}」`)) {
-      resolved.add(card.id);
+  }
+  if (tokenEntries.length === 0) return [];
+  tokenEntries.sort((a, b) => {
+    if (b.token.length !== a.token.length) return b.token.length - a.token.length;
+    return Number(b.isPrimary) - Number(a.isPrimary);
+  });
+
+  const tokenToCardId = new Map<string, string>();
+  for (const entry of tokenEntries) {
+    const lower = entry.token.toLowerCase();
+    if (!tokenToCardId.has(lower)) {
+      tokenToCardId.set(lower, entry.cardId);
     }
   }
+
+  const claimed = new Array<boolean>(text.length).fill(false);
+  const isClaimed = (start: number, end: number): boolean => {
+    for (let i = start; i < end; i += 1) {
+      if (claimed[i]) return true;
+    }
+    return false;
+  };
+  const claim = (start: number, end: number): void => {
+    for (let i = start; i < end; i += 1) {
+      claimed[i] = true;
+    }
+  };
+
+  const resolved = new Set<string>();
+  const orderedTokens = Array.from(tokenToCardId.keys());
+  const atAltPattern = orderedTokens
+    .map((tok) => `${escapeMentionPattern(tok)}${buildMentionRightGuard(tok)}`)
+    .join('|');
+  if (atAltPattern) {
+    const atRe = new RegExp(`@(${atAltPattern})`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = atRe.exec(text)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (isClaimed(start, end)) continue;
+      const cid = tokenToCardId.get((m[1] || '').toLowerCase());
+      if (cid) {
+        claim(start, end);
+        resolved.add(cid);
+      }
+    }
+  }
+
+  const delimAltPattern = orderedTokens.map((tok) => escapeMentionPattern(tok)).join('|');
+  if (delimAltPattern) {
+    for (const pat of [
+      `\\[(${delimAltPattern})\\]`,
+      `「(${delimAltPattern})」`,
+      `【(${delimAltPattern})】`,
+    ]) {
+      const delimRe = new RegExp(pat, 'gi');
+      let m: RegExpExecArray | null;
+      while ((m = delimRe.exec(text)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (isClaimed(start, end)) continue;
+        const cid = tokenToCardId.get((m[1] || '').toLowerCase());
+        if (cid) {
+          claim(start, end);
+          resolved.add(cid);
+        }
+      }
+    }
+  }
+
   return Array.from(resolved);
 }
 
@@ -766,6 +835,7 @@ export function CircleToAgentOverlay({
         return;
       }
       if (marks.length === 0 || !activeCanvasId || submitting) return;
+      const originCanvasId = activeCanvasId;
 
       const { providerStatus, openSettingsModal, setPendingByokAction, showToast } =
         useRuntimeStore.getState();
@@ -855,6 +925,11 @@ export function CircleToAgentOverlay({
         }
       }),
     );
+
+    if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+      setSubmitting(false);
+      return;
+    }
 
     const kindLabel = (k: MarkKind) =>
       k === 'loop' ? '框选区域' : k === 'arrow' ? '箭头指向' : '点击标注';
@@ -952,6 +1027,9 @@ export function CircleToAgentOverlay({
       Boolean(liveStream?.runId) || isThreadRunLive || hasQueuedOnThread;
 
     const tempMsgId = `msg_ann_${Date.now()}`;
+    const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const launchKey = targetThread?.id || '__default__';
+    useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
     if (targetThread) {
       appendThreadMessage(targetThread.id, {
         id: tempMsgId,
@@ -1007,7 +1085,13 @@ export function CircleToAgentOverlay({
 
     try {
       await flushPendingNodeMutations();
-      const res = await triggerReceptionRun(activeCanvasId, composedPrompt, {
+      if (
+        useCanvasStore.getState().activeCanvasId !== originCanvasId ||
+        useRuntimeStore.getState().isPendingLaunchCancelled(launchKey, launchId)
+      ) {
+        return;
+      }
+      const res = await triggerReceptionRun(originCanvasId, composedPrompt, {
         threadId: targetThread?.id,
         selectedNodeIds: mergedNodeIds,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : null,
@@ -1016,6 +1100,23 @@ export function CircleToAgentOverlay({
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       });
       const resolvedTid = res.thread_id || targetThread?.id;
+      const rtNow = useRuntimeStore.getState();
+      const launchCancelled =
+        rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
+        Boolean(
+          resolvedTid &&
+            resolvedTid !== launchKey &&
+            rtNow.isPendingLaunchCancelled(resolvedTid, launchId),
+        );
+      const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
+      if (launchCancelled) {
+        if (res.run_id) {
+          markRunTerminated(res.run_id);
+          void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
+        }
+        return;
+      }
+      if (canvasChanged) return;
       if (res.message_id && resolvedTid) {
         useRuntimeStore.getState().reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
@@ -1040,6 +1141,7 @@ export function CircleToAgentOverlay({
         setActiveRun(res.run_id, res.status, resolvedTid);
       }
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const errMsg = err instanceof Error ? err.message : '发送批注失败';
       useRuntimeStore.getState().clearActiveRunAnnotations();
       if (targetThread && !hasLiveRunOnThread) {
@@ -1151,6 +1253,8 @@ export function CircleToAgentOverlay({
     const parentEl = stageRef.current?.parentElement;
     if (!parentEl) return;
 
+    let activeStrokeCleanup: (() => void) | null = null;
+
     const onPointerDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
       if (useRuntimeStore.getState().spacePanning) return;
@@ -1173,6 +1277,9 @@ export function CircleToAgentOverlay({
       setPaletteOpen(false);
       setSummaryHoverOpen(false);
 
+      activeStrokeCleanup?.();
+      activeStrokeCleanup = null;
+
       const startPt = screenToFlowPosition({ x: e.clientX, y: e.clientY });
       const collected: FlowPoint[] = [startPt];
       setDraftPoints(collected);
@@ -1186,10 +1293,16 @@ export function CircleToAgentOverlay({
         }
       };
 
-      const onUp = () => {
+      const detachStrokeListeners = () => {
         window.removeEventListener('pointermove', onMove, true);
         window.removeEventListener('pointerup', onUp, true);
         window.removeEventListener('pointercancel', onUp, true);
+        window.removeEventListener('blur', onUp);
+        activeStrokeCleanup = null;
+      };
+
+      const onUp = () => {
+        detachStrokeListeners();
 
         const curZoom = zoom || 1;
         const kind = classifyGesture(collected, curZoom);
@@ -1223,13 +1336,17 @@ export function CircleToAgentOverlay({
         setNoteFocused(false);
       };
 
+      activeStrokeCleanup = detachStrokeListeners;
       window.addEventListener('pointermove', onMove, true);
       window.addEventListener('pointerup', onUp, true);
       window.addEventListener('pointercancel', onUp, true);
+      window.addEventListener('blur', onUp);
     };
 
     parentEl.addEventListener('pointerdown', onPointerDown, true);
     return () => {
+      activeStrokeCleanup?.();
+      activeStrokeCleanup = null;
       parentEl.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, [brushColor, isActive, screenToFlowPosition, strokeWidth, zoom]);

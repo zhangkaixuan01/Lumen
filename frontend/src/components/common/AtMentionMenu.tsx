@@ -51,6 +51,19 @@ function spaceAwareMatchScore(rawTitle: string, normRaw: string): number {
   return 0;
 }
 
+function getCardAliasTokens(card: CharacterCardItem | undefined): string[] {
+  if (!card?.aliases || !Array.isArray(card.aliases)) return [];
+  return card.aliases
+    .map((a) => (typeof a === 'string' ? a.trim().replace(/^@+/, '') : ''))
+    .filter(Boolean);
+}
+
+function cardMatchesSpaceQuery(card: CharacterCardItem | undefined, normRaw: string): boolean {
+  if (!card) return false;
+  if (spaceAwareMatchScore(card.name || '', normRaw) > 0) return true;
+  return getCardAliasTokens(card).some((alias) => spaceAwareMatchScore(alias, normRaw) > 0);
+}
+
 function hasSpaceCandidatePrefixOrMatch(
   rawQuery: string,
   opts?: AtMentionCandidate[] | DetectAtMentionOptions,
@@ -59,17 +72,19 @@ function hasSpaceCandidatePrefixOrMatch(
   if (!normRaw.trim()) return false;
 
   if (Array.isArray(opts)) {
-    return opts.some((c) => {
-      const title = c.kind === 'character' ? c.card.name || '' : c.node.data.title || '';
-      return spaceAwareMatchScore(title, normRaw) > 0;
-    });
+    return opts.some((c) =>
+      c.kind === 'character'
+        ? cardMatchesSpaceQuery(c.card, normRaw)
+        : spaceAwareMatchScore(c.node.data.title || '', normRaw) > 0,
+    );
   }
 
   if (opts?.candidates) {
-    return opts.candidates.some((c) => {
-      const title = c.kind === 'character' ? c.card.name || '' : c.node.data.title || '';
-      return spaceAwareMatchScore(title, normRaw) > 0;
-    });
+    return opts.candidates.some((c) =>
+      c.kind === 'character'
+        ? cardMatchesSpaceQuery(c.card, normRaw)
+        : spaceAwareMatchScore(c.node.data.title || '', normRaw) > 0,
+    );
   }
 
   const storeState = useCanvasStore.getState();
@@ -77,7 +92,7 @@ function hasSpaceCandidatePrefixOrMatch(
     opts?.characterCards ??
     mergeActiveCharacterCards(storeState.folderCharacterCards, storeState.canvasCharacterCards);
   for (const card of cards) {
-    if (spaceAwareMatchScore(card?.name || '', normRaw) > 0) {
+    if (cardMatchesSpaceQuery(card, normRaw)) {
       return true;
     }
   }
@@ -221,13 +236,27 @@ export function buildAtMentionCandidates(
 
   for (const card of cards) {
     const rawName = card.name.trim();
-    const base = hasSpace
-      ? spaceAwareMatchScore(rawName, normSpaceQuery)
-      : fuzzyMatchScore(
-          rawName.toLowerCase(),
-          `角色 角色卡 character ${(card.role_tag || '').toLowerCase()} ${(card.description || '').toLowerCase()}`,
-          q,
-        );
+    const aliases = getCardAliasTokens(card);
+    const aliasText = aliases.join(' ').toLowerCase();
+    let base = 0;
+    if (hasSpace) {
+      base = spaceAwareMatchScore(rawName, normSpaceQuery);
+      for (const alias of aliases) {
+        const aScore = spaceAwareMatchScore(alias, normSpaceQuery);
+        if (aScore > 0) {
+          base = Math.max(base, aScore - 1);
+        }
+      }
+    } else {
+      const typeHint = `角色 角色卡 character ${aliasText} ${(card.role_tag || '').toLowerCase()} ${(card.description || '').toLowerCase()}`;
+      base = fuzzyMatchScore(rawName.toLowerCase(), typeHint, q);
+      for (const alias of aliases) {
+        const aScore = fuzzyMatchScore(alias.toLowerCase(), '', q);
+        if (aScore > 0) {
+          base = Math.max(base, Math.max(1, aScore - 2));
+        }
+      }
+    }
     if (base > 0) {
       scored.push({
         candidate: { kind: 'character', id: `char:${card.id || card.name}`, card },
@@ -278,8 +307,7 @@ function escapeMentionRegExp(raw: string): string {
 }
 
 export function buildMentionRightGuard(cleanName: string): string {
-  if (/[0-9]$/.test(cleanName)) return '(?![0-9])';
-  if (/[A-Za-z_]$/.test(cleanName)) return '(?![A-Za-z0-9_])';
+  if (/[A-Za-z0-9_]$/.test(cleanName)) return '(?![A-Za-z0-9_])';
   return '';
 }
 
@@ -359,6 +387,7 @@ export function AtMentionMenu({
           if (item.kind === 'character') {
             const { card } = item;
             const avatarSrc = card.avatar_url || card.reference_image_urls?.[0] || '';
+            const cardAliases = getCardAliasTokens(card);
             return (
               <button
                 key={item.id}
@@ -386,9 +415,16 @@ export function AtMentionMenu({
                   )}
                 </div>
 
-                <span className="min-w-0 flex-1 truncate font-medium text-fg">
-                  <span className="mr-1 text-accent">@</span>
-                  {card.name}
+                <span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
+                  <span className="truncate font-medium text-fg">
+                    <span className="mr-1 text-accent">@</span>
+                    {card.name}
+                  </span>
+                  {cardAliases.length > 0 && (
+                    <span className="truncate text-[11px] font-normal text-fg-faint">
+                      ({cardAliases.slice(0, 2).join(' / ')})
+                    </span>
+                  )}
                 </span>
 
                 <Badge tone="accent">{card.role_tag || '角色卡'}</Badge>

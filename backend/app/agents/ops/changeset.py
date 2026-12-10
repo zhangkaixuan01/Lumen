@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import copy
 import uuid
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -22,12 +23,24 @@ from app.agents.ops.serializers import (
     serialize_node_for_sse,
 )
 from app.agents.ops.spatial import _recompute_group_bounds
+from app.api.deps import resolve_folder_access
 from app.core.events import CanvasEvent
+from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message
+from app.models.user import User
+from app.services.library_ops import (
+    _sqlite_json_text_match_clause,
+    can_modify_template,
+    get_user_team_ids,
+    is_asset_owner,
+    is_team_asset_visible,
+    soft_delete_asset_in_place,
+)
+from app.storage import get_storage_provider
 
 
 def new_changeset_entry_id() -> str:
@@ -46,6 +59,7 @@ _CANVAS_LOCK_KINDS = frozenset(
         "rename_canvas",
         "comment",
         "upsert_character_card",
+        "delete_character_card",
         "upsert_production_bible",
     }
 )
@@ -76,9 +90,18 @@ def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
             "upsert_character_card",
             "upsert_production_bible",
             "save_template",
+            "update_template",
+            "create_asset",
+            "update_asset",
+            "manage_asset_folder",
         ):
             counts["updated"] += 1
-        elif kind == "delete_node":
+        elif kind in (
+            "delete_node",
+            "delete_asset",
+            "delete_template",
+            "delete_character_card",
+        ):
             counts["deleted"] += 1
         elif kind in ("create_edge", "delete_edge", "update_edge"):
             counts["connected"] += 1
@@ -132,18 +155,141 @@ def _revert_character_cards_diff(
     ]
 
 
+async def _cleanup_created_folder_if_empty(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    folder_name: str,
+    space_type: str,
+    is_pg: bool,
+) -> bool:
+    """Remove `folder_name` from `User.preferences['asset_folders'][space_type]` when no active asset uses it."""
+    clean = str(folder_name or "").strip()
+    uid = str(user_id or "").strip()
+    if not clean or not uid:
+        return False
+    eff_space = space_type if space_type in ("personal", "team") else "personal"
+
+    user_stmt = (
+        select(User).where(User.id == uid).execution_options(populate_existing=True)
+    )
+    if is_pg:
+        user_stmt = user_stmt.with_for_update()
+    user = await db.scalar(user_stmt)
+    if user is None:
+        return False
+
+    prefs = dict(user.preferences or {})
+    by_space = dict(prefs.get("asset_folders") or {})
+    existing_folders = list(by_space.get(eff_space) or [])
+    if clean not in existing_folders:
+        return False
+
+    # Check whether any non-deleted visible/owned asset still references this folder in `eff_space`
+    accessible_tids = await get_user_team_ids(db, uid) if eff_space == "team" else set()
+    canvas_cache: dict[str, Canvas | None] = {}
+
+    stmt = select(Asset)
+    if is_pg:
+        stmt = stmt.where(Asset.meta.op("->>")("folder") == clean)
+        if eff_space == "team":
+            stmt = stmt.where(Asset.meta.op("->>")("space_type") == "team")
+        else:
+            stmt = stmt.where(
+                or_(
+                    Asset.meta.op("->>")("space_type").is_(None),
+                    Asset.meta.op("->>")("space_type") == "personal",
+                )
+            )
+    else:
+        stmt = stmt.where(_sqlite_json_text_match_clause(Asset.meta, clean))
+        if eff_space == "team":
+            stmt = stmt.where(cast(Asset.meta, String).contains('"team"'))
+
+    owned_canvas_ids = set(
+        (await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all()
+    )
+    user_meta_clause = (
+        Asset.meta.op("->>")("user_id") == uid
+        if is_pg
+        else cast(Asset.meta, String).contains(uid)
+    )
+    if eff_space == "team":
+        team_canvas_ids: set[str] = set()
+        if accessible_tids:
+            team_canvas_ids = set(
+                (
+                    await db.scalars(
+                        select(Canvas.id).where(
+                            Canvas.space_type == "team",
+                            Canvas.team_id.in_(accessible_tids),
+                        )
+                    )
+                ).all()
+            )
+        tenant_clauses: list[Any] = [user_meta_clause]
+        all_cand_cids = team_canvas_ids | owned_canvas_ids
+        if all_cand_cids:
+            tenant_clauses.append(Asset.canvas_id.in_(all_cand_cids))
+        if accessible_tids:
+            if is_pg:
+                tenant_clauses.append(
+                    Asset.meta.op("->>")("team_id").in_(list(accessible_tids))
+                )
+            elif len(accessible_tids) <= 40:
+                tenant_clauses.extend(
+                    cast(Asset.meta, String).contains(tid) for tid in accessible_tids
+                )
+        if is_pg or len(accessible_tids) <= 40:
+            stmt = stmt.where(or_(*tenant_clauses))
+    else:
+        if owned_canvas_ids:
+            stmt = stmt.where(
+                or_(Asset.canvas_id.in_(owned_canvas_ids), user_meta_clause)
+            )
+        else:
+            stmt = stmt.where(user_meta_clause)
+
+    rows = (await db.scalars(stmt.limit(500))).all()
+    for ast in rows:
+        m = dict(ast.meta or {})
+        if m.get("deleted_from_library"):
+            continue
+        item_space = str(m.get("space_type") or "personal")
+        if item_space != eff_space or str(m.get("folder") or "") != clean:
+            continue
+        if await is_asset_owner(db, ast, m, uid, canvas_cache=canvas_cache):
+            return False
+        if eff_space == "team" and await is_team_asset_visible(
+            db,
+            ast,
+            m,
+            accessible_tids=accessible_tids,
+            canvas_cache=canvas_cache,
+        ):
+            return False
+
+    by_space[eff_space] = [f for f in existing_folders if f != clean]
+    prefs["asset_folders"] = by_space
+    user.preferences = prefs
+    flag_modified(user, "preferences")
+    return True
+
+
 async def execute_confirmed_delete(
     *,
     db: AsyncSession,
     run: AgentRun,
     request_id: str,
     approve: bool,
+    actor_user_id: str | None = None,
 ) -> dict[str, Any]:
-    """Execute (or reject) a pending delete_nodes confirmation under row lock without an extra LLM turn."""
+    """Execute (or reject) a pending HITL delete confirmation under canonical PG row locks."""
     import app.agents.canvas_ops as _ops_facade
 
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
-    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
+    if is_pg:
         stmt = stmt.with_for_update()
     locked_run = (await db.scalar(stmt)) or run
 
@@ -154,99 +300,412 @@ async def execute_confirmed_delete(
     target_cfm = next((c for c in confirmations if c.get("request_id") == request_id), None)
     if target_cfm is None:
         raise ValueError("未找到对应的确认请求")
+
+    kind = str(target_cfm.get("kind") or "delete_nodes").strip() or "delete_nodes"
+    run_cfg = state.get("run_config") if isinstance(state.get("run_config"), dict) else {}
+    req_uid = (
+        str(
+            target_cfm.get("requester_user_id")
+            or run_cfg.get("requester_user_id")
+            or ""
+        ).strip()
+        or None
+    )
+    clean_actor = str(actor_user_id or "").strip() or None
+
+    # Private library confirmations (assets & templates) strictly belong to their requester
+    if kind in ("delete_assets", "delete_templates") and clean_actor and req_uid and clean_actor != req_uid:
+        raise PermissionError("仅该删除请求的发起人本人可处理此确认卡片")
+
     if target_cfm.get("status") != "pending":
+        cur_summary = summarize_changeset(list(state.get("changeset") or []))
+        saved_deleted_ids = list(
+            target_cfm.get("deleted_ids")
+            if target_cfm.get("deleted_ids") is not None
+            else (target_cfm.get("deleted_node_ids") or [])
+        )
+        saved_deleted_count = int(
+            target_cfm.get("deleted_count")
+            if target_cfm.get("deleted_count") is not None
+            else len(saved_deleted_ids)
+        )
         return {
             "request_id": request_id,
+            "kind": kind,
             "approved": target_cfm.get("status") == "approved",
+            "deleted_count": saved_deleted_count,
+            "deleted_ids": saved_deleted_ids,
             "deleted_node_ids": list(target_cfm.get("deleted_node_ids") or []),
+            "titles": list(target_cfm.get("titles") or []),
+            "changeset_summary": cur_summary,
         }
 
+    deleted_ids: list[str] = []
     deleted_node_ids: list[str] = []
     deleted_edge_ids: list[str] = []
     updated_groups: list[CanvasNode] = []
+    emit_library_assets_updated = False
+    emit_library_templates_updated = False
+    emit_canvas_cards_updated: list[dict[str, Any]] | None = None
+    emit_folder_cards_updated: tuple[str, list[dict[str, Any]], list[str]] | None = None
+
+    changeset: list[dict[str, Any]] = list(state.get("changeset") or [])
+    initial_changeset_len = len(changeset)
+
+    # Pre-validate permissions BEFORE mutating `target_cfm["status"]` (never silently destroy `pending`!)
+    locked_canvas: Canvas | None = None
+    locked_folder: CanvasFolder | None = None
+    target_assets: list[Asset] = []
+    target_templates: list[WorkflowTemplate] = []
+
+    if kind == "delete_character_cards":
+        card_scope = str(target_cfm.get("scope") or "canvas").strip().lower()
+        target_folder_id = str(target_cfm.get("folder_id") or "").strip() or None
+        c_stmt = (
+            select(Canvas)
+            .where(Canvas.id == locked_run.canvas_id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            c_stmt = c_stmt.with_for_update()
+        locked_canvas = await db.scalar(c_stmt)
+        if card_scope == "folder" and target_folder_id:
+            f_stmt = (
+                select(CanvasFolder)
+                .where(CanvasFolder.id == target_folder_id)
+                .execution_options(populate_existing=True)
+            )
+            if is_pg:
+                f_stmt = f_stmt.with_for_update()
+            locked_folder = await db.scalar(f_stmt)
+            if locked_folder is not None and clean_actor:
+                can_edit_fld, _ = await resolve_folder_access(db, locked_folder, clean_actor)
+                if not can_edit_fld:
+                    raise PermissionError("无权编辑或删除项目级角色卡")
+
+    elif kind == "delete_assets" and approve:
+        eff_actor = clean_actor or req_uid
+        if not eff_actor:
+            raise PermissionError("缺少有效的操作用户身份，无法删除素材")
+        raw_aids = sorted(
+            {
+                str(aid).strip()
+                for aid in list(target_cfm.get("asset_ids") or [])
+                if str(aid or "").strip()
+            }
+        )
+        if raw_aids:
+            a_stmt = (
+                select(Asset)
+                .where(Asset.id.in_(raw_aids))
+                .order_by(Asset.id.asc())
+                .execution_options(populate_existing=True)
+            )
+            if is_pg:
+                a_stmt = a_stmt.with_for_update()
+            target_assets = list((await db.scalars(a_stmt)).all())
+            canvas_cache: dict[str, Canvas | None] = {}
+            for ast in target_assets:
+                if not await is_asset_owner(
+                    db, ast, dict(ast.meta or {}), eff_actor, canvas_cache=canvas_cache
+                ):
+                    raise PermissionError("无权删除他人创建的素材")
+
+    elif kind == "delete_templates" and approve:
+        eff_actor = clean_actor or req_uid
+        if not eff_actor:
+            raise PermissionError("缺少有效的操作用户身份，无法删除模板")
+        raw_tids = sorted(
+            {
+                str(tid).strip()
+                for tid in list(target_cfm.get("template_ids") or [])
+                if str(tid or "").strip()
+            }
+        )
+        if raw_tids:
+            t_stmt = (
+                select(WorkflowTemplate)
+                .where(WorkflowTemplate.id.in_(raw_tids))
+                .order_by(WorkflowTemplate.id.asc())
+                .execution_options(populate_existing=True)
+            )
+            if is_pg:
+                t_stmt = t_stmt.with_for_update()
+            target_templates = list((await db.scalars(t_stmt)).all())
+            for tpl in target_templates:
+                if not can_modify_template(tpl, eff_actor):
+                    detail = (
+                        "系统预置模板不可删除"
+                        if tpl.space_type == "public"
+                        else "仅模板创建者本人可删除"
+                    )
+                    raise PermissionError(detail)
 
     if approve:
-        changeset: list[dict[str, Any]] = list(state.get("changeset") or [])
-        all_nodes = list(
-            (
-                await db.scalars(
-                    select(CanvasNode)
-                    .where(CanvasNode.canvas_id == locked_run.canvas_id)
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
-        all_edges = list(
-            (
-                await db.scalars(
-                    select(CanvasEdge)
-                    .where(CanvasEdge.canvas_id == locked_run.canvas_id)
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
-        by_id = {n.id: n for n in all_nodes}
-        del_set = set(list(target_cfm.get("node_ids") or []))
-        recorded_grp_before: set[str] = set()
-
-        for nid in list(target_cfm.get("node_ids") or []):
-            nd = by_id.get(nid)
-            if nd is None:
-                continue
-            if dict(nd.config or {}).get("locked"):
-                continue
-            if nd.status in ("generating", "queued") or await _ops_facade.is_node_locked(nd.id):
-                continue
-            attached = [
-                e for e in all_edges if e.source_node_id == nd.id or e.target_node_id == nd.id
-            ]
-            changeset.append(
-                {
-                    "entry_id": new_changeset_entry_id(),
-                    "kind": "delete_group" if is_group_node(nd) else "delete_node",
-                    "node_id": nd.id,
-                    "title": nd.title,
-                    "before": _node_snapshot(nd),
-                    "before_edges": [_edge_snapshot(e) for e in attached],
-                }
+        if kind == "delete_assets":
+            raw_del_scope = str(target_cfm.get("delete_scope") or "library").strip().lower()
+            eff_del_scope: Literal["library", "history"] = (
+                "history" if raw_del_scope == "history" else "library"
             )
-            for e in attached:
-                if e.id not in deleted_edge_ids:
-                    deleted_edge_ids.append(e.id)
-                    await db.delete(e)
-            for g in all_nodes:
-                if is_group_node(g) and g.id not in del_set:
-                    gcfg = dict(g.config or {})
-                    mids = list(gcfg.get("member_node_ids") or [])
-                    if nd.id in mids:
-                        if g.id not in recorded_grp_before:
-                            recorded_grp_before.add(g.id)
-                            changeset.append(
-                                {
-                                    "entry_id": new_changeset_entry_id(),
-                                    "kind": "update_group",
-                                    "node_id": g.id,
-                                    "title": g.title,
-                                    "before": _node_snapshot(g),
-                                }
-                            )
-                        gcfg["member_node_ids"] = [m for m in mids if m != nd.id]
-                        g.config = gcfg
-                        flag_modified(g, "config")
-                        if g not in updated_groups:
-                            updated_groups.append(g)
-            deleted_node_ids.append(nd.id)
-            by_id.pop(nd.id, None)
-            await db.delete(nd)
+            # Preserve requested order while applying already-locked Asset rows
+            by_aid = {a.id: a for a in target_assets}
+            for aid in list(target_cfm.get("asset_ids") or []):
+                ast = by_aid.get(str(aid))
+                if ast is None:
+                    continue
+                cur_meta = dict(ast.meta or {})
+                if eff_del_scope == "library" and cur_meta.get("deleted_from_library"):
+                    continue
+                if eff_del_scope == "history" and cur_meta.get("deleted_from_history"):
+                    continue
+                before_meta = soft_delete_asset_in_place(ast, scope=eff_del_scope)
+                ast.updated_at = datetime.now(UTC)
+                await db.flush()
+                changeset.append(
+                    {
+                        "entry_id": new_changeset_entry_id(),
+                        "kind": "delete_asset",
+                        "asset_id": ast.id,
+                        "delete_scope": eff_del_scope,
+                        "before_meta": before_meta,
+                        "after_updated_at": ast.updated_at.isoformat() if ast.updated_at else "",
+                    }
+                )
+                deleted_ids.append(ast.id)
+            if deleted_ids:
+                emit_library_assets_updated = True
 
-        for g in updated_groups:
-            _recompute_group_bounds(g, by_id, push_apart=False)
+        elif kind == "delete_character_cards":
+            card_scope = str(target_cfm.get("scope") or "canvas").strip().lower()
+            del_card_set = {
+                str(cid).strip()
+                for cid in list(target_cfm.get("card_ids") or [])
+                if str(cid or "").strip()
+            }
+            if card_scope == "folder" and locked_folder is not None:
+                f_settings = dict(locked_folder.settings or {})
+                prev_cards = [
+                    copy.deepcopy(dict(c))
+                    for c in list(f_settings.get("character_cards") or [])
+                    if isinstance(c, dict)
+                ]
+                removed_cards = [
+                    c for c in prev_cards if str(c.get("id") or "").strip() in del_card_set
+                ]
+                remaining_cards = [
+                    c for c in prev_cards if str(c.get("id") or "").strip() not in del_card_set
+                ]
+                if removed_cards:
+                    f_settings["character_cards"] = remaining_cards
+                    locked_folder.settings = f_settings
+                    locked_folder.updated_at = datetime.now(UTC)
+                    flag_modified(locked_folder, "settings")
+                    for rc in removed_cards:
+                        rc_id = str(rc.get("id") or "").strip()
+                        changeset.append(
+                            {
+                                "entry_id": new_changeset_entry_id(),
+                                "kind": "delete_character_card",
+                                "scope": "folder",
+                                "folder_id": locked_folder.id,
+                                "card_id": rc_id,
+                                "before_card": copy.deepcopy(rc),
+                                "before_cards": prev_cards,
+                            }
+                        )
+                        if rc_id:
+                            deleted_ids.append(rc_id)
+                    sibling_cids = list(
+                        (
+                            await db.scalars(
+                                select(Canvas.id).where(Canvas.folder_id == locked_folder.id)
+                            )
+                        ).all()
+                    )
+                    emit_folder_cards_updated = (
+                        locked_folder.id,
+                        remaining_cards,
+                        sibling_cids,
+                    )
+            elif locked_canvas is not None:
+                c_settings = dict(locked_canvas.settings or {})
+                prev_cards = [
+                    copy.deepcopy(dict(c))
+                    for c in list(c_settings.get("character_cards") or [])
+                    if isinstance(c, dict)
+                ]
+                removed_cards = [
+                    c for c in prev_cards if str(c.get("id") or "").strip() in del_card_set
+                ]
+                remaining_cards = [
+                    c for c in prev_cards if str(c.get("id") or "").strip() not in del_card_set
+                ]
+                if removed_cards:
+                    c_settings["character_cards"] = remaining_cards
+                    locked_canvas.settings = c_settings
+                    flag_modified(locked_canvas, "settings")
+                    for rc in removed_cards:
+                        rc_id = str(rc.get("id") or "").strip()
+                        changeset.append(
+                            {
+                                "entry_id": new_changeset_entry_id(),
+                                "kind": "delete_character_card",
+                                "scope": "canvas",
+                                "folder_id": None,
+                                "card_id": rc_id,
+                                "before_card": copy.deepcopy(rc),
+                                "before_cards": prev_cards,
+                            }
+                        )
+                        if rc_id:
+                            deleted_ids.append(rc_id)
+                    emit_canvas_cards_updated = remaining_cards
+
+        elif kind == "delete_templates":
+            by_tid = {t.id: t for t in target_templates}
+            for tid in list(target_cfm.get("template_ids") or []):
+                tpl = by_tid.get(str(tid))
+                if tpl is None:
+                    continue
+                before_tpl = {
+                    "id": tpl.id,
+                    "user_id": tpl.user_id,
+                    "space_type": tpl.space_type,
+                    "name": tpl.name,
+                    "description": tpl.description,
+                    "cover_url": tpl.cover_url,
+                    "graph_data": copy.deepcopy(dict(tpl.graph_data or {})),
+                }
+                changeset.append(
+                    {
+                        "entry_id": new_changeset_entry_id(),
+                        "kind": "delete_template",
+                        "template_id": tpl.id,
+                        "before_template": before_tpl,
+                    }
+                )
+                deleted_ids.append(tpl.id)
+                await db.delete(tpl)
+            if deleted_ids:
+                emit_library_templates_updated = True
+
+        else:
+            # Default: `delete_nodes`
+            all_nodes = list(
+                (
+                    await db.scalars(
+                        select(CanvasNode)
+                        .where(CanvasNode.canvas_id == locked_run.canvas_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            all_edges = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge)
+                        .where(CanvasEdge.canvas_id == locked_run.canvas_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            by_id = {n.id: n for n in all_nodes}
+            del_set = set(list(target_cfm.get("node_ids") or []))
+            recorded_grp_before: set[str] = set()
+
+            ordered_del_nids = sorted(
+                list(target_cfm.get("node_ids") or []),
+                key=lambda nid: 0 if (nid in by_id and is_group_node(by_id[nid])) else 1,
+            )
+            for nid in ordered_del_nids:
+                nd = by_id.get(nid)
+                if nd is None:
+                    continue
+                if dict(nd.config or {}).get("locked"):
+                    continue
+                if nd.status in ("generating", "queued") or await _ops_facade.is_node_locked(nd.id):
+                    continue
+                attached = [
+                    e for e in all_edges if e.source_node_id == nd.id or e.target_node_id == nd.id
+                ]
+                changeset.append(
+                    {
+                        "entry_id": new_changeset_entry_id(),
+                        "kind": "delete_group" if is_group_node(nd) else "delete_node",
+                        "node_id": nd.id,
+                        "title": nd.title,
+                        "before": _node_snapshot(nd),
+                        "before_edges": [_edge_snapshot(e) for e in attached],
+                    }
+                )
+                for e in attached:
+                    if e.id not in deleted_edge_ids:
+                        deleted_edge_ids.append(e.id)
+                        await db.delete(e)
+                for g in all_nodes:
+                    if is_group_node(g) and g.id not in del_set:
+                        gcfg = dict(g.config or {})
+                        mids = list(gcfg.get("member_node_ids") or [])
+                        if nd.id in mids:
+                            if g.id not in recorded_grp_before:
+                                recorded_grp_before.add(g.id)
+                                changeset.append(
+                                    {
+                                        "entry_id": new_changeset_entry_id(),
+                                        "kind": "update_group",
+                                        "node_id": g.id,
+                                        "title": g.title,
+                                        "before": _node_snapshot(g),
+                                    }
+                                )
+                            gcfg["member_node_ids"] = [m for m in mids if m != nd.id]
+                            g.config = gcfg
+                            flag_modified(g, "config")
+                            if g not in updated_groups:
+                                updated_groups.append(g)
+                deleted_node_ids.append(nd.id)
+                by_id.pop(nd.id, None)
+                await db.delete(nd)
+
+            for g in updated_groups:
+                _recompute_group_bounds(g, by_id, push_apart=False)
+            deleted_ids = list(deleted_node_ids)
 
         target_cfm["status"] = "approved"
+        target_cfm["deleted_ids"] = deleted_ids
+        target_cfm["deleted_count"] = len(deleted_ids)
         target_cfm["deleted_node_ids"] = deleted_node_ids
         state["changeset"] = changeset
     else:
         target_cfm["status"] = "rejected"
+        target_cfm["deleted_ids"] = []
+        target_cfm["deleted_count"] = 0
+        target_cfm["deleted_node_ids"] = []
+
+    new_summary = summarize_changeset(list(state.get("changeset") or []))
+
+    # Unlock Undo button on the assistant message after a pure HITL delete!
+    if approve and len(changeset) > initial_changeset_len and locked_run.thread_id:
+        assistant_msgs = list(
+            (
+                await db.scalars(
+                    select(Message)
+                    .where(
+                        Message.thread_id == locked_run.thread_id,
+                        Message.sender_role == "assistant",
+                    )
+                    .order_by(Message.created_at.desc())
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        for am in assistant_msgs:
+            mmeta = dict(am.metadata_json or {})
+            if mmeta.get("run_id") == locked_run.id:
+                mmeta["changeset_summary"] = new_summary
+                am.metadata_json = mmeta
+                flag_modified(am, "metadata_json")
+                break
 
     state["pending_confirmations"] = confirmations
     locked_run.state = state
@@ -308,6 +767,56 @@ async def execute_confirmed_delete(
                 },
             ),
         )
+    if emit_library_assets_updated:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="library.assets.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={"action": "delete", "asset_ids": deleted_ids},
+            ),
+        )
+    if emit_library_templates_updated:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="library.templates.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={"action": "delete", "template_ids": deleted_ids},
+            ),
+        )
+    if emit_canvas_cards_updated is not None:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="canvas.character_cards.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={"scope": "canvas", "items": emit_canvas_cards_updated},
+            ),
+        )
+    if emit_folder_cards_updated is not None:
+        fld_id_ev, rem_cards_ev, sib_cids_ev = emit_folder_cards_updated
+        for target_cid in list(dict.fromkeys([locked_run.canvas_id, *sib_cids_ev])):
+            await _safe_publish(
+                target_cid,
+                CanvasEvent(
+                    type="canvas.character_cards.updated",
+                    canvas_id=target_cid,
+                    run_id=locked_run.id,
+                    thread_id=(
+                        locked_run.thread_id if target_cid == locked_run.canvas_id else None
+                    ),
+                    data={"scope": "folder", "folder_id": fld_id_ev, "items": rem_cards_ev},
+                ),
+            )
+
+    titles_out = list(target_cfm.get("titles") or [])
     await _safe_publish(
         locked_run.canvas_id,
         CanvasEvent(
@@ -319,15 +828,26 @@ async def execute_confirmed_delete(
                 "run_id": locked_run.id,
                 "thread_id": locked_run.thread_id,
                 "request_id": request_id,
+                "kind": kind,
+                "requester_user_id": req_uid,
                 "approved": approve,
+                "deleted_count": len(deleted_ids),
+                "deleted_ids": deleted_ids,
                 "deleted_node_ids": deleted_node_ids,
+                "titles": titles_out,
+                "changeset_summary": new_summary,
             },
         ),
     )
     return {
         "request_id": request_id,
+        "kind": kind,
         "approved": approve,
+        "deleted_count": len(deleted_ids),
+        "deleted_ids": deleted_ids,
         "deleted_node_ids": deleted_node_ids,
+        "titles": titles_out,
+        "changeset_summary": new_summary,
     }
 
 
@@ -335,6 +855,7 @@ async def revert_run_changeset(
     *,
     db: AsyncSession,
     run: AgentRun,
+    actor_user_id: str | None = None,
 ) -> dict[str, Any]:
     """Conflict-aware lossless revert of an AgentRun's changeset under row lock & emit `run.reverted`."""
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
@@ -349,6 +870,13 @@ async def revert_run_changeset(
     state = dict(locked_run.state or {})
     if state.get("reverted"):
         return {"run_id": locked_run.id, "reverted": 0, "skipped": []}
+
+    run_cfg_rev = state.get("run_config") if isinstance(state.get("run_config"), dict) else {}
+    run_uid_rev = str(
+        run_cfg_rev.get("requester_user_id") or state.get("requester_user_id") or ""
+    ).strip()
+    clean_actor = str(actor_user_id or "").strip() or None
+    is_foreign_actor = bool(clean_actor and run_uid_rev and clean_actor != run_uid_rev)
 
     # Cancel any lingering non-terminal TaskItems for this run & release their Redis node locks BEFORE reverting!
     lingering_tasks = list(
@@ -389,9 +917,57 @@ async def revert_run_changeset(
                     except Exception:
                         pass
 
+    # Cancel any still-pending HITL confirmation cards so zombie cards never linger after revert
+    pending_confirmations: list[dict[str, Any]] = list(state.get("pending_confirmations") or [])
+    cancelled_confirmations: list[dict[str, Any]] = []
+    for cfm in pending_confirmations:
+        if isinstance(cfm, dict) and cfm.get("status") == "pending":
+            cfm_kind = str(cfm.get("kind") or "delete_nodes").strip() or "delete_nodes"
+            cfm_req_uid = (
+                str(cfm.get("requester_user_id") or run_uid_rev or "").strip() or None
+            )
+            if (
+                cfm_kind in ("delete_assets", "delete_templates")
+                and clean_actor
+                and cfm_req_uid
+                and clean_actor != cfm_req_uid
+            ):
+                continue
+            cfm["status"] = "cancelled"
+            cancelled_confirmations.append(
+                {
+                    "request_id": str(cfm.get("request_id") or ""),
+                    "kind": cfm_kind,
+                    "requester_user_id": cfm_req_uid,
+                    "titles": list(cfm.get("titles") or []),
+                }
+            )
+    if cancelled_confirmations:
+        state["pending_confirmations"] = pending_confirmations
+
     changeset: list[dict[str, Any]] = list(state.get("changeset") or [])
     if not changeset:
-        if lingering_tasks:
+        if cancelled_confirmations or lingering_tasks:
+            state["reverted"] = True
+            locked_run.state = state
+            flag_modified(locked_run, "state")
+            if cancelled_confirmations and locked_run.thread_id:
+                thread_msgs_empty = list(
+                    (
+                        await db.scalars(
+                            select(Message).where(
+                                Message.thread_id == locked_run.thread_id,
+                                Message.sender_role == "assistant",
+                            )
+                        )
+                    ).all()
+                )
+                for tm in thread_msgs_empty:
+                    mmeta = dict(tm.metadata_json or {})
+                    if mmeta.get("run_id") == locked_run.id:
+                        mmeta["reverted"] = True
+                        tm.metadata_json = mmeta
+                        flag_modified(tm, "metadata_json")
             await db.commit()
             for ctid, cnid in cancelled_task_notifications:
                 await _safe_publish(
@@ -404,6 +980,30 @@ async def revert_run_changeset(
                         data={"task_id": ctid, "status": "cancelled", "progress": 0},
                     ),
                 )
+            for c_cfm in cancelled_confirmations:
+                if c_cfm["request_id"]:
+                    await _safe_publish(
+                        locked_run.canvas_id,
+                        CanvasEvent(
+                            type="agent.confirm.resolved",
+                            canvas_id=locked_run.canvas_id,
+                            run_id=locked_run.id,
+                            thread_id=locked_run.thread_id,
+                            data={
+                                "run_id": locked_run.id,
+                                "thread_id": locked_run.thread_id,
+                                "request_id": c_cfm["request_id"],
+                                "kind": c_cfm["kind"],
+                                "requester_user_id": c_cfm.get("requester_user_id"),
+                                "approved": False,
+                                "cancelled": True,
+                                "deleted_count": 0,
+                                "deleted_ids": [],
+                                "deleted_node_ids": [],
+                                "titles": c_cfm["titles"],
+                            },
+                        ),
+                    )
         return {"run_id": locked_run.id, "reverted": 0, "skipped": []}
 
     touches_canvas_settings = any(
@@ -417,6 +1017,56 @@ async def revert_run_changeset(
     if is_pg and touches_canvas_settings:
         canvas_stmt = canvas_stmt.with_for_update()
     canvas = await db.scalar(canvas_stmt)
+
+    # Maintain canonical PG lock order (`AgentRun -> Canvas -> CanvasFolder -> User -> Asset/WorkflowTemplate`)
+    if is_pg:
+        lock_folder_ids = sorted(
+            {
+                str(e.get("folder_id") or "").strip()
+                for e in changeset
+                if e.get("scope") == "folder" and str(e.get("folder_id") or "").strip()
+            }
+        )
+        if lock_folder_ids:
+            (
+                await db.scalars(
+                    select(CanvasFolder)
+                    .where(CanvasFolder.id.in_(lock_folder_ids))
+                    .order_by(CanvasFolder.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        if not is_foreign_actor:
+            lock_user_ids = sorted(
+                {
+                    uid_cand
+                    for e in changeset
+                    for uid_cand in (
+                        str(e.get("user_id") or "").strip(),
+                        str((e.get("before_meta") or {}).get("user_id") or "").strip()
+                        if isinstance(e.get("before_meta"), dict)
+                        else "",
+                        run_uid_rev
+                        if (
+                            e.get("kind") == "manage_asset_folder"
+                            or e.get("created_folder")
+                        )
+                        else "",
+                    )
+                    if uid_cand
+                }
+            )
+            if lock_user_ids:
+                (
+                    await db.scalars(
+                        select(User)
+                        .where(User.id.in_(lock_user_ids))
+                        .order_by(User.id.asc())
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
 
     reverted_count = 0
     skipped: list[dict[str, str]] = []
@@ -472,6 +1122,41 @@ async def revert_run_changeset(
                 {"node_id": nd.id, "title": nd.title or nd.id, "reason": "之后被手动修改过，已跳过"}
             )
 
+    conflicted_asset_ids: set[str] = set()
+    latest_asset_expected: dict[str, float] = {}
+    conflicted_template_ids: set[str] = set()
+    latest_tpl_expected: dict[str, float] = {}
+    for entry in changeset:
+        ekind = str(entry.get("kind") or "")
+        if ekind in ("update_asset", "delete_asset"):
+            aid = str(entry.get("asset_id") or "").strip()
+            if aid and entry.get("after_updated_at"):
+                latest_asset_expected[aid] = _parse_iso_utc_ts(entry.get("after_updated_at"))
+        elif ekind == "update_template":
+            tid = str(entry.get("template_id") or "").strip()
+            if tid and entry.get("after_updated_at"):
+                latest_tpl_expected[tid] = _parse_iso_utc_ts(entry.get("after_updated_at"))
+
+    for aid, exp_ts in latest_asset_expected.items():
+        if exp_ts <= 0.0:
+            continue
+        ast_chk = await db.scalar(
+            select(Asset).where(Asset.id == aid).execution_options(populate_existing=True)
+        )
+        if ast_chk is not None and _parse_iso_utc_ts(ast_chk.updated_at) > (exp_ts + 0.5):
+            conflicted_asset_ids.add(aid)
+
+    for tid, exp_ts in latest_tpl_expected.items():
+        if exp_ts <= 0.0:
+            continue
+        tpl_chk = await db.scalar(
+            select(WorkflowTemplate)
+            .where(WorkflowTemplate.id == tid)
+            .execution_options(populate_existing=True)
+        )
+        if tpl_chk is not None and _parse_iso_utc_ts(tpl_chk.updated_at) > (exp_ts + 0.5):
+            conflicted_template_ids.add(tid)
+
     reverted_canvas_title: str | None = None
     reverted_comments: list[dict[str, Any]] | None = None
     has_reverted_bible = False
@@ -479,6 +1164,10 @@ async def revert_run_changeset(
     reverted_folder_bibles: dict[str, dict[str, Any] | None] = {}
     reverted_canvas_cards: list[dict[str, Any]] | None = None
     reverted_folder_cards: dict[str, list[dict[str, Any]]] = {}
+    reverted_library_assets = False
+    reverted_library_templates = False
+    pending_storage_deletes: list[str] = []
+    has_actor_skipped = False
 
     for entry in reversed(changeset):
         kind = str(entry.get("kind") or "")
@@ -590,9 +1279,11 @@ async def revert_run_changeset(
                 except (TypeError, ValueError):
                     pass
 
-            if prev_ver is not None and int(prev_ver) > 0:
+            before_status_val = str(entry.get("before_status") or "").strip().lower()
+            if prev_ver is not None and _safe_int(prev_ver, 0) > 0:
+                prev_ver_int = _safe_int(prev_ver, 0)
                 chosen = next(
-                    (v for v in versions if _safe_int(v.get("version"), 0) == int(prev_ver)),
+                    (v for v in versions if _safe_int(v.get("version"), 0) == prev_ver_int),
                     None,
                 )
                 if chosen is not None:
@@ -603,18 +1294,39 @@ async def revert_run_changeset(
                         else:
                             out.pop(k, None)
                     out["versions"] = versions
-                    out["active_version"] = int(prev_ver)
-                    out["error"] = None
+                    out["active_version"] = prev_ver_int
+                    out["error"] = (
+                        entry.get("before_error") if before_status_val == "failed" else None
+                    )
                     if out.get("url") != old_url:
                         out.pop("media_caption", None)
                         out.pop("media_caption_url", None)
                     nd.output = out
-                    nd.version = int(prev_ver)
-                    nd.status = "done"
+                    nd.version = prev_ver_int
+                    nd.status = "failed" if before_status_val == "failed" else "done"
+                    if before_status_val == "failed" and entry.get("before_summary") is not None:
+                        nd.summary = str(entry.get("before_summary") or "")
                     flag_modified(nd, "output")
                     restored_any = True
-            elif entry.get("before_status") == "idle":
-                nd.status = "idle"
+                elif before_status_val == "failed":
+                    nd.status = "failed"
+                    nd.version = max(1, prev_ver_int)
+                    out["active_version"] = 0
+                    out["versions"] = versions if before_vlen is not None else []
+                    for k in VERSIONED_MEDIA_OUTPUT_KEYS:
+                        out.pop(k, None)
+                    out.pop("media_caption", None)
+                    out.pop("media_caption_url", None)
+                    if entry.get("before_error") is not None:
+                        out["error"] = entry.get("before_error")
+                    else:
+                        out.pop("error", None)
+                    nd.output = out
+                    nd.summary = str(entry.get("before_summary") or "")
+                    flag_modified(nd, "output")
+                    restored_any = True
+            elif before_status_val in ("idle", "failed"):
+                nd.status = before_status_val
                 nd.version = 1
                 out["active_version"] = 0
                 out["versions"] = versions if before_vlen is not None else []
@@ -622,9 +1334,14 @@ async def revert_run_changeset(
                     out.pop(k, None)
                 out.pop("media_caption", None)
                 out.pop("media_caption_url", None)
-                out.pop("error", None)
+                if before_status_val == "failed" and entry.get("before_error") is not None:
+                    out["error"] = entry.get("before_error")
+                else:
+                    out.pop("error", None)
                 nd.output = out
-                nd.summary = ""
+                nd.summary = (
+                    str(entry.get("before_summary") or "") if before_status_val == "failed" else ""
+                )
                 flag_modified(nd, "output")
                 restored_any = True
             if restored_any:
@@ -883,19 +1600,338 @@ async def revert_run_changeset(
             tpl_id = str(entry.get("template_id") or "")
             tpl = await db.get(WorkflowTemplate, tpl_id) if tpl_id else None
             if tpl is not None:
+                tpl_foreign = is_foreign_actor or bool(
+                    clean_actor and tpl.user_id and clean_actor != tpl.user_id
+                )
+                if tpl_foreign and tpl.space_type != "team":
+                    skip_key = f"template:{tpl.id}"
+                    if skip_key not in skipped_recorded:
+                        skipped_recorded.add(skip_key)
+                        skipped.append(
+                            {
+                                "node_id": skip_key,
+                                "title": "发起人个人模板",
+                                "reason": "仅发起人本人可撤销个人模板变更，已跳过",
+                            }
+                        )
+                    has_actor_skipped = True
+                    continue
                 src_cid = str((tpl.graph_data or {}).get("source_canvas_id") or "")
-                run_uid = str(state.get("requester_user_id") or "")
                 owns_tpl = (
                     src_cid == locked_run.canvas_id
                     or (canvas is not None and canvas.user_id and tpl.user_id == canvas.user_id)
-                    or (run_uid and tpl.user_id == run_uid)
+                    or (run_uid_rev and tpl.user_id == run_uid_rev)
                     or tpl.user_id is None
                 )
                 if owns_tpl:
                     await db.delete(tpl)
+                    reverted_library_templates = True
                     reverted_count += 1
 
-        elif kind == "upsert_character_card":
+        elif kind == "update_template":
+            tpl_id = str(entry.get("template_id") or "").strip()
+            before_tpl = entry.get("before_template")
+            tpl = await db.get(WorkflowTemplate, tpl_id) if tpl_id else None
+            if tpl is None or not isinstance(before_tpl, dict):
+                continue
+            if is_foreign_actor or bool(
+                clean_actor and tpl.user_id and clean_actor != tpl.user_id
+            ):
+                skip_key = f"template:{tpl.id}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": "发起人模板",
+                            "reason": "仅发起人本人可撤销模板修改，已跳过",
+                        }
+                    )
+                has_actor_skipped = True
+                continue
+            if tpl.id in conflicted_template_ids:
+                skip_key = f"template:{tpl.id}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": tpl.name or tpl.id,
+                            "reason": "之后被手动修改过，已跳过",
+                        }
+                    )
+                continue
+            tpl.name = str(before_tpl.get("name") or tpl.name)
+            tpl.description = str(before_tpl.get("description") or "")
+            tpl.space_type = str(before_tpl.get("space_type") or tpl.space_type)
+            tpl.cover_url = before_tpl.get("cover_url")
+            tpl.graph_data = copy.deepcopy(dict(before_tpl.get("graph_data") or {}))
+            flag_modified(tpl, "graph_data")
+            reverted_library_templates = True
+            reverted_count += 1
+
+        elif kind == "delete_template":
+            before_tpl = entry.get("before_template")
+            tpl_id = str(
+                (before_tpl.get("id") if isinstance(before_tpl, dict) else None)
+                or entry.get("template_id")
+                or ""
+            ).strip()
+            if not tpl_id or not isinstance(before_tpl, dict):
+                continue
+            before_tpl_uid = str(before_tpl.get("user_id") or "").strip()
+            if is_foreign_actor or bool(
+                clean_actor and before_tpl_uid and clean_actor != before_tpl_uid
+            ):
+                skip_key = f"template:{tpl_id}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": "发起人模板",
+                            "reason": "仅发起人本人可撤销模板删除，已跳过",
+                        }
+                    )
+                has_actor_skipped = True
+                continue
+            if await db.get(WorkflowTemplate, tpl_id) is None:
+                restored_tpl = WorkflowTemplate(
+                    id=tpl_id,
+                    user_id=before_tpl.get("user_id"),
+                    space_type=str(before_tpl.get("space_type") or "personal"),
+                    name=str(before_tpl.get("name") or "未命名模板"),
+                    description=str(before_tpl.get("description") or ""),
+                    cover_url=before_tpl.get("cover_url"),
+                    graph_data=copy.deepcopy(dict(before_tpl.get("graph_data") or {})),
+                )
+                db.add(restored_tpl)
+                await db.flush()
+                reverted_library_templates = True
+                reverted_count += 1
+
+        elif kind == "create_asset":
+            linked_nid = str(entry.get("linked_node_id") or "").strip()
+            if linked_nid and linked_nid in conflicted_node_ids:
+                continue
+            ast_id = str(entry.get("asset_id") or "").strip()
+            ast = await db.get(Asset, ast_id) if ast_id else None
+            if ast is not None:
+                ast_meta_c = dict(ast.meta or {})
+                ast_uid = str(ast_meta_c.get("user_id") or "").strip()
+                ast_foreign = is_foreign_actor or bool(
+                    clean_actor and ast_uid and clean_actor != ast_uid
+                )
+                is_personal_or_detached_lib = not linked_nid and (
+                    str(ast_meta_c.get("space_type") or "personal") != "team"
+                    or ast.canvas_id != locked_run.canvas_id
+                )
+                if ast_foreign and is_personal_or_detached_lib:
+                    skip_key = f"asset:{ast.id}"
+                    if skip_key not in skipped_recorded:
+                        skipped_recorded.add(skip_key)
+                        skipped.append(
+                            {
+                                "node_id": skip_key,
+                                "title": "发起人个人素材",
+                                "reason": "仅发起人本人可撤销个人素材库变更，已跳过",
+                            }
+                        )
+                    has_actor_skipped = True
+                    continue
+                owns_ast = (
+                    ast.canvas_id == locked_run.canvas_id
+                    or (run_uid_rev and ast_uid == run_uid_rev)
+                    or (canvas is not None and canvas.user_id and ast_uid == canvas.user_id)
+                )
+                if owns_ast:
+                    if (
+                        entry.get("created_storage_object")
+                        and ast.object_key
+                        and not str(ast.object_key).startswith("node/")
+                    ):
+                        pending_storage_deletes.append(str(ast.object_key))
+                    await db.delete(ast)
+                    await db.flush()
+                    if (
+                        not ast_foreign
+                        and entry.get("created_folder")
+                        and entry.get("folder_name")
+                    ):
+                        await _cleanup_created_folder_if_empty(
+                            db,
+                            user_id=ast_uid or run_uid_rev,
+                            folder_name=str(entry.get("folder_name") or ""),
+                            space_type=str(entry.get("folder_space_type") or "personal"),
+                            is_pg=is_pg,
+                        )
+                    reverted_library_assets = True
+                    reverted_count += 1
+
+        elif kind == "update_asset":
+            ast_id = str(entry.get("asset_id") or "").strip()
+            ast = await db.get(Asset, ast_id) if ast_id else None
+            if ast is None:
+                continue
+            ast_uid_upd = str((ast.meta or {}).get("user_id") or "").strip()
+            if is_foreign_actor or bool(
+                clean_actor and ast_uid_upd and clean_actor != ast_uid_upd
+            ):
+                skip_key = f"asset:{ast.id}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": "发起人素材",
+                            "reason": "仅发起人本人可撤销素材修改，已跳过",
+                        }
+                    )
+                has_actor_skipped = True
+                continue
+            if ast.id in conflicted_asset_ids:
+                skip_key = f"asset:{ast.id}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": str((ast.meta or {}).get("title") or ast.id),
+                            "reason": "之后被手动修改过，已跳过",
+                        }
+                    )
+                continue
+            before_meta = entry.get("before_meta")
+            if isinstance(before_meta, dict):
+                ast.meta = copy.deepcopy(before_meta)
+                flag_modified(ast, "meta")
+            if "before_canvas_id" in entry:
+                ast.canvas_id = entry.get("before_canvas_id")
+            await db.flush()
+            if entry.get("created_folder") and entry.get("folder_name"):
+                uid_for_fld = (
+                    str(before_meta.get("user_id") or "").strip()
+                    if isinstance(before_meta, dict)
+                    else ""
+                ) or run_uid_rev
+                await _cleanup_created_folder_if_empty(
+                    db,
+                    user_id=uid_for_fld,
+                    folder_name=str(entry.get("folder_name") or ""),
+                    space_type=str(entry.get("folder_space_type") or "personal"),
+                    is_pg=is_pg,
+                )
+            reverted_library_assets = True
+            reverted_count += 1
+
+        elif kind == "delete_asset":
+            ast_id = str(entry.get("asset_id") or "").strip()
+            ast = await db.get(Asset, ast_id) if ast_id else None
+            if ast is None:
+                continue
+            ast_uid_del = str((ast.meta or {}).get("user_id") or "").strip()
+            if is_foreign_actor or bool(
+                clean_actor and ast_uid_del and clean_actor != ast_uid_del
+            ):
+                skip_key = f"asset:{ast.id}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": "发起人素材",
+                            "reason": "仅发起人本人可撤销素材删除，已跳过",
+                        }
+                    )
+                has_actor_skipped = True
+                continue
+            if ast.id in conflicted_asset_ids:
+                skip_key = f"asset:{ast.id}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": str((ast.meta or {}).get("title") or ast.id),
+                            "reason": "之后被手动修改过，已跳过",
+                        }
+                    )
+                continue
+            before_meta = entry.get("before_meta")
+            if isinstance(before_meta, dict):
+                ast.meta = copy.deepcopy(before_meta)
+                flag_modified(ast, "meta")
+                reverted_library_assets = True
+                reverted_count += 1
+
+        elif kind == "manage_asset_folder":
+            action_f = str(entry.get("action") or "").strip().lower()
+            uid_f = str(entry.get("user_id") or run_uid_rev or "").strip()
+            folder_name_f = str(entry.get("folder_name") or "").strip()
+            raw_sp_f = str(entry.get("space_type") or "personal").strip().lower()
+            eff_sp_f = raw_sp_f if raw_sp_f in ("personal", "team") else "personal"
+            if is_foreign_actor or bool(
+                clean_actor and uid_f and clean_actor != uid_f
+            ):
+                skip_key = f"folder:{eff_sp_f}"
+                if skip_key not in skipped_recorded:
+                    skipped_recorded.add(skip_key)
+                    skipped.append(
+                        {
+                            "node_id": skip_key,
+                            "title": "发起人素材目录",
+                            "reason": "仅发起人本人可撤销素材目录变更，已跳过",
+                        }
+                    )
+                has_actor_skipped = True
+                continue
+            if action_f == "create":
+                if entry.get("created_new", True) and uid_f and folder_name_f:
+                    await _cleanup_created_folder_if_empty(
+                        db,
+                        user_id=uid_f,
+                        folder_name=folder_name_f,
+                        space_type=eff_sp_f,
+                        is_pg=is_pg,
+                    )
+                    reverted_library_assets = True
+                    reverted_count += 1
+            elif action_f == "delete" and folder_name_f:
+                restored_folder_any = False
+                if entry.get("had_pref_entry") and uid_f:
+                    u_stmt = (
+                        select(User)
+                        .where(User.id == uid_f)
+                        .execution_options(populate_existing=True)
+                    )
+                    if is_pg:
+                        u_stmt = u_stmt.with_for_update()
+                    u_row = await db.scalar(u_stmt)
+                    if u_row is not None:
+                        prefs = dict(u_row.preferences or {})
+                        by_space = dict(prefs.get("asset_folders") or {})
+                        cur_f = list(by_space.get(eff_sp_f) or [])
+                        if folder_name_f not in cur_f:
+                            cur_f.append(folder_name_f)
+                            by_space[eff_sp_f] = cur_f
+                            prefs["asset_folders"] = by_space
+                            u_row.preferences = prefs
+                            flag_modified(u_row, "preferences")
+                            restored_folder_any = True
+                for aff_aid in list(entry.get("affected_asset_ids") or []):
+                    aff_ast = await db.get(Asset, str(aff_aid))
+                    if aff_ast is not None:
+                        ameta = dict(aff_ast.meta or {})
+                        if ameta.get("folder") is None:
+                            ameta["folder"] = folder_name_f
+                            aff_ast.meta = ameta
+                            flag_modified(aff_ast, "meta")
+                            restored_folder_any = True
+                if restored_folder_any or entry.get("had_pref_entry"):
+                    reverted_library_assets = True
+                    reverted_count += 1
+
+        elif kind in ("upsert_character_card", "delete_character_card"):
             if entry.get("scope") == "folder" and entry.get("folder_id"):
                 fld_id = str(entry["folder_id"])
                 fld_stmt = (
@@ -933,28 +1969,35 @@ async def revert_run_changeset(
                 reverted_canvas_cards = updated_c_cards
                 reverted_count += 1
 
-    state["reverted"] = True
-    locked_run.state = state
-    flag_modified(locked_run, "state")
+    should_mark_reverted = bool(
+        reverted_count > 0
+        or cancelled_confirmations
+        or lingering_tasks
+        or not has_actor_skipped
+    )
+    if should_mark_reverted:
+        state["reverted"] = True
+        locked_run.state = state
+        flag_modified(locked_run, "state")
 
-    # Persist `reverted: True` on assistant Message(s) belonging to this Run
-    if locked_run.thread_id:
-        thread_msgs = list(
-            (
-                await db.scalars(
-                    select(Message).where(
-                        Message.thread_id == locked_run.thread_id,
-                        Message.sender_role == "assistant",
+        # Persist `reverted: True` on assistant Message(s) belonging to this Run
+        if locked_run.thread_id:
+            thread_msgs = list(
+                (
+                    await db.scalars(
+                        select(Message).where(
+                            Message.thread_id == locked_run.thread_id,
+                            Message.sender_role == "assistant",
+                        )
                     )
-                )
-            ).all()
-        )
-        for tm in thread_msgs:
-            mmeta = dict(tm.metadata_json or {})
-            if mmeta.get("run_id") == locked_run.id:
-                mmeta["reverted"] = True
-                tm.metadata_json = mmeta
-                flag_modified(tm, "metadata_json")
+                ).all()
+            )
+            for tm in thread_msgs:
+                mmeta = dict(tm.metadata_json or {})
+                if mmeta.get("run_id") == locked_run.id:
+                    mmeta["reverted"] = True
+                    tm.metadata_json = mmeta
+                    flag_modified(tm, "metadata_json")
 
     sibling_cids_by_folder: dict[str, list[str]] = {}
     for fld_id in set(reverted_folder_cards.keys()) | set(reverted_folder_bibles.keys()):
@@ -963,6 +2006,40 @@ async def revert_run_changeset(
         )
 
     await db.commit()
+
+    if pending_storage_deletes:
+        try:
+            storage = get_storage_provider()
+        except Exception:
+            storage = None
+        if storage is not None:
+            remaining_canvas_nodes = list(
+                (
+                    await db.scalars(
+                        select(CanvasNode).where(CanvasNode.canvas_id == locked_run.canvas_id)
+                    )
+                ).all()
+            )
+            referenced_keys: set[str] = set()
+            for r_nd in remaining_canvas_nodes:
+                r_out = dict(r_nd.output or {})
+                if r_out.get("object_key"):
+                    referenced_keys.add(str(r_out["object_key"]))
+                for r_ver in list(r_out.get("versions") or []):
+                    if isinstance(r_ver, dict) and r_ver.get("object_key"):
+                        referenced_keys.add(str(r_ver["object_key"]))
+            for del_key in dict.fromkeys(pending_storage_deletes):
+                if del_key in referenced_keys:
+                    continue
+                other_ast = await db.scalar(
+                    select(Asset.id).where(Asset.object_key == del_key).limit(1)
+                )
+                if other_ast is not None:
+                    continue
+                try:
+                    await storage.delete(del_key)
+                except Exception:
+                    pass
 
     for ctid, cnid in cancelled_task_notifications:
         await _safe_publish(
@@ -973,6 +2050,55 @@ async def revert_run_changeset(
                 run_id=locked_run.id,
                 node_id=cnid,
                 data={"task_id": ctid, "status": "cancelled", "progress": 0},
+            ),
+        )
+
+    for c_cfm in cancelled_confirmations:
+        if c_cfm["request_id"]:
+            await _safe_publish(
+                locked_run.canvas_id,
+                CanvasEvent(
+                    type="agent.confirm.resolved",
+                    canvas_id=locked_run.canvas_id,
+                    run_id=locked_run.id,
+                    thread_id=locked_run.thread_id,
+                    data={
+                        "run_id": locked_run.id,
+                        "thread_id": locked_run.thread_id,
+                        "request_id": c_cfm["request_id"],
+                        "kind": c_cfm["kind"],
+                        "requester_user_id": c_cfm.get("requester_user_id"),
+                        "approved": False,
+                        "cancelled": True,
+                        "deleted_count": 0,
+                        "deleted_ids": [],
+                        "deleted_node_ids": [],
+                        "titles": c_cfm["titles"],
+                    },
+                ),
+            )
+
+    if reverted_library_assets:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="library.assets.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={"action": "revert"},
+            ),
+        )
+
+    if reverted_library_templates:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="library.templates.updated",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={"action": "revert"},
             ),
         )
 
@@ -1087,19 +2213,20 @@ async def revert_run_changeset(
                 },
             ),
         )
-    await _safe_publish(
-        locked_run.canvas_id,
-        CanvasEvent(
-            type="run.reverted",
-            canvas_id=locked_run.canvas_id,
-            run_id=locked_run.id,
-            thread_id=locked_run.thread_id,
-            data={
-                "run_id": locked_run.id,
-                "thread_id": locked_run.thread_id,
-                "reverted": reverted_count,
-                "skipped": skipped,
-            },
-        ),
-    )
+    if should_mark_reverted:
+        await _safe_publish(
+            locked_run.canvas_id,
+            CanvasEvent(
+                type="run.reverted",
+                canvas_id=locked_run.canvas_id,
+                run_id=locked_run.id,
+                thread_id=locked_run.thread_id,
+                data={
+                    "run_id": locked_run.id,
+                    "thread_id": locked_run.thread_id,
+                    "reverted": reverted_count,
+                    "skipped": skipped,
+                },
+            ),
+        )
     return {"run_id": locked_run.id, "reverted": reverted_count, "skipped": skipped}

@@ -29,14 +29,16 @@ export function useHashRouter(isAuthenticated: boolean) {
       const cleanId = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
       const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
       if (cleanId && cleanId !== activeCanvasId) {
-        void openCanvasInWorkspace(rawTarget);
+        if (cleanId !== useCanvasStore.getState().openingCanvasId) {
+          void openCanvasInWorkspace(rawTarget);
+        }
       } else if (cleanId && cleanId === activeCanvasId && rawQuery) {
         applyCanvasDeepLinkParams(rawQuery);
       }
     }
   }, [isAuthenticated, activeCanvasId, openCanvasInWorkspace, applyCanvasDeepLinkParams]);
 
-  // Listen to browser Back/Forward & hash changes
+  // Listen to hash changes (including browser Back/Forward across hash routes)
   useEffect(() => {
     const syncFromHash = () => {
       const hash = window.location.hash;
@@ -56,7 +58,7 @@ export function useHashRouter(isAuthenticated: boolean) {
             if (rawQuery) {
               applyCanvasDeepLinkParams(rawQuery);
             }
-          } else if (cleanId) {
+          } else if (cleanId && cleanId !== cvsState.openingCanvasId) {
             void openCanvasInWorkspace(rawTarget);
           }
         } else {
@@ -80,10 +82,8 @@ export function useHashRouter(isAuthenticated: boolean) {
       }
     };
 
-    window.addEventListener('popstate', syncFromHash);
     window.addEventListener('hashchange', syncFromHash);
     return () => {
-      window.removeEventListener('popstate', syncFromHash);
       window.removeEventListener('hashchange', syncFromHash);
     };
   }, [

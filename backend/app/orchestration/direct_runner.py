@@ -12,7 +12,7 @@ import math
 import re
 import tempfile
 import wave
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ from PIL import Image, ImageChops, ImageFilter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.agents.aliases import AliasRegistry, is_group_node
 from app.agents.character_cards import (
@@ -1872,6 +1873,19 @@ class ExecutionCancelledError(RuntimeError):
     """Raised when an agent run/task was cancelled or reverted while generation was in-flight."""
 
 
+class NodeLockBusyError(RuntimeError):
+    """Raised when another worker already holds the execution lock for a node."""
+
+
+class NodeLockLostError(RuntimeError):
+    """Raised when a node's execution lock expired or was lost mid-generation."""
+
+
+def _reset_cancelled_node_status(nd: CanvasNode) -> str:
+    out = dict(nd.output or {})
+    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+
+
 async def execute_node_directly(
     *,
     db: AsyncSession,
@@ -1888,6 +1902,9 @@ async def execute_node_directly(
     ephemeral_inpaint: dict[str, Any] | None = None,
     run_id: str | None = None,
     task_id: str | None = None,
+    cancel_check: Callable[[], Awaitable[bool]] | None = None,
+    on_provider_task_created: Callable[[str], Awaitable[None]] | None = None,
+    resume_provider_task_id: str | None = None,
 ) -> dict[str, Any]:
     """Run generation for a single node, preserve version history, mirror media to StorageProvider, and emit SSE."""
     params = dict(params) if isinstance(params, dict) else {}
@@ -1910,7 +1927,7 @@ async def execute_node_directly(
 
     lock_token = await acquire_node_lock(node_id)
     if lock_token is None:
-        raise RuntimeError(f"Node {node_id} is currently locked by another running task.")
+        raise NodeLockBusyError(f"Node {node_id} is currently locked by another running task.")
 
     stop_renew = asyncio.Event()
     lock_lost = asyncio.Event()
@@ -1933,10 +1950,29 @@ async def execute_node_directly(
             CanvasEvent(
                 type="node.status",
                 canvas_id=canvas_id,
+                run_id=run_id,
                 node_id=node_id,
                 data={"status": "generating", "progress": pct, "message": msg},
             ),
         )
+
+    async def _is_execution_cancelled() -> bool:
+        if lock_lost.is_set():
+            raise NodeLockLostError(f"Node {node_id} lock expired during generation; aborting.")
+        if cancel_check is not None:
+            try:
+                if await cancel_check():
+                    return True
+            except NodeLockLostError:
+                raise
+            except Exception:
+                pass
+        if run_id:
+            from app.core.redis import is_run_cancelled
+
+            if await is_run_cancelled(run_id):
+                return True
+        return False
 
     try:
         raw_model_spec = (model_spec or "").strip() if isinstance(model_spec, str) else ""
@@ -2200,7 +2236,13 @@ async def execute_node_directly(
             new_cfg["model"] = model_spec
         node.config = new_cfg
         flag_modified(node, "config")
-        await db.commit()
+        try:
+            await db.commit()
+        except StaleDataError as stale_exc:
+            await db.rollback()
+            if run_id or task_id:
+                raise ExecutionCancelledError("目标节点在提交前已被删除，放弃写入结果") from stale_exc
+            return {"status": "cancelled", "deleted": True}
         await on_progress(15, "正在准备上下文与生成参数...")
 
         explicit_ratio = str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
@@ -3315,9 +3357,26 @@ async def execute_node_directly(
                 elif enable_web_search:
                     video_extra_params["web_search"] = True
 
+                gen_vid_kwargs: dict[str, Any] = {"on_progress": on_progress}
+                try:
+                    gv_params = inspect.signature(provider.generate_video).parameters
+                    gv_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in gv_params.values()
+                    )
+                    if gv_var_kw or "cancel_check" in gv_params:
+                        gen_vid_kwargs["cancel_check"] = _is_execution_cancelled
+                    if (gv_var_kw or "on_task_created" in gv_params) and (
+                        on_provider_task_created is not None
+                    ):
+                        gen_vid_kwargs["on_task_created"] = on_provider_task_created
+                    if (gv_var_kw or "resume_task_id" in gv_params) and resume_provider_task_id:
+                        gen_vid_kwargs["resume_task_id"] = resume_provider_task_id
+                except (TypeError, ValueError):
+                    pass
+
                 res = await provider.generate_video(
                     VideoGenerationRequest(**vid_req_kwargs),
-                    on_progress=on_progress,
+                    **gen_vid_kwargs,
                 )
                 result_entry = await _persist_media_result(
                     db,
@@ -4012,7 +4071,9 @@ async def execute_node_directly(
                 raise ValueError(f"Unsupported node_type: {node.node_type}")
 
         if lock_lost.is_set():
-            raise RuntimeError(f"Node {node_id} lock expired during generation; aborting commit.")
+            raise NodeLockLostError(
+                f"Node {node_id} lock expired during generation; aborting commit."
+            )
 
         if run_id or task_id:
             if run_id:
@@ -4023,20 +4084,54 @@ async def execute_node_directly(
             if task_id:
                 from app.models.task import TaskItem
 
-                cur_t_status = await db.scalar(
-                    select(TaskItem.status)
-                    .where(TaskItem.id == task_id)
-                    .execution_options(populate_existing=True)
-                )
+                with db.no_autoflush:
+                    cur_t_status = await db.scalar(
+                        select(TaskItem.status)
+                        .where(TaskItem.id == task_id)
+                        .execution_options(populate_existing=True)
+                    )
                 if cur_t_status == "cancelled":
                     raise ExecutionCancelledError("任务已取消，放弃写入结果")
-            still_exists = await db.scalar(
-                select(CanvasNode.id)
-                .where(CanvasNode.id == node_id)
-                .execution_options(populate_existing=True)
-            )
-            if still_exists is None:
+
+        pending_summary = str(node.summary or "")
+        old_next_ver = next_ver
+        fresh_node_stmt = (
+            select(CanvasNode)
+            .where(CanvasNode.id == node_id)
+            .execution_options(populate_existing=True)
+        )
+        if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
+            fresh_node_stmt = fresh_node_stmt.with_for_update()
+        with db.no_autoflush:
+            fresh_node = await db.scalar(fresh_node_stmt)
+        if fresh_node is None:
+            await db.rollback()
+            if run_id or task_id:
                 raise ExecutionCancelledError("目标节点已被删除或撤销，放弃写入结果")
+            return {"status": "cancelled", "deleted": True}
+        node = fresh_node
+
+        fresh_output = dict(node.output or {})
+        fresh_versions: list[dict[str, Any]] = [
+            dict(v) for v in list(fresh_output.get("versions") or []) if isinstance(v, dict)
+        ]
+        has_fresh_prior = bool(
+            fresh_versions or fresh_output.get("url") or fresh_output.get("text")
+        )
+        next_ver = (
+            max(
+                int(node.version or 0) if has_fresh_prior else 0,
+                *(int(v.get("version") or 0) for v in fresh_versions),
+                0,
+            )
+            + 1
+        )
+        if pending_summary:
+            if next_ver != old_next_ver and f" v{old_next_ver}:" in pending_summary:
+                pending_summary = pending_summary.replace(
+                    f" v{old_next_ver}:", f" v{next_ver}:", 1
+                )
+            node.summary = pending_summary
 
         version_item = {
             "version": next_ver,
@@ -4044,7 +4139,7 @@ async def execute_node_directly(
             "created_at": datetime.now(UTC).isoformat(),
             **result_entry,
         }
-        updated_versions = [*prev_versions, version_item]
+        updated_versions = [*fresh_versions, version_item]
         merged_output: dict[str, Any] = {
             **result_entry,
             "prompt": prompt,
@@ -4637,7 +4732,13 @@ async def execute_node_directly(
                     node.output = merged_output
                     flag_modified(node, "output")
 
-        await db.commit()
+        try:
+            await db.commit()
+        except StaleDataError as stale_exc:
+            await db.rollback()
+            if run_id or task_id:
+                raise ExecutionCancelledError("目标节点在提交前已被删除，放弃写入结果") from stale_exc
+            return {"status": "cancelled", "deleted": True}
 
         await _safe_publish(
             canvas_id,
@@ -4733,11 +4834,47 @@ async def execute_node_directly(
 
         return merged_output
 
-    except ExecutionCancelledError:
+    except (NodeLockBusyError, NodeLockLostError):
         try:
             await db.rollback()
         except Exception:
             pass
+        raise
+
+    except ExecutionCancelledError as exc:
+        restored_status: str | None = None
+        try:
+            await db.rollback()
+            fresh_node = await db.scalar(
+                select(CanvasNode)
+                .where(CanvasNode.id == node_id)
+                .execution_options(populate_existing=True)
+            )
+            if fresh_node is not None and fresh_node.status in (
+                "generating",
+                "queued",
+                "needs_review",
+            ):
+                restored_status = _reset_cancelled_node_status(fresh_node)
+                fresh_node.status = restored_status
+                await db.commit()
+        except Exception:
+            pass
+        if restored_status is not None:
+            await _safe_publish(
+                canvas_id,
+                CanvasEvent(
+                    type="node.status",
+                    canvas_id=canvas_id,
+                    run_id=run_id,
+                    node_id=node_id,
+                    data={
+                        "status": restored_status,
+                        "progress": 0,
+                        "message": str(exc) or "任务已停止",
+                    },
+                ),
+            )
         raise
 
     except asyncio.CancelledError:

@@ -345,44 +345,84 @@ export function LeftSidebar({
     const clean = finalValue.trim();
     setHeaderRenaming(false);
     if (!clean || clean === headerEntityTitle) return;
-    await renameCurrentHeaderEntity(clean);
+    try {
+      await renameCurrentHeaderEntity(clean);
+    } catch (err) {
+      useRuntimeStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : '重命名失败', 'warning');
+    }
   };
 
   const handleRenameSubmit = async (cid: string, finalValue: string) => {
     const clean = finalValue.trim();
     setRenamingCanvasId(null);
     if (!clean) return;
-    await updateCanvasApi(cid, { title: clean }).catch(() => {});
-    await loadScopedCanvases(activeSpaceType, activeFolderId).catch(() => {});
+    try {
+      await updateCanvasApi(cid, { title: clean });
+      await loadScopedCanvases(activeSpaceType, activeFolderId);
+    } catch (err) {
+      useRuntimeStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : '重命名画布失败', 'warning');
+    }
   };
 
   const handleMoveCanvasToTeam = async (cid: string) => {
     setMenuCanvas(null);
     const nextSpace = activeSpaceType === 'personal' ? 'team' : 'personal';
-    await batchCanvasesApi({
-      canvas_ids: [cid],
-      action: 'move_to_space',
-      target_space_type: nextSpace,
-      target_team_id: nextSpace === 'team' ? activeTeamId : null,
-    }).catch(() => {});
-    const list = await loadScopedCanvases(activeSpaceType, activeFolderId).catch(() => []);
-    if (cid === activeCanvasId && list.length > 0) {
-      await selectCanvas(list[0].id);
-    } else if (list.length === 0) {
-      enterWorkspace();
+    try {
+      await batchCanvasesApi({
+        canvas_ids: [cid],
+        action: 'move_to_space',
+        target_space_type: nextSpace,
+        target_team_id: nextSpace === 'team' ? activeTeamId : null,
+      });
+    } catch (err) {
+      useRuntimeStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : '移动画布失败', 'warning');
+      return;
+    }
+    try {
+      const list = await loadScopedCanvases(activeSpaceType, activeFolderId);
+      if (useCanvasStore.getState().activeCanvasId === cid) {
+        if (list.length > 0) {
+          await selectCanvas(list[0].id);
+        } else {
+          enterWorkspace();
+        }
+      }
+    } catch (err) {
+      useRuntimeStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : '刷新画布列表失败', 'warning');
     }
   };
 
   const handleDeleteCanvas = async (cid: string) => {
     setMenuCanvas(null);
-    await deleteCanvasApi(cid).catch(() => {});
-    const list = await loadScopedCanvases(activeSpaceType, activeFolderId).catch(() => []);
-    if (cid === activeCanvasId) {
-      if (list.length > 0) {
-        await selectCanvas(list[0].id);
-      } else {
-        enterWorkspace();
+    try {
+      await deleteCanvasApi(cid);
+    } catch (err) {
+      useRuntimeStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : '删除画布失败', 'warning');
+      return;
+    }
+    try {
+      const list = await loadScopedCanvases(activeSpaceType, activeFolderId);
+      if (useCanvasStore.getState().activeCanvasId === cid) {
+        if (list.length > 0) {
+          await selectCanvas(list[0].id);
+        } else {
+          enterWorkspace();
+        }
       }
+    } catch (err) {
+      useRuntimeStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : '刷新画布列表失败', 'warning');
     }
   };
 

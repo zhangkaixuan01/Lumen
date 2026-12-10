@@ -18,11 +18,17 @@ class LocalStorageProvider(StorageProvider):
         self.public_base_url = settings.storage_public_base_url.rstrip("/")
 
     def _resolve_safe_path(self, object_key: str) -> Path:
-        if not object_key or "\\" in object_key or "\x00" in object_key:
+        if (
+            not object_key
+            or "\\" in object_key
+            or "\x00" in object_key
+            or ":" in object_key
+            or object_key.startswith("//")
+        ):
             raise ValueError("Invalid storage object key")
-        clean_key = object_key.lstrip("/")
+        clean_key = object_key[1:] if object_key.startswith("/") else object_key
         parts = clean_key.split("/")
-        if not clean_key or ".." in parts or "." in parts:
+        if not clean_key or any(p in ("", ".", "..") for p in parts):
             raise ValueError("Invalid storage object key")
         root_resolved = self.root.resolve()
         target = (root_resolved / clean_key).resolve()

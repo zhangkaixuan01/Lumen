@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from app.core.config import Settings
@@ -15,9 +16,11 @@ class AliyunOSSProvider(StorageProvider):
     def __init__(self, settings: Settings) -> None:
         self.access_key_id = settings.oss_access_key_id
         self.access_key_secret = settings.oss_access_key_secret
-        self.endpoint = settings.oss_endpoint
+        self.endpoint = re.sub(
+            r"^https?://", "", (settings.oss_endpoint or "").strip(), flags=re.IGNORECASE
+        ).rstrip("/")
         self.bucket_name = settings.oss_bucket
-        self.cdn_domain = settings.oss_cdn_domain.rstrip("/")
+        self.cdn_domain = (settings.oss_cdn_domain or "").strip().rstrip("/")
         self._bucket: Any = None
 
     def _get_bucket(self) -> Any:

@@ -9,22 +9,41 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urljoin
 
-import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.api.deps import get_accessible_node, has_canvas_access, is_team_member_or_owner
+from app.api.deps import get_accessible_node, has_canvas_access
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
-from app.models.team import Team, TeamMember
 from app.models.user import User
-from app.storage import get_storage_provider
+from app.services.library_ops import (
+    delete_user_asset_folder,
+    ensure_user_asset_folder,
+    get_user_team_ids,
+    is_asset_owner,
+    is_team_asset_visible,
+    list_user_asset_folder_names,
+    resolve_asset_team_id,
+    resolve_team_id_for_asset_write,
+    soft_delete_asset_in_place,
+)
+from app.storage import StorageProvider, get_storage_provider
+from app.storage.auth import (
+    extract_storage_object_key,
+    is_internal_storage_url,
+    is_storage_object_key_authorized,
+)
+from app.storage.base import (
+    StorageObjectTooLargeError,
+    create_ssrf_safe_async_client,
+    is_safe_remote_http_url,
+)
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 
@@ -34,13 +53,18 @@ MAX_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_VIDEO_BYTES = 500 * 1024 * 1024  # 500 MB
 MAX_DOC_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_BATCH_ZIP_BYTES = 200 * 1024 * 1024  # 200 MB
+UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB
 
 ALLOWED_EXT_BY_TYPE: dict[str, set[str]] = {
-    "image": {".jpg", ".jpeg", ".png", ".webp", ".svg", ".gif"},
+    "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
     "video": {".mp4", ".mov", ".webm"},
     "audio": {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a"},
     "text": {".txt", ".md", ".csv", ".json"},
 }
+_DISALLOWED_UPLOAD_MIME_TYPES = frozenset(
+    {"image/svg+xml", "text/html", "application/xhtml+xml"}
+)
+_DISALLOWED_UPLOAD_EXTS = frozenset({".svg", ".html", ".htm", ".xhtml"})
 
 
 def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]:
@@ -48,7 +72,16 @@ def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]
     if "\x00" in raw_name or ".." in raw_name.replace("\\", "/").split("/"):
         raise HTTPException(status_code=400, detail="文件名包含非法路径字符")
     ext = Path(Path(raw_name.replace("\\", "/")).name).suffix.lower()
-    major = content_type.split("/", 1)[0].lower() if "/" in content_type else ""
+    clean_ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if clean_ct in _DISALLOWED_UPLOAD_MIME_TYPES or ext in _DISALLOWED_UPLOAD_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "不支持的文件格式（禁止上传 SVG/HTML；支持 JPG/PNG/WEBP/GIF、"
+                "MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A）"
+            ),
+        )
+    major = clean_ct.split("/", 1)[0] if "/" in clean_ct else ""
 
     modality_limits = (
         ("image", MAX_IMAGE_BYTES),
@@ -64,83 +97,8 @@ def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]
 
     raise HTTPException(
         status_code=400,
-        detail="不支持的文件格式（支持 JPG/PNG/WEBP/SVG、MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A）",
+        detail="不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A）",
     )
-
-
-async def _get_user_team_context(
-    db: AsyncSession,
-    user_id: str,
-) -> tuple[set[str], set[str]]:
-    """Return `(accessible_team_ids, teammate_user_ids)` for `user_id`."""
-    owned_tids = set(
-        (await db.scalars(select(Team.id).where(Team.owner_id == user_id))).all()
-    )
-    joined_tids = set(
-        (
-            await db.scalars(
-                select(TeamMember.team_id).where(TeamMember.user_id == user_id)
-            )
-        ).all()
-    )
-    accessible_tids = owned_tids | joined_tids
-    teammate_uids = {user_id}
-    if accessible_tids:
-        owners = (
-            await db.scalars(select(Team.owner_id).where(Team.id.in_(accessible_tids)))
-        ).all()
-        members = (
-            await db.scalars(
-                select(TeamMember.user_id).where(TeamMember.team_id.in_(accessible_tids))
-            )
-        ).all()
-        teammate_uids.update(owners)
-        teammate_uids.update(members)
-    return accessible_tids, teammate_uids
-
-
-async def _is_team_asset_visible(
-    db: AsyncSession,
-    ast: Asset,
-    meta: dict[str, Any],
-    *,
-    accessible_tids: set[str],
-    teammate_uids: set[str],
-    canvas_cache: dict[str, Canvas | None] | None = None,
-) -> bool:
-    """Verify `ast` is a saved team asset belonging to a team accessible by the caller."""
-    if meta.get("space_type") != "team" or not bool(meta.get("saved")) or meta.get("deleted_from_library"):
-        return False
-    explicit_tid = meta.get("team_id")
-    if explicit_tid:
-        return str(explicit_tid) in accessible_tids
-    if ast.canvas_id:
-        if canvas_cache is not None and ast.canvas_id in canvas_cache:
-            cvs = canvas_cache[ast.canvas_id]
-        else:
-            cvs = await db.get(Canvas, ast.canvas_id)
-            if canvas_cache is not None:
-                canvas_cache[ast.canvas_id] = cvs
-        if cvs is not None and cvs.space_type == "team" and cvs.team_id:
-            return cvs.team_id in accessible_tids
-    owner_uid = str(meta.get("user_id") or "")
-    return bool(owner_uid and owner_uid in teammate_uids)
-
-
-async def _is_asset_owner(
-    db: AsyncSession,
-    asset: Asset,
-    meta: dict[str, Any],
-    user_id: str,
-) -> bool:
-    if asset.canvas_id:
-        cvs = await db.get(Canvas, asset.canvas_id)
-        if cvs is not None:
-            if not await has_canvas_access(db, cvs, user_id):
-                return False
-            if cvs.user_id == user_id:
-                return True
-    return meta.get("user_id") == user_id
 
 
 def _serialize_asset(a: Asset, *, can_delete: bool = True) -> dict[str, Any]:
@@ -218,7 +176,7 @@ async def list_user_assets(
         if not await has_canvas_access(db, target_cvs, current_user.id):
             return []
 
-    accessible_tids, teammate_uids = await _get_user_team_context(db, current_user.id)
+    accessible_tids = await get_user_team_ids(db, current_user.id)
     if team_id:
         if team_id not in accessible_tids:
             return []
@@ -260,23 +218,23 @@ async def list_user_assets(
         stmt = stmt.where(Asset.canvas_id == canvas_id)
 
     if space_type == "team":
+        if not effective_tids:
+            return []
         team_meta_clauses = [cast(Asset.meta, String).contains('"team"')]
-        scope_tokens = list(teammate_uids | effective_tids)
+        scope_tokens = list(effective_tids)
+        if not team_id:
+            scope_tokens.append(current_user.id)
         if scope_tokens and len(scope_tokens) <= 40:
             team_meta_clauses.append(
                 or_(*[cast(Asset.meta, String).contains(tok) for tok in scope_tokens])
             )
-        all_team_cids = team_canvas_ids | owned_canvas_ids
-        if all_team_cids:
+        if team_canvas_ids:
             stmt = stmt.where(
                 or_(
-                    Asset.canvas_id.in_(all_team_cids),
-                    *([cast(Asset.meta, String).contains('"team"')] if len(team_meta_clauses) == 1 else []),
-                )
-                if len(team_meta_clauses) == 1
-                else or_(
-                    Asset.canvas_id.in_(all_team_cids),
-                    team_meta_clauses[0] & team_meta_clauses[1],
+                    Asset.canvas_id.in_(team_canvas_ids),
+                    team_meta_clauses[0] & team_meta_clauses[1]
+                    if len(team_meta_clauses) == 2
+                    else team_meta_clauses[0],
                 )
             )
         elif len(team_meta_clauses) == 2:
@@ -308,22 +266,35 @@ async def list_user_assets(
         if not saved_only and meta.get("deleted_from_history"):
             continue
         item_space = str(meta.get("space_type") or "personal")
-        is_own = await _is_asset_owner(db, a, meta, current_user.id)
-        is_team_vis = False
-        if space_type == "team" and item_space == "team":
-            is_team_vis = await _is_team_asset_visible(
+        is_own = await is_asset_owner(
+            db, a, meta, current_user.id, canvas_cache=canvas_cache
+        )
+        if space_type == "team":
+            if item_space != "team":
+                continue
+            resolved_ast_tid = await resolve_asset_team_id(
+                db, a, meta, canvas_cache=canvas_cache
+            )
+            if team_id:
+                if resolved_ast_tid != team_id:
+                    continue
+            else:
+                if resolved_ast_tid is None:
+                    if not is_own:
+                        continue
+                elif resolved_ast_tid not in effective_tids:
+                    continue
+            is_team_vis = await is_team_asset_visible(
                 db,
                 a,
                 meta,
                 accessible_tids=effective_tids,
-                teammate_uids=teammate_uids,
                 canvas_cache=canvas_cache,
             )
-            if team_id and meta.get("team_id") and str(meta.get("team_id")) != team_id:
-                is_team_vis = False
-                is_own = False
+            visible = is_own or is_team_vis
+        else:
+            visible = is_own
 
-        visible = is_own or is_team_vis
         if not visible:
             continue
         if saved_only and not bool(meta.get("saved")):
@@ -348,31 +319,16 @@ async def list_user_assets(
 @router.get("/folders")
 async def list_asset_folders(
     space_type: str = Query(default="personal"),
+    team_id: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[str]:
-    prefs = dict(current_user.preferences or {})
-    by_space = dict(prefs.get("asset_folders") or {})
-    folders = list(by_space.get(space_type) or [])
-    if space_type == "team":
-        accessible_tids, teammate_uids = await _get_user_team_context(db, current_user.id)
-        canvas_cache: dict[str, Canvas | None] = {}
-        rows = (await db.scalars(select(Asset).order_by(Asset.created_at.desc()).limit(200))).all()
-        for r in rows:
-            m = dict(r.meta or {})
-            if m.get("space_type") == "team" and m.get("folder"):
-                if await _is_asset_owner(db, r, m, current_user.id) or await _is_team_asset_visible(
-                    db,
-                    r,
-                    m,
-                    accessible_tids=accessible_tids,
-                    teammate_uids=teammate_uids,
-                    canvas_cache=canvas_cache,
-                ):
-                    fname = str(m["folder"])
-                    if fname not in folders:
-                        folders.append(fname)
-    return folders
+    return await list_user_asset_folder_names(
+        db,
+        current_user.id,
+        space_type=space_type,
+        team_id=team_id,
+    )
 
 
 @router.post("/folders", status_code=status.HTTP_201_CREATED)
@@ -381,18 +337,17 @@ async def create_asset_folder(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[str]:
-    clean = payload.name.strip()
-    prefs = dict(current_user.preferences or {})
-    by_space = dict(prefs.get("asset_folders") or {})
-    existing = list(by_space.get(payload.space_type) or [])
-    if clean not in existing:
-        existing.append(clean)
-    by_space[payload.space_type] = existing
-    prefs["asset_folders"] = by_space
-    current_user.preferences = prefs
-    flag_modified(current_user, "preferences")
-    await db.commit()
-    return existing
+    try:
+        folders, _ = await ensure_user_asset_folder(
+            db,
+            current_user.id,
+            payload.name,
+            space_type=payload.space_type,
+            commit=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return folders
 
 
 @router.delete("/folders")
@@ -402,48 +357,23 @@ async def delete_asset_folder(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[str]:
-    clean = name.strip()
-    accessible_tids, teammate_uids = await _get_user_team_context(db, current_user.id)
-    canvas_cache: dict[str, Canvas | None] = {}
-    rows = (await db.scalars(select(Asset))).all()
-    owned_matching: list[tuple[Asset, dict[str, Any]]] = []
-    foreign_matching = 0
-    for r in rows:
-        meta = dict(r.meta or {})
-        item_space = str(meta.get("space_type") or "personal")
-        if item_space != space_type or str(meta.get("folder") or "") != clean:
-            continue
-        is_owner = await _is_asset_owner(db, r, meta, current_user.id)
-        if is_owner:
-            owned_matching.append((r, meta))
-        elif space_type == "team" and await _is_team_asset_visible(
+    try:
+        await delete_user_asset_folder(
             db,
-            r,
-            meta,
-            accessible_tids=accessible_tids,
-            teammate_uids=teammate_uids,
-            canvas_cache=canvas_cache,
-        ):
-            foreign_matching += 1
-
-    if space_type == "team" and foreign_matching > 0:
-        raise HTTPException(status_code=403, detail="无权修改或删除他人创建的素材")
-
-    prefs = dict(current_user.preferences or {})
-    by_space = dict(prefs.get("asset_folders") or {})
-    existing = [f for f in list(by_space.get(space_type) or []) if f != clean]
-    by_space[space_type] = existing
-    prefs["asset_folders"] = by_space
-    current_user.preferences = prefs
-    flag_modified(current_user, "preferences")
-
-    for r, meta in owned_matching:
-        meta["folder"] = None
-        r.meta = meta
-        flag_modified(r, "meta")
-
-    await db.commit()
-    return await list_asset_folders(space_type=space_type, current_user=current_user, db=db)
+            current_user.id,
+            name,
+            space_type=space_type,
+            commit=True,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await list_user_asset_folder_names(
+        db,
+        current_user.id,
+        space_type=space_type,
+    )
 
 
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
@@ -460,17 +390,26 @@ async def upload_asset_file(
 
     eff_space = space_type if space_type in ("personal", "team") else "personal"
     eff_team_id: str | None = None
-    if eff_space == "team" and team_id:
-        if not await is_team_member_or_owner(db, team_id, current_user.id):
-            raise HTTPException(status_code=404, detail="团队不存在或无权访问")
-        eff_team_id = team_id
+    if eff_space == "team":
+        eff_team_id = await resolve_team_id_for_asset_write(
+            db, current_user.id, team_id, raise_http=True
+        )
 
-    raw = await file.read()
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        to_read = min(UPLOAD_READ_CHUNK_BYTES, max_bytes - total_size + 1)
+        chunk = await file.read(to_read)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > max_bytes:
+            max_mb = max_bytes // (1024 * 1024)
+            raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
     if not raw:
         raise HTTPException(status_code=400, detail="上传文件为空")
-    if len(raw) > max_bytes:
-        max_mb = max_bytes // (1024 * 1024)
-        raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
 
     storage = get_storage_provider()
     object_key = storage.build_object_key(
@@ -530,8 +469,8 @@ async def save_node_to_assets(
     if not url and not text_val:
         raise HTTPException(status_code=400, detail="该节点尚无已生成内容可保存")
 
+    storage = get_storage_provider()
     if not url and text_val:
-        storage = get_storage_provider()
         raw = text_val.encode("utf-8")
         key = storage.build_object_key(
             category=f"users/{current_user.id}",
@@ -545,23 +484,98 @@ async def save_node_to_assets(
         provider_name = stored.provider
         obj_key = stored.object_key
     else:
+        clean_url = url.strip()
+        raw_out_obj_key = str(out.get("object_key") or "").strip()
+        url_is_internal = is_internal_storage_url(
+            clean_url, storage=storage
+        ) or not clean_url.lower().startswith(("http://", "https://"))
+        obj_key_is_internal = bool(
+            raw_out_obj_key
+            and (
+                is_internal_storage_url(raw_out_obj_key, storage=storage)
+                or not raw_out_obj_key.lower().startswith(("http://", "https://"))
+            )
+        )
+        url_key: str | None = None
+        explicit_key: str | None = None
+        if url_is_internal:
+            url_key = extract_storage_object_key(
+                clean_url, object_key=clean_url, storage=storage
+            )
+            if url_key is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="无权保存非法的内部存储素材路径",
+                )
+        if obj_key_is_internal:
+            explicit_key = extract_storage_object_key(
+                "",
+                object_key=raw_out_obj_key,
+                storage=storage,
+            )
+            if explicit_key is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="无权保存非法的内部存储素材键值",
+                )
+        if url_key is not None and explicit_key is not None and url_key != explicit_key:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="节点素材地址与存储键值不一致",
+            )
+        for resolved_key in dict.fromkeys(k for k in (url_key, explicit_key) if k is not None):
+            if not await is_storage_object_key_authorized(
+                resolved_key,
+                db=db,
+                requester_user_id=current_user.id,
+                canvas_id=node.canvas_id,
+                allow_unauthenticated_same_canvas=False,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="无权保存未授权的内部存储素材",
+                )
+
         mime = str(out.get("mime_type") or "application/octet-stream")
         size = 0
         provider_name = str(out.get("storage_provider") or "local")
-        obj_key = url
+        obj_key = url_key or explicit_key or clean_url
+        url = clean_url
+
+    raw_thumb = str(out.get("thumbnail_url") or "").strip()
+    safe_thumb = raw_thumb or url
+    if (
+        raw_thumb
+        and raw_thumb != url
+        and (
+            is_internal_storage_url(raw_thumb, storage=storage)
+            or not raw_thumb.lower().startswith(("http://", "https://"))
+        )
+    ):
+        thumb_key = extract_storage_object_key(
+            raw_thumb, object_key=raw_thumb, storage=storage
+        )
+        if not thumb_key or not await is_storage_object_key_authorized(
+            thumb_key,
+            db=db,
+            requester_user_id=current_user.id,
+            canvas_id=node.canvas_id,
+            allow_unauthenticated_same_canvas=False,
+        ):
+            safe_thumb = url
 
     space = payload.space_type if payload and payload.space_type in ("personal", "team") else "personal"
     folder = payload.folder if payload else None
     eff_team_id: str | None = None
+    node_cvs = await db.get(Canvas, node.canvas_id)
     if space == "team":
-        if payload and payload.team_id:
-            if not await is_team_member_or_owner(db, payload.team_id, current_user.id):
-                raise HTTPException(status_code=404, detail="团队不存在或无权访问")
-            eff_team_id = payload.team_id
-        else:
-            node_cvs = await db.get(Canvas, node.canvas_id)
-            if node_cvs is not None and node_cvs.space_type == "team" and node_cvs.team_id:
-                eff_team_id = node_cvs.team_id
+        eff_team_id = await resolve_team_id_for_asset_write(
+            db,
+            current_user.id,
+            payload.team_id if payload else None,
+            fallback_canvas=node_cvs,
+            raise_http=True,
+        )
 
     meta_dict: dict[str, Any] = {
         "user_id": current_user.id,
@@ -575,13 +589,18 @@ async def save_node_to_assets(
     if eff_team_id:
         meta_dict["team_id"] = eff_team_id
 
+    same_space_canvas = (
+        node_cvs is not None
+        and space == node_cvs.space_type
+        and (space != "team" or eff_team_id == node_cvs.team_id)
+    )
     asset = Asset(
-        canvas_id=node.canvas_id,
+        canvas_id=node.canvas_id if same_space_canvas else None,
         media_type=node.node_type,
         storage_provider=provider_name,
         object_key=obj_key,
         public_url=url,
-        thumbnail_url=str(out.get("thumbnail_url") or url),
+        thumbnail_url=safe_thumb,
         mime_type=mime,
         file_size=size,
         meta=meta_dict,
@@ -609,75 +628,57 @@ def _safe_zip_name(raw_name: str, fallback_ext: str, used: set[str]) -> str:
 
 async def _resolve_url_bytes(
     url: str,
-    local_root: Path,
+    storage: StorageProvider,
     user_id: str,
     *,
     db: AsyncSession | None = None,
-    canvas_cache: dict[str, Canvas | None] | None = None,
-    accessible_tids: set[str] | None = None,
-    teammate_uids: set[str] | None = None,
+    canvas_id: str | None = None,
+    object_key: str | None = None,
 ) -> tuple[bytes | None, str]:
-    from app.agents.perception import _is_safe_download_url
-
-    marker = "/static/storage/"
-    if marker in url:
-        rel_key = url.split(marker, 1)[1].split("?", 1)[0].lstrip("/")
-        norm = rel_key.replace("\\", "/")
-        if ".." in norm.split("/"):
+    max_dl = 50 * 1024 * 1024
+    clean_url = (url or "").strip()
+    raw_ok_str = str(object_key or "").strip()
+    has_internal_key_hint = bool(
+        raw_ok_str
+        and (
+            is_internal_storage_url(raw_ok_str, storage=storage)
+            or not raw_ok_str.lower().startswith(("http://", "https://"))
+        )
+    )
+    if is_internal_storage_url(clean_url, storage=storage) or has_internal_key_hint:
+        obj_key = extract_storage_object_key(
+            clean_url,
+            object_key=object_key,
+            storage=storage,
+        )
+        if obj_key is None:
             return None, ""
-        if norm.startswith("users/"):
-            parts = norm.split("/")
-            if len(parts) < 3:
-                return None, ""
-            if parts[1] != user_id:
-                if db is None:
-                    return None, ""
-                ast = await db.scalar(select(Asset).where(Asset.object_key == norm))
-                if ast is None:
-                    return None, ""
-                tids = accessible_tids
-                uids = teammate_uids
-                if tids is None or uids is None:
-                    tids, uids = await _get_user_team_context(db, user_id)
-                if not await _is_team_asset_visible(
-                    db,
-                    ast,
-                    dict(ast.meta or {}),
-                    accessible_tids=tids,
-                    teammate_uids=uids,
-                    canvas_cache=canvas_cache,
-                ):
-                    return None, ""
-        if norm.startswith("canvas/"):
-            parts = norm.split("/")
-            if len(parts) < 2 or not parts[1] or db is None:
-                return None, ""
-            cid = parts[1]
-            if canvas_cache is not None and cid in canvas_cache:
-                cvs = canvas_cache[cid]
-            else:
-                cvs = await db.get(Canvas, cid)
-                if canvas_cache is not None:
-                    canvas_cache[cid] = cvs
-            if not await has_canvas_access(db, cvs, user_id):
-                return None, ""
-        candidate = (local_root / rel_key).resolve()
-        try:
-            candidate.relative_to(local_root)
-        except ValueError:
+        if not await is_storage_object_key_authorized(
+            obj_key,
+            db=db,
+            requester_user_id=user_id,
+            canvas_id=canvas_id,
+            allow_unauthenticated_same_canvas=False,
+        ):
             return None, ""
-        if candidate.is_file():
-            return candidate.read_bytes(), candidate.suffix or ".bin"
-
-    if url.startswith("http://") or url.startswith("https://"):
         try:
-            max_dl = 50 * 1024 * 1024
-            current_url = url
-            async with httpx.AsyncClient(
-                timeout=20.0, follow_redirects=False, trust_env=False
+            data = await storage.get_bytes(obj_key, max_bytes=max_dl)
+        except StorageObjectTooLargeError:
+            return None, ""
+        if data is not None:
+            return data, Path(obj_key).suffix or ".bin"
+        return None, ""
+
+    if clean_url.startswith(("http://", "https://")):
+        try:
+            current_url = clean_url
+            async with create_ssrf_safe_async_client(
+                timeout=20.0, follow_redirects=False
             ) as client:
                 for _hop in range(4):
-                    if not await _is_safe_download_url(current_url):
+                    if is_internal_storage_url(current_url, storage=storage):
+                        return None, ""
+                    if not await is_safe_remote_http_url(current_url):
                         return None, ""
                     async with client.stream("GET", current_url) as resp:
                         if resp.status_code in (301, 302, 303, 307, 308):
@@ -709,12 +710,12 @@ async def batch_download_zip(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Package multiple authorized nodes/assets into a single deduplicated .zip archive."""
-    settings = get_settings()
-    local_root = Path(settings.storage_local_root).resolve()
+    _ = get_settings()
+    storage = get_storage_provider()
 
-    raw_targets: list[tuple[str | None, str, str | None]] = []
+    raw_targets: list[tuple[str | None, str, str | None, str | None, str | None]] = []
     canvas_cache: dict[str, Canvas | None] = {}
-    accessible_tids, teammate_uids = await _get_user_team_context(db, current_user.id)
+    accessible_tids = await get_user_team_ids(db, current_user.id)
 
     if payload.node_ids:
         nodes = (
@@ -728,32 +729,40 @@ async def batch_download_zip(
                 continue
             out = nd.output or {}
             url = str(out.get("url") or "") or None
+            obj_key = str(out.get("object_key") or "") or None
             txt = str(out.get("text") or "") or None
-            if url or txt:
-                raw_targets.append((url, nd.title or nd.id, txt))
+            if url or obj_key or txt:
+                raw_targets.append((url, nd.title or nd.id, txt, nd.canvas_id, obj_key))
 
     if payload.asset_ids:
         assets = (await db.scalars(select(Asset).where(Asset.id.in_(payload.asset_ids)))).all()
         for ast in assets:
             meta = dict(ast.meta or {})
-            is_own = await _is_asset_owner(db, ast, meta, current_user.id)
-            is_team_ok = await _is_team_asset_visible(
+            is_own = await is_asset_owner(
+                db, ast, meta, current_user.id, canvas_cache=canvas_cache
+            )
+            is_team_ok = await is_team_asset_visible(
                 db,
                 ast,
                 meta,
                 accessible_tids=accessible_tids,
-                teammate_uids=teammate_uids,
                 canvas_cache=canvas_cache,
             )
             if not is_own and not is_team_ok:
                 continue
             raw_targets.append(
-                (ast.public_url, str(meta.get("title") or ast.id), str(meta.get("text") or "") or None)
+                (
+                    ast.public_url,
+                    str(meta.get("title") or ast.id),
+                    str(meta.get("text") or "") or None,
+                    ast.canvas_id,
+                    ast.object_key,
+                )
             )
 
     for it in payload.items:
         if it.url or it.text:
-            raw_targets.append((it.url, it.filename, it.text))
+            raw_targets.append((it.url, it.filename, it.text, None, None))
 
     seen_urls: set[str] = set()
     used_names: set[str] = set()
@@ -762,25 +771,33 @@ async def batch_download_zip(
     total_uncompressed_bytes = 0
 
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for url, name, txt in raw_targets:
-            if url:
-                if url in seen_urls:
+        for url, name, txt, src_canvas_id, obj_key in raw_targets:
+            if url or obj_key:
+                dedup_token = (
+                    extract_storage_object_key(
+                        url or "", object_key=obj_key, storage=storage
+                    )
+                    or url
+                    or obj_key
+                    or ""
+                )
+                if dedup_token and dedup_token in seen_urls:
                     continue
-                seen_urls.add(url)
+                if dedup_token:
+                    seen_urls.add(dedup_token)
                 file_bytes, ext = await _resolve_url_bytes(
-                    url,
-                    local_root,
+                    url or "",
+                    storage,
                     current_user.id,
                     db=db,
-                    canvas_cache=canvas_cache,
-                    accessible_tids=accessible_tids,
-                    teammate_uids=teammate_uids,
+                    canvas_id=src_canvas_id,
+                    object_key=obj_key,
                 )
                 if file_bytes:
                     total_uncompressed_bytes += len(file_bytes)
                     if total_uncompressed_bytes > MAX_BATCH_ZIP_BYTES:
                         raise HTTPException(status_code=413, detail="批量打包文件总大小不能超过 200MB")
-                    arcname = _safe_zip_name(name, ext or ".svg", used_names)
+                    arcname = _safe_zip_name(name, ext or ".bin", used_names)
                     zf.writestr(arcname, file_bytes)
                     written += 1
                     continue
@@ -822,16 +839,10 @@ async def batch_delete_assets(
 
     for asset in rows:
         meta = dict(asset.meta or {})
-        if not await _is_asset_owner(db, asset, meta, current_user.id):
+        if not await is_asset_owner(db, asset, meta, current_user.id):
             skipped_count += 1
             continue
-        if payload.scope == "history":
-            meta["deleted_from_history"] = True
-        else:
-            meta["saved"] = False
-            meta["deleted_from_library"] = True
-        asset.meta = meta
-        flag_modified(asset, "meta")
+        soft_delete_asset_in_place(asset, scope=payload.scope)
         deleted_count += 1
 
     if deleted_count > 0:
@@ -851,15 +862,14 @@ async def update_asset_meta(
     if asset is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     meta = dict(asset.meta or {})
-    is_owner = await _is_asset_owner(db, asset, meta, current_user.id)
+    is_owner = await is_asset_owner(db, asset, meta, current_user.id)
     if not is_owner:
-        accessible_tids, teammate_uids = await _get_user_team_context(db, current_user.id)
-        if await _is_team_asset_visible(
+        accessible_tids = await get_user_team_ids(db, current_user.id)
+        if await is_team_asset_visible(
             db,
             asset,
             meta,
             accessible_tids=accessible_tids,
-            teammate_uids=teammate_uids,
         ):
             raise HTTPException(status_code=403, detail="无权修改或删除他人创建的素材")
         raise HTTPException(status_code=404, detail="素材不存在")
@@ -868,14 +878,28 @@ async def update_asset_meta(
         meta["title"] = payload.title.strip() or meta.get("title", "素材")
     if payload.folder is not None:
         meta["folder"] = payload.folder.strip() or None
+    asset_cvs = await db.get(Canvas, asset.canvas_id) if asset.canvas_id else None
     if payload.space_type in ("personal", "team"):
         meta["space_type"] = payload.space_type
         if payload.space_type == "personal":
             meta.pop("team_id", None)
-    if payload.team_id is not None and meta.get("space_type") == "team":
-        if not await is_team_member_or_owner(db, payload.team_id, current_user.id):
-            raise HTTPException(status_code=404, detail="团队不存在或无权访问")
-        meta["team_id"] = payload.team_id
+    eff_space = str(meta.get("space_type") or "personal")
+    if eff_space == "team":
+        req_or_existing_tid = payload.team_id or (str(meta.get("team_id") or "").strip() or None)
+        eff_tid = await resolve_team_id_for_asset_write(
+            db,
+            current_user.id,
+            req_or_existing_tid,
+            fallback_canvas=asset_cvs,
+            raise_http=True,
+        )
+        meta["team_id"] = eff_tid
+        if asset_cvs is not None and (
+            asset_cvs.space_type != "team" or asset_cvs.team_id != eff_tid
+        ):
+            asset.canvas_id = None
+    elif asset_cvs is not None and asset_cvs.space_type == "team":
+        asset.canvas_id = None
     meta["saved"] = True
 
     asset.meta = meta
@@ -895,15 +919,14 @@ async def duplicate_asset(
     if src is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     src_meta = dict(src.meta or {})
-    is_owner = await _is_asset_owner(db, src, src_meta, current_user.id)
+    is_owner = await is_asset_owner(db, src, src_meta, current_user.id)
     if not is_owner:
-        accessible_tids, teammate_uids = await _get_user_team_context(db, current_user.id)
-        if not await _is_team_asset_visible(
+        accessible_tids = await get_user_team_ids(db, current_user.id)
+        if not await is_team_asset_visible(
             db,
             src,
             src_meta,
             accessible_tids=accessible_tids,
-            teammate_uids=teammate_uids,
         ):
             raise HTTPException(status_code=404, detail="素材不存在")
 
@@ -915,6 +938,11 @@ async def duplicate_asset(
     }
     copy_meta.pop("deleted_from_library", None)
     copy_meta.pop("deleted_from_history", None)
+    if copy_meta.get("space_type") == "team" and not copy_meta.get("team_id"):
+        src_cvs = await db.get(Canvas, src.canvas_id) if src.canvas_id else None
+        copy_meta["team_id"] = await resolve_team_id_for_asset_write(
+            db, current_user.id, None, fallback_canvas=src_cvs, raise_http=True
+        )
 
     copy_row = Asset(
         canvas_id=src.canvas_id,
@@ -944,14 +972,8 @@ async def delete_asset(
     if asset is None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
     meta = dict(asset.meta or {})
-    if not await _is_asset_owner(db, asset, meta, current_user.id):
+    if not await is_asset_owner(db, asset, meta, current_user.id):
         raise HTTPException(status_code=403, detail="无权修改或删除他人创建的素材")
-    if scope == "history":
-        meta["deleted_from_history"] = True
-    else:
-        meta["saved"] = False
-        meta["deleted_from_library"] = True
-    asset.meta = meta
-    flag_modified(asset, "meta")
+    soft_delete_asset_in_place(asset, scope=scope)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

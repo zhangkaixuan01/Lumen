@@ -33,6 +33,7 @@ import {
   fetchCanvasCommentsApi,
   replyCanvasCommentApi,
   resolveCanvasCommentApi,
+  stopReceptionRunApi,
   triggerReceptionRun,
 } from '@/lib/api';
 import { formatRelativeTime } from '@/lib/formatTime';
@@ -40,7 +41,7 @@ import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
+import { markRunTerminated, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CanvasCommentItem, LumenNode } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
@@ -226,16 +227,18 @@ export function CanvasCommentsModal({
 
   const handleCreateComment = async () => {
     const clean = newCommentText.trim();
-    if (!clean || !activeCanvasId || posting) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!clean || !originCanvasId || posting) return;
     setPosting(true);
     try {
       const linkedNode = composerNodeId ? nodesById.get(composerNodeId) : undefined;
-      const res = await createCanvasCommentApi(activeCanvasId, {
+      const res = await createCanvasCommentApi(originCanvasId, {
         text: clean,
         node_id: composerNodeId || null,
         x: linkedNode ? Math.round(linkedNode.position.x) : 0,
         y: linkedNode ? Math.round(linkedNode.position.y) : 0,
       });
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const optimistic: CanvasCommentItem =
         res.comment ?? {
           id: `cmt_${Date.now()}`,
@@ -256,6 +259,7 @@ export function CanvasCommentsModal({
       }
       showToast('已发布审片批注', 'success');
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '发布批注失败', 'warning');
     } finally {
       setPosting(false);
@@ -264,11 +268,13 @@ export function CanvasCommentsModal({
 
   const handleReplyComment = async (commentId: string) => {
     const clean = (replyDraftById[commentId] ?? '').trim();
-    if (!clean || !activeCanvasId || busyKey) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!clean || !originCanvasId || busyKey) return;
     const key = `reply:${commentId}`;
     setBusyKey(key);
     try {
-      const res = await replyCanvasCommentApi(activeCanvasId, commentId, clean);
+      const res = await replyCanvasCommentApi(originCanvasId, commentId, clean);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       applyMutationResult(res, (prev) =>
         prev.map((c) =>
           c.id === commentId
@@ -291,6 +297,7 @@ export function CanvasCommentsModal({
       setReplyDraftById((prev) => ({ ...prev, [commentId]: '' }));
       setReplyOpenId(null);
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '回复批注失败', 'warning');
     } finally {
       setBusyKey(null);
@@ -298,12 +305,14 @@ export function CanvasCommentsModal({
   };
 
   const handleToggleResolve = async (c: CanvasCommentItem) => {
-    if (!activeCanvasId || busyKey) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || busyKey) return;
     const nextResolved = !c.resolved;
     const key = `resolve:${c.id}`;
     setBusyKey(key);
     try {
-      const res = await resolveCanvasCommentApi(activeCanvasId, c.id, nextResolved);
+      const res = await resolveCanvasCommentApi(originCanvasId, c.id, nextResolved);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       applyMutationResult(res, (prev) =>
         prev.map((item) =>
           item.id === c.id ? (res.comment ?? { ...item, resolved: nextResolved }) : item,
@@ -311,6 +320,7 @@ export function CanvasCommentsModal({
       );
       showToast(nextResolved ? '批注已标记为已解决' : '批注已重新打开', 'info');
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '更新批注状态失败', 'warning');
     } finally {
       setBusyKey(null);
@@ -318,20 +328,27 @@ export function CanvasCommentsModal({
   };
 
   const handleDeleteComment = async (commentId: string) => {
-    if (!activeCanvasId || busyKey) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || busyKey) return;
     const key = `delete:${commentId}`;
     setBusyKey(key);
     try {
-      const res = await deleteCanvasCommentApi(activeCanvasId, commentId);
+      const res = await deleteCanvasCommentApi(originCanvasId, commentId);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       applyMutationResult(res, (prev) => prev.filter((item) => item.id !== commentId));
       setPendingDeleteComment(null);
       showToast('已删除该条批注', 'info');
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '删除批注失败', 'warning');
     } finally {
       setBusyKey(null);
     }
   };
+
+  const dispatchAgentFixPromptRef = useRef<
+    (promptText: string, selectedNodeIds: string[], bypassByok?: boolean) => Promise<void>
+  >(async () => {});
 
   const dispatchAgentFixPrompt = async (
     promptText: string,
@@ -342,12 +359,14 @@ export function CanvasCommentsModal({
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    const canvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
-    if (!canvasId || busyKey) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    if (!originCanvasId || busyKey) return;
 
     const providerStatus = useRuntimeStore.getState().providerStatus;
     if (!bypassByok && providerStatus.loaded && !providerStatus.deepseekEnabled) {
-      setPendingByokAction(() => dispatchAgentFixPrompt(promptText, selectedNodeIds, true));
+      setPendingByokAction(() =>
+        dispatchAgentFixPromptRef.current(promptText, selectedNodeIds, true),
+      );
       showToast('请先配置 DeepSeek API Key，保存后将自动交给 Agent 修改', 'info');
       openSettingsModal(true, 'providers');
       return;
@@ -358,8 +377,11 @@ export function CanvasCommentsModal({
       freshThreads.find((t) => t.role === 'reception_desk') ?? freshThreads[0];
     const targetTid = useCanvasStore.getState().activeThreadId || receptionThread?.id || '';
     const tempMsgId = `msg_cmt_${Date.now()}`;
+    const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const launchKey = targetTid || '__default__';
 
     setBusyKey('agent_fix');
+    useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
     if (targetTid) {
       appendThreadMessage(targetTid, {
         id: tempMsgId,
@@ -383,11 +405,30 @@ export function CanvasCommentsModal({
       if (selectedNodeIds.length > 0) {
         await flushPendingNodeMutations(selectedNodeIds);
       }
-      const res = await triggerReceptionRun(canvasId, promptText, {
+      if (
+        useCanvasStore.getState().activeCanvasId !== originCanvasId ||
+        useRuntimeStore.getState().isPendingLaunchCancelled(launchKey, launchId)
+      ) {
+        return;
+      }
+      const res = await triggerReceptionRun(originCanvasId, promptText, {
         threadId: targetTid || undefined,
         selectedNodeIds,
       });
       const resolvedTid = res.thread_id || targetTid;
+      const rtNow = useRuntimeStore.getState();
+      const launchCancelled =
+        rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
+        Boolean(resolvedTid && resolvedTid !== launchKey && rtNow.isPendingLaunchCancelled(resolvedTid, launchId));
+      const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
+      if (launchCancelled) {
+        if (res.run_id) {
+          markRunTerminated(res.run_id);
+          void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
+        }
+        return;
+      }
+      if (canvasChanged) return;
       if (resolvedTid && res.message_id) {
         reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
@@ -399,6 +440,7 @@ export function CanvasCommentsModal({
         setComposerBanner({ kind: 'delivered', agentText: 'Agent 正在按审片批注执行修改...' });
       }
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       if (targetTid) clearThreadStreaming(targetTid);
       const msg = err instanceof Error ? err.message : '交给 Agent 修改失败';
       showToast(msg, 'warning');
@@ -407,6 +449,7 @@ export function CanvasCommentsModal({
       setBusyKey(null);
     }
   };
+  dispatchAgentFixPromptRef.current = dispatchAgentFixPrompt;
 
   const handleAskAgentSingle = (c: CanvasCommentItem) => {
     const linked = c.node_id ? nodesById.get(c.node_id) : undefined;

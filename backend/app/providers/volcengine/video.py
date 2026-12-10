@@ -7,7 +7,9 @@ and enforces documented parameter constraints upfront to avoid async task reject
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.core.config import Settings
@@ -21,6 +23,44 @@ from app.providers.volcengine.client import (
     build_volcengine_ark_client,
     translate_volcengine_error,
 )
+
+logger = logging.getLogger(__name__)
+_MAX_CONSECUTIVE_POLL_ERRORS = 10
+_NON_RETRYABLE_POLL_STATUSES = frozenset({400, 401, 402, 403, 404, 422})
+
+
+async def _raise_if_cancelled(cancel_check: Callable[[], Awaitable[bool]] | None) -> None:
+    if cancel_check is not None and await cancel_check():
+        from app.orchestration.direct_runner import ExecutionCancelledError
+
+        raise ExecutionCancelledError("任务已手动停止，中止视频生成轮询")
+
+
+async def _sleep_with_cancel(
+    delay_seconds: float,
+    cancel_check: Callable[[], Awaitable[bool]] | None,
+) -> None:
+    if delay_seconds <= 0:
+        await _raise_if_cancelled(cancel_check)
+        return
+    if cancel_check is None or delay_seconds <= 1.0:
+        await asyncio.sleep(delay_seconds)
+        await _raise_if_cancelled(cancel_check)
+        return
+    remaining = delay_seconds
+    while remaining > 0:
+        step = min(1.0, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+        await _raise_if_cancelled(cancel_check)
+
+
+def _is_non_retryable_poll_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None)
+    return isinstance(status_code, int) and status_code in _NON_RETRYABLE_POLL_STATUSES
 
 _ARK_VIDEO_WIRE_MODEL_ALIASES: dict[str, str] = {
     "doubao-seedance-2-5-flash": "doubao-seedance-2-5-flash-261115",
@@ -386,38 +426,76 @@ class VolcengineVideoProvider(VideoGenProvider):
         on_progress: ProgressCallback | None = None,
         poll_interval_seconds: float = 10.0,
         timeout_seconds: float = 1800.0,
+        cancel_check: Callable[[], Awaitable[bool]] | None = None,
+        on_task_created: Callable[[str], Awaitable[None]] | None = None,
+        resume_task_id: str | None = None,
     ) -> MediaGenerationResult:
         if not self.settings.volcengine_ark_api_key:
             raise RuntimeError("VOLCENGINE_ARK_API_KEY is not configured.")
 
-        wire_model_id = _resolve_ark_video_model_id(req.model_id)
-        if on_progress:
-            await on_progress(8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
+        await _raise_if_cancelled(cancel_check)
 
+        wire_model_id = _resolve_ark_video_model_id(req.model_id)
         create_kwargs = self.build_create_kwargs(req)
-        try:
-            created = await self._ark.content_generation.tasks.create(**create_kwargs)
-        except Exception as exc:
-            friendly = translate_volcengine_error(exc, model_id=wire_model_id)
-            if friendly is not None:
-                raise friendly from exc
-            raise
-        task_id = str(created.id)
+        clean_resume_id = (resume_task_id or "").strip()
+        if clean_resume_id:
+            task_id = clean_resume_id
+            if on_progress:
+                await on_progress(12, f"正在恢复轮询已有火山方舟视频任务 ({task_id})...")
+        else:
+            if on_progress:
+                await on_progress(8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
+            try:
+                created = await self._ark.content_generation.tasks.create(**create_kwargs)
+            except Exception as exc:
+                friendly = translate_volcengine_error(exc, model_id=wire_model_id)
+                if friendly is not None:
+                    raise friendly from exc
+                raise
+            task_id = str(created.id)
+            if on_task_created is not None:
+                try:
+                    await on_task_created(task_id)
+                except Exception as cb_exc:
+                    logger.warning(
+                        "on_task_created callback failed for Volcengine video task %s: %s",
+                        task_id,
+                        cb_exc,
+                    )
 
         deadline = time.monotonic() + timeout_seconds
         attempt = 0
+        consecutive_poll_errors = 0
         while time.monotonic() < deadline:
             attempt += 1
-            await asyncio.sleep(poll_interval_seconds)
+            await _raise_if_cancelled(cancel_check)
+            await _sleep_with_cancel(poll_interval_seconds, cancel_check)
             task = None
-            for poll_try in range(3):
+            while True:
+                await _raise_if_cancelled(cancel_check)
                 try:
                     task = await self._ark.content_generation.tasks.get(task_id=task_id)
+                    consecutive_poll_errors = 0
                     break
-                except Exception:
-                    if poll_try == 2:
+                except Exception as poll_exc:
+                    if _is_non_retryable_poll_error(poll_exc):
                         raise
-                    await asyncio.sleep(2)
+                    consecutive_poll_errors += 1
+                    if (
+                        consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
+                    logger.warning(
+                        "Transient poll error (%d/%d) for Volcengine video task %s: %s; retrying in %.1fs",
+                        consecutive_poll_errors,
+                        _MAX_CONSECUTIVE_POLL_ERRORS,
+                        task_id,
+                        poll_exc,
+                        backoff,
+                    )
+                    await _sleep_with_cancel(backoff, cancel_check)
             status = str(getattr(task, "status", ""))
 
             if status == "succeeded":
@@ -448,13 +526,13 @@ class VolcengineVideoProvider(VideoGenProvider):
                     metadata=raw_meta,
                 )
 
-            if status in ("failed", "cancelled", "expired"):
+            if status.lower() in ("failed", "cancelled", "canceled", "expired"):
                 err_str = _format_task_error(getattr(task, "error", None), status)
                 raw_err = f"Volcengine video task {task_id} ended with {err_str}"
                 friendly = translate_volcengine_error(RuntimeError(raw_err), model_id=wire_model_id)
-                if friendly is not None:
-                    raise friendly
-                raise RuntimeError(raw_err)
+                err: Exception = friendly if friendly is not None else RuntimeError(raw_err)
+                err._vendor_task_terminal = True  # type: ignore[attr-defined]
+                raise err
 
             if on_progress:
                 est_progress = min(85, 12 + attempt * 3)

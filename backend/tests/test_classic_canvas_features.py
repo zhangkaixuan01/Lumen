@@ -99,11 +99,25 @@ async def test_share_clone_templates_elements_and_batch_zip(
             assert fld_create.status_code == 201
             assert "海报参考" in fld_create.json()
 
-            up = await client.post(
+            tiny_png = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00"
+                b"\x00\x02\x00\x01\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            # Stored XSS defense: `.svg` upload must be rejected (400)
+            svg_rejected = await client.post(
                 "/api/v1/assets/upload",
                 headers=h1,
                 data={"space_type": "personal", "folder": "海报参考"},
                 files={"file": ("shot1.svg", b"<svg></svg>", "image/svg+xml")},
+            )
+            assert svg_rejected.status_code == 400
+
+            up = await client.post(
+                "/api/v1/assets/upload",
+                headers=h1,
+                data={"space_type": "personal", "folder": "海报参考"},
+                files={"file": ("shot1.png", tiny_png, "image/png")},
             )
             assert up.status_code == 201
             uploaded_url = up.json()["url"]
@@ -133,8 +147,8 @@ async def test_share_clone_templates_elements_and_batch_zip(
                 headers=h1,
                 json={
                     "items": [
-                        {"url": uploaded_url, "filename": "shot1.svg"},
-                        {"url": uploaded_url, "filename": "shot1_dup.svg"},
+                        {"url": uploaded_url, "filename": "shot1.png"},
+                        {"url": uploaded_url, "filename": "shot1_dup.png"},
                         {"text": "# 脚本内容", "filename": "script"},
                     ]
                 },
@@ -144,7 +158,7 @@ async def test_share_clone_templates_elements_and_batch_zip(
             with zipfile.ZipFile(io.BytesIO(zip_res.content)) as zf:
                 names = sorted(zf.namelist())
                 # Identical source URL deduplicated to 1 file + 1 markdown file = 2 files!
-                assert names == ["script.md", "shot1.svg"]
+                assert names == ["script.md", "shot1.png"]
 
             # 4. Create canvas + playlist node + share & clone by User B
             cvs = await client.post(
@@ -198,9 +212,9 @@ async def test_share_clone_templates_elements_and_batch_zip(
                 json={"source_node_id": "nod_vid_source_1", "target_node_id": "nod_playlist_1"},
             )
 
-            # Before share: unauthenticated /shared returns 403
+            # Before share: unauthenticated /shared returns uniform 404 (no canvas existence oracle)
             denied = await client.get(f"/api/v1/canvases/{cid}/shared")
-            assert denied.status_code == 403
+            assert denied.status_code == 404
 
             sh = await client.post(f"/api/v1/canvases/{cid}/share", headers=h1)
             assert sh.status_code == 200

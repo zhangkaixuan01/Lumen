@@ -13,10 +13,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import ipaddress
+import math
 import mimetypes
 import re
-import socket
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -24,9 +23,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
-import httpx
 import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic_ai import BinaryContent, ImageUrl
@@ -35,13 +33,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry
-from app.api.deps import has_canvas_access, is_team_member_or_owner
+from app.api.deps import has_canvas_access
 from app.core.pricing import deepseek_image_tokens, deepseek_request_image_dimensions
-from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.providers import ModelRegistry, TextGenerationRequest
 from app.storage import StorageProvider
-from app.storage.base import StorageObjectTooLargeError
+from app.storage.auth import (
+    extract_storage_object_key,
+    is_internal_storage_url,
+    is_storage_object_key_authorized,
+    normalize_storage_object_key,
+)
+from app.storage.base import (
+    StorageObjectTooLargeError,
+    create_ssrf_safe_async_client,
+    is_safe_remote_http_url,
+)
+from app.storage.base import (
+    _is_global_public_ip as _is_global_public_ip,
+)
+from app.storage.base import (
+    _is_public_http_url as _is_public_http_url,
+)
 from app.storage.local import LocalStorageProvider
 
 DEEPSEEK_SUPPORTED_IMAGE_MIMES = frozenset(
@@ -151,8 +164,37 @@ def _detect_mime_type(data: bytes | None, *, hint_mime: str = "", url: str = "")
             return "audio/flac"
         if data.startswith(b"OggS"):
             return "audio/ogg"
-        if len(data) >= 12 and data[4:12] == b"ftypqt  ":
-            return "video/quicktime"
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            head_low = data[:64].lower()
+            clean_hint_early = hint_mime.split(";", 1)[0].strip().lower()
+            if clean_hint_early == "audio/webm":
+                return "audio/webm"
+            if b"matroska" in head_low and b"webm" not in head_low:
+                return "video/x-matroska"
+            return "video/webm"
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            brand = data[8:12]
+            if brand == b"qt  ":
+                return "video/quicktime"
+            if brand in (b"M4A ", b"M4B ", b"M4P "):
+                return "audio/mp4"
+            if (
+                brand
+                in (
+                    b"isom",
+                    b"iso2",
+                    b"mp41",
+                    b"mp42",
+                    b"avc1",
+                    b"M4V ",
+                    b"dash",
+                    b"f4v ",
+                    b"MSNV",
+                    b"mp71",
+                )
+                or b"mp4" in data[8:32].lower()
+            ):
+                return "video/mp4"
 
     clean_hint = hint_mime.split(";", 1)[0].strip().lower()
     if clean_hint and clean_hint != "application/octet-stream":
@@ -170,81 +212,9 @@ def _is_generic_upload_summary(node: CanvasNode) -> bool:
     return summary.startswith(("上传素材", "本地上传", "Uploaded"))
 
 
-def _is_global_public_ip(raw_ip: str) -> bool:
-    """Strict allowlist: unwrap IPv4-mapped IPv6 and require `ip.is_global` (blocks 100.64.0.0/10 IMDS)."""
-    try:
-        ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
-    except ValueError:
-        return False
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        ip = mapped
-    return bool(
-        ip.is_global
-        and not (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        )
-    )
-
-
-def _is_public_http_url(url: str) -> bool:
-    """Syntactic public HTTP(S) URL check (restricts scheme, port 80/443, localhost, and non-global IPs)."""
-    if not url or not url.startswith(("http://", "https://")):
-        return False
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    try:
-        port = parsed.port
-    except ValueError:
-        return False
-    if port not in (None, 80, 443):
-        return False
-    host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if not host or host in ("localhost", "0.0.0.0") or host.endswith((".local", ".internal", ".localhost")):
-        return False
-    # Block integer/hex/octal single-label numeric hostnames (e.g. http://2130706433/)
-    if host.isdigit() or host.startswith("0x"):
-        return False
-    try:
-        ipaddress.ip_address(host)
-        return _is_global_public_ip(host)
-    except ValueError:
-        return "." in host
-
-
 async def _is_safe_download_url(url: str) -> bool:
     """SSRF protection: syntactic check + async DNS resolution requiring EVERY resolved IP to be global."""
-    if not _is_public_http_url(url):
-        return False
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").strip().rstrip(".")
-    if not host:
-        return False
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
-    except Exception:
-        return False
-    if not infos:
-        return False
-    checked_any = False
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        checked_any = True
-        if not _is_global_public_ip(str(sockaddr[0])):
-            return False
-    return checked_any
+    return await is_safe_remote_http_url(url)
 
 
 def _extract_local_object_key(
@@ -253,21 +223,13 @@ def _extract_local_object_key(
     storage: StorageProvider | None = None,
 ) -> str:
     clean_u = (url or "").strip()
-    if isinstance(storage, LocalStorageProvider) and storage.public_base_url:
-        base = storage.public_base_url.rstrip("/")
-        if base and clean_u.startswith(base + "/"):
-            rel = clean_u[len(base) + 1 :].split("?", 1)[0].lstrip("/")
-            if rel:
-                return rel
-    marker = "/static/storage/"
-    url_key = ""
-    if marker in clean_u:
-        url_key = clean_u.split(marker, 1)[1].split("?", 1)[0].lstrip("/")
-    explicit = str(out.get("object_key") or "").strip().lstrip("/")
-    # If URL itself embeds a local storage path, never allow a mismatched explicit `object_key` override
-    if url_key:
-        return url_key
-    return explicit
+    # If URL itself targets internal storage, extract strictly from URL (never let a mismatched explicit key override)
+    if clean_u and is_internal_storage_url(clean_u, storage=storage):
+        return extract_storage_object_key(clean_u, storage=storage) or ""
+    explicit = str(out.get("object_key") or "").strip()
+    if explicit:
+        return extract_storage_object_key("", object_key=explicit, storage=storage) or ""
+    return extract_storage_object_key(clean_u, storage=storage) or ""
 
 
 def _extract_storage_object_key(
@@ -275,13 +237,17 @@ def _extract_storage_object_key(
     url: str,
     storage: StorageProvider | None = None,
 ) -> str:
-    """Extract an object key belonging to `storage` (local filesystem OR private S3/TOS/OSS bucket)."""
+    """Extract a strictly normalized object key belonging to `storage` (local OR private S3/TOS/OSS bucket)."""
     if storage is None:
         return ""
     if isinstance(storage, LocalStorageProvider):
         return _extract_local_object_key(out, url, storage)
 
     clean_u = (url or "").strip()
+    if clean_u and is_internal_storage_url(clean_u, storage=storage):
+        norm_internal = extract_storage_object_key(clean_u, storage=storage)
+        if norm_internal:
+            return norm_internal
     clean_no_q = clean_u.split("?", 1)[0]
     candidate_prefixes: list[str] = []
     for attr in ("cdn_domain", "public_base_url"):
@@ -304,19 +270,20 @@ def _extract_storage_object_key(
 
     for prefix in candidate_prefixes:
         if clean_no_q.startswith(prefix):
-            rel = clean_no_q[len(prefix) :].lstrip("/")
+            rel = normalize_storage_object_key(clean_no_q[len(prefix) :])
             if rel:
                 return rel
 
-    explicit = str(out.get("object_key") or "").strip().lstrip("/")
-    if explicit:
+    explicit = str(out.get("object_key") or "").strip()
+    norm_explicit = normalize_storage_object_key(explicit) if explicit else None
+    if norm_explicit:
         try:
-            pub_u = storage.get_public_url(explicit).split("?", 1)[0]
-            if not clean_no_q or clean_no_q == pub_u or clean_no_q.endswith("/" + explicit):
-                return explicit
+            pub_u = storage.get_public_url(norm_explicit).split("?", 1)[0]
+            if not clean_no_q or clean_no_q == pub_u or clean_no_q.endswith("/" + norm_explicit):
+                return norm_explicit
         except Exception:
             if not clean_no_q:
-                return explicit
+                return norm_explicit
     return ""
 
 
@@ -325,10 +292,10 @@ def _is_local_storage_backed(
     url: str,
     storage: StorageProvider | None,
 ) -> bool:
-    """True when `storage` is `LocalStorageProvider` and `url`/`out` resolves to a local storage object key."""
+    """True when `storage` is `LocalStorageProvider` and `url`/`out` targets local storage."""
     if not isinstance(storage, LocalStorageProvider):
         return False
-    return bool(_extract_local_object_key(out, url, storage))
+    return bool(is_internal_storage_url(url, storage=storage) or _extract_local_object_key(out, url, storage))
 
 
 async def _is_local_object_key_authorized(
@@ -338,70 +305,14 @@ async def _is_local_object_key_authorized(
     db: AsyncSession | None = None,
     requester_user_id: str | None = None,
 ) -> bool:
-    """Prevent cross-tenant local disk reads via forged `node.output['object_key']`."""
-    norm = obj_key.replace("\\", "/").lstrip("/")
-    if not norm or ".." in norm.split("/"):
-        return False
-    if norm.startswith("users/"):
-        parts = norm.split("/")
-        owner_uid = parts[1] if len(parts) >= 3 else ""
-        if not owner_uid:
-            return False
-        if requester_user_id and owner_uid == requester_user_id:
-            return True
-        if db is not None:
-            canvas = await db.get(Canvas, node.canvas_id)
-            if canvas is not None and canvas.user_id and owner_uid == canvas.user_id:
-                return True
-            if canvas is not None and canvas.space_type == "team":
-                ast = await db.scalar(select(Asset).where(Asset.object_key == norm))
-                if ast is not None:
-                    if ast.canvas_id == node.canvas_id:
-                        return True
-                    ast_meta = dict(ast.meta or {})
-                    if ast_meta.get("space_type") == "team" and bool(ast_meta.get("saved")):
-                        ast_team_id = ast_meta.get("team_id")
-                        if not ast_team_id and ast.canvas_id:
-                            ast_cvs = await db.get(Canvas, ast.canvas_id)
-                            if ast_cvs is not None and ast_cvs.space_type == "team":
-                                ast_team_id = ast_cvs.team_id
-                        if ast_team_id:
-                            if canvas.team_id and str(ast_team_id) == canvas.team_id:
-                                return True
-                            if requester_user_id and await is_team_member_or_owner(
-                                db, str(ast_team_id), requester_user_id
-                            ):
-                                return True
-                        elif canvas.team_id and await is_team_member_or_owner(
-                            db, canvas.team_id, owner_uid
-                        ):
-                            return True
-        return False
-    if norm.startswith("canvas/"):
-        parts = norm.split("/")
-        target_cid = parts[1] if len(parts) >= 2 else ""
-        if not target_cid:
-            return False
-        if db is not None and requester_user_id:
-            target_canvas = await db.get(Canvas, target_cid)
-            return await has_canvas_access(db, target_canvas, requester_user_id)
-        if db is not None:
-            if target_cid == node.canvas_id:
-                return True
-            node_canvas = await db.get(Canvas, node.canvas_id)
-            target_canvas = await db.get(Canvas, target_cid)
-            if (
-                node_canvas is not None
-                and target_canvas is not None
-                and node_canvas.folder_id
-                and target_canvas.folder_id == node_canvas.folder_id
-            ):
-                return True
-            if node_canvas is not None and node_canvas.user_id:
-                return await has_canvas_access(db, target_canvas, node_canvas.user_id)
-            return False
-        return target_cid == node.canvas_id and requester_user_id is None
-    return True
+    """Fail-closed multi-tenant check for internal storage keys (delegates to `app.storage.auth`)."""
+    return await is_storage_object_key_authorized(
+        obj_key,
+        db=db,
+        requester_user_id=requester_user_id,
+        canvas_id=getattr(node, "canvas_id", None),
+        allow_unauthenticated_same_canvas=(requester_user_id is None),
+    )
 
 
 def _guess_temp_suffix(mime: str, url: str) -> str:
@@ -430,11 +341,14 @@ async def _safe_fetch_http_media(
     max_inline_bytes: int,
     allow_temp_file: bool = False,
     max_disk_bytes: int = MAX_MEDIA_DISK_BYTES,
+    storage: StorageProvider | None = None,
 ) -> LoadedMedia | None:
-    """Stream-download HTTP(S) media with strict SSRF checks on every redirect and bounded RAM/disk usage."""
+    """Stream-download HTTP(S) media with DNS-pinned SSRF protection on every redirect and bounded RAM/disk."""
     current_url = url
-    async with httpx.AsyncClient(timeout=25.0, follow_redirects=False, trust_env=False) as client:
+    async with create_ssrf_safe_async_client(timeout=25.0, follow_redirects=False) as client:
         for _hop in range(4):
+            if is_internal_storage_url(current_url, storage=storage):
+                return None
             if not await _is_safe_download_url(current_url):
                 return None
             async with client.stream("GET", current_url) as resp:
@@ -625,17 +539,22 @@ async def load_node_media(
     if url.startswith("data:"):
         return _decode_data_uri_media(url, max_inline_bytes=max_inline_bytes)
     hint_mime = str(out.get("mime_type") or "")
+    is_internal = is_internal_storage_url(url, storage=storage)
 
     if isinstance(storage, LocalStorageProvider):
         obj_key = _extract_local_object_key(out if target_url is None else {}, url, storage)
+        if is_internal and not obj_key:
+            return None
         if obj_key:
-            norm_key = obj_key.replace("\\", "/").lstrip("/")
+            norm_key = normalize_storage_object_key(obj_key)
+            if norm_key is None:
+                return None
             is_preauth = preauthorized_keys is not None and norm_key in preauthorized_keys
             if not is_preauth and not await _is_local_object_key_authorized(
-                obj_key, node=node, db=db, requester_user_id=requester_user_id
+                norm_key, node=node, db=db, requester_user_id=requester_user_id
             ):
                 return None
-            candidate = (storage.root / obj_key).resolve()
+            candidate = (storage.root / norm_key).resolve()
             try:
                 candidate.relative_to(storage.root)
             except ValueError:
@@ -660,13 +579,19 @@ async def load_node_media(
                     data=None,
                     local_path=candidate,
                 )
+            if is_internal:
+                return None
     elif storage is not None:
         obj_key = _extract_storage_object_key(out if target_url is None else {}, url, storage)
+        if is_internal and not obj_key:
+            return None
         if obj_key:
-            norm_key = obj_key.replace("\\", "/").lstrip("/")
+            norm_key = normalize_storage_object_key(obj_key)
+            if norm_key is None:
+                return None
             is_preauth = preauthorized_keys is not None and norm_key in preauthorized_keys
             if not is_preauth and not await _is_local_object_key_authorized(
-                obj_key, node=node, db=db, requester_user_id=requester_user_id
+                norm_key, node=node, db=db, requester_user_id=requester_user_id
             ):
                 return None
             sdk_limit = MAX_MEDIA_DISK_BYTES if allow_temp_file else max_inline_bytes
@@ -702,6 +627,11 @@ async def load_node_media(
                         is_temp_file=True,
                     )
                 return LoadedMedia(mime_type=mime, url=url, size=size, data=None)
+            if is_internal:
+                return None
+
+    if is_internal:
+        return None
 
     if url.startswith(("http://", "https://")):
         try:
@@ -710,6 +640,7 @@ async def load_node_media(
                 hint_mime=hint_mime,
                 max_inline_bytes=max_inline_bytes,
                 allow_temp_file=allow_temp_file,
+                storage=storage,
             )
         except Exception:
             return None
@@ -722,6 +653,7 @@ async def _load_Standalone_url_media(
     storage: StorageProvider | None,
     *,
     node: CanvasNode | None = None,
+    canvas_id: str | None = None,
     max_inline_bytes: int = MAX_IMAGE_INLINE_BYTES,
     db: AsyncSession | None = None,
     requester_user_id: str | None = None,
@@ -745,25 +677,25 @@ async def _load_Standalone_url_media(
             preauthorized_keys=preauthorized_keys,
             allow_temp_file=allow_temp_file,
         )
+    eff_canvas_id = canvas_id or (getattr(node, "canvas_id", None) if node is not None else None)
+    is_internal = is_internal_storage_url(clean_u, storage=storage)
     if storage is not None:
         obj_key = _extract_storage_object_key({}, clean_u, storage)
+        if is_internal and not obj_key:
+            return None
         if obj_key:
-            norm_k = obj_key.replace("\\", "/").lstrip("/")
-            if ".." in norm_k.split("/"):
+            norm_k = normalize_storage_object_key(obj_key)
+            if norm_k is None:
                 return None
-            if norm_k.startswith("users/"):
-                parts = norm_k.split("/")
-                owner_uid = parts[1] if len(parts) >= 3 else ""
-                if not (requester_user_id and owner_uid == requester_user_id):
-                    return None
-            elif norm_k.startswith("canvas/"):
-                parts = norm_k.split("/")
-                cid = parts[1] if len(parts) >= 2 else ""
-                if not (db is not None and requester_user_id and cid):
-                    return None
-                target_cvs = await db.get(Canvas, cid)
-                if not await has_canvas_access(db, target_cvs, requester_user_id):
-                    return None
+            is_preauth = preauthorized_keys is not None and norm_k in preauthorized_keys
+            if not is_preauth and not await is_storage_object_key_authorized(
+                norm_k,
+                db=db,
+                requester_user_id=requester_user_id,
+                canvas_id=eff_canvas_id,
+                allow_unauthenticated_same_canvas=(requester_user_id is None),
+            ):
+                return None
             if isinstance(storage, LocalStorageProvider):
                 cand = (storage.root / norm_k).resolve()
                 try:
@@ -788,9 +720,22 @@ async def _load_Standalone_url_media(
                         data=None,
                         local_path=cand,
                     )
+                if is_internal:
+                    return None
             else:
+                sdk_limit = MAX_MEDIA_DISK_BYTES if allow_temp_file else max_inline_bytes
                 try:
-                    raw_sdk = await storage.get_bytes(norm_k)
+                    try:
+                        raw_sdk = await storage.get_bytes(norm_k, max_bytes=sdk_limit)
+                    except TypeError:
+                        raw_sdk = await storage.get_bytes(norm_k)
+                except StorageObjectTooLargeError as exc:
+                    return LoadedMedia(
+                        mime_type=_detect_mime_type(None, url=clean_u),
+                        url=clean_u,
+                        size=int(exc.actual_size or (sdk_limit + 1)),
+                        data=None,
+                    )
                 except Exception:
                     raw_sdk = None
                 if raw_sdk:
@@ -812,6 +757,10 @@ async def _load_Standalone_url_media(
                             is_temp_file=True,
                         )
                     return LoadedMedia(mime_type=mime, url=clean_u, size=sz, data=None)
+                if is_internal:
+                    return None
+    if is_internal:
+        return None
     if clean_u.startswith(("http://", "https://")):
         try:
             return await _safe_fetch_http_media(
@@ -819,6 +768,7 @@ async def _load_Standalone_url_media(
                 hint_mime="",
                 max_inline_bytes=max_inline_bytes,
                 allow_temp_file=allow_temp_file,
+                storage=storage,
             )
         except Exception:
             return None
@@ -869,12 +819,14 @@ async def answer_visual_question_with_vlm(
     explicit_character_ids: Sequence[str] | None = None,
     storage: StorageProvider | None = None,
     node: CanvasNode | None = None,
+    canvas_id: str | None = None,
     db: AsyncSession | None = None,
     requester_user_id: str | None = None,
     preauthorized_keys: set[str] | None = None,
 ) -> str:
     """Targeted VLM Q&A helper supporting `question` + optional `@Character` reference anchor comparison."""
     clean_q = (question or "").strip() or IMAGE_PERCEPTION_PROMPT
+    eff_canvas_id = canvas_id or (getattr(node, "canvas_id", None) if node is not None else None)
     merged_refs: list[str] = list(dict.fromkeys(str(u).strip() for u in reference_image_urls if str(u).strip()))
     for auto_u in extract_mentioned_character_ref_urls(
         clean_q, character_cards, explicit_character_ids=explicit_character_ids
@@ -882,7 +834,7 @@ async def answer_visual_question_with_vlm(
         if auto_u not in merged_refs:
             merged_refs.append(auto_u)
 
-    async def _prepare_vlm_image_input(raw_u: str) -> str | None:
+    async def _prepare_vlm_image_input(raw_u: str, *, use_node: CanvasNode | None = None) -> str | None:
         u = raw_u.strip()
         if not u:
             return None
@@ -891,7 +843,8 @@ async def answer_visual_question_with_vlm(
         loaded = await _load_Standalone_url_media(
             u,
             storage,
-            node=node,
+            node=use_node,
+            canvas_id=eff_canvas_id,
             max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
             db=db,
             requester_user_id=requester_user_id,
@@ -908,13 +861,13 @@ async def answer_visual_question_with_vlm(
 
     prepared_main: list[str] = []
     for u in list(image_urls)[:4]:
-        pu = await _prepare_vlm_image_input(u)
+        pu = await _prepare_vlm_image_input(u, use_node=node)
         if pu:
             prepared_main.append(pu)
 
     prepared_refs: list[str] = []
     for ru in merged_refs[:3]:
-        pru = await _prepare_vlm_image_input(ru)
+        pru = await _prepare_vlm_image_input(ru, use_node=None)
         if pru:
             prepared_refs.append(pru)
 
@@ -1494,12 +1447,29 @@ async def _perceive_single_node(
         purpose = str(out.get("purpose") or cfg_params.get("purpose") or "").strip().lower()
         is_music_or_sfx = purpose in ("music", "sfx", "bgm")
         raw_dur = out.get("duration") if out.get("duration") is not None else cfg_params.get("duration")
+        raw_dur_ms = (
+            out.get("duration_ms")
+            if out.get("duration_ms") is not None
+            else cfg_params.get("duration_ms")
+        )
+        dur_unit = str(out.get("duration_unit") or cfg_params.get("duration_unit") or "").strip().lower()
         dur_sec: float | None = None
         if raw_dur is not None:
             try:
                 cand_dur = float(raw_dur)
-                if 0 < cand_dur <= 300:
-                    dur_sec = cand_dur
+                if math.isfinite(cand_dur) and cand_dur > 0:
+                    if dur_unit in ("ms", "millisecond", "milliseconds"):
+                        dur_sec = round(cand_dur / 1000.0, 2)
+                    elif cand_dur <= 10_000:
+                        # Legitimate audio duration in seconds (up to ~2.7h; never divide >300s clips by 1000)
+                        dur_sec = cand_dur
+            except (TypeError, ValueError):
+                dur_sec = None
+        elif raw_dur_ms is not None:
+            try:
+                cand_ms = float(raw_dur_ms)
+                if math.isfinite(cand_ms) and cand_ms > 0:
+                    dur_sec = round(cand_ms / 1000.0, 2)
             except (TypeError, ValueError):
                 dur_sec = None
 
@@ -1538,7 +1508,7 @@ async def _perceive_single_node(
                 if dur_sec is None and raw_dur is not None:
                     try:
                         ms_val = float(raw_dur)
-                        if ms_val > 300:
+                        if math.isfinite(ms_val) and ms_val > 10_000:
                             dur_sec = round(ms_val / 1000.0, 2)
                     except (TypeError, ValueError):
                         pass
@@ -2039,18 +2009,20 @@ def _find_title_mention_spans(
     claimed_mask: list[bool],
     allow_prose: bool,
 ) -> list[tuple[int, int]]:
-    """Find non-overlapping `@Title` / `[Title]` (or prose `Title`) spans with strict right-boundary check."""
+    """Find non-overlapping case-insensitive `@Title` / `[Title]` (or prose) spans with right-boundary check."""
     if not prompt_text or not title:
         return []
+    low_prompt = prompt_text.lower()
+    low_title = title.lower()
     hits: list[tuple[int, int]] = []
-    last_ch = title[-1]
+    last_ch = low_title[-1]
     ends_alnum = last_ch.isascii() and (last_ch.isalnum() or last_ch == "_")
     ends_cjk_num = last_ch in _CJK_NUMERALS
 
     def _right_boundary_ok(end_pos: int) -> bool:
-        if end_pos >= len(prompt_text):
+        if end_pos >= len(low_prompt):
             return True
-        nxt = prompt_text[end_pos]
+        nxt = low_prompt[end_pos]
         if nxt.isascii() and (nxt.isalnum() or nxt == "_"):
             return False
         if ends_alnum and nxt in _CJK_NUMERALS:
@@ -2060,36 +2032,36 @@ def _find_title_mention_spans(
         return True
 
     # 1. Bracketed `[Title]` (exact right bracket boundary)
-    br_pat = f"[{title}]"
-    idx = prompt_text.find(br_pat)
+    br_pat = f"[{low_title}]"
+    idx = low_prompt.find(br_pat)
     while idx >= 0:
         end_i = idx + len(br_pat)
         if not any(claimed_mask[idx:end_i]):
             hits.append((idx, end_i))
-        idx = prompt_text.find(br_pat, idx + 1)
+        idx = low_prompt.find(br_pat, idx + 1)
 
     # 2. `@Title` mention with right-boundary check (so `@分镜10` never false-matches `@分镜1`)
-    at_pat = f"@{title}"
-    idx = prompt_text.find(at_pat)
+    at_pat = f"@{low_title}"
+    idx = low_prompt.find(at_pat)
     while idx >= 0:
         end_i = idx + len(at_pat)
         if _right_boundary_ok(end_i) and not any(claimed_mask[idx:end_i]):
             hits.append((idx, end_i))
-        idx = prompt_text.find(at_pat, idx + 1)
+        idx = low_prompt.find(at_pat, idx + 1)
 
     # 3. Prose mention (`len >= 3` and non-generic) with right & left alnum boundary check
     if allow_prose:
-        idx = prompt_text.find(title)
+        idx = low_prompt.find(low_title)
         while idx >= 0:
-            end_i = idx + len(title)
+            end_i = idx + len(low_title)
             left_ok = True
-            if idx > 0 and title[0].isascii() and (title[0].isalnum() or title[0] == "_"):
-                prev = prompt_text[idx - 1]
+            if idx > 0 and low_title[0].isascii() and (low_title[0].isalnum() or low_title[0] == "_"):
+                prev = low_prompt[idx - 1]
                 if prev.isascii() and (prev.isalnum() or prev == "_"):
                     left_ok = False
             if left_ok and _right_boundary_ok(end_i) and not any(claimed_mask[idx:end_i]):
                 hits.append((idx, end_i))
-            idx = prompt_text.find(title, idx + 1)
+            idx = low_prompt.find(low_title, idx + 1)
 
     return hits
 
@@ -2132,30 +2104,62 @@ def select_referenced_media_nodes(
         if spatial_annotations is not None
         else getattr(deps, "spatial_annotations", None)
     )
-    sel_set = set(selected_node_ids)
+    alias_reg = getattr(deps, "aliases", None)
+    sel_set = {str(sid).strip() for sid in selected_node_ids if str(sid or "").strip()}
     for ann in list(eff_anns or []):
-        if isinstance(ann, dict) and ann.get("node_id"):
-            sel_set.add(str(ann["node_id"]))
+        if not isinstance(ann, dict):
+            continue
+        raw_ann_ids: list[str] = []
+        for k in ("target_node_id", "node_id"):
+            v = str(ann.get(k) or "").strip()
+            if v:
+                raw_ann_ids.append(v)
+        raw_tids = ann.get("target_node_ids")
+        if isinstance(raw_tids, (list, tuple, set)):
+            for tid in raw_tids:
+                v = str(tid or "").strip()
+                if v:
+                    raw_ann_ids.append(v)
+        for raw_id in raw_ann_ids:
+            resolved_id = (
+                (alias_reg.resolve(raw_id) or raw_id)
+                if (alias_reg is not None and hasattr(alias_reg, "resolve"))
+                else raw_id
+            )
+            sel_set.add(resolved_id)
 
-    # Longest-first `@Title` / `[Title]` / prose span matching across all canvas nodes
-    # so `@分镜10` claims its span first and NEVER false-matches `@分镜1`!
+    # Filter media nodes with `output.url` FIRST and group same-title media nodes together so
+    # text/group/ungenerated nodes never steal `claimed_mask` spans, and match titles case-insensitively!
+    media_with_url = [
+        n
+        for n in all_nodes
+        if n.node_type in ("image", "video", "audio") and bool((n.output or {}).get("url"))
+    ]
     mentioned_ids: set[str] = set()
-    if prompt_text:
-        claimed_mask = [False] * len(prompt_text)
-        nodes_longest_first = sorted(
-            all_nodes,
-            key=lambda item: len((item.title or "").strip()),
-            reverse=True,
-        )
-        for nd in nodes_longest_first:
+    if prompt_text and media_with_url:
+        low_prompt = prompt_text.lower()
+        claimed_mask = [False] * len(low_prompt)
+        title_groups: dict[str, tuple[str, list[CanvasNode]]] = {}
+        for nd in media_with_url:
             title = (nd.title or "").strip()
             if not title:
                 continue
+            t_low = title.lower()
+            if t_low not in title_groups:
+                title_groups[t_low] = (title, [nd])
+            else:
+                title_groups[t_low][1].append(nd)
+        groups_longest_first = sorted(
+            title_groups.values(),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
+        for title, grp_nodes in groups_longest_first:
             allow_prose = (
                 len(title) >= 3 and title.lower() not in DEFAULT_GENERIC_TITLES
             )
             spans = _find_title_mention_spans(
-                prompt_text,
+                low_prompt,
                 title,
                 claimed_mask=claimed_mask,
                 allow_prose=allow_prose,
@@ -2164,15 +2168,12 @@ def select_referenced_media_nodes(
                 for s_i, e_i in spans:
                     for k in range(s_i, min(e_i, len(claimed_mask))):
                         claimed_mask[k] = True
-                mentioned_ids.add(nd.id)
+                for grp_nd in grp_nodes:
+                    mentioned_ids.add(grp_nd.id)
 
     picked: list[CanvasNode] = []
     seen: set[str] = set()
-    for n in all_nodes:
-        if n.node_type not in ("image", "video", "audio"):
-            continue
-        if not (n.output or {}).get("url"):
-            continue
+    for n in media_with_url:
         if n.id in sel_set or n.id in mentioned_ids:
             picked.append(n)
             seen.add(n.id)
@@ -2231,7 +2232,7 @@ def _synthesize_annotation_crop_bytes(
     img_bytes: bytes,
     ann: dict[str, Any],
 ) -> tuple[bytes, str, int, int, str] | None:
-    """Auto-crop a Circle-to-Agent `region_norm` / `bbox_norm` / `point_norm` zoom via Pillow when `crop_url` is absent."""
+    """Auto-crop Circle-to-Agent `region_norm` / `bbox_norm` / `point_norm` via Pillow if `crop_url` is absent."""
     try:
         with Image.open(io.BytesIO(img_bytes)) as raw_im:
             im = ImageOps.exif_transpose(raw_im)
@@ -2497,6 +2498,17 @@ async def perceive_media_nodes_for_agent(
     agent_supports_vision = llm_provider.provider_name == "deepseek" and model_id == "deepseek-flash"
 
     # Pre-authorize storage `object_key`s sequentially before `gather` to avoid concurrent AsyncSession reads!
+    inferred_canvas_obj: Canvas | None = None
+    inferred_canvas_authorized = True
+    if db is not None and inferred_canvas_id:
+        inferred_canvas_obj = await db.get(Canvas, inferred_canvas_id)
+        if requester_user_id:
+            inferred_canvas_authorized = await has_canvas_access(
+                db, inferred_canvas_obj, requester_user_id
+            )
+        else:
+            inferred_canvas_authorized = inferred_canvas_obj is not None
+
     preauthorized_by_node: dict[str, set[str]] = {}
     node_by_id: dict[str, CanvasNode] = {n.id: n for n in nodes}
 
@@ -2505,27 +2517,60 @@ async def perceive_media_nodes_for_agent(
     ) -> list[tuple[CanvasNode, str, dict[str, Any], bool]]:
         authorized: list[tuple[CanvasNode, str, dict[str, Any], bool]] = []
         for n, v_url, eff_meta, is_hist in entries:
+            is_internal_v = is_internal_storage_url(v_url, storage=storage)
             obj_key = _extract_storage_object_key(eff_meta if not is_hist else {}, v_url, storage)
             node_keys: set[str] = set()
+            if is_internal_v and not obj_key:
+                continue
             if obj_key:
-                if not await _is_local_object_key_authorized(
-                    obj_key, node=n, db=db, requester_user_id=requester_user_id
+                norm_ok = normalize_storage_object_key(obj_key)
+                if norm_ok is None or not await _is_local_object_key_authorized(
+                    norm_ok, node=n, db=db, requester_user_id=requester_user_id
                 ):
                     continue
-                node_keys.add(obj_key.replace("\\", "/").lstrip("/"))
+                node_keys.add(norm_ok)
             thumb_url = str(eff_meta.get("thumbnail_url") or "").strip()
             if thumb_url:
                 thumb_key = _extract_storage_object_key({}, thumb_url, storage)
-                if thumb_key and await _is_local_object_key_authorized(
-                    thumb_key, node=n, db=db, requester_user_id=requester_user_id
+                norm_tk = normalize_storage_object_key(thumb_key) if thumb_key else None
+                if norm_tk and await _is_local_object_key_authorized(
+                    norm_tk, node=n, db=db, requester_user_id=requester_user_id
                 ):
-                    node_keys.add(thumb_key.replace("\\", "/").lstrip("/"))
+                    node_keys.add(norm_tk)
             preauthorized_by_node[n.id] = node_keys
             authorized.append((n, v_url, eff_meta, is_hist))
         return authorized
 
     auth_p1 = await _authorize_entries(priority1_candidates)
     auth_p3 = await _authorize_entries(priority3_candidates)
+
+    # Sequentially pre-authorize all `@Character` reference image keys before `asyncio.gather`
+    # so `deepseek-v4-pro` and overflow VLM review can load authorized character anchors with `db=None`.
+    preauthorized_shared_keys: set[str] = set()
+    if storage is not None and (char_ref_urls or eff_cards):
+        cand_char_urls: list[str] = list(char_ref_urls)
+        for cc in eff_cards:
+            if not isinstance(cc, dict):
+                continue
+            for ru in list(cc.get("reference_image_urls") or []):
+                us = str(ru or "").strip()
+                if us and us not in cand_char_urls:
+                    cand_char_urls.append(us)
+            av = str(cc.get("avatar_url") or "").strip()
+            if av and av not in cand_char_urls:
+                cand_char_urls.append(av)
+        for cu in cand_char_urls:
+            ckey = _extract_storage_object_key({}, cu, storage)
+            norm_ck = normalize_storage_object_key(ckey) if ckey else None
+            if norm_ck and norm_ck not in preauthorized_shared_keys:
+                if await is_storage_object_key_authorized(
+                    norm_ck,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                    canvas_id=inferred_canvas_id or None,
+                    allow_unauthenticated_same_canvas=(requester_user_id is None),
+                ):
+                    preauthorized_shared_keys.add(norm_ck)
 
     lines: list[str] = list(missing_version_lines)
     binary_images: list[BinaryContent | ImageUrl] = []
@@ -2584,7 +2629,7 @@ async def perceive_media_nodes_for_agent(
                     agent_supports_vision=agent_supports_vision,
                     db=None,
                     requester_user_id=requester_user_id,
-                    preauthorized_keys=preauthorized_by_node.get(n.id),
+                    preauthorized_keys=(preauthorized_by_node.get(n.id, set()) | preauthorized_shared_keys),
                     target_url=v_url,
                     effective_meta=eff_meta,
                     is_historical_version=is_hist,
@@ -2613,10 +2658,28 @@ async def perceive_media_nodes_for_agent(
             else raw_ann_nid
         )
         ann_nd = node_by_id.get(ann_nid)
-        if ann_nd is None and ann_nid and db is not None:
-            ann_nd = await db.get(CanvasNode, ann_nid)
+        if ann_nid:
+            if requester_user_id and not inferred_canvas_authorized:
+                continue
             if ann_nd is not None:
+                if inferred_canvas_id and ann_nd.canvas_id != inferred_canvas_id:
+                    continue
+            else:
+                # Strictly scope DB lookup to `inferred_canvas_id` + verified canvas access (prevent cross-canvas IDOR)
+                if db is None or not inferred_canvas_id or not inferred_canvas_authorized:
+                    continue
+                cand_ann_nd = await db.scalar(
+                    select(CanvasNode).where(
+                        CanvasNode.id == ann_nid,
+                        CanvasNode.canvas_id == inferred_canvas_id,
+                    )
+                )
+                if cand_ann_nd is None:
+                    continue
+                ann_nd = cand_ann_nd
                 node_by_id[ann_nid] = ann_nd
+        elif requester_user_id and not inferred_canvas_authorized:
+            continue
         ref_lbl = (
             aliases.alias_of(ann_nid)
             if (aliases is not None and ann_nid)
@@ -2632,16 +2695,18 @@ async def perceive_media_nodes_for_agent(
         cth = 0
         auto_loc_hint = ""
         source_crop_url = crop_u
+        ann_preauth = preauthorized_by_node.get(ann_nid, set()) | preauthorized_shared_keys
 
         if crop_u:
             crop_media = await _load_Standalone_url_media(
                 crop_u,
                 storage,
                 node=ann_nd,
+                canvas_id=inferred_canvas_id or None,
                 max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
                 db=db,
                 requester_user_id=requester_user_id,
-                preauthorized_keys=preauthorized_by_node.get(ann_nid),
+                preauthorized_keys=ann_preauth,
             )
             if (
                 crop_media is not None
@@ -2710,9 +2775,10 @@ async def perceive_media_nodes_for_agent(
                 explicit_character_ids=eff_explicit_cids,
                 storage=storage,
                 node=ann_nd,
+                canvas_id=inferred_canvas_id or None,
                 db=db,
                 requester_user_id=requester_user_id,
-                preauthorized_keys=preauthorized_by_node.get(ann_nid),
+                preauthorized_keys=ann_preauth,
             )
             if vlm_crop_ans:
                 lines.append(
@@ -2735,15 +2801,17 @@ async def perceive_media_nodes_for_agent(
                 break
             if ref_u in attached_urls:
                 continue
-            # If the anchor image is ALREADY in `auth_p3` and fits in remaining slots, let Priority 3 attach it once with node alias
+            # If already in `auth_p3` and fits in remaining slots, let Priority 3 attach it once with alias
             if not question and ref_u in p3_urls and (len(binary_images) + len(auth_p3) <= MAX_FLASH_INLINE_IMAGES):
                 continue
             ref_loaded = await _load_Standalone_url_media(
                 ref_u,
                 storage,
+                canvas_id=inferred_canvas_id or None,
                 max_inline_bytes=MAX_IMAGE_INLINE_BYTES,
                 db=db,
                 requester_user_id=requester_user_id,
+                preauthorized_keys=preauthorized_shared_keys,
             )
             if (
                 ref_loaded
@@ -2792,7 +2860,9 @@ async def perceive_media_nodes_for_agent(
                         agent_supports_vision=agent_supports_vision,
                         db=None,
                         requester_user_id=requester_user_id,
-                        preauthorized_keys=preauthorized_by_node.get(n.id),
+                        preauthorized_keys=(
+                            preauthorized_by_node.get(n.id, set()) | preauthorized_shared_keys
+                        ),
                         target_url=v_url,
                         effective_meta=eff_meta,
                         is_historical_version=is_hist,
@@ -2829,7 +2899,9 @@ async def perceive_media_nodes_for_agent(
                             agent_supports_vision=False,
                             db=None,
                             requester_user_id=requester_user_id,
-                            preauthorized_keys=preauthorized_by_node.get(n.id),
+                            preauthorized_keys=(
+                                preauthorized_by_node.get(n.id, set()) | preauthorized_shared_keys
+                            ),
                             target_url=v_url,
                             effective_meta=eff_meta,
                             is_historical_version=is_hist,
@@ -2856,7 +2928,8 @@ async def perceive_media_nodes_for_agent(
             lines.append(
                 f"- [视觉槽位上限提示] 本轮最多直传 {MAX_FLASH_INLINE_IMAGES} 张图像，"
                 f"另有 {len(overflow_p3)} 个节点未附带高清原图（{'、'.join(overflow_labels)}）。"
-                "如需逐一高清核查画面细节，请分批调用 inspect(targets=[...], detail='image')，切勿凭空猜测未附带画面的细节。"
+                "如需逐一高清核查画面细节，请分批调用 inspect(targets=[...], detail='image')，"
+                "切勿凭空猜测未附带画面的细节。"
             )
 
     if mutated:

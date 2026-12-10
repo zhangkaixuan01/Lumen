@@ -220,6 +220,7 @@ export interface CollaboratorPresence {
 export interface CharacterCardItem {
   id: string;
   name: string;
+  aliases?: string[];
   role_tag?: string;
   description: string;
   reference_image_urls: string[];
@@ -407,14 +408,39 @@ export interface AgentStepItem {
   status: 'running' | 'done' | 'error';
 }
 
+export type AgentConfirmKind =
+  | 'delete_nodes'
+  | 'delete_assets'
+  | 'delete_character_cards'
+  | 'delete_templates';
+
+export interface AgentConfirmDisplayItem {
+  id: string;
+  title: string;
+  subtitle?: string;
+  mediaType?: string;
+  thumbnailUrl?: string | null;
+  folder?: string | null;
+  spaceType?: string;
+  scope?: string;
+}
+
 export interface AgentConfirmItem {
   runId: string;
   threadId?: string | null;
   requestId: string;
+  kind: AgentConfirmKind;
+  requesterUserId?: string | null;
   nodeIds: string[];
+  assetIds?: string[];
+  cardIds?: string[];
+  templateIds?: string[];
+  scope?: string;
+  deleteScope?: string;
   titles: string[];
+  items?: AgentConfirmDisplayItem[];
   message: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
 }
 
 export interface AgentCostBreakdown {
@@ -514,6 +540,7 @@ export interface MessageAttachmentItem {
   url?: string;
   thumbnail_url?: string;
   mime_type?: string;
+  media_type?: NodeModality | string;
   node_id?: string;
 }
 
@@ -621,6 +648,8 @@ export type EventType =
   | 'canvas.character_cards.updated'
   | 'canvas.comments.updated'
   | 'canvas.settings.updated'
+  | 'library.assets.updated'
+  | 'library.templates.updated'
   | 'notification.created';
 
 export type CanvasEventType = EventType;

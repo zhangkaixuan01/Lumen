@@ -2820,7 +2820,8 @@ async def test_p1_5_p1_6_p2_12_p2_14_video_mode_sync_approve_union_and_native_ex
                         "duration": 20,
                         "ref": "ext_fl",
                     },
-                    # P2-14: video -> audio 1.0 clears stale audio_task_type="separate" -> "generate"
+                    # Connecting video -> audio 1.0 with explicit audio_task_type="separate" must NOT
+                    # silently rewrite `separate` to `generate/voice`; it must be refused cleanly.
                     {
                         "op": "connect",
                         "source": aliases.alias_of("v_src_20"),
@@ -2829,8 +2830,9 @@ async def test_p1_5_p1_6_p2_12_p2_14_video_mode_sync_approve_union_and_native_ex
                 ],
             )
             assert out1["ok"] is True
-            assert out1["succeeded_count"] == 5
-            assert out1["failed_count"] == 0
+            assert out1["succeeded_count"] == 4
+            assert out1["failed_count"] == 1
+            assert "音频分轨模式仅支持接入 1 段音频" in out1["results_text"]
 
             v_sync_after = await db.get(CanvasNode, "v_sync_p15")
             assert v_sync_after is not None
@@ -2866,11 +2868,10 @@ async def test_p1_5_p1_6_p2_12_p2_14_video_mode_sync_approve_union_and_native_ex
             assert extfl.config["params"]["resolution"] == "720p"
             assert extfl.config["params"]["duration"] == 20
 
-            # P2-14 assertion
+            # Verify `aud_10_stale` kept its explicit `audio_task_type="separate"` (not coerced)
             aud_after = await db.get(CanvasNode, "aud_10_stale")
             assert aud_after is not None
-            assert aud_after.config["params"]["purpose"] == "voice"
-            assert aud_after.config["params"]["audio_task_type"] == "generate"
+            assert aud_after.config["params"]["audio_task_type"] == "separate"
 
         # P1-6b: /approve union + dedup tests
         token = create_access_token("usr_p15")
