@@ -57,6 +57,7 @@ import type { LumenMediaNode, LumenNode } from '@/types/canvas';
 const EMPTY_NODES: LumenNode[] = [];
 const MAX_MASK_SIDE = 1280;
 const MAX_UNDO_STEPS = 15;
+const SEEDREAM_55_MODEL_ID = 'volcengine:doubao-seedream-5-5-261028';
 
 const STUDIO_TOOL_OPTIONS: SegmentedOption<ImageStudioTool>[] = [
   { value: 'crop', label: '裁剪', icon: <Crop className="h-3.5 w-3.5" /> },
@@ -71,6 +72,31 @@ const STUDIO_TOOL_OPTIONS: SegmentedOption<ImageStudioTool>[] = [
 ];
 
 const ANNOTATE_SWATCHES = ['#ffffff', '#e5675f', '#4cb88a', '#6fa0e0', '#e0a84b'] as const;
+
+function buildCleanStudioBaseParams(
+  rawParams?: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = {
+    ...(rawParams ?? {}),
+    is_uploaded: false,
+  };
+  delete next.layer_decomposition;
+  delete next.layer_decomposition_options;
+  delete next.mask_url;
+  delete next.mask_bbox_pct;
+  delete next._ephemeral_inpaint;
+  delete next.reference_image_url;
+  delete next.image_url;
+  delete next.annotated_ref_url;
+  delete next.max_images;
+  delete next.layer_max_images;
+  delete next.text_recognition;
+  delete next.optimize_prompt_options;
+  delete next.optimize_prompt_mode;
+  delete next.sequential_image_generation;
+  delete next.sequential_image_generation_options;
+  return next;
+}
 
 export function ImageStudioModal() {
   const nodeId = useRuntimeStore((s) => s.imageStudioNodeId);
@@ -157,6 +183,11 @@ export function ImageStudioModal() {
   const [targetH, setTargetH] = useState(1024);
   const [lockAspect, setLockAspect] = useState(true);
 
+  // 7. Layer decomposition state (Seedream 5.5)
+  const [layerPrompt, setLayerPrompt] = useState('');
+  const [layerMaxImages, setLayerMaxImages] = useState(15);
+  const [layerTextRecognition, setLayerTextRecognition] = useState(false);
+
   useEscapeLayer(
     isOpen,
     () => {
@@ -237,6 +268,9 @@ export function ImageStudioModal() {
     setPitch('平视');
     setShotZoom('中景');
     setLockAspect(true);
+    setLayerPrompt('');
+    setLayerMaxImages(15);
+    setLayerTextRecognition(false);
     const loadedImg = stageImgRef.current;
     const curNodeImgUrl = useCanvasStore
       .getState()
@@ -442,7 +476,7 @@ export function ImageStudioModal() {
     const tempDesc = warmth > 15 ? '暖金色调' : warmth < -15 ? '清冷蓝调' : '自然中性色温';
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [AI 重新打光：${dirDesc}，${tempDesc}，轮廓光强度 ${rimLight}%]`;
     const nextParams = {
-      ...(activeNode.data.params ?? {}),
+      ...buildCleanStudioBaseParams(activeNode.data.params),
       reference_images: [activeImgUrl],
     };
     const newId = branchDownstreamNode(activeNode.id, 'image');
@@ -602,34 +636,63 @@ export function ImageStudioModal() {
         return;
       }
 
-      const compFile = await compositeMaskOverlayToFile(
-        activeImgUrl,
-        maskCanvasRef.current,
-        `${activeNode.id}_${activeTool}.png`,
-      );
-      if (activeTool === 'annotate' && !editPrompt.trim()) {
-        await spawnUploadedImageNode(compFile, '画笔标注');
+      const baseParams = buildCleanStudioBaseParams(activeNode.data.params);
+
+      if (activeTool === 'annotate') {
+        const compFile = await compositeMaskOverlayToFile(
+          activeImgUrl,
+          maskCanvasRef.current,
+          `${activeNode.id}_${activeTool}.png`,
+        );
+        const trimmedEditPrompt = editPrompt.trim();
+        if (!trimmedEditPrompt) {
+          await spawnUploadedImageNode(compFile, '画笔标注');
+          openImageStudio(null);
+          setComposerBanner({ kind: 'delivered', agentText: '已将画笔标注保存为新参考节点' });
+          return;
+        }
+        const uploadedRef = await uploadAssetFile(compFile);
+        const label = '按画笔标注修改';
+        const prompt = `根据图片上的画笔标注进行编辑：${trimmedEditPrompt}。移除所有标注/涂鸦线条，保持原构图不变。`;
+        const nextParams: Record<string, unknown> = {
+          ...baseParams,
+          reference_images: [uploadedRef.url],
+          annotated_ref_url: uploadedRef.url,
+        };
+        delete nextParams.mask_url;
+        delete nextParams.mask_bbox_pct;
+        const newId = branchDownstreamNode(activeNode.id, 'image');
+        if (!newId) return;
+        setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}生成中...` });
         openImageStudio(null);
-        setComposerBanner({ kind: 'delivered', agentText: '已将画笔标注保存为新参考节点' });
+        setComposerBanner({ kind: 'delivered', agentText: `正在右侧新节点执行「${label}」` });
+        void (async () => {
+          try {
+            await updateNodeData(newId, {
+              title: `${activeNode.data.title} · ${label}`,
+              prompt,
+              model: activeNode.data.model,
+              params: nextParams,
+            });
+            await flushPendingNodeMutations([newId]);
+            await executeNodeDirect(newId, prompt, activeNode.data.model, nextParams);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '生成失败';
+            setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
+            setComposerBanner({ kind: 'error', text: msg });
+          }
+        })();
         return;
       }
 
-      const [uploadedMask, uploadedRef] = await Promise.all([
-        uploadAssetFile(maskFile),
-        uploadAssetFile(compFile),
-      ]);
-      const label =
-        activeTool === 'erase'
-          ? '智能擦除涂抹区域'
-          : activeTool === 'annotate'
-            ? '按画笔标注修改'
-            : '局部重绘';
+      const uploadedMask = await uploadAssetFile(maskFile);
+      const label = activeTool === 'erase' ? '智能擦除涂抹区域' : '局部重绘';
       const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${editPrompt.trim() || '自然修复融合涂抹区域'}]`;
-      const nextParams = {
-        ...(activeNode.data.params ?? {}),
+      const nextParams: Record<string, unknown> = {
+        ...baseParams,
         mask_url: uploadedMask.url,
         mask_bbox_pct: bboxPct,
-        reference_images: [activeImgUrl, uploadedRef.url],
+        reference_images: [activeImgUrl],
       };
       const newId = branchDownstreamNode(activeNode.id, 'image');
       if (!newId) return;
@@ -667,7 +730,7 @@ export function ImageStudioModal() {
     const yawLabel = yaw === 0 ? '正面 0°' : yaw > 0 ? `右旋 ${yaw}°` : `左旋 ${Math.abs(yaw)}°`;
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [多角度重拍：水平旋转 ${yawLabel}，${pitch}视角，${shotZoom}景别，保持人物与主体细节完全一致]`;
     const nextParams = {
-      ...(activeNode.data.params ?? {}),
+      ...buildCleanStudioBaseParams(activeNode.data.params),
       reference_images: [activeImgUrl],
     };
     const newId = branchDownstreamNode(activeNode.id, 'image');
@@ -721,12 +784,14 @@ export function ImageStudioModal() {
 
   const handleSmartCutoutGenerate = () => {
     if (!canEditActiveCanvas || busy) return;
+    const model = SEEDREAM_55_MODEL_ID;
     const prompt = '保留原图主体完整轮廓、细节与发丝边缘，精准去除背景输出纯透明底 PNG';
-    const nextParams = {
-      ...(activeNode.data.params ?? {}),
+    const nextParams: Record<string, unknown> = {
+      ...buildCleanStudioBaseParams(activeNode.data.params),
       transparent_bg: true,
       reference_images: [activeImgUrl],
     };
+    delete nextParams.background;
     const newId = branchDownstreamNode(activeNode.id, 'image');
     if (!newId) return;
     setNodeRuntime(newId, {
@@ -738,18 +803,18 @@ export function ImageStudioModal() {
     showToast('已在右侧创建透明底 PNG 抠图节点并开始生成', 'info');
     setComposerBanner({
       kind: 'delivered',
-      agentText: '正在右侧新节点执行一键主体抠图去背（透明 PNG）',
+      agentText: '正在右侧新节点执行一键主体抠图去背（Seedream 5.5 透明 PNG）',
     });
     void Promise.resolve(
       updateNodeData(newId, {
         title: `${activeNode.data.title} · 透明抠图`,
         prompt,
-        model: activeNode.data.model,
+        model,
         params: nextParams,
       }),
     )
       .then(() => flushPendingNodeMutations([newId]))
-      .then(() => executeNodeDirect(newId, prompt, activeNode.data.model, nextParams))
+      .then(() => executeNodeDirect(newId, prompt, model, nextParams))
       .catch((err) => {
         const msg = err instanceof Error ? err.message : '主体抠图失败';
         setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
@@ -759,14 +824,26 @@ export function ImageStudioModal() {
 
   const handleLayerDecompositionGenerate = () => {
     if (!canEditActiveCanvas || busy) return;
-    const model = 'doubao-seedream-5-5-261028';
-    const prompt = '精细拆解画面中的独立前景主体与背景图层，输出分层透明 PNG 元素';
-    const nextParams = {
-      ...(activeNode.data.params ?? {}),
-      transparent_bg: true,
+    const model = SEEDREAM_55_MODEL_ID;
+    const prompt = layerPrompt.trim();
+    const clampedMaxImages = Math.max(4, Math.min(30, Math.round(layerMaxImages)));
+    const nextParams: Record<string, unknown> = {
+      ...buildCleanStudioBaseParams(activeNode.data.params),
       layer_decomposition: true,
+      layer_decomposition_options: {
+        max_images: clampedMaxImages,
+        text_recognition: layerTextRecognition,
+      },
       reference_images: [activeImgUrl],
     };
+    delete nextParams.transparent_bg;
+    delete nextParams.background;
+    if (String(nextParams.size ?? '').trim().toUpperCase() === '4K') {
+      delete nextParams.size;
+    }
+    if (String(nextParams.resolution ?? '').trim().toUpperCase() === '4K') {
+      delete nextParams.resolution;
+    }
     const newId = branchDownstreamNode(activeNode.id, 'image');
     if (!newId) return;
     setNodeRuntime(newId, {
@@ -1275,16 +1352,63 @@ export function ImageStudioModal() {
                 </div>
 
                 {/* Card 2: Seedream 5.5 Layer Decomposition */}
-                <div className="space-y-2 rounded-[12px] border border-line bg-elevated p-3">
+                <div className="space-y-3 rounded-[12px] border border-line bg-elevated p-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[13px] font-semibold text-fg">
                       Seedream 5.5 智能图层拆解
                     </span>
-                    <Badge tone="accent">5.5 专属</Badge>
+                    <Badge tone="accent">最多 99 层 + OCR</Badge>
                   </div>
                   <p className="text-[12px] leading-relaxed text-fg-muted">
-                    自动识别并拆解画面中的独立前景主体与背景图层，展开为多个相连的透明图层节点。
+                    Seedream 5.5 支持最高 99 层拆解与富文本 OCR（5.0 最高支持 16 层），自动展开为相连的透明 PNG 图层节点。
                   </p>
+
+                  <div className="space-y-1">
+                    <span className="block text-[11px] font-medium text-fg-muted">
+                      拆解指令（可选，留空自动全图拆解）
+                    </span>
+                    <Input
+                      type="text"
+                      value={layerPrompt}
+                      disabled={busy}
+                      onChange={(e) => setLayerPrompt(e.target.value)}
+                      placeholder="例如：将人物、标题文字、装饰元素与背景分别拆层..."
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                      <span>最大图层数 (max_images)</span>
+                      <span className="font-mono font-medium text-fg tabular-nums">
+                        {layerMaxImages} 层
+                      </span>
+                    </div>
+                    <Slider
+                      min={4}
+                      max={30}
+                      step={1}
+                      disabled={busy}
+                      value={layerMaxImages}
+                      onChange={setLayerMaxImages}
+                      ariaLabel="最大拆解图层数"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium text-fg">富文本 OCR 文字识别</div>
+                      <div className="text-[10px] leading-snug text-fg-faint">
+                        输出文字图层坐标、倾斜角、字号与排版元数据
+                      </div>
+                    </div>
+                    <Switch
+                      size="sm"
+                      disabled={busy}
+                      checked={layerTextRecognition}
+                      onChange={setLayerTextRecognition}
+                      ariaLabel="富文本 OCR 文字识别"
+                    />
+                  </div>
                 </div>
               </div>
             )}

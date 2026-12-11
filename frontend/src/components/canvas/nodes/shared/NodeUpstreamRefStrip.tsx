@@ -10,6 +10,7 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import type { NodeModality } from '@/types/canvas';
 
 const EMPTY_INDEX_BADGE_MODALITIES: readonly NodeModality[] = [];
+const ALL_INDEX_BADGE_MODALITIES: readonly NodeModality[] = ['image', 'video', 'audio'];
 
 const EDGE_SLOT_BADGE_LABELS: Record<string, string> = {
   first_frame: '首帧',
@@ -35,6 +36,10 @@ export function NodeUpstreamRefStrip({
   allowVideoThumb = false,
   emptyTextFallback = '已连接的画布参考节点',
   indexBadgeModalities = EMPTY_INDEX_BADGE_MODALITIES,
+  showIndices = false,
+  imageIndexPrefix = '@图片',
+  explicitImageUrls,
+  maxImages,
 }: {
   upstreamRefs: UpstreamNodeRefItem[];
   onAddRefClick: () => void;
@@ -43,13 +48,34 @@ export function NodeUpstreamRefStrip({
   allowVideoThumb?: boolean;
   emptyTextFallback?: string;
   indexBadgeModalities?: readonly NodeModality[];
+  showIndices?: boolean;
+  imageIndexPrefix?: string;
+  explicitImageUrls?: readonly string[];
+  maxImages?: number;
 }) {
   const removeEdge = useCanvasStore((s) => s.removeEdge);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
 
   const decoratedItems = useMemo<DecoratedUpstreamRefItem[]>(() => {
-    const allowedBadgeSet = new Set<NodeModality>(indexBadgeModalities);
-    let imgIdx = 0;
+    const effectiveModalities =
+      indexBadgeModalities.length > 0
+        ? indexBadgeModalities
+        : showIndices
+          ? ALL_INDEX_BADGE_MODALITIES
+          : EMPTY_INDEX_BADGE_MODALITIES;
+    const allowedBadgeSet = new Set<NodeModality>(effectiveModalities);
+    const explicitImageIndexByUrl = new Map<string, number>();
+    if (explicitImageUrls && explicitImageUrls.length > 0) {
+      for (const raw of explicitImageUrls) {
+        const norm = typeof raw === 'string' ? raw.trim() : '';
+        if (norm && !explicitImageIndexByUrl.has(norm)) {
+          explicitImageIndexByUrl.set(norm, explicitImageIndexByUrl.size + 1);
+        }
+      }
+    }
+    const seenImageUrls = new Set<string>(explicitImageIndexByUrl.keys());
+    const badgedExplicitUrls = new Set<string>();
+    let imgIdx = explicitImageIndexByUrl.size;
     let vidIdx = 0;
     let audIdx = 0;
     return upstreamRefs.map((refItem) => {
@@ -61,8 +87,23 @@ export function NodeUpstreamRefStrip({
       if (!isKeyframeSlot && allowedBadgeSet.has(refItem.modality)) {
         if (hasMediaUrl) {
           if (refItem.modality === 'image') {
-            imgIdx += 1;
-            indexBadge = `@图片${imgIdx}`;
+            const normUrl = refItem.url!.trim();
+            const explicitPos = explicitImageIndexByUrl.get(normUrl);
+            if (explicitPos !== undefined) {
+              if (
+                !badgedExplicitUrls.has(normUrl) &&
+                (maxImages === undefined || explicitPos <= maxImages)
+              ) {
+                badgedExplicitUrls.add(normUrl);
+                indexBadge = `${imageIndexPrefix}${explicitPos}`;
+              }
+            } else if (!seenImageUrls.has(normUrl)) {
+              seenImageUrls.add(normUrl);
+              if (maxImages === undefined || imgIdx < maxImages) {
+                imgIdx += 1;
+                indexBadge = `${imageIndexPrefix}${imgIdx}`;
+              }
+            }
           } else if (refItem.modality === 'video') {
             vidIdx += 1;
             indexBadge = `@视频${vidIdx}`;
@@ -85,7 +126,15 @@ export function NodeUpstreamRefStrip({
         isVisual,
       };
     });
-  }, [upstreamRefs, allowVideoThumb, indexBadgeModalities]);
+  }, [
+    upstreamRefs,
+    allowVideoThumb,
+    indexBadgeModalities,
+    showIndices,
+    imageIndexPrefix,
+    explicitImageUrls,
+    maxImages,
+  ]);
 
   const hoveredDecorated = hoveredEdgeId
     ? (decoratedItems.find((d) => d.item.edgeId === hoveredEdgeId) ?? null)

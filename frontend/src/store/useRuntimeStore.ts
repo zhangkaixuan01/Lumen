@@ -1141,7 +1141,7 @@ export function placeAgentCursorForSend(opts: {
     x,
     y,
     label: opts.label || '正在审视与构思…',
-    color: '#F59E0B',
+    color: '#5E63F0',
     updatedAt: Date.now(),
   });
 }

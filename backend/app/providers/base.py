@@ -22,6 +22,8 @@ class TextGenerationRequest:
     thinking_enabled: bool | None = None
     video_fps: float | None = None
     params: dict[str, Any] = field(default_factory=dict)
+    image_detail: str | None = None  # "low" | "high" | "xhigh" | "auto"
+    image_pixel_limit: dict[str, int] | None = None
 
 
 @dataclass(frozen=True)

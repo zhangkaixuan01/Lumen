@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import logging
 import mimetypes
 import re
 import subprocess
@@ -27,8 +29,10 @@ from app.agents.canvas_ops import (
     serialize_node_for_sse,
 )
 from app.agents.perception import (
+    LoadedMedia,
     _is_local_storage_backed,
     _is_public_http_url,
+    _is_safe_download_url,
     load_node_media,
 )
 from app.core.events import CanvasEvent
@@ -36,8 +40,13 @@ from app.core.user_credentials import resolve_user_registry
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
-from app.orchestration.direct_runner import _build_subtitle_markdown
+from app.orchestration.direct_runner import (
+    _build_subtitle_markdown,
+    _extract_dialogue_for_subtitle_fallback,
+    _format_srt_ts,
+)
 from app.providers import TextGenerationRequest
+from app.providers.volcengine.audio import is_seed_audio_1_5_model
 from app.services.image_studio import (
     SubprocessCancelToken,
     activate_subprocess_cancel_token,
@@ -46,9 +55,101 @@ from app.services.image_studio import (
 )
 from app.storage import StorageProvider, get_storage_provider
 
+logger = logging.getLogger(__name__)
+
 AUDIO_CLIP_MAX_BYTES = 100 * 1024 * 1024
+ARK_AUDIO_BASE64_MAX_BYTES = 20 * 1024 * 1024
+ARK_AUDIO_PUBLIC_URL_MAX_BYTES = 25 * 1024 * 1024
+ARK_AUDIO_MAX_DURATION_SEC = 7200.0
+_ARK_SUPPORTED_AUDIO_MIMES = frozenset(
+    {
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/aac",
+        "audio/x-m4a",
+        "audio/m4a",
+    }
+)
+_ARK_SUPPORTED_AUDIO_EXTS = frozenset({".mp3", ".wav", ".aac", ".m4a"})
+_AUDIO_EXT_TO_MIME: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".m4a": "audio/x-m4a",
+    ".ogg": "audio/ogg",
+    ".webm": "audio/webm",
+    ".flac": "audio/flac",
+}
+_MIME_TO_AUDIO_EXT: dict[str, str] = {
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/aac": ".aac",
+    "audio/x-m4a": ".m4a",
+    "audio/ogg": ".ogg",
+    "audio/webm": ".webm",
+    "audio/flac": ".flac",
+}
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _GENERIC_UPLOAD_PREFIXES = ("本地上传", "上传素材", "Uploaded", "uploaded:")
+_TIMED_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?(?:\[(?P<spk>spk\d+|说话人[^\]]{0,16})\])?\s*"
+    r"\[\s*(?P<st>[0-9:.,]+)\s*s?\s*(?:-|~|–|—|-->|to)\s*(?P<ed>[0-9:.,]+)\s*s?\s*\]\s*"
+    r"(?P<txt>.+?)\s*$",
+    re.IGNORECASE,
+)
+_TIMED_COLON_SEC_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?(?:\[(?P<spk>spk\d+|说话人[^\]]{0,16})\])?\s*"
+    r"\[\s*(?P<st>\d+(?:\.\d+)?)\s*s\s*[:：]\s*(?P<ed>\d+(?:\.\d+)?)\s*s\s*\]\s*"
+    r"(?P<txt>.+?)\s*$",
+    re.IGNORECASE,
+)
+_SRT_ARROW_RE = re.compile(
+    r"^\s*(?P<st>(?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*(?P<ed>(?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*$"
+)
+_NON_SPEECH_REPLIES = frozenset(
+    {
+        "",
+        '""',
+        "''",
+        "空字符串",
+        "无",
+        "无人声",
+        "（无人声）",
+        "(无人声)",
+        "空",
+        "无人声台词",
+        "无台词",
+        "（无台词）",
+        "(无台词)",
+        "纯音乐",
+        "纯伴奏",
+        "纯环境音",
+    }
+)
+_NON_SPEECH_REFUSAL_RE = re.compile(
+    r"(?:纯音乐|纯伴奏|纯环境音|无人声|无台词|没有台词|没有人声|未检测到人声|无对话|没有对话|无可转写)"
+)
+
+
+def _is_non_speech_reply(raw_text: str) -> bool:
+    s = (raw_text or "").strip()
+    if not s or s in _NON_SPEECH_REPLIES:
+        return True
+    stripped = s.strip(" \t\r\n\"'“”‘’「」『』（）()【】[]`.,。，！!？?；;：:")
+    if not stripped or stripped in _NON_SPEECH_REPLIES:
+        return True
+    if (
+        len(stripped) <= 40
+        and "-->" not in s
+        and not _TIMED_LINE_RE.search(s)
+        and not _TIMED_COLON_SEC_RE.search(s)
+        and _NON_SPEECH_REFUSAL_RE.search(stripped)
+    ):
+        return True
+    return False
 
 
 class NodeAudioClipRequest(BaseModel):
@@ -159,6 +260,313 @@ def _run_audio_process_sync(
     return out_path.read_bytes(), actual_dur
 
 
+def _normalize_ark_audio_mime(mime: str | None, path_or_url: str = "") -> str:
+    clean = (mime or "").split(";", 1)[0].strip().lower()
+    ext = Path(path_or_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if path_or_url else ""
+    if clean in ("audio/mp4", "audio/m4a") or ext == ".m4a":
+        return "audio/x-m4a"
+    if clean == "audio/mp3":
+        return "audio/mpeg"
+    if clean in ("audio/x-wav", "audio/wave"):
+        return "audio/wav"
+    if not clean or clean == "application/octet-stream":
+        inferred = _AUDIO_EXT_TO_MIME.get(ext)
+        if inferred:
+            return inferred
+    return clean
+
+
+def _is_ark_supported_audio(mime: str | None, path_or_url: str = "") -> bool:
+    norm = _normalize_ark_audio_mime(mime, path_or_url)
+    if norm in _ARK_SUPPORTED_AUDIO_MIMES:
+        return True
+    ext = Path(path_or_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if path_or_url else ""
+    if (not norm or norm == "application/octet-stream") and ext in _ARK_SUPPORTED_AUDIO_EXTS:
+        return True
+    return False
+
+
+def _transcode_audio_to_ark_mp3_sync(ffmpeg_exe: str, src_path: Path, out_dir: Path) -> Path:
+    out_path = out_dir / "ark_audio_16k.mp3"
+    proc = run_ffmpeg_killable(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(src_path.resolve()),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            str(out_path.resolve()),
+        ],
+        cwd=str(out_dir),
+        timeout=90,
+    )
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        err_tail = (proc.stderr or "").strip()[-240:]
+        raise RuntimeError(f"FFmpeg 音频转码 MP3 失败：{err_tail}")
+    return out_path
+
+
+def _has_timed_raw_subtitle(raw_sub: Any) -> bool:
+    entries: list[Any] = []
+    if isinstance(raw_sub, list):
+        entries = raw_sub
+    elif isinstance(raw_sub, dict):
+        entries = list(
+            raw_sub.get("sentences")
+            or raw_sub.get("utterances")
+            or raw_sub.get("segments")
+            or raw_sub.get("list")
+            or []
+        )
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        txt = str(item.get("text") or item.get("word") or "").strip()
+        if not txt:
+            continue
+        st = item.get("start_time", item.get("begin_time", item.get("start")))
+        ed = item.get("end_time", item.get("end"))
+        if st is not None and ed is not None:
+            return True
+    return False
+
+
+def _parse_ts_token_to_seconds(tok: str) -> float | None:
+    s = (tok or "").strip().rstrip("sS").replace(",", ".")
+    if not s:
+        return None
+    parts = s.split(":")
+    try:
+        if len(parts) == 1:
+            val = float(parts[0])
+        elif len(parts) == 2:
+            val = int(parts[0]) * 60 + float(parts[1])
+        elif len(parts) == 3:
+            val = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        else:
+            return None
+    except ValueError:
+        return None
+    return val if val >= 0.0 else None
+
+
+def _parse_ark_timed_lines_to_srt_markdown(
+    raw_text: str,
+    *,
+    total_duration: float = 0.0,
+) -> tuple[str, str]:
+    """Parse Ark subtitle alignment / diarized ASR output into standard `HH:MM:SS,mmm` SRT Markdown."""
+    cleaned = (raw_text or "").strip()
+    if _is_non_speech_reply(cleaned):
+        return "", ""
+    # Strip optional markdown code fences
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+        if _is_non_speech_reply(cleaned):
+            return "", ""
+
+    parsed: list[tuple[str, float, float, str]] = []
+    lines = cleaned.splitlines()
+    if any(_SRT_ARROW_RE.match(ln) for ln in lines):
+        i = 0
+        while i < len(lines):
+            m_arr = _SRT_ARROW_RE.match(lines[i])
+            if not m_arr:
+                i += 1
+                continue
+            st_v = _parse_ts_token_to_seconds(m_arr.group("st"))
+            ed_v = _parse_ts_token_to_seconds(m_arr.group("ed"))
+            i += 1
+            txt_parts: list[str] = []
+            while i < len(lines) and lines[i].strip():
+                if _SRT_ARROW_RE.match(lines[i]):
+                    break
+                if lines[i].strip().isdigit() and i + 1 < len(lines) and _SRT_ARROW_RE.match(lines[i + 1]):
+                    break
+                txt_parts.append(lines[i].strip())
+                i += 1
+            seg_t = " ".join(txt_parts).strip()
+            if st_v is not None and ed_v is not None and seg_t:
+                parsed.append(("", st_v, ed_v, seg_t))
+    else:
+        for ln in lines:
+            s_ln = ln.strip()
+            if not s_ln:
+                continue
+            m = _TIMED_LINE_RE.match(s_ln) or _TIMED_COLON_SEC_RE.match(s_ln)
+            if not m:
+                continue
+            st_v = _parse_ts_token_to_seconds(m.group("st"))
+            ed_v = _parse_ts_token_to_seconds(m.group("ed"))
+            seg_t = (m.group("txt") or "").strip()
+            spk = (m.group("spk") or "").strip()
+            if st_v is not None and ed_v is not None and seg_t:
+                parsed.append((spk, st_v, ed_v, seg_t))
+
+    if not parsed:
+        return "", ""
+
+    max_ts = max(max(st, ed) for _, st, ed, _ in parsed)
+    scale_ms = total_duration > 0.0 and max_ts > max(total_duration * 2.5, 10.0)
+    distinct_spks = {spk.lower() for spk, _, _, _ in parsed if spk}
+    include_spk = len(distinct_spks) > 1
+
+    srt_lines = ["# 音频字幕 (SRT 时间轴)\n"]
+    plain_lines: list[str] = []
+    for idx, (spk, st_s, ed_s, seg_t) in enumerate(parsed, start=1):
+        if scale_ms:
+            st_s /= 1000.0
+            ed_s /= 1000.0
+        if ed_s <= st_s:
+            ed_s = st_s + 0.2
+        display_t = f"[{spk}] {seg_t}" if (include_spk and spk) else seg_t
+        srt_lines.append(f"{idx}")
+        srt_lines.append(f"{_format_srt_ts(st_s)} --> {_format_srt_ts(ed_s)}")
+        srt_lines.append(f"{display_t}\n")
+        plain_lines.append(seg_t)
+    return "\n".join(srt_lines), "\n".join(plain_lines)
+
+
+def _extract_subtitle_summary_snippet(srt_md: str, fallback: str = "") -> str:
+    for ln in (srt_md or "").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#") or "-->" in s or s.isdigit():
+            continue
+        return s[:60]
+    return (fallback or "")[:60]
+
+
+async def _prepare_ark_audio_inputs(
+    *,
+    aud_llm: Any,
+    audio_url: str,
+    aout: dict[str, Any],
+    media: Any,
+    storage: StorageProvider,
+    local_fallback_path: Path | None = None,
+    dur_sec: float | None = None,
+    work_dir: Path | None = None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Prepare Volcengine Ark audio inputs obeying 20MB Base64, 25MB URL, 120m cap, and format rules."""
+    if dur_sec is not None and dur_sec > ARK_AUDIO_MAX_DURATION_SEC:
+        logger.warning(
+            "Audio duration %.1fs exceeds Volcengine Ark 120-minute cap (%.0fs); skipping Ark audio call",
+            dur_sec,
+            ARK_AUDIO_MAX_DURATION_SEC,
+        )
+        return [], []
+
+    raw_mime = str(getattr(media, "mime_type", "") or aout.get("mime_type") or "").strip()
+    src_path_candidate: Path | None = None
+    if media is not None and getattr(media, "local_path", None) and media.local_path.is_file():
+        src_path_candidate = media.local_path
+    elif local_fallback_path is not None and local_fallback_path.is_file():
+        src_path_candidate = local_fallback_path
+
+    hint_path = str(src_path_candidate or audio_url or "")
+    norm_mime = _normalize_ark_audio_mime(raw_mime, hint_path)
+    is_supported_fmt = _is_ark_supported_audio(raw_mime, hint_path)
+    is_external_public = (
+        _is_public_http_url(audio_url)
+        and not _is_local_storage_backed(aout, audio_url, storage)
+        and await _is_safe_download_url(audio_url)
+    )
+
+    known_size = 0
+    if src_path_candidate is not None:
+        known_size = src_path_candidate.stat().st_size
+    elif media is not None and getattr(media, "data", None):
+        known_size = len(media.data)
+    elif media is not None and getattr(media, "size", 0):
+        known_size = int(media.size)
+    elif aout.get("size_bytes"):
+        try:
+            known_size = int(aout["size_bytes"])
+        except (TypeError, ValueError):
+            known_size = 0
+
+    if not is_supported_fmt:
+        # Convert unsupported formats (e.g. ogg/flac/webm) to mono 16k MP3 before sending to Ark
+        with tempfile.TemporaryDirectory(prefix="lumen_ark_aud_") as owned_tmp:
+            eff_dir = work_dir or Path(owned_tmp)
+            if src_path_candidate is None and media is not None and getattr(media, "data", None):
+                ext = mimetypes.guess_extension(raw_mime) or ".audio"
+                src_path_candidate = eff_dir / f"src_conv{ext}"
+                await asyncio.to_thread(src_path_candidate.write_bytes, media.data)
+            if src_path_candidate is None or not src_path_candidate.is_file():
+                logger.warning(
+                    "Unsupported audio format (%s) for Ark audio understanding and no local file available",
+                    raw_mime or hint_path,
+                )
+                return [], []
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            mp3_path = await asyncio.to_thread(
+                _transcode_audio_to_ark_mp3_sync, ffmpeg_exe, src_path_candidate, eff_dir
+            )
+            mp3_size = mp3_path.stat().st_size
+            if mp3_size <= ARK_AUDIO_BASE64_MAX_BYTES:
+                mp3_bytes = await asyncio.to_thread(mp3_path.read_bytes)
+                b64 = base64.b64encode(mp3_bytes).decode("ascii")
+                return [f"data:audio/mpeg;base64,{b64}"], []
+            if hasattr(aud_llm, "upload_media_file"):
+                fid = await aud_llm.upload_media_file(mp3_path)  # type: ignore[attr-defined]
+                return [], [{"type": "input_audio", "file_id": fid}]
+            return [], []
+
+    if is_external_public and (known_size <= 0 or known_size <= ARK_AUDIO_PUBLIC_URL_MAX_BYTES):
+        return [audio_url], []
+
+    if (
+        norm_mime.startswith("audio/")
+        and known_size > 0
+        and known_size <= ARK_AUDIO_BASE64_MAX_BYTES
+    ):
+        raw_b = (
+            media.data
+            if (media is not None and getattr(media, "data", None))
+            else (
+                await asyncio.to_thread(src_path_candidate.read_bytes)
+                if src_path_candidate is not None and src_path_candidate.is_file()
+                else None
+            )
+        )
+        if raw_b:
+            b64 = base64.b64encode(raw_b).decode("ascii")
+            return [f"data:{norm_mime};base64,{b64}"], []
+
+    upload_path = src_path_candidate
+    if upload_path is None and media is not None and getattr(media, "data", None):
+        with tempfile.TemporaryDirectory(prefix="lumen_ark_aud_") as owned_tmp:
+            eff_dir = work_dir or Path(owned_tmp)
+            ext = (
+                _MIME_TO_AUDIO_EXT.get(norm_mime)
+                or mimetypes.guess_extension(norm_mime)
+                or ".wav"
+            )
+            upload_path = eff_dir / f"ark_upload{ext}"
+            await asyncio.to_thread(upload_path.write_bytes, media.data)
+            if hasattr(aud_llm, "upload_media_file"):
+                fid = await aud_llm.upload_media_file(upload_path)  # type: ignore[attr-defined]
+                return [], [{"type": "input_audio", "file_id": fid}]
+        return [], []
+
+    if upload_path is not None and upload_path.is_file() and hasattr(aud_llm, "upload_media_file"):
+        fid = await aud_llm.upload_media_file(upload_path)  # type: ignore[attr-defined]
+        return [], [{"type": "input_audio", "file_id": fid}]
+
+    return [], []
+
+
 async def _transcribe_via_volcengine_if_configured(
     *,
     db: AsyncSession,
@@ -167,32 +575,33 @@ async def _transcribe_via_volcengine_if_configured(
     aout: dict[str, Any],
     media: Any,
     storage: StorageProvider,
+    local_fallback_path: Path | None = None,
+    dur_sec: float | None = None,
+    work_dir: Path | None = None,
 ) -> str:
     """Optional Volcengine Ark multimodal audio transcription when user has `volcengine_ark_api_key`."""
     if not requester_user_id:
         return ""
     try:
         models = await resolve_user_registry(db, requester_user_id)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to resolve user registry for audio transcription: %s", exc)
         return ""
     if not models.settings.volcengine_ark_api_key:
         return ""
 
     try:
         aud_llm, aud_id = models.resolve_llm(models.default_spec("audio_understanding"))
-        is_external_public = _is_public_http_url(audio_url) and not _is_local_storage_backed(
-            aout, audio_url, storage
+        audio_urls, file_ids = await _prepare_ark_audio_inputs(
+            aud_llm=aud_llm,
+            audio_url=audio_url,
+            aout=aout,
+            media=media,
+            storage=storage,
+            local_fallback_path=local_fallback_path,
+            dur_sec=dur_sec,
+            work_dir=work_dir,
         )
-        audio_urls: list[str] = []
-        file_ids: list[dict[str, str]] = []
-        if is_external_public:
-            audio_urls = [audio_url]
-        elif media is not None and media.data and str(media.mime_type).startswith("audio/"):
-            audio_urls = [media.to_data_uri()]
-        elif media is not None and media.local_path and hasattr(aud_llm, "upload_media_file"):
-            fid = await aud_llm.upload_media_file(media.local_path)  # type: ignore[attr-defined]
-            file_ids = [{"type": "input_audio", "file_id": fid}]
-
         if not audio_urls and not file_ids:
             return ""
 
@@ -209,11 +618,300 @@ async def _transcribe_via_volcengine_if_configured(
             )
         )
         cleaned = (res.text or "").strip()
-        if cleaned in ("无", "无人声", "（无人声）", "(无人声)", "空"):
+        if _is_non_speech_reply(cleaned):
             return ""
         return cleaned
-    except Exception:
+    except Exception as exc:
+        logger.warning("Volcengine Ark audio transcription failed: %s", exc)
         return ""
+
+
+async def _run_ark_tier2_subtitle_extraction(
+    *,
+    models: Any,
+    audio_url: str,
+    aout: dict[str, Any],
+    media: Any,
+    storage: StorageProvider,
+    known_dialogue: str = "",
+    local_fallback_path: Path | None = None,
+    dur_sec: float = 0.0,
+    work_dir: Path | None = None,
+    is_sa15: bool = False,
+) -> tuple[str, str]:
+    """Tier 2 subtitle extraction via Ark `doubao-seed-2-1-lite-260915` (alignment or diarized ASR)."""
+    if models is None or not getattr(getattr(models, "settings", None), "volcengine_ark_api_key", None):
+        return "", ""
+
+    try:
+        aud_llm, aud_id = models.resolve_llm(models.default_spec("audio_understanding"))
+        audio_urls, file_ids = await _prepare_ark_audio_inputs(
+            aud_llm=aud_llm,
+            audio_url=audio_url,
+            aout=aout,
+            media=media,
+            storage=storage,
+            local_fallback_path=local_fallback_path,
+            dur_sec=dur_sec if dur_sec > 0 else None,
+            work_dir=work_dir,
+        )
+        if not audio_urls and not file_ids:
+            return "", ""
+
+        clean_known = known_dialogue.strip()
+        align_source = (
+            _extract_dialogue_for_subtitle_fallback(clean_known, force_strip=True)
+            if (clean_known and is_sa15)
+            else clean_known
+        )
+        if clean_known:
+            prompt = (
+                "请根据音频内容，为下方已知台词精准对齐起止时间戳，严格保留原文文字不得增删或改写。\n"
+                "每句一行，严格按以下格式输出（时间单位为秒，保留两位小数）：\n"
+                "[开始秒-结束秒]原文句子\n"
+                "例如：[0.00-2.35]第一句台词。\n"
+                "若音频完全无人声，请仅输出空字符串，不要输出任何解释或旁注。\n\n"
+                f"已知台词：\n{align_source[:6000]}"
+            )
+        else:
+            prompt = (
+                "请对这段音频进行精准语音识别并附带说话人区分与句级起止时间戳（时间单位为秒，保留两位小数）。\n"
+                "每句一行，严格按以下格式输出：\n"
+                "[spk1][开始秒-结束秒]台词原文\n"
+                "例如：[spk1][0.00-2.40]你好，欢迎光临。\n"
+                "若为单人说话也请标注 [spk1]；若音频为纯音乐或纯环境音效且无人声台词，"
+                "请仅输出空字符串，不要输出任何解释或旁注。"
+            )
+
+        res = await aud_llm.generate_text(
+            TextGenerationRequest(
+                model_id=aud_id,
+                prompt=prompt,
+                audio_urls=audio_urls,
+                file_ids=file_ids,
+                thinking_enabled=False,
+            )
+        )
+        raw_out = (res.text or "").strip()
+        if _is_non_speech_reply(raw_out):
+            return "", ""
+
+        srt_md, plain_txt = _parse_ark_timed_lines_to_srt_markdown(
+            raw_out,
+            total_duration=dur_sec,
+        )
+        if srt_md:
+            return srt_md, plain_txt or align_source
+        # If timestamp parsing failed on ASR mode, return plain text so Tier 3 can segment it
+        if not clean_known:
+            return "", raw_out
+        return "", ""
+    except Exception as exc:
+        logger.warning("Tier 2 Volcengine Ark subtitle alignment/ASR failed: %s", exc)
+        return "", ""
+
+
+async def _extract_timed_srt_via_ark_if_configured(
+    *,
+    db: AsyncSession,
+    requester_user_id: str,
+    audio_url: str,
+    aout: dict[str, Any],
+    media: Any,
+    storage: StorageProvider,
+    known_dialogue: str = "",
+    local_fallback_path: Path | None = None,
+    dur_sec: float = 0.0,
+    work_dir: Path | None = None,
+    is_sa15: bool = False,
+) -> tuple[str, str]:
+    """Tier 2 subtitle extraction via Ark `doubao-seed-2-1-lite-260915` (alignment or diarized ASR).
+
+    Returns `(srt_markdown, extracted_plain_text)`. If timestamps fail to parse, `srt_markdown` is `""`
+    while `extracted_plain_text` may still hold recognized speech for Tier 3 fallback.
+    """
+    if not requester_user_id:
+        return "", ""
+    try:
+        models = await resolve_user_registry(db, requester_user_id)
+    except Exception as exc:
+        logger.warning("Failed to resolve user registry for Tier 2 Ark subtitle extraction: %s", exc)
+        return "", ""
+    return await _run_ark_tier2_subtitle_extraction(
+        models=models,
+        audio_url=audio_url,
+        aout=aout,
+        media=media,
+        storage=storage,
+        known_dialogue=known_dialogue,
+        local_fallback_path=local_fallback_path,
+        dur_sec=dur_sec,
+        work_dir=work_dir,
+        is_sa15=is_sa15,
+    )
+
+
+async def extract_subtitles_via_ark_waterfall(
+    *,
+    models: Any,
+    storage: Any,
+    node: Any,
+    audio_url: str,
+    dialogue_hint: str = "",
+    probed_duration: float | None = None,
+    local_fallback_path: Path | None = None,
+    media: Any = None,
+    work_dir: Path | None = None,
+) -> tuple[str, str]:
+    """Single source of truth 3-tier SRT subtitle extraction waterfall.
+
+    Tier 1: Native Seed Audio 1.5 `subtitle_srt`/`subtitle_source_srt` or timed `subtitle` sentences.
+    Tier 2: Volcengine Ark alignment / diarized ASR (with FFmpeg transcode & SSRF check).
+    Tier 3: Deterministic duration-weighted SRT fallback (with Seed Audio 1.5 stage-direction stripping).
+
+    Returns `(subtitle_markdown, dialogue_summary)`, or `("", "")` if no speech is available.
+    """
+    if isinstance(node, dict):
+        aout = dict(node.get("output") or {})
+        node_cfg = dict(node.get("config") or {})
+        base_title = str(node.get("title") or "音频").strip()[:140]
+    else:
+        aout = dict(getattr(node, "output", None) or {})
+        node_cfg = dict(getattr(node, "config", None) or {})
+        base_title = str(getattr(node, "title", None) or "音频").strip()[:140]
+
+    eff_probed_dur = 0.0
+    if probed_duration is not None:
+        try:
+            pd_f = float(probed_duration)
+            if pd_f > 0:
+                eff_probed_dur = pd_f
+        except (TypeError, ValueError):
+            eff_probed_dur = 0.0
+    if eff_probed_dur <= 0.0 and local_fallback_path is not None and local_fallback_path.is_file():
+        try:
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            eff_probed_dur = await asyncio.to_thread(
+                probe_audio_duration_sync, ffmpeg_exe, local_fallback_path
+            )
+        except Exception:
+            eff_probed_dur = 0.0
+    if eff_probed_dur <= 0.0:
+        try:
+            eff_probed_dur = max(0.5, float(aout.get("duration") or 2.4))
+        except (TypeError, ValueError):
+            eff_probed_dur = 2.4
+
+    hint_txt = (dialogue_hint or "").strip()
+    out_txt = str(aout.get("transcript") or aout.get("text") or "").strip()
+    cfg_prompt = str(node_cfg.get("prompt") or "").strip()
+    cfg_params = node_cfg.get("params") if isinstance(node_cfg.get("params"), dict) else {}
+    purpose_norm = str(aout.get("purpose") or cfg_params.get("purpose") or "").strip().lower()
+    is_music_or_sfx = purpose_norm in ("music", "sfx", "bgm")
+    is_sa15_node = is_seed_audio_1_5_model(
+        str(aout.get("model_id") or node_cfg.get("model") or "")
+    )
+
+    known_dialogue = ""
+    if hint_txt:
+        known_dialogue = hint_txt
+    elif not is_music_or_sfx and out_txt and not _is_generic_upload_prompt(out_txt):
+        known_dialogue = out_txt
+    elif not is_music_or_sfx and cfg_prompt and not _is_generic_upload_prompt(cfg_prompt):
+        known_dialogue = cfg_prompt
+
+    clean_known_summary = (
+        _extract_dialogue_for_subtitle_fallback(known_dialogue, force_strip=True)
+        if (known_dialogue and is_sa15_node)
+        else known_dialogue
+    )
+
+    srt_md = ""
+    dialogue_text = clean_known_summary
+
+    # Tier 1: Direct reuse of Seed Audio 1.5 native SRT or Seed Audio 1.0 real timed sentences
+    if not hint_txt:
+        srt_tgt = str(aout.get("subtitle_srt") or "").strip()
+        srt_src = str(aout.get("subtitle_source_srt") or "").strip()
+        if srt_tgt and srt_src:
+            srt_md = (
+                "# 翻配双语字幕 (SRT)\n\n"
+                "## 目标语言字幕\n\n"
+                f"{srt_tgt}\n\n"
+                "## 源语言字幕\n\n"
+                f"{srt_src}\n"
+            )
+        elif srt_tgt:
+            srt_md = (
+                srt_tgt + "\n"
+                if srt_tgt.startswith("#")
+                else f"# 音频字幕 (SRT 时间轴)\n\n{srt_tgt}\n"
+            )
+        elif srt_src:
+            srt_md = (
+                srt_src + "\n"
+                if srt_src.startswith("#")
+                else f"# 音频源语言字幕 (SRT 时间轴)\n\n{srt_src}\n"
+            )
+        else:
+            raw_sub = aout.get("subtitle")
+            if _has_timed_raw_subtitle(raw_sub):
+                srt_md = _build_subtitle_markdown(
+                    known_dialogue,
+                    raw_subtitle=raw_sub,
+                    total_duration=eff_probed_dur,
+                    strip_stage_directions=is_sa15_node,
+                )
+
+    # Tier 2: Volcengine Ark `doubao-seed-2-1-lite-260915` alignment / diarized timestamp ASR
+    if not srt_md and models is not None and getattr(
+        getattr(models, "settings", None), "volcengine_ark_api_key", None
+    ):
+        eff_media = media
+        if eff_media is None and local_fallback_path is not None and local_fallback_path.is_file():
+            f_size = local_fallback_path.stat().st_size
+            f_bytes: bytes | None = None
+            if f_size <= ARK_AUDIO_BASE64_MAX_BYTES:
+                f_bytes = await asyncio.to_thread(local_fallback_path.read_bytes)
+            eff_media = LoadedMedia(
+                url=audio_url,
+                mime_type=str(aout.get("mime_type") or ""),
+                data=f_bytes,
+                size=f_size,
+                local_path=local_fallback_path,
+            )
+        ark_srt, ark_plain = await _run_ark_tier2_subtitle_extraction(
+            models=models,
+            audio_url=audio_url,
+            aout=aout,
+            media=eff_media,
+            storage=storage,
+            known_dialogue=known_dialogue,
+            local_fallback_path=local_fallback_path,
+            dur_sec=eff_probed_dur,
+            work_dir=work_dir,
+            is_sa15=is_sa15_node,
+        )
+        if ark_srt:
+            srt_md = ark_srt
+            dialogue_text = ark_plain or clean_known_summary
+        elif not dialogue_text and ark_plain:
+            dialogue_text = ark_plain
+
+    # Tier 3: Deterministic duration-weighted SRT fallback (skip music/sfx prompt, strip 1.5 cues)
+    if not srt_md:
+        if not dialogue_text:
+            return "", ""
+        raw_sub_fb = aout.get("subtitle") if not hint_txt else None
+        srt_md = _build_subtitle_markdown(
+            known_dialogue or dialogue_text,
+            raw_subtitle=raw_sub_fb,
+            total_duration=eff_probed_dur,
+            strip_stage_directions=is_sa15_node,
+        )
+    if not dialogue_text:
+        dialogue_text = _extract_subtitle_summary_snippet(srt_md, base_title)
+    return srt_md, dialogue_text
 
 
 async def execute_node_audio_clip(
@@ -255,6 +953,11 @@ async def execute_node_audio_clip(
     base_title = (node.title or "音频").strip()[:140]
     now_iso = datetime.now(UTC).isoformat()
 
+    srt_md = ""
+    dialogue_text = ""
+    out_bytes = b""
+    actual_dur = 0.0
+    eff_probed_dur = 0.0
     cancel_token = SubprocessCancelToken()
     ctx_tok = activate_subprocess_cancel_token(cancel_token)
     try:
@@ -307,6 +1010,33 @@ async def execute_node_audio_clip(
                 else:
                     out_bytes = b""
                     actual_dur = eff_probed_dur
+                    # Run Tier 1 / Tier 2 / Tier 3 subtitle extraction waterfall while `src_path` is alive in `tmpdir`!
+                    user_models: Any = None
+                    if requester_user_id:
+                        try:
+                            user_models = await resolve_user_registry(db, requester_user_id)
+                        except Exception as reg_exc:
+                            logger.warning(
+                                "Failed to resolve user registry for subtitle waterfall: %s",
+                                reg_exc,
+                            )
+                            user_models = None
+                    srt_md, dialogue_text = await extract_subtitles_via_ark_waterfall(
+                        models=user_models,
+                        storage=store,
+                        node=node,
+                        audio_url=audio_url,
+                        dialogue_hint=payload.dialogue_hint or "",
+                        probed_duration=eff_probed_dur,
+                        local_fallback_path=src_path,
+                        media=media,
+                        work_dir=tmpdir,
+                    )
+                    if not srt_md:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="未检测到可切轴的配音台词，请在输入框补充台词文本后再提取 SRT 字幕",
+                        )
             finally:
                 if cancel_token.has_active_procs():
                     await asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)
@@ -474,41 +1204,7 @@ async def execute_node_audio_clip(
             "size_bytes": stored.size,
         }
 
-    # mode == "extract_subtitles"
-    hint_txt = (payload.dialogue_hint or "").strip()
-    out_txt = str(aout.get("text") or "").strip()
-    cfg_prompt = str((node.config or {}).get("prompt") or "").strip()
-
-    dialogue_text = ""
-    if hint_txt:
-        dialogue_text = hint_txt
-    elif out_txt and not _is_generic_upload_prompt(out_txt):
-        dialogue_text = out_txt
-    elif cfg_prompt and not _is_generic_upload_prompt(cfg_prompt):
-        dialogue_text = cfg_prompt
-    else:
-        dialogue_text = await _transcribe_via_volcengine_if_configured(
-            db=db,
-            requester_user_id=requester_user_id,
-            audio_url=audio_url,
-            aout=aout,
-            media=media,
-            storage=store,
-        )
-
-    if not dialogue_text:
-        raise HTTPException(
-            status_code=400,
-            detail="未检测到可切轴的配音台词，请在输入框补充台词文本后再提取 SRT 字幕",
-        )
-
-    raw_sub = aout.get("subtitle") if not hint_txt else None
-    srt_md = _build_subtitle_markdown(
-        dialogue_text,
-        raw_subtitle=raw_sub,
-        total_duration=eff_probed_dur,
-    )
-
+    # mode == "extract_subtitles" (SRT waterfall already computed while `src_path` was alive in `tmpdir`)
     sub_node: CanvasNode | None = None
     sub_edge: CanvasEdge | None = None
     updated_sub_grp: CanvasNode | None = None

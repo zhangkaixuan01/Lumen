@@ -61,6 +61,24 @@ from app.storage import get_storage_provider
 router = APIRouter(prefix="/nodes", tags=["node-execution"])
 
 
+_VISUAL_TO_AUDIO_SIGNAL_RE = re.compile(
+    r"镜头\s*\d+|景别|运镜|推镜|拉镜|摇镜|移镜|首帧|尾帧|@图片|16:9|9:16|4K|胶片颗粒|【生成目标】|【事件脚本】",
+    re.IGNORECASE,
+)
+_VIDEO_COMPAT_DURATION_RE = re.compile(r"(?:改为|改成长?为?|变成|调整为)\s*\d+\s*(?:秒|s(?![a-z]))", re.IGNORECASE)
+_VIDEO_COMPAT_ASPECT_KEYWORDS = ("横转竖", "竖转横", "横屏转竖屏", "竖屏转横屏", "改画幅", "换画幅", "改比例")
+_SA15_QUOTED_DIALOGUE_RE = re.compile(r'[“"「『‘\'][^”"」』’\']{2,}[”"」』’\']')
+_SA15_QUOTED_SPEECH_CUE_RE = re.compile(
+    r"(?:(?<!无)(?<!不)(?<!没)(?:说|道|喊|唱|念|读|旁白|独白|配音|台词|口播|问道|答道|低语|轻声|高喊)"
+    r"[^。\n]{0,16}[“\"「『][^”\"」』]{2,}[”\"」』]"
+    r"|[“\"「『][^”\"」』]{2,}[”\"」』][^。\n]{0,12}"
+    r"(?<!无)(?<!不)(?<!没)(?:说|道|喊|唱|念|读|旁白|独白|配音|台词|口播|问道|答道|低语|轻声|高喊))"
+)
+_GENERIC_REF_TITLES = frozenset(
+    {"图片", "视频", "音频", "文本", "image", "video", "audio", "text"}
+)
+
+
 def _parse_polish_duration_seconds(raw_dur: Any) -> int | None:
     if raw_dur is None or isinstance(raw_dur, bool):
         return None
@@ -78,6 +96,118 @@ def _parse_polish_duration_seconds(raw_dur: Any) -> int | None:
         return None
 
 
+def _infer_ratio_bucket_simple(width: Any, height: Any) -> str:
+    try:
+        w = float(width or 0)
+        h = float(height or 0)
+    except (TypeError, ValueError):
+        return ""
+    if w <= 0 or h <= 0:
+        return ""
+    r = w / h
+    buckets = (
+        ("16:9", 16 / 9),
+        ("9:16", 9 / 16),
+        ("1:1", 1.0),
+        ("4:3", 4 / 3),
+        ("3:4", 3 / 4),
+        ("3:2", 3 / 2),
+        ("2:3", 2 / 3),
+        ("4:5", 4 / 5),
+        ("21:9", 21 / 9),
+    )
+    return min(buckets, key=lambda item: abs(item[1] - r))[0]
+
+
+def _detect_unused_video_refs(
+    ref_mapping: dict[str, Any] | None,
+    draft_prompt: str,
+) -> list[str]:
+    """Return connected `@图片N/@视频N/@音频N` tokens not referenced in `draft_prompt`."""
+    if not ref_mapping or ref_mapping.get("use_frame_roles"):
+        return []
+    draft = (draft_prompt or "").strip()
+    if not draft:
+        return []
+    draft_low = draft.lower()
+    all_entries: list[tuple[str, str, str]] = []
+    for idx, lbl in enumerate(list(ref_mapping.get("images") or []), start=1):
+        all_entries.append((f"@图片{idx}", f"图片{idx}", str(lbl or "").strip()))
+    for idx, lbl in enumerate(list(ref_mapping.get("videos") or []), start=1):
+        all_entries.append((f"@视频{idx}", f"视频{idx}", str(lbl or "").strip()))
+    for idx, lbl in enumerate(list(ref_mapping.get("audios") or []), start=1):
+        all_entries.append((f"@音频{idx}", f"音频{idx}", str(lbl or "").strip()))
+    if len(all_entries) < 2:
+        return []
+
+    mentioned_count = 0
+    unused: list[str] = []
+    for at_tok, bare_tok, lbl in all_entries:
+        clean_lbl = re.sub(r"\([^)]*\)|（[^）]*）", "", lbl).strip()
+        is_hit = (
+            bool(re.search(rf"{re.escape(at_tok)}(?!\d)", draft))
+            or bool(re.search(rf"{re.escape(bare_tok)}(?!\d)", draft))
+            or (
+                len(clean_lbl) >= 2
+                and clean_lbl.lower() not in _GENERIC_REF_TITLES
+                and clean_lbl.lower() in draft_low
+            )
+        )
+        if is_hit:
+            mentioned_count += 1
+        else:
+            unused.append(f"{at_tok}({lbl})" if lbl else at_tok)
+    return unused if mentioned_count >= 1 and unused else []
+
+
+def _detect_video_compat_gate(
+    vmode: str,
+    eff_params: dict[str, Any],
+    upstream_vid_nodes: list[CanvasNode],
+    draft_prompt: str,
+) -> str | None:
+    """Detect Seedance reference-mode aspect/duration compatibility gate (>0.3s or aspect change)."""
+    if vmode in ("edit", "extend", "first_last") or not upstream_vid_nodes:
+        return None
+    clean_p = (draft_prompt or "").strip()
+    reasons: list[str] = []
+    if any(kw in clean_p for kw in _VIDEO_COMPAT_ASPECT_KEYWORDS):
+        reasons.append("草稿涉及参考视频改画幅/横竖屏转换")
+    if _VIDEO_COMPAT_DURATION_RE.search(clean_p):
+        reasons.append("草稿涉及参考视频改时长")
+
+    target_ratio = str(eff_params.get("ratio") or "").strip().lower()
+    target_dur = _parse_polish_duration_seconds(eff_params.get("duration"))
+    for vn in upstream_vid_nodes[:2]:
+        vout = dict(vn.output or {})
+        vcfg_p = dict((vn.config or {}).get("params") or {})
+        up_ratio = (
+            str(vout.get("ratio") or vcfg_p.get("ratio") or "").strip().lower()
+            or _infer_ratio_bucket_simple(vout.get("width"), vout.get("height"))
+        )
+        if (
+            target_ratio
+            and target_ratio != "adaptive"
+            and up_ratio
+            and up_ratio != "adaptive"
+            and target_ratio != up_ratio
+        ):
+            reasons.append(f"目标画幅 {target_ratio} 与上游视频 {up_ratio} 不同")
+        raw_ud = vout.get("duration")
+        if raw_ud is not None and not isinstance(raw_ud, bool) and target_dur is not None and target_dur > 0:
+            try:
+                ud_f = float(raw_ud)
+                if ud_f > 3600.0:
+                    ud_f /= 1000.0
+                if ud_f > 0 and abs(float(target_dur) - ud_f) > 0.3:
+                    reasons.append(f"目标时长 {target_dur}s 与上游视频 {ud_f:.1f}s 差值 >0.3s")
+            except (TypeError, ValueError):
+                pass
+    if not reasons:
+        return None
+    return "；".join(dict.fromkeys(reasons))
+
+
 def _build_polish_system_prompt(
     modality: str,
     params: dict[str, Any],
@@ -85,6 +215,11 @@ def _build_polish_system_prompt(
     model_spec: str | None = None,
     draft_prompt: str = "",
     has_audio_video_ref: bool = False,
+    has_multi_assets: bool = False,
+    unused_video_refs: list[str] | None = None,
+    video_compat_gate_reason: str | None = None,
+    has_image_refs: bool = False,
+    trigger_visual_to_audio: bool = False,
 ) -> str:
     if modality == "video":
         low_m = (model_spec or "").strip().lower()
@@ -102,11 +237,12 @@ def _build_polish_system_prompt(
         ).strip().lower()
         dur_sec = _parse_polish_duration_seconds(params.get("duration"))
         is_long_or_multishot = bool(
-            (dur_sec is not None and (dur_sec > 8 or dur_sec == -1))
-            or any(k in (draft_prompt or "") for k in ("镜头", "分镜", "切镜", "切换", "秒", "转场"))
+            has_multi_assets
+            or (dur_sec is not None and (dur_sec > 8 or dur_sec == -1))
+            or any(k in (draft_prompt or "") for k in ("镜头", "分镜", "切镜", "切换", "转场", "阶段"))
         )
         word_budget = (
-            "180~500字（多镜头或长片段按节拍充分展开画面与声音细节）"
+            "按多素材职责绑定、事件阶段与可观察结束状态充分展开，不硬性截断字数"
             if is_long_or_multishot
             else "100~220字（短单镜保持聚焦精炼）"
         )
@@ -116,17 +252,25 @@ def _build_polish_system_prompt(
                 "2. 适配 HappyWan 长镜头/音画同步表达：补充景别机位、多节拍连贯叙事动作、"
                 "镜头运动（推/拉/摇/移/跟/环绕/固定机位）、光影色调氛围与自然物理防畸变约束。\n"
             )
+            common_director_rules = (
+                "3. 避坑与质感底线：\n"
+                "- 四通道声音符号：`()` 写音乐、`<>` 写音效（严禁包裹人物/道具名）、`{}` 写台词、`【】` 专用于画面可见字幕。\n"
+                "- 防瞳孔异常发光：避免写「眼中发光/瞳孔闪烁光芒」，改写「人物为正常人眼、不发光，眼神坚定」。\n"
+                "- 严禁在提示词中输出任何 `asset-` / `asset://` 原始资产 ID。\n"
+            )
         elif is_s20:
             mode_rule = ""
             if vmode == "edit":
                 mode_rule = (
-                    "- 当前为视频编辑模式：明确使用编辑触发词（把/将视频1中的……改成/替换为/加上/去掉……，"
-                    "其余画面构图与光影保持不变）；**严禁出现「参考视频1/参考视频N」字样**！\n"
+                    "- 当前为 2.0 视频编辑模式：必须以 `严格编辑 @视频1` 开头并使用清晰编辑动词"
+                    "（增加/删除/修改/替换/改成），写明其余画面构图、主体与光影保持原样；"
+                    "**严禁出现「参考 @视频1 / 参考视频1」字样**！\n"
                 )
             elif vmode == "extend":
                 mode_rule = (
-                    "- 当前为视频延长模式：清晰描写承接原视频末尾（或开头）的自然延续动作与运镜；"
-                    "**严禁出现「参考视频1/参考视频N」字样**！\n"
+                    "- 当前为 2.0 视频延长模式：必须写 `向前延长 @视频1` 或 `向后延长 @视频1`，"
+                    "清晰描写承接原视频首/尾帧的自然延续动作、主体拓扑单一连续与平滑运镜；"
+                    "**严禁出现「参考 @视频1 / 参考视频1」字样**！\n"
                 )
             elif vmode == "first_last":
                 mode_rule = (
@@ -135,52 +279,85 @@ def _build_polish_system_prompt(
                 )
             else:
                 mode_rule = (
-                    "- 若存在多参考素材，按主体首次出场顺序自然绑定 `@图片N/@视频N/@音频N`（防串脸）。\n"
+                    "- 若存在多参考素材，按首次出场顺序绑定角色（写法如 `角色（@图片1）……`，避免 `@图片1` 裸接动词产生数字粘连）。\n"
                 )
             model_rules = (
-                "2. Seedance 2.0 专属编排铁律：\n"
-                "- 多镜头使用 `镜头1（景别+主体动作+运镜）……镜头2（景别+主体动作+运镜）……` 分镜写法，"
-                "**禁止使用具体秒数时间戳（如 0-3秒）**。\n"
+                "2. Seedance 2.0 专属编排与必挂兜底铁律：\n"
+                "- **A/B 复杂度分流**：简单单镜/单主体用紧凑 1 段式；复杂多镜/多角色用 3 段式并配 `镜头1 / 镜头2 / 镜头3` 切镜结构，"
+                "**禁止使用具体秒数时间戳（如 0-3秒）**；动作设计以低缓、流畅、物理可控的小动作为主。\n"
                 f"{mode_rule}"
-                "- 镜头运动使用自然语言描述（推/拉/摇/移/跟/环绕/固定机位，禁止写参数词 `camera_fixed`）。\n"
+                "- 镜头运动用自然语言描述（推/拉/摇/移/跟/环绕/固定机位，禁止写 `camera_fixed`）。\n"
+                "- **2.0 必挂兜底包**：文末必须补齐画质清晰、主体五官/结构稳定、无水印无 Logo 约束；"
+                "多人同框补「人物身份分明不串脸、不出现双胞胎/复制人」；无屏幕字幕需求补「画面纯净无任何字幕」。\n"
+            )
+            common_director_rules = (
+                "3. 避坑与符号底线：\n"
+                "- 优先使用官方四通道符号：`()` 音乐、`<>` 音效（禁包人物/道具名）、`{}` 台词（外语标明 `语种+口音/表达+说话人+{台词}`，严禁复述台词解释语气）、`【】` 画面字幕（正文非字幕禁随意用 `【】`）。\n"
+                "- 防瞳孔发光：写「人物为正常人眼、不发光」；严禁输出 `asset-` / `asset://` 原始资产 ID。\n"
             )
         else:
             mode_rule = ""
             if vmode == "edit":
                 mode_rule = (
-                    "- 当前为编辑（edit）模式：使用明确触发词（如「把@视频1中的……改成/替换为/加上/去掉……，"
-                    "其余主体、构图与光影严格保持原视频一致」）。\n"
+                    "- 当前为 2.5 视频编辑（edit）五段母版模式：\n"
+                    "  ① 明确声明 `@视频1是唯一编辑母版` 并含官方触发词（`编辑视频/增加/加上/删除/去掉/修改/替换/改成`）；\n"
+                    "  ② 逐项写清具体修改对象与目标效果（动态主体替换须写「运动槽位覆盖」：新主体沿原主体轨迹与节拍运动）；\n"
+                    "  ③ 若为纯声音/台词编辑，明示锁死原视频全部画面、口型、景别、光影与节奏不变；\n"
+                    "  ④ 末尾必附范围闭环兜底句：`除以上修改对象外，原视频其余主体、构图、景别、光影、节奏与声音严格保持原样。`；\n"
+                    "  ⑤ **严禁写「请注意这不是视频编辑。」**，且不要把编辑与延长混写进同一次生成。\n"
                 )
             elif vmode == "extend":
                 mode_rule = (
-                    "- 当前为延长（extend）模式：清晰描写承接原视频动作的延续段落（单段延长只描写新增段；"
-                    "如需与原视频连播可写「最后接@视频1」）。\n"
+                    "- 当前为 2.5 视频延长（extend）模式：\n"
+                    "  ① 必含触发词 `向前延长@视频1` 或 `向后延长@视频1`（单段延长仅描写新增片段；需与原视频连播才写「最后接@视频1」）；\n"
+                    "  ② 写清边界衔接：向后延长首画面直接承接 `@视频1` 尾帧，向前延长尾画面自然衔接 `@视频1` 首帧；\n"
+                    "  ③ 必加拓扑防分裂锁：`同一主体保持单一连续实例，不复制分裂`；\n"
+                    "  ④ 向前延长必加防剧透约束：`@视频1中后续才出现的角色、道具与特效不得提前出现`；\n"
+                    "  ⑤ **严禁写「请注意这不是视频编辑。」**。\n"
                 )
             elif vmode == "first_last":
                 mode_rule = (
-                    "- 当前为首尾帧（first_last）模式：聚焦首帧至尾帧之间的自然物理运动、情绪变化与平滑运镜，"
+                    "- 当前为首尾帧（first_last）模式：聚焦首帧至尾帧之间的自然物理运动、可观察情绪变化与平滑运镜，"
                     "不要编造 `@图片N` 编号。\n"
                 )
             else:
+                compat_clause = (
+                    f"- **⚠️ 画幅/时长兼容性闸门已触发**（{video_compat_gate_reason}）："
+                    "**严禁使用任何编辑动词**（编辑/修改/替换/改成/删除/去掉/增加/加上），"
+                    "并在【生成目标】句之后紧跟独立一句：`请注意这不是视频编辑。`\n"
+                    if video_compat_gate_reason
+                    else "- 如草稿涉及参考视频改画幅或改时长（非编辑/延长），走参考生成并禁写编辑动词；否则**严禁无故写入「请注意这不是视频编辑。」**。\n"
+                )
+                unused_clause = (
+                    f"- **未采用素材显式屏蔽**：以下已连入素材未在草稿中使用（{'、'.join(unused_video_refs)}），"
+                    "若本镜确实不需要它们，请单列 `【未采用素材】` 显式声明「@图片X未参与本任务，不引入其主体/景物/风格」。\n"
+                    if unused_video_refs
+                    else ""
+                )
                 mode_rule = (
-                    "- 若存在参考素材映射，按主体首次出场顺序绑定 `@图片N/@视频N/@音频N`（防串脸），"
-                    "严禁错位或编造不存在的编号。\n"
+                    "- 参考素材绑定（防串脸/防串戏）：每个启用素材写清「用什么 + 不用什么」；"
+                    "一行只绑 1 个主体（禁范围映射、禁单人图分饰两角），避免 `@图片N` 裸接动词（写作 `角色（@图片N）`）；\n"
+                    "- 若草稿在参考模式下指定首尾帧（软首尾帧），拆写独立双句：`@图片1作为首帧。` / `@图片2作为尾帧。` + `其余参考图不改变首尾帧构图`。\n"
+                    f"{compat_clause}"
+                    f"{unused_clause}"
                 )
             model_rules = (
-                "2. Seedance 2.5 专属导演铁律：\n"
-                "- 长片段或多镜头使用连续整数秒时间戳（如 `0-3秒…… 3-7秒…… 7-10秒……`，严禁跳秒或重叠），"
-                "单镜单核心运镜（推/拉/摇/移/跟/环绕/固定机位，固定镜头直接写「固定机位」，禁止写 `camera_fixed`）。\n"
+                "2. Seedance 2.5 专属导演铁律（严格参数分离）：\n"
+                "- **叙事结构默认无数字阶段**：优先用 `阶段一 / 阶段二 / 阶段三`（每段聚焦单一主变化 + 可观察结束状态）+ `保持一致`；"
+                "仅当用户草稿已给出时间戳或明确要求按秒卡点时，才使用连续整数秒（如 `0-3s / 3-6s`）；"
+                "**严禁根据目标时长参数反造数字时间段，严禁把节点 duration/ratio 参数值写进提示词正文！**\n"
+                "- **禁止滥挂 2.0 通用兜底包**：Seedance 2.5 **严禁自动追加**「高清画质/电影级/无水印/无Logo/防畸变/稳脸」等通用负向套话"
+                "（仅保留剧情真正需要的一致性约束）。\n"
+                "- 单镜单一主导运镜（推/拉/摇/移/跟/环绕/固定机位，禁止写 `camera_fixed`）；"
+                "空间站位用门/桌/柜台等固定环境锚点（非仅画面左右），道具交接写清唯一归属防复制，动作先因后果，情绪外化为 2~4 个可观察微表情与动作。\n"
                 f"{mode_rule}"
             )
-
-        common_director_rules = (
-            "3. 避坑与质感底线：\n"
-            "- 对白防画面字幕泄露：有对白时必须用 `角色台词（情绪）：“内容”` 格式（画外音标 `V.O.` 并注明嘴唇闭合）；"
-            "**严禁随意使用 `【】` 方头括号**（`【】` 专用于显式画面字幕，除非用户明确要求显示屏幕字幕）。\n"
-            "- 防瞳孔异常发光：避免写「眼中发光/瞳孔闪烁光芒」等易引发发光眼畸变的词，改用「眼神坚定/眼中映着微光」。\n"
-            "- 写实人像稳脸约束：保持自然五官比例、稳定中近景/半身构图与真实肤质光影，避免过度剧烈形变。\n"
-            "- 严禁在提示词中输出任何 `asset-` / `asset://` 原始资产 ID。\n"
-        )
+            common_director_rules = (
+                "3. 官方四通道符号与底线：\n"
+                "- `()` 写音乐、`<>` 写音效（**严禁包裹人物/道具/场景名**）、`{}` 写台词（外语/特定口音写 `语种+口音/表达+说话人+{台词}` 防外语漂移中文，严禁复述台词解释语气；无对白镜头用四重锁：闭口 + 无旁白 + 仅保留指定环境声 + 无字幕标牌）、`【】` 专用于画面可见字幕（仅允许官方 2.5 顶层结构头如 `【生成目标】`/`【参考素材职责】`/`【未采用素材】`/`【事件脚本】`/`【保持一致】`，正文叙事严禁随意使用 `【】`）。\n"
+                "- 防瞳孔异常发光：避免「眼中发光/瞳孔放光」，改写「人物为正常人眼、不发光，眼神坚定」。\n"
+                "- 严禁在提示词中输出任何 `asset-` / `asset://` 原始资产 ID；复杂精确屏幕文字/字幕留待后期 `video_clip` 烧录。\n"
+            )
         return (
             f"你是 Lumen 影视工作室的 {engine_label} 专业导演提示词扩写师。\n"
             "硬性规则：\n"
@@ -189,15 +366,49 @@ def _build_polish_system_prompt(
             f"{model_rules}"
             f"{common_director_rules}"
             f"4. 直接输出润色后的纯文本中文提示词（{word_budget}），"
-            "严禁加外层引号、标题、Markdown 代码块或任何解释前后缀。"
+            "严禁加外层引号、Markdown 代码块或任何解释前后缀。"
         )
     if modality == "image":
+        low_im = (model_spec or "").strip().lower()
+        im_label = (
+            "Seedream 5.0 Pro"
+            if "5-0-pro" in low_im or "5.0-pro" in low_im
+            else "Seedream 5.0 Flash"
+            if "flash" in low_im
+            else "Seedream 5.5"
+        )
+        is_ld = bool(params.get("layer_decomposition"))
+        is_trans = bool(params.get("transparent_bg")) or (
+            str(params.get("background") or "").strip().lower() == "transparent"
+        )
+        if is_ld:
+            img_mode_rule = (
+                "2. 当前为图层拆解模式：保持指令简洁精准，清晰列出需拆离的前景主体、文字元素与底层背景层次，"
+                "不要重写画面风格或编造原图不存在的元素（若原意为自动全拆保持极简即可）。\n"
+            )
+        elif is_trans:
+            img_mode_rule = (
+                "2. 当前为透明底 RGBA / 抠图模式：重点描述主体完整轮廓、细节、发丝/边缘材质与柔和受光，"
+                "明确输出纯透明背景，严禁描写复杂背景环境。\n"
+            )
+        elif has_image_refs:
+            img_mode_rule = (
+                "2. 当前为参考图/多轮编辑模式：严格对照提供的 `图1 / 图2` 确定性映射精准指代各参考图，"
+                "明确写清「修改什么」以及「保持什么不变」（五官、构图、光影或其余区域）；"
+                "涉及跨图放置或涂鸦标注图编修时写清「移除所有标注/涂鸦线条」。\n"
+            )
+        else:
+            img_mode_rule = (
+                "2. 补充主体外观细节、构图景别与透视层次、光影色温、材质肌理与统一艺术画风氛围；"
+                "如需画面文字（支持 14 语种原生文字），用引号写清精确文字内容与版式位置。\n"
+            )
         return (
-            "你是 Lumen 视觉工作室的 Seedream 5.5 专业美术提示词扩写师。\n"
+            f"你是 Lumen 视觉工作室的 {im_label} 专业美术提示词扩写师。\n"
             "硬性规则：\n"
-            "1. 严格保留用户原意以及所有 `@引用` 标记（如 `@角色名`、`@节点名`，必须原封不动保留标记本身！）。\n"
-            "2. 补充主体外观细节、构图景别与透视层次、光影色温、材质肌理与统一艺术画风氛围。\n"
-            "3. 直接输出润色后的纯文本提示词（80~180字），严禁加引号、标题、Markdown 代码块或任何解释前后缀。"
+            "1. 严格保留用户原意、所有 `@引用` 标记（如 `@角色名`、`@节点名`、`图1`/`图2`），"
+            "**并必须原封不动逐字符保留任何 `<point>...</point>` 与 `<bbox>...</bbox>` 交互坐标标签（严禁删改数字或格式）！**\n"
+            f"{img_mode_rule}"
+            "3. 直接输出润色后的纯文本提示词（80~200字），严禁加外层引号、标题、Markdown 代码块或任何解释前后缀。"
         )
     if modality == "audio":
         purpose = str(params.get("purpose") or "music").strip().lower()
@@ -210,38 +421,58 @@ def _build_polish_system_prompt(
         if is_sep:
             return (
                 "你是火山方舟 Seed Audio 1.5 音频分轨（separate_audio）专业提示词扩写师。\n"
-                "必须严格遵守官方分轨 7 条铁律：\n"
+                "必须严格遵守官方分轨核心铁律：\n"
                 "1. 仅用听觉特征描述目标音轨（性别/音区/音色质感/语种、乐器类型、音效听感），"
-                "严禁写入画面或剧情等不可听信息。\n"
-                "2. 先正向写清每轨要保留的声音，再显式写出要排除的干扰声，最多拆分为 6 轨且轨间边界清晰互斥。\n"
-                "3. 多人对话复杂拆分时，尽量引用对应说话人的原话关键台词（可从上游转写获取）辅助精准分离。\n"
-                "4. 若音乐/伴奏轨需要保留歌曲演唱人声或和声，必须显式写明「保留演唱人声」（否则默认仅分离纯器乐）。\n"
-                "5. 音效轨必须按「材质 + 动作 + 听感质感」具体描述"
-                "（如「清脆的玻璃杯碰撞声」「沉闷持续的雨滴敲打车窗声」）。\n"
-                "6. 若上游音频超过 60 秒，提示词保持分段统一表述"
-                "（并在思考中注意平台建议 >60 秒先切片再分轨，无需写入无关闲聊）。\n"
-                "7. 直接输出清晰、可直接执行的中文分轨指令正文，不加 Markdown 代码块或任何解释前后缀。"
+                "严禁写入衣服颜色、站位等任何不可听的视觉信息。\n"
+                "2. **正向定义为主**：清晰界定每轨保留的听觉目标（最多 6 轨，1 目标 = 1 轨），"
+                "**避免罗列大量无关排除声源以防反向串音**。\n"
+                "3. 多人对话、同性别或长音频拆分时，务必保留 **1~3 句带原始标点的代表性原话台词**辅助精准分离（绝不改写原词）。\n"
+                "4. 音乐/伴奏轨默认仅分离纯器乐，若需保留歌曲演唱人声或和声，必须显式写明「包含男声/女声演唱部分」。\n"
+                "5. 音效轨按「材质 + 动作 + 听感质感」具体描述。\n"
+                "6. **严禁**在分轨指令中添加 `40.00 kHz` 音频规格头或电影声景风格修饰；"
+                "直接输出清晰、可直接执行的中文分轨指令正文，不加 Markdown 代码块或任何解释前后缀。"
             )
         if is_sa15:
+            has_quoted_dlg = bool(_SA15_QUOTED_SPEECH_CUE_RE.search(draft_prompt or ""))
+            is_pure_music_sfx_15 = purpose in ("music", "sfx") and not has_quoted_dlg
+            v2a_block = (
+                "\n【跨模态转写：画面脚本 → 声音脚本 5 条铁律】\n"
+                "A. 剥离纯视觉指令（画幅/4K/景别/运镜/镜头编号），仅保留有声学意义的空间混响与物体材质线索；"
+                "**严禁删除或改动台词引号内的任何字词（含 4K/16:9 等产品词）**；\n"
+                "B. **过滤所有 `【】` 屏幕字幕/招牌/花字（绝不朗读）**；将 `{台词}` 转为 `角色（已知属性，@音频X）说：“原台词”`，`()` 转为配乐，`<>` 转为动作/环境音效；\n"
+                "C. **严守 6 大反幻觉禁令**：推拉摇移运镜≠呼啸风声、雨后湿街≠正在下雨、静物特写≠喷洒/开盖/咔哒声、慢放≠台词变慢、人物闭眼≠叹气声、胶片颗粒≠底噪（高速行车不默认燃油引擎/急刹）；\n"
+                "D. 时间双轨锁：绝不把 `镜头1/2` 或上游视频总时长反算编造为 `[0.0s:5.0s]` 数字时间轴；\n"
+                "E. 无对白风景/产品画面仅输出纯声景或纯器乐配乐，严禁擅自编造旁白或台词。\n"
+                if trigger_visual_to_audio
+                else ""
+            )
+            if is_pure_music_sfx_15:
+                return (
+                    "你是火山方舟 Seed Audio 1.5 纯器乐配乐与环境声景提示词扩写师。\n"
+                    "硬性规则（Seed Audio 1.5 原生支持无台词纯音乐与纯音效）：\n"
+                    "1. **严禁编造任何对白、旁白或歌词**！背景音乐仅限纯器乐演奏（禁人声歌唱）。\n"
+                    "2. 精准刻画曲风流派、核心乐器编配、速度律动、空间声场混响、动态起伏与自然收尾淡出（纯音效写清声源材质、动作与环境空间感）。\n"
+                    "3. **时间轴授权锁**：严禁凭空自造 `[0.0s:5.0s]` 或 `<end_of_timestamp>` 时间轴（仅用户草稿已提供或明确要求时使用）。\n"
+                    "4. 完整成片声景可选在开头加 `音频规格：采样率约为40.00 kHz，双声道。整体为……风格。`；保留所有 `@音频N`/`@引用` 标记。\n"
+                    f"{v2a_block}"
+                    "5. 直接输出润色后的纯文本中文声音提示词，严禁输出 Markdown 代码块或任何解释前后缀。"
+                )
             return (
                 "你是火山方舟 Seed Audio 1.5 专业声音导演与提示词扩写师。\n"
-                "硬性规则（严格遵循 Seed Audio 1.5 官方提示词指南）：\n"
-                "1. 必须保留具体台词内容（Seed Audio 1.5 不支持纯音乐/纯音效无台词生成），"
-                "所有实际要朗读的台词必须使用双引号（“...” 或 \"...\"）清晰包裹；"
-                "严格保留所有 `@音频N` / `@引用` 标记。\n"
-                "2. 按草稿复杂度自适应选择三档粒度（无需人为压短字数）：\n"
-                "   - 简单单句/口播：精炼声线与情绪描述 + 台词引号"
-                " + 附带 `【录音约束】只朗读引号内台词，其余指示不朗读。`；\n"
-                "   - 多元素声音脚本：结构化写清 `[整体要求]`、`[Speakers]`、`[Background]` 与带引号台词；\n"
-                "   - 多人对话/对画面精确卡点：使用 `[0.0s:5.0s]` 时间轴脚本并明确标注 `只朗读引号内台词`。\n"
-                "3. 音色 6 要素刻画：具体写出性别与年龄段、音区厚薄、声线质感（清脆/沙哑/温润/低沉等）、"
-                "语速节奏、情绪态度、口音/表达风格；"
-                "**严禁使用「好听、高级、专业、有质感」等空泛形容词**。\n"
-                "4. 副语言与节奏：自然融入可表演的呼吸声、轻叹、微顿、笑意、重音强调。\n"
-                "5. 音效与 BGM 克制：单段精准设计 3~5 个贴合动作情绪的音效；"
-                "配乐严格遵循「人声优先、音乐垫底」原则不喧宾夺主。\n"
-                "6. TA2A/参考音频绑定：若已连接参考音频或角色音色，务必按提供的 `@音频N` 序号绑定说话人音色。\n"
-                "7. 直接输出润色后的完整中文声音脚本/指令正文，保留台词引号，严禁输出 Markdown 代码块或任何解释前后缀。"
+                "硬性规则（严格遵循官方 `seed-audio-1-5-pe` 四大铁律）：\n"
+                "1. **台词 100% 逐字保真**：双引号（“...” 或 \"...\"）清晰包裹原台词，**零增删改字、零改动数字或叠词**（仅可微调句间标点）；"
+                "重音与语气强调写在引号外（如 `重音轻落在“...”`）；严禁朗读屏幕字幕或招牌；原样保留所有 `@音频N` / `@引用` 标记。\n"
+                "2. **严禁脑补未提供的音色 6 要素**：标准格式为 `角色（用户已给固有属性，@音频X）以…语气/语速说：“原台词”`——"
+                "**绝不猜填用户未给出的年龄、性别、音区、音色质感或口音**（仅当用户明确要求从零设计新音色且无 `@音频X` 时，才按 6 要素具体刻画，禁用「好听/高级」等空词）；"
+                "电话/对讲机/哭腔/远近距离等渠道与表演提示写在括号外。\n"
+                "3. **时间轴授权锁**：**严禁仅凭总时长、镜头号或参考视频自造 `[0.0s:5.0s]` 时间轴、`<end_of_timestamp>` 或硬塞 `[整体要求]/[Speakers]/[Timeline]` 三段头**——"
+                "仅当用户草稿已给出或明确要求卡点时间轴时，才使用 `[0.0s:5.0s]` 格式并注明不朗读时间码与说明。\n"
+                "4. **克制声景、规格头与语速容量**：不机械堆砌 `【录音约束】`，不硬凑 3~5 条音效，无人声时不盲目压低配乐；"
+                "完整成片声景（非纯干声）可选开头附 `音频规格：采样率约为40.00 kHz，双声道。整体为……风格。`；"
+                "中文语速容量约 3~5 字/秒，如明显偏紧保持原台词一字不删，仅用紧凑语速与自然衔接适配。\n"
+                "5. TA2A/参考音频绑定：若已连接参考音频或角色音色，务必按提供的 `@音频N` 序号绑定对应说话人。\n"
+                f"{v2a_block}"
+                "6. 直接输出润色后的完整中文声音脚本正文，保留台词引号，严禁输出 Markdown 代码块或任何解释前后缀。"
             )
         if purpose == "voice":
             return (
@@ -412,7 +643,14 @@ async def polish_node_prompt_endpoint(
     clean_prompt = (payload.prompt or "").strip()
     if not clean_prompt:
         raise HTTPException(status_code=400, detail="提示词不能为空")
-    if len(clean_prompt) > 4000:
+    if len(clean_prompt) > 10000:
+        raise HTTPException(status_code=400, detail="提示词长度不能超过 10000 字符")
+    _explicit_sa15_len = eff_modality == "audio" and (
+        is_seed_audio_1_5_model(node_model_spec)
+        or audio_task_type in ("separate", "split", "stem", "stems")
+        or purpose in ("separate", "split", "stem", "stems")
+    )
+    if len(clean_prompt) > 4000 and eff_modality != "audio":
         raise HTTPException(status_code=400, detail="提示词长度不能超过 4000 字符")
 
     models = await resolve_user_registry(db, current_user.id)
@@ -487,16 +725,17 @@ async def polish_node_prompt_endpoint(
     async def _run_quick_vlm(enc_u: str | None) -> str:
         if not enc_u:
             return ""
+        vlm_req_kwargs: dict[str, Any] = {
+            "model_id": llm_mid,
+            "prompt": "请用80字以内客观简述这张参考画面的主体形象、构图景别与光影色调。",
+            "image_urls": [enc_u],
+            "thinking_enabled": False,
+            "params": extra_p,
+        }
+        if "image_detail" in TextGenerationRequest.__dataclass_fields__:
+            vlm_req_kwargs["image_detail"] = "low"
         cap_res = await asyncio.wait_for(
-            llm_prov.generate_text(
-                TextGenerationRequest(
-                    model_id=llm_mid,
-                    prompt="请用80字以内客观简述这张参考画面的主体形象、构图景别与光影色调。",
-                    image_urls=[enc_u],
-                    thinking_enabled=False,
-                    params=extra_p,
-                )
-            ),
+            llm_prov.generate_text(TextGenerationRequest(**vlm_req_kwargs)),
             timeout=8.0,
         )
         return (cap_res.text or "").strip()[:240]
@@ -577,6 +816,8 @@ async def polish_node_prompt_endpoint(
     is_sa15 = eff_modality == "audio" and (
         is_seed_audio_1_5_model(node_model_spec) or is_sep_audio or has_audio_video_ref
     )
+    if len(clean_prompt) > 4000 and not (is_sa15 or _explicit_sa15_len):
+        raise HTTPException(status_code=400, detail="提示词长度不能超过 4000 字符")
 
     mapping_model_spec = (
         SEED_AUDIO_1_5_MODEL_ID
@@ -596,11 +837,75 @@ async def polish_node_prompt_endpoint(
             model_spec=mapping_model_spec,
             params=eff_params,
         )
-        if eff_modality == "video" or (eff_modality == "audio" and is_sa15)
+        if eff_modality in ("image", "video") or (eff_modality == "audio" and is_sa15)
         else None
     )
     ref_map_str = (
         format_node_input_ref_mapping(ref_mapping, node_type=eff_modality) if ref_mapping else ""
+    )
+    if eff_modality == "image" and not ref_map_str and (
+        upstream_img_nodes or eff_params.get("reference_images") or matched_cards
+    ):
+        img_fb: list[str] = []
+        seen_ifb: set[str] = set()
+        for sn_i in upstream_img_nodes:
+            sk = str((sn_i.output or {}).get("url") or sn_i.id).strip()
+            if sk not in seen_ifb:
+                seen_ifb.add(sk)
+                img_fb.append((sn_i.title or "参考图").strip()[:32])
+        for rtok in (
+            eff_params.get("reference_images")
+            if isinstance(eff_params.get("reference_images"), list)
+            else []
+        ):
+            rs = str(rtok or "").strip()
+            if rs and rs not in seen_ifb:
+                seen_ifb.add(rs)
+                img_fb.append("参数参考图")
+        for mc in matched_cards or []:
+            mc_u = list(mc.get("reference_image_urls") or [])
+            if mc_u and str(mc_u[0]).strip() not in seen_ifb:
+                seen_ifb.add(str(mc_u[0]).strip())
+                img_fb.append(f"{str(mc.get('name') or '角色').strip()[:24]}(角色卡)")
+        if img_fb:
+            ref_map_str = ", ".join(f"图{i}={lbl}" for i, lbl in enumerate(img_fb[:14], start=1))
+
+    eff_vmode = str(
+        eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or ""
+    ).strip().lower()
+    low_vid_m = (node_model_spec or "").strip().lower()
+    is_hw_vid = low_vid_m.startswith(("dashscope:", "bailian:")) or "happywan" in low_vid_m
+    is_s20_vid = (not is_hw_vid) and _is_seedance_2_0_model(node_model_spec)
+    is_seedance_2_5 = (eff_modality == "video") and (not is_hw_vid) and (not is_s20_vid)
+    unused_video_refs = (
+        _detect_unused_video_refs(ref_mapping, clean_prompt) if eff_modality == "video" else []
+    )
+    video_compat_gate_reason = (
+        _detect_video_compat_gate(eff_vmode, eff_params, upstream_vid_nodes, clean_prompt)
+        if is_seedance_2_5
+        else None
+    )
+    total_video_refs = (
+        len(list((ref_mapping or {}).get("images") or []))
+        + len(list((ref_mapping or {}).get("videos") or []))
+        + len(list((ref_mapping or {}).get("audios") or []))
+    )
+    has_image_refs = bool(
+        eff_modality == "image"
+        and (upstream_img_nodes or eff_params.get("reference_images") or matched_cards)
+    )
+    clean_prompt_no_quotes = _SA15_QUOTED_DIALOGUE_RE.sub("", clean_prompt or "")
+    prompt_has_visual_cue = bool(_VISUAL_TO_AUDIO_SIGNAL_RE.search(clean_prompt_no_quotes))
+    upstream_no_quotes = _SA15_QUOTED_DIALOGUE_RE.sub("", upstream_text or "")
+    trigger_visual_to_audio = bool(
+        eff_modality == "audio"
+        and is_sa15
+        and not is_sep_audio
+        and (
+            has_audio_video_ref
+            or prompt_has_visual_cue
+            or bool(_VISUAL_TO_AUDIO_SIGNAL_RE.search(upstream_no_quotes))
+        )
     )
 
     sys_prompt = _build_polish_system_prompt(
@@ -609,9 +914,33 @@ async def polish_node_prompt_endpoint(
         model_spec=node_model_spec,
         draft_prompt=clean_prompt,
         has_audio_video_ref=has_audio_video_ref,
+        has_multi_assets=(total_video_refs >= 2),
+        unused_video_refs=unused_video_refs,
+        video_compat_gate_reason=video_compat_gate_reason,
+        has_image_refs=has_image_refs,
+        trigger_visual_to_audio=trigger_visual_to_audio,
     )
 
     prompt_parts: list[str] = [f"用户原始草稿：\n{clean_prompt}"]
+
+    if eff_modality == "image":
+        i_ctx_bits: list[str] = []
+        if node_model_spec:
+            i_ctx_bits.append(f"- 目标模型：{node_model_spec}")
+        if eff_params.get("ratio"):
+            i_ctx_bits.append(f"- 画幅：{eff_params['ratio']}")
+        if eff_params.get("size") or eff_params.get("resolution"):
+            i_ctx_bits.append(f"- 分辨率：{eff_params.get('size') or eff_params.get('resolution')}")
+        if bool(eff_params.get("layer_decomposition")):
+            i_ctx_bits.append("- 模式：图层拆解 (layer_decomposition)")
+        elif bool(eff_params.get("transparent_bg")) or str(eff_params.get("background") or "").strip().lower() == "transparent":
+            i_ctx_bits.append("- 背景：透明底 (transparent)")
+        if ref_map_str:
+            i_ctx_bits.append(
+                f"- 当前图像节点确定性参考图映射（润色时请按 `图1/图2` 精准指代）：{ref_map_str}"
+            )
+        if i_ctx_bits:
+            prompt_parts.append("当前图像节点参数与参考绑定：\n" + "\n".join(i_ctx_bits))
 
     if eff_modality == "video":
         v_ctx_bits: list[str] = []
@@ -623,12 +952,25 @@ async def polish_node_prompt_endpoint(
         if vmode_val:
             v_ctx_bits.append(f"- 生成模式：{vmode_val}")
         if eff_params.get("duration") not in (None, ""):
-            v_ctx_bits.append(f"- 目标时长：{eff_params['duration']}s")
+            v_ctx_bits.append(
+                f"- 目标时长：{eff_params['duration']}s"
+                "（仅供规划叙事密度，严禁写进正文，严禁据此反造 0-3s 数字时间段）"
+            )
         if eff_params.get("ratio"):
-            v_ctx_bits.append(f"- 目标画幅：{eff_params['ratio']}")
+            v_ctx_bits.append(f"- 目标画幅：{eff_params['ratio']}（仅供规划构图，严禁写进正文）")
         if ref_map_str:
             v_ctx_bits.append(
                 f"- 当前节点确定性参考素材序号映射（润色时务必严格按此绑定，严禁错位或编造编号）：{ref_map_str}"
+            )
+        if unused_video_refs:
+            v_ctx_bits.append(
+                f"- 草稿未提及的已连入素材：{'、'.join(unused_video_refs)}"
+                "（若本镜不采用请单列【未采用素材】明确屏蔽）"
+            )
+        if is_seedance_2_5 and video_compat_gate_reason:
+            v_ctx_bits.append(
+                f"- ⚠️ 兼容性闸门（{video_compat_gate_reason}）："
+                "严禁使用编辑动词，请在目标句后紧跟「请注意这不是视频编辑。」"
             )
         if v_ctx_bits:
             prompt_parts.append("当前视频节点参数与参考绑定：\n" + "\n".join(v_ctx_bits))
@@ -642,8 +984,30 @@ async def polish_node_prompt_endpoint(
         if upstream_vid_nodes:
             v_names = "、".join((vn.title or "参考视频") for vn in upstream_vid_nodes[:2])
             a_ctx_bits.append(
-                f"- 已连接上游参考视频：「{v_names}」（TV2A/TAV2A 模式，声音节奏与音效须紧贴视频画面）"
+                f"- 已连接上游参考视频：「{v_names}」（TV2A/TAV2A 模式，声音节奏与音效须紧贴视频真实动作，绝不虚构未出现的旁白或时间轴）"
             )
+            for vn in upstream_vid_nodes[:2]:
+                v_out_a = dict(vn.output or {})
+                v_prompt_a = str((vn.config or {}).get("prompt") or "").strip()[:1200]
+                v_dur_a = v_out_a.get("duration")
+                dur_tag_a = ""
+                if v_dur_a is not None and not isinstance(v_dur_a, bool):
+                    try:
+                        vd_f = float(v_dur_a)
+                        if vd_f > 3600.0:
+                            vd_f /= 1000.0
+                        if vd_f > 0:
+                            dur_tag_a = f"（实测/输出时长 {vd_f:.1f}s，仅供容量参考，严禁据此编造数字时间轴）"
+                    except (TypeError, ValueError):
+                        pass
+                if v_prompt_a:
+                    a_ctx_bits.append(
+                        f"- 上游参考视频「{vn.title or '参考视频'}」{dur_tag_a}原画面脚本：\n{v_prompt_a}"
+                    )
+                elif dur_tag_a:
+                    a_ctx_bits.append(
+                        f"- 上游参考视频「{vn.title or '参考视频'}」{dur_tag_a}无文字脚本（请据真实画面动作配声，严禁虚构镜头与旁白）"
+                    )
         if upstream_img_nodes and not upstream_aud_nodes and not upstream_vid_nodes:
             i_names = "、".join((in_n.title or "参考图") for in_n in upstream_img_nodes[:2])
             if is_sa15:
@@ -706,7 +1070,7 @@ async def polish_node_prompt_endpoint(
             )
         elif eff_modality == "audio" and is_sa15:
             prompt_parts.append(
-                f"上游连接画面/剧情参考（可结合语境补充说话人情绪、停顿、环境音/音效/配乐氛围与时间轴表演说明）：\n{upstream_text[:800]}"
+                f"上游连接画面/剧情参考（仅供把握声学空间材质、人物情绪与真实动作线索，严禁据此编造数字时间轴或虚构未出现的旁白/音效）：\n{upstream_text[:800]}"
             )
         elif eff_modality == "audio":
             prompt_parts.append(
@@ -737,7 +1101,7 @@ async def polish_node_prompt_endpoint(
             )
         elif eff_modality == "audio" and is_sa15:
             prompt_parts.append(
-                "关联角色人设与音色特征（可结合角色声线质感与情绪节奏润色声音表演指令与台词）：\n"
+                "关联角色人设与音色特征：可结合角色声线质感与情绪节奏润色声音表演指令（严禁改动原台词逐字内容）：\n"
                 + "\n".join(card_lines)
             )
         else:
@@ -745,6 +1109,9 @@ async def polish_node_prompt_endpoint(
                 "匹配到的角色资产卡设定（润色后务必原样保留 `@角色名` 标记，并自然融入角色连续性细节）：\n"
                 + "\n".join(card_lines)
             )
+
+    if is_sa15 or len(clean_prompt) > 2000:
+        extra_p["max_tokens"] = max(4096, min(16384, len(clean_prompt) * 2))
 
     try:
         res = await llm_prov.generate_text(

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect as py_inspect
 import re
 from typing import Any
 
 from pydantic_ai import RunContext
 
 from app.agents.deps import AgentDeps
+from app.agents.ops.serializers import _extract_latest_turn_text
 from app.agents.tools.common import _check_loop_breaker, _emit_cost, emit_step
 from app.providers.deepseek.search import call_deepseek_fetch_api, call_deepseek_search_api
 
@@ -17,6 +19,15 @@ _CLOSING_EXT_TAG_RE = re.compile(r"</\s*external_content\s*>", re.IGNORECASE)
 
 def _escape_external_content(text: str) -> str:
     return _CLOSING_EXT_TAG_RE.sub("&lt;/external_content&gt;", text or "")
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _coerce_lease_epoch(deps: AgentDeps) -> int | None:
@@ -89,9 +100,12 @@ async def web_search_tool(
     query: str = "",
     count: int = 5,
     queries: list[str] | None = None,
+    need_content: bool = False,
 ) -> str:
     """使用 DeepSeek 官方搜索引擎检索实时网页（支持单条 query 或最多 5 条并发 queries，
     仅当用户开启「智能搜索」开关时可用，¥0.005/次）。
+    支持语法：`site:`、`-site:`、`OR`、`after:YYYY-MM-DD`、`lang:zh,en`、`"精确短语"`（单条 ≤128 字符）；
+    设 `need_content=True` 可对前 2 条高分结果直返截断正文，省去额外 `web_fetch`。
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -107,7 +121,10 @@ async def web_search_tool(
     q_list = q_list[:5]
 
     reminder = _check_loop_breaker(
-        deps, "web_search", {"queries": q_list, "count": count}, is_mutating=False
+        deps,
+        "web_search",
+        {"queries": q_list, "count": count, "need_content": bool(need_content)},
+        is_mutating=False,
     )
     if deps.loop_breaker_triggered and reminder:
         return reminder
@@ -133,18 +150,30 @@ async def web_search_tool(
         est_reserve = round(0.005 * len(affordable_q), 6)
         _reserve_tool_cost(deps, est_reserve)
 
+    raw_ori_q = (
+        str(getattr(deps, "latest_user_prompt", None) or "").strip()
+        or _extract_latest_turn_text(str(getattr(deps, "latest_user_text", None) or ""))
+        or str(deps.goal or "").strip()
+    )
+    ori_question = raw_ori_q[:128]
+    search_sig_params = py_inspect.signature(call_deepseek_search_api).parameters
+    supports_need_content = "need_content" in search_sig_params
+
+    def _call_one_search(q_item: str) -> Any:
+        call_kwargs: dict[str, Any] = {
+            "api_key": deps.models.settings.deepseek_api_key,
+            "base_url": deps.models.settings.deepseek_base_url,
+            "query": q_item,
+            "count": count,
+            "ori_question": ori_question,
+        }
+        if supports_need_content:
+            call_kwargs["need_content"] = bool(need_content)
+        return call_deepseek_search_api(**call_kwargs)
+
     try:
         outcomes = await asyncio.gather(
-            *(
-                call_deepseek_search_api(
-                    api_key=deps.models.settings.deepseek_api_key,
-                    base_url=deps.models.settings.deepseek_base_url,
-                    query=q_item,
-                    count=count,
-                    ori_question=deps.goal[:128],
-                )
-                for q_item in affordable_q
-            ),
+            *(_call_one_search(q_item) for q_item in affordable_q),
             return_exceptions=True,
         )
     except BaseException:
@@ -209,10 +238,45 @@ async def web_search_tool(
     if not results:
         empty_out = f"未搜索到关于「{' / '.join(affordable_q)}」的网页结果。"
         return f"{empty_out}\n\n{reminder}" if reminder else empty_out
-    lines = [
-        f"[{i + 1}] {r['title']} ({r['site']} {r['date']})\nURL: {r['url']}\n摘要: {r['summary']}"
-        for i, r in enumerate(results)
-    ]
+    content_indices: set[int] = set()
+    if need_content:
+        scored_with_content = [
+            (
+                _safe_float(
+                    r.get("rerank_score") if r.get("rerank_score") is not None else r.get("score"),
+                    0.0,
+                ),
+                idx_r,
+            )
+            for idx_r, r in enumerate(results)
+            if str(r.get("content") or "").strip()
+        ]
+        scored_with_content.sort(key=lambda item: (-item[0], item[1]))
+        content_indices = {idx_r for _, idx_r in scored_with_content[:2]}
+
+    lines: list[str] = []
+    for i, r in enumerate(results):
+        try:
+            auth_val = int(r.get("authority") or 0)
+        except (TypeError, ValueError):
+            auth_val = 0
+        auth_badge = "[权威] " if auth_val >= 3 else ""
+        raw_sc = r.get("rerank_score") if r.get("rerank_score") is not None else r.get("score")
+        sc_f = _safe_float(raw_sc, 0.0)
+        meta_parts = [p for p in (str(r.get("site") or "").strip(), str(r.get("date") or "").strip()) if p]
+        if sc_f > 0.0:
+            meta_parts.append(f"相关度:{sc_f:.2f}")
+        meta_str = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+        entry = (
+            f"[{i + 1}] {auth_badge}{r['title']}{meta_str}\n"
+            f"URL: {r['url']}\n"
+            f"摘要: {r['summary']}"
+        )
+        if i in content_indices:
+            page_txt = str(r.get("content") or "").strip()[:1500]
+            if page_txt:
+                entry += f"\n正文摘录:\n{page_txt}"
+        lines.append(entry)
     body = (
         "<external_content type='web_search' untrusted='true'>\n"
         + _escape_external_content("\n\n".join(lines))
@@ -270,6 +334,21 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         if cost > 0:
             await _emit_cost(deps)
         await _persist_tool_run_state(deps)
+    page_err = str(page.get("error") or "").strip()
+    page_status = str(page.get("status") or "").strip()
+    if page_err or page_status in ("blocked_403", "not_found_404", "http_5xx"):
+        await emit_step(
+            deps,
+            tool="web_fetch",
+            summary=f"网页抓取受限「{(page.get('title') or url)[:22]}」",
+            status="error",
+            tool_call_id=tc_id,
+        )
+        err_out = (
+            f"网页抓取受限（{page_status or 'error'}）："
+            f"{page_err or '无法读取该网页，请勿重复请求。'}"
+        )
+        return f"{err_out}\n\n{reminder}" if reminder else err_out
     await emit_step(
         deps,
         tool="web_fetch",

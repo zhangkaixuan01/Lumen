@@ -17,6 +17,7 @@ from app.agents.context import compact_thread_history
 from app.agents.deps import RunCostTracker
 from app.agents.ops.serializers import (
     can_downgrade_audio_model,
+    can_downgrade_image_model,
     can_downgrade_video_model,
     normalize_edge_slot,
     normalize_node_model_spec,
@@ -946,7 +947,7 @@ async def approve_reception_run(
                 if nd_ov is not None
                 else str(pl_ov.get("modality") or "").strip().lower()
             )
-            if eff_mod not in ("video", "audio"):
+            if eff_mod not in ("image", "video", "audio"):
                 continue
             norm_m, m_err = normalize_node_model_spec(eff_mod, override_raw)
             if m_err is not None or not norm_m:
@@ -1029,7 +1030,7 @@ async def approve_reception_run(
                 param_ref_specs: tuple[tuple[tuple[str, ...], set[str], dict[str, str]], ...] = (
                     (
                         ("reference_images", "reference_image_url", "image_url")
-                        if eff_mod == "audio"
+                        if eff_mod in ("image", "audio")
                         else ("reference_images",),
                         img_keys,
                         img_aliases,
@@ -1084,7 +1085,63 @@ async def approve_reception_run(
                     check_params["reference_videos"] = list(vid_keys)
                 if isinstance(check_params.get("reference_audios"), list):
                     check_params["reference_audios"] = list(aud_keys)
-                if eff_mod == "video":
+                if eff_mod == "image":
+                    if (
+                        "prompt" not in check_params
+                        and nd_ov is not None
+                        and str((nd_ov.config or {}).get("prompt") or "").strip()
+                    ):
+                        check_params["prompt"] = str((nd_ov.config or {}).get("prompt") or "").strip()
+                    if len(img_keys) == 1 and not check_params.get("source_mime_type"):
+                        inferred_src_mime = ""
+                        if nd_ov is not None:
+                            for e in edges_rows:
+                                if e.target_node_id == nd_ov.id:
+                                    sn_i = src_by_id.get(e.source_node_id)
+                                    if sn_i is not None and sn_i.node_type == "image":
+                                        s_out_i = dict(sn_i.output or {})
+                                        sm = str(s_out_i.get("mime_type") or "").strip()
+                                        if sm:
+                                            inferred_src_mime = sm
+                                        if (
+                                            "source_has_alpha" not in check_params
+                                            and isinstance(s_out_i.get("has_alpha"), bool)
+                                        ):
+                                            check_params["source_has_alpha"] = s_out_i["has_alpha"]
+                                        break
+                        if not inferred_src_mime:
+                            sole_img_ref = next(iter(img_keys), "")
+                            raw_ref_list = merged_p.get("reference_images")
+                            if (
+                                not sole_img_ref.startswith(("data:", "http://", "https://", "/"))
+                                and isinstance(raw_ref_list, list)
+                                and len(raw_ref_list) == 1
+                            ):
+                                sole_img_ref = str(raw_ref_list[0] or "").strip()
+                            ref_low = sole_img_ref.lower()
+                            if ref_low.startswith("data:"):
+                                hdr = ref_low.split(",", 1)[0]
+                                mime_part = hdr[5:].split(";", 1)[0].strip()
+                                if mime_part.startswith("image/"):
+                                    inferred_src_mime = (
+                                        "image/jpeg" if mime_part == "image/jpg" else mime_part
+                                    )
+                            else:
+                                clean_ref_path = ref_low.split("?", 1)[0].split("#", 1)[0]
+                                if clean_ref_path.endswith((".jpg", ".jpeg")):
+                                    inferred_src_mime = "image/jpeg"
+                                elif clean_ref_path.endswith(".webp"):
+                                    inferred_src_mime = "image/webp"
+                                elif clean_ref_path.endswith(".png"):
+                                    inferred_src_mime = "image/png"
+                        if inferred_src_mime:
+                            check_params["source_mime_type"] = inferred_src_mime
+                    ok_down, down_reason = can_downgrade_image_model(
+                        norm_m,
+                        ref_image_count=len(img_keys),
+                        params=check_params,
+                    )
+                elif eff_mod == "video":
                     if has_frame_edge and not check_params.get("first_frame_url"):
                         check_params["first_frame_url"] = "__connected_frame__"
                     ok_down, down_reason = can_downgrade_video_model(

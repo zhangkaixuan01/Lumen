@@ -24,6 +24,7 @@ import {
   estimateGenerationCostCny,
   getNextCycledNodeModel,
   getShortNodeModelLabel,
+  IMAGE_MODELS,
   isFlashNodeModel,
   isSeedAudio15Model,
   resolveCanonicalNodeModel,
@@ -31,6 +32,7 @@ import {
   VIDEO_MODELS,
 } from '@/config/models';
 import {
+  getImageModelSwitchBlockReason,
   getVideoModelSwitchBlockReason,
   MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
   type VideoRefCounts,
@@ -74,18 +76,41 @@ function haveParamsDiverged(
   );
 }
 
-function countParamMediaUrls(raw: unknown): number {
-  if (typeof raw === 'string') return raw.trim() ? 1 : 0;
-  if (Array.isArray(raw)) {
-    return raw.filter((item) => {
-      if (typeof item === 'string') return Boolean(item.trim());
-      if (item && typeof item === 'object' && 'url' in item) {
-        return Boolean(String((item as Record<string, unknown>).url ?? '').trim());
+function collectParamMediaUrls(raw: unknown, out: Set<string>): void {
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (s) out.add(s);
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        const s = item.trim();
+        if (s) out.add(s);
+      } else if (item && typeof item === 'object' && 'url' in item) {
+        const s = String((item as Record<string, unknown>).url ?? '').trim();
+        if (s) out.add(s);
       }
-      return false;
-    }).length;
+    }
   }
-  return 0;
+}
+
+function inferImageMimeFromUrl(rawUrl?: string | null): string | undefined {
+  const s = (rawUrl ?? '').trim().toLowerCase();
+  if (!s) return undefined;
+  if (s.startsWith('data:image/')) {
+    const m = /^data:(image\/[a-z0-9.+-]+)/i.exec(s);
+    return m?.[1];
+  }
+  const clean = s.split(/[?#]/)[0] ?? '';
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.png')) return 'image/png';
+  return undefined;
+}
+
+function countParamMediaUrls(raw: unknown): number {
+  const urls = new Set<string>();
+  collectParamMediaUrls(raw, urls);
+  return urls.size;
 }
 
 function isAudio15LockedTask(
@@ -124,15 +149,16 @@ function isAudio15LockedTask(
   if (Math.max(opts.audioInputEdgeCount, paramAudioRefs) > MAX_AUDIO_REFS_FOR_AUDIO_CLONE) {
     return true;
   }
-  const rawVoice = String(
-    mergedParams.voice_id ??
-      mergedParams.voice_type ??
-      mergedParams.speaker ??
-      mergedParams.voice ??
-      '',
-  )
-    .trim()
-    .toLowerCase();
+  const rawVoice = (
+    [
+      mergedParams.voice_id,
+      mergedParams.voice_type,
+      mergedParams.speaker,
+      mergedParams.voice,
+    ]
+      .map((v) => String(v ?? '').trim())
+      .find(Boolean) ?? ''
+  ).toLowerCase();
   if (rawVoice.startsWith('speaker://') || rawVoice.startsWith('file://')) {
     return true;
   }
@@ -166,6 +192,45 @@ function resolveVideoTaskRefCounts(
     videos: Math.max(edgeCounts?.videos ?? 0, paramVids),
     audios: Math.max(edgeCounts?.audios ?? 0, paramAuds),
   };
+}
+
+function resolveImageTaskRefCount(
+  targetNodeId: string | undefined,
+  mergedParams: Record<string, unknown>,
+  edgeRefCountsByTargetId: Map<string, VideoRefCounts>,
+): number {
+  const edgeImgs = targetNodeId ? (edgeRefCountsByTargetId.get(targetNodeId)?.images ?? 0) : 0;
+  const paramUrls = new Set<string>();
+  collectParamMediaUrls(mergedParams.reference_images, paramUrls);
+  collectParamMediaUrls(mergedParams.reference_image_url, paramUrls);
+  collectParamMediaUrls(mergedParams.image_url, paramUrls);
+  return Math.max(edgeImgs, paramUrls.size);
+}
+
+function resolveNextCompatibleImageModel(
+  currentModel: string,
+  refImageCount: number,
+  mergedParams: Record<string, unknown>,
+  switchOpts?: { prompt?: string; sourceMimeType?: string },
+): { nextModel: string | null; skippedReasons: string[] } {
+  const canonical = resolveCanonicalNodeModel('image', currentModel);
+  const startIdx = IMAGE_MODELS.findIndex((m) => m.id === canonical);
+  const baseIdx = startIdx >= 0 ? startIdx : 0;
+  const skippedReasons: string[] = [];
+  for (let offset = 1; offset < IMAGE_MODELS.length; offset += 1) {
+    const candidate = IMAGE_MODELS[(baseIdx + offset) % IMAGE_MODELS.length];
+    const blockReason = getImageModelSwitchBlockReason(
+      candidate.id,
+      mergedParams,
+      refImageCount,
+      switchOpts,
+    );
+    if (!blockReason) {
+      return { nextModel: candidate.id, skippedReasons };
+    }
+    skippedReasons.push(blockReason);
+  }
+  return { nextModel: null, skippedReasons };
 }
 
 function resolveNextCompatibleVideoModel(
@@ -234,17 +299,26 @@ export function InlineWaitingApprovalBanner({
     imageInputTargetIds,
     audioInputCountByTargetId,
     upstreamRefCountsByTargetId,
+    upstreamImageMimeByTargetId,
   } = useMemo(() => {
     const modalityByNodeId = new Map<string, NodeModality>();
+    const imageMimeByNodeId = new Map<string, string>();
     for (const n of canvasNodes) {
       if (n.type === 'mediaNode' && !n.hidden) {
         modalityByNodeId.set(n.id, n.data.modality);
+        if (n.data.modality === 'image') {
+          const mime =
+            String(n.data.output?.mime_type ?? '').trim().toLowerCase() ||
+            inferImageMimeFromUrl(n.data.output?.url || n.data.output?.thumbnail_url);
+          if (mime) imageMimeByNodeId.set(n.id, mime);
+        }
       }
     }
     const videoTargets = new Set<string>();
     const imageTargets = new Set<string>();
     const audioCounts = new Map<string, number>();
     const countsByTarget = new Map<string, VideoRefCounts>();
+    const imgMimeByTarget = new Map<string, string>();
     for (const e of canvasEdges) {
       const srcMod = modalityByNodeId.get(e.source);
       if (!srcMod) continue;
@@ -252,6 +326,10 @@ export function InlineWaitingApprovalBanner({
         videoTargets.add(e.target);
       } else if (srcMod === 'image') {
         imageTargets.add(e.target);
+        if (!imgMimeByTarget.has(e.target)) {
+          const srcMime = imageMimeByNodeId.get(e.source);
+          if (srcMime) imgMimeByTarget.set(e.target, srcMime);
+        }
       } else if (srcMod === 'audio') {
         audioCounts.set(e.target, (audioCounts.get(e.target) ?? 0) + 1);
       }
@@ -275,6 +353,7 @@ export function InlineWaitingApprovalBanner({
       imageInputTargetIds: imageTargets,
       audioInputCountByTargetId: audioCounts,
       upstreamRefCountsByTargetId: countsByTarget,
+      upstreamImageMimeByTargetId: imgMimeByTarget,
     };
   }, [canvasEdges, canvasNodes]);
 
@@ -285,6 +364,7 @@ export function InlineWaitingApprovalBanner({
         modality: NodeModality;
         locked: boolean;
         model?: string;
+        prompt?: string;
         params?: Record<string, unknown>;
       }
     >();
@@ -294,6 +374,7 @@ export function InlineWaitingApprovalBanner({
           modality: n.data.modality,
           locked: Boolean(n.data.locked),
           model: n.data.model,
+          prompt: n.data.prompt,
           params: n.data.params,
         });
       }
@@ -377,6 +458,7 @@ export function InlineWaitingApprovalBanner({
         modelSpec: string;
         mergedParams: Record<string, unknown>;
         estimatedCny: number;
+        imageSwitchOpts?: { prompt?: string; sourceMimeType?: string };
       }
     >();
     for (const task of pendingTasks) {
@@ -403,10 +485,36 @@ export function InlineWaitingApprovalBanner({
           : typeof task.estimatedCny === 'number'
             ? task.estimatedCny
             : estimateGenerationCostCny(modality, modelSpec, mergedParams);
-      map.set(task.id, { modality, modelSpec, mergedParams, estimatedCny });
+
+      let imageSwitchOpts: { prompt?: string; sourceMimeType?: string } | undefined;
+      if (modality === 'image') {
+        const taskExtra = task as TaskBoardItem & { instruction?: string; prompt?: string };
+        const promptText = String(
+          taskExtra.instruction ??
+            taskExtra.prompt ??
+            nodeInfo?.prompt ??
+            mergedParams.prompt ??
+            '',
+        ).trim();
+        const paramUrlSet = new Set<string>();
+        collectParamMediaUrls(mergedParams.reference_images, paramUrlSet);
+        collectParamMediaUrls(mergedParams.reference_image_url, paramUrlSet);
+        collectParamMediaUrls(mergedParams.image_url, paramUrlSet);
+        const firstParamUrl = paramUrlSet.size === 1 ? Array.from(paramUrlSet)[0] : undefined;
+        const sourceMimeType =
+          String(mergedParams.source_mime_type ?? mergedParams.mime_type ?? '').trim() ||
+          (task.targetNodeId ? upstreamImageMimeByTargetId.get(task.targetNodeId) : undefined) ||
+          inferImageMimeFromUrl(firstParamUrl);
+        imageSwitchOpts = {
+          ...(promptText ? { prompt: promptText } : {}),
+          ...(sourceMimeType ? { sourceMimeType } : {}),
+        };
+      }
+
+      map.set(task.id, { modality, modelSpec, mergedParams, estimatedCny, imageSwitchOpts });
     }
     return map;
-  }, [nodeInfoById, pendingTasks]);
+  }, [nodeInfoById, pendingTasks, upstreamImageMimeByTargetId]);
 
   if (pendingTasks.length === 0) {
     return (
@@ -464,11 +572,27 @@ export function InlineWaitingApprovalBanner({
     return mod === 'image' || mod === 'video';
   });
 
-  const getEconomyBlockReasonForTask = (task: TaskBoardItem): string | null => {
+  const getTierSwitchBlockReasonForTask = (
+    task: TaskBoardItem,
+    toTier: 'economy' | 'quality',
+  ): string | null => {
     const info = taskPricingById.get(task.id);
-    if (!info || info.modality !== 'video') return null;
-    const targetModel = resolveTierTargetModel('video', info.modelSpec, 'economy');
+    if (!info || (info.modality !== 'video' && info.modality !== 'image')) return null;
+    const targetModel = resolveTierTargetModel(info.modality, info.modelSpec, toTier);
     if (targetModel === info.modelSpec) return null;
+    if (info.modality === 'image') {
+      const refImgCount = resolveImageTaskRefCount(
+        task.targetNodeId,
+        info.mergedParams,
+        upstreamRefCountsByTargetId,
+      );
+      return getImageModelSwitchBlockReason(
+        targetModel,
+        info.mergedParams,
+        refImgCount,
+        info.imageSwitchOpts,
+      );
+    }
     const refCounts = resolveVideoTaskRefCounts(
       task.targetNodeId,
       info.mergedParams,
@@ -478,6 +602,7 @@ export function InlineWaitingApprovalBanner({
   };
 
   const economyBlockedReasons: string[] = [];
+  const qualityBlockedReasons: string[] = [];
   let eligibleForEconomyCount = 0;
   let eligibleForQualityCount = 0;
   for (const t of switchableApprovedTasks) {
@@ -485,7 +610,7 @@ export function InlineWaitingApprovalBanner({
     if (!info || (info.modality !== 'image' && info.modality !== 'video')) continue;
     const econModel = resolveTierTargetModel(info.modality, info.modelSpec, 'economy');
     if (econModel !== info.modelSpec) {
-      const reason = getEconomyBlockReasonForTask(t);
+      const reason = getTierSwitchBlockReasonForTask(t, 'economy');
       if (reason) {
         if (!economyBlockedReasons.includes(reason)) economyBlockedReasons.push(reason);
       } else {
@@ -494,18 +619,30 @@ export function InlineWaitingApprovalBanner({
     }
     const qualModel = resolveTierTargetModel(info.modality, info.modelSpec, 'quality');
     if (qualModel !== info.modelSpec) {
-      eligibleForQualityCount += 1;
+      const reason = getTierSwitchBlockReasonForTask(t, 'quality');
+      if (reason) {
+        if (!qualityBlockedReasons.includes(reason)) qualityBlockedReasons.push(reason);
+      } else {
+        eligibleForQualityCount += 1;
+      }
     }
   }
 
   const anyApprovedNotFlash = eligibleForEconomyCount > 0;
   const allEconomyDowngradesBlocked =
     !anyApprovedNotFlash && eligibleForQualityCount === 0 && economyBlockedReasons.length > 0;
+  const allQualityUpgradesBlocked =
+    !anyApprovedNotFlash &&
+    eligibleForQualityCount === 0 &&
+    !allEconomyDowngradesBlocked &&
+    qualityBlockedReasons.length > 0;
+  const allBatchTierSwitchesBlocked =
+    allEconomyDowngradesBlocked || allQualityUpgradesBlocked;
   const batchTierDeltaCny = switchableApprovedTasks.reduce((acc, t) => {
     const info = taskPricingById.get(t.id);
     if (!info || (info.modality !== 'image' && info.modality !== 'video')) return acc;
     const targetTier: 'economy' | 'quality' = anyApprovedNotFlash ? 'economy' : 'quality';
-    if (targetTier === 'economy' && getEconomyBlockReasonForTask(t)) {
+    if (getTierSwitchBlockReasonForTask(t, targetTier)) {
       return acc;
     }
     const targetModel = resolveTierTargetModel(info.modality, info.modelSpec, targetTier);
@@ -526,15 +663,8 @@ export function InlineWaitingApprovalBanner({
       if (!info || (info.modality !== 'image' && info.modality !== 'video')) continue;
       const targetModel = resolveTierTargetModel(info.modality, info.modelSpec, toTier);
       if (targetModel === info.modelSpec) continue;
-      if (info.modality === 'video') {
-        const refCounts = resolveVideoTaskRefCounts(
-          t.targetNodeId,
-          info.mergedParams,
-          upstreamRefCountsByTargetId,
-        );
-        if (getVideoModelSwitchBlockReason(targetModel, refCounts, info.mergedParams)) {
-          continue;
-        }
+      if (getTierSwitchBlockReasonForTask(t, toTier)) {
+        continue;
       }
       applyTaskModelSwitch(t, info.modality, targetModel, info.mergedParams);
     }
@@ -572,21 +702,25 @@ export function InlineWaitingApprovalBanner({
             {switchableApprovedTasks.length > 0 && (
               <button
                 type="button"
-                disabled={isBusy || allEconomyDowngradesBlocked}
+                disabled={isBusy || allBatchTierSwitchesBlocked}
                 onClick={() =>
                   handleBatchSwitchTier(anyApprovedNotFlash ? 'economy' : 'quality')
                 }
                 title={
                   allEconomyDowngradesBlocked
                     ? `无法切为 Flash：${economyBlockedReasons.join('；')}`
-                    : anyApprovedNotFlash
-                      ? economyBlockedReasons.length > 0
-                        ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${economyBlockedReasons.join('；')}）`
-                        : '将所有待跑图片/视频切换为 Flash 低成本模型'
-                      : '将所有待跑图片/视频切换为旗舰最高画质模型'
+                    : allQualityUpgradesBlocked
+                      ? `无法切为旗舰：${qualityBlockedReasons.join('；')}`
+                      : anyApprovedNotFlash
+                        ? economyBlockedReasons.length > 0
+                          ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${economyBlockedReasons.join('；')}）`
+                          : '将所有待跑图片/视频切换为 Flash 低成本模型'
+                        : qualityBlockedReasons.length > 0
+                          ? `将兼容任务切换为旗舰最高画质模型（部分任务将保留当前模型：${qualityBlockedReasons.join('；')}）`
+                          : '将所有待跑图片/视频切换为旗舰最高画质模型'
                 }
                 className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                  allEconomyDowngradesBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
+                  allBatchTierSwitchesBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
                 } ${
                   anyApprovedNotFlash || allEconomyDowngradesBlocked
                     ? 'border-ok/35 bg-ok/12 text-ok hover:bg-ok/18'
@@ -601,9 +735,11 @@ export function InlineWaitingApprovalBanner({
                 <span>
                   {allEconomyDowngradesBlocked
                     ? '全切 Flash'
-                    : anyApprovedNotFlash
-                      ? `全切 Flash${batchTierDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(batchTierDeltaCny))})` : ''}`
-                      : `全切旗舰${batchTierDeltaCny > 0.005 ? ` (+¥${formatCostCny(batchTierDeltaCny)})` : ''}`}
+                    : allQualityUpgradesBlocked
+                      ? '全切旗舰'
+                      : anyApprovedNotFlash
+                        ? `全切 Flash${batchTierDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(batchTierDeltaCny))})` : ''}`
+                        : `全切旗舰${batchTierDeltaCny > 0.005 ? ` (+¥${formatCostCny(batchTierDeltaCny)})` : ''}`}
                 </span>
               </button>
             )}
@@ -654,6 +790,21 @@ export function InlineWaitingApprovalBanner({
             resolvedModality === 'audio' &&
             isSeedAudio15Model(effectiveModelSpec) &&
             audio15Locked;
+          const imageCycleCheck =
+            resolvedModality === 'image'
+              ? resolveNextCompatibleImageModel(
+                  effectiveModelSpec,
+                  resolveImageTaskRefCount(
+                    task.targetNodeId,
+                    pricingInfo?.mergedParams ?? {},
+                    upstreamRefCountsByTargetId,
+                  ),
+                  pricingInfo?.mergedParams ?? {},
+                  pricingInfo?.imageSwitchOpts,
+                )
+              : null;
+          const imageSwitchBlocked =
+            resolvedModality === 'image' && imageCycleCheck !== null && imageCycleCheck.nextModel === null;
           const videoCycleCheck =
             resolvedModality === 'video'
               ? resolveNextCompatibleVideoModel(
@@ -672,7 +823,7 @@ export function InlineWaitingApprovalBanner({
             !readOnly &&
             !isBusy &&
             !isLocked &&
-            (resolvedModality === 'image' ||
+            ((resolvedModality === 'image' && !imageSwitchBlocked) ||
               (resolvedModality === 'video' && !videoSwitchBlocked) ||
               (resolvedModality === 'audio' && !audioDowngradeBlocked));
           const rowIsFlash = isFlashNodeModel(resolvedModality, effectiveModelSpec);
@@ -752,11 +903,15 @@ export function InlineWaitingApprovalBanner({
                     <button
                       type="button"
                       title={
-                        resolvedModality === 'video' &&
-                        videoCycleCheck &&
-                        videoCycleCheck.skippedReasons.length > 0
-                          ? `点击切换兼容模型（已自动跳过不兼容模型：${videoCycleCheck.skippedReasons.join('；')}）`
-                          : '点击循环切换该节点生成模型'
+                        resolvedModality === 'image' &&
+                        imageCycleCheck &&
+                        imageCycleCheck.skippedReasons.length > 0
+                          ? `点击切换兼容模型（已自动跳过不兼容模型：${imageCycleCheck.skippedReasons.join('；')}）`
+                          : resolvedModality === 'video' &&
+                              videoCycleCheck &&
+                              videoCycleCheck.skippedReasons.length > 0
+                            ? `点击切换兼容模型（已自动跳过不兼容模型：${videoCycleCheck.skippedReasons.join('；')}）`
+                            : '点击循环切换该节点生成模型'
                       }
                       onClick={(e) => {
                         e.stopPropagation();
@@ -768,9 +923,11 @@ export function InlineWaitingApprovalBanner({
                           return;
                         }
                         const nextM =
-                          resolvedModality === 'video'
-                            ? videoCycleCheck?.nextModel
-                            : getNextCycledNodeModel(resolvedModality, effectiveModelSpec);
+                          resolvedModality === 'image'
+                            ? imageCycleCheck?.nextModel
+                            : resolvedModality === 'video'
+                              ? videoCycleCheck?.nextModel
+                              : getNextCycledNodeModel(resolvedModality, effectiveModelSpec);
                         if (!nextM) return;
                         if (
                           resolvedModality === 'audio' &&
@@ -800,9 +957,11 @@ export function InlineWaitingApprovalBanner({
                       title={
                         audioDowngradeBlocked
                           ? '分轨 / 视频翻配 / 视频参考 / 自定义音色 / 超3段音频 / 人物图配音(TI2A)任务需使用 Seed Audio 1.5'
-                          : videoSwitchBlocked && videoCycleCheck
-                            ? `当前参数/参考不兼容其他模型：${videoCycleCheck.skippedReasons.join('；')}`
-                            : undefined
+                          : imageSwitchBlocked && imageCycleCheck
+                            ? `当前参数不兼容其他模型：${imageCycleCheck.skippedReasons.join('；')}`
+                            : videoSwitchBlocked && videoCycleCheck
+                              ? `当前参数/参考不兼容其他模型：${videoCycleCheck.skippedReasons.join('；')}`
+                              : undefined
                       }
                       className="rounded-[5px] border border-line/70 bg-control/70 px-1.5 py-0.5 text-[10px] font-medium text-fg-faint"
                     >
@@ -1377,18 +1536,31 @@ export function FloatingWaitingApprovalCard({
   const canvasNodes = useCanvasStore((s) => s.nodes);
   const canvasEdges = useCanvasStore((s) => s.edges);
 
-  const floatingUpstreamRefCountsByTargetId = useMemo(() => {
+  const { floatingUpstreamRefCountsByTargetId, upstreamImageMimeByTargetId } = useMemo(() => {
     const modalityByNodeId = new Map<string, NodeModality>();
+    const imageMimeByNodeId = new Map<string, string>();
     for (const n of canvasNodes) {
       if (n.type === 'mediaNode' && !n.hidden) {
         modalityByNodeId.set(n.id, n.data.modality);
+        if (n.data.modality === 'image') {
+          const mime =
+            String(n.data.output?.mime_type ?? '').trim().toLowerCase() ||
+            inferImageMimeFromUrl(n.data.output?.url || n.data.output?.thumbnail_url);
+          if (mime) imageMimeByNodeId.set(n.id, mime);
+        }
       }
     }
     const countsByTarget = new Map<string, VideoRefCounts>();
+    const imgMimeByTarget = new Map<string, string>();
     for (const e of canvasEdges) {
+      const srcMod = modalityByNodeId.get(e.source);
+      if (!srcMod) continue;
+      if (srcMod === 'image' && !imgMimeByTarget.has(e.target)) {
+        const srcMime = imageMimeByNodeId.get(e.source);
+        if (srcMime) imgMimeByTarget.set(e.target, srcMime);
+      }
       const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
       if (slot === 'first_frame' || slot === 'last_frame') continue;
-      const srcMod = modalityByNodeId.get(e.source);
       if (srcMod !== 'image' && srcMod !== 'video' && srcMod !== 'audio') continue;
       let cur = countsByTarget.get(e.target);
       if (!cur) {
@@ -1399,7 +1571,10 @@ export function FloatingWaitingApprovalCard({
       else if (srcMod === 'video') cur.videos += 1;
       else if (srcMod === 'audio') cur.audios += 1;
     }
-    return countsByTarget;
+    return {
+      floatingUpstreamRefCountsByTargetId: countsByTarget,
+      upstreamImageMimeByTargetId: imgMimeByTarget,
+    };
   }, [canvasEdges, canvasNodes]);
 
   const runAwaitingTasks = useMemo(() => {
@@ -1419,7 +1594,13 @@ export function FloatingWaitingApprovalCard({
   const floatingPricing = useMemo(() => {
     const nodeMap = new Map<
       string,
-      { modality: NodeModality; locked: boolean; model?: string; params?: Record<string, unknown> }
+      {
+        modality: NodeModality;
+        locked: boolean;
+        model?: string;
+        prompt?: string;
+        params?: Record<string, unknown>;
+      }
     >();
     for (const n of canvasNodes) {
       if (n.type === 'mediaNode' && !n.hidden) {
@@ -1427,6 +1608,7 @@ export function FloatingWaitingApprovalCard({
           modality: n.data.modality,
           locked: Boolean(n.data.locked),
           model: n.data.model,
+          prompt: n.data.prompt,
           params: n.data.params,
         });
       }
@@ -1455,6 +1637,30 @@ export function FloatingWaitingApprovalCard({
           : typeof t.estimatedCny === 'number'
             ? t.estimatedCny
             : estimateGenerationCostCny(modality, modelSpec, mergedParams);
+      let imageSwitchOpts: { prompt?: string; sourceMimeType?: string } | undefined;
+      if (modality === 'image') {
+        const taskExtra = t as TaskBoardItem & { instruction?: string; prompt?: string };
+        const promptText = String(
+          taskExtra.instruction ||
+            taskExtra.prompt ||
+            nInfo?.prompt ||
+            mergedParams.prompt ||
+            '',
+        ).trim();
+        const paramUrlSet = new Set<string>();
+        collectParamMediaUrls(mergedParams.reference_images, paramUrlSet);
+        collectParamMediaUrls(mergedParams.reference_image_url, paramUrlSet);
+        collectParamMediaUrls(mergedParams.image_url, paramUrlSet);
+        const firstParamUrl = paramUrlSet.size === 1 ? Array.from(paramUrlSet)[0] : undefined;
+        const sourceMimeType =
+          String(mergedParams.source_mime_type ?? mergedParams.mime_type ?? '').trim() ||
+          (t.targetNodeId ? upstreamImageMimeByTargetId.get(t.targetNodeId) : undefined) ||
+          inferImageMimeFromUrl(firstParamUrl);
+        imageSwitchOpts = {
+          ...(promptText ? { prompt: promptText } : {}),
+          ...(sourceMimeType ? { sourceMimeType } : {}),
+        };
+      }
       return {
         task: t,
         modality,
@@ -1462,10 +1668,11 @@ export function FloatingWaitingApprovalCard({
         modelSpec,
         mergedParams,
         estimatedCny,
+        imageSwitchOpts,
       };
     });
     return items;
-  }, [canvasNodes, runAwaitingTasks]);
+  }, [canvasNodes, runAwaitingTasks, upstreamImageMimeByTargetId]);
 
   const { lockedTaskIds, cascadedSkipIds, approvedFloatingItems, skippedFloatingItems } = useMemo(() => {
     const locked = new Set<string>();
@@ -1512,12 +1719,26 @@ export function FloatingWaitingApprovalCard({
   const switchableFloating = approvedFloatingItems.filter(
     (it) => it.modality === 'image' || it.modality === 'video',
   );
-  const getFloatingEconomyBlockReason = (
+  const getFloatingTierSwitchBlockReason = (
     it: (typeof approvedFloatingItems)[number],
+    toTier: 'economy' | 'quality',
   ): string | null => {
-    if (it.modality !== 'video') return null;
-    const targetM = resolveTierTargetModel('video', it.modelSpec, 'economy');
+    if (it.modality !== 'video' && it.modality !== 'image') return null;
+    const targetM = resolveTierTargetModel(it.modality, it.modelSpec, toTier);
     if (targetM === it.modelSpec) return null;
+    if (it.modality === 'image') {
+      const refImgCount = resolveImageTaskRefCount(
+        it.task.targetNodeId,
+        it.mergedParams,
+        floatingUpstreamRefCountsByTargetId,
+      );
+      return getImageModelSwitchBlockReason(
+        targetM,
+        it.mergedParams,
+        refImgCount,
+        it.imageSwitchOpts,
+      );
+    }
     const refCounts = resolveVideoTaskRefCounts(
       it.task.targetNodeId,
       it.mergedParams,
@@ -1526,13 +1747,14 @@ export function FloatingWaitingApprovalCard({
     return getVideoModelSwitchBlockReason(targetM, refCounts, it.mergedParams);
   };
   const floatingEconomyBlockedReasons: string[] = [];
+  const floatingQualityBlockedReasons: string[] = [];
   let floatingEligibleForEconomyCount = 0;
   let floatingEligibleForQualityCount = 0;
   for (const it of switchableFloating) {
     if (it.modality !== 'image' && it.modality !== 'video') continue;
     const econM = resolveTierTargetModel(it.modality, it.modelSpec, 'economy');
     if (econM !== it.modelSpec) {
-      const reason = getFloatingEconomyBlockReason(it);
+      const reason = getFloatingTierSwitchBlockReason(it, 'economy');
       if (reason) {
         if (!floatingEconomyBlockedReasons.includes(reason)) {
           floatingEconomyBlockedReasons.push(reason);
@@ -1543,7 +1765,14 @@ export function FloatingWaitingApprovalCard({
     }
     const qualM = resolveTierTargetModel(it.modality, it.modelSpec, 'quality');
     if (qualM !== it.modelSpec) {
-      floatingEligibleForQualityCount += 1;
+      const reason = getFloatingTierSwitchBlockReason(it, 'quality');
+      if (reason) {
+        if (!floatingQualityBlockedReasons.includes(reason)) {
+          floatingQualityBlockedReasons.push(reason);
+        }
+      } else {
+        floatingEligibleForQualityCount += 1;
+      }
     }
   }
   const floatingAnyNotFlash = floatingEligibleForEconomyCount > 0;
@@ -1551,10 +1780,16 @@ export function FloatingWaitingApprovalCard({
     !floatingAnyNotFlash &&
     floatingEligibleForQualityCount === 0 &&
     floatingEconomyBlockedReasons.length > 0;
+  const floatingAllQualityBlocked =
+    !floatingAnyNotFlash &&
+    floatingEligibleForQualityCount === 0 &&
+    !floatingAllEconomyBlocked &&
+    floatingQualityBlockedReasons.length > 0;
+  const floatingAllBatchBlocked = floatingAllEconomyBlocked || floatingAllQualityBlocked;
   const floatingDeltaCny = switchableFloating.reduce((acc, it) => {
     if (it.modality !== 'image' && it.modality !== 'video') return acc;
     const targetTier: 'economy' | 'quality' = floatingAnyNotFlash ? 'economy' : 'quality';
-    if (targetTier === 'economy' && getFloatingEconomyBlockReason(it)) {
+    if (getFloatingTierSwitchBlockReason(it, targetTier)) {
       return acc;
     }
     const targetM = resolveTierTargetModel(it.modality, it.modelSpec, targetTier);
@@ -1574,15 +1809,8 @@ export function FloatingWaitingApprovalCard({
       if (it.modality !== 'image' && it.modality !== 'video') continue;
       const targetM = resolveTierTargetModel(it.modality, it.modelSpec, toTier);
       if (targetM === it.modelSpec) continue;
-      if (it.modality === 'video') {
-        const refCounts = resolveVideoTaskRefCounts(
-          it.task.targetNodeId,
-          it.mergedParams,
-          floatingUpstreamRefCountsByTargetId,
-        );
-        if (getVideoModelSwitchBlockReason(targetM, refCounts, it.mergedParams)) {
-          continue;
-        }
+      if (getFloatingTierSwitchBlockReason(it, toTier)) {
+        continue;
       }
       applyTaskModelSwitch(it.task, it.modality, targetM, it.mergedParams);
     }
@@ -1709,7 +1937,7 @@ export function FloatingWaitingApprovalCard({
               disabled={
                 rejectingRunId === approvalRunId ||
                 approvingRunId === approvalRunId ||
-                floatingAllEconomyBlocked
+                floatingAllBatchBlocked
               }
               onClick={() =>
                 handleFloatingBatchSwitch(floatingAnyNotFlash ? 'economy' : 'quality')
@@ -1717,14 +1945,18 @@ export function FloatingWaitingApprovalCard({
               title={
                 floatingAllEconomyBlocked
                   ? `无法切为 Flash：${floatingEconomyBlockedReasons.join('；')}`
-                  : floatingAnyNotFlash
-                    ? floatingEconomyBlockedReasons.length > 0
-                      ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${floatingEconomyBlockedReasons.join('；')}）`
-                      : '将所有待跑图片/视频切换为 Flash 低成本模型'
-                    : '将所有待跑图片/视频切换为旗舰最高画质模型'
+                  : floatingAllQualityBlocked
+                    ? `无法切为旗舰：${floatingQualityBlockedReasons.join('；')}`
+                    : floatingAnyNotFlash
+                      ? floatingEconomyBlockedReasons.length > 0
+                        ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${floatingEconomyBlockedReasons.join('；')}）`
+                        : '将所有待跑图片/视频切换为 Flash 低成本模型'
+                      : floatingQualityBlockedReasons.length > 0
+                        ? `将兼容任务切换为旗舰最高画质模型（部分任务将保留当前模型：${floatingQualityBlockedReasons.join('；')}）`
+                        : '将所有待跑图片/视频切换为旗舰最高画质模型'
               }
               className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 tabular-nums ${
-                floatingAllEconomyBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
+                floatingAllBatchBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
               } ${
                 floatingAnyNotFlash || floatingAllEconomyBlocked
                   ? 'border-ok/35 bg-ok/12 text-ok hover:bg-ok/18'
@@ -1739,9 +1971,11 @@ export function FloatingWaitingApprovalCard({
               <span>
                 {floatingAllEconomyBlocked
                   ? '全切 Flash'
-                  : floatingAnyNotFlash
-                    ? `全切 Flash${floatingDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(floatingDeltaCny))})` : ''}`
-                    : `全切旗舰${floatingDeltaCny > 0.005 ? ` (+¥${formatCostCny(floatingDeltaCny)})` : ''}`}
+                  : floatingAllQualityBlocked
+                    ? '全切旗舰'
+                    : floatingAnyNotFlash
+                      ? `全切 Flash${floatingDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(floatingDeltaCny))})` : ''}`
+                      : `全切旗舰${floatingDeltaCny > 0.005 ? ` (+¥${formatCostCny(floatingDeltaCny)})` : ''}`}
               </span>
             </button>
           )}

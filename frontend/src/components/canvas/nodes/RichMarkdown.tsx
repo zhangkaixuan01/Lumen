@@ -1,6 +1,6 @@
 import {
-  Fragment,
   type ReactNode,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -8,6 +8,8 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import {
   ArrowLeft,
   Bold,
@@ -19,10 +21,18 @@ import {
   Minus,
   Pilcrow,
 } from 'lucide-react';
+import {
+  MarkdownCodeBlock,
+  MarkdownTableBlock,
+  SafeMarkdownImage,
+  SafeMarkdownLink,
+} from '@/components/common/MarkdownBlocks';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
+
+const REMARK_PLUGINS = [remarkGfm];
 
 // ============================================================================
 // 1. Markdown <-> Safe HTML & React Renderer (H1/H2/H3, Bold, Italic, Lists, HR)
@@ -42,12 +52,43 @@ function renderInlineHtml(escaped: string): string {
   // Bold **text** or __text__
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  // Strikethrough ~~text~~
+  out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
   // Italic *text* or _text_
   out = out.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
   out = out.replace(/(^|[^a-zA-Z0-9])_([^_\n]+)_(?=[^a-zA-Z0-9]|$)/g, '$1<em>$2</em>');
   // Inline code `code`
   out = out.replace(/`([^`\n]+)`/g, '<code>$1</code>');
   return out;
+}
+
+function splitMarkdownTableRow(row: string): string[] {
+  let trimmed = row.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let cur = '';
+  for (let idx = 0; idx < trimmed.length; idx++) {
+    const ch = trimmed[idx];
+    if (ch === '\\' && idx + 1 < trimmed.length && trimmed[idx + 1] === '|') {
+      cur += '|';
+      idx++;
+    } else if (ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isMarkdownTableDelimiter(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-')) return false;
+  const cells = splitMarkdownTableRow(trimmed);
+  return cells.length >= 1 && cells.every((c) => /^:?-{1,}:?$/.test(c));
 }
 
 function markdownToEditorHtml(md: string): string {
@@ -65,9 +106,70 @@ function markdownToEditorHtml(md: string): string {
     const trimmed = line.trim();
 
     if (!trimmed) {
-      // Preserve intentional blank lines between paragraphs only sparingly
       i++;
       continue;
+    }
+
+    // Fenced code block ```
+    const fenceMatch = /^```([A-Za-z0-9_+#.-]*)\s*$/.exec(trimmed);
+    if (fenceMatch) {
+      const lang = fenceMatch[1] || '';
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const langAttr = lang ? ` data-lang="${escapeHtml(lang)}"` : '';
+      htmlParts.push(`<pre${langAttr}><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+      continue;
+    }
+
+    // GFM Table (header row + delimiter row + optional body rows)
+    if (
+      trimmed.includes('|') &&
+      i + 1 < lines.length &&
+      isMarkdownTableDelimiter(lines[i + 1])
+    ) {
+      const headerCells = splitMarkdownTableRow(trimmed);
+      const delimCells = splitMarkdownTableRow(lines[i + 1]);
+      if (
+        delimCells.length === headerCells.length &&
+        (headerCells.length >= 2 || lines[i + 1].includes('|'))
+      ) {
+        const colCount = Math.max(headerCells.length, 1);
+        i += 2;
+        const bodyRows: string[][] = [];
+        while (i < lines.length) {
+          const bTrim = lines[i].trim();
+          if (!bTrim || !bTrim.includes('|')) break;
+          if (/^(#{1,6}\s+|```|(-{3,}|\*{3,}|_{3,})$)/.test(bTrim)) break;
+          bodyRows.push(splitMarkdownTableRow(bTrim));
+          i++;
+        }
+        const pad = (cells: string[]) => {
+          const res = cells.slice(0, colCount);
+          while (res.length < colCount) res.push('');
+          return res;
+        };
+        const thead = `<thead><tr>${pad(headerCells)
+          .map((c) => `<th>${renderInlineHtml(escapeHtml(c))}</th>`)
+          .join('')}</tr></thead>`;
+        const tbody =
+          bodyRows.length > 0
+            ? `<tbody>${bodyRows
+                .map(
+                  (r) =>
+                    `<tr>${pad(r)
+                      .map((c) => `<td>${renderInlineHtml(escapeHtml(c))}</td>`)
+                      .join('')}</tr>`,
+                )
+                .join('')}</tbody>`
+            : '';
+        htmlParts.push(`<table>${thead}${tbody}</table>`);
+        continue;
+      }
     }
 
     // Horizontal rule
@@ -83,6 +185,21 @@ function markdownToEditorHtml(md: string): string {
       const lvl = hMatch[1].length;
       htmlParts.push(`<h${lvl}>${renderInlineHtml(escapeHtml(hMatch[2]))}</h${lvl}>`);
       i++;
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const qLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      htmlParts.push(
+        `<blockquote>${qLines
+          .map((ql) => `<p>${renderInlineHtml(escapeHtml(ql))}</p>`)
+          .join('')}</blockquote>`,
+      );
       continue;
     }
 
@@ -147,6 +264,12 @@ function serializeInlineNodes(node: Node): string {
     return inner.trim() ? `\`${inner}\`` : '';
   }
 
+  if ((tag === 'del' || tag === 's') && inner.trim()) {
+    const lead = inner.match(/^\s*/)?.[0] ?? '';
+    const trail = inner.match(/\s*$/)?.[0] ?? '';
+    return `${lead}~~${inner.trim()}~~${trail}`;
+  }
+
   let wrapped = inner;
   if (isBold && isItalic && wrapped.trim()) {
     const lead = wrapped.match(/^\s*/)?.[0] ?? '';
@@ -162,6 +285,44 @@ function serializeInlineNodes(node: Node): string {
     wrapped = `${lead}*${wrapped.trim()}*${trail}`;
   }
   return wrapped;
+}
+
+function extractPreCodeText(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return (node.textContent || '').replace(/\u00a0/g, ' ');
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const el = node as HTMLElement;
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'br') return '\n';
+  const isBlock = tag === 'div' || tag === 'p' || tag === 'li';
+  const childNodes = Array.from(el.childNodes);
+  if (
+    isBlock &&
+    childNodes.length === 1 &&
+    childNodes[0].nodeType === Node.ELEMENT_NODE &&
+    (childNodes[0] as HTMLElement).tagName.toLowerCase() === 'br'
+  ) {
+    return '';
+  }
+  let out = '';
+  for (let idx = 0; idx < childNodes.length; idx += 1) {
+    const child = childNodes[idx];
+    const isChildBlock =
+      child.nodeType === Node.ELEMENT_NODE &&
+      ['div', 'p', 'li'].includes((child as HTMLElement).tagName.toLowerCase());
+    const chunk = extractPreCodeText(child);
+    if (isChildBlock) {
+      if (out && !out.endsWith('\n')) out += '\n';
+      out += chunk;
+      if (idx < childNodes.length - 1 && (chunk === '' || !out.endsWith('\n'))) {
+        out += '\n';
+      }
+    } else {
+      out += chunk;
+    }
+  }
+  return out;
 }
 
 export function editorDomToMarkdown(root: HTMLElement): string {
@@ -219,10 +380,63 @@ export function editorDomToMarkdown(root: HTMLElement): string {
       return;
     }
 
-    if (tag === 'p' || tag === 'div' || tag === 'blockquote') {
+    if (tag === 'pre') {
+      const lang = (h.getAttribute('data-lang') || '').trim();
+      const codeText = extractPreCodeText(h).replace(/\n+$/, '');
+      blocks.push(`\`\`\`${lang}\n${codeText}\n\`\`\``);
+      return;
+    }
+
+    if (tag === 'table') {
+      const escCell = (raw: string) =>
+        raw
+          .replace(/\r?\n+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/\|/g, '\\|');
+      const headerRowEl = h.querySelector('thead tr');
+      const bodyRowEls = Array.from(h.querySelectorAll('tbody tr'));
+      const allRowEls =
+        headerRowEl || bodyRowEls.length > 0
+          ? [...(headerRowEl ? [headerRowEl] : []), ...bodyRowEls]
+          : Array.from(h.querySelectorAll('tr'));
+      if (allRowEls.length === 0) return;
+      const matrix = allRowEls.map((tr) =>
+        Array.from(tr.children)
+          .filter((c) => ['th', 'td'].includes(c.tagName.toLowerCase()))
+          .map((cell) => escCell(Array.from(cell.childNodes).map(serializeInlineNodes).join(''))),
+      );
+      const colCount = Math.max(...matrix.map((r) => r.length), 1);
+      const pad = (r: string[]) => {
+        const copy = r.slice(0, colCount);
+        while (copy.length < colCount) copy.push('');
+        return `| ${copy.join(' | ')} |`;
+      };
+      const [head, ...rest] = matrix;
+      const sep = `| ${Array(colCount).fill('---').join(' | ')} |`;
+      blocks.push([pad(head), sep, ...rest.map(pad)].join('\n'));
+      return;
+    }
+
+    if (tag === 'blockquote') {
+      const qLines = Array.from(h.childNodes)
+        .map((c) => {
+          if (c.nodeType === Node.ELEMENT_NODE && c.nodeName.toLowerCase() === 'p') {
+            return Array.from(c.childNodes).map(serializeInlineNodes).join('').trim();
+          }
+          return serializeInlineNodes(c).trim();
+        })
+        .filter(Boolean);
+      if (qLines.length > 0) {
+        blocks.push(qLines.map((l) => `> ${l}`).join('\n'));
+      }
+      return;
+    }
+
+    if (tag === 'p' || tag === 'div') {
       // Check if container wraps nested block elements
       const hasNestedBlocks = Array.from(h.children).some((c) =>
-        ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'hr'].includes(
+        ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'hr', 'table', 'pre', 'blockquote'].includes(
           c.tagName.toLowerCase(),
         ),
       );
@@ -254,209 +468,116 @@ export function editorDomToMarkdown(root: HTMLElement): string {
 }
 
 // ============================================================================
-// 2. React RichMarkdownView (Safe, Styled Renderer for Canvas Text Cards)
+// 2. React RichMarkdownView (Safe, GFM Renderer for Canvas Text Cards)
 // ============================================================================
 
-function parseInlineReact(text: string): ReactNode[] {
-  const tokenRe =
-    /(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|(?<![a-zA-Z0-9_])_[^_\n]+_(?![a-zA-Z0-9_])|`[^`\n]+`)/g;
-  const parts: ReactNode[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let keyIdx = 0;
+const CANVAS_MD_COMPONENTS: Components = {
+  p: ({ children }) => <p className="whitespace-pre-wrap break-words leading-relaxed">{children}</p>,
+  h1: ({ children }) => (
+    <h1 className="text-[16px] font-semibold leading-snug tracking-tight text-fg">{children}</h1>
+  ),
+  h2: ({ children }) => (
+    <h2 className="text-[14px] font-semibold leading-snug text-fg">{children}</h2>
+  ),
+  h3: ({ children }) => (
+    <h3 className="text-[13px] font-semibold leading-snug text-fg">{children}</h3>
+  ),
+  h4: ({ children }) => (
+    <h4 className="text-[13px] font-semibold leading-snug text-fg">{children}</h4>
+  ),
+  h5: ({ children }) => (
+    <h5 className="text-[12px] font-semibold leading-snug text-fg">{children}</h5>
+  ),
+  h6: ({ children }) => (
+    <h6 className="text-[12px] font-semibold leading-snug text-fg-muted">{children}</h6>
+  ),
+  ul: ({ children, className }) => (
+    <ul
+      className={`${
+        className?.includes('contains-task-list') ? 'list-none pl-1' : 'list-disc pl-4.5'
+      } space-y-1 [&_ul]:mt-1 [&_ol]:mt-1`}
+    >
+      {children}
+    </ul>
+  ),
+  ol: ({ children }) => (
+    <ol className="list-decimal space-y-1 pl-4.5 [&_ul]:mt-1 [&_ol]:mt-1">{children}</ol>
+  ),
+  li: ({ children, className }) => (
+    <li
+      className={`leading-relaxed ${
+        className?.includes('task-list-item') ? 'list-none relative pl-5' : ''
+      }`}
+    >
+      {children}
+    </li>
+  ),
+  input: ({ type, checked }) => {
+    if (type !== 'checkbox') return null;
+    return (
+      <input
+        type="checkbox"
+        checked={Boolean(checked)}
+        readOnly
+        disabled
+        className="-ml-5 mr-1.5 inline-block h-3.5 w-3.5 rounded-[4px] align-middle accent-accent"
+      />
+    );
+  },
+  blockquote: ({ children }) => (
+    <blockquote className="my-1.5 space-y-1 rounded-r-[6px] border-l-2 border-accent/45 bg-control/35 py-1 pr-2 pl-2.5 text-fg-muted">
+      {children}
+    </blockquote>
+  ),
+  hr: () => <hr className="my-2.5 border-line-strong" />,
+  strong: ({ children }) => <strong className="font-semibold text-fg">{children}</strong>,
+  em: ({ children }) => <em className="italic">{children}</em>,
+  del: ({ children }) => <del className="text-fg-faint line-through">{children}</del>,
+  a: ({ href, children }) => (
+    <SafeMarkdownLink href={href} inCanvasNode>
+      {children}
+    </SafeMarkdownLink>
+  ),
+  img: ({ src, alt }) => <SafeMarkdownImage src={src} alt={alt} inCanvasNode />,
+  pre: ({ children }) => (
+    <MarkdownCodeBlock compact inCanvasNode>
+      {children}
+    </MarkdownCodeBlock>
+  ),
+  code: ({ className, children }) => (
+    <code
+      className={
+        className
+          ? `${className} rounded-[5px] bg-black/[0.06] px-1 py-0.5 font-mono text-[12px] dark:bg-white/[0.08]`
+          : 'rounded-[5px] bg-black/[0.06] px-1 py-0.5 font-mono text-[12px] dark:bg-white/[0.08]'
+      }
+    >
+      {children}
+    </code>
+  ),
+  table: ({ children }) => (
+    <MarkdownTableBlock compact inCanvasNode>
+      {children}
+    </MarkdownTableBlock>
+  ),
+};
 
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    keyIdx++;
-    if (token.startsWith('***') && token.endsWith('***')) {
-      parts.push(
-        <strong key={keyIdx} className="font-semibold text-fg">
-          <em className="italic">{token.slice(3, -3)}</em>
-        </strong>,
-      );
-    } else if (
-      (token.startsWith('**') && token.endsWith('**')) ||
-      (token.startsWith('__') && token.endsWith('__'))
-    ) {
-      parts.push(
-        <strong key={keyIdx} className="font-semibold text-fg">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (
-      (token.startsWith('*') && token.endsWith('*')) ||
-      (token.startsWith('_') && token.endsWith('_'))
-    ) {
-      parts.push(
-        <em key={keyIdx} className="italic">
-          {token.slice(1, -1)}
-        </em>,
-      );
-    } else if (token.startsWith('`') && token.endsWith('`')) {
-      parts.push(
-        <code
-          key={keyIdx}
-          className="rounded-[5px] bg-black/[0.06] px-1 py-0.5 font-mono text-[12px] dark:bg-white/[0.08]"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    }
-    lastIndex = match.index + token.length;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-  return parts;
-}
-
-export function RichMarkdownView({
+export const RichMarkdownView = memo(function RichMarkdownView({
   text,
   className = '',
 }: {
   text: string;
   className?: string;
 }) {
-  const lines = (text || '').replace(/\r\n/g, '\n').split('\n');
-  const elements: ReactNode[] = [];
-  let i = 0;
-  let blockKey = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    blockKey++;
-
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      elements.push(<hr key={blockKey} className="my-2.5 border-line-strong" />);
-      i++;
-      continue;
-    }
-
-    const hMatch = /^(#{1,6})\s+(.*)$/.exec(trimmed);
-    if (hMatch) {
-      const level = hMatch[1].length;
-      const content = parseInlineReact(hMatch[2]);
-      if (level === 1) {
-        elements.push(
-          <h1
-            key={blockKey}
-            className="text-[16px] font-semibold leading-snug tracking-tight text-fg"
-          >
-            {content}
-          </h1>,
-        );
-      } else if (level === 2) {
-        elements.push(
-          <h2 key={blockKey} className="text-[14px] font-semibold leading-snug text-fg">
-            {content}
-          </h2>,
-        );
-      } else if (level === 3) {
-        elements.push(
-          <h3 key={blockKey} className="text-[13px] font-semibold leading-snug text-fg">
-            {content}
-          </h3>,
-        );
-      } else if (level === 4) {
-        elements.push(
-          <h4 key={blockKey} className="text-[13px] font-semibold leading-snug text-fg">
-            {content}
-          </h4>,
-        );
-      } else if (level === 5) {
-        elements.push(
-          <h5 key={blockKey} className="text-[12px] font-semibold leading-snug text-fg">
-            {content}
-          </h5>,
-        );
-      } else {
-        elements.push(
-          <h6 key={blockKey} className="text-[12px] font-semibold leading-snug text-fg-muted">
-            {content}
-          </h6>,
-        );
-      }
-      i++;
-      continue;
-    }
-
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*+]\s+/, ''));
-        i++;
-      }
-      elements.push(
-        <ul key={blockKey} className="list-disc space-y-1 pl-4.5">
-          {items.map((item, idx) => (
-            <li key={idx} className="leading-relaxed">
-              {parseInlineReact(item)}
-            </li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
-        i++;
-      }
-      elements.push(
-        <ol key={blockKey} className="list-decimal space-y-1 pl-4.5">
-          {items.map((item, idx) => (
-            <li key={idx} className="leading-relaxed">
-              {parseInlineReact(item)}
-            </li>
-          ))}
-        </ol>,
-      );
-      continue;
-    }
-
-    // Collect consecutive normal lines into one paragraph
-    const paraLines: string[] = [line];
-    i++;
-    while (
-      i < lines.length &&
-      lines[i].trim() !== '' &&
-      !/^(#{1,6}\s+|[-*+]\s+|\d+\.\s+|(-{3,}|\*{3,}|_{3,})$)/.test(lines[i].trim())
-    ) {
-      paraLines.push(lines[i]);
-      i++;
-    }
-
-    elements.push(
-      <p key={blockKey} className="leading-relaxed">
-        {paraLines.map((pl, idx) => (
-          <Fragment key={idx}>
-            {idx > 0 && <br />}
-            {parseInlineReact(pl)}
-          </Fragment>
-        ))}
-      </p>,
-    );
-  }
-
+  const normalized = (text || '').replace(/\r\n/g, '\n');
   return (
     <div className={`space-y-1.5 text-[13px] text-fg-muted ${className}`}>
-      {elements}
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={CANVAS_MD_COMPONENTS}>
+        {normalized}
+      </ReactMarkdown>
     </div>
   );
-}
+});
 
 // ============================================================================
 // 3. Shared WYSIWYG Helper (Inline & Fullscreen Rich Editors)

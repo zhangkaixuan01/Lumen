@@ -139,7 +139,7 @@ def test_seedream_5_5_transparent_rgba_enforces_png() -> None:
             ratio="16:9",
         )
     )
-    assert wide_kwargs["size"] == "2560x1440"
+    assert wide_kwargs["size"] == "2816x1584"
 
     tall_kwargs = provider.build_request_kwargs(
         ImageGenerationRequest(
@@ -149,7 +149,7 @@ def test_seedream_5_5_transparent_rgba_enforces_png() -> None:
             ratio="9:16",
         )
     )
-    assert tall_kwargs["size"] == "2880x5120"
+    assert tall_kwargs["size"] == "2160x3840"
 
 
 def test_seedance_2_5_guardrails() -> None:

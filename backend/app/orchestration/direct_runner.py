@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import copy
 import inspect
 import io
 import logging
 import math
 import re
+import subprocess
 import tempfile
 import wave
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image, ImageChops, ImageFilter
 from sqlalchemy import select
@@ -73,15 +75,46 @@ from app.providers.volcengine.audio import (
     is_seed_audio_1_5_model,
 )
 from app.storage import StorageProvider
+from app.storage.auth import is_internal_storage_url
 
 logger = logging.getLogger(__name__)
 
+MAX_SPAWNED_LAYER_NODES = 20
 MAX_TOTAL_INLINE_BYTES_SEEDANCE = 35 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5 = 60 * 1024 * 1024
 _SEED_AUDIO_1_5_SEPARATE_MAX_BYTES = 90 * 1024 * 1024
+_SEED_AUDIO_1_5_TA2A_MAX_BYTES = 15 * 1024 * 1024
+_SEED_AUDIO_1_5_TI2A_MAX_BYTES = 10 * 1024 * 1024
+_SEED_AUDIO_1_5_MAX_VIDEO_PIXELS = 2_086_876
 MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5_SEPARATE = (
     int(_SEED_AUDIO_1_5_SEPARATE_MAX_BYTES * 4 / 3) + 4096
 )
+_SA15_SUPPORTED_AUDIO_MIMES = frozenset(
+    {"audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3"}
+)
+_SA15_UNSUPPORTED_REMOTE_AUDIO_EXTS = frozenset(
+    {".ogg", ".opus", ".oga", ".m4a", ".mp4", ".aac", ".flac", ".webm", ".wma", ".amr", ".aiff", ".aif"}
+)
+_LAYER_DECOMP_UNSUPPORTED_IMAGE_EXTS = frozenset(
+    {".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif", ".avif"}
+)
+_DEFAULT_AUTO_LAYER_PROMPTS = frozenset(
+    {
+        "图层拆解",
+        "自动拆层",
+        "智能拆层",
+        "全图拆层",
+        "自动图层拆解",
+        "拆层",
+        "layer decomposition",
+        "auto",
+        "图片",
+        "新建图片",
+        "未命名",
+    }
+)
+_QUOTE_SPAN_RE = re.compile(r'“[^”\n]*”|‘[^’\n]*’|"[^"\n]*"|「[^」\n]*」|『[^』\n]*』')
+_SPATIAL_TAG_SPAN_RE = re.compile(r"<(?:point|bbox)>.*?</(?:point|bbox)>", re.IGNORECASE | re.DOTALL)
 _SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR = (
     "Seed Audio 1.5 参考视频/翻配仅支持公网 HTTP(S) 或 tos:// 链接，"
     "当前本地存储视频无法通过 Base64 上传，请配置公网访问地址或云存储/TOS 后重试"
@@ -101,6 +134,46 @@ _RAW_ARK_ASSET_LEAK_RE = re.compile(
     r"asset://[^\s\"'<>，。,；;）)]+|asset-[0-9]{4,}[^\s\"'<>，。,；;）)]*"
 )
 _CANONICAL_MODALITY_TOKEN_RE = re.compile(r"^(?:图片|视频|音频)\s*\d+$")
+
+
+def _is_seedream_5_5_model(model_id: str | None) -> bool:
+    try:
+        from app.providers.volcengine import image as _volc_img
+
+        fn = getattr(_volc_img, "is_seedream_5_5_model", None)
+        if callable(fn):
+            return bool(fn(model_id))
+    except Exception:
+        pass
+    low = (model_id or "").strip().lower()
+    if ":" in low:
+        low = low.split(":", 1)[1].strip()
+    return (
+        "seedream-5-5" in low
+        or "seedream-5.5" in low
+        or "seedream5.5" in low
+        or "seedream5-5" in low
+    )
+
+
+def _is_seedream_5_0_model(model_id: str | None) -> bool:
+    try:
+        from app.providers.volcengine import image as _volc_img
+
+        fn = getattr(_volc_img, "is_seedream_5_0_model", None)
+        if callable(fn):
+            return bool(fn(model_id))
+    except Exception:
+        pass
+    low = (model_id or "").strip().lower()
+    if ":" in low:
+        low = low.split(":", 1)[1].strip()
+    return (
+        "seedream-5-0" in low
+        or "seedream-5.0" in low
+        or "seedream5.0" in low
+        or "seedream5-0" in low
+    )
 
 
 def _is_seedance_2_0_model(model_spec: str | None) -> bool:
@@ -227,11 +300,18 @@ def _substitute_at_tokens_in_place(
     token_map: dict[str, str],
     *,
     preserve_tokens: Sequence[str] | None = None,
+    skip_quotes: bool = False,
+    skip_spatial_tags: bool = False,
+    character_tokens: set[str] | frozenset[str] | None = None,
+    prevent_numeric_adhesion: bool = False,
 ) -> str:
     """Deterministically replace explicit `@<label>` mentions in-place without prepending headers.
 
     Uses a single-pass longest-first alternation regex so longer names (mapped or preserved)
-    never get partially corrupted by shorter prefixes.
+    never get partially corrupted by shorter prefixes. Optionally protects quoted dialogue
+    (`skip_quotes=True`) and `<point>`/`<bbox>` tags (`skip_spatial_tags=True`), formats
+    character bindings as `角色（@图片N/@音频N）` (avoiding doubling when already inside parens),
+    and avoids bare numeric adhesion (`@图片1跑向` -> `节点名（@图片1）跑向`).
     """
     if not text or "@" not in text or not token_map:
         return text
@@ -248,6 +328,19 @@ def _substitute_at_tokens_in_place(
         if p_clean and p_clean.lower() not in lower_map:
             lower_map[p_clean.lower()] = None
 
+    char_keys_low = {
+        (ck or "").strip().lstrip("@").strip().lower()
+        for ck in (character_tokens or ())
+        if (ck or "").strip().lstrip("@").strip()
+    }
+    protected_spans: list[tuple[int, int]] = []
+    if skip_quotes:
+        for qm in _QUOTE_SPAN_RE.finditer(text):
+            protected_spans.append((qm.start(), qm.end()))
+    if skip_spatial_tags:
+        for sm in _SPATIAL_TAG_SPAN_RE.finditer(text):
+            protected_spans.append((sm.start(), sm.end()))
+
     sorted_keys = sorted(lower_map.keys(), key=lambda s: (-len(s), s))
     pattern = re.compile(
         r"@(" + "|".join(re.escape(k) for k in sorted_keys) + r")(?![0-9a-zA-Z_])",
@@ -255,9 +348,43 @@ def _substitute_at_tokens_in_place(
     )
 
     def _repl(m: re.Match[str]) -> str:
-        hit_low = m.group(1).lower()
+        start_pos = m.start()
+        end_pos = m.end()
+        if protected_spans and any(ps <= start_pos < pe for ps, pe in protected_spans):
+            return m.group(0)
+        hit_raw = m.group(1)
+        hit_low = hit_raw.lower()
         target = lower_map.get(hit_low)
-        return target if target is not None else m.group(0)
+        if target is None:
+            return m.group(0)
+        prefix = text[:start_pos]
+        if hit_low in char_keys_low:
+            already_named_in_paren = bool(
+                re.search(
+                    rf"{re.escape(hit_raw)}\s*[（(][^）)\n]{{0,32}}$",
+                    prefix,
+                    re.IGNORECASE,
+                )
+            )
+            if already_named_in_paren:
+                return target
+            return f"{hit_raw}（{target}）"
+        if prevent_numeric_adhesion and target and target[-1].isdigit() and end_pos < len(text):
+            nxt_ch = text[end_pos]
+            if ("\u4e00" <= nxt_ch <= "\u9fff") or nxt_ch.isalnum():
+                if prefix.rstrip().endswith(("（", "(")):
+                    return target
+                already_named_in_paren = bool(
+                    re.search(
+                        rf"{re.escape(hit_raw)}\s*[（(][^）)\n]{{0,32}}$",
+                        prefix,
+                        re.IGNORECASE,
+                    )
+                )
+                if already_named_in_paren:
+                    return target
+                return f"{hit_raw}（{target}）"
+        return target
 
     return pattern.sub(_repl, text)
 
@@ -343,6 +470,72 @@ def compute_node_input_ref_mapping(
     eff_model = (model_spec or str((node.config or {}).get("model") or "")).strip()
     sorted_edges = sort_incoming_edges_deterministically(incoming_edges, nodes_by_id)
 
+    if node.node_type == "image":
+        is_layer_decomp = _coerce_bool(eff_params.get("layer_decomposition"), False)
+        img_out_i: list[str] = []
+        seen_img_keys_i: set[str] = set()
+        if isinstance(eff_params.get("reference_images"), list):
+            for tok in eff_params["reference_images"]:
+                ent = _resolve_param_ref_display_entry(
+                    tok, nodes_by_id, allow_ark_asset=False, fallback_label="参数参考图"
+                )
+                if ent is not None and ent[0] not in seen_img_keys_i:
+                    seen_img_keys_i.add(ent[0])
+                    img_out_i.append(ent[1])
+        for e in sorted_edges:
+            sn = nodes_by_id.get(e.source_node_id)
+            if sn is None or sn.node_type != "image":
+                continue
+            lbl = _sanitize_label_for_display(sn.title, "参考图")
+            key_u = str((sn.output or {}).get("url") or sn.id).strip()
+            if key_u not in seen_img_keys_i:
+                seen_img_keys_i.add(key_u)
+                img_out_i.append(lbl)
+        if not is_layer_decomp:
+            for mc in matched_cards or ():
+                if not isinstance(mc, dict):
+                    continue
+                cname = _sanitize_label_for_display(mc.get("name"), "")
+                if not cname:
+                    continue
+                c_refs = [
+                    str(u or "").strip()
+                    for u in list(mc.get("reference_image_urls") or [])
+                    if str(u or "").strip() and not str(u or "").strip().startswith(("asset://", "asset-"))
+                ]
+                unresolved_sids: list[str] = []
+                for raw_sid in list(mc.get("source_node_ids") or []):
+                    sid = str(raw_sid or "").strip()
+                    if not sid:
+                        continue
+                    s_nd = nodes_by_id.get(sid)
+                    if s_nd is not None:
+                        if s_nd.node_type == "image":
+                            su = str((s_nd.output or {}).get("url") or "").strip()
+                            if su and su not in c_refs:
+                                c_refs.append(su)
+                    else:
+                        unresolved_sids.append(sid)
+                if c_refs:
+                    for ru in c_refs:
+                        if ru not in seen_img_keys_i:
+                            seen_img_keys_i.add(ru)
+                            img_out_i.append(f"{cname}(角色卡)")
+                elif unresolved_sids:
+                    for sid in unresolved_sids:
+                        c_key = f"char_node:{sid}"
+                        if c_key not in seen_img_keys_i:
+                            seen_img_keys_i.add(c_key)
+                            img_out_i.append(f"{cname}(角色卡)")
+        return {
+            "images": img_out_i[:1] if is_layer_decomp else img_out_i[:10],
+            "videos": [],
+            "audios": [],
+            "first_frame": None,
+            "last_frame": None,
+            "use_frame_roles": False,
+        }
+
     if node.node_type == "video":
         eff_model_low = eff_model.lower()
         is_happywan = (
@@ -351,7 +544,6 @@ def compute_node_input_ref_mapping(
             or "happy-wan" in eff_model_low
         )
         is_seedance = not is_happywan
-        is_seedance_2_0 = is_seedance and _is_seedance_2_0_model(eff_model)
         raw_mode = str(
             eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or ""
         ).strip().lower()
@@ -609,11 +801,10 @@ def compute_node_input_ref_mapping(
 
         vid_out: list[str] = []
         seen_vid_keys: set[str] = set()
-        if not (is_seedance_2_0 and is_edit_or_extend):
-            for k, lbl in (*param_vid_entries, *edge_vid_entries):
-                if k not in seen_vid_keys:
-                    seen_vid_keys.add(k)
-                    vid_out.append(lbl)
+        for k, lbl in (*param_vid_entries, *edge_vid_entries):
+            if k not in seen_vid_keys:
+                seen_vid_keys.add(k)
+                vid_out.append(lbl)
 
         aud_out: list[str] = []
         seen_aud_keys: set[str] = set()
@@ -644,7 +835,7 @@ def compute_node_input_ref_mapping(
         else:
             eff_audio_task = "generate"
 
-        aud_out = []
+        aud_pairs: list[tuple[str, str]] = []
         seen_aud_keys = set()
         vid_out = []
         seen_vid_keys = set()
@@ -659,7 +850,7 @@ def compute_node_input_ref_mapping(
                 )
                 if ent is not None and ent[0] not in seen_aud_keys:
                     seen_aud_keys.add(ent[0])
-                    aud_out.append(ent[1])
+                    aud_pairs.append((ent[0], ent[1]))
 
         raw_ref_vid_single = str(eff_params.get("reference_video_url") or "").strip()
         raw_param_vids = (
@@ -707,7 +898,7 @@ def compute_node_input_ref_mapping(
             if sn.node_type == "audio":
                 if key_u not in seen_aud_keys:
                     seen_aud_keys.add(key_u)
-                    aud_out.append(lbl)
+                    aud_pairs.append((key_u, lbl))
             elif sn.node_type == "video":
                 if key_u not in seen_vid_keys:
                     seen_vid_keys.add(key_u)
@@ -717,18 +908,31 @@ def compute_node_input_ref_mapping(
                     seen_img_keys.add(key_u)
                     img_out.append(lbl)
 
-        explicit_voice = resolve_voice_preset(
-            eff_params.get("voice_id")
-            or eff_params.get("voice_type")
-            or eff_params.get("speaker")
-            or eff_params.get("voice")
+        raw_explicit_purpose_m = str(eff_params.get("purpose") or "").strip().lower()
+        node_prompt_m = str((node.config or {}).get("prompt") or "")
+        has_quoted_dialogue_m = bool(
+            _SA15_QUOTED_DIALOGUE_RE.search(node_prompt_m) or "{" in node_prompt_m
+        )
+        ignore_stale_voice_m = (
+            raw_explicit_purpose_m in ("music", "sfx") and not has_quoted_dialogue_m
+        )
+
+        explicit_voice = (
+            None
+            if ignore_stale_voice_m
+            else resolve_voice_preset(
+                eff_params.get("voice_id")
+                or eff_params.get("voice_type")
+                or eff_params.get("speaker")
+                or eff_params.get("voice")
+            )
         )
         if explicit_voice:
             explicit_voice = VOICE_PRESET_MAP.get(explicit_voice, explicit_voice)
 
         is_ti2a_image_connected = (
             bool(img_out)
-            and not aud_out
+            and not aud_pairs
             and not vid_out
             and eff_audio_task not in ("separate", "dubbing")
         )
@@ -738,6 +942,7 @@ def compute_node_input_ref_mapping(
         if (
             eff_audio_task not in ("separate", "dubbing")
             and matched_cards
+            and not ignore_stale_voice_m
             and not (is_ti2a_image_connected and not explicit_voice)
         ):
             char_voices: list[tuple[str, str]] = []
@@ -765,7 +970,7 @@ def compute_node_input_ref_mapping(
                                 voice_id_label = f"{cname}(音色)"
                             elif mv_uri and mv_uri not in seen_aud_keys:
                                 seen_aud_keys.add(mv_uri)
-                                aud_out.append(f"{cname}(音色)")
+                                aud_pairs.append((mv_uri, f"{cname}(音色)"))
                     elif len(char_voices) == 1:
                         voice_id_val = char_voices[0][1]
                         voice_id_label = f"{char_voices[0][0]}(音色)"
@@ -776,7 +981,7 @@ def compute_node_input_ref_mapping(
                             mv_uri = format_seed_audio_1_5_voice_uri(mv)
                             if mv_uri and mv_uri not in seen_aud_keys:
                                 seen_aud_keys.add(mv_uri)
-                                aud_out.append(f"{cname}(音色)")
+                                aud_pairs.append((mv_uri, f"{cname}(音色)"))
 
         if eff_audio_task in ("separate", "dubbing"):
             voice_id_val = None
@@ -784,14 +989,20 @@ def compute_node_input_ref_mapping(
 
         max_auds = 6 if is_sa15 else 3
         if is_sa15:
-            aud_out = aud_out[:max_auds]
             if voice_id_val:
                 ev_uri = format_seed_audio_1_5_voice_uri(voice_id_val)
-                if ev_uri and ev_uri not in seen_aud_keys:
-                    seen_aud_keys.add(ev_uri)
-                    aud_out.append(voice_id_label or f"音色:{voice_id_val}")
-            aud_out = aud_out[:max_auds]
+                if ev_uri and ev_uri in [k for k, _ in aud_pairs[:max_auds]]:
+                    aud_pairs = aud_pairs[:max_auds]
+                elif ev_uri:
+                    aud_pairs = aud_pairs[: max_auds - 1]
+                    aud_pairs.append((ev_uri, voice_id_label or f"音色:{voice_id_val}"))
+                else:
+                    aud_pairs = aud_pairs[:max_auds]
+            else:
+                aud_pairs = aud_pairs[:max_auds]
+            aud_out = [lbl for _, lbl in aud_pairs]
         else:
+            aud_out = [lbl for _, lbl in aud_pairs]
             if not aud_out and voice_id_val:
                 aud_out.append(voice_id_label or f"音色:{voice_id_val}")
             aud_out = aud_out[:max_auds]
@@ -858,10 +1069,16 @@ def format_node_input_ref_mapping(
         if mapping.get("last_frame"):
             parts.append(f"尾帧={mapping['last_frame']}")
         return ", ".join(parts)
-    is_audio = (node_type or "").strip().lower() == "audio"
+    nt_low = (node_type or "").strip().lower()
+    is_audio = nt_low == "audio"
+    is_image = nt_low == "image"
     imgs = list(mapping.get("images") or [])
     vids = list(mapping.get("videos") or [])
     auds = list(mapping.get("audios") or [])
+    if is_image:
+        for idx, lbl in enumerate(imgs, start=1):
+            parts.append(f"图{idx}={lbl}")
+        return ", ".join(parts)
     if is_audio:
         for lbl in imgs:
             parts.append(f"参考图={lbl}")
@@ -942,12 +1159,11 @@ async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
 
 
 def _format_srt_ts(sec: float) -> str:
-    sec = max(0.0, float(sec))
-    h = int(sec // 3600)
-    rem = sec - h * 3600
-    m = int(rem // 60)
-    s = rem - m * 60
-    return f"{h:02d}:{m:02d}:{s:05.2f}"
+    total_ms = max(0, int(round(max(0.0, float(sec)) * 1000.0)))
+    h, rem_ms = divmod(total_ms, 3_600_000)
+    m, rem_ms = divmod(rem_ms, 60_000)
+    s, ms = divmod(rem_ms, 1_000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 _SA15_CONSTRAINT_LINE_RE = re.compile(r"【[^】]*(?:录音约束|约束|朗读规则|整体要求)[^】]*】[^\n]*")
@@ -972,9 +1188,22 @@ _SA15_QUOTED_DIALOGUE_RE = re.compile(
 _SA15_END_OF_TIMESTAMP_RE = re.compile(r"<\s*end_of_timestamp\s*>", re.IGNORECASE)
 _SA15_PAREN_CUE_RE = re.compile(r"[（(][^）)]{0,80}[）)]")
 _SA15_PUNCT_SPACE_RE = re.compile(r"[\s，,。\.、；;：:！!？\?—\-…·~～/\\|]+")
+_SA15_SPEAKER_VERB_QUOTE_RE = re.compile(
+    r"^\s*(?:@?[^\s，,。\.！？!?；;：:]{1,16})(?:[（(][^）)]{1,40}[）)])?"
+    r"[^\n，,。\.！？!?；;]{0,12}(?:说道|开口道|轻声道|低声道|大喊|喊道|问道|答道|念道|喃喃道|说|喊|问|念|唱|低语)"
+    r"\s*[：:]?\s*(?:“[^”]+”|\"[^\"]+\"|「[^」]+」|『[^』]+』)\s*[。！？!?.…]*\s*$",
+    re.MULTILINE,
+)
 _SA15_META_INSTRUCTION_LINE_RE = re.compile(
     r"(?:"
     r"只朗读引号内台词|其余指示不朗读|不要朗读|切勿朗读|勿朗读|禁止|严禁|避免|不得|切忌"
+    r"|^\s*(?:[-*•\d.、]+\s*)?(?:要求|整体要求|约束|录音约束|朗读规则|规则|注意|提示|风格|氛围|背景|环境音|音效|配乐|BGM|音色|语速|情绪|人设|设定|说明|备注)\s*[：:]"
+    r")",
+    re.IGNORECASE,
+)
+_SA15_UNQUOTED_META_LINE_RE = re.compile(
+    r"(?:"
+    r"只朗读引号内台词|其余指示不朗读|不要朗读|切勿朗读|勿朗读"
     r"|^\s*(?:[-*•\d.、]+\s*)?(?:要求|整体要求|约束|录音约束|朗读规则|规则|注意|提示|风格|氛围|背景|环境音|音效|配乐|BGM|音色|语速|情绪|人设|设定|说明|备注)\s*[：:]"
     r")",
     re.IGNORECASE,
@@ -991,7 +1220,11 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
         or _SA15_NON_DIALOGUE_HEADER_RE.search(raw)
         or _SA15_DIALOGUE_HEADER_RE.search(raw)
         or re.search(r"\[\s*\d+(?:\.\d+)?s?\s*[-:~：]\s*\d+(?:\.\d+)?s?\s*\]", raw)
-        or re.search(r"[：:]\s*(?:“[^”]+”|\"[^\"]+\"|「[^」]+」|『[^』]+』)", raw)
+        or re.search(
+            r"^\s*(?:@?[^\s：:（(]{1,24})(?:\s*[（(][^）)]{1,40}[）)])?\s*[：:]\s*(?:“[^”]+”|\"[^\"]+\"|「[^」]+」|『[^』]+』)\s*[。！？!?.…]*\s*$",
+            raw,
+            re.MULTILINE,
+        )
     )
     looks_like_script = force_strip or has_script_markers
     if not looks_like_script:
@@ -1045,16 +1278,38 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
         kept_lines.append(st)
 
     candidate_text = "\n".join(kept_lines).strip()
-    quoted_segments: list[str] = []
-    for m in _SA15_QUOTED_DIALOGUE_RE.finditer(candidate_text):
-        seg = next((g for g in m.groups() if g), "").strip()
-        if not seg:
-            continue
-        if seg in ("只朗读引号内台词", "只朗读引号内台词，其余指示不朗读"):
-            continue
-        quoted_segments.append(seg)
-    if quoted_segments:
-        return "\n".join(quoted_segments)
+    should_extract_quotes_exclusively = has_script_markers or bool(
+        _SA15_SPEAKER_VERB_QUOTE_RE.search(candidate_text)
+    )
+    if should_extract_quotes_exclusively:
+        extracted_lines: list[str] = []
+        for st in kept_lines:
+            if st.startswith("[") and st.endswith("]"):
+                continue
+            line_quotes = [
+                next((g for g in m.groups() if g), "").strip()
+                for m in _SA15_QUOTED_DIALOGUE_RE.finditer(st)
+            ]
+            meaningful_quotes = [
+                q
+                for q in line_quotes
+                if q and q not in ("只朗读引号内台词", "只朗读引号内台词，其余指示不朗读")
+            ]
+            if meaningful_quotes:
+                outside_full = _SA15_QUOTED_DIALOGUE_RE.sub("", st).strip()
+                if _SA15_META_INSTRUCTION_LINE_RE.search(outside_full):
+                    continue
+                extracted_lines.extend(meaningful_quotes)
+                continue
+            s1 = _SA15_TIMESTAMP_PREFIX_RE.sub("", st).strip()
+            if not s1 or _SA15_UNQUOTED_META_LINE_RE.search(s1):
+                continue
+            if has_script_markers:
+                s1 = _SA15_SPEAKER_PREFIX_RE.sub("", s1).strip()
+            if s1 and "只朗读引号内台词" not in s1:
+                extracted_lines.append(s1)
+        if extracted_lines:
+            return "\n".join(extracted_lines)
 
     stripped_lines: list[str] = []
     for st in kept_lines:
@@ -1068,6 +1323,52 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
     return "\n".join(stripped_lines).strip() or cleaned.strip() or raw
 
 
+def _compact_audio_subtitle_payload(raw_subtitle: Any) -> dict[str, Any] | None:
+    """Persist a compact, version-safe `{"sentences": [...]}` payload from raw vendor subtitle metadata."""
+    entries: list[Any] = []
+    from_ms_key = False
+    if isinstance(raw_subtitle, list):
+        entries = raw_subtitle
+    elif isinstance(raw_subtitle, dict):
+        if raw_subtitle.get("sentences"):
+            entries = list(raw_subtitle["sentences"])
+            from_ms_key = True
+        elif raw_subtitle.get("utterances"):
+            entries = list(raw_subtitle["utterances"])
+            from_ms_key = True
+        else:
+            entries = list(raw_subtitle.get("segments") or raw_subtitle.get("list") or [])
+    compact: list[dict[str, Any]] = []
+    for item in entries[:400]:
+        if not isinstance(item, dict):
+            continue
+        txt = str(item.get("text") or item.get("word") or "").strip()
+        if not txt:
+            continue
+        has_ms_field = any(k in item for k in ("start_time", "begin_time", "end_time"))
+        st = item.get("start_time", item.get("begin_time", item.get("start")))
+        ed = item.get("end_time", item.get("end"))
+        if st is None or ed is None:
+            continue
+        if from_ms_key or has_ms_field:
+            compact.append({"text": txt[:400], "start_time": st, "end_time": ed})
+        else:
+            compact.append({"text": txt[:400], "start": st, "end": ed})
+    if not compact:
+        return None
+    return {"sentences": compact} if (from_ms_key or "start_time" in compact[0]) else {"segments": compact}
+
+
+def _is_raw_int_ts(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, str):
+        return val.strip().isdigit()
+    return False
+
+
 def _build_subtitle_markdown(
     text: str,
     *,
@@ -1075,29 +1376,60 @@ def _build_subtitle_markdown(
     total_duration: Any = None,
     strip_stage_directions: bool = False,
 ) -> str:
-    """Build timecoded SRT subtitle lines, preferring real Volcengine TTS utterance timestamps when available."""
+    """Build timecoded SRT subtitle lines, preferring real Volcengine TTS sentence/utterance timestamps."""
     lines = ["# 音频字幕 (SRT 时间轴)\n"]
     segments: list[tuple[float, float, str]] = []
     utterances: list[Any] = []
     if isinstance(raw_subtitle, list):
         utterances = raw_subtitle
     elif isinstance(raw_subtitle, dict):
-        utterances = list(
-            raw_subtitle.get("utterances") or raw_subtitle.get("segments") or raw_subtitle.get("list") or []
-        )
+        if raw_subtitle.get("sentences"):
+            utterances = list(raw_subtitle["sentences"])
+        elif raw_subtitle.get("utterances"):
+            utterances = list(raw_subtitle["utterances"])
+        else:
+            utterances = list(
+                raw_subtitle.get("segments") or raw_subtitle.get("list") or []
+            )
 
+    tot_dur_hint = _safe_num(total_duration, 0.0)
+
+    raw_entries: list[tuple[float, float, str, bool, bool]] = []
     for utt in utterances:
         if not isinstance(utt, dict):
             continue
         seg_txt = str(utt.get("text") or utt.get("word") or "").strip()
         if not seg_txt:
             continue
+        has_ms_field = any(k in utt for k in ("start_time", "begin_time", "end_time"))
         raw_start = utt.get("start_time", utt.get("begin_time", utt.get("start")))
         raw_end = utt.get("end_time", utt.get("end"))
         if raw_start is not None and raw_end is not None:
             st_f = _safe_num(raw_start, 0.0)
             ed_f = _safe_num(raw_end, 0.0)
-            if ed_f > 3600.0 or st_f > 3600.0:
+            if ed_f > st_f:
+                is_int_pair = _is_raw_int_ts(raw_start) and _is_raw_int_ts(raw_end)
+                raw_entries.append((st_f, ed_f, seg_txt, has_ms_field, is_int_pair))
+
+    if raw_entries:
+        max_raw_ts = max(max(st, ed) for st, ed, _, _, _ in raw_entries)
+        any_ms_field = any(flag for _, _, _, flag, _ in raw_entries)
+        all_raw_int = all(is_int for _, _, _, _, is_int in raw_entries)
+        if tot_dur_hint > 0.0:
+            if max_raw_ts <= tot_dur_hint * 1.5:
+                use_ms = False
+            elif max_raw_ts > max(tot_dur_hint * 2.5, 10.0):
+                use_ms = True
+            else:
+                use_ms = False
+        else:
+            use_ms = (
+                (any_ms_field and all_raw_int)
+                or (all_raw_int and max_raw_ts >= 100.0)
+                or (max_raw_ts >= 3600.0)
+            )
+        for st_f, ed_f, seg_txt, _, _ in raw_entries:
+            if use_ms:
                 st_f /= 1000.0
                 ed_f /= 1000.0
             if ed_f > st_f:
@@ -1123,8 +1455,6 @@ def _build_subtitle_markdown(
     if not clauses:
         clauses = [spoken_source.strip() or "（无台词内容）"]
     tot_dur = _safe_num(total_duration, 0.0)
-    if tot_dur > 3600.0:
-        tot_dur /= 1000.0
     total_chars = max(1, sum(len(c) for c in clauses))
     cur_sec = 0.0
     for idx, cl in enumerate(clauses, start=1):
@@ -1156,6 +1486,7 @@ async def _encode_url_for_cloud_provider(
     requester_user_id: str | None = None,
     allow_base64: bool = True,
     allow_ark_asset: bool = False,
+    allow_tos_uri: bool = False,
     max_inline_bytes: int | None = None,
     raise_on_too_large: bool = False,
     inline_budget: _InlinePayloadBudget | None = None,
@@ -1166,7 +1497,14 @@ async def _encode_url_for_cloud_provider(
         return None
     if s.startswith("asset://"):
         return s if allow_ark_asset else None
-    if s.startswith(("tos://", "speaker://", "file://")):
+    if s.startswith("tos://"):
+        if allow_tos_uri:
+            return s
+        raise ValueError(
+            "tos:// 私有桶链接仅支持 Seed Audio 1.5 的参考视频 (video_url) 与自定义字幕 (custom_subtitle)，"
+            "Seedream / Seedance 及其他音频/图片槽位请使用公网 HTTP(S) 链接或本地上传"
+        )
+    if s.startswith(("speaker://", "file://")):
         return s
     if s.startswith("data:"):
         if not allow_base64:
@@ -1196,9 +1534,11 @@ async def _encode_url_for_cloud_provider(
     if raise_on_too_large and media is not None and media.data is None and media.size > eff_max_bytes:
         limit_mb = max(1, eff_max_bytes // (1024 * 1024))
         actual_mb = round(media.size / (1024 * 1024), 1)
+        is_img_too_big = (media.mime_type or "").startswith("image/")
+        media_cn = "图片" if is_img_too_big else "音频"
         raise ValueError(
-            f"音频文件体积（{actual_mb} MB）超出内联上传上限（{limit_mb} MB），"
-            "请压缩音频文件或配置公网对象存储/TOS URL 后重试"
+            f"{media_cn}文件体积（{actual_mb} MB）超出内联上传上限（{limit_mb} MB），"
+            f"请压缩{media_cn}文件或配置公网对象存储 URL 后重试"
         )
     return None
 
@@ -1213,6 +1553,7 @@ async def _resolve_ref_tokens_with_labels(
     requester_user_id: str | None = None,
     allow_base64: bool = True,
     allow_ark_asset: bool = False,
+    allow_tos_uri: bool | None = None,
     max_inline_bytes: int | None = None,
     raise_on_too_large: bool = False,
     disallowed_base64_error: str | None = None,
@@ -1221,6 +1562,14 @@ async def _resolve_ref_tokens_with_labels(
     """Resolve URLs, `data:` URIs, `asset://`, or node refs into `(cloud_url, matched_node_title)` pairs."""
     if not raw_items:
         return []
+    eff_allow_tos = (
+        allow_tos_uri
+        if allow_tos_uri is not None
+        else (
+            context_node.node_type == "audio"
+            and is_seed_audio_1_5_model(str((context_node.config or {}).get("model") or ""))
+        )
+    )
     canvas_nodes: list[CanvasNode] | None = None
     alias_reg: AliasRegistry | None = None
     resolved: list[tuple[str, str | None]] = []
@@ -1256,6 +1605,7 @@ async def _resolve_ref_tokens_with_labels(
                 requester_user_id=requester_user_id,
                 allow_base64=allow_base64,
                 allow_ark_asset=allow_ark_asset,
+                allow_tos_uri=eff_allow_tos,
                 max_inline_bytes=max_inline_bytes,
                 raise_on_too_large=raise_on_too_large,
                 inline_budget=inline_budget,
@@ -1320,6 +1670,7 @@ async def _resolve_ref_tokens_with_labels(
                     requester_user_id=requester_user_id,
                     allow_base64=allow_base64,
                     allow_ark_asset=allow_ark_asset,
+                    allow_tos_uri=eff_allow_tos,
                     max_inline_bytes=max_inline_bytes,
                     raise_on_too_large=raise_on_too_large,
                     inline_budget=inline_budget,
@@ -1343,6 +1694,7 @@ async def _resolve_ref_tokens_to_provider_urls(
     requester_user_id: str | None = None,
     allow_base64: bool = True,
     allow_ark_asset: bool = False,
+    allow_tos_uri: bool | None = None,
     max_inline_bytes: int | None = None,
     raise_on_too_large: bool = False,
     disallowed_base64_error: str | None = None,
@@ -1358,6 +1710,7 @@ async def _resolve_ref_tokens_to_provider_urls(
         requester_user_id=requester_user_id,
         allow_base64=allow_base64,
         allow_ark_asset=allow_ark_asset,
+        allow_tos_uri=allow_tos_uri,
         max_inline_bytes=max_inline_bytes,
         raise_on_too_large=raise_on_too_large,
         disallowed_base64_error=disallowed_base64_error,
@@ -1431,6 +1784,11 @@ class _SlottedUpstreamContext:
     dropped_media_refs: list[tuple[str, str, str]] = field(default_factory=list)
     upstream_audios: list[str] = field(default_factory=list)
     upstream_node_titles: list[str] = field(default_factory=list)
+    upstream_video_meta: list[dict[str, Any]] = field(default_factory=list)
+    upstream_audio_meta: list[dict[str, Any]] = field(default_factory=list)
+    upstream_image_meta: list[dict[str, Any]] = field(default_factory=list)
+    upstream_video_nodes: list[CanvasNode] = field(default_factory=list)
+    upstream_audio_nodes: list[CanvasNode] = field(default_factory=list)
     has_slot_audio_drive: bool = False
     has_slot_video_ref: bool = False
     max_audio_drive_duration_sec: float = 0.0
@@ -1445,9 +1803,13 @@ async def _collect_slotted_upstream_context(
     requester_user_id: str | None = None,
     allow_video_base64: bool = True,
     allow_ark_asset: bool = False,
+    allow_video_tos_uri: bool = False,
     audio_max_inline_bytes: int | None = None,
     raise_on_audio_too_large: bool = False,
+    image_max_inline_bytes: int | None = None,
+    raise_on_image_too_large: bool = False,
     inline_budget: _InlinePayloadBudget | None = None,
+    skip_av_encoding: bool = False,
 ) -> _SlottedUpstreamContext:
     """Gather upstream text, media captions, and slot-partitioned media refs in deterministic order."""
     ctx = _SlottedUpstreamContext()
@@ -1573,8 +1935,17 @@ async def _collect_slotted_upstream_context(
         if sn.node_type == "video":
             if url not in ctx.raw_upstream_video_urls:
                 ctx.raw_upstream_video_urls.append(url)
+            if sn not in ctx.upstream_video_nodes:
+                ctx.upstream_video_nodes.append(sn)
             if raw_slot == "video_ref":
                 ctx.has_slot_video_ref = True
+            if skip_av_encoding:
+                continue
+        elif sn.node_type == "audio":
+            if sn not in ctx.upstream_audio_nodes:
+                ctx.upstream_audio_nodes.append(sn)
+            if skip_av_encoding:
+                continue
         if sn.id not in encoded_main_cache:
             if sn.node_type == "video":
                 encoded_main_cache[sn.id] = await _encode_url_for_cloud_provider(
@@ -1585,6 +1956,7 @@ async def _collect_slotted_upstream_context(
                     requester_user_id=requester_user_id,
                     allow_base64=allow_video_base64,
                     allow_ark_asset=allow_ark_asset,
+                    allow_tos_uri=allow_video_tos_uri,
                     inline_budget=inline_budget,
                 )
             elif sn.node_type == "audio":
@@ -1595,6 +1967,7 @@ async def _collect_slotted_upstream_context(
                     storage=storage,
                     requester_user_id=requester_user_id,
                     allow_ark_asset=allow_ark_asset,
+                    allow_tos_uri=False,
                     max_inline_bytes=audio_max_inline_bytes,
                     raise_on_too_large=raise_on_audio_too_large,
                     inline_budget=inline_budget,
@@ -1608,6 +1981,9 @@ async def _collect_slotted_upstream_context(
                     storage=storage,
                     requester_user_id=requester_user_id,
                     allow_ark_asset=img_allow_asset,
+                    allow_tos_uri=False,
+                    max_inline_bytes=image_max_inline_bytes,
+                    raise_on_too_large=raise_on_image_too_large,
                     inline_budget=inline_budget,
                 )
         enc_url = encoded_main_cache[sn.id]
@@ -1625,6 +2001,16 @@ async def _collect_slotted_upstream_context(
             if enc_url not in ctx.all_edge_images:
                 ctx.all_edge_images.append(enc_url)
             ctx.edge_image_entries.append((sn_title or "参考图", enc_url))
+            ctx.upstream_image_meta.append(
+                {
+                    "node_id": sn.id,
+                    "title": sn_title or "参考图",
+                    "url": enc_url,
+                    "raw_url": url,
+                    "width": out.get("width"),
+                    "height": out.get("height"),
+                }
+            )
             if raw_slot == "first_frame":
                 if ctx.slot_first_frame is None and not enc_url.startswith("asset://"):
                     ctx.slot_first_frame = enc_url
@@ -1644,12 +2030,34 @@ async def _collect_slotted_upstream_context(
             if enc_url not in ctx.upstream_videos:
                 ctx.upstream_videos.append(enc_url)
             ctx.edge_video_entries.append((sn_title or "参考视频", enc_url))
+            ctx.upstream_video_meta.append(
+                {
+                    "node_id": sn.id,
+                    "title": sn_title or "参考视频",
+                    "url": enc_url,
+                    "raw_url": url,
+                    "width": out.get("width"),
+                    "height": out.get("height"),
+                    "resolution": out.get("resolution")
+                    or (sn.config or {}).get("params", {}).get("resolution"),
+                    "duration": out.get("duration"),
+                }
+            )
             if raw_slot == "video_ref":
                 ctx.has_slot_video_ref = True
         elif sn.node_type == "audio":
             if enc_url not in ctx.upstream_audios:
                 ctx.upstream_audios.append(enc_url)
             ctx.edge_audio_entries.append((sn_title or "参考音频", enc_url))
+            ctx.upstream_audio_meta.append(
+                {
+                    "node_id": sn.id,
+                    "title": sn_title or "参考音频",
+                    "url": enc_url,
+                    "raw_url": url,
+                    "duration": out.get("duration"),
+                }
+            )
             if raw_slot == "audio_drive":
                 ctx.has_slot_audio_drive = True
                 src_dur = _safe_num(out.get("duration"), 0.0)
@@ -1787,6 +2195,166 @@ def _run_pillow_inpaint_composite(
             return out_buf.getvalue(), "image/png"
     except Exception:
         return None
+
+
+def _prepare_layer_decomp_image_sync(
+    raw_bytes: bytes, mime_type: str
+) -> tuple[bytes, str, tuple[int, int] | None]:
+    """Validate pixel bounds `[512x512, 6000x6000]` and losslessly convert non-PNG/JPEG to PNG for layer decomposition."""
+    mime_low = (mime_type or "").split(";", 1)[0].strip().lower()
+    is_declared_png_or_jpeg = mime_low in ("image/png", "image/jpeg", "image/jpg")
+    fmt = ""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            w, h = im.size
+            fmt = (im.format or "").upper()
+            if w > 0 and h > 0:
+                total_px = w * h
+                if total_px < 512 * 512 or total_px > 6000 * 6000:
+                    raise ValueError(
+                        f"图层拆解输入图片像素总量（{w}×{h}={total_px:,}）超出允许范围 [512×512, 6000×6000]，"
+                        "请调整图片分辨率后重试"
+                    )
+                if fmt not in ("PNG", "JPEG") or mime_low not in ("image/png", "image/jpeg"):
+                    target_im = (
+                        im
+                        if im.mode in ("RGB", "RGBA", "L", "LA", "1", "P")
+                        else im.convert("RGBA" if "A" in im.getbands() else "RGB")
+                    )
+                    out_buf = io.BytesIO()
+                    target_im.save(out_buf, format="PNG")
+                    return out_buf.getvalue(), "image/png", (int(w), int(h))
+                out_mime = "image/jpeg" if fmt == "JPEG" else "image/png"
+                return raw_bytes, out_mime, (int(w), int(h))
+    except ValueError:
+        raise
+    except Exception as exc:
+        if (fmt and fmt not in ("PNG", "JPEG")) or not is_declared_png_or_jpeg:
+            raise ValueError(
+                "图层拆解仅支持 PNG/JPEG 图片，且当前图片格式转换失败，请转为 PNG/JPEG 后重试。"
+            ) from exc
+    return raw_bytes, (mime_type or "image/png"), None
+
+
+def _synthesize_bbox_mask_bytes_sync(
+    width: int,
+    height: int,
+    x0_pct: float,
+    y0_pct: float,
+    x1_pct: float,
+    y1_pct: float,
+) -> bytes:
+    """Synthesize a crisp rectangular B/W PNG mask purely for post-processing feathered Pillow composite."""
+    from PIL import ImageDraw as _PILImageDraw
+
+    mw = max(16, int(width))
+    mh = max(16, int(height))
+    mask_img = Image.new("RGB", (mw, mh), (0, 0, 0))
+    draw = _PILImageDraw.Draw(mask_img)
+    px0 = max(0, min(mw - 1, int(round(mw * (x0_pct / 100.0)))))
+    py0 = max(0, min(mh - 1, int(round(mh * (y0_pct / 100.0)))))
+    px1 = max(px0 + 1, min(mw, int(round(mw * (x1_pct / 100.0)))))
+    py1 = max(py0 + 1, min(mh, int(round(mh * (y1_pct / 100.0)))))
+    draw.rectangle([px0, py0, px1 - 1, py1 - 1], fill=(255, 255, 255))
+    buf = io.BytesIO()
+    mask_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _convert_audio_bytes_to_wav_sync(raw_bytes: bytes, mime_type: str) -> bytes:
+    """Convert non-WAV/MP3 local audio bytes (ogg/m4a/flac/webm) into PCM WAV for Seed Audio 1.5."""
+    import imageio_ffmpeg
+
+    low_m = (mime_type or "").split(";", 1)[0].strip().lower()
+    suffix_map = {
+        "audio/ogg": ".ogg",
+        "audio/opus": ".opus",
+        "audio/flac": ".flac",
+        "audio/webm": ".webm",
+        "audio/x-m4a": ".m4a",
+        "audio/m4a": ".m4a",
+        "audio/mp4": ".m4a",
+        "audio/aac": ".aac",
+    }
+    in_ext = suffix_map.get(low_m, ".audio")
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory(prefix="lumen_sa15_wav_") as td:
+        in_p = Path(td) / f"in{in_ext}"
+        out_p = Path(td) / "out.wav"
+        in_p.write_bytes(raw_bytes)
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(in_p),
+                    "-vn",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(out_p),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(
+                f"Seed Audio 1.5 音频格式（{low_m or in_ext}）自动转码 WAV 超时（音频可能损坏或过长），"
+                "请手动转为 WAV/MP3 后重试"
+            ) from exc
+        if proc.returncode != 0 or not out_p.is_file() or out_p.stat().st_size == 0:
+            raise ValueError(
+                f"Seed Audio 1.5 音频格式（{low_m or in_ext}）自动转码 WAV 失败，请手动转为 WAV/MP3 后重试"
+            )
+        return out_p.read_bytes()
+
+
+async def _ensure_sa15_supported_audio_url(
+    url: str,
+    *,
+    max_inline_bytes: int | None = None,
+) -> str:
+    """Ensure Seed Audio 1.5 audio ref is WAV/MP3 (auto-converting local data URIs, rejecting unsupported remote URLs)."""
+    s = (url or "").strip()
+    if not s or s.startswith(("speaker://", "file://")):
+        return s
+    if s.startswith("data:"):
+        hdr, _, b64_part = s.partition(",")
+        mime = hdr[5:].split(";", 1)[0].strip().lower() if hdr.startswith("data:") else ""
+        if mime in _SA15_SUPPORTED_AUDIO_MIMES or not mime:
+            return s
+        b64_clean = "".join(b64_part.split())
+        try:
+            raw_b = base64.b64decode(b64_clean, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError(
+                "Seed Audio 1.5 参考音频的 Base64 数据已损坏或格式无效，请重新上传标准 WAV/MP3 音频后重试"
+            ) from exc
+        if not raw_b:
+            raise ValueError(
+                "Seed Audio 1.5 参考音频的 Base64 数据为空，请重新上传标准 WAV/MP3 音频后重试"
+            )
+        wav_b = await asyncio.to_thread(_convert_audio_bytes_to_wav_sync, raw_b, mime)
+        if max_inline_bytes is not None and len(wav_b) > max_inline_bytes:
+            limit_mb = max(1, max_inline_bytes // (1024 * 1024))
+            actual_mb = round(len(wav_b) / (1024 * 1024), 1)
+            raise ValueError(
+                f"音频转码 WAV 后体积（{actual_mb} MB）超出 Seed Audio 1.5 上限（{limit_mb} MB），"
+                "请先转为更短的 MP3/WAV 或配置公网对象存储 URL 后重试"
+            )
+        return "data:audio/wav;base64," + base64.b64encode(wav_b).decode("ascii")
+    if s.startswith(("http://", "https://")):
+        ext = Path(s.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+        if ext in _SA15_UNSUPPORTED_REMOTE_AUDIO_EXTS:
+            raise ValueError(
+                f"Seed Audio 1.5 参考/分轨音频仅支持 WAV/MP3 格式，检测到不支持的远端格式（{ext}），"
+                "请转换为 WAV 或 MP3 后重试"
+            )
+    return s
 
 
 def _probe_image_dimensions_sync(img_bytes: bytes | None) -> tuple[int, int] | None:
@@ -2088,8 +2656,15 @@ async def execute_node_directly(
                     if cid_s:
                         combined_char_ids.append(cid_s)
         explicit_char_ids = list(dict.fromkeys(combined_char_ids)) or None
-        matched_cards = match_character_cards_in_prompt(
-            prompt, all_cards, explicit_char_ids, order_by_appearance=True
+        is_image_layer_decomp = node.node_type == "image" and _coerce_bool(
+            params.get("layer_decomposition"), False
+        )
+        matched_cards = (
+            []
+            if is_image_layer_decomp
+            else match_character_cards_in_prompt(
+                prompt, all_cards, explicit_char_ids, order_by_appearance=True
+            )
         )
 
         inline_budget: _InlinePayloadBudget | None = None
@@ -2103,6 +2678,11 @@ async def execute_node_directly(
             elif node.node_type in ("video", "image"):
                 inline_budget = _InlinePayloadBudget(MAX_TOTAL_INLINE_BYTES_SEEDANCE)
 
+        is_deepseek_text_node = node.node_type == "text" and (
+            bool(model_spec and model_spec.lower().startswith("deepseek"))
+            or (not settings.volcengine_ark_api_key and bool(settings.deepseek_api_key))
+        )
+
         slotted_ctx = (
             _SlottedUpstreamContext()
             if draft_task_id_param
@@ -2114,15 +2694,21 @@ async def execute_node_directly(
                 requester_user_id=owner_user_id,
                 allow_video_base64=not is_ark_audio_15 and not (is_volc_seedance_video and not use_sandbox),
                 allow_ark_asset=is_volc_seedance_video and not use_sandbox,
+                allow_video_tos_uri=is_ark_audio_15,
                 audio_max_inline_bytes=(
                     _SEED_AUDIO_1_5_SEPARATE_MAX_BYTES
                     if (is_ark_audio_15 and eff_audio_task_pre == "separate")
+                    else _SEED_AUDIO_1_5_TA2A_MAX_BYTES
+                    if is_ark_audio_15
                     else None
                 ),
-                raise_on_audio_too_large=(
-                    not use_sandbox and is_ark_audio_15 and eff_audio_task_pre == "separate"
+                raise_on_audio_too_large=(not use_sandbox and is_ark_audio_15),
+                image_max_inline_bytes=(
+                    _SEED_AUDIO_1_5_TI2A_MAX_BYTES if is_ark_audio_15 else None
                 ),
+                raise_on_image_too_large=(not use_sandbox and is_ark_audio_15),
                 inline_budget=inline_budget,
+                skip_av_encoding=is_deepseek_text_node,
             )
         )
         # Strictly isolate `upstream_text` (text nodes ONLY) from non-text `media_caption`/`sn.summary`!
@@ -2149,6 +2735,7 @@ async def execute_node_directly(
                 inject_upstream_text
                 and capped_upstream_text
                 and node.node_type != "audio"
+                and not is_image_layer_decomp
                 and not draft_task_id_param
             )
             else prompt
@@ -2161,9 +2748,12 @@ async def execute_node_directly(
         raw_mode_pre = str(
             params.get("omni_reference_task_type") or params.get("video_mode") or ""
         ).strip().lower()
-        if matched_cards and node.node_type in ("image", "video") and not draft_task_id_param:
-            anchor_lines_img: list[str] = []
-            prompt_low_for_anchor = (prompt or "").lower()
+        if (
+            matched_cards
+            and node.node_type in ("image", "video")
+            and not is_image_layer_decomp
+            and not draft_task_id_param
+        ):
             for mc in matched_cards:
                 cname = str(mc.get("name") or "").strip().lstrip("@").strip()
                 c_aliases = _extract_card_clean_aliases(mc)
@@ -2174,26 +2764,6 @@ async def execute_node_directly(
                         if al.lower() not in seen_b_low:
                             seen_b_low.add(al.lower())
                             bucket_als.append(al)
-                cdesc = str(mc.get("description") or "").strip()
-                cneg = str(mc.get("negative_prompt") or "").strip()
-                if cdesc:
-                    cdesc = _RAW_ARK_ASSET_LEAK_RE.sub("", cdesc).strip()
-                if cneg:
-                    cneg = _RAW_ARK_ASSET_LEAK_RE.sub("", cneg).strip()
-                if node.node_type == "image" and cname and (cdesc or cneg):
-                    if c_aliases:
-                        ordered_als = sorted(
-                            c_aliases,
-                            key=lambda a: (0 if a.lower() in prompt_low_for_anchor else 1),
-                        )
-                        alias_tag = f"（别名：{'/'.join(ordered_als[:6])}）"
-                    else:
-                        alias_tag = ""
-                    head_img = f"角色设定锚点 · {cname}{alias_tag}"
-                    inner = f"{head_img}：{cdesc}" if cdesc else head_img
-                    if cneg:
-                        inner = f"{inner}；禁止项：{cneg}"
-                    anchor_lines_img.append(f"[{inner}]")
 
                 ark_id = normalize_ark_asset_id(mc.get("ark_asset_id"))
                 needs_standalone_char_ff_pre = (
@@ -2230,6 +2800,7 @@ async def execute_node_directly(
                             storage=storage,
                             requester_user_id=owner_user_id,
                             allow_ark_asset=False,
+                            allow_tos_uri=False,
                             inline_budget=inline_budget,
                         )
                 for ru in resolved_live_for_card:
@@ -2241,17 +2812,6 @@ async def execute_node_directly(
                 else:
                     for ru in resolved_live_for_card:
                         character_ref_entries_seedance.append((ru, None, cname or None))
-
-            if node.node_type == "image" and anchor_lines_img:
-                effective_prompt = f"{effective_prompt}\n\n" + "\n".join(anchor_lines_img)
-
-        if node.node_type == "image" and production_bible:
-            bible_style = str(production_bible.get("visual_style") or "").strip()
-            if bible_style and bible_style[:80] not in effective_prompt:
-                effective_prompt = f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:300]}]"
-            bible_neg = str(production_bible.get("negative_constraints") or "").strip()
-            if bible_neg and bible_neg[:80] not in effective_prompt:
-                effective_prompt = f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:300]}]"
 
         all_ref_images = list(dict.fromkeys([*upstream_images, *character_ref_images]))
 
@@ -2581,6 +3141,10 @@ async def execute_node_directly(
                         )
                     ):
                         suppress_audio_subtitle_fallback = True
+                if sb_purpose in ("music", "sfx") and not (
+                    _SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or "")
+                ):
+                    suppress_audio_subtitle_fallback = True
                 if sb_purpose in ("voice", "tts", "speech", "narration", "dialogue"):
                     result_entry["transcript"] = prompt
                 result_entry["purpose"] = sb_purpose
@@ -2624,16 +3188,87 @@ async def execute_node_directly(
                     llm_extra_params["reasoning"] = {
                         "effort": "high" if thinking_effort in ("expert", "high", "max") else "low"
                     }
+                text_prompt_for_llm = effective_prompt
+                text_img_urls = list(all_ref_images)
+                text_vid_urls = list(upstream_videos)
+                text_aud_urls = list(upstream_audios)
+                if use_deepseek_llm and (
+                    slotted_ctx.upstream_video_nodes
+                    or slotted_ctx.upstream_audio_nodes
+                    or upstream_videos
+                    or upstream_audios
+                ):
+                    from app.agents.perception import (
+                        _normalize_image_for_deepseek_vision,
+                        build_video_keyframes_sheet,
+                    )
+
+                    ds_media_notes: list[str] = []
+                    for vn in slotted_ctx.upstream_video_nodes[:3]:
+                        vout_n = dict(vn.output or {})
+                        v_title = (vn.title or "视频").strip()
+                        if _has_valid_media_caption(vout_n):
+                            cap_v = str(vout_n["media_caption"]).strip()
+                            if cap_v[:40] not in text_prompt_for_llm:
+                                ds_media_notes.append(f"[{v_title} 视频内容解析]: {cap_v[:700]}")
+                        v_raw_u = str(vout_n.get("url") or "").strip()
+                        if v_raw_u:
+                            try:
+                                sheet_b = await build_video_keyframes_sheet(
+                                    v_raw_u,
+                                    num_frames=3,
+                                    storage=storage,
+                                    node=vn,
+                                    db=db,
+                                    requester_user_id=owner_user_id,
+                                )
+                                if sheet_b:
+                                    nb, nm, _, _ = await asyncio.to_thread(
+                                        _normalize_image_for_deepseek_vision,
+                                        sheet_b,
+                                        "image/png",
+                                    )
+                                    data_u = f"data:{nm};base64,{base64.b64encode(nb).decode('ascii')}"
+                                    if data_u not in text_img_urls:
+                                        text_img_urls.append(data_u)
+                                        ds_media_notes.append(
+                                            f"[{v_title} 首/中/尾三帧胶片预览已附于参考图]"
+                                        )
+                            except Exception as sheet_exc:
+                                logger.warning(
+                                    "Failed extracting 3-frame strip for DeepSeek text node %s from video %s: %s",
+                                    node_id,
+                                    vn.id,
+                                    sheet_exc,
+                                )
+                    for an in slotted_ctx.upstream_audio_nodes[:4]:
+                        aout_n = dict(an.output or {})
+                        a_title = (an.title or "音频").strip()
+                        if _has_valid_media_caption(aout_n):
+                            cap_a = str(aout_n["media_caption"]).strip()
+                            if cap_a[:40] not in text_prompt_for_llm:
+                                ds_media_notes.append(f"[{a_title} 音频内容解析]: {cap_a[:700]}")
+                        else:
+                            aud_txt = str(aout_n.get("transcript") or aout_n.get("text") or "").strip()
+                            if aud_txt and aud_txt[:40] not in text_prompt_for_llm:
+                                ds_media_notes.append(f"[{a_title} 音频台词/文本]: {aud_txt[:600]}")
+                    if ds_media_notes:
+                        text_prompt_for_llm = (
+                            f"{text_prompt_for_llm}\n\n上游音视频上下文:\n" + "\n".join(ds_media_notes)
+                        )
+                    text_vid_urls = []
+                    text_aud_urls = []
+
                 res = await provider.generate_text(
                     TextGenerationRequest(
                         model_id=model_id,
-                        prompt=effective_prompt,
+                        prompt=text_prompt_for_llm,
                         system_prompt=(
                             str(params["system_prompt"])[:4000] if params.get("system_prompt") else None
                         ),
-                        image_urls=all_ref_images,
-                        video_urls=upstream_videos,
-                        audio_urls=upstream_audios,
+                        image_urls=text_img_urls,
+                        video_urls=text_vid_urls,
+                        audio_urls=text_aud_urls,
                         thinking_enabled=thinking_enabled,
                         params=llm_extra_params,
                     )
@@ -2657,150 +3292,385 @@ async def execute_node_directly(
                         "请检查原图是否已失效、格式是否受支持或超出体积上限"
                     )
                 provider, model_id = models.resolve_image(model_spec)
+                layer_decomp = is_image_layer_decomp
                 raw_refs = params.get("reference_images")
-                explicit_refs: list[str] = []
+                explicit_ref_pairs: list[tuple[str, str | None]] = []
                 if isinstance(raw_refs, list) and raw_refs:
-                    explicit_refs = await _resolve_ref_tokens_to_provider_urls(
-                        raw_refs,
+                    explicit_ref_pairs = await _resolve_ref_tokens_with_labels(
+                        raw_refs[:1] if layer_decomp else raw_refs,
                         db=db,
                         canvas_id=canvas_id,
                         context_node=node,
                         storage=storage,
                         requester_user_id=owner_user_id,
                         allow_ark_asset=False,
+                        allow_tos_uri=False,
                         inline_budget=inline_budget,
                     )
-                    ref_imgs = (
-                        list(dict.fromkeys([*explicit_refs, *all_ref_images]))
-                        if explicit_refs
-                        else list(all_ref_images)
-                    )
-                else:
-                    ref_imgs = list(all_ref_images)
+                explicit_refs = [u for u, _ in explicit_ref_pairs]
 
                 resolved_mask: str | None = None
-                raw_mask_url = eff_inpaint.get("mask_url") or params.get("mask_url")
-                if raw_mask_url:
-                    mask_urls = await _resolve_ref_tokens_to_provider_urls(
-                        [raw_mask_url],
-                        db=db,
-                        canvas_id=canvas_id,
-                        context_node=node,
-                        storage=storage,
-                        requester_user_id=owner_user_id,
-                        allow_ark_asset=False,
-                        inline_budget=inline_budget,
-                    )
-                    resolved_mask = mask_urls[0] if mask_urls else None
-
-                raw_bbox = eff_inpaint.get("mask_bbox_pct") or params.get("mask_bbox_pct")
-                if isinstance(raw_bbox, dict):
-                    if "x0" in raw_bbox or "x1" in raw_bbox:
-                        x0 = round(_safe_num(raw_bbox.get("x0", 0), 0.0))
-                        x1 = round(_safe_num(raw_bbox.get("x1", 100), 100.0))
-                        y0 = round(_safe_num(raw_bbox.get("y0", 0), 0.0))
-                        y1 = round(_safe_num(raw_bbox.get("y1", 100), 100.0))
-                    else:
-                        bx = _safe_num(raw_bbox.get("x", 0), 0.0)
-                        by = _safe_num(raw_bbox.get("y", 0), 0.0)
-                        bw = _safe_num(raw_bbox.get("w", 100), 100.0)
-                        bh = _safe_num(raw_bbox.get("h", 100), 100.0)
-                        scale = 100.0 if max(bx, by, bw, bh) <= 1.0 else 1.0
-                        x0 = round(bx * scale)
-                        x1 = round((bx + bw) * scale)
-                        y0 = round(by * scale)
-                        y1 = round((by + bh) * scale)
-                    x0 = max(0, min(100, x0))
-                    x1 = max(x0, min(100, x1))
-                    y0 = max(0, min(100, y0))
-                    y1 = max(y0, min(100, y1))
-                    inpaint_constraint = (
-                        f"[局部重绘选区约束：仅修改画面左起 {x0}%~{x1}%、上起 {y0}%~{y1}% 涂抹区域，"
-                        "其余未涂抹背景与主体像素严格保持原图不变]"
-                    )
-                    effective_prompt = f"{effective_prompt}\n\n{inpaint_constraint}"
-                    if resolved_mask is None:
-                        from PIL import ImageDraw as _PILImageDraw
-
-                        ratio_dims = {
-                            "1:1": (1024, 1024),
-                            "16:9": (1024, 576),
-                            "9:16": (576, 1024),
-                            "4:3": (1024, 768),
-                            "3:4": (768, 1024),
-                            "3:2": (1024, 682),
-                            "2:3": (682, 1024),
-                            "4:5": (820, 1024),
-                            "21:9": (1024, 438),
-                        }
-                        mw, mh = ratio_dims.get(str(ratio or "").strip(), (1024, 1024))
-                        mask_img = Image.new("RGB", (mw, mh), (0, 0, 0))
-                        draw = _PILImageDraw.Draw(mask_img)
-                        px0 = max(0, min(mw - 1, int(round(mw * (x0 / 100.0)))))
-                        py0 = max(0, min(mh - 1, int(round(mh * (y0 / 100.0)))))
-                        px1 = max(px0 + 1, min(mw, int(round(mw * (x1 / 100.0)))))
-                        py1 = max(py0 + 1, min(mh, int(round(mh * (y1 / 100.0)))))
-                        draw.rectangle([px0, py0, px1 - 1, py1 - 1], fill=(255, 255, 255))
-                        mask_buf = io.BytesIO()
-                        mask_img.save(mask_buf, format="PNG")
-                        resolved_mask = (
-                            "data:image/png;base64,"
-                            + base64.b64encode(mask_buf.getvalue()).decode("ascii")
-                        )
-
+                bbox_postprocess_pct: tuple[float, float, float, float] | None = None
                 inpaint_base_raw_url: str | None = None
-                if resolved_mask or isinstance(raw_bbox, dict):
-                    inpaint_base_raw_url = str(
-                        eff_inpaint.get("source_image_url")
-                        or (raw_refs[0] if isinstance(raw_refs, list) and raw_refs else "")
-                        or prev_output.get("url")
-                        or (slotted_ctx.raw_edge_image_urls[0] if slotted_ctx.raw_edge_image_urls else "")
-                        or (upstream_images[0] if upstream_images else "")
-                    ).strip() or None
-                    if inpaint_base_raw_url:
-                        base_provider_urls = await _resolve_ref_tokens_to_provider_urls(
-                            [inpaint_base_raw_url],
+                bbox_constraint_block: str | None = None
+
+                if layer_decomp:
+                    primary_layer_img: str | None = None
+                    if explicit_refs:
+                        primary_layer_img = explicit_refs[0]
+                    elif upstream_images:
+                        primary_layer_img = upstream_images[0]
+                    elif prev_output.get("url"):
+                        prev_layer_urls = await _resolve_ref_tokens_to_provider_urls(
+                            [str(prev_output["url"])],
                             db=db,
                             canvas_id=canvas_id,
                             context_node=node,
                             storage=storage,
                             requester_user_id=owner_user_id,
+                            allow_ark_asset=False,
+                            allow_tos_uri=False,
+                            inline_budget=inline_budget,
                         )
-                        if base_provider_urls:
-                            # Keep source image strictly as `参考图1` so `mask_image_url` is inserted
-                            # at index 1 (`参考图2`), while preserving `character_ref_images` and all
-                            # other reference images at index 2+ (`参考图3+`)!
-                            ref_imgs = list(
-                                dict.fromkeys(
-                                    [
-                                        base_provider_urls[0],
-                                        *explicit_refs,
-                                        *character_ref_images,
-                                        *upstream_images,
-                                    ]
+                        primary_layer_img = prev_layer_urls[0] if prev_layer_urls else None
+
+                    if primary_layer_img:
+                        for imeta in slotted_ctx.upstream_image_meta:
+                            if imeta.get("url") == primary_layer_img:
+                                uw = _safe_num(imeta.get("width"), 0.0)
+                                uh = _safe_num(imeta.get("height"), 0.0)
+                                if uw > 0 and uh > 0:
+                                    upx = int(uw * uh)
+                                    if upx < 512 * 512 or upx > 6000 * 6000:
+                                        raise ValueError(
+                                            f"图层拆解输入图片像素总量（{int(uw)}×{int(uh)}={upx:,}）"
+                                            "超出允许范围 [512×512, 6000×6000]，请调整图片分辨率后重试"
+                                        )
+                                break
+
+                        if primary_layer_img.startswith("data:"):
+                            hdr_ld, _, b64_ld = primary_layer_img.partition(",")
+                            mime_ld = (
+                                hdr_ld[5:].split(";", 1)[0].strip().lower()
+                                if hdr_ld.startswith("data:")
+                                else "image/png"
+                            )
+                            try:
+                                raw_ld_bytes = base64.b64decode(b64_ld)
+                            except Exception:
+                                raw_ld_bytes = b""
+                            if raw_ld_bytes:
+                                conv_b, conv_m, _ = await asyncio.to_thread(
+                                    _prepare_layer_decomp_image_sync, raw_ld_bytes, mime_ld
                                 )
+                                primary_layer_img = (
+                                    f"data:{conv_m};base64,"
+                                    + base64.b64encode(conv_b).decode("ascii")
+                                )
+                        elif primary_layer_img.startswith(("http://", "https://")):
+                            ld_ext = Path(
+                                primary_layer_img.split("?", 1)[0].split("#", 1)[0]
+                            ).suffix.lower()
+                            if ld_ext in _LAYER_DECOMP_UNSUPPORTED_IMAGE_EXTS:
+                                raw_ld_remote = await _load_media_bytes_for_processing(
+                                    primary_layer_img,
+                                    db=db,
+                                    node=node,
+                                    storage=storage,
+                                    requester_user_id=owner_user_id,
+                                )
+                                if raw_ld_remote:
+                                    conv_b, conv_m, _ = await asyncio.to_thread(
+                                        _prepare_layer_decomp_image_sync,
+                                        raw_ld_remote,
+                                        f"image/{ld_ext.lstrip('.')}",
+                                    )
+                                    primary_layer_img = (
+                                        f"data:{conv_m};base64,"
+                                        + base64.b64encode(conv_b).decode("ascii")
+                                    )
+                    ref_imgs = [primary_layer_img] if primary_layer_img else []
+                    clean_lp = (prompt or "").strip()
+                    node_title_clean = (node.title or "").strip()
+                    is_auto_layer_prompt = (
+                        not clean_lp
+                        or clean_lp.lower() in _DEFAULT_AUTO_LAYER_PROMPTS
+                        or (
+                            bool(node_title_clean)
+                            and clean_lp == node_title_clean
+                            and (
+                                "拆层" in clean_lp
+                                or "图层拆解" in clean_lp
+                                or clean_lp.lower() in _DEFAULT_AUTO_LAYER_PROMPTS
+                            )
+                        )
+                        or clean_lp.endswith("· 图层拆解")
+                        or clean_lp.endswith("· 智能拆层")
+                    )
+                    effective_prompt = "" if is_auto_layer_prompt else clean_lp
+                else:
+                    raw_mask_url = eff_inpaint.get("mask_url") or params.get("mask_url")
+                    if raw_mask_url:
+                        mask_urls = await _resolve_ref_tokens_to_provider_urls(
+                            [raw_mask_url],
+                            db=db,
+                            canvas_id=canvas_id,
+                            context_node=node,
+                            storage=storage,
+                            requester_user_id=owner_user_id,
+                            allow_ark_asset=False,
+                            allow_tos_uri=False,
+                            inline_budget=inline_budget,
+                        )
+                        resolved_mask = mask_urls[0] if mask_urls else None
+
+                    raw_point_tags = eff_inpaint.get("point_tags")
+                    point_tags: list[str] = (
+                        [str(pt).strip() for pt in raw_point_tags if str(pt or "").strip()]
+                        if isinstance(raw_point_tags, list)
+                        else []
+                    )
+
+                    raw_bbox = eff_inpaint.get("mask_bbox_pct") or params.get("mask_bbox_pct")
+                    if isinstance(raw_bbox, dict):
+                        if any(k in raw_bbox for k in ("x0", "x1", "y0", "y1")):
+                            rx0 = _safe_num(raw_bbox.get("x0", 0), 0.0)
+                            rx1 = _safe_num(raw_bbox.get("x1", 100), 100.0)
+                            ry0 = _safe_num(raw_bbox.get("y0", 0), 0.0)
+                            ry1 = _safe_num(raw_bbox.get("y1", 100), 100.0)
+                            bbox_vals = (rx0, rx1, ry0, ry1)
+                            is_frac_bbox = max(bbox_vals) <= 1.0 and any(
+                                0.0 < v < 1.0 for v in bbox_vals
+                            )
+                            scale_pct = 100.0 if is_frac_bbox else 1.0
+                            x0_f = max(0.0, min(100.0, rx0 * scale_pct))
+                            x1_f = max(x0_f, min(100.0, rx1 * scale_pct))
+                            y0_f = max(0.0, min(100.0, ry0 * scale_pct))
+                            y1_f = max(y0_f, min(100.0, ry1 * scale_pct))
+                        else:
+                            bx = _safe_num(raw_bbox.get("x", 0), 0.0)
+                            by = _safe_num(raw_bbox.get("y", 0), 0.0)
+                            bw = _safe_num(raw_bbox.get("w", 100), 100.0)
+                            bh = _safe_num(raw_bbox.get("h", 100), 100.0)
+                            bbox_vals = (bx, by, bw, bh)
+                            is_frac_bbox = max(bbox_vals) <= 1.0 and any(
+                                0.0 < v < 1.0 for v in bbox_vals
+                            )
+                            scale_pct = 100.0 if is_frac_bbox else 1.0
+                            x0_f = max(0.0, min(100.0, bx * scale_pct))
+                            x1_f = max(x0_f, min(100.0, (bx + bw) * scale_pct))
+                            y0_f = max(0.0, min(100.0, by * scale_pct))
+                            y1_f = max(y0_f, min(100.0, (by + bh) * scale_pct))
+                        x0, x1 = round(x0_f), round(x1_f)
+                        y0, y1 = round(y0_f), round(y1_f)
+                        bx1 = max(0, min(999, int(round((x0_f / 100.0) * 1000.0))))
+                        by1 = max(0, min(999, int(round((y0_f / 100.0) * 1000.0))))
+                        bx2 = max(bx1, min(999, int(round((x1_f / 100.0) * 1000.0))))
+                        by2 = max(by1, min(999, int(round((y1_f / 100.0) * 1000.0))))
+                        bbox_constraint_block = (
+                            f"图 1 <bbox>{bx1} {by1} {bx2} {by2}</bbox>\n"
+                            f"[局部重绘选区约束：仅修改画面左起 {x0}%~{x1}%、上起 {y0}%~{y1}% 涂抹区域，"
+                            "其余未涂抹背景与主体像素严格保持原图不变]"
+                        )
+                        bbox_postprocess_pct = (x0_f, y0_f, x1_f, y1_f)
+
+                    base_img_entries_ordered: list[tuple[str, str | None, str | None]] = [
+                        *((u, lbl, None) for u, lbl in explicit_ref_pairs),
+                        *((u, lbl, None) for lbl, u in slotted_ctx.edge_image_entries),
+                        *character_ref_entries_standard,
+                    ]
+                    if resolved_mask or isinstance(raw_bbox, dict) or point_tags:
+                        inpaint_base_raw_url = str(
+                            eff_inpaint.get("source_image_url")
+                            or (raw_refs[0] if isinstance(raw_refs, list) and raw_refs else "")
+                            or prev_output.get("url")
+                            or (
+                                slotted_ctx.raw_edge_image_urls[0]
+                                if slotted_ctx.raw_edge_image_urls
+                                else ""
+                            )
+                            or (upstream_images[0] if upstream_images else "")
+                        ).strip() or None
+                        if inpaint_base_raw_url:
+                            base_provider_pairs = await _resolve_ref_tokens_with_labels(
+                                [inpaint_base_raw_url],
+                                db=db,
+                                canvas_id=canvas_id,
+                                context_node=node,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                                allow_ark_asset=False,
+                                allow_tos_uri=False,
+                            )
+                            if base_provider_pairs:
+                                base_img_entries_ordered = [
+                                    (base_provider_pairs[0][0], base_provider_pairs[0][1], None),
+                                    *((u, lbl, None) for u, lbl in explicit_ref_pairs),
+                                    *((u, lbl, None) for lbl, u in slotted_ctx.edge_image_entries),
+                                    *character_ref_entries_standard,
+                                ]
+
+                    merged_img_entries = _dedup_labeled_urls(base_img_entries_ordered)
+                    final_img_entries_list = (
+                        merged_img_entries[:9] if resolved_mask else merged_img_entries[:10]
+                    )
+                    ref_imgs = [u for u, _, _ in final_img_entries_list]
+
+                    img_char_first_idx: dict[str, int] = {}
+                    img_token_map: dict[str, str] = {}
+                    seen_img_tok_low: set[str] = set()
+                    for idx_im, (_u, ntitles, cnames) in enumerate(final_img_entries_list, start=1):
+                        for nt in ntitles:
+                            nt_low = nt.lower()
+                            if nt_low not in seen_img_tok_low:
+                                seen_img_tok_low.add(nt_low)
+                                img_token_map[nt] = f"图{idx_im}"
+                        for cn in cnames:
+                            cn_low = cn.lower()
+                            img_char_first_idx.setdefault(cn_low, idx_im)
+                            if cn_low not in seen_img_tok_low:
+                                seen_img_tok_low.add(cn_low)
+                                img_token_map[cn] = f"图{idx_im}"
+                    for idx_im, (_u, _ntitles, cnames) in enumerate(final_img_entries_list, start=1):
+                        for cn in cnames:
+                            for al in char_aliases_by_name_low.get(cn.lower(), ()):
+                                al_low = al.lower()
+                                if al_low not in seen_img_tok_low:
+                                    seen_img_tok_low.add(al_low)
+                                    img_token_map[al] = f"图{idx_im}"
+
+                    if img_token_map and "@" in prompt:
+                        preserve_img_tokens = [
+                            *slotted_ctx.upstream_node_titles,
+                            *(
+                                str(c.get("name") or "").strip()
+                                for c in all_cards
+                                if isinstance(c, dict)
+                            ),
+                            *(
+                                al
+                                for c in all_cards
+                                if isinstance(c, dict)
+                                for al in _extract_card_clean_aliases(c)
+                            ),
+                        ]
+                        img_prompt_body = _substitute_at_tokens_in_place(
+                            prompt,
+                            img_token_map,
+                            preserve_tokens=preserve_img_tokens,
+                            skip_spatial_tags=True,
+                        )
+                    else:
+                        img_prompt_body = prompt
+
+                    effective_prompt = (
+                        f"{img_prompt_body}\n\n参考上下文:\n{capped_upstream_text}"
+                        if (inject_upstream_text and capped_upstream_text)
+                        else img_prompt_body
+                    )
+                    if matched_cards:
+                        anchor_lines_img: list[str] = []
+                        prompt_low_for_anchor = (prompt or "").lower()
+                        for mc in matched_cards:
+                            cname = str(mc.get("name") or "").strip().lstrip("@").strip()
+                            cdesc = _RAW_ARK_ASSET_LEAK_RE.sub(
+                                "", str(mc.get("description") or "").strip()
+                            ).strip()
+                            cneg = _RAW_ARK_ASSET_LEAK_RE.sub(
+                                "", str(mc.get("negative_prompt") or "").strip()
+                            ).strip()
+                            if not cname or not (cdesc or cneg):
+                                continue
+                            c_aliases = _extract_card_clean_aliases(mc)
+                            if c_aliases:
+                                ordered_als = sorted(
+                                    c_aliases,
+                                    key=lambda a: (0 if a.lower() in prompt_low_for_anchor else 1),
+                                )
+                                alias_tag = f"（别名：{'/'.join(ordered_als[:6])}）"
+                            else:
+                                alias_tag = ""
+                            c_img_idx = img_char_first_idx.get(cname.lower())
+                            head_img = f"角色设定锚点 · {cname}{alias_tag}"
+                            inner = f"{head_img}：{cdesc}" if cdesc else head_img
+                            if c_img_idx is not None:
+                                inner = f"{inner}（见图{c_img_idx}）"
+                            if cneg:
+                                inner = f"{inner}；禁止项：{cneg}"
+                            anchor_lines_img.append(f"[{inner}]")
+                        if anchor_lines_img:
+                            effective_prompt = f"{effective_prompt}\n\n" + "\n".join(anchor_lines_img)
+
+                    if production_bible:
+                        bible_style = str(production_bible.get("visual_style") or "").strip()
+                        if bible_style and bible_style[:80] not in effective_prompt:
+                            effective_prompt = (
+                                f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:300]}]"
+                            )
+                        bible_neg = str(production_bible.get("negative_constraints") or "").strip()
+                        if bible_neg and bible_neg[:80] not in effective_prompt:
+                            effective_prompt = (
+                                f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:300]}]"
                             )
 
-                if resolved_mask:
-                    inpaint_cn_instruction = (
-                        "参考图1为原画面，参考图2白色区域为唯一允许重绘修改的蒙版区域，"
-                        "黑色区域严禁改动，保持原构图与光影一致"
-                    )
-                    if inpaint_cn_instruction not in effective_prompt:
-                        effective_prompt = f"{effective_prompt}\n\n{inpaint_cn_instruction}"
+                    if bbox_constraint_block:
+                        effective_prompt = f"{effective_prompt}\n\n{bbox_constraint_block}"
 
-                ref_imgs = ref_imgs[:9] if resolved_mask else ref_imgs[:10]
+                    if point_tags:
+                        missing_pts = [pt for pt in point_tags if pt not in effective_prompt]
+                        if missing_pts:
+                            effective_prompt = (
+                                f"{effective_prompt}\n（定位点：{'、'.join(missing_pts)}）"
+                            )
+
+                    if resolved_mask:
+                        inpaint_cn_instruction = (
+                            "参考图1为原画面，参考图2白色区域为唯一允许重绘修改的蒙版区域，"
+                            "黑色区域严禁改动，保持原构图与光影一致"
+                        )
+                        if inpaint_cn_instruction not in effective_prompt:
+                            effective_prompt = f"{effective_prompt}\n\n{inpaint_cn_instruction}"
+
                 _enforce_inline_payload_budget(
                     [*ref_imgs, resolved_mask],
                     limit_bytes=MAX_TOTAL_INLINE_BYTES_SEEDANCE,
                 )
                 img_size = str(params.get("size") or params.get("resolution") or "2K")
-                layer_decomp = _coerce_bool(params.get("layer_decomposition"), False)
                 layer_opts = (
                     dict(params["layer_decomposition_options"])
                     if isinstance(params.get("layer_decomposition_options"), dict)
                     else None
                 )
+                raw_explicit_bg = str(params.get("background") or "").strip().lower()
+                explicit_bg = (
+                    raw_explicit_bg if raw_explicit_bg in ("auto", "opaque", "transparent") else ""
+                )
+                is_sr50 = _is_seedream_5_0_model(model_id)
+                is_sr55 = _is_seedream_5_5_model(model_id)
+                if transparent_bg or explicit_bg == "transparent":
+                    effective_bg: Literal["auto", "transparent", "opaque"] = "transparent"
+                elif explicit_bg in ("opaque", "auto"):
+                    effective_bg = (
+                        "opaque" if (is_sr50 and explicit_bg == "auto") else explicit_bg  # type: ignore[assignment]
+                    )
+                else:
+                    if is_sr50:
+                        effective_bg = "opaque"
+                    elif is_sr55 and bool(ref_imgs):
+                        effective_bg = "opaque"
+                    else:
+                        effective_bg = "auto"
+
+                raw_img_out_fmt = str(params.get("output_format") or "").strip().lower()
+                if layer_decomp or effective_bg == "transparent":
+                    img_output_format: Literal["png", "jpeg"] = "png"
+                elif raw_img_out_fmt in ("png", "jpeg"):
+                    img_output_format = raw_img_out_fmt  # type: ignore[assignment]
+                elif raw_img_out_fmt == "jpg":
+                    img_output_format = "jpeg"
+                else:
+                    img_output_format = "png"
+
                 img_extra_params: dict[str, Any] = {}
                 coerced_img_seed = _coerce_seed_int(params.get("seed"))
                 if coerced_img_seed is not None:
@@ -2820,7 +3690,8 @@ async def execute_node_directly(
                         mask_image_url=resolved_mask,
                         size=img_size,
                         ratio=ratio,
-                        background="transparent" if transparent_bg else "auto",
+                        output_format=img_output_format,
+                        background=effective_bg,
                         watermark=watermark,
                         layer_decomposition=layer_decomp,
                         layer_decomposition_options=layer_opts,
@@ -2832,7 +3703,7 @@ async def execute_node_directly(
                 persist_url: str | None = res.media_url
                 persist_bytes: bytes | None = res.media_bytes
                 persist_mime: str = res.mime_type
-                if resolved_mask and inpaint_base_raw_url:
+                if (resolved_mask or bbox_postprocess_pct is not None) and inpaint_base_raw_url:
                     orig_b = await _load_media_bytes_for_processing(
                         inpaint_base_raw_url,
                         db=db,
@@ -2851,24 +3722,62 @@ async def execute_node_directly(
                             requester_user_id=owner_user_id,
                         )
                     )
-                    mask_b = await _load_media_bytes_for_processing(
-                        resolved_mask,
-                        db=db,
-                        node=node,
-                        storage=storage,
-                        requester_user_id=owner_user_id,
-                    )
+                    mask_b: bytes | None = None
+                    if resolved_mask:
+                        mask_b = await _load_media_bytes_for_processing(
+                            resolved_mask,
+                            db=db,
+                            node=node,
+                            storage=storage,
+                            requester_user_id=owner_user_id,
+                        )
+                    elif bbox_postprocess_pct is not None and gen_b:
+                        gen_dims = await asyncio.to_thread(_probe_image_dimensions_sync, gen_b)
+                        mw_pp, mh_pp = gen_dims if gen_dims is not None else (1024, 1024)
+                        bx0_p, by0_p, bx1_p, by1_p = bbox_postprocess_pct
+                        mask_b = await asyncio.to_thread(
+                            _synthesize_bbox_mask_bytes_sync,
+                            mw_pp,
+                            mh_pp,
+                            bx0_p,
+                            by0_p,
+                            bx1_p,
+                            by1_p,
+                        )
                     if orig_b and gen_b and mask_b:
                         comp = await asyncio.to_thread(
                             _run_pillow_inpaint_composite,
                             orig_b,
                             gen_b,
                             mask_b,
-                            transparent_bg=transparent_bg,
+                            transparent_bg=transparent_bg or effective_bg == "transparent",
                         )
                         if comp is not None:
                             persist_url = None
                             persist_bytes, persist_mime = comp
+
+                img_meta = dict(res.metadata or {})
+                sorted_layers_meta: list[dict[str, Any]] = []
+                if layer_decomp:
+                    from app.providers.volcengine.image import sort_seedream_layer_items
+
+                    raw_layers_meta = (
+                        img_meta.get("layers")
+                        if isinstance(img_meta.get("layers"), list) and img_meta.get("layers")
+                        else None
+                    )
+                    if raw_layers_meta:
+                        valid_layer_dicts = [
+                            dict(item)
+                            for item in raw_layers_meta
+                            if isinstance(item, dict) and str(item.get("url") or "").strip()
+                        ]
+                        sorted_layers_meta = sort_seedream_layer_items(valid_layer_dicts)
+                        if sorted_layers_meta:
+                            top_layer_url = str(sorted_layers_meta[0].get("url") or "").strip()
+                            if top_layer_url and top_layer_url != (res.media_url or "").strip():
+                                persist_url = top_layer_url
+                                persist_bytes = None
 
                 result_entry = await _persist_media_result(
                     db,
@@ -2884,7 +3793,6 @@ async def execute_node_directly(
                 result_entry["ratio"] = ratio
                 result_entry["resolution"] = img_size
                 result_entry["watermark"] = watermark
-                img_meta = dict(res.metadata or {})
                 if img_meta.get("seed") is not None:
                     meta_img_seed = _coerce_seed_int(img_meta["seed"])
                     result_entry["seed"] = (
@@ -2900,8 +3808,216 @@ async def execute_node_directly(
                 )
                 if img_vtid:
                     result_entry["vendor_task_id"] = str(img_vtid)
-                if res.extra_media_urls:
-                    child_tag = "图层" if layer_decomp else "分镜"
+
+                if layer_decomp:
+                    def _safe_layer_z(raw_z: Any, default_z: int) -> int:
+                        if raw_z is None or isinstance(raw_z, bool):
+                            return default_z
+                        try:
+                            return int(raw_z)
+                        except (TypeError, ValueError):
+                            return default_z
+
+                    if not sorted_layers_meta:
+                        sorted_layers_meta.append(
+                            {"url": result_entry.get("url") or res.media_url, "z_index": 0}
+                        )
+                        for extra_idx, extra_u in enumerate(res.extra_media_urls, start=1):
+                            if extra_u:
+                                sorted_layers_meta.append({"url": extra_u, "z_index": extra_idx})
+
+                    layers_manifest: list[dict[str, Any]] = []
+                    if sorted_layers_meta:
+                        base_layer = sorted_layers_meta[0]
+                        base_z = _safe_layer_z(base_layer.get("z_index"), 0)
+                        if base_layer.get("z_index") is not None and not isinstance(
+                            base_layer.get("z_index"), bool
+                        ):
+                            result_entry["z_index"] = base_z
+                        if str(base_layer.get("name") or "").strip():
+                            result_entry["layer_name"] = str(base_layer["name"]).strip()
+                        if str(base_layer.get("description") or "").strip():
+                            result_entry["layer_description"] = str(base_layer["description"]).strip()
+                        if base_layer.get("bounding_box") is not None:
+                            result_entry["bounding_box"] = base_layer["bounding_box"]
+                        if base_layer.get("text_recognition") is not None:
+                            result_entry["text_recognition"] = base_layer["text_recognition"]
+                        layers_manifest.append(
+                            {
+                                "z_index": base_z,
+                                "url": result_entry.get("url") or base_layer.get("url"),
+                                "name": str(base_layer.get("name") or "").strip() or None,
+                                "description": str(base_layer.get("description") or "").strip() or None,
+                                "bounding_box": base_layer.get("bounding_box"),
+                                "text_recognition": base_layer.get("text_recognition"),
+                                "size": base_layer.get("size"),
+                            }
+                        )
+
+                    layer_mime = (
+                        res.mime_type
+                        if res.mime_type in ("image/png", "image/jpeg")
+                        else "image/png"
+                    )
+                    layer_ext = ".jpg" if layer_mime == "image/jpeg" else ".png"
+
+                    spawned_layers = sorted_layers_meta[1 : 1 + MAX_SPAWNED_LAYER_NODES]
+                    overflow_layers = sorted_layers_meta[1 + MAX_SPAWNED_LAYER_NODES :]
+
+                    for l_idx, layer_item in enumerate(spawned_layers, start=1):
+                        extra_u = str(layer_item.get("url") or "").strip()
+                        l_z_index = _safe_layer_z(layer_item.get("z_index"), l_idx)
+                        l_name = str(layer_item.get("name") or "").strip()
+                        l_desc = str(layer_item.get("description") or "").strip()
+                        l_bbox = layer_item.get("bounding_box")
+                        l_ocr = layer_item.get("text_recognition")
+                        l_size = layer_item.get("size")
+                        persisted_layer_url = extra_u
+
+                        if extra_u:
+                            extra_bytes = await _load_media_bytes_for_processing(
+                                extra_u,
+                                db=db,
+                                node=node,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                            )
+                            extra_dims = await asyncio.to_thread(
+                                _probe_image_dimensions_sync, extra_bytes
+                            )
+                            l_entry = await _persist_media_result(
+                                db,
+                                node,
+                                storage,
+                                None if extra_bytes else extra_u,
+                                extra_bytes,
+                                layer_mime,
+                                owner_user_id=owner_user_id,
+                                prompt=f"{prompt} ({l_name or f'图层 #{l_idx}'})".strip(),
+                            )
+                            l_entry["mime_type"] = layer_mime
+                            l_entry["model_id"] = model_id
+                            l_entry["ratio"] = ratio
+                            l_entry["resolution"] = img_size
+                            l_entry["watermark"] = watermark
+                            l_entry["z_index"] = l_z_index
+                            if l_name:
+                                l_entry["layer_name"] = l_name
+                            if l_desc:
+                                l_entry["layer_description"] = l_desc
+                            if l_bbox is not None:
+                                l_entry["bounding_box"] = l_bbox
+                            if l_ocr is not None:
+                                l_entry["text_recognition"] = l_ocr
+                            if extra_dims is not None:
+                                l_entry["width"], l_entry["height"] = extra_dims
+                            extra_layer_entries.append(l_entry)
+                            persisted_layer_url = str(l_entry.get("url") or extra_u)
+
+                        layers_manifest.append(
+                            {
+                                "z_index": l_z_index,
+                                "url": persisted_layer_url,
+                                "name": l_name or None,
+                                "description": l_desc or None,
+                                "bounding_box": l_bbox,
+                                "text_recognition": l_ocr,
+                                "size": l_size,
+                            }
+                        )
+
+                    if overflow_layers:
+                        # Mirror overflow layers (> MAX_SPAWNED_LAYER_NODES) concurrently via pure
+                        # storage I/O (no DB session touches) so `layers_manifest` URLs never expire
+                        # in 24h while preserving exact layer ordering.
+                        ov_sem = asyncio.Semaphore(6)
+                        ov_canvas_id = node.canvas_id
+                        ov_node_id = node.id
+                        ov_category = f"canvas/{ov_canvas_id}/layers"
+
+                        async def _mirror_overflow_layer(
+                            ov_idx: int, ov_item: dict[str, Any]
+                        ) -> dict[str, Any]:
+                            extra_u = str(ov_item.get("url") or "").strip()
+                            l_z_index = _safe_layer_z(ov_item.get("z_index"), ov_idx)
+                            l_name = str(ov_item.get("name") or "").strip()
+                            l_desc = str(ov_item.get("description") or "").strip()
+                            l_bbox = ov_item.get("bounding_box")
+                            l_ocr = ov_item.get("text_recognition")
+                            l_size = ov_item.get("size")
+                            persisted_layer_url = extra_u
+
+                            if extra_u:
+                                async with ov_sem:
+                                    try:
+                                        if extra_u.startswith("data:"):
+                                            header, _, b64_payload = extra_u.partition(",")
+                                            if b64_payload:
+                                                ov_mime = layer_mime
+                                                if ";" in header and header.startswith("data:"):
+                                                    parsed_m = (
+                                                        header[5:].split(";", 1)[0].strip().lower()
+                                                    )
+                                                    if parsed_m in ("image/png", "image/jpeg"):
+                                                        ov_mime = parsed_m
+                                                ov_ext = (
+                                                    ".jpg" if ov_mime == "image/jpeg" else ".png"
+                                                )
+                                                ov_bytes = base64.b64decode(b64_payload)
+                                                ov_key = storage.build_object_key(
+                                                    category=ov_category,
+                                                    filename=f"{ov_node_id}_layer_{ov_idx}{ov_ext}",
+                                                    content_type=ov_mime,
+                                                )
+                                                ov_stored = await storage.put_bytes(
+                                                    ov_bytes,
+                                                    object_key=ov_key,
+                                                    content_type=ov_mime,
+                                                )
+                                                persisted_layer_url = ov_stored.public_url
+                                        elif extra_u.startswith(
+                                            ("http://", "https://")
+                                        ) and not is_internal_storage_url(
+                                            extra_u, storage=storage
+                                        ):
+                                            ov_stored = await storage.mirror_from_url(
+                                                extra_u,
+                                                category=ov_category,
+                                                filename=f"{ov_node_id}_layer_{ov_idx}{layer_ext}",
+                                                fallback_content_type=layer_mime,
+                                            )
+                                            persisted_layer_url = ov_stored.public_url
+                                    except Exception as ov_exc:
+                                        logger.warning(
+                                            "Failed mirroring overflow layer #%d for node %s: %s",
+                                            ov_idx,
+                                            node_id,
+                                            ov_exc,
+                                        )
+
+                            return {
+                                "z_index": l_z_index,
+                                "url": persisted_layer_url,
+                                "name": l_name or None,
+                                "description": l_desc or None,
+                                "bounding_box": l_bbox,
+                                "text_recognition": l_ocr,
+                                "size": l_size,
+                            }
+
+                        overflow_manifest_entries = await asyncio.gather(
+                            *(
+                                _mirror_overflow_layer(ov_idx, ov_item)
+                                for ov_idx, ov_item in enumerate(
+                                    overflow_layers, start=MAX_SPAWNED_LAYER_NODES + 1
+                                )
+                            )
+                        )
+                        layers_manifest.extend(overflow_manifest_entries)
+
+                    if layers_manifest:
+                        result_entry["layers_manifest"] = layers_manifest
+                elif res.extra_media_urls:
                     for l_idx, extra_u in enumerate(res.extra_media_urls[:8], start=1):
                         if not extra_u:
                             continue
@@ -2923,7 +4039,7 @@ async def execute_node_directly(
                             extra_bytes,
                             res.mime_type,
                             owner_user_id=owner_user_id,
-                            prompt=f"{prompt} ({child_tag} #{l_idx})",
+                            prompt=f"{prompt} (分镜 #{l_idx})",
                         )
                         l_entry["model_id"] = model_id
                         l_entry["ratio"] = ratio
@@ -2932,7 +4048,7 @@ async def execute_node_directly(
                         if extra_dims is not None:
                             l_entry["width"], l_entry["height"] = extra_dims
                         extra_layer_entries.append(l_entry)
-                node.summary = f"图像 v{next_ver}: {prompt[:80]}"
+                node.summary = f"图像 v{next_ver}: {(prompt or '自动图层拆解')[:80]}"
 
             elif node.node_type == "video":
                 if vid_provider is not None:
@@ -2990,6 +4106,7 @@ async def execute_node_directly(
                             storage=storage,
                             requester_user_id=owner_user_id,
                             allow_ark_asset=is_seedance_provider,
+                            allow_tos_uri=False,
                             inline_budget=inline_budget,
                         )
                         if isinstance(raw_vref_imgs, list) and raw_vref_imgs
@@ -3012,6 +4129,7 @@ async def execute_node_directly(
                             requester_user_id=owner_user_id,
                             allow_base64=not is_seedance_provider,
                             allow_ark_asset=is_seedance_provider,
+                            allow_tos_uri=False,
                             disallowed_base64_error=(
                                 _SEEDANCE_LOCAL_VIDEO_ERROR if is_seedance_provider else None
                             ),
@@ -3038,6 +4156,7 @@ async def execute_node_directly(
                             storage=storage,
                             requester_user_id=owner_user_id,
                             allow_ark_asset=is_seedance_provider,
+                            allow_tos_uri=False,
                             inline_budget=inline_budget,
                         )
                         if isinstance(raw_vref_auds, list) and raw_vref_auds
@@ -3060,6 +4179,7 @@ async def execute_node_directly(
                         storage=storage,
                         requester_user_id=owner_user_id,
                         allow_ark_asset=False,
+                        allow_tos_uri=False,
                         inline_budget=inline_budget,
                     )
                     raw_safe_lf = await _resolve_ref_tokens_to_provider_urls(
@@ -3070,6 +4190,7 @@ async def execute_node_directly(
                         storage=storage,
                         requester_user_id=owner_user_id,
                         allow_ark_asset=False,
+                        allow_tos_uri=False,
                         inline_budget=inline_budget,
                     )
                     safe_ff = [
@@ -3284,9 +4405,56 @@ async def execute_node_directly(
                         limit_bytes=MAX_TOTAL_INLINE_BYTES_SEEDANCE,
                     )
 
+                    # Seedance preflight duration validation for known upstream video/audio durations
+                    if is_seedance_provider and not use_frame_roles:
+                        max_ref_dur_cap = 15.0 if is_seedance_2_0 else 30.0
+                        vid_meta_by_url = {
+                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_video_meta
+                        }
+                        aud_meta_by_url = {
+                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_audio_meta
+                        }
+                        total_ref_vid_dur = 0.0
+                        for rv_u in ref_videos:
+                            vm = vid_meta_by_url.get(rv_u)
+                            if not vm or vm.get("duration") is None:
+                                continue
+                            vd = _safe_num(vm.get("duration"), 0.0)
+                            if vd > 3600.0:
+                                vd /= 1000.0
+                            if vd > 0.0:
+                                if raw_mode == "edit" and not is_seedance_2_0 and vd < 4.0:
+                                    raise ValueError(
+                                        f"Seedance 2.5 视频编辑模式要求参考视频时长不少于 4 秒"
+                                        f"（当前「{vm.get('title') or '参考视频'}」为 {vd:.1f}s），"
+                                        "请更换视频或改用参考生成模式"
+                                    )
+                                total_ref_vid_dur += vd
+                        if total_ref_vid_dur > max_ref_dur_cap + 0.05:
+                            raise ValueError(
+                                f"Seedance 参考视频累计时长（{total_ref_vid_dur:.1f}s）超出模型上限"
+                                f"（{int(max_ref_dur_cap)}s），请裁剪或减少参考视频后重试"
+                            )
+                        total_ref_aud_dur = 0.0
+                        for ra_u in ref_audios:
+                            am = aud_meta_by_url.get(ra_u)
+                            if not am or am.get("duration") is None:
+                                continue
+                            ad = _safe_num(am.get("duration"), 0.0)
+                            if ad > 3600.0:
+                                ad /= 1000.0
+                            if ad > 0.0:
+                                total_ref_aud_dur += ad
+                        if total_ref_aud_dur > max_ref_dur_cap + 0.05:
+                            raise ValueError(
+                                f"Seedance 参考音频累计时长（{total_ref_aud_dur:.1f}s）超出模型上限"
+                                f"（{int(max_ref_dur_cap)}s），请裁剪或减少参考音频后重试"
+                            )
+
                     # Deterministic non-corrupting in-place `@<title>` / `@<character>` / `@<alias>` substitution (Seedance ONLY).
                     char_first_img_idx: dict[str, int] = {}
                     vid_token_map: dict[str, str] = {}
+                    vid_char_tokens: set[str] = set()
                     seen_vid_keys_low: set[str] = set()
                     for idx_i, (_u, ntitles, cnames) in enumerate(final_img_entries, start=1):
                         for nt in ntitles:
@@ -3297,17 +4465,16 @@ async def execute_node_directly(
                         for cn in cnames:
                             cn_low = cn.lower()
                             char_first_img_idx.setdefault(cn_low, idx_i)
+                            vid_char_tokens.add(cn)
                             if cn_low not in seen_vid_keys_low:
                                 seen_vid_keys_low.add(cn_low)
                                 vid_token_map[cn] = f"@图片{idx_i}"
-                    skip_vid_token_sub = is_seedance_2_0 and raw_mode in ("edit", "extend")
-                    if not skip_vid_token_sub:
-                        for idx_v, (_u, ntitles, _cnames) in enumerate(final_vid_entries, start=1):
-                            for nt in ntitles:
-                                nt_low = nt.lower()
-                                if nt_low not in seen_vid_keys_low:
-                                    seen_vid_keys_low.add(nt_low)
-                                    vid_token_map[nt] = f"@视频{idx_v}"
+                    for idx_v, (_u, ntitles, _cnames) in enumerate(final_vid_entries, start=1):
+                        for nt in ntitles:
+                            nt_low = nt.lower()
+                            if nt_low not in seen_vid_keys_low:
+                                seen_vid_keys_low.add(nt_low)
+                                vid_token_map[nt] = f"@视频{idx_v}"
                     for idx_a, (_u, ntitles, _cnames) in enumerate(final_aud_entries, start=1):
                         for nt in ntitles:
                             nt_low = nt.lower()
@@ -3322,6 +4489,7 @@ async def execute_node_directly(
                                 if al_low not in seen_vid_keys_low:
                                     seen_vid_keys_low.add(al_low)
                                     vid_token_map[al] = f"@图片{idx_i}"
+                                    vid_char_tokens.add(al)
 
                     preserve_vid_tokens = [
                         *slotted_ctx.upstream_node_titles,
@@ -3335,14 +4503,24 @@ async def execute_node_directly(
                     ]
                     if is_seedance_provider and not use_frame_roles and vid_token_map:
                         vid_prompt_body = _substitute_at_tokens_in_place(
-                            prompt, vid_token_map, preserve_tokens=preserve_vid_tokens
+                            prompt,
+                            vid_token_map,
+                            preserve_tokens=preserve_vid_tokens,
+                            skip_quotes=True,
+                            character_tokens=vid_char_tokens,
+                            prevent_numeric_adhesion=True,
                         )
                     else:
                         vid_prompt_body = prompt
 
+                    is_seedance_edit_or_extend = is_seedance_provider and raw_mode in ("edit", "extend")
                     effective_prompt = (
                         f"{vid_prompt_body}\n\n参考上下文:\n{capped_upstream_text}"
-                        if (inject_upstream_text and capped_upstream_text)
+                        if (
+                            inject_upstream_text
+                            and capped_upstream_text
+                            and not is_seedance_edit_or_extend
+                        )
                         else vid_prompt_body
                     )
                     if matched_cards:
@@ -3367,7 +4545,7 @@ async def execute_node_directly(
                                 re.search(rf"@?图片\s*{c_idx}(?!\d)", prompt)
                             )
                             if allow_char_img_hint and c_idx is not None and not already_explicit_img_ref:
-                                head = f"角色设定锚点 · {cname}（见@图片{c_idx}）"
+                                head = f"角色设定锚点 · {cname}，见@图片{c_idx}"
                             else:
                                 head = f"角色设定锚点 · {cname}"
                             inner = f"{head}：{cdesc}" if cdesc else head
@@ -3378,7 +4556,7 @@ async def execute_node_directly(
                             effective_prompt = f"{effective_prompt}\n\n" + "\n".join(
                                 anchor_lines_vid
                             )
-                    if production_bible:
+                    if production_bible and not is_seedance_edit_or_extend:
                         bible_style = str(production_bible.get("visual_style") or "").strip()
                         if bible_style and bible_style[:80] not in effective_prompt:
                             effective_prompt = (
@@ -3520,6 +4698,21 @@ async def execute_node_directly(
                 if draft_task_id_param:
                     result_entry["draft_task_id"] = draft_task_id_param
                 usage_obj = vid_meta.get("usage") if isinstance(vid_meta.get("usage"), dict) else {}
+                tool_usage_obj = (
+                    usage_obj.get("tool_usage")
+                    if isinstance(usage_obj.get("tool_usage"), dict)
+                    else {}
+                )
+                raw_ws_calls = vid_meta.get("web_search_calls")
+                if raw_ws_calls is None:
+                    raw_ws_calls = tool_usage_obj.get("web_search")
+                if raw_ws_calls is not None and not isinstance(raw_ws_calls, bool):
+                    try:
+                        ws_calls_int = int(raw_ws_calls)
+                        if ws_calls_int >= 0:
+                            result_entry["web_search_calls"] = ws_calls_int
+                    except (TypeError, ValueError):
+                        pass
                 reported_dur_raw = (
                     usage_obj.get("video_duration")
                     or usage_obj.get("duration")
@@ -3608,6 +4801,13 @@ async def execute_node_directly(
                 watermark_cfg = params.get("watermark") if isinstance(params.get("watermark"), dict) else {}
 
                 raw_aref_auds = params.get("reference_audios")
+                sa15_aud_max_bytes = (
+                    _SEED_AUDIO_1_5_SEPARATE_MAX_BYTES
+                    if (is_sa15 and audio_task_type == "separate")
+                    else _SEED_AUDIO_1_5_TA2A_MAX_BYTES
+                    if is_sa15
+                    else None
+                )
                 explicit_aref_aud_pairs = (
                     await _resolve_ref_tokens_with_labels(
                         raw_aref_auds,
@@ -3617,12 +4817,9 @@ async def execute_node_directly(
                         storage=storage,
                         requester_user_id=owner_user_id,
                         allow_ark_asset=False,
-                        max_inline_bytes=(
-                            _SEED_AUDIO_1_5_SEPARATE_MAX_BYTES
-                            if (is_sa15 and audio_task_type == "separate")
-                            else None
-                        ),
-                        raise_on_too_large=(is_sa15 and audio_task_type == "separate"),
+                        allow_tos_uri=False,
+                        max_inline_bytes=sa15_aud_max_bytes,
+                        raise_on_too_large=is_sa15,
                         inline_budget=inline_budget,
                     )
                     if isinstance(raw_aref_auds, list) and raw_aref_auds
@@ -3653,6 +4850,7 @@ async def execute_node_directly(
                         requester_user_id=owner_user_id,
                         allow_base64=not is_sa15,
                         allow_ark_asset=False,
+                        allow_tos_uri=is_sa15,
                         disallowed_base64_error=(
                             _SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR if is_sa15 else None
                         ),
@@ -3671,6 +4869,42 @@ async def execute_node_directly(
                     ):
                         raise ValueError(_SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR)
                 ref_video_for_audio = merged_audio_ref_vids[0] if merged_audio_ref_vids else None
+
+                # P1-4 Seed Audio 1.5 upstream video preflight limits (`360p-1080p`, pixels <= 2,086,876, duration 4-360s)
+                if is_sa15 and ref_video_for_audio:
+                    matched_vmeta = next(
+                        (
+                            vm
+                            for vm in slotted_ctx.upstream_video_meta
+                            if vm.get("url") == ref_video_for_audio
+                            or vm.get("raw_url") == ref_video_for_audio
+                        ),
+                        None,
+                    )
+                    if matched_vmeta is not None:
+                        v_res_str = str(matched_vmeta.get("resolution") or "").strip().lower()
+                        v_w = _safe_num(matched_vmeta.get("width"), 0.0)
+                        v_h = _safe_num(matched_vmeta.get("height"), 0.0)
+                        v_px = int(v_w * v_h) if (v_w > 0 and v_h > 0) else 0
+                        v_dur_raw = matched_vmeta.get("duration")
+                        v_dur_f: float | None = None
+                        if v_dur_raw is not None and not isinstance(v_dur_raw, bool):
+                            cand_vd = _safe_num(v_dur_raw, -1.0)
+                            if cand_vd > 0.0:
+                                v_dur_f = cand_vd / 1000.0 if cand_vd > 3600.0 else cand_vd
+                        if v_res_str in ("4k", "2160p") or (
+                            v_px > _SEED_AUDIO_1_5_MAX_VIDEO_PIXELS
+                        ):
+                            raise ValueError(
+                                "Seed Audio 1.5 参考视频/翻配仅支持 360p–1080p 分辨率"
+                                f"（总像素不超过 {_SEED_AUDIO_1_5_MAX_VIDEO_PIXELS:,}），"
+                                "当前上游视频超出分辨率上限（如 4K），请先转为 1080p 或以下视频后重试"
+                            )
+                        if v_dur_f is not None and (v_dur_f < 3.95 or v_dur_f > 360.05):
+                            raise ValueError(
+                                f"Seed Audio 1.5 参考视频/翻配要求视频时长在 4–360 秒之间"
+                                f"（当前上游视频为 {v_dur_f:.1f}s），请调整视频时长后重试"
+                            )
 
                 raw_aref_img_single = str(params.get("reference_image_url") or "").strip()
                 raw_aref_imgs = (
@@ -3691,6 +4925,9 @@ async def execute_node_directly(
                         storage=storage,
                         requester_user_id=owner_user_id,
                         allow_ark_asset=False,
+                        allow_tos_uri=False,
+                        max_inline_bytes=(_SEED_AUDIO_1_5_TI2A_MAX_BYTES if is_sa15 else None),
+                        raise_on_too_large=is_sa15,
                         inline_budget=inline_budget,
                     )
                     if raw_aref_imgs
@@ -3700,11 +4937,23 @@ async def execute_node_directly(
                     dict.fromkeys([*explicit_aref_imgs, *upstream_images])
                 )
 
+                raw_explicit_purpose = str(params.get("purpose") or "").strip().lower()
+                has_quoted_dialogue_pre = bool(
+                    _SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or "")
+                )
+                is_pure_music_or_sfx_pre = (
+                    raw_explicit_purpose in ("music", "sfx") and not has_quoted_dialogue_pre
+                )
+
                 raw_voice = (
-                    params.get("voice_id")
-                    or params.get("voice_type")
-                    or params.get("speaker")
-                    or params.get("voice")
+                    None
+                    if is_pure_music_or_sfx_pre
+                    else (
+                        params.get("voice_id")
+                        or params.get("voice_type")
+                        or params.get("speaker")
+                        or params.get("voice")
+                    )
                 )
                 explicit_voice_id = resolve_voice_preset(raw_voice)
                 if explicit_voice_id:
@@ -3726,6 +4975,7 @@ async def execute_node_directly(
                 if (
                     audio_task_type not in ("separate", "dubbing")
                     and matched_cards
+                    and not is_pure_music_or_sfx_pre
                     and not (is_ti2a_image_connected and not explicit_voice_id)
                 ):
                     char_voices: list[tuple[str, str]] = []
@@ -3773,14 +5023,34 @@ async def execute_node_directly(
                                     if mv_uri:
                                         audio_ref_entries.append((mv_uri, None, cname or None))
 
+                if audio_task_type in ("separate", "dubbing"):
+                    voice_id_val = None
+
                 deduped_audio_ref_entries = _dedup_labeled_urls(audio_ref_entries)
                 if is_sa15 and audio_task_type == "generate":
-                    deduped_audio_ref_entries = deduped_audio_ref_entries[:6]
+                    if voice_id_val:
+                        v_uri_cap = format_seed_audio_1_5_voice_uri(voice_id_val)
+                        if v_uri_cap and v_uri_cap not in [
+                            u for u, _, _ in deduped_audio_ref_entries[:6]
+                        ]:
+                            deduped_audio_ref_entries = deduped_audio_ref_entries[:5]
+                        else:
+                            deduped_audio_ref_entries = deduped_audio_ref_entries[:6]
+                    else:
+                        deduped_audio_ref_entries = deduped_audio_ref_entries[:6]
+                elif is_sa15 and audio_task_type == "separate":
+                    deduped_audio_ref_entries = deduped_audio_ref_entries[:1]
+                if is_sa15 and deduped_audio_ref_entries:
+                    converted_aud_entries: list[tuple[str, list[str], list[str]]] = []
+                    for raw_au, ntitles, cnames in deduped_audio_ref_entries:
+                        norm_au = await _ensure_sa15_supported_audio_url(
+                            raw_au, max_inline_bytes=sa15_aud_max_bytes
+                        )
+                        converted_aud_entries.append((norm_au, ntitles, cnames))
+                    deduped_audio_ref_entries = converted_aud_entries
                 merged_audio_refs = [u for u, _, _ in deduped_audio_ref_entries]
 
                 if not is_sa15 and merged_audio_refs and voice_id_val:
-                    voice_id_val = None
-                if audio_task_type in ("separate", "dubbing"):
                     voice_id_val = None
 
                 purpose_val = str(
@@ -3810,13 +5080,13 @@ async def execute_node_directly(
                     else prompt
                 )
                 # On Seed Audio 1.5 ONLY: deterministic in-place `@<title>` / `@<character>` -> `@音频N`
-                # strictly mirroring `audio.py:493-522` (`reference_audio_urls` first 1..K, `voice_id` at K+1, cap 6).
-                # NEVER prepend prose headers and NEVER mutate Seed Audio 1.0 `tts_text`!
-                if is_sa15 and audio_task_type == "generate" and "@" in tts_text:
+                # strictly mirroring `audio.py` (`reference_audio_urls` first 1..K, `voice_id` at K+1, cap 6;
+                # `separate` uses slot 1). NEVER mutate Seed Audio 1.0 `tts_text` or quoted dialogue!
+                if is_sa15 and audio_task_type in ("generate", "separate") and "@" in tts_text:
                     mirrored_slots: list[tuple[str, list[str], list[str]]] = list(
                         deduped_audio_ref_entries
                     )
-                    if voice_id_val:
+                    if voice_id_val and audio_task_type == "generate":
                         v_uri_mirror = format_seed_audio_1_5_voice_uri(voice_id_val)
                         if v_uri_mirror:
                             existing_slot = next(
@@ -3828,8 +5098,11 @@ async def execute_node_directly(
                                         existing_slot[2].append(cl)
                             else:
                                 mirrored_slots.append((v_uri_mirror, [], list(voice_id_char_labels)))
-                    mirrored_slots = mirrored_slots[:6]
+                    mirrored_slots = (
+                        mirrored_slots[:1] if audio_task_type == "separate" else mirrored_slots[:6]
+                    )
                     audio_token_map: dict[str, str] = {}
+                    audio_char_tokens: set[str] = set()
                     seen_aud_keys_low: set[str] = set()
                     for idx_a, (_u, ntitles, cnames) in enumerate(mirrored_slots, start=1):
                         for nt in ntitles:
@@ -3839,6 +5112,7 @@ async def execute_node_directly(
                                 audio_token_map[nt] = f"@音频{idx_a}"
                         for cn in cnames:
                             cn_low = cn.lower()
+                            audio_char_tokens.add(cn)
                             if cn_low not in seen_aud_keys_low:
                                 seen_aud_keys_low.add(cn_low)
                                 audio_token_map[cn] = f"@音频{idx_a}"
@@ -3850,6 +5124,7 @@ async def execute_node_directly(
                                 if al_low not in seen_aud_keys_low:
                                     seen_aud_keys_low.add(al_low)
                                     audio_token_map[al] = f"@音频{idx_a}"
+                                    audio_char_tokens.add(al)
                     if audio_token_map:
                         preserve_aud_tokens = [
                             *slotted_ctx.upstream_node_titles,
@@ -3866,7 +5141,12 @@ async def execute_node_directly(
                             ),
                         ]
                         tts_text = _substitute_at_tokens_in_place(
-                            tts_text, audio_token_map, preserve_tokens=preserve_aud_tokens
+                            tts_text,
+                            audio_token_map,
+                            preserve_tokens=preserve_aud_tokens,
+                            skip_quotes=True,
+                            character_tokens=audio_char_tokens,
+                            prevent_numeric_adhesion=True,
                         )
 
                 dubbing_cfg: dict[str, Any] | None = None
@@ -3892,6 +5172,12 @@ async def execute_node_directly(
                         dubbing_cfg["dialogue_enhancement"] = str(
                             params["dialogue_enhancement"]
                         ).strip()
+                    top_nonempty_glossaries = (
+                        "glossaries" in params
+                        and isinstance(params.get("glossaries"), list)
+                        and len(params["glossaries"]) > 0
+                    )
+                    top_nonempty_custom_sub = False
                     if "glossaries" in params and isinstance(params.get("glossaries"), list):
                         dubbing_cfg["glossaries"] = list(params["glossaries"])
                     if "custom_subtitle" in params and params.get("custom_subtitle") is not None:
@@ -3900,6 +5186,7 @@ async def execute_node_directly(
                             cs_s = raw_top_cs.strip()
                             if cs_s:
                                 dubbing_cfg["custom_subtitle"] = {"format": "srt", "url": cs_s}
+                                top_nonempty_custom_sub = True
                             else:
                                 dubbing_cfg.pop("custom_subtitle", None)
                         elif isinstance(raw_top_cs, dict):
@@ -3911,8 +5198,13 @@ async def execute_node_directly(
                                     or "srt",
                                     "url": cs_u,
                                 }
+                                top_nonempty_custom_sub = True
                             else:
                                 dubbing_cfg.pop("custom_subtitle", None)
+                    if top_nonempty_custom_sub:
+                        dubbing_cfg.pop("glossaries", None)
+                    elif top_nonempty_glossaries:
+                        dubbing_cfg.pop("custom_subtitle", None)
                     dubbing_cfg.setdefault("target_language", "en")
 
                 has_dubbing_custom_sub = bool(
@@ -3920,12 +5212,18 @@ async def execute_node_directly(
                     and isinstance(dubbing_cfg.get("custom_subtitle"), dict)
                     and str(dubbing_cfg["custom_subtitle"].get("url") or "").strip()
                 )
+                has_quoted_dialogue = bool(
+                    _SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or "")
+                )
+                is_pure_music_or_sfx = purpose_val in ("music", "sfx") and not has_quoted_dialogue
                 suppress_subtitle_req = (
                     audio_task_type == "separate"
                     or (audio_task_type == "dubbing" and has_dubbing_custom_sub)
                 )
-                suppress_audio_subtitle_fallback = suppress_subtitle_req or (
-                    is_sa15 and audio_task_type == "dubbing"
+                suppress_audio_subtitle_fallback = (
+                    suppress_subtitle_req
+                    or (is_sa15 and audio_task_type == "dubbing")
+                    or is_pure_music_or_sfx
                 )
                 effective_enable_subtitle = False if suppress_subtitle_req else enable_subtitle
 
@@ -4013,6 +5311,9 @@ async def execute_node_directly(
                     result_entry["subtitle_srt"] = srt_tgt
                 if srt_src:
                     result_entry["subtitle_source_srt"] = srt_src
+                compact_sub = _compact_audio_subtitle_payload(raw_audio_subtitle)
+                if compact_sub:
+                    result_entry["subtitle"] = compact_sub
                 if res_meta.get("track_type"):
                     result_entry["track_type"] = res_meta["track_type"]
                 if res_meta.get("track_description"):
@@ -4498,10 +5799,16 @@ async def execute_node_directly(
             for idx, l_entry in enumerate(extra_layer_entries, start=1):
                 layer_id = generate_id("nod")
                 if is_layer_mode:
-                    layer_title = f"{base_img_title} · 图层 #{idx}"[:200]
-                    layer_prompt = f"{prompt} (图层 #{idx})"
+                    l_name_clean = str(l_entry.get("layer_name") or "").strip()
+                    if l_name_clean:
+                        layer_title = f"{base_img_title} · {l_name_clean}"[:200]
+                        layer_prompt = f"{prompt} ({l_name_clean})".strip() if prompt else l_name_clean
+                        child_summary = f"图层 #{idx} · {l_name_clean}"[:100]
+                    else:
+                        layer_title = f"{base_img_title} · 图层 #{idx}"[:200]
+                        layer_prompt = f"{prompt} (图层 #{idx})"
+                        child_summary = f"图层 #{idx}: {prompt[:64]}"
                     child_params: dict[str, Any] = {"ratio": ratio, "transparent_bg": True}
-                    child_summary = f"图层 #{idx}: {prompt[:64]}"
                     pos_x = round(layer_base_x, 1)
                     pos_y = round(strip_y + ((idx - 1) * 250.0), 1)
                     card_w = float(node.width or 280.0)

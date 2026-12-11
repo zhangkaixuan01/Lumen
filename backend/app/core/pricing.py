@@ -113,6 +113,8 @@ def _coerce_duration_sec(
     if isinstance(val, bool):
         return default
     if isinstance(val, (int, float)):
+        if not math.isfinite(val):
+            return default
         iv = int(val)
         if iv == -1:
             return auto_duration if auto_duration is not None else default
@@ -157,7 +159,41 @@ def estimate_generation_cost_cny(
         elif isinstance(seq_opt, int):
             mult = max(1, min(10, seq_opt))
         if _coerce_bool(p.get("layer_decomposition")):
-            mult *= 4
+            is_sr50 = (
+                "seedream-5-0" in mspec
+                or "seedream-5.0" in mspec
+                or "seedream5.0" in mspec
+                or "seedream5-0" in mspec
+                or "5-0-pro" in mspec
+                or "5-0-flash" in mspec
+            )
+            if is_sr50:
+                # Seedream 5.0 Pro/Flash ignores `layer_decomposition_options.max_images` (fixed 17 ceiling).
+                layer_mult = 17
+            else:
+                ld_opt = p.get("layer_decomposition_options")
+                raw_ld_max = (
+                    ld_opt.get("max_images")
+                    if isinstance(ld_opt, dict) and ld_opt.get("max_images") is not None
+                    else (
+                        p.get("layer_max_images")
+                        if p.get("layer_max_images") is not None
+                        else p.get("max_images")
+                    )
+                )
+                ld_est: int | None = None
+                if raw_ld_max is not None and not isinstance(raw_ld_max, bool):
+                    try:
+                        parsed_ld_f = float(raw_ld_max)
+                        if math.isfinite(parsed_ld_f):
+                            parsed_ld = int(parsed_ld_f)
+                            if parsed_ld >= 2:
+                                ld_est = max(2, min(100, parsed_ld))
+                    except (TypeError, ValueError, OverflowError):
+                        ld_est = None
+                # Seedream 5.5 supports 2..100 layers when explicitly configured, defaulting to 10 when unset.
+                layer_mult = ld_est if ld_est is not None else 10
+            mult = max(mult, layer_mult)
         return round(unit * mult, 4), False
     if mod == "video":
         res_str = str(p.get("resolution") or "720p").strip().lower()
@@ -265,7 +301,37 @@ def estimate_generation_cost_cny(
         purpose_a = str(p.get("audio_task_type") or p.get("purpose") or "").strip().lower()
         has_dubbing_cfg = isinstance(p.get("dubbing_config"), dict) and bool(p.get("dubbing_config"))
         if is_sa15 and purpose_a in ("separate", "split", "stem", "stems"):
-            base_unit *= 2.0
+            raw_stems = p.get("stem_count") or p.get("estimated_stems") or p.get("stems")
+            est_stems = 3
+            if raw_stems is not None and not isinstance(raw_stems, bool):
+                try:
+                    parsed_stems_f = float(raw_stems)
+                    if math.isfinite(parsed_stems_f):
+                        parsed_stems = int(parsed_stems_f)
+                        if parsed_stems >= 1:
+                            est_stems = max(1, min(6, parsed_stems))
+                except (TypeError, ValueError, OverflowError):
+                    est_stems = 3
+            raw_sep_dur = (
+                p.get("input_duration")
+                or p.get("upstream_duration")
+                or p.get("duration")
+                or p.get("estimated_duration")
+            )
+            sep_dur_sec = 30.0
+            if raw_sep_dur is not None and str(raw_sep_dur).strip() != "":
+                parsed_d = _coerce_duration_sec(raw_sep_dur, default=0)
+                if parsed_d > 0:
+                    sep_dur_sec = float(parsed_d)
+            elif p.get("duration_ms") is not None and not isinstance(p.get("duration_ms"), bool):
+                try:
+                    ms_f = float(p["duration_ms"])
+                    if math.isfinite(ms_f) and ms_f > 0:
+                        sep_dur_sec = ms_f / 1000.0
+                except (TypeError, ValueError):
+                    pass
+            dur_factor = max(0.5, sep_dur_sec / 30.0)
+            return round(base_unit * est_stems * dur_factor, 4), False
         elif is_sa15 and (
             purpose_a in ("dubbing", "dub", "translate_dub") or (not purpose_a and has_dubbing_cfg)
         ):

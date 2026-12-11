@@ -38,7 +38,7 @@ from app.orchestration.lease import (
 from app.providers import ModelRegistry
 from app.storage import StorageProvider, get_storage_provider
 
-_NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|402|403|404|422)\b")
+_NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|402|403|404|412|413|422)\b")
 _TRANSIENT_STATUS_RE = re.compile(r"\b(?:408|429|500|502|503|504)\b")
 MAX_TRANSIENT_GENERATION_RETRIES = 2
 
@@ -47,16 +47,41 @@ def _is_transient_generation_error(exc: Exception) -> bool:
     """Detect transient cloud/network/storage failures safe for ARQ in-place retry."""
     if isinstance(exc, ValueError):
         return False
-    resp = getattr(exc, "response", None)
-    status_code = getattr(resp, "status_code", None)
-    if isinstance(status_code, int):
-        if status_code in (400, 401, 402, 403, 404, 422):
-            return False
-        if status_code in (408, 429, 500, 502, 503, 504):
-            return True
 
     msg = str(exc)
-    low = msg.lower()
+    resp = getattr(exc, "response", None)
+    resp_text = ""
+    if resp is not None:
+        try:
+            raw_txt = getattr(resp, "text", "")
+            if isinstance(raw_txt, str):
+                resp_text = raw_txt[:1000]
+        except Exception:
+            resp_text = ""
+    low = f"{msg} {resp_text}".lower() if resp_text else msg.lower()
+
+    # Explicit transient Ark error codes that may carry HTTP 400/403 ("Forbidden" / "Bad Request")
+    # (e.g., freshly uploaded file still InProgress or transient security service glitch).
+    # Must run BEFORE `non_retryable_keywords` so `"forbidden"` never shadows `OperationDenied.InvalidState`.
+    if any(
+        k in low
+        for k in (
+            "operationdenied.invalidstate",
+            "contentsecuritydetectionerror",
+        )
+    ):
+        return True
+
+    # Evaluate non-retryable raw 429 quota errors and keywords BEFORE HTTP status codes
+    # so non-retryable 429s (SetLimitExceeded, TPD/AFP/Account/FreeTrial/periodic quotas)
+    # never short-circuit to retry!
+    if "free trial quota" in low:
+        return False
+    if "quotaexceeded" in low and any(
+        k in low for k in ("5-hour", "weekly", "monthly", "usage quota", "reset at")
+    ):
+        return False
+
     non_retryable_keywords = (
         "invalid_api_key",
         "unauthorized",
@@ -81,6 +106,26 @@ def _is_transient_generation_error(exc: Exception) -> bool:
         "filequotaexceeded",
         "deepfake",
         "heic: decode failed",
+        "modelaccounttpdratelimitexceeded",
+        "agentplanquotaexceeded",
+        "accountquotaexceeded",
+        "inputcontentblocked",
+        "requestbodytoolarge",
+        "requesttoolarge",
+        "outofcontexterror",
+        "context_window_exceeded",
+        "invalidaccountstatus",
+        "closedendpoint",
+        "endpointnotrunning",
+        "invalidimageurl",
+        "invalidpixellimit",
+        "too_many_images",
+        "doubaosearchfreequotaexceeded",
+        "免费额度已用尽",
+        "额度不足",
+        "尚未开通",
+        "日配额",
+        "周期配额",
         "用量上限",
         "真人人脸",
         "真人肖像",
@@ -96,7 +141,19 @@ def _is_transient_generation_error(exc: Exception) -> bool:
         "预算不足",
         "不支持",
     )
-    if any(k in low for k in non_retryable_keywords) or _NON_RETRYABLE_STATUS_RE.search(low):
+    if any(k in low for k in non_retryable_keywords):
+        return False
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int):
+        if status_code in (400, 401, 402, 403, 404, 412, 413, 422):
+            return False
+        if status_code in (408, 429, 500, 502, 503, 504):
+            return True
+
+    if _NON_RETRYABLE_STATUS_RE.search(low):
         return False
 
     if isinstance(
@@ -139,6 +196,16 @@ def _is_transient_generation_error(exc: Exception) -> bool:
         "transient",
         "mirror_from_url",
         "broken pipe",
+        "operationdenied.invalidstate",
+        "modelloading",
+        "serviceconnectionrefused",
+        "noavailableservice",
+        "accountflowlimitexceeded",
+        "upstreamratelimitexceeded",
+        "admissionqueuefull",
+        "排队中任务数",
+        "contentsecuritydetectionerror",
+        "modelaccountipmratelimitexceeded",
     )
     return any(k in low for k in transient_keywords)
 

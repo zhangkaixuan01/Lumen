@@ -26,7 +26,7 @@ from app.providers.volcengine.client import (
 
 logger = logging.getLogger(__name__)
 _MAX_CONSECUTIVE_POLL_ERRORS = 10
-_NON_RETRYABLE_POLL_STATUSES = frozenset({400, 401, 402, 403, 404, 422})
+_NON_RETRYABLE_POLL_STATUSES = frozenset({400, 401, 402, 403, 404, 412, 413, 422})
 
 
 async def _raise_if_cancelled(cancel_check: Callable[[], Awaitable[bool]] | None) -> None:
@@ -514,6 +514,60 @@ class VolcengineVideoProvider(VideoGenProvider):
                 )
                 mime = "video/quicktime" if sent_mov else "video/mp4"
                 raw_meta = task.model_dump() if hasattr(task, "model_dump") else {}
+                usage_obj = getattr(task, "usage", None)
+                if usage_obj is not None and "usage" not in raw_meta:
+                    if hasattr(usage_obj, "model_dump"):
+                        raw_meta["usage"] = usage_obj.model_dump()
+                    elif isinstance(usage_obj, dict):
+                        raw_meta["usage"] = dict(usage_obj)
+                    else:
+                        usage_dict: dict[str, Any] = {}
+                        for fld in ("completion_tokens", "total_tokens", "prompt_tokens"):
+                            val = getattr(usage_obj, fld, None)
+                            if val is not None:
+                                usage_dict[fld] = val
+                        tool_u = getattr(usage_obj, "tool_usage", None)
+                        if tool_u is not None:
+                            if hasattr(tool_u, "model_dump"):
+                                usage_dict["tool_usage"] = tool_u.model_dump()
+                            elif isinstance(tool_u, dict):
+                                usage_dict["tool_usage"] = dict(tool_u)
+                            else:
+                                ws_val = getattr(tool_u, "web_search", None)
+                                if ws_val is not None:
+                                    usage_dict["tool_usage"] = {"web_search": ws_val}
+                        if usage_dict:
+                            raw_meta["usage"] = usage_dict
+
+                web_search_calls: int | None = None
+                usage_meta = raw_meta.get("usage")
+                if isinstance(usage_meta, dict):
+                    tool_usage = usage_meta.get("tool_usage")
+                    if isinstance(tool_usage, dict) and tool_usage.get("web_search") is not None:
+                        try:
+                            web_search_calls = int(tool_usage["web_search"])
+                        except (TypeError, ValueError):
+                            web_search_calls = None
+                if web_search_calls is None and usage_obj is not None:
+                    tool_u_obj = (
+                        usage_obj.get("tool_usage")
+                        if isinstance(usage_obj, dict)
+                        else getattr(usage_obj, "tool_usage", None)
+                    )
+                    if tool_u_obj is not None:
+                        ws_raw = (
+                            tool_u_obj.get("web_search")
+                            if isinstance(tool_u_obj, dict)
+                            else getattr(tool_u_obj, "web_search", None)
+                        )
+                        if ws_raw is not None:
+                            try:
+                                web_search_calls = int(ws_raw)
+                            except (TypeError, ValueError):
+                                web_search_calls = None
+                if web_search_calls is not None:
+                    raw_meta["web_search_calls"] = web_search_calls
+
                 if last_frame_url:
                     raw_meta["last_frame_url"] = last_frame_url
                 return MediaGenerationResult(

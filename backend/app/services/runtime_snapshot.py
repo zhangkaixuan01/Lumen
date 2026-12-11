@@ -130,7 +130,7 @@ async def build_canvas_runtime_snapshot(
                     "title": ti.title,
                     "assigned_agent": ti.assigned_agent,
                     "agent_name": meta.get("agent_name", "Agent"),
-                    "agent_color": meta.get("agent_color", "#EF4444"),
+                    "agent_color": meta.get("agent_color", "#5E63F0"),
                     "agent_role": meta.get("agent_role", ""),
                     "target_node_id": ti.target_node_id,
                     "status": ti.status,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import inspect as py_inspect
+import math
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -28,11 +29,18 @@ from app.agents.perception import (
     DEEPSEEK_SUPPORTED_IMAGE_MIMES,
     MAX_DEEPSEEK_VISION_BYTES,
     MAX_FLASH_INLINE_IMAGES,
+    MAX_MEDIA_INLINE_BYTES,
     VIDEO_KEYFRAMES_PROMPT,
+    VIDEO_PERCEPTION_PROMPT,
     LoadedMedia,
+    _extract_storage_object_key,
+    _is_local_storage_backed,
+    _is_safe_download_url,
     _normalize_image_for_deepseek_vision,
+    _run_ark_video_stream_understanding,
     answer_visual_question_with_vlm,
     build_video_keyframes_sheet,
+    load_node_media,
     perceive_media_nodes_for_agent,
     probe_node_media_timeline,
     resolve_node_version_url,
@@ -224,6 +232,74 @@ audio_clip|image_process|image_studio_prompt|rename_canvas（详参load_skill）
             deps.canvas_ops_idle_event.set()
 
 
+async def _run_native_video_audio_review(
+    *,
+    nd: CanvasNode,
+    v_url: str,
+    question: str | None,
+    deps: AgentDeps,
+    db: Any,
+    v_meta: dict[str, Any] | None = None,
+    is_historical: bool = False,
+    dur_sec: float | None = None,
+) -> str:
+    """Thin wrapper over `perception._run_ark_video_stream_understanding` with SSRF/S3/transcode guards."""
+    if not getattr(deps.models.settings, "volcengine_ark_api_key", None):
+        return ""
+    eff_meta = (
+        dict(v_meta)
+        if isinstance(v_meta, dict)
+        else (dict(nd.output or {}) if not is_historical else {})
+    )
+    is_local_backed = _is_local_storage_backed(eff_meta, v_url, deps.storage)
+    is_storage_backed = is_local_backed or bool(
+        _extract_storage_object_key(eff_meta if not is_historical else {}, v_url, deps.storage)
+    )
+    is_ext_pub = (
+        bool(v_url.startswith(("http://", "https://")))
+        and not is_storage_backed
+        and await _is_safe_download_url(v_url)
+    )
+    eff_dur: float | None = dur_sec
+    if eff_dur is None:
+        raw_d = eff_meta.get("duration")
+        if raw_d is not None and not isinstance(raw_d, bool):
+            try:
+                d_val = float(raw_d)
+                if math.isfinite(d_val) and d_val > 0:
+                    eff_dur = d_val / 1000.0 if d_val > 3600.0 else d_val
+            except (TypeError, ValueError):
+                eff_dur = None
+
+    clean_q = (question or "").strip()
+    va_prompt = (
+        f"导演审片重点核查问题：{clean_q}\n{VIDEO_PERCEPTION_PROMPT}"
+        if clean_q
+        else VIDEO_PERCEPTION_PROMPT
+    )
+    ans = await _run_ark_video_stream_understanding(
+        models=deps.models,
+        url=v_url,
+        out=eff_meta,
+        media=None,
+        is_external_public=is_ext_pub,
+        prompt=va_prompt,
+        dur_sec=eff_dur,
+        prefer_lite=False,
+        timeout_sec=45.0,
+        load_media_cb=lambda: load_node_media(
+            nd,
+            deps.storage,
+            target_url=v_url,
+            max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+            db=db,
+            requester_user_id=deps.requester_user_id,
+            allow_temp_file=True,
+        ),
+    )
+    return ans[:1200]
+
+
 async def inspect(
     ctx: RunContext[AgentDeps],
     targets: list[str],
@@ -232,6 +308,7 @@ async def inspect(
         "versions",
         "image",
         "keyframes",
+        "video_audio",
         "timeline",
         "group_members",
         "upstream",
@@ -244,9 +321,10 @@ async def inspect(
 ) -> Any:
     """按需深读画布节点/分组的详细内容：
     - full_text: 读取完整正文或提示词（支持 offset/limit 分页）
-    - versions: 查看所有历史版本列表（含文本正文、seed、duration、last_frame_url）
+    - versions: 查看所有历史版本列表（含文本正文、seed、duration、last_frame_url、草稿 draft_task_id）
     - image: 查看图像或指定历史版本原图（支持 version=N 与 question=... 定向视觉核查）
-    - keyframes: 提取视频 4~6 帧带时间戳分格胶片进行动作与崩坏审片
+    - keyframes: 提取视频 4~6 帧带时间戳分格胶片进行动作与崩坏审片（配 Ark Key 时附原生音画摘要）
+    - video_audio: 调用原生视频流+内嵌音轨联合审片（核查动态流畅度、台词语气、音效与 BGM）
     - timeline: 探测视频/音频真实 FFmpeg 时长、音轨有无、SRT 字幕轴与上下游时长不匹配警告
     - group_members: 查看分组内的所有成员节点及位置摘要
     - upstream: 查看节点的所有上游连线及连接槽位（首帧/尾帧/参考/音驱/视频参考）
@@ -375,7 +453,7 @@ async def inspect(
             if str(cid or "").strip()
         ]
         eff_cards = list(getattr(deps, "character_cards", None) or [])
-        if detail in ("image", "keyframes") and (question or eff_explicit_cids):
+        if detail in ("image", "keyframes", "video_audio") and (question or eff_explicit_cids):
             cvs_for_cards = (
                 await db.scalar(
                     select(Canvas)
@@ -458,14 +536,14 @@ async def inspect(
             kf_binaries: list[BinaryContent] = []
             for nd in resolved_nodes:
                 al = deps.aliases.alias_of(nd.id)
-                c_meta = _format_node_color_meta(dict(nd.config or {}))
+                c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
                 if nd.node_type != "video":
                     kf_lines.append(
                         f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
                         "如需审阅图片请用 inspect(detail='image')。"
                     )
                     continue
-                v_url, _v_meta, _is_hist = resolve_node_version_url(nd, version)
+                v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
                 if not v_url:
                     ver_lbl = f" v{version}" if version is not None else ""
                     kf_lines.append(f"- {al}「{nd.title}」{c_meta} 暂无可用的{ver_lbl}视频文件。")
@@ -489,8 +567,18 @@ async def inspect(
                     if len(kf_binaries) < MAX_FLASH_INLINE_IMAGES:
                         kf_binaries.append(BinaryContent(data=nb, media_type=nm))
                     q_sfx = f"；请重点核查：{question}" if question else ""
+                    native_va_summary = await _run_native_video_audio_review(
+                        nd=nd,
+                        v_url=v_url,
+                        question=question,
+                        deps=deps,
+                        db=db,
+                        v_meta=v_meta,
+                        is_historical=is_hist,
+                    )
+                    va_sfx = f"\n  [原生音画流感知]: {native_va_summary}" if native_va_summary else ""
                     kf_lines.append(
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：已提取 5 帧带时间戳分格胶片 ({tw}x{th}){q_sfx}"
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：已提取 5 帧带时间戳分格胶片 ({tw}x{th}){q_sfx}{va_sfx}"
                     )
                 else:
                     sheet_uri = LoadedMedia(mime_type=nm, url=v_url, size=len(nb), data=nb).to_data_uri()
@@ -506,9 +594,19 @@ async def inspect(
                         db=db,
                         requester_user_id=deps.requester_user_id,
                     )
+                    native_va_summary = await _run_native_video_audio_review(
+                        nd=nd,
+                        v_url=v_url,
+                        question=question,
+                        deps=deps,
+                        db=db,
+                        v_meta=v_meta,
+                        is_historical=is_hist,
+                    )
+                    va_sfx = f"\n  [原生音画流感知]: {native_va_summary}" if native_va_summary else ""
                     kf_lines.append(
                         f"- {al}{ver_tag}「{nd.title}」{c_meta} 关键帧审片报告：\n"
-                        f"  {ans or '（未配置可用多模态模型，暂无法解析关键帧细节）'}"
+                        f"  {ans or '（未配置可用多模态模型，暂无法解析关键帧细节）'}{va_sfx}"
                     )
 
             await emit_step(
@@ -527,6 +625,158 @@ async def inspect(
             if kf_binaries:
                 return ToolReturn(return_value=kf_out, content=kf_binaries)
             return kf_out
+
+        if detail == "video_audio":
+            llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
+            supports_vis = llm_prov.provider_name == "deepseek" and model_id == "deepseek-flash"
+            has_ark = bool(getattr(deps.models.settings, "volcengine_ark_api_key", None))
+            va_lines: list[str] = []
+            va_binaries: list[BinaryContent] = []
+            for nd in resolved_nodes:
+                al = deps.aliases.alias_of(nd.id)
+                c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
+                if nd.node_type != "video":
+                    va_lines.append(
+                        f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
+                        "请改用 inspect(detail='image'|'timeline')。"
+                    )
+                    continue
+                v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
+                ver_tag = f" [v{version}]" if version is not None else ""
+                if not v_url:
+                    va_lines.append(f"- {al}{ver_tag}「{nd.title}」{c_meta} 暂无可用的视频文件。")
+                    continue
+                probed = await probe_node_media_timeline(
+                    nd,
+                    deps.storage,
+                    target_url=v_url,
+                    db=db,
+                    requester_user_id=deps.requester_user_id,
+                )
+                dur_s = probed.get("duration_sec")
+                has_aud_track = bool(probed.get("has_audio"))
+                eff_dur_s = (
+                    float(dur_s)
+                    if isinstance(dur_s, (int, float)) and not isinstance(dur_s, bool) and dur_s > 0
+                    else None
+                )
+                native_va = await _run_native_video_audio_review(
+                    nd=nd,
+                    v_url=v_url,
+                    question=question,
+                    deps=deps,
+                    db=db,
+                    v_meta=v_meta,
+                    is_historical=is_hist,
+                    dur_sec=eff_dur_s,
+                )
+                track_meta = (
+                    f"时长 {eff_dur_s:.2f}s · {'含内嵌音轨' if has_aud_track else '静音/无音轨'}"
+                    if eff_dur_s is not None
+                    else ("含内嵌音轨" if has_aud_track else "音轨状态未知")
+                )
+                attached_visual = False
+                vlm_fallback_ans = ""
+                if supports_vis and len(va_binaries) < MAX_FLASH_INLINE_IMAGES:
+                    sheet_png = await build_video_keyframes_sheet(
+                        v_url,
+                        num_frames=5,
+                        storage=deps.storage,
+                        node=nd,
+                        db=db,
+                        requester_user_id=deps.requester_user_id,
+                    )
+                    if sheet_png:
+                        nb, nm, _tw, _th = _normalize_image_for_deepseek_vision(
+                            sheet_png, "image/png"
+                        )
+                        if nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
+                            va_binaries.append(BinaryContent(data=nb, media_type=nm))
+                            attached_visual = True
+                elif not supports_vis and not native_va:
+                    sheet_png = await build_video_keyframes_sheet(
+                        v_url,
+                        num_frames=5,
+                        storage=deps.storage,
+                        node=nd,
+                        db=db,
+                        requester_user_id=deps.requester_user_id,
+                    )
+                    if sheet_png:
+                        nb, nm, _tw, _th = _normalize_image_for_deepseek_vision(
+                            sheet_png, "image/png"
+                        )
+                        sheet_uri = LoadedMedia(
+                            mime_type=nm, url=v_url, size=len(nb), data=nb
+                        ).to_data_uri()
+                        vlm_q = (question or "").strip() or VIDEO_KEYFRAMES_PROMPT
+                        vlm_fallback_ans = (
+                            await answer_visual_question_with_vlm(
+                                question=vlm_q,
+                                models=deps.models,
+                                image_urls=[sheet_uri],
+                                character_cards=eff_cards,
+                                explicit_character_ids=eff_explicit_cids,
+                                storage=deps.storage,
+                                node=nd,
+                                db=db,
+                                requester_user_id=deps.requester_user_id,
+                            )
+                        ).strip()
+                if native_va:
+                    va_lines.append(
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）原生音画审片：\n  {native_va}"
+                    )
+                elif not has_ark:
+                    if attached_visual:
+                        va_lines.append(
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                            "已附带关键帧视觉画面，无法直接听取原生音轨内容。"
+                        )
+                    elif vlm_fallback_ans:
+                        va_lines.append(
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                            "无法直接听取原生音轨内容；已回退关键帧视觉审片：\n"
+                            f"  {vlm_fallback_ans}"
+                        )
+                    else:
+                        va_lines.append(
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                            "且未能获取关键帧视觉画面或原生音轨解析（请勿猜测画面与声音细节）。"
+                        )
+                else:
+                    if attached_visual:
+                        va_lines.append(
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析暂未返回结果，"
+                            "已附带关键帧视觉画面，请结合胶片与 timeline 核查。"
+                        )
+                    elif vlm_fallback_ans:
+                        va_lines.append(
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析暂未返回结果，"
+                            "已回退关键帧视觉审片：\n"
+                            f"  {vlm_fallback_ans}"
+                        )
+                    else:
+                        va_lines.append(
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析与关键帧视觉分析均暂未返回结果，"
+                            "请检查视频文件状态或改用 timeline 核查（切勿猜测内容）。"
+                        )
+            await emit_step(
+                deps,
+                tool="inspect",
+                summary=f"原生音画审片 {len(resolved_nodes)} 个视频节点",
+                node_ids=touched,
+                tool_call_id=tc_id,
+            )
+            steer = await _drain_steers_suffix(deps)
+            va_body = _escape_external_content("\n".join(va_lines))
+            va_out = _with_reminder(
+                f"<external_content type='canvas_video_audio' untrusted='true'>\n"
+                f"{va_body}\n</external_content>{steer}"
+            )
+            if va_binaries:
+                return ToolReturn(return_value=va_out, content=va_binaries)
+            return va_out
 
         lines_out: list[str] = []
         safe_off = max(0, int(offset or 0))
@@ -580,6 +830,13 @@ async def inspect(
                         )
                         v_url = str(v.get("url") or "").strip()
                         v_lf = str(v.get("last_frame_url") or "").strip()
+                        v_is_draft = bool(v.get("is_draft"))
+                        v_task_id = str(v.get("vendor_task_id") or "").strip()
+                        if int(v_num or 0) == cur_ver:
+                            if not v_is_draft and bool(out.get("is_draft")):
+                                v_is_draft = True
+                            if not v_task_id:
+                                v_task_id = str(out.get("vendor_task_id") or "").strip()
                         if v_text:
                             t_cap = safe_lim if version is not None else 240
                             v_bits.append(f"text={v_text[:t_cap]}")
@@ -589,6 +846,14 @@ async def inspect(
                             v_bits.append(f"seed={v_seed}")
                         if v_dur is not None:
                             v_bits.append(f"duration={v_dur}s")
+                        if nd.node_type == "video" and v_is_draft:
+                            if v_task_id:
+                                v_bits.append(
+                                    f"is_draft=True, draft_task_id={v_task_id}"
+                                    "（内部参数仅用于 generate 升清，勿向用户展示原始 ID）"
+                                )
+                            else:
+                                v_bits.append("is_draft=True")
                         if v_url:
                             v_bits.append(f"url={v_url[:70]}")
                         if v_lf:

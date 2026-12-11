@@ -773,7 +773,9 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
                 "y1": 80,
             }
 
-            # `execute_node_directly` synthesizes a clean PIL binary B/W PNG mask when `mask_url` is absent!
+            # P1-3: Bbox-only edit injects native Seedream 0..999 `图 1 <bbox>x1 y1 x2 y2</bbox>`
+            # without wasting reference slot 2 on a synthesized rectangle PNG mask (still keeps
+            # feathered Pillow bbox composite post-processing!).
             await execute_node_directly(
                 db=db,
                 node=dst_img,
@@ -786,15 +788,9 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
             assert len(captured_img_reqs) == 1
             ireq = captured_img_reqs[0]
             assert "左起 20%~60%、上起 30%~80%" in ireq.prompt
-            assert ireq.mask_image_url is not None
-            assert ireq.mask_image_url.startswith("data:image/png;base64,")
-
-            raw_mask_png = base64.b64decode(ireq.mask_image_url.split(",", 1)[1])
-            with Image.open(io.BytesIO(raw_mask_png)) as m_img:
-                assert m_img.size == (1024, 576)  # 16:9 ratio-matched!
-                assert m_img.getpixel((20, 20)) == (0, 0, 0)
-                assert m_img.getpixel((400, 300)) == (255, 255, 255)
-                assert m_img.getpixel((950, 520)) == (0, 0, 0)
+            assert "图 1 <bbox>200 300 600 800</bbox>" in ireq.prompt
+            assert ireq.mask_image_url is None
+            assert ireq.background == "opaque"
     finally:
         await engine.dispose()
 

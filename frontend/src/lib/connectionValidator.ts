@@ -1,4 +1,5 @@
 import {
+  getImageModelCapabilities,
   getShortNodeModelLabel,
   getVideoModelCapabilities,
   isHappyWanVideoModel,
@@ -161,6 +162,131 @@ export function getVideoModelSwitchBlockReason(
   const outFmt = String(p.output_format ?? '').trim().toLowerCase();
   if (outFmt === 'mov' && !caps.supportsMov) {
     return `${label} 不支持 MOV 封装输出`;
+  }
+
+  return null;
+}
+
+const IMAGE_CUSTOM_SIZE_RE = /^\s*(\d+)\s*[xX×]\s*(\d+)\s*$/;
+const SEEDREAM_5_0_MAX_PIXELS = 4_624_220;
+const IMAGE_CUTOUT_HINT_RE = /抠图|透明抠图|去背景|去除背景|透明底|cutout|remove background/i;
+
+function collectImageParamRefUrls(raw: unknown, out: Set<string>): void {
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (s) out.add(s);
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        const s = item.trim();
+        if (s) out.add(s);
+      } else if (item && typeof item === 'object' && 'url' in item) {
+        const s = String((item as Record<string, unknown>).url ?? '').trim();
+        if (s) out.add(s);
+      }
+    }
+  }
+}
+
+export function getImageModelSwitchBlockReason(
+  targetModel: string,
+  params?: Record<string, unknown> | null,
+  refImageCount = 0,
+  options?: { prompt?: string; sourceMimeType?: string },
+): string | null {
+  const canonical = resolveCanonicalNodeModel('image', targetModel);
+  const caps = getImageModelCapabilities(canonical);
+  const label = getShortNodeModelLabel('image', canonical);
+  const p = params ?? {};
+
+  const paramRefUrls = new Set<string>();
+  collectImageParamRefUrls(p.reference_images, paramRefUrls);
+  collectImageParamRefUrls(p.reference_image_url, paramRefUrls);
+  collectImageParamRefUrls(p.image_url, paramRefUrls);
+  const effRefImageCount = Math.max(refImageCount, paramRefUrls.size);
+
+  if (!caps.resolutions.includes('4K')) {
+    const rawSizePrimary =
+      String(p.size ?? '').trim() || String(p.resolution ?? '').trim();
+    const sizeCandidates = Array.from(
+      new Set(
+        [rawSizePrimary, String(p.size ?? '').trim(), String(p.resolution ?? '').trim()].filter(
+          Boolean,
+        ),
+      ),
+    );
+    for (const rawSize of sizeCandidates) {
+      if (rawSize.toUpperCase() === '4K' || rawSize.toUpperCase().includes('4K')) {
+        return `${label} 最高支持 2K，4K 超清仅 Seedream 5.5 支持`;
+      }
+      const whMatch = IMAGE_CUSTOM_SIZE_RE.exec(rawSize);
+      if (whMatch) {
+        const wPx = Number.parseInt(whMatch[1], 10);
+        const hPx = Number.parseInt(whMatch[2], 10);
+        if (Number.isFinite(wPx) && Number.isFinite(hPx) && wPx * hPx > SEEDREAM_5_0_MAX_PIXELS) {
+          return `${label} 总像素上限为 2K（≤4,624,220 像素），当前 ${wPx}x${hPx} 超限，请保持 Seedream 5.5`;
+        }
+      }
+    }
+
+    const wantsTransparent =
+      coerceFlagBool(p.transparent_bg) ||
+      String(p.background ?? '').trim().toLowerCase() === 'transparent';
+    if (wantsTransparent) {
+      if (!caps.supportsT2RGBA && effRefImageCount !== 1) {
+        return '文生透明底或多图透明抠图仅 Seedream 5.5 支持';
+      }
+      if (!caps.supportsRgbCutout && effRefImageCount === 1) {
+        const srcMime = String(
+          options?.sourceMimeType ?? p.source_mime_type ?? p.mime_type ?? '',
+        )
+          .trim()
+          .toLowerCase();
+        const studioMode = String(p.studio_mode ?? p.mode ?? '').trim().toLowerCase();
+        const promptHint = String(options?.prompt ?? p.prompt ?? '').trim();
+        const hasRgbCutoutHint =
+          coerceFlagBool(p.cutout) ||
+          studioMode === 'cutout' ||
+          p.has_alpha === false ||
+          p.source_has_alpha === false ||
+          Boolean(srcMime && srcMime !== 'image/png') ||
+          IMAGE_CUTOUT_HINT_RE.test(promptHint);
+        const confirmedRgba = p.source_has_alpha === true;
+        if (!confirmedRgba || hasRgbCutoutHint) {
+          return `${label} 仅支持单张已带透明通道 PNG，不支持普通 RGB 抠图，请保持 Seedream 5.5`;
+        }
+      }
+    }
+
+    if (coerceFlagBool(p.layer_decomposition) && !caps.supportsLayerOptions) {
+      const layerOpts = p.layer_decomposition_options;
+      const layerOptsRec =
+        layerOpts && typeof layerOpts === 'object' && !Array.isArray(layerOpts)
+          ? (layerOpts as Record<string, unknown>)
+          : null;
+      const has55LayerOpts =
+        (layerOptsRec !== null &&
+          (layerOptsRec.max_images != null || layerOptsRec.text_recognition != null)) ||
+        p.max_images != null ||
+        p.text_recognition != null;
+      if (has55LayerOpts) {
+        return '精细图层数量控制与富文本 OCR 仅 Seedream 5.5 支持';
+      }
+    }
+  }
+
+  if (!caps.supportsFastOptimize) {
+    const optPrompt = p.optimize_prompt_options;
+    const optPromptRec =
+      optPrompt && typeof optPrompt === 'object' && !Array.isArray(optPrompt)
+        ? (optPrompt as Record<string, unknown>)
+        : null;
+    const optMode = (
+      String(optPromptRec?.mode ?? '').trim() || String(p.optimize_prompt_mode ?? '').trim()
+    ).toLowerCase();
+    if (optMode === 'fast') {
+      return `${label} 不支持 optimize_prompt_options.mode='fast'（仅 Seedream 5.0 Pro 支持）`;
+    }
   }
 
   return null;
@@ -960,6 +1086,39 @@ export function validateCanvasConnection(opts: {
       if (existingVidCnt >= 1) {
         return { ok: false, reason: 'Seed Audio 1.5 最多支持接入 1 段参考/翻配视频' };
       }
+      const srcOutRec = (sourceNode.data.output ?? {}) as Record<string, unknown>;
+      const srcParamsRec = sourceNode.data.params ?? {};
+      const srcRes = String(srcOutRec.resolution || srcParamsRec.resolution || '')
+        .trim()
+        .toLowerCase();
+      const srcW = Number(srcOutRec.width ?? 0);
+      const srcH = Number(srcOutRec.height ?? 0);
+      if (
+        srcRes === '4k' ||
+        (Number.isFinite(srcW) && Number.isFinite(srcH) && srcW > 0 && srcH > 0 && srcW * srcH > 2086876)
+      ) {
+        return {
+          ok: false,
+          reason: 'Seed Audio 1.5 参考/翻配视频最高支持 1080p（像素不超过 2,086,876），不支持接入 4K 视频',
+        };
+      }
+      const rawSrcDur = srcOutRec.duration ?? srcParamsRec.duration;
+      const parsedSrcDur =
+        typeof rawSrcDur === 'number'
+          ? rawSrcDur
+          : typeof rawSrcDur === 'string' && rawSrcDur.trim() !== ''
+            ? Number(rawSrcDur)
+            : Number.NaN;
+      if (
+        Number.isFinite(parsedSrcDur) &&
+        parsedSrcDur > 0 &&
+        (parsedSrcDur < 4 || parsedSrcDur > 360)
+      ) {
+        return {
+          ok: false,
+          reason: `Seed Audio 1.5 参考/翻配视频时长需在 4 ~ 360 秒之间（当前约 ${Math.round(parsedSrcDur)}s）`,
+        };
+      }
       if (!isAudio15) {
         return {
           ok: true,
@@ -1017,11 +1176,26 @@ export function validateCanvasConnection(opts: {
         }
         return { ok: true, resolvedSlot: 'reference' };
       }
+      const rawTargetVoice =
+        [tParamsA.voice_id, tParamsA.voice_type, tParamsA.speaker, tParamsA.voice]
+          .map((v) => String(v ?? '').trim())
+          .find(Boolean) ?? '';
+      const hasActiveTargetVoice =
+        effTaskA === 'generate' &&
+        purpose !== 'music' &&
+        purpose !== 'sfx' &&
+        purpose !== 'separate' &&
+        Boolean(rawTargetVoice) &&
+        rawTargetVoice.toLowerCase() !== 'auto';
       const maxAud = isAudio15 ? MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 : MAX_AUDIO_REFS_FOR_AUDIO_CLONE;
-      if (existingAudCnt >= maxAud) {
+      const effectiveAudCount = existingAudCnt + (hasActiveTargetVoice ? 1 : 0);
+      if (effectiveAudCount >= maxAud) {
+        const audioModelLabel = isAudio15 ? 'Seed Audio 1.5' : 'Seed Audio 1.0';
         return {
           ok: false,
-          reason: `参考音频/音色克隆最多支持 ${maxAud} 段音频`,
+          reason: hasActiveTargetVoice
+            ? `${audioModelLabel} 参考音频与节点音色合计最多 ${maxAud} 段`
+            : `参考音频/音色克隆最多支持 ${maxAud} 段音频`,
         };
       }
       return { ok: true, resolvedSlot: 'reference' };

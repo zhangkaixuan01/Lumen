@@ -104,6 +104,52 @@ from app.storage.auth import (
 MAX_CANVAS_OPS_PER_BATCH = 100
 STAGE_B_OP_TIMEOUT_SEC = 90.0
 
+_EXTEND_BACKWARD_ALIASES = frozenset(
+    {"backward", "prepend", "before", "head", "start", "向前", "向前延长", "片头"}
+)
+_EXTEND_FORWARD_ALIASES = frozenset(
+    {"forward", "append", "after", "tail", "end", "向后", "向后延长", "片尾"}
+)
+_VIDEO_EXT_TO_MIME: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".flv": "video/x-flv",
+    ".ogv": "video/ogg",
+    ".3gp": "video/3gpp",
+    ".m4v": "video/mp4",
+}
+
+
+def _normalize_extend_direction(raw_direction: Any) -> Literal["forward", "backward"]:
+    val = str(raw_direction or "forward").strip().lower()
+    if val in _EXTEND_BACKWARD_ALIASES:
+        return "backward"
+    if val in _EXTEND_FORWARD_ALIASES:
+        return "forward"
+    return "forward"
+
+
+def _infer_video_mime_type(
+    explicit_mime: Any, url: str, local_path: Path | None = None
+) -> str:
+    url_clean = (url or "").split("?", 1)[0].split("#", 1)[0].strip()
+    url_ext = Path(url_clean).suffix.lower() if url_clean else ""
+    path_ext = local_path.suffix.lower() if local_path is not None else ""
+    raw_mime = str(explicit_mime or "").split(";", 1)[0].strip().lower()
+    if raw_mime and raw_mime != "application/octet-stream":
+        return raw_mime
+    for ext in (url_ext, path_ext):
+        if ext in _VIDEO_EXT_TO_MIME:
+            return _VIDEO_EXT_TO_MIME[ext]
+        if ext:
+            guessed = (mimetypes.guess_type(f"clip{ext}")[0] or "").strip().lower()
+            if guessed.startswith("video/"):
+                return guessed
+    return "video/mp4"
+
 MEDIA_STUDIO_OPS = frozenset(
     {
         "video_clip",
@@ -421,6 +467,7 @@ def _build_image_studio_prompt_spec(
     prompt = extra or "保留参考图主体完整轮廓、细节与发丝边缘，精准去除背景输出纯透明底 PNG"
     params_patch["transparent_bg"] = True
     params_patch["background"] = "transparent"
+    params_patch["cutout"] = True
     return title, prompt, params_patch
 
 
@@ -645,19 +692,10 @@ async def _stage_a_and_b_prepare_media(
     was_in_tx_at_entry: bool,
 ) -> tuple[dict[int, dict[str, Any]], list[str]]:
     """Run Stage A (short read pre-flight, releasing DB read tx) + Stage B (lock-free worker-thread media I/O)."""
-    import app.services.audio_clip as _audio_clip_mod
-    from app.agents.perception import (
-        MAX_MEDIA_INLINE_BYTES,
-        LoadedMedia,
-        _is_local_storage_backed,
-        _is_public_http_url,
-    )
     from app.api.deps import has_canvas_access
     from app.api.v1.teams import get_user_accessible_team_ids
     from app.core.user_credentials import resolve_user_registry
-    from app.providers import TextGenerationRequest
     from app.services.audio_clip import (
-        _is_generic_upload_prompt,
         _run_audio_process_sync,
         probe_audio_duration_sync,
     )
@@ -675,7 +713,6 @@ async def _stage_a_and_b_prepare_media(
     from app.services.rough_cut import _is_svg_output, render_rough_cut_media_sync
     from app.services.video_clip import (
         _run_video_clips_pipeline_sync,
-        build_normalized_srt,
         is_svg_video_output,
         probe_video_stream_sync,
     )
@@ -1659,9 +1696,7 @@ async def _stage_a_and_b_prepare_media(
                     "error": f"不支持的 extend_video 模式: {ev_mode}（可选 native | last_frame）",
                 }
                 continue
-            ev_direction = str(raw_op.get("direction") or "forward").strip().lower()
-            if ev_direction not in ("forward", "backward"):
-                ev_direction = "forward"
+            ev_direction = _normalize_extend_direction(raw_op.get("direction"))
 
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
             if tspec is None or tspec["is_group"] or tspec["node_type"] != "video":
@@ -2721,13 +2756,22 @@ async def _stage_a_and_b_prepare_media(
                             if job["ref"]:
                                 staged_ref_outputs[job["ref"]] = a_payload
                         else:
-                            # `extract_subtitles` (lock-free Stage B media load + Volcengine ASR!)
+                            # `extract_subtitles` (lock-free Stage B delegating to shared 3-tier Ark waterfall!)
                             async def _run_sub_extract_stage_b(
                                 tspec: dict[str, Any] = tspec,
                                 tmp_dir: Path = tmp_dir,
                                 job: dict[str, Any] = job,
-                            ) -> tuple[str, float]:
-                                def _load_and_probe_aud() -> tuple[Path, float, bytes | None, str]:
+                            ) -> tuple[str, float, float]:
+                                from types import SimpleNamespace
+
+                                from app.services.audio_clip import (
+                                    extract_subtitles_via_ark_waterfall,
+                                )
+
+                                a_out_spec = dict(tspec.get("output") or {})
+                                a_cfg_spec = dict(tspec.get("config") or {})
+
+                                def _load_and_probe_aud() -> tuple[Path, float]:
                                     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
                                     in_path = load_studio_media_to_path_sync(
                                         tspec["url"],
@@ -2741,158 +2785,53 @@ async def _stage_a_and_b_prepare_media(
                                         ),
                                     )
                                     dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
-                                    eff_d = dur if dur > 0 else max(
-                                        3.0, _safe_float((tspec.get("output") or {}).get("duration"), 5.0)
-                                    )
-                                    f_sz = in_path.stat().st_size if in_path.is_file() else 0
-                                    raw_b = (
-                                        in_path.read_bytes()
-                                        if (0 < f_sz <= MAX_MEDIA_INLINE_BYTES)
-                                        else None
-                                    )
-                                    mime_g = (
-                                        str(tspec.get("mime_type") or "").strip()
-                                        or mimetypes.guess_type(in_path.name)[0]
-                                        or "audio/wav"
-                                    )
-                                    if not mime_g.startswith("audio/"):
-                                        mime_g = "audio/wav"
-                                    return in_path, eff_d, raw_b, mime_g
+                                    fallback_d = _safe_float(a_out_spec.get("duration"), 5.0)
+                                    if fallback_d > 3600.0:
+                                        fallback_d /= 1000.0
+                                    eff_d = dur if dur > 0 else max(3.0, fallback_d)
+                                    return in_path, eff_d
 
-                                in_path, eff_dur, raw_aud_bytes, aud_mime = await asyncio.to_thread(
-                                    _load_and_probe_aud
-                                )
-
-                                # Zero-cost TTS alignment first: reuse clean hint/transcript/TTS prompt before calling multimodal LLM!
-                                aud_purpose_b = str(
-                                    ((tspec.get("config") or {}).get("params") or {}).get("purpose")
-                                    or ""
-                                ).strip().lower()
-                                is_voice_or_default = aud_purpose_b not in ("music", "sfx")
-                                local_clean_txt = (
-                                    job["dialogue_hint"]
-                                    or tspec["transcript"]
-                                    or (
-                                        tspec["text"]
-                                        if is_voice_or_default
-                                        and not _is_generic_upload_prompt(tspec["text"])
-                                        else ""
-                                    )
-                                    or (
-                                        tspec["prompt"]
-                                        if is_voice_or_default
-                                        and not _is_generic_upload_prompt(tspec["prompt"])
-                                        else ""
-                                    )
+                                existing_srt_tgt = str(a_out_spec.get("subtitle_srt") or "").strip()
+                                existing_srt_src = str(
+                                    a_out_spec.get("subtitle_source_srt") or ""
                                 ).strip()
-
-                                asr_txt = ""
-                                asr_cost_cny = 0.0
-                                if not local_clean_txt:
-                                    trans_fn = _audio_clip_mod._transcribe_via_volcengine_if_configured
-                                    is_patched_fn = (
-                                        getattr(trans_fn, "__module__", "")
-                                        != "app.services.audio_clip"
-                                    )
-                                    loaded_aud_media = LoadedMedia(
-                                        mime_type=aud_mime,
-                                        url=str(tspec.get("url") or ""),
-                                        size=len(raw_aud_bytes) if raw_aud_bytes else 0,
-                                        data=raw_aud_bytes,
-                                        local_path=in_path,
-                                    )
-                                    if is_patched_fn:
-                                        asr_txt = await trans_fn(
-                                            db=db,
-                                            requester_user_id=str(job.get("eff_uid") or ""),
-                                            audio_url=str(tspec.get("url") or ""),
-                                            aout=dict(tspec.get("output") or {}),
-                                            media=loaded_aud_media,
-                                            storage=deps.storage,
+                                in_path: Path | None = None
+                                if (existing_srt_tgt or existing_srt_src) and not job["dialogue_hint"]:
+                                    eff_dur = max(0.0, _safe_float(a_out_spec.get("duration"), 0.0))
+                                    if eff_dur > 3600.0:
+                                        eff_dur /= 1000.0
+                                    if eff_dur <= 0.0:
+                                        in_path, eff_dur = await asyncio.to_thread(
+                                            _load_and_probe_aud
                                         )
-                                        await _release_clean_read_tx()
-                                    elif job.get("user_models") is not None:
-                                        try:
-                                            u_models = job["user_models"]
-                                            aud_llm, aud_id = u_models.resolve_llm(
-                                                u_models.default_spec("audio_understanding")
-                                            )
-                                            a_url = str(tspec.get("url") or "")
-                                            a_out_d = dict(tspec.get("output") or {})
-                                            is_ext_pub = _is_public_http_url(
-                                                a_url
-                                            ) and not _is_local_storage_backed(
-                                                a_out_d, a_url, deps.storage
-                                            )
-                                            audio_urls: list[str] = []
-                                            file_ids: list[dict[str, str]] = []
-                                            if is_ext_pub:
-                                                audio_urls = [a_url]
-                                            elif loaded_aud_media.data and aud_mime.startswith("audio/"):
-                                                audio_urls = [loaded_aud_media.to_data_uri()]
-                                            elif hasattr(aud_llm, "upload_media_file"):
-                                                fid = await aud_llm.upload_media_file(in_path)
-                                                file_ids = [{"type": "input_audio", "file_id": fid}]
-                                            if audio_urls or file_ids:
-                                                asr_res = await aud_llm.generate_text(
-                                                    TextGenerationRequest(
-                                                        model_id=aud_id,
-                                                        prompt=(
-                                                            "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
-                                                            "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
-                                                        ),
-                                                        audio_urls=audio_urls,
-                                                        file_ids=file_ids,
-                                                        thinking_enabled=False,
-                                                    )
-                                                )
-                                                u_d = dict(getattr(asr_res, "usage", None) or {})
-                                                in_t = int(
-                                                    u_d.get("prompt_tokens")
-                                                    or u_d.get("input_tokens")
-                                                    or 0
-                                                )
-                                                out_t = int(
-                                                    u_d.get("completion_tokens")
-                                                    or u_d.get("output_tokens")
-                                                    or 0
-                                                )
-                                                if in_t > 0 or out_t > 0:
-                                                    asr_cost_cny = round(
-                                                        max(
-                                                            0.005,
-                                                            (in_t / 1_000_000.0) * 0.8
-                                                            + (out_t / 1_000_000.0) * 2.0,
-                                                        ),
-                                                        6,
-                                                    )
-                                                else:
-                                                    asr_cost_cny = 0.02
-                                                cleaned_asr = (asr_res.text or "").strip()
-                                                if cleaned_asr not in (
-                                                    "无",
-                                                    "无人声",
-                                                    "（无人声）",
-                                                    "(无人声)",
-                                                    "空",
-                                                ):
-                                                    asr_txt = cleaned_asr
-                                        except Exception:
-                                            asr_txt = ""
-
-                                if asr_cost_cny > 0:
-                                    deps.cost.tools_cny = round(
-                                        deps.cost.tools_cny + asr_cost_cny, 6
+                                else:
+                                    in_path, eff_dur = await asyncio.to_thread(
+                                        _load_and_probe_aud
                                     )
 
-                                raw_txt = (local_clean_txt or asr_txt).strip()
-                                if not raw_txt:
+                                node_proxy = SimpleNamespace(
+                                    id=str(tspec.get("id") or ""),
+                                    title=str(tspec.get("title") or "音频"),
+                                    node_type="audio",
+                                    output=a_out_spec,
+                                    config=a_cfg_spec,
+                                )
+                                eff_models = job.get("user_models") or deps.models
+                                srt_md, _dialogue_txt = await extract_subtitles_via_ark_waterfall(
+                                    models=eff_models,
+                                    storage=deps.storage,
+                                    node=node_proxy,
+                                    audio_url=str(tspec.get("url") or ""),
+                                    dialogue_hint=job["dialogue_hint"],
+                                    probed_duration=eff_dur,
+                                    local_fallback_path=in_path,
+                                )
+                                if not (srt_md or "").strip():
                                     raise ValueError(
                                         "未能从音频识别出人声台词（若为纯器乐或未配置语音识别密钥，"
                                         "可通过 dialogue_hint 传入台词文本生成时间轴 SRT）"
                                     )
-                                srt = build_normalized_srt(raw_txt, eff_dur)
-                                return srt, eff_dur, asr_cost_cny
+                                return srt_md, eff_dur, 0.0
 
                             srt_text, sub_dur, sub_llm_cost = await asyncio.wait_for(
                                 _run_sub_extract_stage_b(),
@@ -3239,7 +3178,11 @@ async def _stage_a_and_b_prepare_media(
                                 vout=vout_vb,
                                 fallback_ratio=fb_ratio_vb,
                                 src_video_path=src_path_vb,
-                                src_mime_type=str(tspec_vb.get("mime_type") or "video/mp4"),
+                                src_mime_type=_infer_video_mime_type(
+                                    tspec_vb.get("mime_type"),
+                                    str(tspec_vb.get("url") or ""),
+                                    src_path_vb,
+                                ),
                                 src_video_bytes=None,
                                 payload=vb_req,
                                 models=deps.models,
@@ -3709,6 +3652,7 @@ async def execute_canvas_ops_batch(
                         media_tier=getattr(deps, "media_tier", "auto"),
                         user_text=deps.latest_user_text or deps.goal,
                         params=params_dict,
+                        prompt=prompt_str,
                     )
                     if was_guarded:
                         is_auto_model = True
@@ -4069,12 +4013,18 @@ async def execute_canvas_ops_batch(
                         if target.node_type == "video" and isinstance(raw_op.get("params"), dict):
                             sync_video_mode_params(eff_upd_params, raw_op["params"])
                         if norm_upd_m is not None and target.node_type in ("image", "video"):
+                            eff_upd_prompt = str(
+                                raw_op["prompt"]
+                                if raw_op.get("prompt") is not None
+                                else (cfg.get("prompt") or "")
+                            )
                             norm_upd_m, was_upd_guarded = enforce_economy_tier_model_guard(
                                 target.node_type,
                                 norm_upd_m,
                                 media_tier=getattr(deps, "media_tier", "auto"),
                                 user_text=deps.latest_user_text or deps.goal,
                                 params=eff_upd_params,
+                                prompt=eff_upd_prompt,
                                 ref_image_count=upd_ref_img_cnt,
                                 ref_video_count=upd_ref_vid_cnt,
                                 ref_audio_count=upd_ref_aud_cnt,
@@ -5243,6 +5193,7 @@ async def execute_canvas_ops_batch(
                 if out.get("url") != old_url:
                     out.pop("media_caption", None)
                     out.pop("media_caption_url", None)
+                    out.pop("media_caption_source", None)
                 if str(chosen.get("prompt") or "").strip():
                     cfg_sv = dict(target.config or {})
                     cfg_sv["prompt"] = str(chosen["prompt"])
@@ -6344,6 +6295,7 @@ async def execute_canvas_ops_batch(
                             "active_version",
                             "media_caption",
                             "media_caption_url",
+                            "media_caption_source",
                         ):
                             nd_out.pop(stale_out_k, None)
                     top_url = str(tn.get("url") or "").strip()
@@ -7022,6 +6974,7 @@ async def execute_canvas_ops_batch(
                     out.pop("last_frame_url", None)
                     out.pop("media_caption", None)
                     out.pop("media_caption_url", None)
+                    out.pop("media_caption_source", None)
                     target.output = out
                     target.version = next_ver
                     target.status = "done"
@@ -7341,11 +7294,9 @@ async def execute_canvas_ops_batch(
 
                 ev_mode = str(s_res.get("mode") or raw_op.get("mode") or "last_frame").strip().lower()
                 if ev_mode == "native":
-                    ev_direction = str(
+                    ev_direction = _normalize_extend_direction(
                         s_res.get("direction") or raw_op.get("direction") or "forward"
-                    ).strip().lower()
-                    if ev_direction not in ("forward", "backward"):
-                        ev_direction = "forward"
+                    )
                     dir_label = "向前延长" if ev_direction == "backward" else "向后延长"
                     default_pl = "left_of" if ev_direction == "backward" else "right_of"
                     placement_ev = str(raw_op.get("placement") or default_pl).strip().lower()
@@ -7358,14 +7309,25 @@ async def execute_canvas_ops_batch(
                         or f"{target.title} · {dir_label}"
                     )
                     raw_prompt_ev = str(raw_op.get("prompt") or "").strip()
+                    has_explicit_native_extend_hdr = (
+                        "@视频1" in raw_prompt_ev and dir_label in raw_prompt_ev
+                    )
                     if not raw_prompt_ev:
                         vid_prompt = (
-                            f"向前延长视频，自然补全「{target.title}」开场之前的前情画面、动作与同期声"
+                            f"向前延长@视频1。在原视频开始之前，自然补全「{target.title}」的前情画面、动作与同期声，"
+                            "延长片段的最后一个画面自然衔接@视频1首帧，同一主体保持单一连续实例，不复制分裂，"
+                            "后续角色、道具与特效不得提前出现。"
                             if ev_direction == "backward"
-                            else f"向后延长视频，自然延续「{target.title}」的画面动作、运镜节奏与同期声"
+                            else f"向后延长@视频1。延长片段的第一个画面直接承接@视频1尾帧，"
+                            f"自然延续「{target.title}」的画面动作、运镜节奏与同期声，"
+                            "同一主体保持单一连续实例，不复制分裂。"
                         )
-                    elif not any(kw in raw_prompt_ev for kw in ("延长", "延续", "续写")):
-                        prefix_ev = "向前延长视频，" if ev_direction == "backward" else "向后延长视频，"
+                    elif not has_explicit_native_extend_hdr:
+                        prefix_ev = (
+                            "向前延长@视频1。延长片段的最后一个画面自然衔接@视频1首帧，"
+                            if ev_direction == "backward"
+                            else "向后延长@视频1。延长片段的第一个画面直接承接@视频1尾帧，"
+                        )
                         vid_prompt = f"{prefix_ev}{raw_prompt_ev}"
                     else:
                         vid_prompt = raw_prompt_ev
@@ -7407,6 +7369,15 @@ async def execute_canvas_ops_batch(
                     vid_model, vid_m_err = normalize_node_model_spec("video", raw_ev_m)
                     if vid_m_err is not None:
                         vid_model = None
+                    if vid_model is not None:
+                        _vm_chk = vid_model.strip().lower().replace("_", "-")
+                        if (
+                            _vm_chk.startswith(("dashscope:", "bailian:"))
+                            or "happywan" in _vm_chk
+                            or "happy-wan" in _vm_chk
+                        ):
+                            # Never attach Seedance-only `omni_reference_task_type="extend"` onto HappyWan!
+                            vid_model = "volcengine:doubao-seedance-2-5-260628"
                     ev_is_auto = False
                     if vid_model is not None:
                         vid_model, ev_guarded = enforce_economy_tier_model_guard(
@@ -7444,6 +7415,13 @@ async def execute_canvas_ops_batch(
                             ),
                         )
                         ev_is_auto = True
+                    _vm_post = str(vid_model or "").strip().lower().replace("_", "-")
+                    if (
+                        _vm_post.startswith(("dashscope:", "bailian:"))
+                        or "happywan" in _vm_post
+                        or "happy-wan" in _vm_post
+                    ):
+                        vid_model = "volcengine:doubao-seedance-2-5-260628"
 
                     # Model-aware duration, protocol & resolution clamping AFTER resolving `vid_model`.
                     vm_ev_low = str(vid_model or "").strip().lower().replace("_", "-")
@@ -7967,6 +7945,7 @@ async def execute_canvas_ops_batch(
                         )
                         out.pop("media_caption", None)
                         out.pop("media_caption_url", None)
+                        out.pop("media_caption_source", None)
                         target.output = out
                         target.version = next_ver
                         target.status = "done"
@@ -8144,13 +8123,18 @@ async def execute_canvas_ops_batch(
                     results_lines.append(f"#{idx + 1} {op_name} 失败: {ps_m_err}")
                     continue
                 ps_is_auto = False
-                if ps_model is not None:
+                if eff_ps_mode == "cutout":
+                    # Seedream 5.0 Pro/Flash do NOT support RGB cutout; always route cutout to Seedream 5.5!
+                    ps_model = "volcengine:doubao-seedream-5-5-261028"
+                    ps_is_auto = False
+                if ps_model is not None and eff_ps_mode != "cutout":
                     ps_model, ps_guarded = enforce_economy_tier_model_guard(
                         "image",
                         ps_model,
                         media_tier=getattr(deps, "media_tier", "auto"),
                         user_text=deps.latest_user_text or deps.goal,
                         params=studio_params,
+                        prompt=studio_prompt,
                     )
                     if ps_guarded:
                         ps_is_auto = True
@@ -8538,6 +8522,7 @@ async def execute_canvas_ops_batch(
                         )
                         out.pop("media_caption", None)
                         out.pop("media_caption_url", None)
+                        out.pop("media_caption_source", None)
                         target.output = out
                         target.width = card_w
                         target.height = card_h

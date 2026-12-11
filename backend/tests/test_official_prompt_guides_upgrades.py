@@ -581,11 +581,24 @@ async def test_connection_validator_serializers_approve_api_and_generation_tools
         ref_audio_count=6,
     ) == ("volcengine:doubao-seedance-2-5-260628", False)
 
-    # Mixed-turn pure BGM stays on Seed Audio 1.0 even when turn mentions Seed Audio 1.5 / 配音
+    # Explicit Seed Audio 1.5 is respected even for pure BGM (1.5 now supports pure instrumental BGM/SFX);
+    # when user does NOT name 1.5 and both keys are enabled, <=120s pure BGM still defaults to 1.0 for cost saving!
     assert (
         resolve_smart_default_node_model(
             "audio",
             user_text="用 Seed Audio 1.5 做旁白配音，再配一段纯背景音乐",
+            title="深夜咖啡馆背景音乐",
+            prompt="温暖慵懒的爵士钢琴纯音乐氛围配乐",
+            params={"purpose": "music"},
+            ark_enabled=True,
+            speech_enabled=True,
+        )
+        == "volcengine:doubao-seed-audio-1-5-261128"
+    )
+    assert (
+        resolve_smart_default_node_model(
+            "audio",
+            user_text="做旁白配音，再配一段纯背景音乐",
             title="深夜咖啡馆背景音乐",
             prompt="温暖慵懒的爵士钢琴纯音乐氛围配乐",
             params={"purpose": "music"},
@@ -888,7 +901,7 @@ async def test_character_cards_ref_mapping_context_blackboard_and_edge_ordering(
     # card_ark_and_url's live URL duplicates e_img -> deduped; card_ark_only has no live URL -> filtered!
     assert map_hw["images"] == ["场景图"]
 
-    # Seedance 2.0 edit/extend omits @视频N from mapping
+    # Seedance 2.0 edit/extend preserves @视频N in mapping (P0-B1: only "参考 @视频1" is forbidden)
     v_20_edit = _make_node(
         "n_v20e",
         "video",
@@ -901,7 +914,7 @@ async def test_character_cards_ref_mapping_context_blackboard_and_edge_ordering(
         [_make_edge("e20", "n_evid", "n_v20e", slot="video_ref")],
         {"n_evid": e_vid},
     )
-    assert map_20_edit["videos"] == []
+    assert map_20_edit["videos"] == ["原视频"]
 
     # Audio 1.5 order parity: params.reference_audios -> edges -> non-voice_id cards -> params.voice_id LAST!
     a_15 = _make_node(
@@ -1270,7 +1283,8 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             req_s25 = captured_video_reqs[-1]
             assert "asset://asset-20260101-hero" in req_s25.reference_image_urls
             assert "https://cdn.example.com/hero_live.png" not in req_s25.reference_image_urls
-            assert "@图片2 在 @图片1 中复刻 @视频1 的运镜" in req_s25.prompt
+            assert "沈墨（@图片2） 在 @图片1 中复刻 @视频1 的运镜" in req_s25.prompt
+            assert "角色设定锚点 · 沈墨，见@图片2：黑衣剑客" in req_s25.prompt
             assert "REAL_SCRIPT_TEXT_CONTEXT" in req_s25.prompt
             assert "SECRET_IMG_CAPTION_ONLY_FOR_TEXT" not in req_s25.prompt
             assert "SECRET_IMG_SUMMARY" not in req_s25.prompt
@@ -1309,7 +1323,7 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             assert req_hw.reference_image_urls == ["https://cdn.example.com/hero_live.png"]
             assert all(not u.startswith("asset://") for u in req_hw.reference_image_urls)
 
-            # Seedance 2.0 edit skips @视频N substitution AND persists is_draft=False!
+            # Seedance 2.0 edit substitutes @原视频 -> @视频1 AND persists is_draft=False (P0-B1)!
             v_20 = CanvasNode(id="v_20_ed", canvas_id="cvs_dr", node_type="video", title="2.0编辑")
             db.add_all(
                 [
@@ -1321,14 +1335,15 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             out_20 = await execute_node_directly(
                 db=db,
                 node=v_20,
-                prompt="编辑 @原视频 的背景灯光",
+                prompt="严格编辑 @原视频 的背景灯光",
                 models=models,
                 storage=storage,
                 model_spec="volcengine:doubao-seedance-2-0",
                 params={"video_mode": "edit", "is_draft": True},
                 requester_user_id="usr_dr",
             )
-            assert "@视频1" not in captured_video_reqs[-1].prompt
+            assert "@视频1" in captured_video_reqs[-1].prompt
+            assert "@原视频" not in captured_video_reqs[-1].prompt
             assert out_20["is_draft"] is False
 
             # Seedance 2.5 Flash clamps persisted resolution 1080p -> 720p and is_draft=False!
@@ -1430,7 +1445,11 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
                 requester_user_id="usr_dr",
             )
             # Slot 1 = up_aud (@参考原声), Slot 2 = 林小鱼 (non-voice_id card), Slot 3 = 沈墨 (matches voice_id, LAST!)
-            assert captured_audio_reqs[-1].text == '@音频1 开场，@音频2 说道：“你好”，@音频3 回应：“出发”'
+            # P0-B4: character cards format as `角色（@音频N）` preserving official speaker syntax!
+            assert (
+                captured_audio_reqs[-1].text
+                == '@音频1 开场，林小鱼（@音频2） 说道：“你好”，沈墨（@音频3） 回应：“出发”'
+            )
 
             # Seed Audio 1.0 untouched!
             a_10_nd = CanvasNode(id="a_10_nd", canvas_id="cvs_dr", node_type="audio", title="1.0原样")
@@ -2862,9 +2881,11 @@ async def test_p1_5_p1_6_p2_12_p2_14_video_mode_sync_approve_union_and_native_ex
             assert ext20.config["params"]["duration"] == 15
             assert "omni_reference_task_type" not in ext20.config["params"]
             assert ext20.config["params"]["output_format"] == "mp4"
-            assert exthw.config["params"]["duration"] == 40
-            assert exthw.config["params"]["output_format"] == "mp4"
-            assert exthw.config["params"]["resolution"] == "1080p"
+            # Native video_mode="extend" on HappyWan source upgrades to Seedance 2.5 (30s cap, supports mov & 4k!)
+            assert exthw.config["model"] == "volcengine:doubao-seedance-2-5-260628"
+            assert exthw.config["params"]["duration"] == 30
+            assert exthw.config["params"]["output_format"] == "mov"
+            assert exthw.config["params"]["resolution"] == "4k"
             assert extfl.config["params"]["resolution"] == "720p"
             assert extfl.config["params"]["duration"] == 20
 

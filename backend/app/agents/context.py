@@ -2847,6 +2847,11 @@ async def build_canvas_blackboard_and_diff(
             ref_imgs_cfg = cfg_params.get("reference_images")
             if isinstance(ref_imgs_cfg, list) and ref_imgs_cfg:
                 spec_bits.append(f"参考图x{len(ref_imgs_cfg)}")
+            img_bg_val = str(cfg_params.get("background") or "").strip().lower()
+            if bool(cfg_params.get("transparent_bg")) or img_bg_val == "transparent":
+                spec_bits.append("透明底")
+            if bool(cfg_params.get("layer_decomposition")):
+                spec_bits.append("图层拆解")
         elif n.node_type == "audio":
             aud_purpose = str(cfg_params.get("purpose") or "").strip()
             aud_task = str(cfg_params.get("audio_task_type") or "").strip()
@@ -2922,7 +2927,7 @@ async def build_canvas_blackboard_and_diff(
             cmt_ids = open_comment_ids_by_node[n.id][:2]
             cmt_note = " | 待处理批注: " + ", ".join(cmt_ids) + "（内容见下方批注区）"
         input_map_note = ""
-        if n.node_type in ("video", "audio"):
+        if n.node_type in ("image", "video", "audio"):
             in_edges_n = incoming_by_target.get(n.id) or []
             has_mm_in = any(
                 by_id[ie.source_node_id].node_type in ("image", "video", "audio")
@@ -2963,6 +2968,37 @@ async def build_canvas_blackboard_and_diff(
                     params=cfg_params,
                 )
                 map_str = format_node_input_ref_mapping(ref_map, node_type=n.node_type)
+                if n.node_type == "image" and not map_str:
+                    img_labels_fb: list[str] = []
+                    seen_img_fb: set[str] = set()
+                    for ie in sort_incoming_edges_deterministically(in_edges_n, by_id):
+                        src_n = by_id.get(ie.source_node_id)
+                        if src_n is not None and src_n.node_type == "image":
+                            skey = str((src_n.output or {}).get("url") or src_n.id).strip()
+                            if skey not in seen_img_fb:
+                                seen_img_fb.add(skey)
+                                img_labels_fb.append((src_n.title or "参考图").strip()[:32])
+                    for rtok in (
+                        cfg_params.get("reference_images")
+                        if isinstance(cfg_params.get("reference_images"), list)
+                        else []
+                    ):
+                        rtok_s = str(rtok or "").strip()
+                        if rtok_s and rtok_s not in seen_img_fb:
+                            seen_img_fb.add(rtok_s)
+                            img_labels_fb.append("参数参考图")
+                    for mc in matched_n_cards or []:
+                        if not isinstance(mc, dict):
+                            continue
+                        mc_urls = list(mc.get("reference_image_urls") or [])
+                        if mc_urls and str(mc_urls[0]).strip() not in seen_img_fb:
+                            seen_img_fb.add(str(mc_urls[0]).strip())
+                            cname = str(mc.get("name") or "角色").strip()[:24]
+                            img_labels_fb.append(f"{cname}(角色卡)")
+                    if img_labels_fb:
+                        map_str = ", ".join(
+                            f"图{idx}={lbl}" for idx, lbl in enumerate(img_labels_fb[:14], start=1)
+                        )
                 if map_str:
                     input_map_note = f" | 输入映射: {map_str}"
         w = int(n.width or 280)

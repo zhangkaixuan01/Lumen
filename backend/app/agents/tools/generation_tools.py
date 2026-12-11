@@ -283,6 +283,32 @@ def _reset_cancelled_node_status(nd: CanvasNode) -> str:
     return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
 
 
+def _extract_point_999_from_annotation(ann: dict[str, Any]) -> tuple[int, int] | None:
+    pnorm = ann.get("point_norm")
+    if not isinstance(pnorm, dict):
+        return None
+    has_pct = "x_pct" in pnorm or "y_pct" in pnorm
+    has_xy = "x" in pnorm or "y" in pnorm
+    if not (has_pct or has_xy):
+        return None
+    unit_low = str(pnorm.get("unit") or "").strip().lower()
+    is_pct_mode = has_pct or unit_low in ("pct", "percent", "%")
+    if is_pct_mode:
+        raw_x = _safe_float(pnorm.get("x_pct", pnorm.get("x", 0.0)), 0.0)
+        raw_y = _safe_float(pnorm.get("y_pct", pnorm.get("y", 0.0)), 0.0)
+        return (
+            min(999, max(0, round((raw_x / 100.0) * 1000.0))),
+            min(999, max(0, round((raw_y / 100.0) * 1000.0))),
+        )
+    raw_x = _safe_float(pnorm.get("x", 0.0), 0.0)
+    raw_y = _safe_float(pnorm.get("y", 0.0), 0.0)
+    scale = 1000.0 if (0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0) else 10.0
+    return (
+        min(999, max(0, round(raw_x * scale))),
+        min(999, max(0, round(raw_y * scale))),
+    )
+
+
 def _compute_bbox_pct_from_annotation(ann: dict[str, Any]) -> dict[str, int] | None:
     raw_bbox = ann.get("mask_bbox_pct")
     if isinstance(raw_bbox, dict) and ("x0" in raw_bbox or "x1" in raw_bbox):
@@ -425,19 +451,12 @@ async def _maybe_inherit_spatial_annotation_mask(
             )
         )
     )
-    if eff_mask_u or eff_bbox is not None:
-        ep_explicit: dict[str, Any] = {}
-        if eff_mask_u:
-            ep_explicit["mask_url"] = eff_mask_u
-        if eff_bbox is not None:
-            ep_explicit["mask_bbox_pct"] = eff_bbox
-        src_img_u = str(cfg_ep.get("source_image_url") or (nd.output or {}).get("url") or "").strip()
-        if src_img_u:
-            ep_explicit["source_image_url"] = src_img_u
-        return ep_explicit
-
-    if not deps.spatial_annotations:
-        return None
+    point_tags: list[str] = []
+    if isinstance(cfg_ep.get("point_tags"), list):
+        for raw_pt in cfg_ep["point_tags"]:
+            tag_s = str(raw_pt or "").strip()
+            if tag_s and tag_s not in point_tags:
+                point_tags.append(tag_s)
 
     pref_ids = deps.selected_node_ids or None
     candidate_ids: set[str] = {nd.id, *upstream_by_target.get(nd.id, set())}
@@ -454,8 +473,9 @@ async def _maybe_inherit_spatial_annotation_mask(
             candidate_ids.add(dep_nid)
 
     matched_anns: list[dict[str, Any]] = []
+    matched_point_anns: list[dict[str, Any]] = []
     matched_source_nids: list[str] = []
-    for ann in deps.spatial_annotations:
+    for ann in (deps.spatial_annotations or ()):
         if not isinstance(ann, dict):
             continue
         has_region = (
@@ -465,7 +485,11 @@ async def _maybe_inherit_spatial_annotation_mask(
             or bool(str(ann.get("mask_url") or "").strip())
             or isinstance(ann.get("mask_bbox_pct"), dict)
         )
-        if not has_region:
+        has_point = (
+            str(ann.get("kind") or "").strip().lower() == "point"
+            and isinstance(ann.get("point_norm"), dict)
+        )
+        if not has_region and not has_point:
             continue
         ann_targets: set[str] = set()
         for single_key in ("target_node_id", "node_id"):
@@ -479,12 +503,35 @@ async def _maybe_inherit_spatial_annotation_mask(
         hit_ids = ann_targets & candidate_ids
         if not hit_ids:
             continue
-        matched_anns.append(ann)
+        if has_region:
+            matched_anns.append(ann)
+        if has_point:
+            matched_point_anns.append(ann)
         for hid in hit_ids:
             if hid not in matched_source_nids:
                 matched_source_nids.append(hid)
 
-    if not matched_anns:
+    for pann in matched_point_anns:
+        pt999 = _extract_point_999_from_annotation(pann)
+        if pt999 is not None:
+            tag = f"<point>{pt999[0]} {pt999[1]}</point>"
+            if tag not in point_tags:
+                point_tags.append(tag)
+
+    if eff_mask_u or eff_bbox is not None:
+        ep_explicit: dict[str, Any] = {}
+        if eff_mask_u:
+            ep_explicit["mask_url"] = eff_mask_u
+        if eff_bbox is not None:
+            ep_explicit["mask_bbox_pct"] = eff_bbox
+        if point_tags:
+            ep_explicit["point_tags"] = point_tags
+        src_img_u = str(cfg_ep.get("source_image_url") or (nd.output or {}).get("url") or "").strip()
+        if src_img_u:
+            ep_explicit["source_image_url"] = src_img_u
+        return ep_explicit
+
+    if not matched_anns and not point_tags:
         return None
 
     bboxes: list[dict[str, int]] = []
@@ -510,7 +557,7 @@ async def _maybe_inherit_spatial_annotation_mask(
             "y1": max(b["y1"] for b in bboxes),
         }
 
-    source_image_url = str((nd.output or {}).get("url") or "").strip()
+    source_image_url = str(cfg_ep.get("source_image_url") or (nd.output or {}).get("url") or "").strip()
     source_ratio_hint = str(
         merged_params.get("ratio")
         or merged_params.get("aspect_ratio")
@@ -592,7 +639,9 @@ async def _maybe_inherit_spatial_annotation_mask(
         ephemeral["mask_url"] = final_mask_url
     if union_bbox is not None:
         ephemeral["mask_bbox_pct"] = union_bbox
-    if source_image_url:
+    if point_tags:
+        ephemeral["point_tags"] = point_tags
+    if source_image_url and (final_mask_url or union_bbox is not None or point_tags):
         ephemeral["source_image_url"] = source_image_url
     return ephemeral or None
 
@@ -603,14 +652,14 @@ async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> s
 原样沿用节点配置), model?: 标准模型ID, params?: {...}, depends_on?: [前置目标别名或ref]}。
         标准 model 可选（省略 model 时按用户档位与创作阶段自动分层：\
 批量分镜/试动态选 Flash 省钱，角色卡/多参精修选旗舰）：\
-image 用 `volcengine:doubao-seedream-5-5-261028`(旗舰多参/角色卡) | \
-`volcengine:doubao-seedream-5-0-pro` | `volcengine:doubao-seedream-5-0-flash`(批量草稿/低成本快出)；\
+image 用 `volcengine:doubao-seedream-5-5-261028`(旗舰 4K/透明底/99层拆解/角色卡) | \
+`volcengine:doubao-seedream-5-0-pro`(上限2K/fast优化) | `volcengine:doubao-seedream-5-0-flash`(上限2K/批量草稿快出)；\
 video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/10视/10音、4K/draft_task_id/web_search/output_format) | \
 `volcengine:doubao-seedance-2-5-flash`(极速 4~30s/-1、10图/5视/5音、仅480p/720p) | \
 `volcengine:doubao-seedance-2-0`(全模态 4~15s/-1、9图/3视/3音) | \
 `dashscope:happywan`(百炼 2~45s 长视频) | \
-`dashscope:happywan-prime`(百炼优速)；audio 用 `volcengine:doubao-seed-audio-1-5-261128`(Seed Audio 1.5 6min/音视频参考/分轨/翻配，走方舟 Key) | \
-`volcengine:seed-audio-1.0`(纯配乐/音效/经典配音)。
+`dashscope:happywan-prime`(百炼优速)；audio 用 `volcengine:doubao-seed-audio-1-5-261128`(Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟 Key) | \
+`volcengine:seed-audio-1.0`(2min 经典纯配乐/音效/配音，走豆包语音 Key)。
         - 手动模式：只写入提示词与参数，不执行生成；
         - 智能模式：首波关键帧/低成本单步自动执行；单批预估 >= ¥3、含视频的多节点流水线(>=3项)、\
 >=2 个视频或累计免审额超 ¥5 时挂起等待用户审批；
@@ -852,6 +901,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             ):
                 has_mm_vid_ref = True
 
+            eff_prompt = str(raw_it.get("prompt") or cfg_it.get("prompt") or "")
             if raw_it.get("model"):
                 norm_exp, _ = normalize_node_model_spec(nd_it.node_type, raw_it.get("model"))
                 cand_exp = norm_exp or str(raw_it["model"]).strip()
@@ -861,6 +911,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     media_tier=eff_tier,
                     user_text=eff_user_txt,
                     params=merged_p_it,
+                    prompt=eff_prompt,
                     ref_image_count=ref_img_cnt,
                     ref_video_count=ref_vid_cnt,
                     ref_audio_count=ref_aud_cnt,
@@ -876,6 +927,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     media_tier=eff_tier,
                     user_text=eff_user_txt,
                     params=merged_p_it,
+                    prompt=eff_prompt,
                     ref_image_count=ref_img_cnt,
                     ref_video_count=ref_vid_cnt,
                     ref_audio_count=ref_aud_cnt,
@@ -889,7 +941,6 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             is_refining = bool(
                 nd_it.status == "done" and (nd_out_it.get("url") or nd_out_it.get("versions"))
             )
-            eff_prompt = str(raw_it.get("prompt") or cfg_it.get("prompt") or "")
             m_settings = getattr(getattr(deps, "models", None), "settings", None)
             has_dashscope_cfg = (
                 bool(m_settings.dashscope_api_key and m_settings.dashscope_base_url)
@@ -1673,7 +1724,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             "title": t.title,
                             "assigned_agent": t.assigned_agent,
                             "agent_name": (t.result_payload or {}).get("agent_name", "Agent"),
-                            "agent_color": (t.result_payload or {}).get("agent_color", "#EF4444"),
+                            "agent_color": (t.result_payload or {}).get("agent_color", "#5E63F0"),
                             "agent_role": (t.result_payload or {}).get("agent_role", ""),
                             "target_node_id": t.target_node_id,
                             "depends_on": list(t.depends_on or []),
@@ -1821,7 +1872,21 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                     done_nodes.append(nd)
                     nd_out = dict(nd.output or {})
                     extra_bits: list[str] = [nd.node_type]
-                    if nd.node_type == "audio":
+                    if nd.node_type == "video":
+                        if nd_out.get("duration") is not None:
+                            dur_vf = _safe_float(nd_out.get("duration"), -1.0)
+                            if dur_vf >= 0.0:
+                                extra_bits.append(f"时长 {dur_vf:.1f}s")
+                        if bool(nd_out.get("is_draft")):
+                            v_tid = str(nd_out.get("vendor_task_id") or "").strip()
+                            if v_tid:
+                                extra_bits.append(
+                                    f"is_draft=True, draft_task_id={v_tid}"
+                                    "（内部参数仅用于 generate 升清，勿向用户展示原始 ID）"
+                                )
+                            else:
+                                extra_bits.append("is_draft=True")
+                    elif nd.node_type == "audio":
                         if nd_out.get("duration") is not None:
                             dur_f = _safe_float(nd_out.get("duration"), -1.0)
                             if dur_f >= 0.0:

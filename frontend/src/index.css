@@ -8,6 +8,8 @@
    Crisp monochrome architecture paired with luminous iridescent aurora accents.
    ========================================================================== */
 :root {
+  color-scheme: light;
+
   /* Motion */
   --ease-out-smooth: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-in-smooth: cubic-bezier(0.4, 0, 1, 1);
@@ -100,6 +102,8 @@
 }
 
 .dark {
+  color-scheme: dark;
+
   /* Dark Theme — Deep Space Obsidian */
   --lm-bg-canvas: #06070a;
   --lm-bg-shell: #0c0e14;
@@ -735,6 +739,60 @@ button:not(:disabled) {
   padding: 0.1em 0.35em;
   border-radius: 5px;
   background: var(--lm-bg-control);
+}
+
+.lumen-rich-editor pre {
+  margin: 0.75em 0;
+  padding: 0.75em 1em;
+  border-radius: 10px;
+  border: 1px solid var(--lm-line);
+  background: var(--lm-bg-control);
+  overflow-x: auto;
+  font-size: 0.86em;
+  line-height: 1.6;
+}
+
+.lumen-rich-editor pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.lumen-rich-editor blockquote {
+  margin: 0.65em 0;
+  padding: 0.35em 0.85em;
+  border-left: 2.5px solid var(--lm-accent);
+  background: color-mix(in srgb, var(--lm-bg-control) 55%, transparent);
+  border-radius: 0 6px 6px 0;
+  color: var(--lm-fg-muted);
+}
+
+.lumen-rich-editor table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.85em 0;
+  font-size: 0.9em;
+  border: 1px solid var(--lm-line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.lumen-rich-editor th,
+.lumen-rich-editor td {
+  border: 1px solid var(--lm-line);
+  padding: 0.5em 0.75em;
+  text-align: left;
+  vertical-align: top;
+}
+
+.lumen-rich-editor thead th {
+  background: var(--lm-bg-control);
+  font-weight: 600;
+  color: var(--lm-fg);
+}
+
+.lumen-rich-editor del {
+  color: var(--lm-fg-faint);
+  text-decoration: line-through;
 }
 
 /* --- One-Shot Original LumenLogo Boot Entrance Choreography --- */

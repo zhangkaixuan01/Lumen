@@ -623,7 +623,7 @@ export function useCanvasStream(canvasId: string) {
               color:
                 typeof evt.data.agent_color === 'string' && evt.data.agent_color
                   ? evt.data.agent_color
-                  : '#F59E0B',
+                  : '#5E63F0',
               updatedAt: Date.now(),
             });
           }

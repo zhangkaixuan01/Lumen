@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { TOKEN_STORAGE_KEY, wsBaseUrl } from '@/api/client';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 interface BrowserSpeechRecognitionInstance {
@@ -287,8 +288,12 @@ export function useVoiceAsr({
 
     let openedAndStreaming = false;
     const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    const ws = new WebSocket(`${wsBaseUrl()}/asr/stream${qs}`);
+    const activeCanvasId = useCanvasStore.getState().activeCanvasId?.trim() || '';
+    const params = new URLSearchParams();
+    if (token) params.set('token', token);
+    if (activeCanvasId) params.set('canvas_id', activeCanvasId);
+    const qs = params.toString();
+    const ws = new WebSocket(`${wsBaseUrl()}/asr/stream${qs ? `?${qs}` : ''}`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
 

@@ -136,14 +136,16 @@ _BIBLE_SKIP_EXTRA_KEYS = frozenset(
 MAX_BIBLE_EXTRA_FIELDS = 24
 
 VOICE_PRESET_MAP: dict[str, str] = {
-    "zh_female_warm": "zh_female_cancan_mars_bigtts",
-    "zh_male_narration": "zh_male_chunhou_mars_bigtts",
-    "zh_youth_energetic": "zh_male_yangguangqingnian_mars_bigtts",
+    "zh_female_warm": "zh_female_vv_uranus_bigtts",
+    "zh_male_narration": "zh_male_m191_uranus_bigtts",
+    "zh_youth_energetic": "zh_male_taocheng_uranus_bigtts",
+    "zh_female_sweet": "zh_female_tianmeitaozi_uranus_bigtts",
 }
 
 
 def resolve_voice_preset(raw_voice: Any) -> str | None:
-    """Resolve UI-friendly voice preset aliases (`zh_female_warm`, etc.) and strip `'auto'`."""
+    """Resolve UI-friendly voice preset aliases (`zh_female_warm`, etc.), strip `'auto'`,
+    and pass through raw `speaker://...`, `file://...`, or explicit `*_bigtts` IDs verbatim."""
     if raw_voice is None:
         return None
     cleaned = str(raw_voice).strip()

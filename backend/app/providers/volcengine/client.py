@@ -29,8 +29,8 @@ ARK_PROBE_MODELS: tuple[tuple[str, str, VolcengineProbeCategory], ...] = (
     ("doubao-seed-2-1-pro-260915", "Doubao Seed 2.1 Pro", "llm"),
     ("doubao-seed-2-1-lite-260915", "Doubao Seed 2.1 Lite", "llm"),
     ("doubao-seedream-5-5-261028", "Seedream 5.5", "image"),
-    ("doubao-seedream-5-0-pro", "Seedream 5.0 Pro", "image"),
-    ("doubao-seedream-5-0-flash", "Seedream 5.0 Flash", "image"),
+    ("doubao-seedream-5-0-pro-260628", "Seedream 5.0 Pro", "image"),
+    ("doubao-seedream-5-0-flash-260915", "Seedream 5.0 Flash", "image"),
     ("doubao-seedance-2-5-260628", "Seedance 2.5", "video"),
     ("doubao-seedance-2-5-flash-261115", "Seedance 2.5 Flash", "video"),
     ("doubao-seedance-2-0-260128", "Seedance 2.0", "video"),
@@ -60,20 +60,44 @@ def classify_ark_probe_response(
 
     if status_code == 200:
         return "available", "已开通可用"
+    if "invalidaccountstatus" in combined_low:
+        return (
+            "error",
+            "火山方舟账号状态异常（如实名未完成或欠费冻结），请前往控制台核查。",
+        )
     if status_code == 401 or "authentication" in combined_low or "invalidapikey" in combined_low:
         return "auth_error", "API Key 无效或无权限"
-    if "modelnotopen" in combined_low or "has not activated" in msg_low:
+    if (
+        "modelnotopen" in combined_low
+        or "has not activated" in msg_low
+        or "servicenotopen" in combined_low
+        or "operationdenied.servicenotopen" in combined_low
+    ):
         return "not_activated", "未开通（需在火山方舟『开通管理』启用）"
+    if (
+        "closedendpoint" in combined_low
+        or "invalidendpoint.closedendpoint" in combined_low
+        or "endpointnotrunning" in combined_low
+    ):
+        return "error", "该模型推理接入点已关闭，请在火山方舟控制台重新启用。"
     if status_code == 404 or "notfound" in code_low:
         return "not_found", "模型未找到或当前地域未开放"
     if (
         any(
             k in combined_low
-            for k in ("accountoverdue", "quotaexceeded", "balancenotenough", "insufficientquota")
+            for k in (
+                "accountoverdue",
+                "serviceoverdue",
+                "operationdenied.serviceoverdue",
+                "setlimitexceeded",
+                "quotaexceeded",
+                "balancenotenough",
+                "insufficientquota",
+            )
         )
         or status_code == 402
     ):
-        return "quota_error", "账户欠费或免费额度已用尽"
+        return "quota_error", "账户欠费、用量上限已达或免费额度已用尽"
     if status_code == 400:
         return "available", "已开通可用"
     return "error", f"探测失败 ({status_code})"
@@ -143,6 +167,14 @@ async def probe_volcengine_models(
 def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> RuntimeError | None:
     """Translate raw Volcengine Ark HTTP / async task errors into actionable Chinese guidance."""
     raw = str(exc)
+    resp = getattr(exc, "response", None) if not isinstance(exc, str) else None
+    if resp is not None:
+        try:
+            resp_text = getattr(resp, "text", "")
+            if isinstance(resp_text, str) and resp_text and resp_text not in raw:
+                raw = f"{raw} {resp_text[:2000]}"
+        except Exception:
+            pass
     low = raw.lower()
     target_model = model_id
     if not target_model:
@@ -252,7 +284,35 @@ def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> R
             "请修改提示词去除敏感、违规或暴力表述后重试。"
         )
 
-    # 5. Seedance 2.5 task-type vs parameter/prompt trigger conflicts
+    # 4b. Transient security detection glitch vs hard input safety block
+    if "contentsecuritydetectionerror" in low:
+        return RuntimeError(
+            "火山方舟风控检测服务瞬态异常（ContentSecurityDetectionError），系统将自动退避重试或请稍后再试。"
+        )
+    if "inputcontentblocked" in low:
+        return RuntimeError(
+            "输入内容触发火山方舟内容安全拦截（400 InputContentBlocked），"
+            "请修改输入文案或更换敏感素材后重试。"
+        )
+
+    # 5. Seedance 2.5 task-type vs parameter/prompt trigger conflicts & draft_task expiry
+    if ("draft_task" in low or "draft task" in low) and any(
+        k in low
+        for k in (
+            "expired",
+            "invalid",
+            "not found",
+            "notfound",
+            "does not exist",
+            "unavailable",
+            "过期",
+            "失效",
+        )
+    ):
+        return RuntimeError(
+            "关联的 Seedance 样片任务（draft_task）已失效或超过 14 天有效期，"
+            "无法继续升清，请重新生成样片后再执行 1080p / 4K 升清。"
+        )
     if "invalidparameter.tasktypeconstraint" in low or "tasktypeconstraint" in low:
         return RuntimeError(
             "Seedance 2.5 任务类型与参数约束冲突（InvalidParameter.TaskTypeConstraint）："
@@ -269,15 +329,15 @@ def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> R
             "普通全能参考请切换回 reference 或 auto。"
         )
 
-    # 6. Seed Audio 1.5 requires explicit spoken dialogue
+    # 6. Seed Audio 1.5 dialogue intent without explicit spoken lines
     if (
         "speechcontentnotspecifiedbyprompt" in low
         or "speech content to be synthesized is not fully specified" in low
     ):
         return RuntimeError(
-            "Seed Audio 1.5 未在提示词中检测到明确台词（SpeechContentNotSpecifiedByPrompt）："
-            "Seed Audio 1.5 必须包含带引号的人声台词，不支持生成纯音乐或纯音效。"
-            "请补充完整引号台词，或切换至 Seed Audio 1.0 生成纯背景音乐 / 纯音效。"
+            "Seed Audio 1.5 模型识别到人声/对白意图但未在提示词中写明具体台词"
+            "（SpeechContentNotSpecifiedByPrompt）："
+            "如需配音请补全具体台词，如需纯音乐/纯音效请明确写「全程无人声」并描述乐器或环境声。"
         )
 
     # 7. Unsupported parameters (e.g. service_tier=flex, legacy camera_fixed/seed, 2.5-only params on 2.0)
@@ -333,7 +393,41 @@ def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> R
             "请将其重新保存为标准 PNG 或标准 `yuvj420p` 编码的 JPEG 后重试。"
         )
 
-    # 10. Concurrency & burst traffic protection
+    # 9b. Image URL / detail / pixel limit / payload size / context window validation errors
+    if "invalidimageurl.emptyurl" in low:
+        return RuntimeError(
+            "传入的图片链接为空（400 InvalidImageURL.EmptyURL），请确认图片节点已生成有效图片后重试。"
+        )
+    if "invalidimageurl.invalidformat" in low or "invalidimageurl" in low:
+        return RuntimeError(
+            "传入的图片格式或链接无效（400 InvalidImageURL.InvalidFormat），"
+            "请使用公网可访问的标准 PNG/JPEG 图片链接或有效 Base64 Data URI。"
+        )
+    if "too_many_images" in low:
+        return RuntimeError(
+            "单次请求传入的图片数量超出模型上限（400 too_many_images），请减少参考图片数量后重试。"
+        )
+    if "invalidargumenterror.invalidimagedetail" in low or "invalidimagedetail" in low:
+        return RuntimeError(
+            "图片精细度参数（detail）取值无效（400 InvalidArgumentError.InvalidImageDetail），"
+            "仅支持 low / high / xhigh / auto。"
+        )
+    if "invalidpixellimit" in low:
+        return RuntimeError(
+            "图片像素上限参数（image_pixel_limit）无效或超限（400 InvalidPixelLimit），请调整像素配置后重试。"
+        )
+    if "requestbodytoolarge" in low or "requesttoolarge" in low:
+        return RuntimeError(
+            "请求体体积超出火山方舟限制（413 RequestTooLarge / RequestBodyTooLarge），"
+            "请压缩媒体文件、减少内联 Base64 体积或改用公网链接/Files API 上传后重试。"
+        )
+    if "outofcontexterror" in low or "context_window_exceeded" in low:
+        return RuntimeError(
+            f"输入上下文长度超出模型{model_label}窗口上限（400 OutofContextError），"
+            "请精简提示词、减少历史消息或媒体附件数量后重试。"
+        )
+
+    # 10. Concurrency, rate limit, queue, and transient backend availability protection
     if (
         "modelaccountconcurrentrequestslimitexceeded" in low
         or "concurrent requests limit" in low
@@ -342,13 +436,62 @@ def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> R
             f"当前账号在模型{model_label}上的并发请求数已达上限（429 ModelAccountConcurrentRequestsLimitExceeded）："
             "注意 Seedance 4K 分辨率限并发 1 / 15 RPM，请等待在途任务完成后重试，或改用 720p/1080p。"
         )
+    if "modelaccountipmratelimitexceeded" in low or "ipm rate limit" in low:
+        return RuntimeError(
+            f"当前账号在模型{model_label}上的每分钟生图数（IPM）已达上限"
+            "（429 ModelAccountIpmRateLimitExceeded）：请稍候片刻重试，"
+            "如正在使用图层拆解可调低 max_images 拆层数量。"
+        )
+    if "modelaccounttpdratelimitexceeded" in low or "tpd rate limit" in low:
+        return RuntimeError(
+            f"当前账号在模型{model_label}上的每日 Token 日配额（TPD）已用尽"
+            "（ModelAccountTpdRateLimitExceeded），请次日重置后再试或前往控制台申请提额。"
+        )
     if "requestbursttoofast" in low or "request burst" in low:
         return RuntimeError(
             "请求量短时激增触发火山方舟系统突发流量保护（429 RequestBurstTooFast），"
             "请放缓并发提交速度、稍候片刻后逐步重试。"
         )
+    if "accountflowlimitexceeded" in low:
+        return RuntimeError(
+            "当前账号触发火山方舟流量限流（429 AccountFlowLimitExceeded），系统将自动退避重试或请稍后再试。"
+        )
+    if "upstreamratelimitexceeded" in low:
+        return RuntimeError(
+            "火山方舟上游服务触发限流（429 UpstreamRateLimitExceeded），系统将自动退避重试或请稍后再试。"
+        )
+    if "admissionqueuefull" in low:
+        return RuntimeError(
+            "火山方舟推理排队队列已满（429 AdmissionQueueFull），系统将自动退避重试或请稍后再试。"
+        )
+    if "serveroverloaded" in low:
+        return RuntimeError(
+            "火山方舟推理服务当前过载（429 ServerOverloaded），系统将自动退避重试或请稍后再试。"
+        )
+    if "modelloading" in low:
+        return RuntimeError(
+            f"模型{model_label}正在加载预热中（500 ModelLoading），系统将自动退避重试或请稍后再试。"
+        )
+    if "serviceconnectionrefused" in low:
+        return RuntimeError(
+            "火山方舟推理后端连接被拒绝（503 ServiceConnectionRefused），系统将自动退避重试或请稍后再试。"
+        )
+    if "noavailableservice" in low:
+        return RuntimeError(
+            "火山方舟当前暂无可用推理实例（503 NoAvailableService），系统将自动退避重试或请稍后再试。"
+        )
 
     # 11. Model activation / endpoint / authentication / web search / quota errors
+    if "invalidendpoint.closedendpoint" in low or "closedendpoint" in low:
+        return RuntimeError(
+            f"模型推理接入点{model_label}已关闭（InvalidEndpoint.ClosedEndpoint），"
+            "请前往火山方舟控制台重新启用接入点或切换可用模型后重试。"
+        )
+    if "endpointnotrunning" in low:
+        return RuntimeError(
+            f"模型推理接入点{model_label}当前未处于运行状态（412 EndpointNotRunning），"
+            "请前往火山方舟控制台检查接入点状态后重试。"
+        )
     if (
         "modelnotopen" in low
         or "has not activated the model" in low
@@ -379,6 +522,29 @@ def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> R
             f"当前火山方舟账号已达到模型{model_label}设置的用量上限（429 SetLimitExceeded），"
             f"请前往火山方舟控制台「开通管理」（{ARK_OPEN_MANAGEMENT_URL}）调整用量上限或关闭「安心体验模式」。"
         )
+    # Split QuotaExceeded cleanly across its 4 distinct official meanings
+    if "agentplanquotaexceeded" in low:
+        return RuntimeError(
+            "当前火山方舟账号的 Agent Plan（AFP）套餐配额已用尽（AgentPlanQuotaExceeded），"
+            "请前往火山方舟控制台升级或增购套餐后重试。"
+        )
+    if "free trial quota" in low:
+        return RuntimeError(
+            f"当前火山方舟模型{model_label}的免费试用额度已用尽（免费额度已用尽），"
+            f"请前往火山方舟控制台「开通管理」（{ARK_OPEN_MANAGEMENT_URL}）开通按量计费后重试。"
+        )
+    if "accountquotaexceeded" in low or (
+        "quotaexceeded" in low
+        and any(k in low for k in ("5-hour", "weekly", "monthly", "reset at"))
+    ):
+        return RuntimeError(
+            "当前火山方舟账号已达到周期配额上限（AccountQuotaExceeded），"
+            "请等待配额周期重置或前往火山方舟控制台调整配额后重试。"
+        )
+    if "the request has exceeded the quota" in low:
+        return RuntimeError(
+            "方舟 429 排队中任务数已达上限（QuotaExceeded），系统将自动退避重试或请稍后再试。"
+        )
     if any(
         k in low
         for k in (
@@ -390,6 +556,11 @@ def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> R
         )
     ):
         return RuntimeError("火山方舟账号余额或免费额度不足，请前往火山引擎控制台充值或检查额度后重试。")
+    if "invalidaccountstatus" in low:
+        return RuntimeError(
+            "火山方舟账号状态异常（401 InvalidAccountStatus，如实名认证未完成或欠费冻结），"
+            "请前往火山引擎控制台核查账号状态后重试。"
+        )
     if (
         re.search(r"(?:http|status(?:[_\s]?code)?|code)\s*[:=]?\s*401\b", low)
         or "unauthorized" in low

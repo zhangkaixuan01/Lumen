@@ -1430,6 +1430,7 @@ async def revert_run_changeset(
                     if out.get("url") != old_url:
                         out.pop("media_caption", None)
                         out.pop("media_caption_url", None)
+                        out.pop("media_caption_source", None)
                     nd.output = out
                     nd.version = prev_ver_int
                     nd.status = "failed" if before_status_val == "failed" else "done"
@@ -1446,6 +1447,7 @@ async def revert_run_changeset(
                         out.pop(k, None)
                     out.pop("media_caption", None)
                     out.pop("media_caption_url", None)
+                    out.pop("media_caption_source", None)
                     if entry.get("before_error") is not None:
                         out["error"] = entry.get("before_error")
                     else:
@@ -1463,6 +1465,7 @@ async def revert_run_changeset(
                     out.pop(k, None)
                 out.pop("media_caption", None)
                 out.pop("media_caption_url", None)
+                out.pop("media_caption_source", None)
                 if before_status_val == "failed" and entry.get("before_error") is not None:
                     out["error"] = entry.get("before_error")
                 else:

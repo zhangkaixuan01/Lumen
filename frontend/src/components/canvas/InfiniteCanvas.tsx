@@ -804,8 +804,8 @@ const AgentCursorOverlay = memo(function AgentCursorOverlay() {
 
   const [tx, ty, zoom] = transform;
   const invZoom = 1 / Math.max(0.15, zoom);
-  const color = agentCursor.color || '#ee8a45';
-  const useDarkPillInk = !agentCursor.color || isLightCursorFill(color);
+  const color = agentCursor.color || '#5E63F0';
+  const useDarkPillInk = isLightCursorFill(color);
   const isDotMode = agentAppearance === 'dot';
 
   return (

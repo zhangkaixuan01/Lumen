@@ -1,4 +1,4 @@
-import { type DragEvent, memo, useEffect, useRef, useState } from 'react';
+import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
   Aperture,
@@ -17,6 +17,7 @@ import {
   Upload,
   UserRound,
   Wand2,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -66,15 +67,17 @@ import {
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
+  clampImageResolutionForModel,
+  getImageModelCapabilities,
   getImageRatioSpec,
   IMAGE_MODELS,
   IMAGE_RATIO_SPECS,
-  IMAGE_RESOLUTIONS,
   resolveCanonicalNodeModel,
   type ImageModelMeta,
   type ImageRatio,
   type ImageResolution,
 } from '@/config/models';
+import { getImageModelSwitchBlockReason } from '@/lib/connectionValidator';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { useI18n } from '@/lib/i18n';
@@ -82,10 +85,12 @@ import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenMediaNode, PinColor } from '@/types/canvas';
+import type { LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
 
 export type { ImageRatio, ImageResolution };
 
+const SEEDREAM_55_MODEL_ID = 'volcengine:doubao-seedream-5-5-261028';
+const IMAGE_INDEX_BADGE_MODALITIES: readonly NodeModality[] = ['image'];
 const ALLOWED_REF_MODALITIES = TEXT_IMAGE_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
 
 function ImageModelAccentIcon({ accent }: { accent: ImageModelMeta['accent'] }) {
@@ -103,6 +108,55 @@ function isEligibleImageDrag(dt: DataTransfer): boolean {
   const item = dt.items?.[0];
   if (!item || !item.type) return true;
   return item.type.toLowerCase().startsWith('image/');
+}
+
+function collectParamImageUrls(params?: Record<string, unknown> | null): string[] {
+  if (!params) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (raw: unknown) => {
+    if (typeof raw === 'string') {
+      const s = raw.trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    } else if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item === 'string') {
+          const s = item.trim();
+          if (s && !seen.has(s)) {
+            seen.add(s);
+            out.push(s);
+          }
+        } else if (item && typeof item === 'object' && 'url' in item) {
+          const s = String((item as Record<string, unknown>).url ?? '').trim();
+          if (s && !seen.has(s)) {
+            seen.add(s);
+            out.push(s);
+          }
+        }
+      }
+    }
+  };
+  add(params.reference_images);
+  add(params.reference_image_url);
+  add(params.image_url);
+  return out;
+}
+
+function inferImageMimeFromUrl(rawUrl?: string | null): string | undefined {
+  const s = (rawUrl ?? '').trim().toLowerCase();
+  if (!s) return undefined;
+  if (s.startsWith('data:image/')) {
+    const m = /^data:(image\/[a-z0-9.+-]+)/i.exec(s);
+    return m?.[1];
+  }
+  const clean = s.split(/[?#]/)[0] ?? '';
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.png')) return 'image/png';
+  return undefined;
 }
 
 function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
@@ -166,12 +220,12 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       ? { w: data.cardWidth, h: data.cardHeight }
       : null,
   );
-  const [resolution, setResolution] = useState<ImageResolution>(
-    data.params?.size === '4K' || data.params?.resolution === '4K'
-      ? '4K'
-      : data.params?.size === '1K' || data.params?.resolution === '1K'
-        ? '1K'
-        : '2K',
+  const [resolution, setResolution] = useState<ImageResolution>(() =>
+    clampImageResolutionForModel(
+      data.params?.size ?? data.params?.resolution,
+      resolveCanonicalNodeModel('image', data.model),
+      '2K',
+    ),
   );
 
   // Popovers & menus
@@ -224,15 +278,12 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.model]);
 
   useEffect(() => {
+    const nextModel = resolveCanonicalNodeModel('image', data.model);
     setRatio(getImageRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio);
     setResolution(
-      data.params?.size === '4K' || data.params?.resolution === '4K'
-        ? '4K'
-        : data.params?.size === '1K' || data.params?.resolution === '1K'
-          ? '1K'
-          : '2K',
+      clampImageResolutionForModel(data.params?.size ?? data.params?.resolution, nextModel, '2K'),
     );
-  }, [data.params, data.output?.ratio]);
+  }, [data.params, data.output?.ratio, data.model]);
 
   useEffect(() => {
     if (!isSingleSelected || data.locked || lockedByAgent) {
@@ -327,9 +378,35 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       : { w: activeRatioSpec.cardW, h: activeRatioSpec.cardH };
   const activeModelMeta =
     IMAGE_MODELS.find((m) => m.id === selectedModel) ?? IMAGE_MODELS[0];
+  const modelCaps = getImageModelCapabilities(selectedModel);
+  const availableResolutions = modelCaps.resolutions;
 
   const upstreamRefs = useUpstreamNodeRefs(id, isSingleSelected);
   const refImageCount = upstreamRefs.filter((r) => r.modality === 'image').length;
+  const isLayerDecomp = Boolean(data.params?.layer_decomposition);
+  const isTransparentBg =
+    Boolean(data.params?.transparent_bg) ||
+    String(data.params?.background ?? '').trim().toLowerCase() === 'transparent';
+  const explicitParamImageUrls = useMemo(() => collectParamImageUrls(data.params), [data.params]);
+  const preservedAnnotatedRefUrl = useMemo(() => {
+    const raw = data.params?.annotated_ref_url;
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return null;
+    const rawRefs = data.params?.reference_images;
+    if (!Array.isArray(rawRefs)) return null;
+    const inRefImages = rawRefs.some((item) => {
+      if (typeof item === 'string') return item.trim() === trimmed;
+      if (item && typeof item === 'object' && 'url' in item) {
+        return String((item as Record<string, unknown>).url ?? '').trim() === trimmed;
+      }
+      return false;
+    });
+    return inRefImages ? trimmed : null;
+  }, [data.params]);
+  const effectiveExplicitImageUrls = useMemo(() => {
+    if (!hasContent) return explicitParamImageUrls;
+    return preservedAnnotatedRefUrl ? [preservedAnnotatedRefUrl] : undefined;
+  }, [hasContent, explicitParamImageUrls, preservedAnnotatedRefUrl]);
 
   const handleSelectRatio = (nextRatio: ImageRatio) => {
     setRatio(nextRatio);
@@ -342,16 +419,80 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handleSelectResolution = (nextRes: ImageResolution) => {
-    setResolution(nextRes);
+    const safeRes = clampImageResolutionForModel(nextRes, selectedModel, '2K');
+    setResolution(safeRes);
     updateNodeData(id, {
-      params: { ...(data.params ?? {}), ratio, size: nextRes, resolution: nextRes },
+      params: { ...(data.params ?? {}), ratio, size: safeRes, resolution: safeRes },
     });
   };
 
   const handleSelectModel = (modelId: string) => {
-    setSelectedModel(modelId);
     setModelMenuOpen(false);
-    updateNodeData(id, { model: modelId });
+    const clampedRes = clampImageResolutionForModel(resolution, modelId, '2K');
+    const candidateParams: Record<string, unknown> = {
+      ...(data.params ?? {}),
+      ratio,
+      size: clampedRes,
+      resolution: clampedRes,
+    };
+    const effectiveRefImgCount = Math.max(refImageCount, explicitParamImageUrls.length);
+    let sourceMimeType = String(
+      data.params?.source_mime_type ?? data.params?.mime_type ?? '',
+    ).trim();
+    if (!sourceMimeType && effectiveRefImgCount === 1) {
+      const singleUpstreamImg = upstreamRefs.find((r) => r.modality === 'image');
+      if (singleUpstreamImg) {
+        const srcNode = useCanvasStore
+          .getState()
+          .nodes.find(
+            (n): n is LumenMediaNode =>
+              n.id === singleUpstreamImg.nodeId && n.type === 'mediaNode',
+          );
+        sourceMimeType =
+          String(srcNode?.data.output?.mime_type ?? '').trim() ||
+          inferImageMimeFromUrl(singleUpstreamImg.url || singleUpstreamImg.thumb) ||
+          '';
+      }
+      if (!sourceMimeType && explicitParamImageUrls.length === 1) {
+        sourceMimeType = inferImageMimeFromUrl(explicitParamImageUrls[0]) ?? '';
+      }
+    }
+    const hardBlockReason = getImageModelSwitchBlockReason(
+      modelId,
+      candidateParams,
+      effectiveRefImgCount,
+      {
+        prompt: localPrompt || data.prompt || '',
+        ...(sourceMimeType ? { sourceMimeType } : {}),
+      },
+    );
+    if (hardBlockReason) {
+      showToast(`无法切换模型：${hardBlockReason}`, 'warning');
+      return;
+    }
+
+    setSelectedModel(modelId);
+    const rawPrevSize = String(data.params?.size ?? '').trim();
+    const shouldPersistParams = clampedRes !== resolution || rawPrevSize !== clampedRes;
+    if (shouldPersistParams) {
+      if (clampedRes !== resolution) setResolution(clampedRes);
+      updateNodeData(id, {
+        model: modelId,
+        params: candidateParams,
+      });
+      if (
+        clampedRes !== resolution ||
+        (rawPrevSize !== '' && rawPrevSize.toUpperCase() !== clampedRes)
+      ) {
+        const targetMeta = IMAGE_MODELS.find((m) => m.id === modelId);
+        showToast(
+          `已切换至 ${targetMeta?.label ?? modelId}：分辨率已自动调整为 ${clampedRes}`,
+          'info',
+        );
+      }
+    } else {
+      updateNodeData(id, { model: modelId });
+    }
   };
 
   const handleTogglePinColor = (c: Exclude<PinColor, null>) => {
@@ -448,7 +589,11 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     a.click();
   };
 
-  const handleSpawnAiImageAction = (label: string, extraParams?: Record<string, unknown>) => {
+  const handleSpawnAiImageAction = (
+    label: string,
+    extraParams?: Record<string, unknown>,
+    overrideModel?: string,
+  ) => {
     setCtxMenuPos(null);
     const rawBase = (localPrompt.trim() || (data.prompt ?? '').trim());
     const isBareFilenameOrUpload =
@@ -481,10 +626,16 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const cleanSourceTitle =
       (data.title || '图片').replace(/\.(png|jpe?g|webp|gif|bmp|svg|tiff?|avif)$/i, '').trim() ||
       '图片';
+    const targetModel = overrideModel ?? selectedModel;
+    const effRes = clampImageResolutionForModel(
+      extraParams?.size ?? extraParams?.resolution ?? resolution,
+      targetModel,
+      '2K',
+    );
     const nextParams = {
       ratio,
-      size: resolution,
-      resolution,
+      size: effRes,
+      resolution: effRes,
       is_uploaded: false,
       ...(data.output?.url ? { reference_images: [data.output.url] } : {}),
       ...(extraParams ?? {}),
@@ -494,11 +645,11 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       updateNodeData(newId, {
         title: `${cleanSourceTitle} · ${label}`,
         prompt,
-        model: selectedModel,
+        model: targetModel,
         params: nextParams,
       }),
     )
-      .then(() => executeNodeDirect(newId, prompt, selectedModel, nextParams))
+      .then(() => executeNodeDirect(newId, prompt, targetModel, nextParams))
       .catch((err) => {
         const msg = err instanceof Error ? err.message : '生成失败';
         setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
@@ -510,13 +661,29 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
     if (dictating) stopDictation({ discardPending: true });
     const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
-    if (!promptToRun || isBusy) return;
+    if ((!promptToRun && !isLayerDecomp) || isBusy) return;
+    const effectiveRes = clampImageResolutionForModel(resolution, selectedModel, '2K');
     const cleanParams: Record<string, unknown> = {
+      ...(data.params ?? {}),
       ratio,
-      size: resolution,
-      resolution,
+      size: effectiveRes,
+      resolution: effectiveRes,
       is_uploaded: false,
     };
+    if (hasContent) {
+      if (preservedAnnotatedRefUrl) {
+        cleanParams.reference_images = [preservedAnnotatedRefUrl];
+      } else {
+        delete cleanParams.reference_images;
+        delete cleanParams.annotated_ref_url;
+      }
+      delete cleanParams.reference_image_url;
+      delete cleanParams.image_url;
+    }
+    if (hasContent || !cleanParams.mask_url) {
+      delete cleanParams.mask_url;
+      delete cleanParams.mask_bbox_pct;
+    }
     setNodeRuntime(id, {
       status: 'generating',
       progress: 15,
@@ -546,7 +713,24 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (!raw || isBusy || polishing || !canMutateNode) return;
     setPolishing(true);
     try {
-      const res = await polishNodePromptApi(id, raw, 'image', { ratio, resolution });
+      const res = await polishNodePromptApi(
+        id,
+        raw,
+        'image',
+        {
+          model: selectedModel,
+          ratio,
+          size: resolution,
+          resolution,
+          ...(data.params?.transparent_bg !== undefined
+            ? { transparent_bg: data.params.transparent_bg }
+            : {}),
+          ...(data.params?.layer_decomposition !== undefined
+            ? { layer_decomposition: data.params.layer_decomposition }
+            : {}),
+        },
+        { model: selectedModel },
+      );
       if (res.polished_prompt?.trim()) {
         const polished = res.polished_prompt.trim();
         setPrePolishPrompt(raw);
@@ -570,7 +754,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     requestAnimationFrame(() => promptInputRef.current?.focus());
   };
 
-  const isTransparentBg = Boolean(data.params?.transparent_bg);
   const checkerboardCls = isTransparentBg
     ? 'bg-[linear-gradient(45deg,var(--lm-bg-control)_25%,transparent_25%),linear-gradient(-45deg,var(--lm-bg-control)_25%,transparent_25%),linear-gradient(45deg,transparent_75%,var(--lm-bg-control)_75%),linear-gradient(-45deg,transparent_75%,var(--lm-bg-control)_75%)] bg-[length:16px_16px] bg-[position:0_0,0_8px,8px_-8px,-8px_0]'
     : '';
@@ -632,7 +815,13 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             </button>
             <button
               type="button"
-              onClick={() => handleSpawnAiImageAction('智能抠图去背景', { transparent_bg: true })}
+              onClick={() =>
+                handleSpawnAiImageAction(
+                  '智能抠图去背景',
+                  { transparent_bg: true },
+                  SEEDREAM_55_MODEL_ID,
+                )
+              }
               className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control cursor-pointer"
             >
               <Scissors className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
@@ -641,10 +830,14 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             <button
               type="button"
               onClick={() =>
-                handleSpawnAiImageAction('4K 超清细节增强', {
-                  size: '4K',
-                  resolution: '4K',
-                })
+                handleSpawnAiImageAction(
+                  '4K 超清细节增强',
+                  {
+                    size: '4K',
+                    resolution: '4K',
+                  },
+                  SEEDREAM_55_MODEL_ID,
+                )
               }
               className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control cursor-pointer"
             >
@@ -771,7 +964,13 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               )}
               <TopBarIconBtn
                 label="透明抠图"
-                onClick={() => handleSpawnAiImageAction('智能抠图去背景', { transparent_bg: true })}
+                onClick={() =>
+                  handleSpawnAiImageAction(
+                    '智能抠图去背景',
+                    { transparent_bg: true },
+                    SEEDREAM_55_MODEL_ID,
+                  )
+                }
               >
                 <Scissors className="h-3.5 w-3.5" strokeWidth={1.75} />
               </TopBarIconBtn>
@@ -1005,9 +1204,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             </>
           ) : (
             <div className="flex flex-col items-center justify-center gap-2 px-4 text-center select-none">
-              <div className="flex h-9 w-9 items-center justify-center rounded-[10px] border border-line bg-control/60 text-mod-image">
-                <ImageIcon className="h-4 w-4" strokeWidth={1.75} />
-              </div>
               <span className="text-[12px] text-fg-faint">
                 {canEditActiveCanvas ? '拖入或点击上传图片' : '暂无图片内容'}
               </span>
@@ -1072,6 +1268,11 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           <div>
             <NodeUpstreamRefStrip
               upstreamRefs={upstreamRefs}
+              showIndices
+              indexBadgeModalities={IMAGE_INDEX_BADGE_MODALITIES}
+              imageIndexPrefix="图"
+              explicitImageUrls={effectiveExplicitImageUrls}
+              maxImages={isLayerDecomp ? 1 : !hasContent && data.params?.mask_url ? 9 : 10}
               onAddRefClick={() => {
                 setModelMenuOpen(false);
                 setRatioMenuOpen(false);
@@ -1112,7 +1313,11 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   }
                 }}
                 rows={3}
-                placeholder="输入画面描述，输入 @ 引用角色或节点"
+                placeholder={
+                  isLayerDecomp
+                    ? '图层拆解模式（留空可自动全图拆层，或输入定向拆解指令）'
+                    : '输入画面描述，输入 @ 引用角色或节点'
+                }
                 className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
               />
 
@@ -1217,9 +1422,18 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
                 {ratioMenuOpen && (
                   <div className="lumen-anim-popover-up-left absolute bottom-full left-0 z-50 mb-1.5 w-[316px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg">
-                    <div className="mb-1.5 text-[11px] font-medium text-fg-faint">分辨率</div>
-                    <div className="mb-3 grid grid-cols-3 gap-1 rounded-[8px] border border-line bg-control p-0.5">
-                      {IMAGE_RESOLUTIONS.map((resOpt) => {
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
+                      <span>分辨率</span>
+                      {!availableResolutions.includes('4K') && (
+                        <span className="text-[10px]">5.0 最高支持 2K</span>
+                      )}
+                    </div>
+                    <div
+                      className={`mb-3 grid gap-1 rounded-[8px] border border-line bg-control p-0.5 ${
+                        availableResolutions.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
+                      }`}
+                    >
+                      {availableResolutions.map((resOpt) => {
                         const isAct = resolution === resOpt;
                         return (
                           <button
@@ -1268,14 +1482,57 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   </div>
                 )}
               </div>
+
+              {isLayerDecomp && (
+                <button
+                  type="button"
+                  title="当前为图层拆解模式（点击关闭）"
+                  onClick={() => {
+                    const nextParams: Record<string, unknown> = { ...(data.params ?? {}) };
+                    delete nextParams.layer_decomposition;
+                    delete nextParams.layer_decomposition_options;
+                    delete nextParams.max_images;
+                    delete nextParams.layer_max_images;
+                    delete nextParams.text_recognition;
+                    void updateNodeData(id, { params: nextParams });
+                    showToast('已关闭图层拆解模式', 'info');
+                  }}
+                  className="inline-flex h-[26px] items-center gap-1 rounded-[6px] border border-accent/35 bg-accent-soft px-2 text-[11px] font-medium text-accent transition-colors hover:bg-accent/20 cursor-pointer"
+                >
+                  <Layers className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                  <span>图层拆解</span>
+                  <X className="h-3 w-3 shrink-0 opacity-75" strokeWidth={2} />
+                </button>
+              )}
+
+              {isTransparentBg && (
+                <button
+                  type="button"
+                  title="当前为透明底输出模式（点击关闭）"
+                  onClick={() => {
+                    const nextParams: Record<string, unknown> = { ...(data.params ?? {}) };
+                    delete nextParams.transparent_bg;
+                    if (String(nextParams.background ?? '').trim().toLowerCase() === 'transparent') {
+                      delete nextParams.background;
+                    }
+                    void updateNodeData(id, { params: nextParams });
+                    showToast('已关闭透明底模式', 'info');
+                  }}
+                  className="inline-flex h-[26px] items-center gap-1 rounded-[6px] border border-accent/35 bg-accent-soft px-2 text-[11px] font-medium text-accent transition-colors hover:bg-accent/20 cursor-pointer"
+                >
+                  <Scissors className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                  <span>透明底</span>
+                  <X className="h-3 w-3 shrink-0 opacity-75" strokeWidth={2} />
+                </button>
+              )}
             </div>
 
             <NodeComposerVoiceSendControls
               dictating={dictating}
               onToggleDictation={toggleDictation}
               isBusy={isBusy}
-              hasPrompt={Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
-              sendTitle="生成图片 (Enter)"
+              hasPrompt={isLayerDecomp || Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
+              sendTitle={isLayerDecomp ? '开始图层拆解 (Enter)' : '生成图片 (Enter)'}
               onSend={() => void handleRunGenerate()}
               polishing={polishing}
               onPolish={() => void handlePolishPrompt()}

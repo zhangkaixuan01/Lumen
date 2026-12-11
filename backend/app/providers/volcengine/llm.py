@@ -21,6 +21,75 @@ from app.providers.volcengine.client import (
 )
 
 
+def _extract_response_output(response: Any) -> tuple[list[str], list[str], dict[str, Any]]:
+    text_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    outputs = (
+        response.get("output")
+        if isinstance(response, dict)
+        else getattr(response, "output", None)
+    ) or []
+    for output_item in outputs:
+        item_type = (
+            output_item.get("type")
+            if isinstance(output_item, dict)
+            else getattr(output_item, "type", None)
+        )
+        if item_type == "reasoning":
+            summaries = (
+                output_item.get("summary")
+                if isinstance(output_item, dict)
+                else getattr(output_item, "summary", None)
+            ) or []
+            for summary in summaries:
+                s_type = (
+                    summary.get("type")
+                    if isinstance(summary, dict)
+                    else getattr(summary, "type", None)
+                )
+                if s_type == "summary_text":
+                    s_txt = (
+                        summary.get("text", "")
+                        if isinstance(summary, dict)
+                        else getattr(summary, "text", "")
+                    )
+                    if s_txt:
+                        reasoning_parts.append(str(s_txt))
+        elif item_type == "message":
+            contents = (
+                output_item.get("content")
+                if isinstance(output_item, dict)
+                else getattr(output_item, "content", None)
+            ) or []
+            for content_part in contents:
+                c_type = (
+                    content_part.get("type")
+                    if isinstance(content_part, dict)
+                    else getattr(content_part, "type", None)
+                )
+                if c_type == "output_text":
+                    c_txt = (
+                        content_part.get("text", "")
+                        if isinstance(content_part, dict)
+                        else getattr(content_part, "text", "")
+                    )
+                    if c_txt:
+                        text_parts.append(str(c_txt))
+
+    usage_obj = (
+        response.get("usage")
+        if isinstance(response, dict)
+        else getattr(response, "usage", None)
+    )
+    if hasattr(usage_obj, "model_dump"):
+        usage = usage_obj.model_dump()
+    elif isinstance(usage_obj, dict):
+        usage = dict(usage_obj)
+    else:
+        usage = {}
+    return text_parts, reasoning_parts, usage
+
+
 class VolcengineLLMProvider(LLMProvider):
     provider_name = "volcengine"
 
@@ -46,8 +115,36 @@ class VolcengineLLMProvider(LLMProvider):
             kwargs["preprocess_configs"] = {
                 "video": {"model": video_model_id, "fps": video_fps}
             }
-        uploaded = await self._ark.files.create(**kwargs)
-        await self._ark.files.wait_for_processing(uploaded.id)
+        try:
+            uploaded = await self._ark.files.create(**kwargs)
+            processed = await self._ark.files.wait_for_processing(uploaded.id)
+        except Exception as exc:
+            friendly = translate_volcengine_error(exc, model_id=video_model_id or "")
+            if friendly is not None:
+                raise friendly from exc
+            raise
+
+        if processed is not None:
+            proc_status = (
+                processed.get("status")
+                if isinstance(processed, dict)
+                else getattr(processed, "status", None)
+            )
+            if proc_status is not None:
+                status_low = str(proc_status).strip().lower()
+                if status_low != "active":
+                    err_detail = (
+                        processed.get("status_details") or processed.get("error")
+                        if isinstance(processed, dict)
+                        else (
+                            getattr(processed, "status_details", None)
+                            or getattr(processed, "error", None)
+                        )
+                    )
+                    detail_suffix = f"：{err_detail}" if err_detail else ""
+                    raise RuntimeError(
+                        f"火山方舟文件预处理未就绪（status={proc_status}）{detail_suffix}"
+                    )
         return str(uploaded.id)
 
     async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
@@ -61,9 +158,14 @@ class VolcengineLLMProvider(LLMProvider):
 
         user_content: list[dict[str, Any]] = []
 
-        # 1. Image understanding inputs
+        # 1. Image understanding inputs (supports optional `detail` and `image_pixel_limit`)
         for image_url in req.image_urls:
-            user_content.append({"type": "input_image", "image_url": image_url})
+            img_item: dict[str, Any] = {"type": "input_image", "image_url": image_url}
+            if req.image_detail:
+                img_item["detail"] = req.image_detail
+            if req.image_pixel_limit:
+                img_item["image_pixel_limit"] = req.image_pixel_limit
+            user_content.append(img_item)
 
         # 2. Video understanding inputs (URL or data URI; optional fps)
         for video_url in req.video_urls:
@@ -91,6 +193,15 @@ class VolcengineLLMProvider(LLMProvider):
         ):
             extra_params["max_output_tokens"] = req.params["max_tokens"]
 
+        use_stream = bool(extra_params.pop("stream", False))
+
+        is_multimodal = bool(
+            req.image_urls or req.video_urls or req.audio_urls or req.file_ids
+        )
+        if is_multimodal:
+            for unsupported_key in ("frequency_penalty", "presence_penalty", "n"):
+                extra_params.pop(unsupported_key, None)
+
         kwargs: dict[str, Any] = {
             "model": req.model_id,
             "input": input_items,
@@ -99,29 +210,275 @@ class VolcengineLLMProvider(LLMProvider):
         if req.thinking_enabled is not None:
             kwargs["thinking"] = {"type": "enabled" if req.thinking_enabled else "disabled"}
 
-        try:
-            response = await self._ark.responses.create(**kwargs)
-        except Exception as exc:
-            friendly = translate_volcengine_error(exc, model_id=req.model_id)
-            if friendly is not None:
-                raise friendly from exc
-            raise
-        text_parts: list[str] = []
-        reasoning_parts: list[str] = []
+        if use_stream:
+            already_translated = False
+            try:
+                stream_resp = await self._ark.responses.create(**kwargs, stream=True)
+                if hasattr(stream_resp, "__aiter__"):
+                    text_deltas: list[str] = []
+                    text_done_parts: list[str] = []
+                    reasoning_deltas: list[str] = []
+                    reasoning_done_parts: list[str] = []
+                    final_response: Any = None
+                    incomplete_response: Any = None
+                    stream_usage: dict[str, Any] = {}
 
-        for output_item in getattr(response, "output", None) or []:
-            item_type = getattr(output_item, "type", None)
-            if item_type == "reasoning":
-                for summary in getattr(output_item, "summary", None) or []:
-                    if getattr(summary, "type", None) == "summary_text":
-                        reasoning_parts.append(getattr(summary, "text", ""))
-            elif item_type == "message":
-                for content_part in getattr(output_item, "content", None) or []:
-                    if getattr(content_part, "type", None) == "output_text":
-                        text_parts.append(getattr(content_part, "text", ""))
+                    async for event in stream_resp:
+                        ev_type = (
+                            event.get("type")
+                            if isinstance(event, dict)
+                            else getattr(event, "type", None)
+                        )
+                        if ev_type == "response.output_text.delta":
+                            delta = (
+                                event.get("delta")
+                                if isinstance(event, dict)
+                                else getattr(event, "delta", None)
+                            )
+                            if isinstance(delta, str) and delta:
+                                text_deltas.append(delta)
+                        elif ev_type == "response.output_text.done":
+                            txt = (
+                                event.get("text")
+                                if isinstance(event, dict)
+                                else getattr(event, "text", None)
+                            )
+                            if isinstance(txt, str) and txt:
+                                text_done_parts.append(txt)
+                        elif ev_type in (
+                            "response.reasoning_summary_text.delta",
+                            "response.reasoning_raw_text.delta",
+                            "response.reasoning_text.delta",
+                            "response.reasoning.delta",
+                        ):
+                            r_delta = (
+                                event.get("delta")
+                                if isinstance(event, dict)
+                                else getattr(event, "delta", None)
+                            )
+                            if isinstance(r_delta, str) and r_delta:
+                                reasoning_deltas.append(r_delta)
+                        elif ev_type in (
+                            "response.reasoning_summary_text.done",
+                            "response.reasoning_raw_text.done",
+                            "response.reasoning_text.done",
+                        ):
+                            r_txt = (
+                                event.get("text")
+                                if isinstance(event, dict)
+                                else getattr(event, "text", None)
+                            )
+                            if isinstance(r_txt, str) and r_txt:
+                                reasoning_done_parts.append(r_txt)
+                        elif ev_type == "error":
+                            err_obj = (
+                                event.get("error")
+                                if isinstance(event, dict)
+                                else getattr(event, "error", None)
+                            )
+                            if err_obj is not None:
+                                err_code = (
+                                    err_obj.get("code")
+                                    if isinstance(err_obj, dict)
+                                    else getattr(err_obj, "code", None)
+                                )
+                                err_msg = (
+                                    err_obj.get("message")
+                                    if isinstance(err_obj, dict)
+                                    else getattr(err_obj, "message", None)
+                                )
+                            else:
+                                err_code = (
+                                    event.get("code")
+                                    if isinstance(event, dict)
+                                    else getattr(event, "code", None)
+                                )
+                                err_msg = (
+                                    event.get("message")
+                                    if isinstance(event, dict)
+                                    else getattr(event, "message", None)
+                                )
+                            raw_err = (
+                                f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(event)
+                            )
+                            friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
+                            if friendly is not None:
+                                already_translated = True
+                                raise friendly
+                            raise RuntimeError(f"Volcengine Ark stream error: {raw_err}")
+                        elif ev_type == "response.failed":
+                            failed_resp = (
+                                event.get("response")
+                                if isinstance(event, dict)
+                                else getattr(event, "response", None)
+                            )
+                            resp_err = (
+                                (
+                                    failed_resp.get("error")
+                                    if isinstance(failed_resp, dict)
+                                    else getattr(failed_resp, "error", None)
+                                )
+                                if failed_resp is not None
+                                else None
+                            )
+                            if resp_err is not None:
+                                err_code = (
+                                    resp_err.get("code")
+                                    if isinstance(resp_err, dict)
+                                    else getattr(resp_err, "code", None)
+                                )
+                                err_msg = (
+                                    resp_err.get("message")
+                                    if isinstance(resp_err, dict)
+                                    else getattr(resp_err, "message", None)
+                                )
+                            else:
+                                err_code = (
+                                    event.get("code")
+                                    if isinstance(event, dict)
+                                    else getattr(event, "code", None)
+                                )
+                                err_msg = (
+                                    event.get("message")
+                                    if isinstance(event, dict)
+                                    else getattr(event, "message", None)
+                                )
+                            raw_err = (
+                                f"{err_code or ''}: {err_msg or ''}".strip(": ")
+                                or str(resp_err or failed_resp or event)
+                            )
+                            friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
+                            if friendly is not None:
+                                already_translated = True
+                                raise friendly
+                            raise RuntimeError(f"Volcengine Ark response failed: {raw_err}")
+                        elif ev_type == "response.incomplete":
+                            incomplete_response = (
+                                event.get("response")
+                                if isinstance(event, dict)
+                                else getattr(event, "response", None)
+                            )
+                            final_response = incomplete_response
+                        elif ev_type in ("response.completed", "response.done"):
+                            final_response = (
+                                event.get("response")
+                                if isinstance(event, dict)
+                                else getattr(event, "response", None)
+                            )
+                        else:
+                            # Only fall back to appending `.delta` on untyped custom mock chunks;
+                            # never leak typed non-output-text events (transcription, function args, etc.).
+                            if ev_type is None:
+                                delta = (
+                                    event.get("delta")
+                                    if isinstance(event, dict)
+                                    else getattr(event, "delta", None)
+                                )
+                                if isinstance(delta, str) and delta:
+                                    text_deltas.append(delta)
+                            ev_usage = (
+                                event.get("usage")
+                                if isinstance(event, dict)
+                                else getattr(event, "usage", None)
+                            )
+                            if ev_usage is not None:
+                                if hasattr(ev_usage, "model_dump"):
+                                    stream_usage = ev_usage.model_dump()
+                                elif isinstance(ev_usage, dict):
+                                    stream_usage = dict(ev_usage)
 
-        usage_obj = getattr(response, "usage", None)
-        usage = usage_obj.model_dump() if hasattr(usage_obj, "model_dump") else {}
+                    final_t_parts, final_r_parts, final_usage = (
+                        _extract_response_output(final_response)
+                        if final_response is not None
+                        else ([], [], {})
+                    )
+                    if final_usage:
+                        stream_usage = final_usage
+                    text_out = (
+                        "".join(text_deltas)
+                        if text_deltas
+                        else (
+                            "\n".join(text_done_parts)
+                            if text_done_parts
+                            else "\n".join(final_t_parts)
+                        )
+                    )
+                    if not text_out and incomplete_response is not None:
+                        inc_err = (
+                            incomplete_response.get("error")
+                            if isinstance(incomplete_response, dict)
+                            else getattr(incomplete_response, "error", None)
+                        )
+                        inc_details = (
+                            incomplete_response.get("incomplete_details")
+                            if isinstance(incomplete_response, dict)
+                            else getattr(incomplete_response, "incomplete_details", None)
+                        )
+                        inc_reason = (
+                            (
+                                inc_details.get("reason")
+                                if isinstance(inc_details, dict)
+                                else getattr(inc_details, "reason", None)
+                            )
+                            if inc_details is not None
+                            else None
+                        )
+                        detail_msg = ""
+                        if inc_err is not None:
+                            e_code = (
+                                inc_err.get("code")
+                                if isinstance(inc_err, dict)
+                                else getattr(inc_err, "code", None)
+                            )
+                            e_msg = (
+                                inc_err.get("message")
+                                if isinstance(inc_err, dict)
+                                else getattr(inc_err, "message", None)
+                            )
+                            detail_msg = f"{e_code or ''}: {e_msg or ''}".strip(": ") or str(inc_err)
+                        elif inc_reason:
+                            detail_msg = str(inc_reason)
+                        elif inc_details:
+                            detail_msg = str(inc_details)
+                        if detail_msg:
+                            friendly = translate_volcengine_error(detail_msg, model_id=req.model_id)
+                            if friendly is not None:
+                                already_translated = True
+                                raise friendly
+                            raise RuntimeError(f"Volcengine Ark response incomplete: {detail_msg}")
+                    reasoning_out = (
+                        "".join(reasoning_deltas)
+                        if reasoning_deltas
+                        else (
+                            "\n".join(reasoning_done_parts)
+                            if reasoning_done_parts
+                            else "\n".join(final_r_parts)
+                        )
+                    )
+                    return TextGenerationResult(
+                        provider=self.provider_name,
+                        model_id=req.model_id,
+                        text=text_out,
+                        reasoning=reasoning_out or None,
+                        usage=stream_usage,
+                    )
+                response = stream_resp
+            except Exception as exc:
+                if not already_translated:
+                    friendly = translate_volcengine_error(exc, model_id=req.model_id)
+                    if friendly is not None:
+                        raise friendly from exc
+                raise
+        else:
+            try:
+                response = await self._ark.responses.create(**kwargs)
+            except Exception as exc:
+                friendly = translate_volcengine_error(exc, model_id=req.model_id)
+                if friendly is not None:
+                    raise friendly from exc
+                raise
+
+        text_parts, reasoning_parts, usage = _extract_response_output(response)
 
         return TextGenerationResult(
             provider=self.provider_name,

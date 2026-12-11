@@ -582,13 +582,18 @@ async def test_seed_audio_1_5_review_regressions(
     msg_400 = translate_volcengine_error("BadRequest req_id=20260401999 invalid param")
     assert msg_400 is None
 
-    # 4. Smart routing respects explicit 1.0 and does not route pure instrumental BGM to 1.5
+    # 4. Smart routing respects explicit 1.0, routes Ark-only pure BGM to 1.5 (now supported!),
+    # and keeps dual-key <=120s unspecified pure BGM on 1.0 for lower cost
     assert (
         resolve_smart_default_node_model("audio", user_text="请用 Seed Audio 1.0 生成配音", ark_enabled=True, speech_enabled=False)
         == "volcengine:seed-audio-1.0"
     )
     assert (
         resolve_smart_default_node_model("audio", user_text="生成一段纯钢琴背景音乐无对白", ark_enabled=True, speech_enabled=False)
+        == "volcengine:doubao-seed-audio-1-5-261128"
+    )
+    assert (
+        resolve_smart_default_node_model("audio", user_text="生成一段纯钢琴背景音乐无对白", params={"purpose": "music"}, ark_enabled=True, speech_enabled=True)
         == "volcengine:seed-audio-1.0"
     )
     assert (

@@ -222,7 +222,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       x: firstUploadedNode ? firstUploadedNode.position.x + 16 : 240,
       y: firstUploadedNode ? firstUploadedNode.position.y - 14 : 180,
       label: '正在审视与构思…',
-      color: '#F59E0B',
+      color: '#5E63F0',
       updatedAt: Date.now(),
     });
 

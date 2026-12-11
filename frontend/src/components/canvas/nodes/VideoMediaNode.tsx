@@ -84,6 +84,7 @@ import {
   isHappyWanVideoModel,
   isSeedance20Model,
   isSeedance25FlagshipModel,
+  isSeedance25FlashModel,
   resolveCanonicalNodeModel,
   SEEDANCE_20_VIDEO_DURATIONS,
   SEEDANCE_25_VIDEO_DURATIONS,
@@ -112,7 +113,6 @@ export type { VideoMode, VideoRatio, VideoResolution };
 
 const ALLOWED_VIDEO_REF_MODALITIES = VIDEO_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
 const ALL_VIDEO_INDEX_BADGES: readonly NodeModality[] = ['image', 'video', 'audio'];
-const SEEDANCE20_EDIT_EXTEND_INDEX_BADGES: readonly NodeModality[] = ['image', 'audio'];
 const NO_INDEX_BADGES: readonly NodeModality[] = [];
 
 const VIDEO_OUTPUT_FORMAT_OPTIONS = [
@@ -492,7 +492,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
   const trackedFirstEdgeKeyRef = useRef<string | null>(null);
   const trackedLastEdgeKeyRef = useRef<string | null>(null);
-  const lastRunWasDraftUpscaleRef = useRef<boolean>(false);
+  const lastRunWasDraftUpscaleRef = useRef<'1080p' | '4k' | null>(null);
   const draftUpscaleRollbackRef = useRef<{
     resolution: VideoResolution;
     params: Record<string, unknown>;
@@ -733,11 +733,23 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   );
   const canUseWebSearch = modelCaps.supportsWebSearch && !hasAnyMediaRef;
   const isDraft480p = modelCaps.supportsDraft && resolution === '480p';
+  const isSeedance25 =
+    isSeedance25FlagshipModel(selectedModel) || isSeedance25FlashModel(selectedModel);
+  const hasBoundKeyframe = Boolean(
+    firstFrame?.url ||
+      lastFrame?.url ||
+      (typeof data.params?.first_frame_url === 'string' && data.params.first_frame_url.trim()) ||
+      (typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url.trim()),
+  );
+  const isRatioLockedByMode =
+    isSeedance25 &&
+    ((videoMode === 'first_last' && hasBoundKeyframe) ||
+      videoMode === 'edit' ||
+      videoMode === 'extend');
+  const isDurationLockedByMode = isSeedance25 && videoMode === 'edit';
   const videoIndexBadgeModalities: readonly NodeModality[] = isHappyWanVideoModel(selectedModel)
     ? NO_INDEX_BADGES
-    : isSeedance20Model(selectedModel) && (videoMode === 'edit' || videoMode === 'extend')
-      ? SEEDANCE20_EDIT_EXTEND_INDEX_BADGES
-      : ALL_VIDEO_INDEX_BADGES;
+    : ALL_VIDEO_INDEX_BADGES;
   const videoModeOptions = useMemo<{ value: VideoMode; label: string }[]>(() => {
     const base: { value: VideoMode; label: string }[] = [
       { value: 'first_last', label: '首尾帧' },
@@ -777,7 +789,15 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     activeVerItem?.vendor_task_id ?? data.output?.vendor_task_id ?? '',
   ).trim();
   const activeOutputModel = activeVerItem?.model_id ?? data.output?.model_id ?? selectedModel;
-  const canTwoStepDraftUpscale =
+  const activeDraftCreatedMs = activeVerItem?.created_at
+    ? Date.parse(activeVerItem.created_at)
+    : Number.NaN;
+  const isDraftUpscaleExpired =
+    activeIsDraft &&
+    Boolean(activeVendorTaskId) &&
+    Number.isFinite(activeDraftCreatedMs) &&
+    Date.now() - activeDraftCreatedMs > 14 * 86_400_000;
+  const isDraftUpscaleEligibleBase =
     canEditActiveCanvas &&
     !data.locked &&
     !lockedByAgent &&
@@ -787,10 +807,11 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     Boolean(activeVendorTaskId) &&
     isSeedance25FlagshipModel(selectedModel) &&
     isSeedance25FlagshipModel(activeOutputModel);
+  const canTwoStepDraftUpscale = isDraftUpscaleEligibleBase && !isDraftUpscaleExpired;
 
   useEffect(() => {
     if (status === 'done' || !activeIsDraft) {
-      lastRunWasDraftUpscaleRef.current = false;
+      lastRunWasDraftUpscaleRef.current = null;
       draftUpscaleRollbackRef.current = null;
       return;
     }
@@ -1593,16 +1614,17 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     a.click();
   };
 
-  const handleDraftUpscaleTo1080p = async () => {
+  const handleDraftUpscale = async (targetRes: '1080p' | '4k' = '1080p') => {
     if (!canTwoStepDraftUpscale || !activeVendorTaskId) return;
     if (dictating) stopDictation({ discardPending: true });
+    const targetLabel = targetRes === '4k' ? '4K' : '1080p';
     const trimmedPrompt = localPrompt.trim() || (data.prompt ?? '').trim();
     const promptToRun = trimmedPrompt || data.title || 'Video';
     const prevResolution = resolution;
     const prevParams: Record<string, unknown> = { ...(data.params ?? {}) };
     const persistedParams: Record<string, unknown> = {
       ...prevParams,
-      resolution: '1080p',
+      resolution: targetRes,
       is_draft: false,
       is_uploaded: false,
     };
@@ -1615,14 +1637,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       resolution: prevResolution,
       params: prevParams,
     };
-    lastRunWasDraftUpscaleRef.current = true;
+    lastRunWasDraftUpscaleRef.current = targetRes;
     setNodeRuntime(id, {
       status: 'generating',
       progress: 15,
-      message: '正在基于样片升清至 1080p 正式版...',
+      message: `正在基于样片升清至 ${targetLabel} 正式版...`,
     });
     try {
-      setResolution('1080p');
+      setResolution(targetRes);
       await updateNodeData(id, {
         executionMode: 'manual',
         ...(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
@@ -1632,7 +1654,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       await executeNodeDirect(id, promptToRun, selectedModel, upscaleRequestParams);
       setComposerBanner({
         kind: 'delivered',
-        agentText: '已提交 Seedance 2.5 两步法样片升清任务（1080p 正式版）',
+        agentText: `已提交 Seedance 2.5 两步法样片升清任务（${targetLabel} 正式版）`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '样片升清失败';
@@ -1756,7 +1778,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       delete cleanParams.web_search;
     }
     delete cleanParams.draft_task_id;
-    lastRunWasDraftUpscaleRef.current = false;
+    lastRunWasDraftUpscaleRef.current = null;
     draftUpscaleRollbackRef.current = null;
     setNodeRuntime(id, {
       status: 'generating',
@@ -2401,19 +2423,56 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               </span>
 
               {canTwoStepDraftUpscale ? (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleDraftUpscaleTo1080p();
-                  }}
-                  title="基于当前 480p 样片直接升清为 1080p 正式版（保持构图与运镜一致）"
-                  className="nodrag absolute right-2 bottom-2 z-20 inline-flex items-center gap-1 rounded-full border border-accent/45 bg-accent/90 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm backdrop-blur-sm transition-colors hover:bg-accent cursor-pointer"
-                >
-                  <Sparkles className="h-3 w-3 shrink-0" strokeWidth={2} />
-                  <span>升清正式版 (1080p)</span>
-                </button>
+                <div className="nodrag absolute right-2 bottom-2 z-20 inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDraftUpscale('1080p');
+                    }}
+                    title="基于当前 480p 样片直接升清为 1080p 正式版（保持构图与运镜一致，样片 14 天内有效）"
+                    className="inline-flex items-center gap-1 rounded-full border border-accent/45 bg-accent/90 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm backdrop-blur-sm transition-colors hover:bg-accent cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3 shrink-0" strokeWidth={2} />
+                    <span>升清 1080p</span>
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDraftUpscale('4k');
+                    }}
+                    title="基于当前 480p 样片直接升清为 4K 超清正式版（4K 并发限 1，样片 14 天内有效）"
+                    className="inline-flex items-center gap-1 rounded-full border border-white/25 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm backdrop-blur-sm transition-colors hover:border-accent/60 hover:bg-black/90 cursor-pointer"
+                  >
+                    <span>升清 4K</span>
+                  </button>
+                </div>
+              ) : isDraftUpscaleEligibleBase && isDraftUpscaleExpired ? (
+                <div className="nodrag absolute right-2 bottom-2 z-20 inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled
+                    title="样片已超 14 天有效期"
+                    className="inline-flex cursor-not-allowed items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/50 backdrop-blur-sm"
+                  >
+                    <span>样片已过期</span>
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handlePromoteDraftTo1080p();
+                    }}
+                    title="样片已超 14 天有效期，可切换为 1080p 重新生成正式片"
+                    className="rounded-[6px] border border-white/20 bg-black/70 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-sm transition-colors hover:bg-black/85 cursor-pointer"
+                  >
+                    重跑 1080P
+                  </button>
+                </div>
               ) : (
                 canEditActiveCanvas &&
                 !data.locked &&
@@ -2437,7 +2496,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             </>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
-              <Video className="h-6 w-6 text-mod-video" strokeWidth={1.75} />
               <span className="text-[12px] text-fg-faint">
                 {canEditActiveCanvas ? '拖入或点击上传视频' : '暂无视频内容'}
               </span>
@@ -2477,7 +2535,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   onClick={(e) => {
                     e.stopPropagation();
                     if (lastRunWasDraftUpscaleRef.current && canTwoStepDraftUpscale) {
-                      void handleDraftUpscaleTo1080p();
+                      void handleDraftUpscale(lastRunWasDraftUpscaleRef.current);
                     } else {
                       void handleRunGenerate();
                     }
@@ -2676,9 +2734,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   }}
                 >
                   <span className="tabular-nums">
-                    {activeModeLabel} · {formatVideoRatioLabel(ratio)} ·{' '}
+                    {activeModeLabel} ·{' '}
+                    {isRatioLockedByMode ? '自动对齐输入' : formatVideoRatioLabel(ratio)} ·{' '}
                     {resolution === '4k' ? '4K' : resolution} ·{' '}
-                    {duration === -1 ? '自适应' : `${duration}s`}
+                    {isDurationLockedByMode
+                      ? '自动对齐'
+                      : duration === -1
+                        ? '自适应'
+                        : `${duration}s`}
                   </span>
                   {audioOn ? (
                     <Volume2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
@@ -2717,16 +2780,39 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     </div>
 
                     <div>
-                      <div className="mb-1.5 text-[11px] font-medium text-fg-muted">画面比例</div>
-                      <div className="grid grid-cols-7 gap-1">
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-fg-muted">
+                        <span>画面比例</span>
+                        {isRatioLockedByMode && (
+                          <Badge tone="accent" className="text-[10px]">
+                            自动对齐输入
+                          </Badge>
+                        )}
+                      </div>
+                      <div
+                        className={`grid grid-cols-7 gap-1 ${
+                          isRatioLockedByMode ? 'opacity-50' : ''
+                        }`}
+                      >
                         {VIDEO_RATIO_SPECS.map((sp) => {
-                          const isAct = ratio === sp.ratio;
+                          const isAct = isRatioLockedByMode
+                            ? sp.ratio === 'adaptive'
+                            : ratio === sp.ratio;
                           return (
                             <button
                               key={sp.ratio}
                               type="button"
+                              disabled={isRatioLockedByMode}
+                              title={
+                                isRatioLockedByMode
+                                  ? 'Seedance 2.5 首尾帧 / 编辑 / 延长模式自动沿用输入画幅'
+                                  : undefined
+                              }
                               onClick={() => handleSelectRatio(sp.ratio)}
-                              className={`flex flex-col items-center justify-center gap-1 rounded-[8px] border py-1.5 transition-colors cursor-pointer ${
+                              className={`flex flex-col items-center justify-center gap-1 rounded-[8px] border py-1.5 transition-colors ${
+                                isRatioLockedByMode
+                                  ? 'cursor-not-allowed'
+                                  : 'cursor-pointer'
+                              } ${
                                 isAct
                                   ? 'border-accent/40 bg-accent-soft text-accent'
                                   : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
@@ -2740,6 +2826,11 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           );
                         })}
                       </div>
+                      {isRatioLockedByMode && (
+                        <p className="mt-1 text-[10px] leading-snug text-fg-faint">
+                          Seedance 2.5 首尾帧 / 视频编辑 / 视频延长模式自动对齐输入画幅（adaptive）
+                        </p>
+                      )}
                     </div>
 
                     <div>
@@ -2770,11 +2861,17 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                             （{modelCaps.minDuration} ~ {modelCaps.maxDuration}s）
                           </span>
                         </span>
-                        <span className="tabular-nums text-fg">
-                          {duration === -1 ? '自适应' : `${duration}s`}
-                        </span>
+                        {isDurationLockedByMode ? (
+                          <Badge tone="accent" className="text-[10px]">
+                            自动对齐输入
+                          </Badge>
+                        ) : (
+                          <span className="tabular-nums text-fg">
+                            {duration === -1 ? '自适应' : `${duration}s`}
+                          </span>
+                        )}
                       </div>
-                      <div className="space-y-2">
+                      <div className={`space-y-2 ${isDurationLockedByMode ? 'opacity-50' : ''}`}>
                         <div
                           className={`grid gap-0.5 rounded-[8px] border border-line bg-control p-0.5 ${
                             durationPresets.length === 7 ? 'grid-cols-8' : 'grid-cols-9'
@@ -2782,10 +2879,17 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                         >
                           <button
                             type="button"
+                            disabled={isDurationLockedByMode}
                             onClick={() => handleSelectDuration(-1)}
-                            title="由模型根据脚本与参考素材自动决定时长"
-                            className={`h-6 rounded-[6px] text-[10px] font-medium transition-colors cursor-pointer ${
-                              duration === -1
+                            title={
+                              isDurationLockedByMode
+                                ? 'Seedance 2.5 视频编辑模式自动保持与原视频一致的时长'
+                                : '由模型根据脚本与参考素材自动决定时长'
+                            }
+                            className={`h-6 rounded-[6px] text-[10px] font-medium transition-colors ${
+                              isDurationLockedByMode ? 'cursor-not-allowed' : 'cursor-pointer'
+                            } ${
+                              isDurationLockedByMode || duration === -1
                                 ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
                                 : 'text-fg-muted hover:text-fg'
                             }`}
@@ -2793,13 +2897,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                             自适应
                           </button>
                           {durationPresets.map((sec) => {
-                            const isAct = duration === sec;
+                            const isAct = !isDurationLockedByMode && duration === sec;
                             return (
                               <button
                                 key={sec}
                                 type="button"
+                                disabled={isDurationLockedByMode}
                                 onClick={() => handleSelectDuration(sec)}
-                                className={`h-6 rounded-[6px] text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                                className={`h-6 rounded-[6px] text-[11px] font-medium tabular-nums transition-colors ${
+                                  isDurationLockedByMode ? 'cursor-not-allowed' : 'cursor-pointer'
+                                } ${
                                   isAct
                                     ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
                                     : 'text-fg-muted hover:text-fg'
@@ -2815,6 +2922,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           min={modelCaps.minDuration}
                           max={modelCaps.maxDuration}
                           step={1}
+                          disabled={isDurationLockedByMode}
                           value={
                             duration === -1
                               ? Math.min(modelCaps.maxDuration, Math.max(modelCaps.minDuration, 5))
@@ -2822,9 +2930,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           }
                           onChange={(e) => handleSelectDuration(Number(e.target.value))}
                           aria-label="视频生成时长"
-                          className="h-1.5 w-full accent-[var(--lm-cta)] cursor-pointer"
+                          className={`h-1.5 w-full accent-[var(--lm-cta)] ${
+                            isDurationLockedByMode ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
                         />
                       </div>
+                      {isDurationLockedByMode && (
+                        <p className="mt-1 text-[10px] leading-snug text-fg-faint">
+                          Seedance 2.5 视频编辑模式自动对齐原视频时长（adaptive）
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">

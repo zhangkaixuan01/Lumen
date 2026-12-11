@@ -1,7 +1,28 @@
-import { Fragment, type ReactNode, useMemo } from 'react';
+import {
+  Children,
+  Fragment,
+  type ReactNode,
+  cloneElement,
+  createContext,
+  isValidElement,
+  memo,
+  useContext,
+  useMemo,
+} from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { Layers } from 'lucide-react';
+import {
+  MarkdownCodeBlock,
+  MarkdownTableBlock,
+  SafeMarkdownImage,
+  SafeMarkdownLink,
+  preprocessStreamingMarkdown,
+} from '@/components/common/MarkdownBlocks';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import type { EntityLinkItem, LumenNode, NodeModality } from '@/types/canvas';
+
+const REMARK_PLUGINS = [remarkGfm];
 
 const MODALITY_DOT_COLORS: Record<NodeModality, string> = {
   text: 'var(--lm-mod-text)',
@@ -39,61 +60,6 @@ export function cleanLeakedAliases(raw: string): string {
     )
     .replace(/@[ng](?=[a-z0-9]*\d)[a-z0-9]{4,8}\b/g, '')
     .replace(/\b(?:nod|edg)_[A-Za-z0-9_-]{4,64}\b/g, '');
-}
-
-function parseMarkdownInline(text: string, keyPrefix: string): ReactNode[] {
-  const tokenRe =
-    /(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|(?<![A-Za-z0-9])__[^_\n]+__(?![A-Za-z0-9]|\.[A-Za-z0-9])|\*[^*\n]+\*|`[^`\n]+`)/g;
-  const out: ReactNode[] = [];
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-  let k = 0;
-
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIdx) {
-      out.push(text.slice(lastIdx, match.index));
-    }
-    const token = match[0];
-    k += 1;
-    const key = `${keyPrefix}_md_${k}`;
-    if (token.startsWith('***') && token.endsWith('***')) {
-      out.push(
-        <strong key={key} className="font-semibold text-fg">
-          <em className="italic">{token.slice(3, -3)}</em>
-        </strong>,
-      );
-    } else if (
-      (token.startsWith('**') && token.endsWith('**')) ||
-      (token.startsWith('__') && token.endsWith('__'))
-    ) {
-      out.push(
-        <strong key={key} className="font-semibold text-fg">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (token.startsWith('*') && token.endsWith('*')) {
-      out.push(
-        <em key={key} className="italic">
-          {token.slice(1, -1)}
-        </em>,
-      );
-    } else if (token.startsWith('`') && token.endsWith('`')) {
-      out.push(
-        <code
-          key={key}
-          className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono text-[12px] text-fg"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    }
-    lastIdx = match.index + token.length;
-  }
-
-  if (lastIdx < text.length) {
-    out.push(text.slice(lastIdx));
-  }
-  return out;
 }
 
 function renderNodePill(
@@ -143,11 +109,412 @@ function renderNodePill(
   );
 }
 
+const SKIP_PILL_RECURSION_TAGS = new Set([
+  'code',
+  'pre',
+  'button',
+  'a',
+  'img',
+  'ul',
+  'ol',
+  'p',
+  'blockquote',
+  'table',
+  'thead',
+  'tbody',
+  'tr',
+  'td',
+  'th',
+  'input',
+]);
+
+interface AssistantReplyMdContextValue {
+  compact: boolean;
+  nodePatternSource: string | null;
+  bracketOffsetsByTitle: Map<string, number[]>;
+  linksByTitle: Map<string, EntityLinkItem[]>;
+  liveNodesById: Map<string, LumenNode>;
+  nodesByTitle: Map<string, LumenNode>;
+  onFocusNode: (nodeId: string) => void;
+}
+
+const EMPTY_OFFSETS_MAP = new Map<string, number[]>();
+const EMPTY_LINKS_MAP = new Map<string, EntityLinkItem[]>();
+const EMPTY_NODES_MAP = new Map<string, LumenNode>();
+const NOOP_FOCUS = () => {};
+
+const AssistantReplyMdContext = createContext<AssistantReplyMdContextValue>({
+  compact: false,
+  nodePatternSource: null,
+  bracketOffsetsByTitle: EMPTY_OFFSETS_MAP,
+  linksByTitle: EMPTY_LINKS_MAP,
+  liveNodesById: EMPTY_NODES_MAP,
+  nodesByTitle: EMPTY_NODES_MAP,
+  onFocusNode: NOOP_FOCUS,
+});
+
+function countOffsetsBefore(
+  offsets: readonly number[] | undefined,
+  startOffset: number | undefined,
+): number {
+  if (!offsets || offsets.length === 0 || typeof startOffset !== 'number') return 0;
+  let lo = 0;
+  let hi = offsets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid] < startOffset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function renderStringWithPillsPure(
+  rawStr: string,
+  keyPrefix: string,
+  ctx: AssistantReplyMdContextValue,
+  startOffset: number | undefined,
+  localOccByTitle: Map<string, number>,
+): ReactNode {
+  const {
+    nodePatternSource,
+    bracketOffsetsByTitle,
+    linksByTitle,
+    liveNodesById,
+    nodesByTitle,
+    onFocusNode,
+  } = ctx;
+  if (!nodePatternSource || !rawStr || (!rawStr.includes('@') && !rawStr.includes('['))) {
+    return rawStr;
+  }
+  const re = new RegExp(nodePatternSource, 'g');
+  let m = re.exec(rawStr);
+  if (!m) return rawStr;
+
+  const parts: ReactNode[] = [];
+  let lastIndex = 0;
+  let segIdx = 0;
+
+  while (m !== null) {
+    if (m.index > lastIndex) {
+      parts.push(rawStr.slice(lastIndex, m.index));
+    }
+    const isBracketMatch = Boolean(m[2]);
+    const matchedTitle = m[2] || m[1] || '';
+    const linksForTitle = linksByTitle.get(matchedTitle);
+    let resolvedNode: LumenNode | undefined;
+    let handledByEntityLink = false;
+
+    if (isBracketMatch) {
+      const localIdx = localOccByTitle.get(matchedTitle) ?? 0;
+      localOccByTitle.set(matchedTitle, localIdx + 1);
+      const occIdx =
+        countOffsetsBefore(bracketOffsetsByTitle.get(matchedTitle), startOffset) + localIdx;
+
+      if (linksForTitle && linksForTitle.length > 0) {
+        let matchedLink = linksForTitle.find((l) => l.occ === occIdx);
+        if (
+          !matchedLink &&
+          linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
+        ) {
+          matchedLink = linksForTitle[0];
+        }
+        if (matchedLink?.node_id) {
+          handledByEntityLink = true;
+          resolvedNode = liveNodesById.get(matchedLink.node_id);
+        }
+      }
+    } else if (
+      linksForTitle &&
+      linksForTitle.length > 0 &&
+      linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
+    ) {
+      handledByEntityLink = true;
+      resolvedNode = liveNodesById.get(linksForTitle[0].node_id);
+    }
+
+    if (!handledByEntityLink) {
+      resolvedNode = nodesByTitle.get(matchedTitle);
+    }
+
+    segIdx += 1;
+    if (resolvedNode) {
+      parts.push(
+        renderNodePill(resolvedNode, `${keyPrefix}_nd_${resolvedNode.id}_${segIdx}`, onFocusNode),
+      );
+    } else {
+      parts.push(m[0]);
+    }
+    lastIndex = re.lastIndex;
+    m = re.exec(rawStr);
+  }
+
+  if (lastIndex < rawStr.length) {
+    parts.push(rawStr.slice(lastIndex));
+  }
+  return <Fragment key={keyPrefix}>{parts}</Fragment>;
+}
+
+const SKIP_PILL_RECURSION_COMPONENTS = new Set<unknown>([
+  MarkdownCodeBlock,
+  MarkdownTableBlock,
+  SafeMarkdownLink,
+  SafeMarkdownImage,
+]);
+
+function injectPillsPure(
+  children: ReactNode,
+  keyPrefix: string,
+  ctx: AssistantReplyMdContextValue,
+  startOffset: number | undefined,
+  localOccByTitle: Map<string, number>,
+): ReactNode {
+  if (!ctx.nodePatternSource) return children;
+  return Children.map(children, (child, idx) => {
+    if (typeof child === 'string') {
+      return renderStringWithPillsPure(
+        child,
+        `${keyPrefix}_${idx}`,
+        ctx,
+        startOffset,
+        localOccByTitle,
+      );
+    }
+    if (!isValidElement<{ children?: ReactNode }>(child)) {
+      return child;
+    }
+    if (
+      (typeof child.type === 'string' && SKIP_PILL_RECURSION_TAGS.has(child.type)) ||
+      SKIP_PILL_RECURSION_COMPONENTS.has(child.type)
+    ) {
+      return child;
+    }
+    if (child.props.children === undefined) {
+      return child;
+    }
+    return cloneElement(
+      child,
+      undefined,
+      injectPillsPure(
+        child.props.children,
+        `${keyPrefix}_${idx}`,
+        ctx,
+        startOffset,
+        localOccByTitle,
+      ),
+    );
+  });
+}
+
+function useInjectedPills(
+  children: ReactNode,
+  tag: string,
+  startOffset: number | undefined,
+): ReactNode {
+  const ctx = useContext(AssistantReplyMdContext);
+  const localOccByTitle = new Map<string, number>();
+  return injectPillsPure(children, `${tag}_${startOffset ?? 'x'}`, ctx, startOffset, localOccByTitle);
+}
+
+const AssistantP: NonNullable<Components['p']> = ({ children, node }) => {
+  const content = useInjectedPills(children, 'p', node?.position?.start?.offset);
+  return <p className="whitespace-pre-wrap break-words leading-relaxed">{content}</p>;
+};
+
+const AssistantH1: NonNullable<Components['h1']> = ({ children, node }) => {
+  const { compact } = useContext(AssistantReplyMdContext);
+  const content = useInjectedPills(children, 'h1', node?.position?.start?.offset);
+  return (
+    <h1
+      className={`${
+        compact ? 'text-[14px]' : 'text-[16px]'
+      } pt-1 font-semibold leading-snug tracking-tight text-fg`}
+    >
+      {content}
+    </h1>
+  );
+};
+
+const AssistantH2: NonNullable<Components['h2']> = ({ children, node }) => {
+  const { compact } = useContext(AssistantReplyMdContext);
+  const content = useInjectedPills(children, 'h2', node?.position?.start?.offset);
+  return (
+    <h2
+      className={`${
+        compact ? 'text-[13px]' : 'text-[14.5px]'
+      } pt-1 font-semibold leading-snug text-fg`}
+    >
+      {content}
+    </h2>
+  );
+};
+
+const AssistantH3: NonNullable<Components['h3']> = ({ children, node }) => {
+  const content = useInjectedPills(children, 'h3', node?.position?.start?.offset);
+  return <h3 className="pt-0.5 text-[13.5px] font-semibold leading-snug text-fg">{content}</h3>;
+};
+
+const AssistantH4: NonNullable<Components['h4']> = ({ children, node }) => {
+  const content = useInjectedPills(children, 'h4', node?.position?.start?.offset);
+  return <h4 className="pt-0.5 text-[13px] font-semibold leading-snug text-fg">{content}</h4>;
+};
+
+const AssistantH5: NonNullable<Components['h5']> = ({ children, node }) => {
+  const content = useInjectedPills(children, 'h5', node?.position?.start?.offset);
+  return <h5 className="text-[12.5px] font-semibold leading-snug text-fg-muted">{content}</h5>;
+};
+
+const AssistantH6: NonNullable<Components['h6']> = ({ children, node }) => {
+  const content = useInjectedPills(children, 'h6', node?.position?.start?.offset);
+  return <h6 className="text-[12px] font-semibold leading-snug text-fg-muted">{content}</h6>;
+};
+
+const AssistantUl: NonNullable<Components['ul']> = ({ children, className }) => (
+  <ul
+    className={`${
+      className?.includes('contains-task-list') ? 'list-none pl-1' : 'list-disc pl-4.5'
+    } space-y-1 [&_ul]:mt-1 [&_ol]:mt-1`}
+  >
+    {children}
+  </ul>
+);
+
+const AssistantOl: NonNullable<Components['ol']> = ({ children }) => (
+  <ol className="list-decimal space-y-1 pl-4.5 [&_ul]:mt-1 [&_ol]:mt-1">{children}</ol>
+);
+
+const AssistantLi: NonNullable<Components['li']> = ({ children, className, node }) => {
+  const content = useInjectedPills(children, 'li', node?.position?.start?.offset);
+  return (
+    <li
+      className={`leading-relaxed ${
+        className?.includes('task-list-item') ? 'list-none relative pl-5' : ''
+      }`}
+    >
+      {content}
+    </li>
+  );
+};
+
+const AssistantInput: NonNullable<Components['input']> = ({ type, checked }) => {
+  if (type !== 'checkbox') return null;
+  return (
+    <input
+      type="checkbox"
+      checked={Boolean(checked)}
+      readOnly
+      disabled
+      className="-ml-5 mr-1.5 inline-block h-3.5 w-3.5 rounded-[4px] align-middle accent-accent"
+    />
+  );
+};
+
+const AssistantBlockquote: NonNullable<Components['blockquote']> = ({ children }) => (
+  <blockquote className="my-1.5 space-y-1 rounded-r-[6px] border-l-2 border-accent/45 bg-control/35 py-1.5 pr-2.5 pl-3 text-fg-muted">
+    {children}
+  </blockquote>
+);
+
+const AssistantHr: NonNullable<Components['hr']> = () => <hr className="my-2.5 border-line" />;
+
+const AssistantStrong: NonNullable<Components['strong']> = ({ children }) => (
+  <strong className="font-semibold text-fg">{children}</strong>
+);
+
+const AssistantEm: NonNullable<Components['em']> = ({ children }) => (
+  <em className="italic">{children}</em>
+);
+
+const AssistantDel: NonNullable<Components['del']> = ({ children }) => (
+  <del className="text-fg-faint line-through">{children}</del>
+);
+
+const AssistantLink: NonNullable<Components['a']> = ({ href, children }) => (
+  <SafeMarkdownLink href={href}>{children}</SafeMarkdownLink>
+);
+
+const AssistantImg: NonNullable<Components['img']> = ({ src, alt }) => (
+  <SafeMarkdownImage src={src} alt={alt} />
+);
+
+const AssistantPre: NonNullable<Components['pre']> = ({ children }) => {
+  const { compact } = useContext(AssistantReplyMdContext);
+  return <MarkdownCodeBlock compact={compact}>{children}</MarkdownCodeBlock>;
+};
+
+const AssistantCode: NonNullable<Components['code']> = ({ className, children }) => (
+  <code
+    className={
+      className
+        ? `${className} rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono text-[12px] text-fg`
+        : 'rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono text-[12px] text-fg'
+    }
+  >
+    {children}
+  </code>
+);
+
+const AssistantTable: NonNullable<Components['table']> = ({ children }) => {
+  const { compact } = useContext(AssistantReplyMdContext);
+  return <MarkdownTableBlock compact={compact}>{children}</MarkdownTableBlock>;
+};
+
+const AssistantTh: NonNullable<Components['th']> = ({ children, style, node }) => {
+  const content = useInjectedPills(children, 'th', node?.position?.start?.offset);
+  return <th style={style}>{content}</th>;
+};
+
+const AssistantTd: NonNullable<Components['td']> = ({ children, style, node }) => {
+  const content = useInjectedPills(children, 'td', node?.position?.start?.offset);
+  return <td style={style}>{content}</td>;
+};
+
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantCode);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantPre);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantLink);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantImg);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantP);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantUl);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantOl);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantBlockquote);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantTable);
+SKIP_PILL_RECURSION_COMPONENTS.add(AssistantInput);
+
+const ASSISTANT_MD_COMPONENTS: Components = {
+  p: AssistantP,
+  h1: AssistantH1,
+  h2: AssistantH2,
+  h3: AssistantH3,
+  h4: AssistantH4,
+  h5: AssistantH5,
+  h6: AssistantH6,
+  ul: AssistantUl,
+  ol: AssistantOl,
+  li: AssistantLi,
+  input: AssistantInput,
+  blockquote: AssistantBlockquote,
+  hr: AssistantHr,
+  strong: AssistantStrong,
+  em: AssistantEm,
+  del: AssistantDel,
+  a: AssistantLink,
+  img: AssistantImg,
+  pre: AssistantPre,
+  code: AssistantCode,
+  table: AssistantTable,
+  th: AssistantTh,
+  td: AssistantTd,
+};
+
 /**
- * Rich Markdown + Clickable `@NodeTitle` / `[NodeTitle]` pill renderer shared by
+ * Rich GFM Markdown + Clickable `@NodeTitle` / `[NodeTitle]` pill renderer shared by
  * Right Agent Panel (`MainChatDrawer`) and `BottomTaskComposer` Floating Agent Reply Card.
+ * Supports GFM tables (with scroll, TSV/MD copy & fullscreen viewer), fenced code blocks
+ * with copy bar, H1-H6, nested lists, task lists, safe links, strikethrough, and blockquotes.
  */
-export function AssistantReplyBody({
+export const AssistantReplyBody = memo(function AssistantReplyBody({
   text,
   nodesByTitle,
   onFocusNode,
@@ -208,7 +575,12 @@ export function AssistantReplyBody({
     return map;
   }, [entityLinks]);
 
-  const nodePattern = useMemo(() => {
+  const processedMarkdown = useMemo(() => {
+    const cleaned = cleanLeakedAliases(text || '');
+    return preprocessStreamingMarkdown(cleaned, streamingCursor);
+  }, [text, streamingCursor]);
+
+  const { nodePatternSource, bracketOffsetsByTitle } = useMemo(() => {
     const titleSet = new Set<string>();
     for (const k of nodesByTitle.keys()) {
       if (k) titleSet.add(k);
@@ -216,264 +588,54 @@ export function AssistantReplyBody({
     for (const k of linksByTitle.keys()) {
       if (k) titleSet.add(k);
     }
-    if (titleSet.size === 0) return null;
+    if (titleSet.size === 0) {
+      return { nodePatternSource: null as string | null, bracketOffsetsByTitle: EMPTY_OFFSETS_MAP };
+    }
     const titles = Array.from(titleSet)
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
-    if (titles.length === 0) return null;
-    const escaped = titles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    return new RegExp(`(?:@(${escaped.join('|')})|\\[(${escaped.join('|')})\\](?!\\())`, 'g');
-  }, [linksByTitle, nodesByTitle]);
-
-  const renderedBlocks = useMemo(() => {
-    const occurrenceCountByTitle = new Map<string, number>();
-
-    const renderInlineWithPills = (line: string, keyPrefix: string): ReactNode[] => {
-      if (!nodePattern) {
-        return parseMarkdownInline(line, keyPrefix);
-      }
-      nodePattern.lastIndex = 0;
-      const nodes: ReactNode[] = [];
-      let lastIndex = 0;
-      let m: RegExpExecArray | null;
-      let segIdx = 0;
-
-      while ((m = nodePattern.exec(line)) !== null) {
-        if (m.index > lastIndex) {
-          segIdx += 1;
-          nodes.push(
-            <Fragment key={`${keyPrefix}_t_${segIdx}`}>
-              {parseMarkdownInline(line.slice(lastIndex, m.index), `${keyPrefix}_s_${segIdx}`)}
-            </Fragment>,
-          );
-        }
-        const isBracketMatch = Boolean(m[2]);
-        const matchedTitle = m[2] || m[1] || '';
-        const linksForTitle = linksByTitle.get(matchedTitle);
-        let resolvedNode: LumenNode | undefined;
-        let handledByEntityLink = false;
-
-        if (isBracketMatch) {
-          const occIdx = occurrenceCountByTitle.get(matchedTitle) ?? 0;
-          occurrenceCountByTitle.set(matchedTitle, occIdx + 1);
-
-          if (linksForTitle && linksForTitle.length > 0) {
-            let matchedLink = linksForTitle.find((l) => l.occ === occIdx);
-            if (
-              !matchedLink &&
-              linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
-            ) {
-              matchedLink = linksForTitle[0];
-            }
-            if (matchedLink?.node_id) {
-              handledByEntityLink = true;
-              resolvedNode = liveNodesById.get(matchedLink.node_id);
-            }
-          }
-        } else if (
-          linksForTitle &&
-          linksForTitle.length > 0 &&
-          linksForTitle.every((l) => l.node_id === linksForTitle[0].node_id)
-        ) {
-          handledByEntityLink = true;
-          resolvedNode = liveNodesById.get(linksForTitle[0].node_id);
-        }
-
-        if (!handledByEntityLink) {
-          resolvedNode = nodesByTitle.get(matchedTitle);
-        }
-
-        segIdx += 1;
-        if (resolvedNode) {
-          nodes.push(
-            renderNodePill(resolvedNode, `${keyPrefix}_nd_${resolvedNode.id}_${segIdx}`, onFocusNode),
-          );
-        } else {
-          nodes.push(
-            <Fragment key={`${keyPrefix}_raw_${segIdx}`}>
-              {parseMarkdownInline(m[0], `${keyPrefix}_r_${segIdx}`)}
-            </Fragment>,
-          );
-        }
-        lastIndex = nodePattern.lastIndex;
-      }
-
-      if (lastIndex < line.length) {
-        segIdx += 1;
-        nodes.push(
-          <Fragment key={`${keyPrefix}_tail_${segIdx}`}>
-            {parseMarkdownInline(line.slice(lastIndex), `${keyPrefix}_tl_${segIdx}`)}
-          </Fragment>,
-        );
-      }
-      return nodes;
-    };
-
-    const sanitized = cleanLeakedAliases(text || '').replace(/\r\n/g, '\n');
-    const lines = sanitized.split('\n');
-    const blocks: ReactNode[] = [];
-    let i = 0;
-    let bKey = 0;
-
-    while (i < lines.length) {
-      const line = lines[i];
-      const trimmed = line.trim();
-
-      if (!trimmed) {
-        i += 1;
-        continue;
-      }
-
-      bKey += 1;
-
-      // Fenced code block ```
-      if (trimmed.startsWith('```')) {
-        const codeLines: string[] = [];
-        i += 1;
-        while (i < lines.length && !lines[i].trim().startsWith('```')) {
-          codeLines.push(lines[i]);
-          i += 1;
-        }
-        if (i < lines.length) i += 1;
-        blocks.push(
-          <pre
-            key={`blk_${bKey}`}
-            className="overflow-x-auto rounded-[8px] border border-line bg-control p-2.5 font-mono text-[12px] leading-relaxed text-fg"
-          >
-            <code>{codeLines.join('\n')}</code>
-          </pre>,
-        );
-        continue;
-      }
-
-      // Horizontal rule
-      if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-        blocks.push(<hr key={`blk_${bKey}`} className="my-2 border-line" />);
-        i += 1;
-        continue;
-      }
-
-      // Headings
-      const hMatch = /^(#{1,3})\s+(.*)$/.exec(trimmed);
-      if (hMatch) {
-        const level = hMatch[1].length;
-        const inner = renderInlineWithPills(hMatch[2], `h_${bKey}`);
-        const cls =
-          level === 1
-            ? compact
-              ? 'text-[14px] font-semibold text-fg'
-              : 'text-[16px] font-semibold text-fg'
-            : level === 2
-              ? compact
-                ? 'text-[13px] font-semibold text-fg'
-                : 'text-[14px] font-semibold text-fg'
-              : 'text-[13px] font-semibold text-fg';
-        blocks.push(
-          <div key={`blk_${bKey}`} className={`${cls} leading-snug`}>
-            {inner}
-          </div>,
-        );
-        i += 1;
-        continue;
-      }
-
-      // Unordered list
-      if (/^[-*+]\s+/.test(trimmed)) {
-        const items: string[] = [];
-        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-          items.push(lines[i].trim().replace(/^[-*+]\s+/, ''));
-          i += 1;
-        }
-        blocks.push(
-          <ul key={`blk_${bKey}`} className="list-disc space-y-1 pl-4">
-            {items.map((it, idx) => (
-              <li key={idx} className="leading-relaxed">
-                {renderInlineWithPills(it, `ul_${bKey}_${idx}`)}
-              </li>
-            ))}
-          </ul>,
-        );
-        continue;
-      }
-
-      // Ordered list
-      if (/^\d+\.\s+/.test(trimmed)) {
-        const items: string[] = [];
-        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-          items.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
-          i += 1;
-        }
-        blocks.push(
-          <ol key={`blk_${bKey}`} className="list-decimal space-y-1 pl-4">
-            {items.map((it, idx) => (
-              <li key={idx} className="leading-relaxed">
-                {renderInlineWithPills(it, `ol_${bKey}_${idx}`)}
-              </li>
-            ))}
-          </ol>,
-        );
-        continue;
-      }
-
-      // Blockquote
-      if (/^>\s?/.test(trimmed)) {
-        const quoteLines: string[] = [];
-        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
-          quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
-          i += 1;
-        }
-        blocks.push(
-          <blockquote
-            key={`blk_${bKey}`}
-            className="border-l-2 border-line-strong pl-3 text-fg-muted"
-          >
-            {quoteLines.map((ql, qIdx) => (
-              <p key={qIdx} className="leading-relaxed">
-                {renderInlineWithPills(ql, `qt_${bKey}_${qIdx}`)}
-              </p>
-            ))}
-          </blockquote>,
-        );
-        continue;
-      }
-
-      // Normal paragraph (preserve soft line breaks inside contiguous paragraph lines)
-      const paraLines: string[] = [];
-      while (
-        i < lines.length &&
-        lines[i].trim() &&
-        !lines[i].trim().startsWith('```') &&
-        !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
-        !/^(#{1,3})\s+/.test(lines[i].trim()) &&
-        !/^[-*+]\s+/.test(lines[i].trim()) &&
-        !/^\d+\.\s+/.test(lines[i].trim()) &&
-        !/^>\s?/.test(lines[i].trim())
-      ) {
-        paraLines.push(lines[i]);
-        i += 1;
-      }
-      blocks.push(
-        <p key={`blk_${bKey}`} className="whitespace-pre-wrap break-words">
-          {paraLines.map((pl, pIdx) => (
-            <Fragment key={pIdx}>
-              {pIdx > 0 && '\n'}
-              {renderInlineWithPills(pl, `p_${bKey}_${pIdx}`)}
-            </Fragment>
-          ))}
-        </p>,
-      );
+    if (titles.length === 0) {
+      return { nodePatternSource: null as string | null, bracketOffsetsByTitle: EMPTY_OFFSETS_MAP };
     }
+    const escaped = titles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    const source = `(?:@(${escaped})|\\[(${escaped})\\](?!\\())`;
+    const offsets = new Map<string, number[]>();
+    if (processedMarkdown && processedMarkdown.includes('[')) {
+      const scanRe = new RegExp(source, 'g');
+      let m = scanRe.exec(processedMarkdown);
+      while (m !== null) {
+        if (m[2]) {
+          const title = m[2];
+          const list = offsets.get(title);
+          if (list) list.push(m.index);
+          else offsets.set(title, [m.index]);
+        }
+        m = scanRe.exec(processedMarkdown);
+      }
+    }
+    return { nodePatternSource: source, bracketOffsetsByTitle: offsets };
+  }, [linksByTitle, nodesByTitle, processedMarkdown]);
 
-    return blocks;
-  }, [
-    compact,
-    linksByTitle,
-    liveNodesById,
-    nodePattern,
-    nodesByTitle,
-    onFocusNode,
-    text,
-  ]);
+  const mdContextValue = useMemo<AssistantReplyMdContextValue>(
+    () => ({
+      compact,
+      nodePatternSource,
+      bracketOffsetsByTitle,
+      linksByTitle,
+      liveNodesById,
+      nodesByTitle,
+      onFocusNode,
+    }),
+    [
+      compact,
+      nodePatternSource,
+      bracketOffsetsByTitle,
+      linksByTitle,
+      liveNodesById,
+      nodesByTitle,
+      onFocusNode,
+    ],
+  );
 
   return (
     <div
@@ -481,10 +643,14 @@ export function AssistantReplyBody({
         compact ? 'text-[13px] leading-[1.64]' : 'text-[13px] leading-[1.68]'
       }`}
     >
-      {renderedBlocks}
+      <AssistantReplyMdContext.Provider value={mdContextValue}>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={ASSISTANT_MD_COMPONENTS}>
+          {processedMarkdown}
+        </ReactMarkdown>
+      </AssistantReplyMdContext.Provider>
       {streamingCursor && (
         <span className="ml-0.5 inline-block h-[14px] w-[2px] animate-pulse rounded-[1px] bg-accent align-middle" />
       )}
     </div>
   );
-}
+});

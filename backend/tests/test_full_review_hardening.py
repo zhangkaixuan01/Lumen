@@ -476,10 +476,11 @@ async def test_p0_p1_perception_crop_anns_idor_target_node_id_and_memory_acl(tmp
             await db.refresh(folder)
             assert any(m["id"] == "mem_keep" for m in (folder.settings or {}).get("memories", []))
 
-            # 4. P2 MIME magic bytes detection for MP4, WebM, M4A
+            # 4. P2 MIME magic bytes detection for MP4, WebM, M4A, HEIC
             assert _detect_mime_type(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 16) == "video/mp4"
             assert _detect_mime_type(b"\x1a\x45\xdf\xa3" + b"\x00" * 16) == "video/webm"
-            assert _detect_mime_type(b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 16) == "audio/mp4"
+            assert _detect_mime_type(b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 16) == "audio/x-m4a"
+            assert _detect_mime_type(b"\x00\x00\x00\x18ftypheic" + b"\x00" * 16) == "image/heic"
     finally:
         await engine.dispose()
 

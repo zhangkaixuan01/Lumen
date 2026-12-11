@@ -86,8 +86,13 @@ def build_unified_canvas_agent(
     web_search: bool = False,
     user_cache_key: str | None = None,
     override_model: Any = None,
+    max_output_tokens: int | None = None,
 ) -> Agent[AgentDeps, str]:
-    """Build the unified Canvas Agent with 12 invariant tools (preserving DeepSeek KV prefix cache)."""
+    """Build the unified Canvas Agent with 12 invariant tools (preserving DeepSeek KV prefix cache).
+
+    `max_output_tokens` caps every model request of this turn (used for off-topic chit-chat routing);
+    it never touches Zone-1 instructions or tool schemas, so the KV prefix cache stays intact.
+    """
     del web_search  # Communicated in Zone 4 runtime context, never mutating Zone 1 schemas!
     effort = normalize_deepseek_effort(thinking_effort)
     model_settings: dict[str, Any] = {}
@@ -106,6 +111,8 @@ def build_unified_canvas_agent(
             if effort != "none" and "doubao-seed-2" in model_id:
                 extra_body["reasoning_effort"] = "high" if effort in ("high", "max") else "low"
             model_settings["extra_body"] = extra_body
+    if max_output_tokens and max_output_tokens > 0:
+        model_settings["max_tokens"] = int(max_output_tokens)
 
     agent: Agent[AgentDeps, str] = Agent(
         model=ai_model,

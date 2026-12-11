@@ -618,6 +618,60 @@ def validate_agent_connection(
         existing_vid_cnt = sum(1 for _, sn in incoming if sn.node_type == "video")
 
         if src_mod == "video":
+            s_cfg = dict(source.config or {})
+            s_params = dict(s_cfg.get("params") or {})
+            s_out = dict(source.output or {})
+            s_res = str(s_out.get("resolution") or s_params.get("resolution") or "").strip().lower()
+            if s_res in ("4k", "2160p"):
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="Seed Audio 1.5 参考/翻配视频最高仅支持 1080p，不支持 4K 视频输入，请先降低源视频分辨率",
+                )
+            raw_sw = s_out.get("width")
+            raw_sh = s_out.get("height")
+            try:
+                sw_i = int(float(raw_sw)) if raw_sw is not None else 0
+                sh_i = int(float(raw_sh)) if raw_sh is not None else 0
+            except (TypeError, ValueError):
+                sw_i, sh_i = 0, 0
+            if sw_i > 0 and sh_i > 0 and (sw_i * sh_i) > 2_086_876:
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=(
+                        f"Seed Audio 1.5 参考/翻配视频像素上限为 1080p（≤2,086,876 像素），"
+                        f"当前源视频为 {sw_i}x{sh_i}，不支持接入"
+                    ),
+                )
+            raw_sdur = s_out.get("duration")
+            if raw_sdur in (None, "", 0, 0.0) or isinstance(raw_sdur, bool):
+                cand_p_dur = s_params.get("duration")
+                if cand_p_dur is not None and not isinstance(cand_p_dur, bool):
+                    raw_sdur = cand_p_dur
+            if raw_sdur is not None and not isinstance(raw_sdur, bool):
+                try:
+                    sdur_f = float(raw_sdur)
+                except (TypeError, ValueError):
+                    sdur_f = 0.0
+                if sdur_f > 3600.0:
+                    sdur_f /= 1000.0
+                if sdur_f > 0.0:
+                    if sdur_f < 3.95:
+                        return AgentConnectionValidationResult(
+                            ok=False,
+                            reason=(
+                                f"Seed Audio 1.5 参考/翻配视频时长须为 4~360 秒"
+                                f"（当前源视频仅 {sdur_f:.1f}s，不足 4 秒）"
+                            ),
+                        )
+                    if sdur_f > 360.05:
+                        return AgentConnectionValidationResult(
+                            ok=False,
+                            reason=(
+                                f"Seed Audio 1.5 参考/翻配视频时长须为 4~360 秒"
+                                f"（当前源视频 {sdur_f:.1f}s，超过 360 秒上限）"
+                            ),
+                        )
+
             if not is_audio_1_5:
                 if intended_audio_task == "separate":
                     return AgentConnectionValidationResult(
@@ -743,7 +797,30 @@ def validate_agent_connection(
                 if is_audio_1_5
                 else MAX_AUDIO_REFS_FOR_AUDIO_CLONE
             )
-            if existing_aud_cnt >= max_aud_refs:
+            raw_vid_voice = str(
+                t_params.get("voice_id")
+                or t_params.get("voice_type")
+                or t_params.get("speaker")
+                or t_params.get("voice")
+                or ""
+            ).strip()
+            has_explicit_voice_id = bool(
+                raw_vid_voice
+                and raw_vid_voice.lower() != "auto"
+                and purpose not in ("music", "sfx", "separate")
+                and eff_audio_task != "separate"
+            )
+            effective_aud_cnt = existing_aud_cnt + (1 if has_explicit_voice_id else 0)
+            if effective_aud_cnt >= max_aud_refs:
+                if has_explicit_voice_id:
+                    model_lbl = "Seed Audio 1.5" if is_audio_1_5 else "Seed Audio 1.0"
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=(
+                            f"{model_lbl} 参考音频与预置音色（voice_id）合计最多 {max_aud_refs} 段"
+                            f"（当前已有 {existing_aud_cnt} 段参考音频 + 1 个音色，已达上限）"
+                        ),
+                    )
                 return AgentConnectionValidationResult(
                     ok=False,
                     reason=f"音色克隆/参考音频最多支持接入 {max_aud_refs} 段参考音频",

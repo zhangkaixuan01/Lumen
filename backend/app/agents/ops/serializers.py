@@ -15,10 +15,10 @@ from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.library import WorkflowTemplate
 
 MODALITY_BADGES: dict[str, dict[str, str]] = {
-    "text": {"name": "Agent", "role_label": "文案分镜", "color": "#F59E0B"},
-    "image": {"name": "Agent", "role_label": "视觉图像", "color": "#EF4444"},
-    "video": {"name": "Agent", "role_label": "动态影像", "color": "#10B981"},
-    "audio": {"name": "Agent", "role_label": "声音设计", "color": "#8B5CF6"},
+    "text": {"name": "Agent", "role_label": "文案分镜", "color": "#3B82F6"},
+    "image": {"name": "Agent", "role_label": "视觉图像", "color": "#F25F6D"},
+    "video": {"name": "Agent", "role_label": "动态影像", "color": "#787AF6"},
+    "audio": {"name": "Agent", "role_label": "声音设计", "color": "#19B890"},
 }
 
 VALID_MODALITIES = ("text", "image", "video", "audio")
@@ -99,6 +99,16 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "track_type",
     "track_description",
     "dubbed_video_url",
+    "subtitle",
+    "subtitle_srt",
+    "subtitle_source_srt",
+    "web_search_calls",
+    "layers_manifest",
+    "z_index",
+    "layer_name",
+    "layer_description",
+    "bounding_box",
+    "text_recognition",
 )
 
 
@@ -717,6 +727,155 @@ def can_downgrade_audio_model(
     return True, None
 
 
+_IMAGE_CUSTOM_SIZE_RE = re.compile(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$")
+_AUDIO_DURATION_MIN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:分钟|min(?:ute)?s?)", re.IGNORECASE)
+_AUDIO_DURATION_SEC_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:秒钟?|s(?![a-z]))", re.IGNORECASE)
+_IMAGE_CUTOUT_HINT_KEYWORDS = (
+    "抠图",
+    "透明抠图",
+    "去背景",
+    "去除背景",
+    "透明底",
+    "cutout",
+    "remove background",
+)
+_SEEDREAM_5_0_MAX_PIXELS = 4_624_220
+
+
+def _extract_audio_duration_hint_sec(params: dict[str, Any], text: str) -> float:
+    dur_p = _extract_duration_int(params.get("duration"))
+    if dur_p > 0:
+        return float(dur_p)
+    best = 0.0
+    if text:
+        for m in _AUDIO_DURATION_MIN_RE.finditer(text):
+            try:
+                best = max(best, float(m.group(1)) * 60.0)
+            except ValueError:
+                pass
+        for m in _AUDIO_DURATION_SEC_RE.finditer(text):
+            try:
+                best = max(best, float(m.group(1)))
+            except ValueError:
+                pass
+    return best
+
+
+def can_downgrade_image_model(
+    target_model: str | None,
+    *,
+    ref_image_count: int = 0,
+    params: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Validate whether an image task/node can safely switch/downgrade to `target_model`.
+
+    Blocks switching Seedream 5.5 exclusive capabilities (4K / >4,624,220 px, T2RGBA or multi-ref
+    or single-image RGB cutout transparent background, 5.5 `layer_decomposition_options`) to
+    Seedream 5.0 Pro/Flash, and blocks 5.0 Pro exclusive `optimize_prompt_options.mode='fast'`
+    on non-5.0-Pro targets. Returns `(allowed, chinese_reason_or_None)`.
+    """
+    p = dict(params) if isinstance(params, dict) else {}
+    raw_t = str(target_model or "").strip()
+    if not raw_t:
+        return True, None
+    norm_t, _ = normalize_node_model_spec("image", raw_t)
+    eff_t = (norm_t or raw_t).strip()
+    t_low = eff_t.lower().replace("_", "-")
+    target_label = format_node_model_label(eff_t) or eff_t
+
+    is_5_5 = "5-5" in t_low or "5.5" in t_low
+    is_5_0_pro = (not is_5_5) and ("5-0-pro" in t_low or "5.0-pro" in t_low)
+
+    p_imgs = list(
+        dict.fromkeys(
+            [
+                *_as_str_list(p.get("reference_images")),
+                *_as_str_list(p.get("reference_image_url")),
+                *_as_str_list(p.get("image_url")),
+            ]
+        )
+    )
+    eff_img = max(int(ref_image_count or 0), len(p_imgs))
+
+    reasons: list[str] = []
+
+    if not is_5_5:
+        for size_key in ("size", "resolution"):
+            raw_sz = str(p.get(size_key) or "").strip()
+            if not raw_sz:
+                continue
+            if "4K" in raw_sz.upper():
+                reasons.append(f"{target_label} 最高仅支持 2K 分辨率，不支持 4K，请保持 Seedream 5.5")
+                break
+            m_wh = _IMAGE_CUSTOM_SIZE_RE.match(raw_sz)
+            if m_wh:
+                w_px, h_px = int(m_wh.group(1)), int(m_wh.group(2))
+                if w_px * h_px > _SEEDREAM_5_0_MAX_PIXELS:
+                    reasons.append(
+                        f"{target_label} 总像素上限为 2K（≤4,624,220 像素），当前 {w_px}x{h_px} 超限，请保持 Seedream 5.5"
+                    )
+                    break
+
+        bg_low = str(p.get("background") or "").strip().lower()
+        is_transparent = _coerce_param_bool(p.get("transparent_bg")) or bg_low == "transparent"
+        if is_transparent:
+            if eff_img != 1:
+                reasons.append(
+                    f"{target_label} 不支持文生透明底 RGBA 或多图透明抠图（仅 Seedream 5.5 支持），请保持 Seedream 5.5"
+                )
+            else:
+                src_mime = str(p.get("source_mime_type") or p.get("mime_type") or "").strip().lower()
+                studio_mode = str(p.get("studio_mode") or p.get("mode") or "").strip().lower()
+                prompt_hint = str(p.get("prompt") or "").strip().lower()
+                has_cutout_hint = (
+                    _coerce_param_bool(p.get("cutout"))
+                    or studio_mode == "cutout"
+                    or any(k in prompt_hint for k in _IMAGE_CUTOUT_HINT_KEYWORDS)
+                )
+                is_confirmed_alpha_png = (
+                    p.get("source_has_alpha") is True
+                    and (not src_mime or src_mime == "image/png")
+                    and not has_cutout_hint
+                )
+                if not is_confirmed_alpha_png:
+                    reasons.append(
+                        f"{target_label} 仅支持单张已带透明通道 PNG，不支持普通 RGB 抠图，请保持 Seedream 5.5"
+                    )
+
+        if _coerce_param_bool(p.get("layer_decomposition")):
+            ld_opts = p.get("layer_decomposition_options")
+            has_55_ld_opts = (
+                (
+                    isinstance(ld_opts, dict)
+                    and (
+                        ld_opts.get("max_images") is not None
+                        or ld_opts.get("text_recognition") is not None
+                    )
+                )
+                or p.get("max_images") is not None
+                or p.get("text_recognition") is not None
+            )
+            if has_55_ld_opts:
+                reasons.append(
+                    f"{target_label} 不支持图层拆解高级选项（max_images / text_recognition 仅 Seedream 5.5 支持），请保持 Seedream 5.5"
+                )
+
+    opt_prompt = p.get("optimize_prompt_options")
+    opt_mode = (
+        str(opt_prompt.get("mode") or "").strip().lower()
+        if isinstance(opt_prompt, dict)
+        else str(p.get("optimize_prompt_mode") or "").strip().lower()
+    )
+    if opt_mode == "fast" and not is_5_0_pro:
+        reasons.append(
+            f"{target_label} 不支持 optimize_prompt_options.mode='fast'（仅 Seedream 5.0 Pro 支持）"
+        )
+
+    if reasons:
+        return False, "；".join(reasons)
+    return True, None
+
+
 def enforce_economy_tier_model_guard(
     modality: str,
     explicit_model: str | None,
@@ -724,6 +883,7 @@ def enforce_economy_tier_model_guard(
     media_tier: str | None,
     user_text: str = "",
     params: dict[str, Any] | None = None,
+    prompt: str = "",
     ref_image_count: int = 0,
     ref_video_count: int = 0,
     ref_audio_count: int = 0,
@@ -767,6 +927,14 @@ def enforce_economy_tier_model_guard(
         return explicit_model, False
     if user_explicitly_named_flagship_model(mod, user_text):
         return explicit_model, False
+    if mod == "image":
+        ok_img_down, _ = can_downgrade_image_model(
+            ECONOMY_NODE_MODELS["image"],
+            ref_image_count=ref_image_count,
+            params={**p, "prompt": prompt or str(p.get("prompt") or "")},
+        )
+        if not ok_img_down:
+            return explicit_model, False
     if mod == "video":
         ok_down, _ = can_downgrade_video_model(
             ECONOMY_NODE_MODELS["video"],
@@ -848,8 +1016,37 @@ def resolve_smart_default_node_model(
         ) or bool(_EXPLICIT_BARE_AUDIO_1_0_RE.search(u_aud_10)):
             return "volcengine:seed-audio-1.0"
 
-        # Pure music / SFX node takes precedence over turn-level `u_low` keywords so mixed turns
-        # ("配音 + 背景音乐") never misroute a pure BGM/SFX node to Seed Audio 1.5!
+        if any(
+            k in u_aud_15
+            for k in (
+                "seed-audio-1.5",
+                "seed-audio-1-5",
+                "seedaudio1.5",
+                "seed audio 1.5",
+                "音频1.5",
+                "音频 1.5",
+                "doubao-seed-audio-1-5",
+                "doubao-seed-audio-1.5",
+                "1-5-261128",
+            )
+        ):
+            return "volcengine:doubao-seed-audio-1-5-261128"
+
+        node_dur_hint = _extract_audio_duration_hint_sec(p, f"{title or ''} {prompt or ''}")
+        dur_hint_a = (
+            node_dur_hint
+            if node_dur_hint > 0
+            else _extract_audio_duration_hint_sec(p, u_low)
+        )
+        if dur_hint_a > 120.0:
+            return "volcengine:doubao-seed-audio-1-5-261128"
+
+        if ark_enabled is True and speech_enabled is False:
+            return "volcengine:doubao-seed-audio-1-5-261128"
+
+        # When Speech Key is available (or unspecified) and user didn't pick 1.5, keep <=120s pure
+        # BGM/SFX nodes on Seed Audio 1.0 for lower cost (Choice A), while mixed turns still allow
+        # non-BGM voice/dubbing nodes to hit 1.5 below.
         has_quoted_dialogue = bool(_QUOTED_DIALOGUE_RE.search(prompt or ""))
         has_audio_ref = bool(
             p.get("reference_audio_urls")
@@ -875,20 +1072,6 @@ def resolve_smart_default_node_model(
             return "volcengine:seed-audio-1.0"
 
         if any(
-            k in u_aud_15
-            for k in (
-                "seed-audio-1.5",
-                "seed-audio-1-5",
-                "seedaudio1.5",
-                "seed audio 1.5",
-                "音频1.5",
-                "音频 1.5",
-                "doubao-seed-audio-1-5",
-                "doubao-seed-audio-1.5",
-            )
-        ):
-            return "volcengine:doubao-seed-audio-1-5-261128"
-        if any(
             k in u_low
             for k in (
                 "音频分轨",
@@ -906,16 +1089,6 @@ def resolve_smart_default_node_model(
             )
         ):
             return "volcengine:doubao-seed-audio-1-5-261128"
-        if ark_enabled is True and speech_enabled is False and purpose_a not in ("music", "sfx"):
-            if purpose_a == "":
-                aud_check_text = (
-                    f"{title or ''} {prompt or ''}".lower()
-                    if str(prompt or "").strip()
-                    else f"{title or ''} {u_low}".lower()
-                )
-                if any(k in aud_check_text for k in _PURE_INSTRUMENTAL_OR_SFX_KEYWORDS):
-                    return DEFAULT_NODE_MODELS["audio"]
-            return "volcengine:doubao-seed-audio-1-5-261128"
         return DEFAULT_NODE_MODELS["audio"]
 
     if mod not in ("image", "video"):
@@ -931,6 +1104,22 @@ def resolve_smart_default_node_model(
     # Capability hard-requirement: layer decomposition requires Seedream 5.5
     if mod == "image" and bool(p.get("layer_decomposition")):
         return QUALITY_NODE_MODELS["image"]
+    img_check_params = {**p, "prompt": prompt or str(p.get("prompt") or "")}
+    if mod == "image":
+        opt_prompt_cfg = p.get("optimize_prompt_options")
+        opt_mode_val = (
+            str(opt_prompt_cfg.get("mode") or "").strip().lower()
+            if isinstance(opt_prompt_cfg, dict)
+            else str(p.get("optimize_prompt_mode") or "").strip().lower()
+        )
+        if opt_mode_val == "fast":
+            ok_50_pro, _ = can_downgrade_image_model(
+                "volcengine:doubao-seedream-5-0-pro",
+                ref_image_count=upstream_image_ref_count,
+                params=img_check_params,
+            )
+            if ok_50_pro:
+                return "volcengine:doubao-seedream-5-0-pro"
     if mod == "video":
         if any(
             k in u_hw_clean
@@ -956,7 +1145,13 @@ def resolve_smart_default_node_model(
                 return "dashscope:happywan"
 
     flash_allowed = True
-    if mod == "video":
+    if mod == "image":
+        flash_allowed, _ = can_downgrade_image_model(
+            ECONOMY_NODE_MODELS["image"],
+            ref_image_count=upstream_image_ref_count,
+            params=img_check_params,
+        )
+    elif mod == "video":
         flash_allowed, _ = can_downgrade_video_model(
             ECONOMY_NODE_MODELS["video"],
             ref_image_count=upstream_image_ref_count,
@@ -969,7 +1164,7 @@ def resolve_smart_default_node_model(
     if u_low:
         negated_flash = any(neg in u_low for neg in ("不要flash", "不用flash", "非flash", "别用flash"))
         if not negated_flash and any(k in u_clean for k in _USER_ECONOMY_KEYWORDS):
-            if mod != "video" or flash_allowed:
+            if flash_allowed:
                 return ECONOMY_NODE_MODELS[mod]
             return QUALITY_NODE_MODELS[mod]
         if any(k in u_low for k in _USER_QUALITY_KEYWORDS) or (
@@ -978,7 +1173,7 @@ def resolve_smart_default_node_model(
             return QUALITY_NODE_MODELS[mod]
 
     if tier == "economy":
-        if mod != "video" or flash_allowed:
+        if flash_allowed:
             return ECONOMY_NODE_MODELS[mod]
         return QUALITY_NODE_MODELS[mod]
     if tier == "quality":
@@ -996,7 +1191,9 @@ def resolve_smart_default_node_model(
             else _safe_int(p.get("sequential_count"), 1)
         )
         if (
-            "4K" in size_up
+            not flash_allowed
+            or _coerce_param_bool(p.get("transparent_bg"))
+            or "4K" in size_up
             or bg_low == "transparent"
             or has_inpaint_mask
             or upstream_image_ref_count >= 2
@@ -1054,7 +1251,7 @@ def resolve_smart_default_node_model(
     if (
         remaining_budget_cny is not None
         and chosen == QUALITY_NODE_MODELS[mod]
-        and (mod != "video" or flash_allowed)
+        and flash_allowed
     ):
         flagship_cost, _ = estimate_generation_cost_cny(mod, QUALITY_NODE_MODELS[mod], p)
         flash_cost, _ = estimate_generation_cost_cny(mod, ECONOMY_NODE_MODELS[mod], p)
@@ -1080,12 +1277,16 @@ _MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
         "seedream-5-0-flash": "volcengine:doubao-seedream-5-0-flash",
         "doubao-seedream-flash": "volcengine:doubao-seedream-5-0-flash",
         "doubao-seedream-5.0-flash": "volcengine:doubao-seedream-5-0-flash",
+        "doubao-seedream-5-0-flash-260915": "volcengine:doubao-seedream-5-0-flash",
+        "volcengine:doubao-seedream-5-0-flash-260915": "volcengine:doubao-seedream-5-0-flash",
         "pro": "volcengine:doubao-seedream-5-0-pro",
         "seedream-pro": "volcengine:doubao-seedream-5-0-pro",
         "seedream5.0pro": "volcengine:doubao-seedream-5-0-pro",
         "seedream-5.0-pro": "volcengine:doubao-seedream-5-0-pro",
         "seedream-5-0-pro": "volcengine:doubao-seedream-5-0-pro",
         "doubao-seedream-5.0-pro": "volcengine:doubao-seedream-5-0-pro",
+        "doubao-seedream-5-0-pro-260628": "volcengine:doubao-seedream-5-0-pro",
+        "volcengine:doubao-seedream-5-0-pro-260628": "volcengine:doubao-seedream-5-0-pro",
         "seedream": "volcengine:doubao-seedream-5-5-261028",
         "seedream5.5": "volcengine:doubao-seedream-5-5-261028",
         "seedream-5.5": "volcengine:doubao-seedream-5-5-261028",

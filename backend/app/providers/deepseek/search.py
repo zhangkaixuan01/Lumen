@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import time
 from collections import deque
 from collections.abc import Sequence
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -24,32 +27,72 @@ from pydantic_ai.messages import (
 
 from app.core.pricing import DEEPSEEK_TOOL_REQUEST_CNY
 
-_SEARCH_QPS_LIMIT = 5
-_SEARCH_WINDOW_SEC = 1.01
+_SEARCH_QPS_LIMIT = 50
+_FETCH_QPS_LIMIT = 15
+_RATE_WINDOW_SEC = 1.01
 _SEARCH_TIMESTAMPS: deque[float] = deque()
 _SEARCH_LOCK_BY_LOOP: dict[int, asyncio.Lock] = {}
+_FETCH_TIMESTAMPS: deque[float] = deque()
+_FETCH_LOCK_BY_LOOP: dict[int, asyncio.Lock] = {}
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_MAX_TRANSIENT_RETRIES = 2
 
 
-async def _acquire_search_rate_slot() -> None:
-    """Process-wide sliding-window rate limiter (`5` requests per `1.01s`)."""
+async def _acquire_rate_slot(
+    timestamps: deque[float],
+    lock_by_loop: dict[int, asyncio.Lock],
+    qps_limit: int,
+) -> None:
+    """Process-wide sliding-window rate limiter (`qps_limit` requests per `1.01s`)."""
     loop_id = id(asyncio.get_running_loop())
-    lock = _SEARCH_LOCK_BY_LOOP.get(loop_id)
+    lock = lock_by_loop.get(loop_id)
     if lock is None:
-        if len(_SEARCH_LOCK_BY_LOOP) > 16:
-            _SEARCH_LOCK_BY_LOOP.clear()
+        if len(lock_by_loop) > 16:
+            lock_by_loop.clear()
         lock = asyncio.Lock()
-        _SEARCH_LOCK_BY_LOOP[loop_id] = lock
+        lock_by_loop[loop_id] = lock
 
     while True:
         async with lock:
             now = time.monotonic()
-            while _SEARCH_TIMESTAMPS and (now - _SEARCH_TIMESTAMPS[0]) >= _SEARCH_WINDOW_SEC:
-                _SEARCH_TIMESTAMPS.popleft()
-            if len(_SEARCH_TIMESTAMPS) < _SEARCH_QPS_LIMIT:
-                _SEARCH_TIMESTAMPS.append(now)
+            while timestamps and (now - timestamps[0]) >= _RATE_WINDOW_SEC:
+                timestamps.popleft()
+            if len(timestamps) < qps_limit:
+                timestamps.append(now)
                 return
-            wait_sec = max(0.01, _SEARCH_WINDOW_SEC - (now - _SEARCH_TIMESTAMPS[0]))
+            wait_sec = max(0.01, _RATE_WINDOW_SEC - (now - timestamps[0]))
         await asyncio.sleep(wait_sec)
+
+
+async def _acquire_search_rate_slot() -> None:
+    """Process-wide sliding-window rate limiter for DeepSeek Search (`50` QPS)."""
+    await _acquire_rate_slot(_SEARCH_TIMESTAMPS, _SEARCH_LOCK_BY_LOOP, _SEARCH_QPS_LIMIT)
+
+
+async def _acquire_fetch_rate_slot() -> None:
+    """Process-wide sliding-window rate limiter for DeepSeek Fetch (`15` QPS)."""
+    await _acquire_rate_slot(_FETCH_TIMESTAMPS, _FETCH_LOCK_BY_LOOP, _FETCH_QPS_LIMIT)
+
+
+def _compute_retry_delay(attempt: int, resp: httpx.Response | None = None) -> float:
+    if resp is not None:
+        raw_ra = (resp.headers.get("retry-after") or "").strip()
+        if raw_ra:
+            try:
+                parsed = float(raw_ra)
+                if math.isfinite(parsed) and parsed > 0:
+                    return max(0.1, min(5.0, parsed))
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(raw_ra)
+                    if dt is not None:
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=UTC)
+                        delta = (dt - datetime.now(UTC)).total_seconds()
+                        return max(0.1, min(5.0, delta))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+    return min(5.0, 0.5 * (2**attempt))
 
 
 def _deepseek_api_root(base_url: str) -> str:
@@ -112,6 +155,7 @@ async def call_deepseek_search_api(
     query: str,
     count: int = 5,
     ori_question: str | None = None,
+    need_content: bool = False,
 ) -> tuple[list[dict[str, Any]], float]:
     """Execute `POST https://api.deepseek.com/v1/tools/search`. Returns `(results, cost_cny)`."""
     if not api_key:
@@ -123,7 +167,7 @@ async def call_deepseek_search_api(
     payload: dict[str, Any] = {
         "query": clean_q,
         "count": clean_count,
-        "need_content": False,
+        "need_content": bool(need_content),
     }
     if ori_question and ori_question.strip():
         payload["ori_question"] = ori_question.strip()[:128]
@@ -133,15 +177,32 @@ async def call_deepseek_search_api(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    await _acquire_search_rate_slot()
+    body: Any = None
     async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-        resp = await client.post(endpoint, headers=headers, json=payload)
-        if resp.status_code == 401:
-            raise RuntimeError("DeepSeek API Key 无效或已失效")
-        if resp.status_code == 402:
-            raise RuntimeError("DeepSeek 账号余额不足，无法执行搜索")
-        resp.raise_for_status()
-        body = resp.json()
+        for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
+            await _acquire_search_rate_slot()
+            try:
+                resp = await client.post(endpoint, headers=headers, json=payload)
+            except (
+                httpx.TimeoutException,
+                httpx.ConnectError,
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+            ):
+                if attempt < _MAX_TRANSIENT_RETRIES:
+                    await asyncio.sleep(_compute_retry_delay(attempt))
+                    continue
+                raise
+            if resp.status_code == 401:
+                raise RuntimeError("DeepSeek API Key 无效或已失效")
+            if resp.status_code == 402:
+                raise RuntimeError("DeepSeek 账号余额不足，无法执行搜索")
+            if resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt < _MAX_TRANSIENT_RETRIES:
+                await asyncio.sleep(_compute_retry_delay(attempt, resp))
+                continue
+            resp.raise_for_status()
+            body = resp.json()
+            break
 
     raw_results = body.get("results") if isinstance(body, dict) else []
     results: list[dict[str, Any]] = []
@@ -151,17 +212,27 @@ async def call_deepseek_search_api(
                 continue
             url = str(item.get("url") or "").strip()
             host = str(item.get("site_name") or "").strip() or urlparse(url).netloc
-            results.append(
-                {
-                    "title": str(item.get("title") or host or "网页来源").strip(),
-                    "url": url,
-                    "site": host,
-                    "date": str(item.get("date") or "")[:10],
-                    "score": round(float(item.get("rerank_score") or 0.0), 2),
-                    "snippet": str(item.get("snippet") or "").strip()[:200],
-                    "summary": str(item.get("summary") or item.get("snippet") or "").strip()[:800],
-                }
-            )
+            raw_rerank = item.get("rerank_score")
+            rerank_val = round(float(raw_rerank or 0.0), 4)
+            entry: dict[str, Any] = {
+                "title": str(item.get("title") or host or "网页来源").strip(),
+                "url": url,
+                "site": host,
+                "date": str(item.get("date") or "")[:10],
+                "score": round(float(raw_rerank or 0.0), 2),
+                "rerank_score": rerank_val,
+                "snippet": str(item.get("snippet") or "").strip()[:200],
+                "summary": str(item.get("summary") or item.get("snippet") or "").strip()[:800],
+            }
+            if item.get("authority") is not None:
+                try:
+                    entry["authority"] = int(item["authority"])
+                except (TypeError, ValueError):
+                    entry["authority"] = item["authority"]
+            raw_content = item.get("content")
+            if isinstance(raw_content, str) and raw_content.strip():
+                entry["content"] = raw_content.strip()
+            results.append(entry)
     cost = DEEPSEEK_TOOL_REQUEST_CNY if results else 0.0
     return results, cost
 
@@ -172,7 +243,7 @@ async def call_deepseek_fetch_api(
     base_url: str = "https://api.deepseek.com",
     url: str,
 ) -> tuple[dict[str, str], float]:
-    """Execute `POST https://api.deepseek.com/v1/tools/fetch`. Returns `({title, url, content}, cost_cny)`."""
+    """Execute `POST https://api.deepseek.com/v1/tools/fetch`. Returns `({title, url, content, ...}, cost_cny)`."""
     if not api_key:
         raise RuntimeError("未配置 DeepSeek API Key，无法抓取网页")
     clean_url = (url or "").strip()
@@ -184,16 +255,65 @@ async def call_deepseek_fetch_api(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    body: Any = None
     async with httpx.AsyncClient(timeout=35.0, trust_env=False) as client:
-        resp = await client.post(endpoint, headers=headers, json={"url": clean_url})
-        if resp.status_code == 401:
-            raise RuntimeError("DeepSeek API Key 无效或已失效")
-        if resp.status_code == 402:
-            raise RuntimeError("DeepSeek 账号余额不足，无法抓取网页")
-        if resp.status_code in (403, 404, 500, 502, 503):
-            return {"title": "", "url": clean_url, "content": ""}, 0.0
-        resp.raise_for_status()
-        body = resp.json()
+        for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
+            await _acquire_fetch_rate_slot()
+            try:
+                resp = await client.post(endpoint, headers=headers, json={"url": clean_url})
+            except (
+                httpx.TimeoutException,
+                httpx.ConnectError,
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+            ):
+                if attempt < _MAX_TRANSIENT_RETRIES:
+                    await asyncio.sleep(_compute_retry_delay(attempt))
+                    continue
+                raise
+            if resp.status_code == 401:
+                raise RuntimeError("DeepSeek API Key 无效或已失效")
+            if resp.status_code == 402:
+                raise RuntimeError("DeepSeek 账号余额不足，无法抓取网页")
+            if resp.status_code == 403:
+                return (
+                    {
+                        "title": "",
+                        "url": clean_url,
+                        "content": "",
+                        "status": "blocked_403",
+                        "error": "目标网页受安全策略或访问权限限制（HTTP 403），无法抓取，请勿重复请求该链接。",
+                    },
+                    0.0,
+                )
+            if resp.status_code == 404:
+                return (
+                    {
+                        "title": "",
+                        "url": clean_url,
+                        "content": "",
+                        "status": "not_found_404",
+                        "error": "目标网页不存在或无可提取正文（HTTP 404），请勿重复请求该链接。",
+                    },
+                    0.0,
+                )
+            if resp.status_code in _RETRYABLE_HTTP_STATUSES:
+                if attempt < _MAX_TRANSIENT_RETRIES:
+                    await asyncio.sleep(_compute_retry_delay(attempt, resp))
+                    continue
+                return (
+                    {
+                        "title": "",
+                        "url": clean_url,
+                        "content": "",
+                        "status": f"http_{resp.status_code}",
+                        "error": f"目标网页暂时无法访问（HTTP {resp.status_code}）。",
+                    },
+                    0.0,
+                )
+            resp.raise_for_status()
+            body = resp.json()
+            break
 
     title = str(body.get("title") or "").strip() if isinstance(body, dict) else ""
     content = str(body.get("content") or "").strip() if isinstance(body, dict) else ""

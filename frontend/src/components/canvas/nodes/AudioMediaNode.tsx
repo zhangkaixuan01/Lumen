@@ -807,11 +807,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const suppressVoiceForTi2a = Boolean(
       opts.isRun && isNext15 && effTaskType === 'generate' && opts.liveHasImageRef,
     );
+    const isPureMusicOrSfx = effPurpose === 'music' || effPurpose === 'sfx';
     if (opts.isRun) {
       nextParams.is_uploaded = false;
       if (
         !suppressVoiceForTi2a &&
-        (effPurpose === 'voice' || (isNext15 && effTaskType === 'generate')) &&
+        !isPureMusicOrSfx &&
+        effPurpose === 'voice' &&
         effVoice &&
         effVoice !== 'auto'
       ) {
@@ -819,6 +821,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       }
     } else {
       if (
+        isPureMusicOrSfx ||
         !effVoice ||
         effVoice === 'auto' ||
         isVoiceLockedByImage ||
@@ -829,7 +832,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         delete nextParams.speaker;
         delete nextParams.voice;
       }
-      nextParams.voice_id = effVoice;
+      if (isPureMusicOrSfx) {
+        delete nextParams.voice_id;
+      } else {
+        nextParams.voice_id = effVoice;
+      }
     }
 
     const effectiveHasVideoRef =
@@ -1797,17 +1804,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               </div>
             </div>
           ) : (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 px-4 text-center select-none">
-              <div
-                style={{
-                  backgroundColor: 'color-mix(in srgb, var(--lm-mod-audio) 14%, transparent)',
-                  color: 'var(--lm-mod-audio)',
-                }}
-                className="flex h-9 w-9 items-center justify-center rounded-[10px]"
-              >
-                <Music className="h-4 w-4" strokeWidth={1.75} />
-              </div>
-
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
               <span className="text-[12px] text-fg-faint">
                 {canEditActiveCanvas ? '拖入或点击上传音频' : '暂无音频内容'}
               </span>
@@ -1946,13 +1943,17 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   isDubbingMode
                     ? '视频翻配无需填写提示词：连入左侧源视频后，在下方选择目标语种即可自动翻译并克隆原声配音'
                     : isSeparateMode
-                      ? '用听觉特征描述分轨策略（如：分离清亮女声人声、分离钢琴弦乐配乐、排除背景杂音；留空默认拆分为人声/BGM/音效）'
+                      ? '用听觉特征描述分轨策略（如：分离清亮女声人声、分离钢琴弦乐配乐；留空默认拆分为人声/BGM/音效）'
                       : isAudio15
-                        ? hasUpstreamAudioRef
-                          ? '用双引号包裹台词并用 @音频1 绑定音色，如：旁白使用 @音频1 的音色：“欢迎来到深空站。”（支持 [0s:4s] 时间轴）'
-                          : hasUpstreamVideoRef
-                            ? '用双引号包裹需朗读的台词并描述画面配音/音效，如：女主低声道：“别回头。”搭配轻缓脚步声与风声'
-                            : '用双引号包裹台词并描述音色与氛围，如：温暖磁性男声旁白：“故事从雨夜开始。”伴随细雨声（支持 [0s:4s] 时间轴）'
+                        ? purpose === 'music'
+                          ? '描述纯器乐配乐的乐器编配、情绪节奏与氛围（最长 6 分钟，不支持人声歌唱，如：温暖疗愈的原声吉他与大提琴铺底）'
+                          : purpose === 'sfx'
+                            ? '描述纯环境与动作音效的材质、空间混响与动态变化（如：清晨林间微风拂过树叶，远处传来清脆鸟鸣与木屋推门声）'
+                            : hasUpstreamAudioRef
+                              ? '用双引号包裹台词并用 @音频1 绑定音色，如：旁白（@音频1）以温和语气说：“欢迎来到深空站。”'
+                              : hasUpstreamVideoRef
+                                ? '用双引号包裹需朗读的台词并描述画面配音/音效，如：女主低声说：“别回头。”伴随轻缓脚步声与风声'
+                                : '用双引号包裹台词并描述音色与氛围，如：温暖磁性男声旁白说：“故事从雨夜开始。”伴随细雨声'
                         : purpose === 'voice'
                           ? '输入配音台词，输入 @ 引用角色音色或参考音频'
                           : purpose === 'sfx'
@@ -1999,9 +2000,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               )}
             </div>
 
-            {isAudio15 && (purpose === 'music' || purpose === 'sfx') && (
-              <div className="mb-2 rounded-[7px] border border-warn/25 bg-warn/8 px-2.5 py-1 text-[11px] leading-snug text-fg-muted">
-                Seed Audio 1.5 需包含人声/台词内容；纯器乐配乐或纯音效建议切回 Seed Audio 1.0。
+            {isAudio15 && purpose === 'music' && (
+              <div className="mb-2 rounded-[7px] border border-line bg-control/60 px-2.5 py-1 text-[11px] leading-snug text-fg-faint">
+                Seed Audio 1.5 支持最长 6 分钟纯器乐配乐（不支持人声歌唱）与纯环境音效
               </div>
             )}
 
@@ -2052,9 +2053,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                             const nextPurpose: AudioPurpose =
                               !nextIs15 && (purpose === 'separate' || purpose === 'dubbing')
                                 ? 'voice'
-                                : nextIs15 && !data.params?.purpose && (purpose === 'music' || purpose === 'sfx')
-                                  ? 'voice'
-                                  : purpose;
+                                : purpose;
                             const nextVoice =
                               !nextIs15 &&
                               (voiceId.startsWith('speaker://') || voiceId.startsWith('file://'))
@@ -2240,7 +2239,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               )}
 
               {/* Voice Preset Selector */}
-              {(purpose === 'voice' || (isAudio15 && !isSeparateMode && !isDubbingMode)) && (
+              {purpose === 'voice' && (
                 <div data-lumen-popover="voice" className="relative">
                   <button
                     type="button"

@@ -119,9 +119,18 @@ export type ImageRatio =
   | '4:5'
   | '21:9';
 
-export type ImageResolution = '1K' | '2K' | '4K';
+export type ImageResolution = '1K' | '1.5K' | '2K' | '4K';
 
-export const IMAGE_RESOLUTIONS: readonly ImageResolution[] = ['1K', '2K', '4K'] as const;
+export const IMAGE_RESOLUTIONS: readonly ImageResolution[] = ['1K', '1.5K', '2K', '4K'] as const;
+
+export interface ImageModelCapabilities {
+  resolutions: readonly ImageResolution[];
+  maxLayers: number;
+  supportsLayerOptions: boolean;
+  supportsT2RGBA: boolean;
+  supportsRgbCutout: boolean;
+  supportsFastOptimize: boolean;
+}
 
 export interface ImageModelMeta {
   id: string;
@@ -134,22 +143,100 @@ export const IMAGE_MODELS: ImageModelMeta[] = [
   {
     id: 'volcengine:doubao-seedream-5-5-261028',
     label: 'Seedream 5.5',
-    tags: ['多图参考', '高清细节', '5 ~ 15s'],
+    tags: ['多图参考', '4K / 拆层', '5 ~ 15s'],
     accent: 'pro',
   },
   {
     id: 'volcengine:doubao-seedream-5-0-pro',
     label: 'Seedream 5.0 Pro',
-    tags: ['电影质感', '高质量', '5 ~ 12s'],
+    tags: ['电影质感', '最高 2K', '5 ~ 12s'],
     accent: 'studio',
   },
   {
     id: 'volcengine:doubao-seedream-5-0-flash',
     label: 'Seedream 5.0 Flash',
-    tags: ['快速出图', '低成本', '3 ~ 6s'],
+    tags: ['快速出图', '最高 2K · 低成本', '3 ~ 6s'],
     accent: 'fast',
   },
 ];
+
+export function isSeedream50ProModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    low.includes('doubao-seedream-5-0-pro') ||
+    low.includes('doubao-seedream-5.0-pro') ||
+    low.includes('seedream-5-0-pro') ||
+    low.includes('seedream-5.0-pro') ||
+    low === 'seedream-pro' ||
+    low === 'pro'
+  );
+}
+
+export function isSeedream50FlashModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    low.includes('doubao-seedream-5-0-flash') ||
+    low.includes('doubao-seedream-5.0-flash') ||
+    low.includes('seedream-5-0-flash') ||
+    low.includes('seedream-5.0-flash') ||
+    low === 'seedream-flash' ||
+    low === 'flash' ||
+    low === 'lite' ||
+    low === 'fast'
+  );
+}
+
+export function getImageModelCapabilities(rawModel?: unknown): ImageModelCapabilities {
+  const canonical = resolveCanonicalNodeModel('image', rawModel);
+  if (isSeedream50ProModel(canonical)) {
+    return {
+      resolutions: ['1K', '1.5K', '2K'],
+      maxLayers: 16,
+      supportsLayerOptions: false,
+      supportsT2RGBA: false,
+      supportsRgbCutout: false,
+      supportsFastOptimize: true,
+    };
+  }
+  if (isSeedream50FlashModel(canonical)) {
+    return {
+      resolutions: ['1K', '1.5K', '2K'],
+      maxLayers: 16,
+      supportsLayerOptions: false,
+      supportsT2RGBA: false,
+      supportsRgbCutout: false,
+      supportsFastOptimize: false,
+    };
+  }
+  return {
+    resolutions: ['1K', '1.5K', '2K', '4K'],
+    maxLayers: 99,
+    supportsLayerOptions: true,
+    supportsT2RGBA: true,
+    supportsRgbCutout: true,
+    supportsFastOptimize: false,
+  };
+}
+
+export function clampImageResolutionForModel(
+  rawRes: unknown,
+  rawModel?: unknown,
+  fallback: ImageResolution = '2K',
+): ImageResolution {
+  const caps = getImageModelCapabilities(rawModel);
+  const norm = String(rawRes ?? '').trim().toUpperCase() as ImageResolution;
+  if (caps.resolutions.includes(norm)) {
+    return norm;
+  }
+  if (norm === '4K' && caps.resolutions.includes('2K')) {
+    return '2K';
+  }
+  return caps.resolutions.includes(fallback)
+    ? fallback
+    : caps.resolutions[caps.resolutions.length - 1];
+}
 
 export interface ImageRatioSpec {
   ratio: ImageRatio;
@@ -473,12 +560,12 @@ export const AUDIO_MODELS: AudioModelMeta[] = [
   {
     id: 'volcengine:seed-audio-1.0',
     label: 'Seed Audio 1.0',
-    tags: ['纯配乐/音效/配音', '豆包语音', '最长 2min'],
+    tags: ['含人声歌曲/配乐/音效', '豆包语音', '最长 2min'],
   },
   {
     id: 'volcengine:doubao-seed-audio-1-5-261128',
     label: 'Seed Audio 1.5',
-    tags: ['火山方舟', '最长 6min', '分轨/视频翻配'],
+    tags: ['配音/纯配乐/音效', '最长 6min', '分轨/视频翻配'],
   },
 ];
 
@@ -600,9 +687,10 @@ export interface AudioVoiceOption {
 
 export const AUDIO_VOICE_OPTIONS: AudioVoiceOption[] = [
   { id: 'auto', label: '智能匹配音色', desc: '根据提示词自动选择最佳音色' },
-  { id: 'zh_female_warm', label: '温柔女声', desc: '自然亲切旁白与品牌叙述' },
-  { id: 'zh_male_narration', label: '磁性男声', desc: '纪录片与电影感深沉解说' },
-  { id: 'zh_youth_energetic', label: '活力青年', desc: '节奏明快短视频与广告配音' },
+  { id: 'zh_female_warm', label: '温柔女声 (Vivi 2.0)', desc: '自然亲切旁白与品牌叙述' },
+  { id: 'zh_male_narration', label: '磁性男声 (云舟 2.0)', desc: '纪录片与电影感深沉解说' },
+  { id: 'zh_youth_energetic', label: '活力青年 (小天 2.0)', desc: '节奏明快短视频与广告配音' },
+  { id: 'zh_female_sweet', label: '甜美桃子 2.0', desc: '清新甜美角色与短视频配音' },
 ];
 
 /* ==========================================================================
@@ -681,11 +769,15 @@ const NODE_MODEL_SHORTHANDS: Record<NodeModalityKey, Record<string, string>> = {
     'seedream-5.0-flash': 'volcengine:doubao-seedream-5-0-flash',
     'seedream-5-0-flash': 'volcengine:doubao-seedream-5-0-flash',
     'doubao-seedream-5.0-flash': 'volcengine:doubao-seedream-5-0-flash',
+    'doubao-seedream-5-0-flash-260915': 'volcengine:doubao-seedream-5-0-flash',
+    'volcengine:doubao-seedream-5-0-flash-260915': 'volcengine:doubao-seedream-5-0-flash',
     pro: 'volcengine:doubao-seedream-5-0-pro',
     'seedream-pro': 'volcengine:doubao-seedream-5-0-pro',
     'seedream-5.0-pro': 'volcengine:doubao-seedream-5-0-pro',
     'seedream-5-0-pro': 'volcengine:doubao-seedream-5-0-pro',
     'doubao-seedream-5.0-pro': 'volcengine:doubao-seedream-5-0-pro',
+    'doubao-seedream-5-0-pro-260628': 'volcengine:doubao-seedream-5-0-pro',
+    'volcengine:doubao-seedream-5-0-pro-260628': 'volcengine:doubao-seedream-5-0-pro',
     seedream: 'volcengine:doubao-seedream-5-5-261028',
     'seedream-5.5': 'volcengine:doubao-seedream-5-5-261028',
     'seedream-5-5': 'volcengine:doubao-seedream-5-5-261028',
@@ -771,6 +863,10 @@ export function tryNormalizeNodeModel(
   const aliases = NODE_MODEL_SHORTHANDS[modality] ?? {};
   if (aliases[compact]) return aliases[compact];
   if (aliases[bare]) return aliases[bare];
+  if (modality === 'image') {
+    if (isSeedream50ProModel(bare)) return 'volcengine:doubao-seedream-5-0-pro';
+    if (isSeedream50FlashModel(bare)) return 'volcengine:doubao-seedream-5-0-flash';
+  }
   if (
     bare.startsWith('ep-') &&
     (modality === 'image' || modality === 'video' || modality === 'text' || modality === 'audio')
@@ -939,7 +1035,46 @@ export function estimateGenerationCostCny(
         Object.keys(p.dubbing_config as Record<string, unknown>).length > 0,
     );
     if (isSa15 && ['separate', 'split', 'stem', 'stems'].includes(purposeA)) {
-      baseUnit *= 2.0;
+      let estStems = 3;
+      for (const cand of [p.stem_count, p.estimated_stems, p.stems]) {
+        if (cand === null || cand === undefined || typeof cand === 'boolean') continue;
+        if (typeof cand === 'string' && !cand.trim()) continue;
+        const parsed = Number(cand);
+        if (Number.isFinite(parsed)) {
+          const truncVal = Math.trunc(parsed);
+          if (truncVal > 0) {
+            estStems = Math.max(1, Math.min(6, truncVal));
+            break;
+          }
+        }
+      }
+      let sepDurSec = 30.0;
+      let resolvedSepDur = false;
+      for (const cand of [p.input_duration, p.upstream_duration, p.duration, p.estimated_duration]) {
+        if (cand === null || cand === undefined || typeof cand === 'boolean') continue;
+        if (typeof cand === 'number' && (!Number.isFinite(cand) || cand <= 0)) continue;
+        if (typeof cand === 'string' && !cand.trim()) continue;
+        const parsedDur = coerceDurationSec(cand, 0);
+        if (parsedDur > 0) {
+          sepDurSec = parsedDur;
+          resolvedSepDur = true;
+          break;
+        }
+      }
+      if (
+        !resolvedSepDur &&
+        p.duration_ms !== null &&
+        p.duration_ms !== undefined &&
+        typeof p.duration_ms !== 'boolean' &&
+        String(p.duration_ms).trim() !== ''
+      ) {
+        const msF = Number(p.duration_ms);
+        if (Number.isFinite(msF) && msF > 0) {
+          sepDurSec = msF / 1000.0;
+        }
+      }
+      const durFactor = Math.max(0.5, sepDurSec / 30.0);
+      return Math.round(baseUnit * estStems * durFactor * 10000) / 10000;
     } else if (
       isSa15 &&
       (['dubbing', 'dub', 'translate_dub'].includes(purposeA) || (!purposeA && hasDubbingConfig))
@@ -976,7 +1111,28 @@ export function estimateGenerationCostCny(
       mult = Math.max(1, Math.min(10, Math.trunc(seqOpt)));
     }
     if (coerceParamBool(p.layer_decomposition)) {
-      mult *= 4;
+      const isSr50 = isSeedream50ProModel(mspec) || isSeedream50FlashModel(mspec);
+      const layerOpts =
+        p.layer_decomposition_options &&
+        typeof p.layer_decomposition_options === 'object' &&
+        !Array.isArray(p.layer_decomposition_options)
+          ? (p.layer_decomposition_options as Record<string, unknown>)
+          : null;
+      let ldEst: number | null = null;
+      for (const cand of [layerOpts?.max_images, p.layer_max_images, p.max_images]) {
+        if (cand === null || cand === undefined || typeof cand === 'boolean') continue;
+        if (typeof cand === 'string' && !cand.trim()) continue;
+        const parsed = Number(cand);
+        if (Number.isFinite(parsed)) {
+          const truncVal = Math.trunc(parsed);
+          if (truncVal >= 2) {
+            ldEst = Math.max(2, Math.min(100, truncVal));
+            break;
+          }
+        }
+      }
+      const layerMult = isSr50 ? 17 : (ldEst ?? 10);
+      mult = Math.max(mult, layerMult);
     }
     return Math.round(unit * mult * 10000) / 10000;
   }

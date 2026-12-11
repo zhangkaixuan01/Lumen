@@ -49,6 +49,8 @@ ASR_STREAMING_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_asyn
 SEED_AUDIO_1_5_MODEL_ID = "doubao-seed-audio-1-5-261128"
 
 SEED_AUDIO_1_5_SAMPLE_RATES = frozenset({8000, 16000, 24000, 32000, 44100, 48000})
+SEED_AUDIO_1_0_MP3_SAMPLE_RATES = frozenset({8000, 16000, 24000, 32000, 44100, 48000})
+SEED_AUDIO_1_0_PCM_SAMPLE_RATES = frozenset({8000, 16000, 24000, 32000, 40000, 44100, 48000})
 SEED_AUDIO_1_5_DIALOGUE_ENHANCEMENTS = frozenset({"off", "low", "medium", "high"})
 SEED_AUDIO_1_5_DUBBING_LANGUAGES = frozenset(
     {
@@ -174,6 +176,23 @@ def format_seed_audio_1_5_voice_uri(raw_voice: str) -> str:
     if v.startswith("file-v-"):
         return f"file://{v}"
     return f"speaker://{v}"
+
+
+def _split_base64_data_uri(val: str) -> tuple[str | None, str | None]:
+    """Split a `data:...;base64,<b64>` URI into `(None, b64)` or return `(url, None)`."""
+    clean = (val or "").strip()
+    if clean.startswith("data:") and ";base64," in clean:
+        return None, clean.split(";base64,", 1)[1].strip()
+    return clean, None
+
+
+def _trim_glossary_term(raw: Any) -> str:
+    """Enforce Seed Audio 1.5 dubbing glossary limits (<= 5 whitespace words, <= 50 chars)."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    parts = txt.split()
+    return " ".join(parts[:5])[:50].strip()
 
 
 def _is_valid_tos_uri(url: str) -> bool:
@@ -331,27 +350,59 @@ class VolcengineAudioProvider(AudioProvider):
 
         references: list[dict[str, str]] = []
         if req.reference_image_url:
-            references.append({"image_url": req.reference_image_url})
+            img_url, img_b64 = _split_base64_data_uri(req.reference_image_url)
+            if img_b64:
+                references.append({"image_data": img_b64})
+            elif img_url:
+                references.append({"image_url": img_url})
         else:
             if req.voice_id:
-                references.append({"speaker": req.voice_id})
-            for audio_url in req.reference_audio_urls[:3]:
-                references.append({"audio_url": audio_url})
+                clean_voice = str(req.voice_id).strip()
+                if clean_voice:
+                    references.append({"speaker": clean_voice})
+            for raw_audio in req.reference_audio_urls or []:
+                clean_a = str(raw_audio or "").strip()
+                if not clean_a:
+                    continue
+                aud_url, aud_b64 = _split_base64_data_uri(clean_a)
+                if aud_b64:
+                    references.append({"audio_data": aud_b64})
+                elif aud_url:
+                    references.append({"audio_url": aud_url})
+            if len(references) > 3:
+                raise ValueError("Seed Audio 1.0 最多支持 3 条参考音频（含音色）。")
 
-        sample_rate = 48000 if req.audio_format == "ogg_opus" else req.sample_rate
+        audio_format = req.audio_format if req.audio_format in ("wav", "mp3", "pcm", "ogg_opus") else "mp3"
+        try:
+            coerced_sr = int(req.sample_rate)
+        except (TypeError, ValueError):
+            coerced_sr = 44100 if audio_format == "mp3" else 40000
+
+        if audio_format == "ogg_opus":
+            sample_rate = 48000
+        elif audio_format == "mp3":
+            sample_rate = coerced_sr if coerced_sr in SEED_AUDIO_1_0_MP3_SAMPLE_RATES else 44100
+        else:
+            sample_rate = coerced_sr if coerced_sr in SEED_AUDIO_1_0_PCM_SAMPLE_RATES else 40000
+
         payload: dict[str, Any] = {
             "model": req.model_id or "seed-audio-1.0",
-            "text_prompt": req.text,
+            "text_prompt": (req.text or "")[:3000],
             "audio_config": {
-                "format": req.audio_format,
+                "format": audio_format,
                 "sample_rate": sample_rate,
-                "speech_rate": req.speech_rate,
-                "loudness_rate": req.loudness_rate,
-                "pitch_rate": req.pitch_rate,
+                "speech_rate": max(-50, min(100, int(req.speech_rate))),
+                "loudness_rate": max(-50, min(100, int(req.loudness_rate))),
+                "pitch_rate": max(-12, min(12, int(req.pitch_rate))),
                 "enable_subtitle": req.enable_subtitle,
             },
-            "watermark": req.params.get("watermark", {}),
         }
+        raw_wm = req.params.get("watermark")
+        wm: dict[str, Any] = dict(raw_wm) if isinstance(raw_wm, dict) else {}
+        if req.watermark and "aigc_watermark" not in wm:
+            wm["aigc_watermark"] = True
+        if wm:
+            payload["watermark"] = wm
         if references:
             payload["references"] = references
         return payload
@@ -410,17 +461,19 @@ class VolcengineAudioProvider(AudioProvider):
             raw_gloss = raw_dub.get("glossaries")
             clean_gloss: list[dict[str, str]] = []
             if isinstance(raw_gloss, list):
-                for item in raw_gloss[:20]:
+                for item in raw_gloss:
                     if not isinstance(item, dict):
                         continue
-                    src_w = str(item.get("source") or "").strip()[:50]
+                    src_w = _trim_glossary_term(item.get("source"))
                     if not src_w:
                         continue
-                    tgt_w = str(item.get("target") or "").strip()[:50]
+                    tgt_w = _trim_glossary_term(item.get("target"))
                     g_entry: dict[str, str] = {"source": src_w}
                     if tgt_w:
                         g_entry["target"] = tgt_w
                     clean_gloss.append(g_entry)
+                    if len(clean_gloss) >= 20:
+                        break
 
             raw_custom_sub = raw_dub.get("custom_subtitle")
             sub_url = ""
@@ -489,7 +542,7 @@ class VolcengineAudioProvider(AudioProvider):
             )
         else:
             if not clean_prompt:
-                raise ValueError("Seed Audio 1.5 音频生成需要提供提示词（且须包含具体台词或表演描述）")
+                raise ValueError("Seed Audio 1.5 音频生成需要提供提示词（请输入声音、台词、配乐或音效描述）")
             content.append({"type": "text", "text": clean_prompt})
 
             clean_ref_image = (req.reference_image_url or "").strip()
@@ -531,7 +584,10 @@ class VolcengineAudioProvider(AudioProvider):
                         raise ValueError(f"Seed Audio 1.5 音色/参考音频地址无效：{v_uri[:120]}")
                     if v_uri not in audio_uris:
                         audio_uris.append(v_uri)
-            audio_uris = audio_uris[:6]
+            if len(audio_uris) > 6:
+                raise ValueError(
+                    "Seed Audio 1.5 参考音频与节点音色合计最多 6 段，请减少参考音频或取消单独音色。"
+                )
 
             has_vid = bool(clean_ref_video)
             if clean_ref_image and (audio_uris or has_vid):
@@ -939,26 +995,60 @@ class VolcengineAudioProvider(AudioProvider):
         *,
         audio_format: str = "pcm",
         sample_rate: int = 16000,
+        hotwords: list[str] | None = None,
     ) -> AsyncIterator[ASRTranscriptChunk]:
         """Bidirectional streaming ASR over Volcengine SAUC v3 WebSocket."""
         headers = self._speech_auth_headers(is_asr=True)
+        clean_fmt = (audio_format or "pcm").strip().lower()
+        if clean_fmt not in ("pcm", "wav", "mp3", "ogg"):
+            clean_fmt = "pcm"
+        codec = "opus" if clean_fmt == "ogg" else "raw"
+
+        req_cfg: dict[str, Any] = {
+            "model_name": "bigmodel",
+            "enable_itn": True,
+            "enable_punc": True,
+            "enable_ddc": True,
+            "show_utterances": True,
+            "enable_nonstream": True,
+            "force_to_speech_time": 1000,
+        }
+        if hotwords:
+            clean_hw: list[str] = []
+            seen_hw: set[str] = set()
+            total_chars = 0
+            for raw_w in hotwords:
+                w = str(raw_w or "").strip()[:32].strip()
+                if not w:
+                    continue
+                w_low = w.lower()
+                if w_low in seen_hw:
+                    continue
+                if total_chars + len(w) > 200:
+                    continue
+                seen_hw.add(w_low)
+                clean_hw.append(w)
+                total_chars += len(w)
+                if len(clean_hw) >= 25:
+                    break
+            if clean_hw:
+                req_cfg["corpus"] = {
+                    "context": json.dumps(
+                        {"hotwords": [{"word": w} for w in clean_hw]},
+                        ensure_ascii=False,
+                    )
+                }
+
         init_payload = {
             "user": {"uid": "lumen_canvas_user"},
             "audio": {
-                "format": audio_format,
-                "codec": "raw",
+                "format": clean_fmt,
+                "codec": codec,
                 "rate": sample_rate,
                 "bits": 16,
                 "channel": 1,
             },
-            "request": {
-                "model_name": "bigmodel",
-                "enable_itn": True,
-                "enable_punc": True,
-                "enable_ddc": True,
-                "show_utterances": True,
-                "enable_nonstream": True,
-            },
+            "request": req_cfg,
         }
 
         async with websockets.connect(
@@ -972,7 +1062,7 @@ class VolcengineAudioProvider(AudioProvider):
             seq += 1
 
             # Wait for initial handshake ack frame
-            ack_raw = await ws.recv()
+            ack_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
             if isinstance(ack_raw, bytes):
                 ack = decode_sauc_response(ack_raw)
                 if ack["code"] != 0:
@@ -1000,10 +1090,19 @@ class VolcengineAudioProvider(AudioProvider):
                     if parsed["code"] != 0:
                         raise RuntimeError(f"Volcengine ASR error: {parsed}")
                     msg_body = parsed.get("payload_msg") or {}
-                    res = msg_body.get("result") or {}
-                    text = res.get("text", "")
-                    utterances = res.get("utterances") or []
-                    log_id = (res.get("additions") or {}).get("log_id")
+                    raw_res = msg_body.get("result") if isinstance(msg_body, dict) else None
+                    if isinstance(raw_res, list):
+                        res: dict[str, Any] = next(
+                            (it for it in raw_res if isinstance(it, dict)), {}
+                        )
+                    elif isinstance(raw_res, dict):
+                        res = raw_res
+                    else:
+                        res = {}
+                    text = str(res.get("text") or "")
+                    utterances = res.get("utterances") if isinstance(res.get("utterances"), list) else []
+                    additions = res.get("additions")
+                    log_id = additions.get("log_id") if isinstance(additions, dict) else None
                     if text or parsed["is_last_package"]:
                         yield ASRTranscriptChunk(
                             text=text,

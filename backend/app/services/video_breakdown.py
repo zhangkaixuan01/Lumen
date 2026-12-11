@@ -20,6 +20,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import math
 import mimetypes
 import re
@@ -73,6 +74,136 @@ from app.services.video_clip import (
     probe_video_stream_sync,
 )
 from app.storage import StorageProvider, get_storage_provider
+
+logger = logging.getLogger(__name__)
+
+ARK_VIDEO_PUBLIC_URL_MAX_BYTES = 50 * 1024 * 1024
+ARK_VIDEO_INLINE_BASE64_MAX_BYTES = 18 * 1024 * 1024
+_ARK_VIDEO_SUPPORTED_EXTS = frozenset({".mp4", ".mov", ".avi"})
+_ARK_VIDEO_UNSUPPORTED_EXTS = frozenset({".webm", ".mkv", ".flv", ".ogv", ".3gp", ".ts", ".wmv"})
+_ARK_VIDEO_SUPPORTED_MIMES = frozenset(
+    {"video/mp4", "video/quicktime", "video/x-msvideo", "video/avi"}
+)
+
+
+def _should_retry_without_json_schema(exc: Exception) -> bool:
+    """Only retry without `json_schema` on schema/format/parameter incompatibility, never auth/quota/safety."""
+    msg = str(exc)
+    resp = getattr(exc, "response", None)
+    resp_text = ""
+    if resp is not None:
+        try:
+            raw_t = getattr(resp, "text", "")
+            if isinstance(raw_t, str):
+                resp_text = raw_t[:1000]
+        except Exception:
+            resp_text = ""
+    low = f"{msg} {resp_text}".lower()
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None and resp is not None:
+        status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int) and status_code in (401, 402, 403, 404, 412, 413, 429):
+        return False
+    non_schema_blockers = (
+        "401",
+        "402",
+        "403",
+        "429",
+        "unauthorized",
+        "invalidapikey",
+        "authentication",
+        "forbidden",
+        "quota",
+        "rate limit",
+        "ratelimit",
+        "setlimitexceeded",
+        "sensitivecontentdetected",
+        "policyviolation",
+        "inputcontentblocked",
+        "content_filter",
+        "moderation",
+        "安全审核",
+        "合规限制",
+        "额度",
+        "余额",
+        "配额",
+        "限流",
+        "api key",
+        "未开通",
+    )
+    if any(k in low for k in non_schema_blockers):
+        return False
+    schema_hints = (
+        "json_schema",
+        "response_format",
+        "text.format",
+        "structured output",
+        "schema",
+        "unsupportedparameter",
+        "invalidparameter",
+        "invalid_request_error",
+        "invalid argument",
+        "additionalproperties",
+        "strict",
+        "unsupported",
+        "不支持",
+        "400",
+    )
+    return any(k in low for k in schema_hints)
+
+_VIDEO_BREAKDOWN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["summary", "shots"],
+    "properties": {
+        "summary": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["pacing", "visual_style", "audio_bgm", "full_dialogue"],
+            "properties": {
+                "pacing": {"type": "string"},
+                "visual_style": {"type": "string"},
+                "audio_bgm": {"type": "string"},
+                "full_dialogue": {"type": "string"},
+            },
+        },
+        "shots": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "index",
+                    "title",
+                    "start_sec",
+                    "end_sec",
+                    "cut_type",
+                    "shot_scale",
+                    "camera_angle",
+                    "camera_movement",
+                    "action_desc",
+                    "audio_dialogue",
+                    "image_prompt",
+                    "video_prompt",
+                ],
+                "properties": {
+                    "index": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "start_sec": {"type": "number"},
+                    "end_sec": {"type": "number"},
+                    "cut_type": {"type": "string", "enum": ["hard", "soft"]},
+                    "shot_scale": {"type": "string"},
+                    "camera_angle": {"type": "string"},
+                    "camera_movement": {"type": "string"},
+                    "action_desc": {"type": "string"},
+                    "audio_dialogue": {"type": "string"},
+                    "image_prompt": {"type": "string"},
+                    "video_prompt": {"type": "string"},
+                },
+            },
+        },
+    },
+}
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_DIM_RE = re.compile(r"Stream\s+#\d+:\d+.*Video:.*?\b(\d{2,5})x(\d{2,5})\b")
@@ -581,8 +712,9 @@ def _build_director_breakdown_prompt(
         '      "image_prompt": "用于 Seedream 生成该镜复刻首帧的高质量生图提示词'
         '（写清主体外观、景别构图、光影色温与材质细节，不含任何花字水印，80~160字）",\n'
         '      "video_prompt": "用于 Seedance 生成该镜动态画面的导演运镜提示词'
-        '（写清起幅构图、主体连贯动作轨迹、单一主导运镜与光影声效；有对白须按「角色台词（情绪）：“内容”」'
-        '或旁白「角色（V.O.）说：“内容”，人物嘴唇闭合」，严禁使用【】避免画面字幕泄露，80~220字）"\n'
+        '（写清起幅构图、主体连贯动作轨迹、2~4处可观察微表情与肢体细节、单一主导运镜、光影声效，以及清晰的落幅结束状态以便衔接下一镜；'
+        '小众专业摄影术语请转译为可感知的物理运动与焦段光影描述；有对白须按「语种/口音+说话人+{台词}」或「角色台词（情绪）：“内容”」'
+        '或旁白「角色（V.O.）说：“内容”，人物嘴唇闭合」，正文严禁使用【】避免画面字幕泄露，80~240字）"\n'
         "    }\n"
         "  ]\n"
         "}"
@@ -637,6 +769,40 @@ def format_summary_card_markdown(
     return "\n".join(lines)
 
 
+def _transcode_video_to_ark_mp4_sync(ffmpeg_exe: str, src_path: Path, work_dir: Path) -> Path:
+    out_mp4 = work_dir / "ark_breakdown_input.mp4"
+    proc = run_ffmpeg_killable(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(src_path.resolve()),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+            str(out_mp4.resolve()),
+        ],
+        cwd=str(work_dir),
+        timeout=90.0,
+    )
+    if proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size == 0:
+        err_tail = (proc.stderr or "").strip()[-240:]
+        raise RuntimeError(f"FFmpeg 视频转码 MP4 失败：{err_tail}")
+    return out_mp4
+
+
 async def run_video_breakdown_pipeline_lockfree(
     *,
     canvas_id: str,
@@ -683,32 +849,77 @@ async def run_video_breakdown_pipeline_lockfree(
         try:
             async def _run_ark_vlm() -> Any:
                 vlm_prov, vlm_mid = models.resolve_vlm()
-                fps = 2.0 if total_duration <= 25.0 else (1.5 if total_duration <= 55.0 else 1.0)
+                if payload.sensitivity == "fine":
+                    base_fps = (
+                        4.0
+                        if total_duration <= 12.0
+                        else (3.0 if total_duration <= 20.0 else (2.0 if total_duration <= 45.0 else 1.5))
+                    )
+                elif payload.sensitivity == "coarse":
+                    base_fps = 1.0 if total_duration <= 30.0 else (0.75 if total_duration <= 90.0 else 0.5)
+                else:
+                    base_fps = 2.0 if total_duration <= 25.0 else (1.5 if total_duration <= 55.0 else 1.0)
+                max_fps_for_budget = 180.0 / max(1.0, total_duration)
+                fps = round(max(0.2, min(5.0, min(base_fps, max_fps_for_budget))), 2)
+
                 video_urls_arg: list[str] = []
                 file_ids_arg: list[dict[str, Any]] = []
 
+                clean_mime = (src_mime_type or "").split(";", 1)[0].strip().lower()
+                src_ext = src_video_path.suffix.lower()
+                url_ext = (
+                    Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+                    if raw_url
+                    else ""
+                )
+                has_explicit_unsupported_container = (
+                    src_ext in _ARK_VIDEO_UNSUPPORTED_EXTS
+                    or url_ext in _ARK_VIDEO_UNSUPPORTED_EXTS
+                    or (
+                        clean_mime.startswith("video/")
+                        and clean_mime not in _ARK_VIDEO_SUPPORTED_MIMES
+                    )
+                )
+                if has_explicit_unsupported_container:
+                    is_ark_supported_fmt = False
+                else:
+                    is_ark_supported_fmt = (
+                        clean_mime in _ARK_VIDEO_SUPPORTED_MIMES
+                        or src_ext in _ARK_VIDEO_SUPPORTED_EXTS
+                        or url_ext in _ARK_VIDEO_SUPPORTED_EXTS
+                    )
+                file_size = src_video_path.stat().st_size
+
                 if (
-                    raw_url.startswith(("http://", "https://"))
+                    is_ark_supported_fmt
+                    and file_size <= ARK_VIDEO_PUBLIC_URL_MAX_BYTES
+                    and raw_url.startswith(("http://", "https://"))
                     and not _is_local_storage_backed(vout, raw_url, store)
                     and await _is_safe_download_url(raw_url)
                 ):
                     video_urls_arg = [raw_url]
                 else:
-                    file_size = src_video_path.stat().st_size
-                    if file_size <= 18 * 1024 * 1024:
-                        raw_vbytes = (
-                            src_video_bytes
-                            if src_video_bytes is not None
-                            else src_video_path.read_bytes()
+                    eff_vid_path = src_video_path
+                    eff_mime = clean_mime if clean_mime in _ARK_VIDEO_SUPPORTED_MIMES else "video/mp4"
+                    eff_vbytes = src_video_bytes
+                    if not is_ark_supported_fmt:
+                        eff_vid_path = await asyncio.to_thread(
+                            _transcode_video_to_ark_mp4_sync, ffmpeg_exe, src_video_path, work_dir
                         )
-                        mime_v = (
-                            src_mime_type if src_mime_type.startswith("video/") else "video/mp4"
+                        eff_mime = "video/mp4"
+                        eff_vbytes = None
+                    eff_size = eff_vid_path.stat().st_size
+                    if eff_size <= ARK_VIDEO_INLINE_BASE64_MAX_BYTES:
+                        raw_vbytes = (
+                            eff_vbytes
+                            if eff_vbytes is not None
+                            else await asyncio.to_thread(eff_vid_path.read_bytes)
                         )
                         b64_v = base64.b64encode(raw_vbytes).decode("ascii")
-                        video_urls_arg = [f"data:{mime_v};base64,{b64_v}"]
+                        video_urls_arg = [f"data:{eff_mime};base64,{b64_v}"]
                     elif hasattr(vlm_prov, "upload_media_file"):
                         fid = await vlm_prov.upload_media_file(  # type: ignore[attr-defined]
-                            src_video_path,
+                            eff_vid_path,
                             video_model_id=vlm_mid,
                             video_fps=fps,
                         )
@@ -724,17 +935,55 @@ async def run_video_breakdown_pipeline_lockfree(
                     adaptation_hint=payload.adaptation_hint,
                     from_frames_only=False,
                 )
-                return await vlm_prov.generate_text(
-                    TextGenerationRequest(
-                        model_id=vlm_mid,
-                        prompt=prompt_txt,
-                        video_urls=video_urls_arg,
-                        file_ids=file_ids_arg,
-                        video_fps=fps if video_urls_arg else None,
-                        thinking_enabled=False,
-                        params={"temperature": 0.2, "max_output_tokens": 4096},
-                    )
+                max_out_tokens = (
+                    8192 if payload.max_shots >= 12 else (7168 if payload.max_shots >= 8 else 6144)
                 )
+                base_params: dict[str, Any] = {
+                    "temperature": 0.2,
+                    "max_output_tokens": max_out_tokens,
+                    "stream": True,
+                }
+                schema_params: dict[str, Any] = {
+                    **base_params,
+                    "text": {
+                        "format": {
+                            "type": "json_schema",
+                            "name": "video_breakdown_result",
+                            "strict": True,
+                            "schema": _VIDEO_BREAKDOWN_JSON_SCHEMA,
+                        }
+                    },
+                }
+                try:
+                    return await vlm_prov.generate_text(
+                        TextGenerationRequest(
+                            model_id=vlm_mid,
+                            prompt=prompt_txt,
+                            video_urls=video_urls_arg,
+                            file_ids=file_ids_arg,
+                            video_fps=fps if video_urls_arg else None,
+                            thinking_enabled=False,
+                            params=schema_params,
+                        )
+                    )
+                except Exception as schema_exc:
+                    if not _should_retry_without_json_schema(schema_exc):
+                        raise
+                    logger.warning(
+                        "Ark VLM video breakdown json_schema call failed, retrying without json_schema: %s",
+                        schema_exc,
+                    )
+                    return await vlm_prov.generate_text(
+                        TextGenerationRequest(
+                            model_id=vlm_mid,
+                            prompt=prompt_txt,
+                            video_urls=video_urls_arg,
+                            file_ids=file_ids_arg,
+                            video_fps=fps if video_urls_arg else None,
+                            thinking_enabled=False,
+                            params=base_params,
+                        )
+                    )
 
             vlm_res = await asyncio.wait_for(_run_ark_vlm(), timeout=min(62.0, rem_for_ark))
             if vlm_res is not None:
@@ -757,7 +1006,10 @@ async def run_video_breakdown_pipeline_lockfree(
                                 full_dialogue=str(raw_sum.get("full_dialogue") or "").strip()[:1200],
                             )
                         finalized_shots_meta = snapped_shots
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Ark VLM video breakdown failed (falling back to heuristic/DeepSeek): %s", exc
+            )
             finalized_shots_meta = []
 
     # 2) Fallback Path: FFmpeg physical/beat intervals + clean keyframes (+ DeepSeek Flash Vision if budget allows)
@@ -1004,16 +1256,27 @@ async def analyze_node_video_breakdown(
         with tempfile.TemporaryDirectory(prefix="lumen_vbreakdown_") as tmp_dir_str:
             try:
                 work_dir = Path(tmp_dir_str)
-                ext = mimetypes.guess_extension(loaded.mime_type or "") or ".mp4"
-                if ext not in (".mp4", ".mov", ".webm", ".mkv"):
-                    ext = ".mp4"
+                loaded_mime_clean = (loaded.mime_type or "").split(";", 1)[0].strip().lower()
+                raw_url_ext = (
+                    Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+                    if raw_url
+                    else ""
+                )
+                guessed_ext = (
+                    (mimetypes.guess_extension(loaded_mime_clean) or "")
+                    if loaded_mime_clean and loaded_mime_clean != "application/octet-stream"
+                    else ""
+                )
+                ext = guessed_ext or raw_url_ext or ".bin"
+                if not ext.startswith(".") or len(ext) > 10:
+                    ext = ".bin"
 
                 if loaded.local_path is not None and loaded.local_path.is_file():
                     src_video_path = loaded.local_path
                 else:
                     src_video_path = work_dir / f"source{ext}"
                     assert loaded.data is not None
-                    src_video_path.write_bytes(loaded.data)
+                    await asyncio.to_thread(src_video_path.write_bytes, loaded.data)
 
                 res = await run_video_breakdown_pipeline_lockfree(
                     canvas_id=canvas_id,
@@ -1021,7 +1284,7 @@ async def analyze_node_video_breakdown(
                     vout=vout,
                     fallback_ratio=fallback_ratio,
                     src_video_path=src_video_path,
-                    src_mime_type=loaded.mime_type or "video/mp4",
+                    src_mime_type=loaded.mime_type or "",
                     src_video_bytes=loaded.data,
                     payload=payload,
                     models=models,
@@ -1031,7 +1294,10 @@ async def analyze_node_video_breakdown(
                     total_budget_sec=105.0,
                 )
             finally:
-                cancel_token.cancel_and_kill_all(3.0 if cancel_token.has_active_procs() else 0.2)
+                await asyncio.to_thread(
+                    cancel_token.cancel_and_kill_all,
+                    3.0 if cancel_token.has_active_procs() else 0.2,
+                )
     except BaseException:
         for k in dict.fromkeys(uploaded_keys):
             try:
@@ -1718,6 +1984,16 @@ async def apply_video_breakdown_to_canvas(
                     shot.video_prompt.strip()
                     or f"{shot.camera_movement}，{shot.action_desc.strip() or shot.title}"
                 )
+                rep_vid_model_low = (default_vid_model or "").strip().lower()
+                is_seedance_25_rep = (
+                    "seedance-2-5" in rep_vid_model_low
+                    or "seedance-2.5" in rep_vid_model_low
+                    or (
+                        "volcengine:" in rep_vid_model_low
+                        and "seedance-2-0" not in rep_vid_model_low
+                        and "seedance-2.0" not in rep_vid_model_low
+                    )
+                )
                 rep_vid_node = CanvasNode(
                     id=rep_vid_id,
                     canvas_id=canvas_id,
@@ -1734,7 +2010,7 @@ async def apply_video_breakdown_to_canvas(
                         "model": default_vid_model,
                         "model_source": "auto",
                         "params": {
-                            "ratio": ratio,
+                            "ratio": "adaptive" if is_seedance_25_rep else ratio,
                             "resolution": "720p",
                             "duration": seedance_dur,
                             "video_mode": "first_last",

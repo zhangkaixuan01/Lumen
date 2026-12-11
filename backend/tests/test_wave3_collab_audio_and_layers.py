@@ -841,7 +841,7 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
             assert sub_res1.status_code == 200
             s1 = sub_res1.json()
             assert s1["node_id"] is not None
-            assert "--> 00:00:03.20" in s1["subtitle_text"]
+            assert "--> 00:00:03,200" in s1["subtitle_text"]
             assert "今夜长安灯火如昼" in s1["subtitle_text"]
             assert any(ev.type == "canvas.patch" for _, ev in published_events)
 

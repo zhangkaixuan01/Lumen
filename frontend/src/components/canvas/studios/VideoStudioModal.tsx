@@ -127,6 +127,7 @@ export function VideoStudioModal() {
 
   // Replace / Erase state
   const [targetDesc, setTargetDesc] = useState('');
+  const [replaceDesc, setReplaceDesc] = useState('');
   const [refImageNodeId, setRefImageNodeId] = useState<string>('');
 
   // Shot Breakdown & Replication Workbench state
@@ -213,6 +214,7 @@ export function VideoStudioModal() {
     setShotScale('中景');
     setExtendPrompt('');
     setTargetDesc('');
+    setReplaceDesc('');
     setRefImageNodeId('');
     setBdSensitivity('auto');
     setBdMaxShots(8);
@@ -243,6 +245,24 @@ export function VideoStudioModal() {
     });
   }, [nodes]);
 
+  const imageNodes = useMemo(
+    () =>
+      nodes.filter(
+        (n): n is LumenMediaNode =>
+          n.id !== nodeId &&
+          n.type === 'mediaNode' &&
+          !n.hidden &&
+          n.data.modality === 'image' &&
+          Boolean(n.data.output?.url),
+      ),
+    [nodes, nodeId],
+  );
+
+  const selectedRefImageNode = useMemo(
+    () => imageNodes.find((im) => im.id === refImageNodeId) ?? null,
+    [imageNodes, refImageNodeId],
+  );
+
   const activeNode = node ?? lastNodeRef.current;
   const activeVideoUrl = videoUrl || lastUrlRef.current;
 
@@ -254,14 +274,6 @@ export function VideoStudioModal() {
     Boolean(activeNode.data.output?.mime_type?.startsWith('video/')) ||
     /^blob:/i.test(activeVideoUrl) ||
     /\.(mp4|mov|webm|m4v)(\?|$)/i.test(activeVideoUrl);
-
-  const imageNodes = nodes.filter(
-    (n): n is LumenMediaNode =>
-      n.id !== nodeId &&
-      n.type === 'mediaNode' &&
-      n.data.modality === 'image' &&
-      Boolean(n.data.output?.url),
-  );
 
   const guardWritable = (): boolean => {
     if (!useCanvasStore.getState().canEditActiveCanvas) {
@@ -506,6 +518,8 @@ export function VideoStudioModal() {
     delete next.first_frame;
     delete next.last_frame;
     delete next.is_uploaded;
+    delete next.is_draft;
+    delete next.draft;
     delete next.draft_task_id;
     delete next.reference_videos;
     delete next.reference_images;
@@ -530,11 +544,16 @@ export function VideoStudioModal() {
     if (!guardWritable() || busy) return;
     const targetModel = resolveEditExtendTargetModel();
     const label = direction === 'prepend' ? '片头前置延长' : '片尾后置延长';
-    const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label} 5s：${extendPrompt.trim() || '自然衔接动作与镜头运动'}]`;
+    const desc = extendPrompt.trim() || '自然衔接主体动作与镜头运动';
+    const prompt =
+      direction === 'prepend'
+        ? `向前延长@视频1。在原视频开始之前，${desc}。延长片段的最后一个画面自然衔接@视频1首帧，后续角色、道具与特效不得提前出现。`
+        : `向后延长@视频1。延长片段的第一个画面直接承接@视频1尾帧，${desc}，保持同一主体连续一致。`;
     const extendParams = buildInheritedVideoRefParams(
       {
         video_mode: 'extend',
         omni_reference_task_type: 'extend',
+        ratio: 'adaptive',
         duration: 5,
       },
       targetModel,
@@ -603,11 +622,13 @@ export function VideoStudioModal() {
   const handleCameraRetake = () => {
     if (!guardWritable() || busy) return;
     const targetModel = resolveEditExtendTargetModel();
-    const prompt = `${activeNode.data.prompt || activeNode.data.title} · [视频机位重拍：运镜=${cameraMove}，景别=${shotScale}，保持人物与环境一致]`;
+    const prompt = `编辑视频：修改@视频1的运镜为${cameraMove}、景别为${shotScale}；@视频1是唯一编辑母版，除机位运镜外其余人物、场景、动作与事件顺序保持原样。`;
     const retakeParams = buildInheritedVideoRefParams(
       {
         video_mode: 'edit',
         omni_reference_task_type: 'edit',
+        ratio: 'adaptive',
+        duration: -1,
       },
       targetModel,
     );
@@ -633,14 +654,33 @@ export function VideoStudioModal() {
   const handleReplaceOrErase = () => {
     if (!guardWritable() || busy) return;
     const isErase = activeTool === 'erase';
-    const refNode = isErase ? undefined : imageNodes.find((im) => im.id === refImageNodeId);
+    const refNode = isErase ? null : selectedRefImageNode;
     const targetModel = resolveEditExtendTargetModel();
-    const label = isErase ? '视频物体移除' : '视频主体替换';
-    const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${targetDesc.trim() || (isErase ? '移除画面中多余杂物并自然补全背景' : '替换为指定参考主体并保持光影跟踪一致')}]`;
+    const label = isErase ? '视频物体删除' : '视频主体替换';
+    const cleanTarget = targetDesc.trim();
+    const cleanReplace = replaceDesc.trim();
+    if (!cleanTarget) {
+      showToast(
+        isErase ? '请先填写需要删除的目标对象描述' : '请先填写原视频中被替换的对象描述',
+        'warning',
+      );
+      return;
+    }
+    if (!isErase && !refNode && !cleanReplace) {
+      showToast('请选择画布参考图片，或填写替换为的新主体描述', 'warning');
+      return;
+    }
+    const prompt = isErase
+      ? `编辑视频：删除@视频1中的${cleanTarget}并自然补全背景，其余主体、构图、镜头与声音保持@视频1原样。`
+      : refNode
+        ? `编辑视频：把@视频1中的${cleanTarget}替换为@图片1中的主体（仅采用外观与材质，不采用图片背景），继承原对象出现、运动与遮挡时序，其余保持@视频1原样。`
+        : `编辑视频：把@视频1中的${cleanTarget}替换为${cleanReplace}，继承原对象运动与遮挡时序，其余保持@视频1原样。`;
     const editParams = buildInheritedVideoRefParams(
       {
         video_mode: 'edit',
         omni_reference_task_type: 'edit',
+        ratio: 'adaptive',
+        duration: -1,
       },
       targetModel,
     );
@@ -1640,39 +1680,61 @@ export function VideoStudioModal() {
             {(activeTool === 'replace' || activeTool === 'erase') && (
               <div className="space-y-3.5">
                 <div className="text-[14px] font-semibold text-fg">
-                  {activeTool === 'replace' ? '视频主体/元素替换' : '视频杂物/主体移除'}
+                  {activeTool === 'replace' ? '视频主体/元素替换' : '视频杂物/主体删除'}
                 </div>
 
-                <Textarea
-                  rows={3}
-                  value={targetDesc}
-                  onChange={(e) => setTargetDesc(e.target.value)}
-                  placeholder={
-                    activeTool === 'replace'
-                      ? '例如：把桌上的水杯替换成参考图中的琥珀香水瓶，保持手部动作和光影一致...'
-                      : '例如：移除背景中路过的行人，自然补全街道光影...'
-                  }
-                  className="resize-none"
-                />
+                <div className="space-y-1">
+                  <span className="block text-[12px] text-fg-muted">
+                    {activeTool === 'replace' ? '原视频中被替换的对象' : '需要删除的目标对象'}
+                  </span>
+                  <Textarea
+                    rows={activeTool === 'replace' ? 2 : 3}
+                    value={targetDesc}
+                    onChange={(e) => setTargetDesc(e.target.value)}
+                    placeholder={
+                      activeTool === 'replace'
+                        ? '例如：桌上的白色水杯、主角手中的黑伞...'
+                        : '例如：背景中路过的行人、画面角落的杂物...'
+                    }
+                    className="resize-none"
+                  />
+                </div>
 
                 {activeTool === 'replace' && (
-                  <div className="space-y-1">
-                    <span className="block text-[12px] text-fg-muted">
-                      选择画布参考图片（可选）
-                    </span>
-                    <select
-                      value={refImageNodeId}
-                      onChange={(e) => setRefImageNodeId(e.target.value)}
-                      className="h-8 w-full rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg outline-none focus:border-accent"
-                    >
-                      <option value="">不指定额外图片节点</option>
-                      {imageNodes.map((im) => (
-                        <option key={im.id} value={im.id}>
-                          {im.data.title}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  <>
+                    <div className="space-y-1">
+                      <span className="block text-[12px] text-fg-muted">
+                        选择画布参考图片（可选，选中后将自动绑定为 @图片1）
+                      </span>
+                      <select
+                        value={selectedRefImageNode ? selectedRefImageNode.id : ''}
+                        onChange={(e) => setRefImageNodeId(e.target.value)}
+                        className="h-8 w-full rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg outline-none focus:border-accent"
+                      >
+                        <option value="">不指定额外图片节点（纯文字描述替换）</option>
+                        {imageNodes.map((im) => (
+                          <option key={im.id} value={im.id}>
+                            {im.data.title}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {!selectedRefImageNode && (
+                      <div className="space-y-1">
+                        <span className="block text-[12px] text-fg-muted">
+                          替换为的新主体描述
+                        </span>
+                        <Textarea
+                          rows={2}
+                          value={replaceDesc}
+                          onChange={(e) => setReplaceDesc(e.target.value)}
+                          placeholder="例如：透亮玻璃琥珀香水瓶、深红色复古长柄雨伞..."
+                          className="resize-none"
+                        />
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -1740,7 +1802,12 @@ export function VideoStudioModal() {
               {(activeTool === 'replace' || activeTool === 'erase') && (
                 <Button
                   variant="primary"
-                  disabled={busy || !canEditActiveCanvas}
+                  disabled={
+                    busy ||
+                    !canEditActiveCanvas ||
+                    !targetDesc.trim() ||
+                    (activeTool === 'replace' && !selectedRefImageNode && !replaceDesc.trim())
+                  }
                   onClick={handleReplaceOrErase}
                   icon={<Sparkles className="h-3.5 w-3.5" />}
                   className="w-full"

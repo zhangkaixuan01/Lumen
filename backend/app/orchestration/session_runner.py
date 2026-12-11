@@ -63,6 +63,14 @@ from app.agents.perception import (
     select_referenced_media_nodes,
 )
 from app.agents.tools.common import reset_loop_breaker
+from app.agents.turn_intent import (
+    CHITCHAT_MAX_OUTPUT_TOKENS,
+    TurnIntent,
+    build_turn_intent_hint,
+    classify_turn_intent,
+    downgrade_agent_model_for_chitchat,
+    log_turn_intent,
+)
 from app.core.events import CanvasEvent
 from app.core.pricing import calculate_deepseek_cost_cny, estimate_tokens_from_text
 from app.core.redis import get_arq_pool
@@ -535,6 +543,31 @@ def _extract_point_norm_pct(pnorm: Any) -> tuple[int, int] | None:
     )
 
 
+def _extract_point_norm_999(pnorm: Any) -> tuple[int, int] | None:
+    if not isinstance(pnorm, dict):
+        return None
+    has_pct = "x_pct" in pnorm or "y_pct" in pnorm
+    has_xy = "x" in pnorm or "y" in pnorm
+    if not (has_pct or has_xy):
+        return None
+    unit_low = str(pnorm.get("unit") or "").strip().lower()
+    is_pct_mode = has_pct or unit_low in ("pct", "percent", "%")
+    if is_pct_mode:
+        raw_x = _safe_ann_float(pnorm.get("x_pct", pnorm.get("x", 0.0)))
+        raw_y = _safe_ann_float(pnorm.get("y_pct", pnorm.get("y", 0.0)))
+        return (
+            min(999, max(0, round((raw_x / 100.0) * 1000.0))),
+            min(999, max(0, round((raw_y / 100.0) * 1000.0))),
+        )
+    raw_x = _safe_ann_float(pnorm.get("x", 0.0))
+    raw_y = _safe_ann_float(pnorm.get("y", 0.0))
+    scale = 1000.0 if (0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0) else 10.0
+    return (
+        min(999, max(0, round(raw_x * scale))),
+        min(999, max(0, round(raw_y * scale))),
+    )
+
+
 def _format_spatial_annotations(raw_annotations: Any) -> str:
     """Format CircleToAgent spatial marks (loops, points, in-image regions, arrows) into Chinese context."""
     if not raw_annotations:
@@ -564,6 +597,7 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             lines.append(f"- 标注 #{idx} (箭头指向): 从 [{src_t}] 指向 {dst_t}{cmt_suffix}")
         elif kind == "point":
             pnorm_pct = _extract_point_norm_pct(item.get("point_norm"))
+            pnorm_999 = _extract_point_norm_999(item.get("point_norm"))
             pt_anc = item.get("point_anchor") or item.get("center") or item.get("start") or {}
             target_lbl = (
                 f"节点 [{t_titles[0]}]"
@@ -572,10 +606,15 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             )
             if pnorm_pct is not None:
                 px_pct, py_pct = pnorm_pct
+                native_pt = (
+                    f"，原生坐标：<point>{pnorm_999[0]} {pnorm_999[1]}</point>"
+                    if pnorm_999 is not None
+                    else ""
+                )
                 loc_str = (
-                    f"{target_lbl} 画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%)"
+                    f"{target_lbl} 画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%{native_pt})"
                     if target_lbl
-                    else f"画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%)"
+                    else f"画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%{native_pt})"
                 )
                 lines.append(f"- 标注 #{idx} (定点指画): {loc_str}{cmt_suffix}")
             elif target_lbl:
@@ -599,6 +638,11 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             ry = max(0, min(100, int(round(raw_ry * r_scale))))
             rw = max(0, min(100 - rx, int(round(raw_rw * r_scale))))
             rh = max(0, min(100 - ry, int(round(raw_rh * r_scale))))
+            norm_s = 1.0 if max(raw_rx, raw_ry, raw_rw, raw_rh) <= 1.0 else 0.01
+            bx1 = max(0, min(999, int(round(raw_rx * norm_s * 1000.0))))
+            by1 = max(0, min(999, int(round(raw_ry * norm_s * 1000.0))))
+            bx2 = max(bx1, min(999, int(round((raw_rx + raw_rw) * norm_s * 1000.0))))
+            by2 = max(by1, min(999, int(round((raw_ry + raw_rh) * norm_s * 1000.0))))
             target_lbl = f"节点 [{t_titles[0]}] " if t_titles else "目标图像节点 "
             mask_ready_hint = (
                 "（局部重绘蒙版已就绪：新建连线至该图的下游 image 节点或直接对该节点调用 generate，"
@@ -606,7 +650,8 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             )
             lines.append(
                 f"- 标注 #{idx} (图内局部圈选): {target_lbl}画面局部区域 "
-                f"(左起 {rx}%~{rx + rw}%, 上起 {ry}%~{ry + rh}%){cmt_suffix}{mask_ready_hint}"
+                f"(左起 {rx}%~{rx + rw}%, 上起 {ry}%~{ry + rh}%，"
+                f"原生坐标：<bbox>{bx1} {by1} {bx2} {by2}</bbox>){cmt_suffix}{mask_ready_hint}"
             )
         elif t_titles:
             joined_t = "、".join(f"[{t}]" for t in t_titles[:6])
@@ -846,6 +891,9 @@ def _is_context_overflow_error(exc: Exception) -> bool:
         k in low
         for k in (
             "context_length_exceeded",
+            "context_window_exceeded",
+            "outofcontexterror",
+            "exceed max message tokens",
             "maximum context length",
             "context window",
             "prompt is too long",
@@ -1899,6 +1947,7 @@ async def run_canvas_agent_session(
         turn_has_spatial_annotations = False
         turn_new_attachments_present = False
         skip_perception_fast_path = False
+        turn_intent: TurnIntent | None = None
         user_prompt_input: Any
         eff_canvas_id = canvas.id if canvas is not None else run.canvas_id
         if saved_messages_json:
@@ -1985,7 +2034,16 @@ async def run_canvas_agent_session(
                             not is_input_portrait_privacy and not is_output_safety
                         ) and any(
                             k in err_low
-                            for k in ("policy", "safety", "sensitive", "审核", "违规", "moderation")
+                            for k in (
+                                "policy",
+                                "safety",
+                                "sensitive",
+                                "inputcontentblocked",
+                                "content_filter",
+                                "审核",
+                                "违规",
+                                "moderation",
+                            )
                         )
                         if is_input_portrait_privacy:
                             policy_note = (
@@ -2430,6 +2488,15 @@ async def run_canvas_agent_session(
                         seen_steer_ref_ids.add(cand_sn.id)
                         ordered_steer_refs.append(cand_sn)
                 steer_ref_nodes = ordered_steer_refs
+                turn_intent = classify_turn_intent(
+                    steer_prompt_joined,
+                    has_attachments=has_steer_atts,
+                    has_spatial_annotations=turn_has_spatial_annotations,
+                    selected_count=len(steer_focus_ids or deps.selected_node_ids),
+                    referenced_node_count=len(steer_ref_nodes),
+                    resume_reason=resume_reason,
+                )
+                run_extra_state["turn_intent"] = turn_intent.to_dict()
                 pre_steer_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=active_turn_goal,
@@ -2481,6 +2548,11 @@ async def run_canvas_agent_session(
                     formatted_steer_ann = _format_spatial_annotations(steer_anns_now)
                     if formatted_steer_ann:
                         wake_parts.append(formatted_steer_ann)
+                steer_intent_hint = (
+                    build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
+                )
+                if steer_intent_hint:
+                    wake_parts.append(steer_intent_hint)
                 wake_parts.append(
                     "【用户在后台生成等待期间发来新指令】\n"
                     + "\n".join(steer_lines)
@@ -2591,6 +2663,15 @@ async def run_canvas_agent_session(
                 or any(bool(s.get("attachments")) for s in queued_steers_now)
             )
             turn_new_attachments_present = has_any_atts
+            turn_intent = classify_turn_intent(
+                "\n".join([active_turn_goal or run.goal or "", *steer_note_lines]),
+                has_attachments=has_any_atts,
+                has_spatial_annotations=turn_has_spatial_annotations,
+                selected_count=len(eff_sel_init),
+                referenced_node_count=len(ref_nodes),
+                resume_reason=resume_reason,
+            )
+            run_extra_state["turn_intent"] = turn_intent.to_dict()
             pre_init_effort = _call_resolve_effort(
                 thinking_effort,
                 goal=active_turn_goal,
@@ -2690,13 +2771,21 @@ async def run_canvas_agent_session(
             goal_block = run.goal
             if steer_note_lines:
                 goal_block += "\n\n【用户紧接着补充的指令】\n" + "\n".join(steer_note_lines)
+            intent_hint = build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
+            if intent_hint:
+                entry_parts.append(intent_hint)
             entry_parts.append(f"【用户当前消息】\n{goal_block}")
             entry_text = "\n\n".join(entry_parts)
             user_prompt_input = (
                 [entry_text, *init_perc_imgs] if init_perc_imgs else entry_text
             )
 
+        is_chitchat_turn = bool(turn_intent is not None and turn_intent.is_chitchat)
+        # Adaptive routing only applies under `auto` effort (explicit user effort choices are respected).
+        adaptive_chitchat = is_chitchat_turn and clean_effort_pref == "auto"
         if is_explicit_none_effort:
+            resolved_effort = "none"
+        elif adaptive_chitchat:
             resolved_effort = "none"
         elif skip_perception_fast_path and clean_effort_pref == "auto":
             resolved_effort = "none"
@@ -2712,14 +2801,41 @@ async def run_canvas_agent_session(
                 canvas_node_count=len(existing_nodes),
                 all_generations_succeeded=all_gen_succeeded,
             )
+        turn_model_spec = (
+            downgrade_agent_model_for_chitchat(agent_model) if adaptive_chitchat else agent_model
+        )
+        deps.agent_model = turn_model_spec
+        turn_max_output_tokens = (
+            CHITCHAT_MAX_OUTPUT_TOKENS
+            if (adaptive_chitchat or (is_chitchat_turn and resolved_effort == "none"))
+            else None
+        )
+        if turn_intent is not None:
+            log_turn_intent(
+                run_id=run_id,
+                canvas_id=run.canvas_id,
+                intent=turn_intent,
+                routed={
+                    "effort": resolved_effort,
+                    "model": turn_model_spec,
+                    "max_output_tokens": turn_max_output_tokens,
+                },
+            )
+            run_extra_state["turn_intent"] = {
+                **turn_intent.to_dict(),
+                "routed_effort": resolved_effort,
+                "routed_model": turn_model_spec,
+                "max_output_tokens": turn_max_output_tokens,
+            }
         cache_user_tag = f"lumen_{req_uid or 'anon'}_{run.thread_id or run.canvas_id}"
         agent = build_unified_canvas_agent(
             models,
-            model_spec=agent_model,
+            model_spec=turn_model_spec,
             thinking_effort=resolved_effort,
             web_search=web_search_enabled,
             user_cache_key=cache_user_tag,
             override_model=override_model,
+            max_output_tokens=turn_max_output_tokens,
         )
 
         is_replaced_turn = resume_reason == "approval_replaced"
@@ -2776,7 +2892,7 @@ async def run_canvas_agent_session(
             prev_cum_in, prev_cum_cache, prev_cum_out = cum_in, cum_cache, cum_out
             if delta_in > 0 or delta_out > 0:
                 step_cost = calculate_deepseek_cost_cny(
-                    agent_model,
+                    turn_model_spec,
                     input_tokens=delta_in,
                     cache_read_tokens=delta_cache,
                     output_tokens=delta_out,

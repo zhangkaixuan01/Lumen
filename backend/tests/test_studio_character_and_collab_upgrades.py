@@ -161,7 +161,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
                         }
                     },
                 )
-            if mid == "doubao-seedream-5-0-pro":
+            if mid == "doubao-seedream-5-0-pro-260628":
                 return httpx.Response(
                     404,
                     json={
@@ -171,7 +171,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
                         }
                     },
                 )
-            if mid == "doubao-seedream-5-0-flash":
+            if mid == "doubao-seedream-5-0-flash-260915":
                 return httpx.Response(
                     400,
                     json={
@@ -259,8 +259,8 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             assert by_mid["doubao-seed-2-1-pro-260915"]["status"] == "available"
             assert by_mid["doubao-seed-2-1-lite-260915"]["status"] == "not_activated"
             assert by_mid["doubao-seedream-5-5-261028"]["status"] == "available"
-            assert by_mid["doubao-seedream-5-0-pro"]["status"] == "not_found"
-            assert by_mid["doubao-seedream-5-0-flash"]["status"] == "quota_error"
+            assert by_mid["doubao-seedream-5-0-pro-260628"]["status"] == "not_found"
+            assert by_mid["doubao-seedream-5-0-flash-260915"]["status"] == "quota_error"
             assert by_mid["doubao-seedance-2-5-260628"]["status"] == "available"
             assert by_mid["doubao-seedance-2-5-flash-261115"]["status"] == "available"
             assert by_mid["doubao-seedance-2-0-260128"]["status"] == "available"
@@ -648,7 +648,7 @@ async def test_character_cards_crud_rbac_inpaint_direct_runner_and_blackboard(
                 )
                 assert len(captured_aud_reqs) == 1
                 areq = captured_aud_reqs[0]
-                assert areq.voice_id == "zh_female_cancan_mars_bigtts"
+                assert areq.voice_id == "zh_female_vv_uranus_bigtts"
                 assert areq.text == spoken_line
                 assert "夜行披风" not in areq.text
                 assert "角色设定锚点" not in areq.text
