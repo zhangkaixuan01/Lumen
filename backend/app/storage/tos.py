@@ -8,7 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import Settings
-from app.storage.base import StorageObjectTooLargeError, StorageProvider, StoredObject
+from app.storage.base import (
+    ObjectHead,
+    PresignedUpload,
+    StorageObjectTooLargeError,
+    StorageProvider,
+    StoredObject,
+)
 from app.storage.local import read_legacy_local_bytes
 
 
@@ -75,6 +81,71 @@ class VolcengineTOSProvider(StorageProvider):
     async def delete(self, object_key: str) -> None:
         client = self._get_client()
         await asyncio.to_thread(client.delete_object, self.bucket, object_key)
+
+    async def create_presigned_put(
+        self,
+        *,
+        object_key: str,
+        content_type: str,
+        content_length: int,
+        expires_seconds: int = 600,
+    ) -> PresignedUpload | None:
+        clean_key = (object_key or "").lstrip("/")
+        if not clean_key or content_length <= 0:
+            return None
+        clean_ct = (content_type or "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
+        client = self._get_client()
+
+        def _sign_sync() -> PresignedUpload:
+            import tos  # type: ignore[import-not-found]
+
+            # Sign BOTH Content-Type and Content-Length into X-Tos-SignedHeaders so TOS edge
+            # rejects MIME spoofing (e.g. XSS HTML/SVG) and size tampering before storing bytes.
+            # Browser automatically attaches Content-Length for File/Blob PUT bodies; only
+            # Content-Type is returned for JS to set on the PUT request.
+            out = client.pre_signed_url(
+                tos.HttpMethodType.Http_Method_Put,
+                bucket=self.bucket,
+                key=clean_key,
+                expires=int(expires_seconds),
+                header={
+                    "Content-Type": clean_ct,
+                    "Content-Length": str(int(content_length)),
+                },
+                is_signed_all_headers=True,
+            )
+            return PresignedUpload(
+                upload_url=str(out.signed_url),
+                method="PUT",
+                headers={"Content-Type": clean_ct},
+                expires_seconds=int(expires_seconds),
+            )
+
+        return await asyncio.to_thread(_sign_sync)
+
+    async def head_object(self, object_key: str) -> ObjectHead | None:
+        clean_key = (object_key or "").lstrip("/")
+        if not clean_key:
+            return None
+        client = self._get_client()
+
+        def _head_sync() -> ObjectHead | None:
+            out = client.head_object(self.bucket, clean_key)
+            raw_len = getattr(out, "content_length", None)
+            if raw_len is None:
+                return None
+            try:
+                size = int(raw_len)
+            except (TypeError, ValueError):
+                return None
+            ct = str(getattr(out, "content_type", "") or "application/octet-stream")
+            etag = getattr(out, "etag", None)
+            return ObjectHead(size=size, content_type=ct, etag=str(etag) if etag else None)
+
+        try:
+            return await asyncio.to_thread(_head_sync)
+        except Exception:
+            return None
 
     async def get_bytes(self, object_key: str, *, max_bytes: int | None = None) -> bytes | None:
         clean_key = (object_key or "").lstrip("/")

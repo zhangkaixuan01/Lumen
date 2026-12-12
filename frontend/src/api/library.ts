@@ -75,9 +75,74 @@ export async function deleteAssetFolderApi(
   return res.json();
 }
 
+const DIRECT_UPLOAD_MIN_BYTES = 5 * 1024 * 1024; // 5 MB: small files use single-RTT proxy; larger files direct-PUT to TOS
+
+const _FORBIDDEN_XHR_HEADERS = new Set(['host', 'content-length', 'origin', 'referer']);
+
+type UploadPresignResponse =
+  | { mode: 'proxy' }
+  | {
+      mode: 'direct';
+      upload_url: string;
+      method?: string;
+      headers?: Record<string, string>;
+      expires_seconds?: number;
+      upload_token: string;
+    };
+
+function putFileDirectWithProgress(
+  uploadUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  file: File,
+  onProgress?: (pct: number) => void,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method || 'PUT', uploadUrl, true);
+    xhr.timeout = 0;
+
+    for (const [k, v] of Object.entries(headers)) {
+      if (!_FORBIDDEN_XHR_HEADERS.has(k.toLowerCase())) {
+        xhr.setRequestHeader(k, v);
+      }
+    }
+
+    if (onProgress && xhr.upload) {
+      xhr.upload.onprogress = (ev: ProgressEvent<EventTarget>) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+      } else if (xhr.status === 403) {
+        reject(new Error('直传对象存储被拒绝，请重试或检查存储桶跨域(CORS)配置'));
+      } else {
+        reject(new Error(`直传对象存储失败 (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => {
+      reject(new Error('直传对象存储网络异常，请检查网络连接或存储桶跨域(CORS)配置'));
+    };
+    xhr.onabort = () => {
+      reject(new Error('文件上传已取消'));
+    };
+    xhr.send(file);
+  });
+}
+
 export async function uploadAssetFile(
   file: File,
-  opts?: { spaceType?: SpaceType; folder?: string | null; teamId?: string | null },
+  opts?: {
+    spaceType?: SpaceType;
+    folder?: string | null;
+    teamId?: string | null;
+    onProgress?: (pct: number) => void;
+  },
 ): Promise<{
   id: string;
   media_type?: string;
@@ -85,6 +150,44 @@ export async function uploadAssetFile(
   url: string;
   thumbnail_url: string;
 }> {
+  if (file.size > DIRECT_UPLOAD_MIN_BYTES) {
+    const presignRes = await fetch(`${API_BASE}/assets/upload-presign`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        filename: file.name || 'upload.bin',
+        content_type: file.type || '',
+        file_size: file.size,
+        space_type: opts?.spaceType ?? 'personal',
+        ...(opts?.teamId ? { team_id: opts.teamId } : {}),
+        ...(opts?.folder ? { folder: opts.folder } : {}),
+      }),
+    });
+    if (!presignRes.ok) {
+      throw new Error(await parseErrorMessage(presignRes, '申请文件直传签名失败'));
+    }
+    const presign: UploadPresignResponse = await presignRes.json();
+    if (presign.mode === 'direct' && presign.upload_url && presign.upload_token) {
+      await putFileDirectWithProgress(
+        presign.upload_url,
+        presign.method || 'PUT',
+        presign.headers || {},
+        file,
+        opts?.onProgress,
+      );
+      const completeRes = await fetch(`${API_BASE}/assets/upload-complete`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ upload_token: presign.upload_token }),
+      });
+      if (!completeRes.ok) {
+        throw new Error(await parseErrorMessage(completeRes, '确认文件上传失败'));
+      }
+      opts?.onProgress?.(100);
+      return completeRes.json();
+    }
+  }
+
   const form = new FormData();
   form.append('file', file);
   if (opts?.spaceType) form.append('space_type', opts.spaceType);
@@ -96,6 +199,7 @@ export async function uploadAssetFile(
     body: form,
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '上传文件失败'));
+  opts?.onProgress?.(100);
   return res.json();
 }
 

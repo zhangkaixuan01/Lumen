@@ -621,6 +621,25 @@ class StoredObject:
     size: int
 
 
+@dataclass(slots=True)
+class PresignedUpload:
+    """Short-lived direct browser upload instruction (e.g. Volcengine TOS Presigned PUT)."""
+
+    upload_url: str
+    method: str
+    headers: dict[str, str]
+    expires_seconds: int
+
+
+@dataclass(slots=True)
+class ObjectHead:
+    """Metadata returned by `head_object` after a direct browser upload completes."""
+
+    size: int
+    content_type: str
+    etag: str | None = None
+
+
 class StorageObjectTooLargeError(ValueError):
     """Raised when a storage object exceeds the caller-requested `max_bytes` bound."""
 
@@ -691,6 +710,24 @@ class StorageProvider(ABC):
         When `max_bytes` is provided and the object exceeds `max_bytes`, implementations should
         raise `StorageObjectTooLargeError` without buffering the full object into memory.
         """
+        return None
+
+    async def create_presigned_put(
+        self,
+        *,
+        object_key: str,
+        content_type: str,
+        content_length: int,
+        expires_seconds: int = 600,
+    ) -> PresignedUpload | None:
+        """Issue a short-lived direct browser PUT URL if supported by this storage backend.
+
+        Returns `None` when the backend does not support direct browser upload (caller falls back to proxy).
+        """
+        return None
+
+    async def head_object(self, object_key: str) -> ObjectHead | None:
+        """Return object size and content_type via HEAD request, or `None` if missing/unsupported."""
         return None
 
     @abstractmethod

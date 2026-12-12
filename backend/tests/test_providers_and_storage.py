@@ -559,3 +559,222 @@ def test_create_app_mounts_legacy_static_storage_under_tos(tmp_path, monkeypatch
     monkeypatch.setattr(app_main, "get_settings", lambda: empty_settings)
     app_no_mount = app_main.create_app()
     assert not any(getattr(r, "path", "") == "/static/storage" for r in app_no_mount.routes)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_direct_upload_presign_complete_and_security(tmp_path, monkeypatch) -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.api.v1 import assets as assets_route
+    from app.core.database import get_db
+    from app.core.security import create_access_token
+    from app.models import Base
+    from app.models.asset import Asset
+    from app.models.user import User
+    from app.storage.base import ObjectHead, PresignedUpload
+
+    db_file = tmp_path / "direct_upload.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    test_settings = Settings(
+        storage_provider="tos",
+        storage_local_root=str(tmp_path / "empty_local"),
+        jwt_secret_key="test-direct-upload-secret-key-32bytes-long!!",
+        tos_bucket="lumen-media-dev",
+        tos_region="cn-beijing",
+        tos_endpoint="tos-cn-beijing.volces.com",
+    )
+    monkeypatch.setattr(assets_route, "get_settings", lambda: test_settings)
+    from app.core import security as sec_mod
+
+    monkeypatch.setattr(sec_mod, "get_settings", lambda: test_settings)
+
+    class _MockDirectTOS(LocalStorageProvider):
+        name = "tos"
+
+        def __init__(self) -> None:
+            super().__init__(
+                Settings(
+                    storage_provider="local",
+                    storage_local_root=str(tmp_path / "mock_tos_backing"),
+                    storage_public_base_url="https://lumen-media-dev.tos-cn-beijing.volces.com",
+                )
+            )
+            self.objects: dict[str, ObjectHead] = {}
+            self.deleted: list[str] = []
+
+        async def create_presigned_put(
+            self,
+            *,
+            object_key: str,
+            content_type: str,
+            content_length: int,
+            expires_seconds: int = 600,
+        ) -> PresignedUpload | None:
+            return PresignedUpload(
+                upload_url=f"https://lumen-media-dev.tos-cn-beijing.volces.com/{object_key}?X-Tos-Signature=sig",
+                method="PUT",
+                headers={"Content-Type": content_type},
+                expires_seconds=expires_seconds,
+            )
+
+        async def head_object(self, object_key: str) -> ObjectHead | None:
+            return self.objects.get(object_key)
+
+        async def delete(self, object_key: str) -> None:
+            self.deleted.append(object_key)
+            self.objects.pop(object_key, None)
+
+        def get_thumbnail_url(self, object_key: str, *, width: int = 480) -> str | None:
+            return f"{self.get_public_url(object_key)}?x-tos-process=image/resize,w_{width}/format,webp"
+
+    mock_tos = _MockDirectTOS()
+    active_storage: dict[str, Any] = {"provider": mock_tos}
+    monkeypatch.setattr(assets_route, "get_storage_provider", lambda: active_storage["provider"])
+
+    app = FastAPI()
+    app.include_router(assets_route.router, prefix="/api/v1")
+
+    async def _override_db():
+        async with factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+
+    try:
+        async with factory() as db:
+            u1 = User(username="u1_direct", nickname="U1", password_hash="x")
+            u2 = User(username="u2_direct", nickname="U2", password_hash="x")
+            db.add_all([u1, u2])
+            await db.commit()
+            await db.refresh(u1)
+            await db.refresh(u2)
+            u1_id, u2_id = u1.id, u2.id
+
+        h1 = {"Authorization": f"Bearer {create_access_token(u1_id)}"}
+        h2 = {"Authorization": f"Bearer {create_access_token(u2_id)}"}
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Local storage returns mode='proxy' gracefully
+            local_provider = LocalStorageProvider(
+                Settings(storage_provider="local", storage_local_root=str(tmp_path / "loc"))
+            )
+            active_storage["provider"] = local_provider
+            r_proxy = await client.post(
+                "/api/v1/assets/upload-presign",
+                headers=h1,
+                json={"filename": "clip.mp4", "content_type": "video/mp4", "file_size": 10_000_000},
+            )
+            assert r_proxy.status_code == 200
+            assert r_proxy.json() == {"mode": "proxy"}
+
+            # Switch to mock TOS
+            active_storage["provider"] = mock_tos
+
+            # 2. Validation rejections: SVG XSS, 0-byte, oversized >500MB
+            r_svg = await client.post(
+                "/api/v1/assets/upload-presign",
+                headers=h1,
+                json={"filename": "bad.svg", "content_type": "image/svg+xml", "file_size": 1024},
+            )
+            assert r_svg.status_code == 400
+
+            r_zero = await client.post(
+                "/api/v1/assets/upload-presign",
+                headers=h1,
+                json={"filename": "empty.mp4", "content_type": "video/mp4", "file_size": 0},
+            )
+            assert r_zero.status_code == 400
+
+            r_huge = await client.post(
+                "/api/v1/assets/upload-presign",
+                headers=h1,
+                json={"filename": "huge.mp4", "content_type": "video/mp4", "file_size": 600 * 1024 * 1024},
+            )
+            assert r_huge.status_code == 413
+
+            # 3. Valid presign with empty browser content_type infers video/quicktime for .mov
+            r_pre = await client.post(
+                "/api/v1/assets/upload-presign",
+                headers=h1,
+                json={
+                    "filename": "shot_01.MOV",
+                    "content_type": "",
+                    "file_size": 8 * 1024 * 1024,
+                    "folder": "粗剪素材",
+                },
+            )
+            assert r_pre.status_code == 200, r_pre.text
+            pre = r_pre.json()
+            assert pre["mode"] == "direct"
+            assert pre["method"] == "PUT"
+            assert pre["headers"] == {"Content-Type": "video/quicktime"}
+            assert "Content-Length" not in pre["headers"]
+            token = pre["upload_token"]
+
+            # Extract object_key from signed URL for mock head_object simulation
+            obj_key = pre["upload_url"].split("tos-cn-beijing.volces.com/", 1)[1].split("?", 1)[0]
+            assert obj_key.startswith(f"users/{u1_id}/") and obj_key.endswith(".mov")
+
+            # 4. Complete before upload exists -> 400
+            r_early = await client.post(
+                "/api/v1/assets/upload-complete",
+                headers=h1,
+                json={"upload_token": token},
+            )
+            assert r_early.status_code == 400
+
+            # 5. Another user cannot complete u1's token -> 403
+            mock_tos.objects[obj_key] = ObjectHead(size=8 * 1024 * 1024, content_type="video/quicktime")
+            r_other = await client.post(
+                "/api/v1/assets/upload-complete",
+                headers=h2,
+                json={"upload_token": token},
+            )
+            assert r_other.status_code == 403
+
+            # 6. Size mismatch -> 400 and cleans up bad object
+            mock_tos.objects[obj_key] = ObjectHead(size=1234, content_type="video/quicktime")
+            r_mismatch = await client.post(
+                "/api/v1/assets/upload-complete",
+                headers=h1,
+                json={"upload_token": token},
+            )
+            assert r_mismatch.status_code == 400
+            assert obj_key in mock_tos.deleted
+
+            # 7. Valid HEAD match -> 201 creates Asset & idempotent retry returns same ID
+            mock_tos.objects[obj_key] = ObjectHead(size=8 * 1024 * 1024, content_type="video/quicktime")
+            r_done = await client.post(
+                "/api/v1/assets/upload-complete",
+                headers=h1,
+                json={"upload_token": token},
+            )
+            assert r_done.status_code == 201, r_done.text
+            done = r_done.json()
+            assert done["media_type"] == "video"
+            assert done["title"] == "shot_01.MOV"
+            assert done["url"].endswith(obj_key)
+
+            r_retry = await client.post(
+                "/api/v1/assets/upload-complete",
+                headers=h1,
+                json={"upload_token": token},
+            )
+            assert r_retry.status_code == 201
+            assert r_retry.json()["id"] == done["id"]
+
+        async with factory() as db:
+            rows = (await db.scalars(select(Asset).where(Asset.object_key == obj_key))).all()
+            assert len(rows) == 1
+            assert rows[0].storage_provider == "tos"
+            assert rows[0].file_size == 8 * 1024 * 1024
+            assert (rows[0].meta or {}).get("folder") == "粗剪素材"
+    finally:
+        await engine.dispose()

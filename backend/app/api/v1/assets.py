@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import io
+import mimetypes
 import re
 import zipfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urljoin
 
+import jwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
@@ -68,6 +71,53 @@ _DISALLOWED_UPLOAD_MIME_TYPES = frozenset(
     {"image/svg+xml", "text/html", "application/xhtml+xml"}
 )
 _DISALLOWED_UPLOAD_EXTS = frozenset({".svg", ".html", ".htm", ".xhtml"})
+_EXT_TO_MIME: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".csv": "text/csv",
+    ".json": "application/json",
+}
+DIRECT_UPLOAD_PRESIGN_EXPIRES_SEC = 600
+DIRECT_UPLOAD_TOKEN_EXPIRES_SEC = 900
+_DIRECT_UPLOAD_TOKEN_PURPOSE = "asset_direct_upload"
+
+
+def _resolve_upload_content_type(filename: str | None, raw_content_type: str | None) -> str:
+    clean_ct = (raw_content_type or "").split(";", 1)[0].strip().lower()
+    if clean_ct and clean_ct != "application/octet-stream":
+        return clean_ct
+    ext = Path(Path((filename or "").replace("\\", "/")).name).suffix.lower()
+    if ext in _EXT_TO_MIME:
+        return _EXT_TO_MIME[ext]
+    guessed = mimetypes.guess_type(filename or "")[0]
+    return (guessed or "application/octet-stream").strip().lower()
+
+
+class UploadPresignRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = Field(default="", max_length=128)
+    file_size: int = Field(..., ge=0)
+    space_type: str = Field(default="personal")
+    team_id: str | None = None
+    folder: str | None = Field(default=None, max_length=80)
+
+
+class UploadCompleteRequest(BaseModel):
+    upload_token: str = Field(..., min_length=16, max_length=4096)
 
 
 def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]:
@@ -481,6 +531,205 @@ async def upload_asset_file(
         "title": file.filename or "上传素材",
         "url": stored.public_url,
         "thumbnail_url": stored.thumbnail_url or stored.public_url,
+    }
+
+
+@router.post("/upload-presign")
+async def create_asset_upload_presign(
+    payload: UploadPresignRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Issue a short-lived direct browser PUT URL (e.g. TOS) or signal `mode='proxy'` fallback."""
+    effective_ct = _resolve_upload_content_type(payload.filename, payload.content_type)
+    media_type, max_bytes = _classify_upload(payload.filename, effective_ct)
+
+    if payload.file_size <= 0:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    if payload.file_size > max_bytes:
+        max_mb = max_bytes // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
+
+    eff_space = payload.space_type if payload.space_type in ("personal", "team") else "personal"
+    eff_team_id: str | None = None
+    if eff_space == "team":
+        eff_team_id = await resolve_team_id_for_asset_write(
+            db, current_user.id, payload.team_id, raise_http=True
+        )
+
+    storage = get_storage_provider()
+    object_key = storage.build_object_key(
+        category=f"users/{current_user.id}",
+        filename=payload.filename,
+        content_type=effective_ct,
+    )
+    presigned = await storage.create_presigned_put(
+        object_key=object_key,
+        content_type=effective_ct,
+        content_length=payload.file_size,
+        expires_seconds=DIRECT_UPLOAD_PRESIGN_EXPIRES_SEC,
+    )
+    if presigned is None:
+        return {"mode": "proxy"}
+
+    settings = get_settings()
+    clean_title = (Path(payload.filename.replace("\\", "/")).name or "上传素材")[:255]
+    clean_folder = (payload.folder or "").strip()[:80] or None
+    token_claims: dict[str, Any] = {
+        "sub": current_user.id,
+        "purpose": _DIRECT_UPLOAD_TOKEN_PURPOSE,
+        "exp": datetime.now(UTC) + timedelta(seconds=DIRECT_UPLOAD_TOKEN_EXPIRES_SEC),
+        "object_key": object_key,
+        "media_type": media_type,
+        "content_type": effective_ct,
+        "expected_size": payload.file_size,
+        "max_bytes": max_bytes,
+        "title": clean_title,
+        "space_type": eff_space,
+        "team_id": eff_team_id,
+        "folder": clean_folder,
+    }
+    upload_token = jwt.encode(
+        token_claims,
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+    return {
+        "mode": "direct",
+        "upload_url": presigned.upload_url,
+        "method": presigned.method,
+        "headers": presigned.headers,
+        "expires_seconds": presigned.expires_seconds,
+        "upload_token": upload_token,
+    }
+
+
+@router.post("/upload-complete", status_code=status.HTTP_201_CREATED)
+async def complete_asset_direct_upload(
+    payload: UploadCompleteRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str | None]:
+    """Verify a direct-uploaded object via HEAD and register it in the Asset Library."""
+    settings = get_settings()
+    try:
+        claims = jwt.decode(
+            payload.upload_token,
+            settings.jwt_secret_key,
+            algorithms=[settings.jwt_algorithm],
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(status_code=400, detail="上传凭证已过期，请重新上传") from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=400, detail="无效的上传凭证") from exc
+
+    if claims.get("purpose") != _DIRECT_UPLOAD_TOKEN_PURPOSE:
+        raise HTTPException(status_code=400, detail="无效的上传凭证类型")
+    if claims.get("sub") != current_user.id:
+        raise HTTPException(status_code=403, detail="无权确认其他用户的上传凭证")
+
+    object_key = str(claims.get("object_key") or "").strip()
+    expected_prefix = f"users/{current_user.id}/"
+    if not object_key or not object_key.startswith(expected_prefix) or ".." in object_key.split("/"):
+        raise HTTPException(status_code=400, detail="非法的上传对象路径")
+
+    media_type = str(claims.get("media_type") or "")
+    effective_ct = str(claims.get("content_type") or "application/octet-stream")
+    expected_size = int(claims.get("expected_size") or 0)
+    max_bytes = int(claims.get("max_bytes") or 0)
+    clean_title = str(claims.get("title") or "上传素材")[:255]
+    eff_space = str(claims.get("space_type") or "personal")
+    eff_team_id = claims.get("team_id")
+    clean_folder = claims.get("folder") or None
+
+    if media_type not in ("image", "video", "audio", "text") or max_bytes <= 0:
+        raise HTTPException(status_code=400, detail="上传凭证元数据异常")
+
+    # Idempotent retry support: if this exact object_key was already registered by the user, return it
+    existing = await db.scalar(select(Asset).where(Asset.object_key == object_key))
+    if existing is not None:
+        existing_meta = dict(existing.meta or {})
+        if existing_meta.get("user_id") != current_user.id:
+            raise HTTPException(status_code=403, detail="该对象已归属其他用户")
+        return {
+            "id": existing.id,
+            "media_type": existing.media_type,
+            "title": str(existing_meta.get("title") or clean_title),
+            "url": existing.public_url,
+            "thumbnail_url": existing.thumbnail_url or existing.public_url,
+        }
+
+    eff_space = eff_space if eff_space in ("personal", "team") else "personal"
+    if eff_space == "team":
+        eff_team_id = await resolve_team_id_for_asset_write(
+            db, current_user.id, str(eff_team_id) if eff_team_id else None, raise_http=True
+        )
+    else:
+        eff_team_id = None
+
+    storage = get_storage_provider()
+    head = await storage.head_object(object_key)
+    if head is None:
+        raise HTTPException(status_code=400, detail="文件尚未上传完成或已失效，请重新上传")
+
+    async def _cleanup_bad_upload() -> None:
+        try:
+            await storage.delete(object_key)
+        except Exception:
+            pass
+
+    if head.size <= 0:
+        await _cleanup_bad_upload()
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    if head.size > max_bytes:
+        await _cleanup_bad_upload()
+        max_mb = max_bytes // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
+    if expected_size > 0 and head.size != expected_size:
+        await _cleanup_bad_upload()
+        raise HTTPException(status_code=400, detail="上传文件大小与签名信息不一致，请重新上传")
+
+    actual_ct = (head.content_type or effective_ct).split(";", 1)[0].strip().lower()
+    if actual_ct in _DISALLOWED_UPLOAD_MIME_TYPES:
+        await _cleanup_bad_upload()
+        raise HTTPException(status_code=400, detail="不支持的文件格式")
+
+    public_url = storage.get_public_url(object_key)
+    thumbnail_url = (
+        storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
+    )
+
+    meta_dict: dict[str, Any] = {
+        "user_id": current_user.id,
+        "title": clean_title,
+        "space_type": eff_space,
+        "folder": clean_folder,
+        "saved": True,
+    }
+    if eff_team_id:
+        meta_dict["team_id"] = eff_team_id
+
+    asset = Asset(
+        canvas_id=None,
+        media_type=media_type,
+        storage_provider=storage.name,
+        object_key=object_key,
+        public_url=public_url,
+        thumbnail_url=thumbnail_url,
+        mime_type=effective_ct,
+        file_size=head.size,
+        meta=meta_dict,
+    )
+    db.add(asset)
+    await db.commit()
+    await db.refresh(asset)
+
+    return {
+        "id": asset.id,
+        "media_type": media_type,
+        "title": clean_title,
+        "url": public_url,
+        "thumbnail_url": thumbnail_url or public_url,
     }
 
 
