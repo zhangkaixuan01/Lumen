@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -9,7 +9,9 @@ import {
   Copy,
   ExternalLink,
   Film,
+  FlaskConical,
   FolderOpen,
+  GitBranch,
   Globe,
   Hash,
   ImageOff,
@@ -29,7 +31,11 @@ import {
   fetchAuditLogDetailApi,
 } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
+
+const AuditToEvalCaseModal = lazy(() => import('@/components/evals/AuditToEvalCaseModal'));
 import {
   buildPricingBreakdownRows,
   extractFullPromptText,
@@ -159,6 +165,8 @@ export function AuditDetailDrawer({
   const isOpen = Boolean(auditId);
   const presence = usePresence(isOpen, 220);
   const showToast = useRuntimeStore((s) => s.showToast);
+  const isAdmin = Boolean(useAuthStore((s) => s.user?.is_admin));
+  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
 
   const [detail, setDetail] = useState<AuditLogDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -166,6 +174,7 @@ export function AuditDetailDrawer({
   const [reloadTick, setReloadTick] = useState(0);
   const [vendorUsageOpen, setVendorUsageOpen] = useState(false);
   const [openingCanvas, setOpeningCanvas] = useState(false);
+  const [evalCaseModalOpen, setEvalCaseModalOpen] = useState(false);
   const reqSeqRef = useRef(0);
 
   useEscapeLayer(
@@ -184,6 +193,7 @@ export function AuditDetailDrawer({
       setError('');
       setLoading(false);
       setVendorUsageOpen(false);
+      setEvalCaseModalOpen(false);
     }
   }, [presence.mounted, isOpen]);
 
@@ -244,18 +254,30 @@ export function AuditDetailDrawer({
   const canvasTitle = detail ? getLogCanvasTitle(detail) : null;
   const nodeTitle = detail ? getLogNodeTitle(detail) : null;
   const actorName = detail ? getLogActorName(detail) : '—';
+  const isAgentTurnRecord = Boolean(
+    detail &&
+      (detail.action === 'agent_turn' || (detail.category === 'agent_chat' && !detail.action)),
+  );
+  const agentTurnSibling = !isAgentTurnRecord && detail?.run_id
+    ? relatedLogs.find(
+        (sib) =>
+          sib.id !== detail.id &&
+          (sib.action === 'agent_turn' || (sib.category === 'agent_chat' && !sib.action)),
+      ) ?? null
+    : null;
 
   return createPortal(
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="调用审计详情"
-      style={{ zIndex: LAYERS.MODAL }}
-      onClick={onClose}
-      className={`fixed inset-0 flex justify-end transition-opacity duration-200 ${
-        presence.active ? 'bg-scrim opacity-100 backdrop-blur-[3px]' : 'pointer-events-none opacity-0'
-      }`}
-    >
+    <>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="调用审计详情"
+        style={{ zIndex: LAYERS.MODAL }}
+        onClick={onClose}
+        className={`fixed inset-0 flex justify-end transition-opacity duration-200 ${
+          presence.active ? 'bg-scrim opacity-100 backdrop-blur-[3px]' : 'pointer-events-none opacity-0'
+        }`}
+      >
       <aside
         onClick={(e) => e.stopPropagation()}
         className={`flex h-full w-full max-w-[520px] flex-col border-l border-line-strong/80 bg-elevated/98 text-fg shadow-lm-lg backdrop-blur-2xl transition-transform duration-220 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
@@ -294,6 +316,24 @@ export function AuditDetailDrawer({
                         {detail.action}
                       </span>
                     )}
+                    {isAdmin && detail.agent_spec_version_tag && (
+                      <button
+                        type="button"
+                        title="在 Agent 评测中心查看该 Spec 版本详情"
+                        onClick={() => {
+                          onClose();
+                          enterAdminEvals(
+                            detail.agent_spec_version_id
+                              ? `tab=versions&version=${encodeURIComponent(detail.agent_spec_version_id)}`
+                              : 'tab=versions',
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full border border-accent/30 bg-accent-soft/75 px-2 py-0.5 font-mono text-[10.5px] font-medium text-accent transition-colors hover:bg-accent/15 cursor-pointer"
+                      >
+                        <GitBranch className="h-2.5 w-2.5" />
+                        <span>{detail.agent_spec_version_tag}</span>
+                      </button>
+                    )}
                   </div>
                   <div
                     title={detail.model_id}
@@ -330,6 +370,64 @@ export function AuditDetailDrawer({
               <Badge tone={detail.key_source === 'byok' ? 'accent' : 'neutral'}>
                 {detail.key_source === 'byok' ? '自备 Key (BYOK)' : '平台 Key'}
               </Badge>
+            </div>
+          )}
+
+          {/* Admin-Only Audit-to-Eval-Case Action Strip */}
+          {isAdmin && detail && (isAgentTurnRecord || agentTurnSibling) && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-line bg-panel px-3 py-2">
+              {isAgentTurnRecord ? (
+                detail.existing_eval_case_id ? (
+                  <>
+                    <span className="inline-flex items-center gap-1.5 text-[11.5px] text-ok">
+                      <FlaskConical className="h-3.5 w-3.5 shrink-0" />
+                      <span>该对话记录已沉淀为回归评测用例</span>
+                    </span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon={<ArrowUpRight className="h-3.5 w-3.5" />}
+                      onClick={() => {
+                        onClose();
+                        enterAdminEvals(
+                          detail.existing_eval_case_id
+                            ? `tab=datasets&case=${encodeURIComponent(detail.existing_eval_case_id)}`
+                            : 'tab=datasets',
+                        );
+                      }}
+                    >
+                      已转入回归集（去查看）
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <span className="inline-flex items-center gap-1.5 text-[11.5px] text-fg-muted">
+                      <FlaskConical className="h-3.5 w-3.5 shrink-0 text-accent" />
+                      <span>沉淀线上 Case 到沙盒回归集</span>
+                    </span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon={<FlaskConical className="h-3.5 w-3.5" />}
+                      onClick={() => setEvalCaseModalOpen(true)}
+                    >
+                      加入回归评测集
+                    </Button>
+                  </>
+                )
+              ) : agentTurnSibling ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectAuditId(agentTurnSibling.id)}
+                  className="inline-flex w-full items-center justify-between gap-2 text-left text-[11.5px] font-medium text-accent hover:underline cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <FlaskConical className="h-3.5 w-3.5 shrink-0" />
+                    <span>切换到主对话记录后可转入评测集 →</span>
+                  </span>
+                  <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+                </button>
+              ) : null}
             </div>
           )}
         </header>
@@ -769,7 +867,24 @@ export function AuditDetailDrawer({
           ) : null}
         </div>
       </aside>
-    </div>,
+      </div>
+
+      {isAdmin && evalCaseModalOpen && (
+        <Suspense fallback={null}>
+          <AuditToEvalCaseModal
+            open={evalCaseModalOpen}
+            auditId={auditId ?? detail?.id ?? null}
+            onClose={() => setEvalCaseModalOpen(false)}
+            onSelectAuditId={onSelectAuditId}
+            onCreated={(created) => {
+              setDetail((prev) =>
+                prev ? { ...prev, existing_eval_case_id: created.id } : prev,
+              );
+            }}
+          />
+        </Suspense>
+      )}
+    </>,
     document.body,
   );
 }

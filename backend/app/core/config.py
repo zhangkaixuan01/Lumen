@@ -111,6 +111,23 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
 
+    # --- Agent Evals & Spec Governance (dedicated eval credentials — isolated from user BYOK) ---
+    eval_deepseek_api_key: str = ""
+    eval_volcengine_ark_api_key: str = ""
+    eval_volcengine_speech_api_key: str = ""
+    eval_dashscope_api_key: str = ""
+    eval_openai_api_key: str = ""
+    eval_openai_base_url: str = ""
+    eval_dashscope_endpoint: str = ""
+    eval_default_candidate_model: str = "deepseek:deepseek-flash"
+    eval_default_judge_model: str = "deepseek:deepseek-v4-pro"
+    eval_default_concurrency: int = 4
+    eval_max_cost_cny_per_run: float = 20.0
+    eval_max_total_tokens_per_run: int = 2_000_000
+    eval_trial_timeout_sec: int = 180
+    eval_judge_timeout_sec: int = 60
+    git_commit_sha: str = ""
+
     @model_validator(mode="after")
     def _validate_jwt_secret_in_non_dev(self) -> Settings:
         if self.app_env not in ("development", "dev", "test", "local"):

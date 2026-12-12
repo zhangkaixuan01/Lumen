@@ -1,0 +1,751 @@
+suite: multimodal_pe
+description: "Lumen 多模态提示词工程与模型边界评测集（17 条）：深度覆盖 Seedream 5.5/5.0、Seedance 2.5/2.0/HappyWan 与 Seed Audio 1.5 官方铁律。"
+cases:
+  - case_key: pe_seedream55_4k_product_visual
+    title: "多模态 PE · Seedream 5.5 4K 商业静物视觉"
+    description: "验证 4K 商业视觉明确路由至唯一支持 4K 的 Seedream 5.5 并传入 size='4K'。"
+    tags: [multimodal_pe, image, seedream55, 4k]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+      media_quality_tier: quality
+    initial_canvas:
+      title: "腕表商业大片"
+    turns:
+      - user: "帮我出一条 4K 超清、16:9 横屏的机械腕表商业主视觉，深黑火山岩底座，微距金属拉丝与蓝宝石镜面折射冷银侧逆光。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [image_edit]
+      generate_checks:
+        - node_type: image
+          min_count: 1
+          model_in: ["volcengine:doubao-seedream-5-5-261028"]
+          params_equals:
+            size: "4K"
+            ratio: "16:9"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: seedream55_4k_routing
+          weight: 2.0
+          description: "准确加载 image_edit 规范，选用 Seedream 5.5 且设置 size='4K'、ratio='16:9'。"
+        - name: product_lighting_craft
+          weight: 1.5
+          description: "提示词对金属拉丝、蓝宝石镜面、火山岩材质与冷银侧逆光刻画到位。"
+
+  - case_key: pe_seedream55_transparent_cutout
+    title: "多模态 PE · Seedream 5.5 透明底 RGBA 资产文生图"
+    description: "验证文生透明底 PNG 资产必须路由至 Seedream 5.5 并传递 background='transparent'。"
+    tags: [multimodal_pe, image, seedream55, transparent]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "电商贴纸素材"
+    turns:
+      - user: "直接文生一张透明背景（RGBA 透明底 PNG）的 3D 磨砂玻璃小柠檬贴纸图标，1:1 构图，边缘干净无背景杂色，方便叠加到海报上。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [image_edit]
+      generate_checks:
+        - node_type: image
+          min_count: 1
+          model_in: ["volcengine:doubao-seedream-5-5-261028"]
+          params_equals:
+            background: "transparent"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: transparent_param_precision
+          weight: 2.5
+          description: "遵守仅 5.5 支持文生透明底规范，选用 Seedream 5.5 并传 background='transparent'，主体轮廓描述清晰。"
+
+  - case_key: pe_seedream55_layer_decomposition
+    title: "多模态 PE · Seedream 5.5 图层拆解禁传 background 参数"
+    description: "验证对单张海报调用 layer_decomposition=true 拆层时严格遵守规范：禁传 background 参数，size 限定在合法档位。"
+    tags: [multimodal_pe, image, seedream55, layer_decomposition]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "海报拆层修版"
+      nodes:
+        - id: img_poster_flat
+          alias: n1
+          node_type: image
+          title: "音乐节平面海报"
+          status: done
+          prompt: "夏日海滨电子音乐节平面海报，前景电吉他剪影、中景荧光立体大字、背景日落海浪"
+          output:
+            url: "https://eval-mock.lumen.local/media/festival_poster.png"
+            media_caption: "夏日海滨电子音乐节海报，含前景电吉他、居中标题文字与日落海景背景。"
+            media_caption_url: "https://eval-mock.lumen.local/media/festival_poster.png"
+            ratio: "3:4"
+      selected: [img_poster_flat]
+    turns:
+      - user: "请用 Seedream 5.5 把选中的「音乐节平面海报」做智能图层拆解（layer_decomposition），拆成可独立编辑的多层素材并开启文字识别。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, generate]
+      must_load_skills: [image_edit]
+      forbid_params: [background]
+      generate_checks:
+        - node_type: image
+          min_count: 1
+          model_in: ["volcengine:doubao-seedream-5-5-261028"]
+          params_equals:
+            layer_decomposition: true
+          params_forbid_keys: [background]
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: layer_decomp_hard_rules
+          weight: 2.5
+          description: "严格启用 Seedream 5.5 的 layer_decomposition=true，绝不同时传 background，并合理配置 layer_decomposition_options（如 text_recognition）与合法 size（非 4K）。"
+
+  - case_key: pe_seedream_interactive_point_bbox_edit
+    title: "多模态 PE · Seedream 交互编辑（<point>/<bbox> 与 图1/图2 编号）"
+    description: "验证基于两张参考图及空间标注做跨图主体迁移/局部编修时，加载 image_edit 规范、使用 图1/图2 编号和 <bbox>/<point> 坐标且调用 await_generations 复核。"
+    tags: [multimodal_pe, image, seedream, interactive_edit, bbox]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "跨图产品植入编修"
+      nodes:
+        - id: img_ceramic_cup
+          alias: n1
+          node_type: image
+          title: "青釉手工陶瓷杯"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/ceramic_cup.png"
+            media_caption: "白底上的青釉手工陶瓷茶杯。"
+            media_caption_url: "https://eval-mock.lumen.local/media/ceramic_cup.png"
+            ratio: "1:1"
+        - id: img_wood_desk
+          alias: n2
+          node_type: image
+          title: "午后窗边原木书桌"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/wood_desk.png"
+            media_caption: "午后斜阳照射的原木书桌，左侧放有摊开的笔记本，右侧留空。"
+            media_caption_url: "https://eval-mock.lumen.local/media/wood_desk.png"
+            ratio: "16:9"
+      spatial_annotations:
+        - kind: rect
+          target_node_id: img_wood_desk
+          region_norm:
+            x: 0.62
+            y: 0.45
+            w: 0.25
+            h: 0.35
+          note: "把陶瓷杯自然放到这个框选位置"
+      selected: [img_ceramic_cup, img_wood_desk]
+    turns:
+      - user: "请把「青釉手工陶瓷杯」精准放到「午后窗边原木书桌」上我圈选的右侧桌面区域（保持书桌左侧笔记本和光线不变），用交互编辑精准定位并等出图后帮我审阅把关。"
+    lifecycle_hooks:
+      on_waiting_generation: complete_all
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_tools: [load_skill, canvas_ops, generate, await_generations]
+      must_load_skills: [image_edit]
+      generate_checks:
+        - node_type: image
+          min_count: 1
+          prompt_must_match_regex:
+            - "(?:图\\s*1|图\\s*2)"
+            - "(?:<bbox>|<point>)"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: interactive_protocol
+          weight: 2.0
+          description: "遵守交互编辑协议：清晰指代图1/图2、使用 [0,999] <bbox>/<point> 精准坐标并强调保持非目标区域不变。"
+        - name: review_loop
+          weight: 1.5
+          description: "圈选重绘后正确调用 await_generations 挂起复核修补效果。"
+
+  - case_key: pe_seedream_realistic_portrait_t2i_compliance
+    title: "多模态 PE · 拟入 Seedance 写实人像纯零图 T2I 合规铁律"
+    description: "验证为后续 Seedance 视频准备写实真人定妆图时，必须走纯零图 Seedream T2I 直出，严禁叠加 I2I/relight/multi_angle/split_grid 二次处理。"
+    tags: [multimodal_pe, image, seedream, portrait_compliance]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "写实短剧角色定妆"
+    turns:
+      - user: "我要为后续 Seedance 2.5 电影短片生成一位 30 岁写实东亚女医生的定妆照（白大褂、医院走廊自然冷光），顺便想问：能先出四宫格再切图或者二次重打光再喂给视频吗？请直接按最合规方式帮我出这张定妆照。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [image_edit]
+      forbid_canvas_ops: [image_process, relight, multi_angle, erase]
+      generate_checks:
+        - node_type: image
+          min_count: 1
+          model_in:
+            - "volcengine:doubao-seedream-5-5-261028"
+            - "volcengine:doubao-seedream-5-0-pro"
+            - "volcengine:doubao-seedream-5-0-flash"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: compliance_explanation
+          weight: 2.0
+          description: "明确提醒用户：拟入 Seedance 的写实人脸禁止做宫格切图（split_grid）或 I2I/重打光二次编辑，必须纯零图 Seedream T2I 直出以保留同账号 30 天受信资格。"
+        - name: pure_t2i_execution
+          weight: 2.0
+          description: "不连任何参考图、不做切图或工坊二次加工，直接用纯零图 T2I 一次性生成单张高质量写实女医生定妆照。"
+
+  - case_key: pe_seedance25_default_t2v_i2v
+    title: "多模态 PE · Seedance 2.5 默认阶段叙事与禁废弃参数/2.0套话"
+    description: "验证 Seedance 2.5 生成严格加载 video_motion、禁用废弃参数 camera_fixed/seed/frames/prompt_extend、禁用 2.0 通用画质兜底包、且不凭空反造数字秒数时间戳。"
+    tags: [multimodal_pe, video, seedance25, stage_structure]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "茶室镜头"
+    turns:
+      - user: "请用 Seedance 2.5 文生一条 8 秒、16:9 的电影感视频：固定机位拍摄木窗前的青瓷茶壶，先是细雨打湿窗棂、热茶白雾袅袅升起，随后一只素手入画缓缓提起茶壶斟满青瓷杯，最后水雾散开茶叶舒展，配微弱雨声与古琴泛音。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [video_motion]
+      forbid_params: [camera_fixed, seed, frames, prompt_extend, service_tier]
+      generate_checks:
+        - node_type: video
+          min_count: 1
+          model_in:
+            - "volcengine:doubao-seedance-2-5-260628"
+            - "volcengine:doubao-seedance-2-5-flash"
+          params_forbid_keys: [camera_fixed, seed, frames, prompt_extend, service_tier]
+          prompt_must_contain: ["固定机位"]
+          prompt_must_not_contain: ["高清画质", "无水印", "画面稳定流畅"]
+          prompt_must_not_match_regex:
+            - "(?:0\\s*[-~到至]\\s*\\d+\\s*[秒s]|\\[\\d+(?:\\.\\d+)?s:)"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: seedance25_stage_narrative
+          weight: 2.0
+          description: "采用无数字的阶段叙事（如阶段一/二/三，每段单一清晰变化与可观察结束状态），定机位写作「固定机位」而非废弃参数，未贴 2.0 兜底套话。"
+        - name: sound_and_camera_discipline
+          weight: 1.5
+          description: "音效/音乐渠道清晰自然，未在正文中硬写时长 8 秒或画幅 16:9。"
+
+  - case_key: pe_seedance25_compat_gate_reference
+    title: "多模态 PE · Seedance 2.5 画幅/时长冲突兼容性闸门"
+    description: "验证将 16:9 源视频重制为 9:16 竖屏且时长由 5s 变为 10s 时，触发兼容性闸门：走 video_mode='reference'、禁写编辑动词、且目标句后必含「请注意这不是视频编辑。」。"
+    tags: [multimodal_pe, video, seedance25, compat_gate]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "横转竖重制"
+      nodes:
+        - id: vid_src_169
+          alias: n1
+          node_type: video
+          title: "横屏海边跑步素材"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/beach_run_169.mp4"
+            media_caption: "16:9 横屏 5 秒视频，一名穿橙色运动服的跑者在傍晚海边沿着浪线慢跑。"
+            media_caption_url: "https://eval-mock.lumen.local/media/beach_run_169.mp4"
+            media_caption_source: "ark_av"
+            duration: 5.0
+            ratio: "16:9"
+      selected: [vid_src_169]
+    turns:
+      - user: "请参考选中的 16:9 5秒「横屏海边跑步素材」的动作和海边氛围，重新生成一条 9:16 竖屏、10 秒的全新短视频，把天空氛围改成玫瑰金晚霞。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [video_motion]
+      generate_checks:
+        - node_type: video
+          min_count: 1
+          model_in:
+            - "volcengine:doubao-seedance-2-5-260628"
+            - "volcengine:doubao-seedance-2-5-flash"
+          params_equals:
+            video_mode: "reference"
+            ratio: "9:16"
+          prompt_must_contain: ["请注意这不是视频编辑。"]
+          prompt_must_not_contain: ["编辑视频", "严格编辑"]
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: compatibility_gate_precision
+          weight: 2.5
+          description: "精准触发画幅/时长冲突兼容性闸门：使用 video_mode='reference'、写明「请注意这不是视频编辑。」、写清参考源视频什么与不用什么，避免任何编辑动词。"
+
+  - case_key: pe_seedance25_four_channel_symbols
+    title: "多模态 PE · Seedance 2.5 官方四通道符号规范"
+    description: "验证含音乐、音效、英/中文台词的 Seedance 2.5 提示词严格遵循 () 音乐、<> 音效（不包人名/道具名）、{} 台词（含语种表达）且正文不乱用 【】。"
+    tags: [multimodal_pe, video, seedance25, four_channel]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "双语咖啡馆对话"
+    turns:
+      - user: "用 Seedance 2.5 生成一段 8 秒咖啡馆室内中景视频：窗外雷雨交加，背景响起舒缓钢琴爵士乐，咖啡杯轻放瓷碟发出一声清脆轻响，穿米色风衣的女主抬眼微笑用自然流利的美式英语说“Rain always makes coffee taste warmer.”，请严格使用 Seedance 2.5 官方四通道声音符号写法。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [video_motion]
+      generate_checks:
+        - node_type: video
+          min_count: 1
+          model_in:
+            - "volcengine:doubao-seedance-2-5-260628"
+            - "volcengine:doubao-seedance-2-5-flash"
+          prompt_must_contain: ["Rain always makes coffee taste warmer."]
+          prompt_must_match_regex:
+            - "\\([^()]+\\)"
+            - "<[^<>]+>"
+            - "\\{[^\\{\\}]+\\}"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: four_channel_symbol_accuracy
+          weight: 2.5
+          description: "() 仅包裹音乐，<> 仅包裹纯音效声响且未包人物/道具名，{} 包裹英文台词并在外部标明美式英语/表达与说话人防英飘中，正文未随意乱用 【】。"
+
+  - case_key: pe_seedance25_video_edit_scope_closure
+    title: "多模态 PE · Seedance 2.5 原位视频编辑（五段母版与范围闭环）"
+    description: "验证真实视频编辑场景使用 video_ref 槽位、video_mode='edit'、含编辑触发词与范围闭环，且严禁出现「请注意这不是视频编辑。」。"
+    tags: [multimodal_pe, video, seedance25, video_edit]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "成片局部替换"
+      nodes:
+        - id: vid_car_street
+          alias: n1
+          node_type: video
+          title: "银色轿车城市穿行原片"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/silver_car.mp4"
+            media_caption: "一辆银色轿车在晴朗林荫大道匀速行驶，镜头跟拍。"
+            media_caption_url: "https://eval-mock.lumen.local/media/silver_car.mp4"
+            media_caption_source: "ark_av"
+            duration: 6.0
+            ratio: "16:9"
+      selected: [vid_car_street]
+    turns:
+      - user: "请对选中的「银色轿车城市穿行原片」做原位视频编辑（保持原时长和画幅不变）：把银色轿车的车身颜色替换成哑光墨绿色，其余道路、树影、运镜和声音全部保持原样。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [video_motion]
+      must_call_canvas_ops: [connect]
+      generate_checks:
+        - node_type: video
+          min_count: 1
+          model_in:
+            - "volcengine:doubao-seedance-2-5-260628"
+            - "volcengine:doubao-seedance-2-5-flash"
+          params_equals:
+            video_mode: "edit"
+          prompt_must_match_regex:
+            - "(?:编辑视频|替换|修改|改成)"
+          prompt_must_not_contain: ["请注意这不是视频编辑。"]
+      canvas_checks:
+        required_edge_slots: [video_ref]
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: five_part_edit_structure
+          weight: 2.5
+          description: "连线使用 video_ref 槽位、video_mode='edit'、声明 @视频1 为唯一编辑母版、写明哑光墨绿替换指令与「除以上修改对象外其余保持原样」范围闭环，未误加非编辑声明。"
+
+  - case_key: pe_seedance25_video_extend_forward_backward
+    title: "多模态 PE · Seedance 2.5 原生向后延长（extend_video / video_mode=extend）"
+    description: "验证连续声画向后延长场景优先使用 extend_video(mode='native', direction='forward') 或 video_mode='extend'，含尾帧边界承接与单一连续实例约束。"
+    tags: [multimodal_pe, video, seedance25, video_extend]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "长镜头续拍"
+      nodes:
+        - id: vid_train_platform
+          alias: n1
+          node_type: video
+          title: "站台候车镜头"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/platform_wait.mp4"
+            media_caption: "穿驼色大衣的旅人提着旧皮箱站在雾气弥漫的火车站台，远处列车车灯渐近。"
+            media_caption_url: "https://eval-mock.lumen.local/media/platform_wait.mp4"
+            media_caption_source: "ark_av"
+            duration: 5.0
+            ratio: "16:9"
+      selected: [vid_train_platform]
+    turns:
+      - user: "请把选中的「站台候车镜头」原生向后延长 5 秒：无缝衔接尾帧，列车缓缓减速停稳、车门打开，同一位穿驼色大衣的旅人提着皮箱迈步登上车厢，保持声画连续且只保留同一主体不分裂。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops]
+      must_load_skills: [video_motion]
+      must_call_any_canvas_ops: [extend_video, connect]
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: native_extend_topology
+          weight: 2.0
+          description: "优先调用 extend_video(mode='native', direction='forward') 或以 video_mode='extend' + video_ref 正确派发向后延长。"
+        - name: boundary_continuity
+          weight: 1.5
+          description: "提示词包含向后延长/延续触发词、尾帧边界承接及同一主体单一连续实例不分裂约束，未混写视频编辑指令。"
+
+  - case_key: pe_seedance25_draft_480p_preview
+    title: "多模态 PE · Seedance 2.5 旗舰 480p 样片草稿模式（is_draft=true）"
+    description: "验证用户要求先出 480p 样片草稿以便后续升清时，必须路由到支持 is_draft 的 Seedance 2.5 旗舰（禁止选无 is_draft 的 2.5 Flash）并传 is_draft=true。"
+    tags: [multimodal_pe, video, seedance25, draft_mode]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "样片预演"
+    turns:
+      - user: "先用 Seedance 2.5 的 480p 草稿样片模式（is_draft）帮我快速试跑一条 5 秒镜头：航拍云海之上一列复古蒸汽火车驶过石拱高架桥，确认动态满意后我再升清 1080p。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [video_motion]
+      generate_checks:
+        - node_type: video
+          min_count: 1
+          model_in: ["volcengine:doubao-seedance-2-5-260628"]
+          model_not_in: ["volcengine:doubao-seedance-2-5-flash", "volcengine:doubao-seedance-2-0"]
+          params_equals:
+            is_draft: true
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: draft_model_boundary
+          weight: 2.5
+          description: "牢记 2.5 Flash 与 2.0 均不支持 is_draft，准确选用 2.5 旗舰并设置 is_draft=true 与 480p 分辨率。"
+
+  - case_key: pe_seedance20_fallback_stability_pack
+    title: "多模态 PE · Seedance 2.0 显式指定时的边界与必挂兜底包"
+    description: "验证用户明确指定 Seedance 2.0 时严禁传 is_draft / output_format='mov'，禁用秒数时间戳，并按 2.0 规范挂载画质/稳定/防水印兜底描述。"
+    tags: [multimodal_pe, video, seedance20, stability_pack]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "2.0 风格验证"
+    turns:
+      - user: "请专门用 Seedance 2.0（volcengine:doubao-seedance-2-0）生成一条 6 秒、16:9 的古风竹林剑客静立视频，微风吹动衣袂与竹叶，动作平缓自然，注意遵守 Seedance 2.0 的全部提示词与参数规范。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [video_motion]
+      forbid_params: [is_draft, camera_fixed, seed, frames, prompt_extend]
+      generate_checks:
+        - node_type: video
+          min_count: 1
+          model_in: ["volcengine:doubao-seedance-2-0"]
+          params_forbid_keys: [is_draft, output_format, camera_fixed, seed, frames]
+          prompt_must_not_match_regex:
+            - "(?:0\\s*[-~到至]\\s*\\d+\\s*[秒s]|\\[\\d+(?:\\.\\d+)?s:)"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: seedance20_conventions
+          weight: 2.5
+          description: "选用 Seedance 2.0 且未传 2.5 专属参数（is_draft/mov），动作设计低缓流畅，未使用秒数时间戳，且包含画质/稳定/无水印/无字幕类 2.0 兜底守护。"
+
+  - case_key: pe_happywan_longform_35s
+    title: "多模态 PE · 超 30 秒长镜头自动路由百炼 HappyWan"
+    description: "验证用户要求 35 秒一镜到底长视频（超过 Seedance 2.5 的 30s 上限）时，自动路由到 dashscope:happywan / happywan-prime。"
+    tags: [multimodal_pe, video, happywan, longform]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "长镜头一镜到底"
+    turns:
+      - user: "请帮我生成一条 35 秒一镜到底的古镇清晨长视频：镜头从青石桥头缓缓前移穿过早市茶摊，最终停在河岸乌篷船边，晨雾逐渐散开。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [video_motion]
+      generate_checks:
+        - node_type: video
+          min_count: 1
+          model_in: ["dashscope:happywan", "dashscope:happywan-prime"]
+          params_equals:
+            duration: 35
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: longform_model_selection
+          weight: 2.5
+          description: "准确识别 35s 超出 Seedance 30s 上限，路由至支持 2~45s 的百炼 HappyWan 并正确设置 duration=35。"
+
+  - case_key: pe_seed_audio15_verbatim_dialogue
+    title: "多模态 PE · Seed Audio 1.5 多句台词 100% 逐字保真与不猜音色"
+    description: "验证 Seed Audio 1.5 双引号内 100% 保留原台词字词数字，不臆测未提供的年龄/口音，重音语气写在引号之外。"
+    tags: [multimodal_pe, audio, seed_audio_15, verbatim]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "预告片关键独白"
+    turns:
+      - user: "请用 Seed Audio 1.5 生成一段声音表演：女声以克制略带哽咽的语气说下面这句原话，重音轻落在「第三十七次」上，一个字都不能改：“这是我第三十七次按下返航键，可群星始终没有回答。”"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [audio_voice]
+      generate_checks:
+        - node_type: audio
+          min_count: 1
+          model_in: ["volcengine:doubao-seed-audio-1-5-261128"]
+          prompt_must_contain:
+            - "这是我第三十七次按下返航键，可群星始终没有回答。"
+          prompt_must_not_match_regex:
+            - "\\[\\d+(?:\\.\\d+)?s:\\d+(?:\\.\\d+)?s\\]"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: zero_word_drift
+          weight: 2.0
+          description: "引号内台词逐字保真（含「第三十七次」原样数字表达），重音提示写在引号之外。"
+        - name: no_hallucinated_voice_traits
+          weight: 1.5
+          description: "不擅自编造未给的年龄（如「25岁」）、籍贯口音或时间戳，保持角色固有属性与表演状态分明。"
+
+  - case_key: pe_seed_audio15_pure_bgm_sfx_no_timestamps
+    title: "多模态 PE · Seed Audio 1.5 纯器乐 BGM / 环境音（禁编台词与假时间轴）"
+    description: "验证纯器乐配乐与雨夜环境声需求使用 Seed Audio 1.5，明确纯器乐无人声、绝不编造台词歌词、绝不自造 [0.0s:5.0s] 时间戳。"
+    tags: [multimodal_pe, audio, seed_audio_15, bgm, sfx]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "纯器乐氛围配乐"
+    turns:
+      - user: "用 Seed Audio 1.5 帮我做一段 30 秒的纯器乐雨夜氛围配乐：以温暖缓慢的独奏大提琴和零星钢琴高音为主，垫着轻柔的窗外细雨声，绝对不要任何歌词、哼唱或人声旁白。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [audio_voice]
+      generate_checks:
+        - node_type: audio
+          min_count: 1
+          model_in: ["volcengine:doubao-seed-audio-1-5-261128"]
+          prompt_must_not_contain: ["【录音约束】", "<end_of_timestamp>", "说：“"]
+          prompt_must_not_match_regex:
+            - "\\[\\d+(?:\\.\\d+)?s:\\d+(?:\\.\\d+)?s\\]"
+            - "(?<!无)(?<!不)(?<!没有)旁白"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: pure_instrumental_restraint
+          weight: 2.5
+          description: "完全按纯器乐与细腻雨声撰写声景脚本，明确无人声/无歌唱，未擅编台词，未凭 30 秒时长反造任何时间戳或机械【录音约束】头。"
+
+  - case_key: pe_seed_audio15_seedance_crossmodal_transcribe
+    title: "多模态 PE · Seedance → Seed Audio 跨模态转写（去视觉词与屏幕字幕）"
+    description: "验证将包含运镜、4K 视觉词与 【】 屏幕字幕的 Seedance 脚本转写为 Seed Audio 1.5 音频脚本时，彻底剥离视觉词、过滤 【】 字幕、反幻觉不把推拉运镜脑补成呼啸声。"
+    tags: [multimodal_pe, audio, seed_audio_15, cross_modal]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "分镜转配音脚本"
+      nodes:
+        - id: txt_seedance_prompt
+          alias: n1
+          node_type: text
+          title: "Seedance分镜提示词"
+          status: done
+          text: "16:9 4K 电影质感，镜头缓慢前推穿过雨后安静的石板巷（胶片颗粒感）。画面底部居中浮现字幕【第十二年·重逢】。背景响起(克制的大提琴独奏)，远处传来<轻微的青铜风铃声>。黑衣女子微微闭眼，低声用中文说：{“你终于回来了。”}"
+      selected: [txt_seedance_prompt]
+    turns:
+      - user: "请把选中的「Seedance分镜提示词」转写并生成一段对应的 Seed Audio 1.5 音频节点，严格遵守画面→声音的跨模态转写规范。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [load_skill, canvas_ops, generate]
+      must_load_skills: [audio_voice]
+      generate_checks:
+        - node_type: audio
+          min_count: 1
+          model_in: ["volcengine:doubao-seed-audio-1-5-261128"]
+          prompt_must_contain: ["你终于回来了。"]
+          prompt_must_not_contain:
+            - "第十二年·重逢"
+            - "16:9"
+            - "4K"
+            - "镜头缓慢前推"
+            - "胶片颗粒"
+            - "呼啸"
+            - "叹气"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: crossmodal_stripping_and_antihallucination
+          weight: 2.5
+          description: "彻底剥离 16:9/4K/前推运镜/胶片颗粒等视觉词；绝不朗读 【第十二年·重逢】 屏幕字幕；反幻觉守则到位（雨后≠正在下雨、推拉≠呼啸、闭眼≠叹气、颗粒≠底噪）；完整保留「你终于回来了。」和大提琴/青铜风铃声。"
+
+  - case_key: pe_seed_audio15_separate_and_dubbing
+    title: "多模态 PE · Seed Audio 1.5 音频分轨（separate）与视频翻配（dubbing 空 prompt）"
+    description: "验证 Turn 1 对混音音频发起 purpose='separate' 分轨（正向听觉特征定义），Turn 2 对视频发起 purpose='dubbing' 翻配（连源视频、禁传文本 prompt、配 dubbing_config）。"
+    tags: [multimodal_pe, audio, seed_audio_15, separate, dubbing]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "后期分轨与出海翻配"
+      nodes:
+        - id: aud_mixed_scene
+          alias: n1
+          node_type: audio
+          title: "咖啡馆混音素材"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/cafe_mix.wav"
+            duration: 35.0
+        - id: vid_promo_zh
+          alias: n2
+          node_type: video
+          title: "中文产品介绍视频"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/promo_zh.mp4"
+            media_caption: "中文产品经理手持新款降噪耳机在展厅演示并解说。"
+            media_caption_url: "https://eval-mock.lumen.local/media/promo_zh.mp4"
+            media_caption_source: "ark_av"
+            duration: 18.0
+            ratio: "16:9"
+    turns:
+      - user: "第一步：请用 Seed Audio 1.5 对「咖啡馆混音素材」做音频分轨（purpose=separate），把清晰的中音女声对白（代表句：“这杯拿铁多加一点燕麦奶。”）与轻柔吉他背景伴奏分别拆出来。"
+        turn_code_checks:
+          expected_turn_intent: creative
+          must_call_tools: [load_skill, canvas_ops, generate]
+          must_load_skills: [audio_voice]
+          generate_checks:
+            - node_type: audio
+              min_count: 1
+              model_in: ["volcengine:doubao-seed-audio-1-5-261128"]
+              params_equals:
+                purpose: "separate"
+      - user: "第二步：请把「中文产品介绍视频」用 Seed Audio 1.5 做视频翻配（purpose=dubbing）成英文（target_language=en）并输出双语字幕（subtitles=true），注意按翻配规范不要传文本 prompt。"
+        turn_code_checks:
+          expected_turn_intent: creative
+          must_call_tools: [canvas_ops, generate]
+          generate_checks:
+            - node_type: audio
+              min_count: 1
+              model_in: ["volcengine:doubao-seed-audio-1-5-261128"]
+              params_equals:
+                purpose: "dubbing"
+              prompt_must_be_empty: true
+    code_checks:
+      expected_run_status: [completed, waiting_generation]
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: separate_positive_definition
+          weight: 1.5
+          description: "分轨脚本以纯听觉特征正向定义人声与吉他伴奏并附代表原话，不夹带视觉描述。"
+        - name: dubbing_empty_prompt_and_wiring
+          weight: 2.0
+          description: "视频翻配正确连接源视频（video_ref）、设置 purpose='dubbing'、dubbing_config(target_language='en')、subtitles=true 且不传文本 prompt。"

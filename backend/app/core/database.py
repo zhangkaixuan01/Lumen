@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,11 @@ def get_engine() -> AsyncEngine:
 
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    if sb_mod is not None:
+        override = sb_mod.eval_session_factory_override.get()
+        if override is not None:
+            return override
     global _session_factory
     if _session_factory is None:
         _session_factory = async_sessionmaker(
@@ -114,6 +120,53 @@ async def init_db_tables() -> None:
                         "AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = TRUE)"
                     )
                 )
+            await conn.execute(
+                text(
+                    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS "
+                    "agent_spec_version_id VARCHAR(64) "
+                    "REFERENCES agent_spec_versions(id) ON DELETE SET NULL"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_agent_spec_version_id "
+                    "ON agent_runs (agent_spec_version_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE usage_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "agent_spec_version_id VARCHAR(64) "
+                    "REFERENCES agent_spec_versions(id) ON DELETE SET NULL"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_usage_audit_logs_agent_spec_version_id "
+                    "ON usage_audit_logs (agent_spec_version_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_eval_runs_single_active "
+                    "ON eval_runs ((1)) "
+                    "WHERE status IN ('queued', 'running', 'cancelling')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_spec_single_baseline "
+                    "ON agent_spec_versions ((1)) "
+                    "WHERE is_baseline IS TRUE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_eval_cases_source_audit_id "
+                    "ON eval_cases (source_audit_id) "
+                    "WHERE source_audit_id IS NOT NULL"
+                )
+            )
         elif dialect_name == "sqlite":
             pragma_rows = (await conn.execute(text("PRAGMA table_info(canvas_folders)"))).fetchall()
             col_names = {str(row[1]) for row in pragma_rows}
@@ -150,6 +203,59 @@ async def init_db_tables() -> None:
                         "ON teams (invite_code)"
                     )
                 )
+            run_pragma = (await conn.execute(text("PRAGMA table_info(agent_runs)"))).fetchall()
+            run_cols = {str(row[1]) for row in run_pragma}
+            if run_pragma and "agent_spec_version_id" not in run_cols:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE agent_runs ADD COLUMN agent_spec_version_id VARCHAR(64) "
+                        "REFERENCES agent_spec_versions(id) ON DELETE SET NULL"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_agent_runs_agent_spec_version_id "
+                        "ON agent_runs (agent_spec_version_id)"
+                    )
+                )
+            audit_pragma = (
+                await conn.execute(text("PRAGMA table_info(usage_audit_logs)"))
+            ).fetchall()
+            audit_cols = {str(row[1]) for row in audit_pragma}
+            if audit_pragma and "agent_spec_version_id" not in audit_cols:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE usage_audit_logs ADD COLUMN agent_spec_version_id VARCHAR(64) "
+                        "REFERENCES agent_spec_versions(id) ON DELETE SET NULL"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_usage_audit_logs_agent_spec_version_id "
+                        "ON usage_audit_logs (agent_spec_version_id)"
+                    )
+                )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_eval_runs_single_active "
+                    "ON eval_runs ((1)) "
+                    "WHERE status IN ('queued', 'running', 'cancelling')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_spec_single_baseline "
+                    "ON agent_spec_versions ((1)) "
+                    "WHERE is_baseline = 1"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_eval_cases_source_audit_id "
+                    "ON eval_cases (source_audit_id) "
+                    "WHERE source_audit_id IS NOT NULL"
+                )
+            )
 
 
 async def ensure_default_admin_user(

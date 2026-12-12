@@ -165,6 +165,7 @@ flowchart TB
 - **Default Superadmin Bootstrap & Mandatory First-Login Password Change**: Only on a completely empty database (`users` table empty) does Lumen automatically bootstrap superadmin `admin` with default password `admin` (overrideable via `BOOTSTRAP_ADMIN_PASSWORD` in `.env`) and `must_change_password=True`. All business APIs enforce a `403 PASSWORD_CHANGE_REQUIRED` hard gate until the user sets a new ≥ 6 non-whitespace character password; non-empty databases never auto-recreate or re-promote `admin`. Changing a password immediately invalidates older JWTs, and all users can update passwords anytime in **Settings → Profile**.
 - **Transparent Budgets & Human-in-the-Loop Approvals**: Live context-window meter, KV-cache hit ratio, and per-run cost estimation. In **Smart Approval** mode, high-cost batch generations and destructive edits pause automatically for explicit user confirmation before execution.
 - **Atomic Per-Turn Changeset Rollback**: Every Agent turn records a full graph transaction snapshot, allowing one-click non-destructive rollback with manual-edit conflict detection.
+- **Agent Evals & Spec Governance Center (`#/admin/evals`)**: Superadmin-only control plane for Agent quality governance. Captures immutable 4-surface Spec snapshots (prompts, skills, tools, routing) with manual Changelogs and Unified Diffs; ships 60 golden YAML cases across 4 suites executed inside an isolated in-memory SQLite / Redis / Storage / Mock-Media sandbox with dual-layer L1 deterministic assertions + L2 anti-injection LLM-as-a-Judge grading; converts production audit logs into scrubbed regression cases, backed by superadmin-only isolated Eval Settings strictly separated from user BYOK keys.
 
 ---
 
@@ -210,12 +211,13 @@ npm run dev
 Visit `http://localhost:5173` to sign in with the bootstrapped superadmin or register a new account:
 
 - **Default Superadmin (fresh empty DB only)**: username `admin`, initial password `admin` (or `BOOTSTRAP_ADMIN_PASSWORD` from `.env`). On first sign-in, a mandatory password-change gate requires setting a new password (≥ 6 non-whitespace characters) before unlocking the workspace and Global Audit Center (top-right avatar menu → **Usage & Audit**).
-- **Manage Superadmins via CLI**:
+- **Manage Superadmins & Agent Evals via CLI**:
   ```bash
   cd backend
   uv run python -m app.cli admin list               # List current superadmins
   uv run python -m app.cli admin grant <username>   # Grant superadmin role
   uv run python -m app.cli admin revoke <username>  # Revoke superadmin role (requires --force for the last active superadmin)
+  uv run python -m app.cli eval validate | snapshot | sync-cases | run | compare | export-cases  # Validate, snapshot, sync, run, compare, or export Agent evals
   ```
 - After signing in, open **Settings → Model Providers** via the top-right avatar menu to add your API keys and start creating (supports Light/Dark themes, self-service password change, and `简体中文` / `繁體中文` / `English`).
 
@@ -234,6 +236,10 @@ Visit `http://localhost:5173` to sign in with the bootstrapped superadmin or reg
 | `VOLCENGINE_ARK_API_KEY` | *(Optional; CLI / health / tests only)* | Used only by CLI/health/tests; UI users configure personal Volcengine Ark BYOK keys in Settings (Seedream / Seedance / Seed Audio 1.5) |
 | `VOLCENGINE_SPEECH_API_KEY` | *(Optional; CLI / health / tests only)* | Used only by CLI/health/tests; UI users configure personal Speech BYOK keys in Settings (Seed Audio 1.0 / SAUC 2.0) |
 | `DASHSCOPE_API_KEY` | *(Optional; CLI / health / tests only)* | Used only by CLI/health/tests; UI users configure personal Alibaba Bailian BYOK keys & workspace endpoint in Settings (HappyWan) |
+| `EVAL_DEEPSEEK_API_KEY` / `EVAL_VOLCENGINE_ARK_API_KEY` / `EVAL_OPENAI_API_KEY` | *(Optional; dedicated eval fallback)* | Dedicated LLM API keys for Agent Evals (strictly isolated from user BYOK and general `.env` keys; overridden by encrypted admin DB Eval Settings) |
+| `EVAL_OPENAI_BASE_URL` | *(Optional)* | Dedicated OpenAI-compatible base URL for Agent Evals (SSRF-validated before persistence and connectivity probes) |
+| `EVAL_DEFAULT_CANDIDATE_MODEL` / `EVAL_DEFAULT_JUDGE_MODEL` | `deepseek:deepseek-flash` / `deepseek:deepseek-v4-pro` | Default candidate Agent model and L2 LLM Judge model (`<provider>:<model_id>`, restricted to `deepseek` / `volcengine` / `openai`) |
+| `GIT_COMMIT_SHA` | *(Optional)* | Git commit SHA recorded on immutable Agent Spec snapshots in deployments without a `.git/` directory |
 
 </details>
 
@@ -267,6 +273,7 @@ Lumen/
 │   │   ├── home/            # Silk-aurora landing page & multimodal prompt composer
 │   │   ├── workspace/       # Personal/Team dual-space folders, batch selection & canvas gallery
 │   │   ├── audit/           # 3-scope Usage & Audit Center (#/audit), trend chart, logs table & detail drawer
+│   │   ├── evals/           # Superadmin Agent Evals & Spec Governance Center (#/admin/evals), Spec Diff, A/B compare & audit converter modal
 │   │   ├── layout/          # Resizable 3-pane workspace shell (Left Nav + Canvas + Right Agent Panel)
 │   │   ├── chat/            # Right-docked Agent Panel, approval cards, task board & voice ASR hook
 │   │   ├── canvas/          # Infinite canvas, region markup, 4-modality nodes (nodes/shared) & studios
@@ -279,6 +286,7 @@ Lumen/
         ├── api/             # REST / Bootstrap / SSE / WebSocket routes & fine-grained RBAC dependencies
         ├── services/        # Runtime snapshot aggregator & orphaned-job self-healing service
         ├── agents/          # Spatial director prompts, constant 12-tool suite, graph changeset engine & vision perception
+        ├── evals/           # Immutable Spec snapshots, 60 golden YAML cases, isolated in-memory sandbox, L1+L2 graders & audit-to-case converter
         ├── orchestration/   # Distributed lease locks, stream throttler, HITL state machine & direct node runner
         ├── providers/       # DeepSeek (/responses & Search) and Volcengine (Ark / Seed Audio) adapters
         └── storage/         # Local / TOS / OSS / S3 multi-cloud storage abstraction

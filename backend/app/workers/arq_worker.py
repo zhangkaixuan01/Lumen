@@ -6,7 +6,15 @@ keys and never `.env` fallbacks.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import os
+import shutil
+import sys
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import arq
@@ -29,6 +37,7 @@ from app.core.redis import (
 )
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
+from app.models.evals import EvalRun
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
 from app.orchestration.agent_runner import (
@@ -56,7 +65,15 @@ def _reset_cancelled_node_status(nd: CanvasNode) -> str:
 
 
 async def on_worker_startup(ctx: dict[str, Any]) -> None:
-    """Heal orphaned generation tasks and resume stale AgentRuns on boot."""
+    """Snapshot active AgentSpecVersion and heal orphaned tasks/runs on boot."""
+    settings = get_settings()
+    if settings.app_env != "test":
+        try:
+            from app.evals.spec_registry import ensure_current_agent_spec_version
+
+            await ensure_current_agent_spec_version()
+        except Exception as exc:
+            logger.warning("Worker startup AgentSpecVersion snapshot failed: %s", exc)
     try:
         if await acquire_leader_lock("orphan_sweep", ttl_seconds=25):
             await recover_orphaned_work()
@@ -440,11 +457,118 @@ async def job_execute_node_direct(
             raise
 
 
+async def job_run_eval(
+    ctx: dict[str, Any],
+    eval_run_id: str,
+    retry_judge_only: bool = False,
+) -> dict[str, Any]:
+    """Supervise an isolated `runner_proc` subprocess with airgapped DB/Redis/Storage env."""
+    del ctx
+    factory = get_session_factory()
+    async with factory() as db:
+        eval_run = await db.scalar(
+            select(EvalRun)
+            .where(EvalRun.id == eval_run_id)
+            .execution_options(populate_existing=True)
+        )
+        if eval_run is None:
+            return {"status": "not_found", "eval_run_id": eval_run_id}
+        if eval_run.status == "cancelled":
+            return {"status": "cancelled", "eval_run_id": eval_run_id}
+        if eval_run.status == "cancelling":
+            eval_run.status = "cancelled"
+            eval_run.completed_at = datetime.now(UTC)
+            await db.commit()
+            return {"status": "cancelled", "eval_run_id": eval_run_id}
+
+    settings = get_settings()
+    tmp_storage_dir = tempfile.mkdtemp(prefix="lumen_eval_proc_storage_")
+    child_env = dict(os.environ)
+    child_env.update(
+        {
+            "EVAL_CONTROL_DATABASE_URL": settings.database_url,
+            "EVAL_CONTROL_REDIS_URL": settings.redis_url,
+            "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
+            "REDIS_URL": "redis://127.0.0.1:1/0",
+            "STORAGE_PROVIDER": "local",
+            "STORAGE_LOCAL_ROOT": tmp_storage_dir,
+        }
+    )
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "app.evals.runner_proc",
+        "--run-id",
+        eval_run_id,
+        "--parent-pid",
+        str(os.getpid()),
+    ]
+    if retry_judge_only:
+        cmd.append("--retry-judge-only")
+
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(Path(__file__).resolve().parents[2]),
+            env=child_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await proc.communicate()
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await proc.wait()
+            raise
+
+        rc = int(proc.returncode or 0)
+        stderr_tail = stderr_b.decode("utf-8", errors="replace").strip()[-1000:] if stderr_b else ""
+        if rc != 0:
+            logger.warning(
+                "Eval subprocess for %s exited with rc=%d: %s",
+                eval_run_id,
+                rc,
+                stderr_tail[:400],
+            )
+            async with factory() as db:
+                fresh = await db.scalar(
+                    select(EvalRun)
+                    .where(EvalRun.id == eval_run_id)
+                    .execution_options(populate_existing=True)
+                )
+                if fresh is not None and fresh.status in ("queued", "running", "cancelling"):
+                    fresh.status = "failed"
+                    fresh.error_message = (
+                        stderr_tail or f"Eval runner subprocess exited with code {rc}"
+                    )[:2000]
+                    fresh.completed_at = datetime.now(UTC)
+                    await db.commit()
+        return {
+            "status": "ok" if rc == 0 else "failed",
+            "eval_run_id": eval_run_id,
+            "returncode": rc,
+            "stdout_tail": stdout_b.decode("utf-8", errors="replace").strip()[-300:] if stdout_b else "",
+        }
+    finally:
+        shutil.rmtree(tmp_storage_dir, ignore_errors=True)
+
+
 class WorkerSettings:
     functions = [
         arq.func(job_run_reception, max_tries=20),
         arq.func(job_execute_generation_task, max_tries=240),
         job_execute_node_direct,
+        arq.func(job_run_eval, max_tries=1, timeout=7200),
     ]
     cron_jobs = [
         cron(cron_recover_orphaned_work, second={10, 55}),

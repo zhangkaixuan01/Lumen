@@ -104,7 +104,7 @@ export function mergeActiveCharacterCards(
   return result;
 }
 
-type AppView = 'home' | 'auth' | 'workspace' | 'canvas' | 'shared' | 'audit';
+type AppView = 'home' | 'auth' | 'workspace' | 'canvas' | 'shared' | 'audit' | 'admin_evals';
 
 const MODALITY_LABELS: Record<NodeModality, string> = {
   text: '文本',
@@ -157,6 +157,14 @@ function resolveInitialView(): { view: AppView; sharedId: string } {
     hash.startsWith('#audit?')
   ) {
     return { view: 'audit', sharedId: '' };
+  }
+  if (
+    hash === '#/admin/evals' ||
+    hash.startsWith('#/admin/evals?') ||
+    hash === '#admin/evals' ||
+    hash.startsWith('#admin/evals?')
+  ) {
+    return { view: 'admin_evals', sharedId: '' };
   }
   if (hash === '#login' || hash === '#register') return { view: 'auth', sharedId: '' };
   return { view: 'home', sharedId: '' };
@@ -411,6 +419,7 @@ interface CanvasStoreState {
   enterAuth: (mode?: 'login' | 'register') => void;
   enterWorkspace: (opts?: { space?: SpaceType; folder?: { id: string; name: string } | null }) => void;
   enterAudit: () => void;
+  enterAdminEvals: (query?: string) => void;
   enterSharedCanvas: (canvasId: string) => void;
   goHome: () => void;
   setWorkspaceSpace: (space: SpaceType) => void;
@@ -789,6 +798,47 @@ export const useCanvasStore = create<CanvasStoreState>()(
           window.history.replaceState(null, '', `#/audit${query}`);
         } else if (curHash !== '#/audit' && !curHash.startsWith('#/audit?')) {
           window.history.pushState(null, '', '#/audit');
+        }
+      },
+
+      enterAdminEvals: (query) => {
+        set((state) => {
+          state.openingCanvasId = null;
+          state.currentView = 'admin_evals';
+        });
+        if (typeof window === 'undefined') return;
+        const curHash = window.location.hash;
+        const wasAdminEvals =
+          curHash === '#/admin/evals' ||
+          curHash.startsWith('#/admin/evals?') ||
+          curHash === '#admin/evals' ||
+          curHash.startsWith('#admin/evals?');
+        if (query !== undefined) {
+          let suffix = query.trim();
+          if (suffix.startsWith('#/admin/evals')) {
+            suffix = suffix.slice('#/admin/evals'.length);
+          } else if (suffix.startsWith('#admin/evals')) {
+            suffix = suffix.slice('#admin/evals'.length);
+          }
+          if (suffix && !suffix.startsWith('?')) {
+            suffix = `?${suffix}`;
+          }
+          const targetHash = `#/admin/evals${suffix}`;
+          if (curHash !== targetHash) {
+            if (wasAdminEvals) {
+              window.history.replaceState(null, '', targetHash);
+            } else {
+              window.history.pushState(null, '', targetHash);
+            }
+          }
+          window.dispatchEvent(new CustomEvent('lumen:admin-evals-nav'));
+          return;
+        }
+        if (curHash === '#admin/evals' || curHash.startsWith('#admin/evals?')) {
+          const q = curHash.slice('#admin/evals'.length);
+          window.history.replaceState(null, '', `#/admin/evals${q}`);
+        } else if (curHash !== '#/admin/evals' && !curHash.startsWith('#/admin/evals?')) {
+          window.history.pushState(null, '', '#/admin/evals');
         }
       },
 

@@ -58,6 +58,12 @@ class UsageAuditLog(TimestampMixin, Base):
     thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     task_item_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_spec_version_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("agent_spec_versions.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
 
     # Invocation classification & model identity
     # agent_chat | text_gen | vlm | image | video | audio | asr | web_search | polish

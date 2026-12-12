@@ -19,6 +19,7 @@ from app.core.redis import (
 )
 from app.models.audit import UsageAuditLog
 from app.models.canvas import CanvasNode
+from app.models.evals import EvalRun
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
 from app.orchestration.approvals import _refresh_changeset_node_timestamps
@@ -52,6 +53,20 @@ async def _check_run_lease_fail_closed(run_id: str) -> bool:
         return await is_run_lease_held(run_id, default_on_error=True)
     except TypeError:
         return await is_run_lease_held(run_id)
+
+
+async def _is_eval_lease_held_fail_closed(eval_run_id: str) -> bool:
+    try:
+        return bool(await get_redis().exists(f"lumen:lease:eval_run:{eval_run_id}"))
+    except Exception:
+        return True
+
+
+async def _is_eval_job_queued_fail_closed(eval_run_id: str) -> bool:
+    try:
+        return bool(await get_redis().exists(f"arq:job:eval_{eval_run_id}"))
+    except Exception:
+        return True
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -863,8 +878,97 @@ async def recover_orphaned_work() -> dict[str, int]:
         except Exception:
             await db.rollback()
 
+        # Sweep orphaned `running`/`cancelling` and stranded `queued` EvalRuns
+        healed_eval_runs = 0
+        eval_running_cutoff = now - timedelta(seconds=90)
+        eval_queued_cutoff = now - timedelta(seconds=120)
+        try:
+            stale_running_evals = list(
+                (
+                    await db.scalars(
+                        select(EvalRun)
+                        .where(
+                            EvalRun.status.in_(("running", "cancelling")),
+                            func.coalesce(
+                                EvalRun.heartbeat_at, EvalRun.updated_at, EvalRun.created_at
+                            )
+                            < eval_running_cutoff,
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            for er in stale_running_evals:
+                if await _is_eval_lease_held_fail_closed(er.id):
+                    continue
+                if er.status == "cancelling":
+                    ev_upd = await db.execute(
+                        update(EvalRun)
+                        .where(
+                            EvalRun.id == er.id,
+                            EvalRun.status == "cancelling",
+                        )
+                        .values(
+                            status="cancelled",
+                            error_message="Eval run cancelled (orphaned cancelling lease)",
+                            completed_at=now,
+                        )
+                    )
+                else:
+                    ev_upd = await db.execute(
+                        update(EvalRun)
+                        .where(
+                            EvalRun.id == er.id,
+                            EvalRun.status == "running",
+                        )
+                        .values(
+                            status="failed",
+                            error_message="Eval runner interrupted (orphaned lease)",
+                            completed_at=now,
+                        )
+                    )
+                if (ev_upd.rowcount or 0) == 1:
+                    healed_eval_runs += 1
+
+            stale_queued_evals = list(
+                (
+                    await db.scalars(
+                        select(EvalRun)
+                        .where(
+                            EvalRun.status == "queued",
+                            func.coalesce(EvalRun.updated_at, EvalRun.created_at)
+                            < eval_queued_cutoff,
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            for qer in stale_queued_evals:
+                if await _is_eval_job_queued_fail_closed(qer.id):
+                    continue
+                q_upd = await db.execute(
+                    update(EvalRun)
+                    .where(
+                        EvalRun.id == qer.id,
+                        EvalRun.status == "queued",
+                    )
+                    .values(
+                        status="failed",
+                        error_message="Queued eval job lost before worker pickup",
+                        completed_at=now,
+                    )
+                )
+                if (q_upd.rowcount or 0) == 1:
+                    healed_eval_runs += 1
+
+            if healed_eval_runs > 0:
+                await db.commit()
+        except Exception:
+            await db.rollback()
+
     return {
         "healed_tasks": healed_tasks,
         "resumed_runs": resumed_runs,
         "healed_audits": healed_audits,
+        "healed_eval_runs": healed_eval_runs,
     }

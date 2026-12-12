@@ -25,10 +25,34 @@ def encrypt_secret(plain: str) -> str:
     return _fernet().encrypt(plain.encode()).decode("ascii")
 
 
-def decrypt_secret(token: str) -> str:
+def decrypt_secret_checked(token: str) -> tuple[str, bool]:
+    """Decrypt a Fernet ciphertext and report whether decryption succeeded.
+
+    Returns `(plaintext, True)` when `token` is empty or decrypts cleanly, and
+    `("", False)` when `JWT_SECRET_KEY` rotated or the ciphertext is corrupted.
+    """
     if not token:
-        return ""
+        return "", True
     try:
-        return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
+        return _fernet().decrypt(token.encode("ascii")).decode("utf-8"), True
     except (InvalidToken, ValueError):
+        return "", False
+
+
+def decrypt_secret(token: str) -> str:
+    return decrypt_secret_checked(token)[0]
+
+
+def mask_secret(raw: str) -> str:
+    if not raw:
         return ""
+    if len(raw) <= 8:
+        return "•" * len(raw)
+    return f"{raw[:4]}••••••{raw[-4:]}"
+
+
+def is_masked_secret(raw: str) -> bool:
+    clean = (raw or "").strip()
+    if not clean:
+        return False
+    return "••••" in clean or set(clean) == {"•"}

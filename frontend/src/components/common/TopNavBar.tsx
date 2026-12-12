@@ -9,13 +9,14 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 
 interface TopNavBarProps {
-  activeTab: 'home' | 'workspace' | 'audit';
+  activeTab: 'home' | 'workspace' | 'audit' | 'admin_evals';
 }
 
 export function TopNavBar({ activeTab }: TopNavBarProps) {
   const goHome = useCanvasStore((s) => s.goHome);
   const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
   const enterAudit = useCanvasStore((s) => s.enterAudit);
+  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
   const enterAuth = useCanvasStore((s) => s.enterAuth);
 
   const token = useAuthStore((s) => s.token);
@@ -103,6 +104,17 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
               className="inline-flex h-7 items-center rounded-full bg-panel px-3.5 text-[13px] font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
             >
               用量与审计
+            </button>
+          )}
+
+          {activeTab === 'admin_evals' && (
+            <button
+              type="button"
+              aria-current="page"
+              onClick={() => enterAdminEvals()}
+              className="inline-flex h-7 items-center rounded-full bg-panel px-3.5 text-[13px] font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
+            >
+              Agent 评测
             </button>
           )}
         </nav>

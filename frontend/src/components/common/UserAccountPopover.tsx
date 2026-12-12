@@ -4,6 +4,7 @@ import {
   BarChart3,
   Check,
   ChevronDown,
+  FlaskConical,
   KeyRound,
   LogOut,
   Monitor,
@@ -38,6 +39,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
   const goHome = useCanvasStore((s) => s.goHome);
   const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
   const enterAudit = useCanvasStore((s) => s.enterAudit);
+  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
 
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
@@ -450,6 +452,20 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
                 <BarChart3 className="h-4 w-4 shrink-0" />
                 <span>用量与审计</span>
               </button>
+
+              {user.is_admin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    enterAdminEvals();
+                  }}
+                  className="flex h-8 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[13px] text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <FlaskConical className="h-4 w-4 shrink-0" />
+                  <span>Agent 评测与版本</span>
+                </button>
+              )}
 
               <button
                 type="button"

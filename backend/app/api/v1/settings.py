@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.crypto import is_masked_secret, mask_secret
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.core.user_credentials import (
@@ -108,14 +109,6 @@ class DashScopeCheckRead(BaseModel):
 _UNMASKED_CREDENTIAL_FIELDS = frozenset({"dashscope_endpoint"})
 
 
-def mask_secret(value: str) -> str:
-    if not value:
-        return ""
-    if len(value) <= 8:
-        return "•" * len(value)
-    return f"{value[:4]}••••••{value[-4:]}"
-
-
 def _build_state(user: User) -> ProviderSettingsRead:
     creds = read_user_credentials(user)
     fields = {
@@ -184,7 +177,7 @@ async def query_my_deepseek_balance(
     current_user: User = Depends(get_current_user),
 ) -> DeepSeekBalanceRead:
     raw_key = (payload.api_key or "").strip() if payload else ""
-    draft_key = "" if ("••••" in raw_key or (raw_key and set(raw_key) == {"•"})) else raw_key
+    draft_key = "" if is_masked_secret(raw_key) else raw_key
     creds = read_user_credentials(current_user)
     api_key = draft_key or creds.get("deepseek_api_key", "").strip()
     if not api_key:
@@ -205,7 +198,7 @@ async def check_my_volcengine_models(
     current_user: User = Depends(get_current_user),
 ) -> VolcengineModelCheckRead:
     raw_key = (payload.api_key or "").strip() if payload else ""
-    draft_key = "" if ("••••" in raw_key or (raw_key and set(raw_key) == {"•"})) else raw_key
+    draft_key = "" if is_masked_secret(raw_key) else raw_key
     creds = read_user_credentials(current_user)
     api_key = draft_key or creds.get("volcengine_ark_api_key", "").strip()
     if not api_key:
@@ -224,7 +217,7 @@ async def check_my_dashscope_connection(
     current_user: User = Depends(get_current_user),
 ) -> DashScopeCheckRead:
     raw_key = (payload.api_key or "").strip() if payload else ""
-    draft_key = "" if ("••••" in raw_key or (raw_key and set(raw_key) == {"•"})) else raw_key
+    draft_key = "" if is_masked_secret(raw_key) else raw_key
     draft_ep = (payload.endpoint or "").strip() if payload else ""
     creds = read_user_credentials(current_user)
     api_key = draft_key or creds.get("dashscope_api_key", "").strip()

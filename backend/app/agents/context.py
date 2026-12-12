@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import re
+import sys
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
@@ -760,7 +761,7 @@ async def _llm_compact_messages(
     """Cache-reusing compaction: replays exact Zone 1 (`CANVAS_AGENT_SYSTEM_PROMPT` + 12 tools) + Zone 2 + Zone 3
     history and appends `COMPACTION_INSTRUCTION` as the final user turn (~99% DeepSeek KV prefix cache hit!).
     """
-    if override_model is None and (models is None or not bool(models.settings.deepseek_api_key)):
+    if override_model is None and models is None:
         return _deterministic_compact(prev_summary, msgs)
     try:
         from app.agents.canvas_agent import build_unified_canvas_agent
@@ -775,6 +776,23 @@ async def _llm_compact_messages(
             comp_prov, comp_mid = (
                 target_spec.split(":", 1) if ":" in target_spec else ("deepseek", target_spec)
             )
+        comp_prov = comp_prov.strip().lower()
+        if override_model is None:
+            has_comp_key = (
+                bool(eff_models.settings.deepseek_api_key)
+                if comp_prov == "deepseek"
+                else (
+                    bool(eff_models.settings.volcengine_ark_api_key)
+                    if comp_prov == "volcengine"
+                    else (
+                        bool(eff_models.settings.openai_api_key)
+                        if comp_prov == "openai"
+                        else False
+                    )
+                )
+            )
+            if not has_comp_key:
+                return _deterministic_compact(prev_summary, msgs)
         summarizer = build_unified_canvas_agent(
             eff_models,
             model_spec=target_spec,
@@ -786,12 +804,13 @@ async def _llm_compact_messages(
             prev_summary, msgs, node_titles=node_titles, group_ids=group_ids
         )
         comp_settings: dict[str, Any] = {
-            "openai_reasoning_effort": "none",
             "tool_choice": "none",
             "max_tokens": 8192,
         }
-        if user_cache_key:
-            comp_settings["openai_user"] = user_cache_key[:128]
+        if comp_prov == "deepseek":
+            comp_settings["openai_reasoning_effort"] = "none"
+            if user_cache_key:
+                comp_settings["openai_user"] = user_cache_key[:128]
         dummy_deps = AgentDeps(
             canvas_id="",
             db=None,  # type: ignore[arg-type]
@@ -1521,6 +1540,9 @@ def schedule_background_precompact(
     model_spec: str | None = None,
     user_cache_key: str | None = None,
 ) -> None:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    if sb_mod is not None and sb_mod.eval_suppress_bg_precompact.get():
+        return
     if thread_id in _BG_IN_FLIGHT_THREADS:
         return
     try:

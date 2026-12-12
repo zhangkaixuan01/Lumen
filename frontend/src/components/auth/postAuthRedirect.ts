@@ -27,6 +27,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
   const {
     enterWorkspace,
     enterAudit,
+    enterAdminEvals,
     enterSharedCanvas,
     openCanvasInWorkspace,
     createAndOpenCanvas,
@@ -87,6 +88,20 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
       enterWorkspace();
     } else if (intent?.type === 'enter_audit') {
       enterAudit();
+    } else if (intent?.type === 'enter_admin_evals') {
+      const currentUser = useAuthStore.getState().user;
+      if (currentUser?.is_admin) {
+        const rawHash = intent.hash || '';
+        const qIdx = rawHash.indexOf('?');
+        const query = qIdx >= 0 ? rawHash.slice(qIdx) : undefined;
+        enterAdminEvals(query);
+      } else {
+        if (typeof window !== 'undefined') {
+          window.history.replaceState(null, '', '#workspace');
+        }
+        enterWorkspace();
+        useRuntimeStore.getState().showToast('仅超级管理员可访问 Agent 评测中心', 'warning');
+      }
     } else if (intent?.type === 'enter_canvas') {
       if (intent.canvasId) {
         try {

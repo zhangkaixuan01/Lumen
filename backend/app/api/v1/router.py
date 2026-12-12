@@ -3,6 +3,7 @@
 from fastapi import APIRouter
 
 from app.api.v1 import (
+    admin_evals,
     asr,
     assets,
     audit,
@@ -40,3 +41,4 @@ api_router.include_router(runs.router)
 api_router.include_router(nodes.router)
 api_router.include_router(asr.router)
 api_router.include_router(audit.router)
+api_router.include_router(admin_evals.router)

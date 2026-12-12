@@ -32,6 +32,7 @@ const WorkspacePage = lazy(() =>
 const AuditPage = lazy(() =>
   import('@/components/audit/AuditPage').then((m) => ({ default: m.AuditPage })),
 );
+const AdminEvalsPage = lazy(() => import('@/components/evals/AdminEvalsPage'));
 
 function DeferredSettingsModal() {
   const settingsModalOpen = useRuntimeStore((s) => s.settingsModalOpen);
@@ -201,6 +202,20 @@ export function App() {
       <>
         <Suspense fallback={null}>
           <AuditPage />
+        </Suspense>
+        <DeferredSettingsModal />
+        <RequestEditPermissionModal />
+        <GlobalToast />
+      </>
+    );
+  }
+
+  if (currentView === 'admin_evals') {
+    if (!user?.is_admin) return null;
+    return (
+      <>
+        <Suspense fallback={null}>
+          <AdminEvalsPage />
         </Suspense>
         <DeferredSettingsModal />
         <RequestEditPermissionModal />

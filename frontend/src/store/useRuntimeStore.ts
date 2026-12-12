@@ -182,7 +182,7 @@ export type ImageStudioTool =
   | 'resize';
 export type VideoStudioTool = 'trim' | 'breakdown' | 'retake' | 'replace' | 'erase';
 export type AudioStudioTool = 'trim' | 'subtitles';
-export type SettingsSection = 'profile' | 'preferences' | 'memory' | 'providers';
+export type SettingsSection = 'profile' | 'preferences' | 'memory' | 'providers' | 'eval';
 
 /* ==========================================================================
    Null-safe payload parsers (shared by hydrateFromSnapshot & useCanvasStream)

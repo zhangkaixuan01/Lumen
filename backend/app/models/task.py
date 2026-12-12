@@ -22,6 +22,12 @@ class AgentRun(TimestampMixin, Base):
     thread_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("threads.id", ondelete="SET NULL"), index=True, nullable=True
     )
+    agent_spec_version_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("agent_spec_versions.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     # planning | running | waiting_generation | waiting_approval | completed | failed | cancelled
     status: Mapped[str] = mapped_column(String(32), default="planning", index=True, nullable=False)

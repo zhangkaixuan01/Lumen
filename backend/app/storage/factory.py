@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from functools import lru_cache
 
@@ -27,7 +28,7 @@ def list_storage_providers() -> list[str]:
 
 
 @lru_cache(maxsize=1)
-def get_storage_provider() -> StorageProvider:
+def _get_default_storage_provider() -> StorageProvider:
     settings = get_settings()
     builder = _STORAGE_REGISTRY.get(settings.storage_provider)
     if builder is None:
@@ -36,3 +37,16 @@ def get_storage_provider() -> StorageProvider:
             f"Available: {list_storage_providers()}"
         )
     return builder(settings)
+
+
+def get_storage_provider() -> StorageProvider:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    if sb_mod is not None:
+        override = sb_mod.eval_storage_override.get()
+        if override is not None:
+            return override
+    return _get_default_storage_provider()
+
+
+get_storage_provider.cache_clear = _get_default_storage_provider.cache_clear  # type: ignore[attr-defined]
+get_storage_provider.cache_info = _get_default_storage_provider.cache_info  # type: ignore[attr-defined]

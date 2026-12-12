@@ -14,6 +14,7 @@ import asyncio
 import logging
 import math
 import re
+import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -100,8 +101,49 @@ def set_audit_session_factory(factory: async_sessionmaker[AsyncSession] | None) 
     _custom_session_factory = factory
 
 
+def _get_active_spec_version_id() -> str | None:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    if sb_mod is not None:
+        return sb_mod.get_active_spec_version_id()
+    return None
+
+
 def _get_session_factory() -> async_sessionmaker[AsyncSession]:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    if sb_mod is not None:
+        eval_override = sb_mod.eval_audit_session_factory_override.get()
+        if eval_override is not None:
+            return eval_override
     return _custom_session_factory or db_mod.get_session_factory()
+
+
+def _track_pending_audit_task(task: asyncio.Task[Any]) -> None:
+    _PENDING_AUDIT_TASKS.add(task)
+    task.add_done_callback(_PENDING_AUDIT_TASKS.discard)
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    eval_tasks = sb_mod.eval_pending_audit_tasks.get() if sb_mod is not None else None
+    if eval_tasks is not None:
+        eval_tasks.add(task)
+        task.add_done_callback(eval_tasks.discard)
+
+
+async def drain_eval_pending_audit_tasks(
+    tasks: set[asyncio.Task[Any]],
+    timeout: float = 3.0,
+) -> None:
+    """Await or cancel trial-scoped background audit tasks cleanly before disposing a trial DB engine."""
+    if not tasks:
+        return
+    pending = [t for t in list(tasks) if not t.done()]
+    if not pending:
+        tasks.clear()
+        return
+    _, still_pending = await asyncio.wait(pending, timeout=max(0.05, float(timeout)))
+    if still_pending:
+        for t in still_pending:
+            t.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+    tasks.clear()
 
 
 @contextmanager
@@ -707,8 +749,7 @@ class AuditHandle:
                 logger.warning("Audit finish DB commit failed for %s: %s", audit_id, exc)
 
         task = asyncio.create_task(_run_bounded())
-        _PENDING_AUDIT_TASKS.add(task)
-        task.add_done_callback(_PENDING_AUDIT_TASKS.discard)
+        _track_pending_audit_task(task)
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -772,6 +813,12 @@ async def begin_audit(
     started_at = datetime.now(UTC)
     started_mono = time.monotonic()
     clean_parent = str(parent_vendor_task_id).strip()[:128] if parent_vendor_task_id else None
+    spec_ver_id = _get_active_spec_version_id()
+    extra_audit_cols: dict[str, Any] = (
+        {"agent_spec_version_id": spec_ver_id}
+        if getattr(UsageAuditLog, "agent_spec_version_id", None) is not None
+        else {}
+    )
 
     audit_id: str | None = None
     try:
@@ -817,6 +864,7 @@ async def begin_audit(
                 params=sanitized_params,
                 key_source=eff_key_source[:16],
                 started_at=started_at,
+                **extra_audit_cols,
             )
             db.add(row)
             await db.commit()
@@ -994,6 +1042,12 @@ async def record_completed_audit(
     ctx_creds = ctx.user_provider_credentials if ctx else None
 
     prov, mid = _split_model_spec(provider, model_id)
+    spec_ver_id = _get_active_spec_version_id()
+    extra_audit_cols: dict[str, Any] = (
+        {"agent_spec_version_id": spec_ver_id}
+        if getattr(UsageAuditLog, "agent_spec_version_id", None) is not None
+        else {}
+    )
     try:
         completed_at = datetime.now(UTC)
         if started_at is not None:
@@ -1114,6 +1168,7 @@ async def record_completed_audit(
                 completed_at=completed_at,
                 latency_ms=eff_latency_ms,
                 first_token_ms=eff_first_token_ms,
+                **extra_audit_cols,
             )
             db.add(row)
             await db.commit()
@@ -1128,8 +1183,7 @@ async def record_completed_audit(
             )
 
     task = asyncio.create_task(_run_bounded())
-    _PENDING_AUDIT_TASKS.add(task)
-    task.add_done_callback(_PENDING_AUDIT_TASKS.discard)
+    _track_pending_audit_task(task)
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:

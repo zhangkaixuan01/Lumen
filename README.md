@@ -165,6 +165,7 @@ flowchart TB
 - **默认超管首登强制改密 & 账号安全**：仅在全新空库（`users` 表为空）启动时自动引导默认超级管理员 `admin`（初始密码 `admin`，可通过 `.env` 的 `BOOTSTRAP_ADMIN_PASSWORD` 自定义），**首次登录后后端硬拦截全部业务接口并强制修改为 ≥ 6 位非纯空格新密码**（已有用户的数据库绝不会自动重建或提权 `admin`）；修改密码后旧 JWT 自动失效，所有用户均可在「设置 → 个人资料」自助修改密码。
 - **预算透明与高消耗人工确认（HITL）**：实时展示上下文窗口水位、KV 缓存命中率与当轮预估开销；在「智能确认」模式下，批量高消耗生图生视频或删除节点操作会自动挂起并弹出审批卡片，确认后无缝恢复执行。
 - **单轮变更原子回滚**：Agent 每一轮对画布的新建、修改、连线与打组均记录完整事务快照（Changeset），支持带手动编辑冲突检测的一键无损回退。
+- **Agent 评测与版本治理中心（`#/admin/evals`）**：仅超级管理员可访问。自动对提示词、技能卡、工具目录与模型路由四维 Spec 生成不可变快照，支持手动维护 Changelog 与 Unified Diff 对比；内置 4 套共 60 条黄金 YAML 评测用例，并在完全隔离的内存 SQLite / Redis / Storage / Mock-Media 沙盒中运行 L1 确定性代码断言 + L2 抗注入 LLM 裁判双层评测；支持将线上审计记录一键脱敏转化为回归用例，且评测专用密钥与护栏配置与用户 BYOK 严格隔离。
 
 ---
 
@@ -210,12 +211,13 @@ npm run dev
 浏览器访问 `http://localhost:5173`，可使用默认超管账号登录或自行注册新账号：
 
 - **默认超级管理员（仅全新空库自动初始化）**：用户名 `admin`，初始密码 `admin`（或 `.env` 中配置的 `BOOTSTRAP_ADMIN_PASSWORD`）。首次登录后会强制弹出修改密码页面，设置新密码（≥ 6 位非纯空格字符）后即可解锁全部功能并访问全站审计中心（右上角头像菜单 → **「用量与审计」**）。
-- **管理超管权限（CLI）**：
+- **管理超管权限与 Agent 评测（CLI）**：
   ```bash
   cd backend
   uv run python -m app.cli admin list               # 查看当前超管列表
   uv run python -m app.cli admin grant <username>   # 授予指定用户超管权限
   uv run python -m app.cli admin revoke <username>  # 撤销指定用户超管权限（撤销最后一位活跃超管需加 --force）
+  uv run python -m app.cli eval validate | snapshot | sync-cases | run | compare | export-cases  # 校验/快照/同步/运行/对比/导出 Agent 评测
   ```
 - 登录后点击右上角头像菜单进入 **「设置 → 模型服务」** 填入您的 API Key 即可开始创作（支持明暗主题切换、自助修改密码及简 / 繁 / 英三语界面）。
 
@@ -234,6 +236,10 @@ npm run dev
 | `VOLCENGINE_ARK_API_KEY` | *(可选，仅 CLI / 健康检查 / 测试)* | 仅用于服务端 CLI、健康检查与自动化测试；UI 用户需在个人设置配置火山方舟 BYOK 密钥（Seedream / Seedance / Seed Audio 1.5） |
 | `VOLCENGINE_SPEECH_API_KEY` | *(可选，仅 CLI / 健康检查 / 测试)* | 仅用于服务端 CLI、健康检查与自动化测试；UI 用户需在个人设置配置豆包语音 BYOK 密钥（Seed Audio 1.0 / SAUC 2.0） |
 | `DASHSCOPE_API_KEY` | *(可选，仅 CLI / 健康检查 / 测试)* | 仅用于服务端 CLI、健康检查与自动化测试；UI 用户需在个人设置配置阿里云百炼 BYOK 密钥与专属域名（HappyWan） |
+| `EVAL_DEEPSEEK_API_KEY` / `EVAL_VOLCENGINE_ARK_API_KEY` / `EVAL_OPENAI_API_KEY` | *(可选，评测专用兜底)* | Agent 评测专用 LLM API Key（与用户 BYOK 及普通 `.env` 严格隔离；优先读取「管理后台 → 评测配置」加密落盘值） |
+| `EVAL_OPENAI_BASE_URL` | *(可选)* | 评测专用 OpenAI 兼容网关地址（保存与连通性探测前均执行 SSRF 校验） |
+| `EVAL_DEFAULT_CANDIDATE_MODEL` / `EVAL_DEFAULT_JUDGE_MODEL` | `deepseek:deepseek-flash` / `deepseek:deepseek-v4-pro` | 评测默认候选 Agent 模型与 L2 LLM 裁判模型（`<provider>:<model_id>` 格式，仅支持 `deepseek` / `volcengine` / `openai`） |
+| `GIT_COMMIT_SHA` | *(可选)* | 无 `.git/` 目录的容器或打包部署环境下，用于标注不可变 Agent Spec 快照的 Git Commit SHA |
 
 </details>
 
@@ -267,6 +273,7 @@ Lumen/
 │   │   ├── home/            # 丝绸极光着陆页与多模态创作入口
 │   │   ├── workspace/       # 个人/团队双空间项目夹、批量管理与画布画廊
 │   │   ├── audit/           # 三视角用量与审计中心 (#/audit)、趋势图、明细表与详情抽屉
+│   │   ├── evals/           # 超管 Agent 评测与版本治理中心 (#/admin/evals)、Spec Diff、双批次对比与审计转用例弹窗
 │   │   ├── layout/          # 左工程导航 + 中央画布 + 右侧 Agent 面板弹性三栏壳层
 │   │   ├── chat/            # 右侧 Agent 面板、审批卡片、任务进度与流式语音 Hook
 │   │   ├── canvas/          # 无限画布、框选批注、四模态节点底座 (nodes/shared) 与精修工坊 (studios)
@@ -279,6 +286,7 @@ Lumen/
         ├── api/             # REST / Bootstrap / SSE / WebSocket 路由与细粒度协作权限依赖
         ├── services/        # 画布运行态快照聚合与孤儿任务自愈服务
         ├── agents/          # 空间导演提示词、恒定 12 工具集、图谱变更事务引擎与多模态感知
+        ├── evals/           # 不可变 Spec 快照、60 条黄金 YAML 用例、隔离内存沙盒、L1+L2 评分器与审计脱敏转换器
         ├── orchestration/   # 分布式租约锁、流式节流器、挂起唤醒状态机与直连执行器
         ├── providers/       # DeepSeek (/responses & Search) 与火山引擎 (Ark / Seed Audio) 适配层
         └── storage/         # Local / TOS / OSS / S3 多云对象存储抽象层

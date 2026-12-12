@@ -9,6 +9,14 @@ from app.models.collaboration import (
     EditPermissionRequest,
     UserNotification,
 )
+from app.models.evals import (
+    AgentSpecVersion,
+    EvalCase,
+    EvalHumanReview,
+    EvalRun,
+    EvalSettings,
+    EvalTrialResult,
+)
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
 from app.models.task import AgentRun, TaskItem
@@ -18,6 +26,7 @@ from app.models.user import User
 
 __all__ = [
     "AgentRun",
+    "AgentSpecVersion",
     "Asset",
     "Base",
     "Canvas",
@@ -26,6 +35,11 @@ __all__ = [
     "CanvasNode",
     "EditPermissionGrant",
     "EditPermissionRequest",
+    "EvalCase",
+    "EvalHumanReview",
+    "EvalRun",
+    "EvalSettings",
+    "EvalTrialResult",
     "Message",
     "TaskItem",
     "Team",

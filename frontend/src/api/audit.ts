@@ -166,6 +166,9 @@ export interface AuditLogDetail extends AuditLogItem {
   pricing_detail?: Record<string, unknown> | null;
   thread_id?: string | null;
   task_item_id?: string | null;
+  agent_spec_version_id?: string | null;
+  agent_spec_version_tag?: string | null;
+  existing_eval_case_id?: string | null;
   can_view_client_ip: boolean;
   related_logs: AuditLogItem[];
 }

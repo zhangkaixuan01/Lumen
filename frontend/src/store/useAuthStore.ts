@@ -12,6 +12,7 @@ export type PendingIntent =
   | { type: 'enter_canvas'; canvasId?: string }
   | { type: 'enter_workspace' }
   | { type: 'enter_audit' }
+  | { type: 'enter_admin_evals'; hash?: string }
   | { type: 'open_share'; canvasId: string }
   | {
       type: 'submit_prompt';
@@ -213,6 +214,20 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
             completingPostAuth: false,
             authMode: 'login',
             pendingIntent: { type: 'enter_audit' },
+          });
+          useCanvasStore.getState().enterAuth('login');
+        } else if (
+          hash === '#/admin/evals' ||
+          hash.startsWith('#/admin/evals?') ||
+          hash === '#admin/evals' ||
+          hash.startsWith('#admin/evals?')
+        ) {
+          set({
+            token: null,
+            user: null,
+            completingPostAuth: false,
+            authMode: 'login',
+            pendingIntent: { type: 'enter_admin_evals', hash },
           });
           useCanvasStore.getState().enterAuth('login');
         } else if (hash === '#login' || hash === '#register') {

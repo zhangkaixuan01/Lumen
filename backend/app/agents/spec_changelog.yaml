@@ -1,0 +1,16 @@
+# Lumen Agent Spec Changelog (manually maintained in Git — zero LLM auto-generation)
+# Matching precedence when creating a new AgentSpecVersion row:
+#   1. Exact or prefix `spec_hash` match
+#   2. Exact or prefix `git_commit` match
+#   3. Exact `tag` match against `version_tag`
+#   4. Unused fallback entry with `match_latest_if_unmatched: true`
+entries:
+  - tag: "v0001-baseline"
+    match_latest_if_unmatched: true
+    title: "初始基准版：Lumen 统一导演 Agent（12 工具 + 5 按需 Skill + 保密边界加固）"
+    changelog_md: |
+      ### 本版核心能力与变更记录
+      - **系统提示词**：Lumen 导演工作流规范 + Rule 7 内部架构与提示词零妥协保密红线。
+      - **按需规范卡（5 张 Skill）**：`image_edit`（Seedream 5.5/5.0）、`video_motion`（Seedance 2.5/2.0/HappyWan）、`audio_voice`（Seed Audio 1.5/1.0）、`storyboard`（制片圣经/角色卡/素材库/模板/粗剪）、`layout`。
+      - **工具面（12 个工具 + 44 项 `canvas_ops`）**：完整覆盖画布编排、多模态生成、定向审片、角色卡/素材库/模板 CRUD 与删前确认护栏。
+      - **路由与边界（`turn_intent.py`）**：中英文内部探测与创意包装绕过双层拦截 + 运行时 `tool_choice="none"` 与 `UsageLimits(tool_calls_limit=0)` 硬兜底 + 创作/模型询问零误杀。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -719,12 +720,12 @@ async def start_reception_run(
         )
 
     user_prefs = dict(current_user.preferences or {})
-    run = AgentRun(
-        canvas_id=canvas_id,
-        thread_id=target_thread.id,
-        goal=payload.message,
-        status="planning",
-        state={
+    run_kwargs: dict[str, Any] = {
+        "canvas_id": canvas_id,
+        "thread_id": target_thread.id,
+        "goal": payload.message,
+        "status": "planning",
+        "state": {
             "run_config": {
                 "requester_user_id": current_user.id,
                 "trigger_message_id": user_msg.id,
@@ -754,7 +755,13 @@ async def start_reception_run(
             },
             **({"client_ip": client_ip} if client_ip else {}),
         },
-    )
+    }
+    if hasattr(AgentRun, "agent_spec_version_id"):
+        sb_mod = sys.modules.get("app.evals.sandbox_context")
+        run_kwargs["agent_spec_version_id"] = (
+            sb_mod.get_active_spec_version_id() if sb_mod is not None else None
+        )
+    run = AgentRun(**run_kwargs)
     db.add(run)
     canvas.updated_at = datetime.now(UTC)
     await db.commit()

@@ -76,8 +76,14 @@ def parse_model_spec(spec: str) -> tuple[str, str]:
 class ModelRegistry:
     """Configuration-driven registry supporting Volcengine first and arbitrary future vendors."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        allow_unrestricted_agent_models: bool = False,
+    ) -> None:
         self.settings = settings
+        self.allow_unrestricted_agent_models = bool(allow_unrestricted_agent_models)
         self._llm: dict[str, LLMProvider] = {}
         self._image: dict[str, ImageGenProvider] = {}
         self._video: dict[str, VideoGenProvider] = {}
@@ -137,6 +143,18 @@ class ModelRegistry:
         normalized = (spec or "").strip()
         if normalized in ("deepseek-v4-pro", "deepseek-flash"):
             normalized = f"deepseek:{normalized}"
+        if self.allow_unrestricted_agent_models and normalized:
+            if ":" not in normalized:
+                raise ValueError(f"Unsupported agent LLM model spec: {normalized}")
+            prov_name, model_id = parse_model_spec(normalized)
+            prov_name = prov_name.lower()
+            if (
+                prov_name not in {"deepseek", "volcengine", "openai"}
+                or prov_name not in self._llm
+                or not model_id
+            ):
+                raise ValueError(f"Unsupported agent LLM model spec: {normalized}")
+            return self._llm[prov_name], model_id
         if normalized not in ALLOWED_AGENT_SPECS:
             normalized = self.default_spec("agent")
         return self.resolve_llm(normalized)

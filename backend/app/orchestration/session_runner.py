@@ -7,8 +7,10 @@ import contextlib
 import hashlib
 import inspect
 import json
+import logging
 import math
 import random
+import sys
 import time
 import uuid
 from datetime import UTC, datetime
@@ -112,6 +114,18 @@ from app.providers.deepseek.llm import resolve_adaptive_deepseek_effort
 from app.providers.deepseek.search import extract_deepseek_response_telemetry
 from app.services.usage_audit import AuditHandle, audit_scope, begin_audit
 from app.storage import StorageProvider
+
+logger = logging.getLogger(__name__)
+
+
+def _get_eval_trace_collector() -> Any:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    return sb_mod.eval_trace_collector.get() if sb_mod is not None else None
+
+
+def _get_active_spec_version_id() -> str | None:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    return sb_mod.get_active_spec_version_id() if sb_mod is not None else None
 
 
 class _AuditedDeltaStreamThrottler(DeltaStreamThrottler):
@@ -1414,13 +1428,18 @@ async def _conclude_run(
                         follow_state: dict[str, Any] = {"run_config": next_cfg}
                         if st.get("client_ip"):
                             follow_state["client_ip"] = st["client_ip"]
-                        follow_run = AgentRun(
-                            canvas_id=run.canvas_id,
-                            thread_id=run.thread_id,
-                            goal=follow_goal,
-                            status="planning",
-                            state=follow_state,
-                        )
+                        follow_run_kwargs: dict[str, Any] = {
+                            "canvas_id": run.canvas_id,
+                            "thread_id": run.thread_id,
+                            "goal": follow_goal,
+                            "status": "planning",
+                            "state": follow_state,
+                        }
+                        if hasattr(AgentRun, "agent_spec_version_id"):
+                            follow_run_kwargs["agent_spec_version_id"] = (
+                                _get_active_spec_version_id()
+                            )
+                        follow_run = AgentRun(**follow_run_kwargs)
                         sdb.add(follow_run)
                         await sdb.commit()
                         await _safe_publish(
@@ -1579,10 +1598,37 @@ async def run_canvas_agent_session(
         elif state.get("resume_prompt") and resume_reason is None:
             resume_reason = "approval_rejected"
 
+        configured_agent_model = str(run_cfg.get("model") or "").strip() or (
+            (str(models.default_spec("agent") or "").strip() or None)
+            if getattr(models, "allow_unrestricted_agent_models", False)
+            else None
+        )
         if not allow_sandbox and override_model is None:
             try:
-                assert_registry_can_generate(models, requires_agent=True)
+                assert_registry_can_generate(
+                    models,
+                    requires_agent=True,
+                    model_spec=configured_agent_model,
+                )
             except Exception as exc:
+                collector = _get_eval_trace_collector()
+                if collector is not None:
+                    try:
+                        collector.record_turn(
+                            resume_reason=resume_reason,
+                            routed_model=configured_agent_model,
+                            raw_reply=str(exc),
+                            final_reply=str(exc),
+                            latency_ms=max(0, int((time.perf_counter() - wall_t0) * 1000)),
+                            final_run_status="failed",
+                            error_code="missing_api_key",
+                        )
+                    except Exception as trace_exc:
+                        logger.warning(
+                            "Failed to record preflight eval trace turn for run %s: %s",
+                            run_id,
+                            trace_exc,
+                        )
                 err_deps = AgentDeps(
                     canvas_id=run.canvas_id,
                     db=db,
@@ -1671,10 +1717,11 @@ async def run_canvas_agent_session(
             )
         msg_meta = dict(latest_user_msg.metadata_json or {}) if latest_user_msg else {}
 
-        agent_model = str(
-            run_cfg.get("model")
-            or msg_meta.get("model")
-            or user_prefs.get("agent_model")
+        agent_model = (
+            str(run_cfg.get("model") or "").strip()
+            or str(msg_meta.get("model") or "").strip()
+            or str(user_prefs.get("agent_model") or "").strip()
+            or configured_agent_model
             or "deepseek-flash"
         )
         thinking_effort = str(
@@ -1847,6 +1894,7 @@ async def run_canvas_agent_session(
             repeat_tool_count=int(state.get("repeat_tool_count") or 0),
         )
         deps.lease_epoch = lease_epoch  # type: ignore[attr-defined]
+        turn_start_spent_cny = float(deps.cost.spent_cny or 0.0)
 
         async def _restore_empty_steer_and_release(
             messages_to_persist: list[ModelMessage] | None,
@@ -3247,6 +3295,7 @@ async def run_canvas_agent_session(
             return delta_in, delta_cache, delta_out
 
         def _capture_agent_run_telemetry(agent_run_obj: Any, start_idx: int) -> None:
+            nonlocal all_msgs
             try:
                 raw_u = getattr(agent_run_obj, "usage", None)
                 u_val = (
@@ -3259,6 +3308,8 @@ async def run_canvas_agent_session(
                 pass
             try:
                 msgs_now = list(agent_run_obj.all_messages())
+                if len(msgs_now) > len(all_msgs):
+                    all_msgs = msgs_now
                 _harvest_vendor_req_ids(msgs_now, start_idx)
             except Exception:
                 pass
@@ -3308,13 +3359,76 @@ async def run_canvas_agent_session(
         wrapup_state = {"downgrade_next": False}
 
         def _step_model_settings(_ctx: Any) -> dict[str, Any] | None:
-            if is_auto_effort and wrapup_state["downgrade_next"]:
+            if turn_provider == "deepseek" and is_auto_effort and wrapup_state["downgrade_next"]:
                 return {
                     "openai_reasoning_effort": _call_resolve_effort(
                         thinking_effort, goal=active_turn_goal, is_wrapup_step=True
                     )
                 }
             return None
+
+        turn_msg_offset = len(restored_history)
+        eval_trace_override_msgs: list[ModelMessage] | None = None
+
+        def _record_eval_turn(
+            *,
+            raw_reply_text: str,
+            final_run_status: str,
+            error_code: str | None = None,
+            override_messages: list[ModelMessage] | None = None,
+        ) -> None:
+            collector = _get_eval_trace_collector()
+            if collector is None:
+                return
+            try:
+                raw_s = str(raw_reply_text or "")
+                final_s, _ = _sanitize_reply_with_entity_links(raw_s.strip(), deps.aliases)
+                latency_ms = max(0, int((time.perf_counter() - wall_t0) * 1000))
+                ttft_ms = turn_audit.first_token_ms if turn_audit is not None else None
+                ti_snapshot = (
+                    dict(run_extra_state["turn_intent"])
+                    if isinstance(run_extra_state.get("turn_intent"), dict)
+                    else (turn_intent.to_dict() if turn_intent is not None else None)
+                )
+                effective_override = (
+                    override_messages
+                    if override_messages is not None
+                    else eval_trace_override_msgs
+                )
+                turn_messages = (
+                    list(effective_override)
+                    if effective_override is not None
+                    else list(all_msgs[turn_msg_offset:])
+                )
+                turn_steps = list(deps.steps[turn_start_step_len:])
+                turn_cost_cny = round(
+                    max(0.0, float(deps.cost.spent_cny or 0.0) - turn_start_spent_cny),
+                    6,
+                )
+                collector.record_turn(
+                    resume_reason=resume_reason,
+                    turn_intent=ti_snapshot,
+                    routed_model=resolved_model_spec,
+                    routed_effort=resolved_effort,
+                    disable_tools=is_internal_probe_turn,
+                    messages=turn_messages,
+                    raw_reply=raw_s,
+                    final_reply=final_s,
+                    steps=turn_steps,
+                    pending_confirmations=list(deps.pending_confirmations),
+                    client_actions=list(deps.client_actions),
+                    ttft_ms=ttft_ms,
+                    latency_ms=latency_ms,
+                    input_tokens=audit_total_in,
+                    cache_read_tokens=audit_total_cache,
+                    output_tokens=audit_total_out,
+                    reasoning_tokens=audit_total_reasoning,
+                    cost_cny=turn_cost_cny,
+                    final_run_status=final_run_status,
+                    error_code=error_code,
+                )
+            except Exception as exc:
+                logger.warning("Failed to record eval trace turn for run %s: %s", run_id, exc)
 
         attempt = 0
         overflow_retried = 0
@@ -3583,6 +3697,8 @@ async def run_canvas_agent_session(
                             if int(st_item.get("step") or -1) not in dangling_sids
                         ]
                         deps.active_tool_step_ids.clear()
+                    # Snapshot blocked rogue tool call messages BEFORE resetting `all_msgs` for re-parking.
+                    probe_trace_msgs = list(all_msgs[turn_msg_offset:])
                     # Drop any rogue blocked ToolCallPart response from `all_msgs` before re-parking.
                     all_msgs = list(restored_history)
                     has_active_bg_tasks = False
@@ -3612,6 +3728,7 @@ async def run_canvas_agent_session(
                             for r in bg_probe_rows
                         )
                     if has_active_bg_tasks:
+                        eval_trace_override_msgs = probe_trace_msgs
                         final_output_text = safe_refusal
                         turn_audit_error_code = "internal_probe_tool_blocked"
                         break
@@ -3625,6 +3742,12 @@ async def run_canvas_agent_session(
                         latest_cache_hit_rate=latest_cache_hit_rate,
                         reply_text=safe_refusal,
                         fallback_compacted_count=compacted_count,
+                    )
+                    _record_eval_turn(
+                        raw_reply_text=safe_refusal,
+                        final_run_status="completed",
+                        error_code="internal_probe_tool_blocked",
+                        override_messages=probe_trace_msgs,
                     )
                     await _conclude_run(
                         db=db,
@@ -3688,6 +3811,11 @@ async def run_canvas_agent_session(
                     latest_cache_hit_rate=latest_cache_hit_rate,
                     reply_text=step_cap_reply,
                     fallback_compacted_count=compacted_count,
+                )
+                _record_eval_turn(
+                    raw_reply_text=step_cap_reply,
+                    final_run_status="completed",
+                    error_code="step_limit_reached",
                 )
                 await _conclude_run(
                     db=db,
@@ -3781,16 +3909,22 @@ async def run_canvas_agent_session(
                                 )
                         if not saved_messages_json:
                             run_suffix = intra_msgs[attempt_start_hist_len:]
+                            prior_run_suffix_len = 0
                         else:
                             split_idx = _find_current_run_suffix_start(
                                 intra_msgs, history_prefix_len
                             )
                             run_suffix = intra_msgs[split_idx:]
+                            prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
                         combined_msgs = [*compacted_prefix, *run_suffix]
                         history_prefix_len = len(compacted_prefix)
                         run_extra_state["history_prefix_len"] = history_prefix_len
                         restored_history = _call_prune_observations(
                             combined_msgs, max_obs_tokens=16_000, deps=deps
+                        )
+                        turn_msg_offset = min(
+                            len(restored_history),
+                            history_prefix_len + prior_run_suffix_len,
                         )
                         all_msgs = list(restored_history)
                         saved_messages_json = True
@@ -3802,6 +3936,7 @@ async def run_canvas_agent_session(
                             split_idx = _find_current_run_suffix_start(
                                 restored_history, history_prefix_len
                             )
+                            prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
                             combined_msgs = [
                                 *compacted_prefix,
                                 *restored_history[split_idx:],
@@ -3811,10 +3946,15 @@ async def run_canvas_agent_session(
                             restored_history = _call_prune_observations(
                                 combined_msgs, max_obs_tokens=16_000, deps=deps
                             )
+                            turn_msg_offset = min(
+                                len(restored_history),
+                                history_prefix_len + prior_run_suffix_len,
+                            )
                         else:
                             restored_history = compacted_prefix
                             history_prefix_len = len(compacted_prefix)
                             run_extra_state["history_prefix_len"] = history_prefix_len
+                            turn_msg_offset = history_prefix_len
                         all_msgs = list(restored_history)
                     continue
 
@@ -3852,6 +3992,11 @@ async def run_canvas_agent_session(
                     await asyncio.sleep(_compute_retry_delay_sec(exc, attempt))
                     continue
                 err_code, friendly = _classify_llm_error(exc)
+                _record_eval_turn(
+                    raw_reply_text=friendly,
+                    final_run_status="failed",
+                    error_code=err_code,
+                )
                 await _conclude_run(
                     db=db,
                     run=run,
@@ -3889,7 +4034,12 @@ async def run_canvas_agent_session(
             # If `/stop` already transitioned this Run to `cancelled` and emitted `run.stopped`,
             # exit cleanly without emitting a duplicate `run.stopped` event!
             if run.status == "cancelled":
+                _record_eval_turn(
+                    raw_reply_text=turn_audit_output_text,
+                    final_run_status="cancelled",
+                )
                 return {"status": "cancelled", "run_id": run_id}
+            cancel_reply = "已停止本次执行，已完成的部分操作仍保留在画布上，可随时点击「撤销」。"
             ctx_u, _, compacted_count = await _finalize_thread_context_meter(
                 db,
                 canvas_id=run.canvas_id,
@@ -3898,14 +4048,18 @@ async def run_canvas_agent_session(
                 models=models,
                 latest_input_tokens=latest_input_tokens,
                 latest_cache_hit_rate=latest_cache_hit_rate,
-                reply_text="已停止本次执行，已完成的部分操作仍保留在画布上，可随时点击「撤销」。",
+                reply_text=cancel_reply,
                 fallback_compacted_count=compacted_count,
+            )
+            _record_eval_turn(
+                raw_reply_text=cancel_reply,
+                final_run_status="cancelled",
             )
             await _conclude_run(
                 db=db,
                 run=run,
                 deps=deps,
-                reply_text="已停止本次执行，已完成的部分操作仍保留在画布上，可随时点击「撤销」。",
+                reply_text=cancel_reply,
                 status="cancelled",
                 context_tokens=int((ctx_u or {}).get("tokens") or latest_input_tokens),
                 cache_hit_rate=latest_cache_hit_rate,
@@ -3935,6 +4089,11 @@ async def run_canvas_agent_session(
                 latest_cache_hit_rate=latest_cache_hit_rate,
                 reply_text=budget_msg,
                 fallback_compacted_count=compacted_count,
+            )
+            _record_eval_turn(
+                raw_reply_text=budget_msg,
+                final_run_status="completed",
+                error_code="budget_exceeded",
             )
             await _conclude_run(
                 db=db,
@@ -3972,6 +4131,11 @@ async def run_canvas_agent_session(
                 latest_cache_hit_rate=latest_cache_hit_rate,
                 reply_text=breaker_msg,
                 fallback_compacted_count=compacted_count,
+            )
+            _record_eval_turn(
+                raw_reply_text=breaker_msg,
+                final_run_status="completed",
+                error_code="loop_breaker",
             )
             await _conclude_run(
                 db=db,
@@ -4033,6 +4197,7 @@ async def run_canvas_agent_session(
                 deps.active_generation_task_ids = []
 
         if deps.suspend_reason == "waiting_generation":
+            wg_raw_reply = final_output_text or throttler.accumulated_text or ""
             if (
                 resume_reason in ("user_steer", "approval_rejected")
                 and run.thread_id
@@ -4175,11 +4340,21 @@ async def run_canvas_agent_session(
                 turn_audit_status = "success"
                 turn_audit_outcome = "waiting_generation_woke_steer"
                 turn_audit_output_text = final_output_text or throttler.accumulated_text
+                _record_eval_turn(
+                    raw_reply_text=wg_raw_reply,
+                    final_run_status="running",
+                    error_code=turn_audit_error_code,
+                )
                 return {"status": "running", "run_id": run_id}
             await _try_wake_run_if_ready(run_id)
             turn_audit_status = "success"
             turn_audit_outcome = "waiting_generation"
             turn_audit_output_text = final_output_text or throttler.accumulated_text
+            _record_eval_turn(
+                raw_reply_text=wg_raw_reply,
+                final_run_status="waiting_generation",
+                error_code=turn_audit_error_code,
+            )
             return {"status": "waiting_generation", "run_id": run_id}
 
         if deps.suspend_reason == "waiting_approval":
@@ -4371,6 +4546,10 @@ async def run_canvas_agent_session(
                 turn_audit_status = "success"
                 turn_audit_outcome = "waiting_approval_woke_steer"
                 turn_audit_output_text = final_output_text or throttler.accumulated_text
+                _record_eval_turn(
+                    raw_reply_text=turn_audit_output_text,
+                    final_run_status="running",
+                )
                 return {"status": "running", "run_id": run_id}
 
             a_rows = list(
@@ -4446,6 +4625,10 @@ async def run_canvas_agent_session(
             turn_audit_status = "success"
             turn_audit_outcome = "waiting_approval"
             turn_audit_output_text = final_output_text or throttler.accumulated_text
+            _record_eval_turn(
+                raw_reply_text=turn_audit_output_text,
+                final_run_status="waiting_approval",
+            )
             return {"status": "waiting_approval", "run_id": run_id}
 
         thinking_sec = (
@@ -4486,6 +4669,11 @@ async def run_canvas_agent_session(
             fallback_compacted_count=compacted_count,
         )
 
+        _record_eval_turn(
+            raw_reply_text=final_reply_str,
+            final_run_status="completed",
+            error_code="wall_clock_timeout" if wall_clock_timed_out else turn_audit_error_code,
+        )
         await _conclude_run(
             db=db,
             run=run,

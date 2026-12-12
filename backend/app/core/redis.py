@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -16,6 +17,16 @@ from redis.asyncio import Redis
 
 from app.core.config import get_settings
 from app.core.events import CanvasEvent
+
+
+def _get_eval_redis_sandbox() -> Any:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    return sb_mod.eval_redis_sandbox.get() if sb_mod is not None else None
+
+
+def _get_eval_arq_sandbox() -> Any:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    return sb_mod.eval_arq_sandbox.get() if sb_mod is not None else None
 
 _redis: Redis | None = None
 _redis_loop_id: int | None = None
@@ -77,6 +88,22 @@ async def wait_for_local_user_notification(user_id: str, timeout_sec: float = 15
 
 async def publish_user_notification_event(user_id: str, payload: dict[str, Any]) -> None:
     """Publish a real-time user notification event to Redis Stream + in-process fallback."""
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        if not user_id:
+            return
+        event_copy = dict(payload)
+        sb.user_notifications.append({"user_id": user_id, "payload": event_copy})
+        skey = user_notification_stream_key(user_id)
+        await sb.xadd(
+            skey,
+            {"payload": json.dumps(event_copy, ensure_ascii=False)},
+            maxlen=100,
+            approximate=True,
+        )
+        await sb.expire(skey, 86400)
+        return
+
     global _LOCAL_USER_NOTIFICATION_SEQ
     if not user_id:
         return
@@ -181,6 +208,9 @@ def _current_loop_id() -> int | None:
 
 
 def get_redis() -> Redis:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        return sb  # type: ignore[return-value]
     global _redis, _redis_loop_id
     loop_id = _current_loop_id()
     if _redis is None or (_redis_loop_id is not None and loop_id is not None and _redis_loop_id != loop_id):
@@ -211,6 +241,9 @@ async def close_redis() -> None:
 
 async def get_arq_pool() -> ArqRedis:
     """Loop-aware singleton ARQ pool protected against concurrent cold-start initialization."""
+    fake_arq = _get_eval_arq_sandbox()
+    if fake_arq is not None:
+        return fake_arq  # type: ignore[return-value]
     global _arq_pool, _arq_loop_id, _arq_lock, _arq_lock_loop_id
     loop_id = _current_loop_id()
     if _arq_pool is not None and (_arq_loop_id == loop_id or loop_id is None):
@@ -260,11 +293,19 @@ def normalize_stream_cursor(raw_cursor: str | None) -> str:
 
 
 async def set_run_cancelled(run_id: str, ttl_seconds: int = 3600) -> None:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        await sb.set(run_cancel_key(run_id), "1", ex=ttl_seconds)
+        return
     redis = get_redis()
     await redis.set(run_cancel_key(run_id), "1", ex=ttl_seconds)
 
 
 async def clear_run_cancelled(run_id: str) -> None:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        await sb.delete(run_cancel_key(run_id))
+        return
     try:
         await get_redis().delete(run_cancel_key(run_id))
     except Exception:
@@ -272,6 +313,9 @@ async def clear_run_cancelled(run_id: str) -> None:
 
 
 async def is_run_cancelled(run_id: str) -> bool:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        return (await sb.get(run_cancel_key(run_id))) == "1"
     try:
         val = await get_redis().get(run_cancel_key(run_id))
         return val == "1"
@@ -286,6 +330,20 @@ async def publish_canvas_event(
     maxlen: int = 5000,
 ) -> str:
     """Append an event to the canvas Redis Stream for real-time fan-out & reconnect replay."""
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        sb.published_events.append(event.model_dump(mode="json"))
+        sb_payload = {
+            "type": event.type,
+            "canvas_id": canvas_id,
+            "payload": event.model_dump_json(),
+        }
+        return await sb.xadd(
+            canvas_stream_key(canvas_id),
+            sb_payload,
+            maxlen=maxlen,
+            approximate=True,
+        )
     redis = get_redis()
     payload = {
         "type": event.type,
@@ -359,6 +417,11 @@ async def acquire_node_lock(
     node_id: str, owner_id: str | None = None, ttl_seconds: int = 300
 ) -> str | None:
     """Acquire an execution lease lock on a node to prevent human/Agent race conditions."""
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        token = owner_id or str(uuid.uuid4())
+        acquired = await sb.set(node_lock_key(node_id), token, nx=True, ex=ttl_seconds)
+        return token if acquired else None
     redis = get_redis()
     token = owner_id or str(uuid.uuid4())
     acquired = await redis.set(node_lock_key(node_id), token, nx=True, ex=ttl_seconds)
@@ -367,6 +430,13 @@ async def acquire_node_lock(
 
 async def renew_node_lock(node_id: str, owner_id: str, ttl_seconds: int = 300) -> bool:
     """Extend a node lease lock TTL while long-running generation (e.g. 5m+ video) is active."""
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        key = node_lock_key(node_id)
+        cur = await sb.get(key)
+        if cur is None or str(cur) != owner_id:
+            return False
+        return await sb.expire(key, ttl_seconds)
     script = """
     if redis.call("get", KEYS[1]) == ARGV[1] then
         return redis.call("expire", KEYS[1], ARGV[2])
@@ -382,6 +452,9 @@ async def renew_node_lock(node_id: str, owner_id: str, ttl_seconds: int = 300) -
 
 
 async def is_node_locked(node_id: str, *, default_on_error: bool = False) -> bool:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        return bool(await sb.exists(node_lock_key(node_id)))
     try:
         return bool(await get_redis().exists(node_lock_key(node_id)))
     except Exception:
@@ -390,6 +463,14 @@ async def is_node_locked(node_id: str, *, default_on_error: bool = False) -> boo
 
 async def release_node_lock(node_id: str, owner_id: str) -> bool:
     """Safely release a node lease lock only if owned by owner_id (never raises in finally blocks)."""
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        key = node_lock_key(node_id)
+        cur = await sb.get(key)
+        if cur is not None and str(cur) == owner_id:
+            await sb.delete(key)
+            return True
+        return False
     script = """
     if redis.call("get", KEYS[1]) == ARGV[1] then
         return redis.call("del", KEYS[1])
@@ -406,6 +487,9 @@ async def release_node_lock(node_id: str, owner_id: str) -> bool:
 
 async def acquire_run_lease(run_id: str, owner_id: str, ttl_seconds: int = 90) -> bool:
     """Fail-closed distributed Run lease preventing split-brain double execution."""
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        return bool(await sb.set(run_lease_key(run_id), owner_id, nx=True, ex=ttl_seconds))
     try:
         return bool(await get_redis().set(run_lease_key(run_id), owner_id, nx=True, ex=ttl_seconds))
     except Exception:
@@ -413,6 +497,13 @@ async def acquire_run_lease(run_id: str, owner_id: str, ttl_seconds: int = 90) -
 
 
 async def renew_run_lease(run_id: str, owner_id: str, ttl_seconds: int = 90) -> bool:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        key = run_lease_key(run_id)
+        cur = await sb.get(key)
+        if cur is None or str(cur) != owner_id:
+            return False
+        return await sb.expire(key, ttl_seconds)
     script = """
     if redis.call("get", KEYS[1]) == ARGV[1] then
         return redis.call("expire", KEYS[1], ARGV[2])
@@ -429,6 +520,14 @@ async def renew_run_lease(run_id: str, owner_id: str, ttl_seconds: int = 90) -> 
 
 
 async def release_run_lease(run_id: str, owner_id: str) -> bool:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        key = run_lease_key(run_id)
+        cur = await sb.get(key)
+        if cur is not None and str(cur) == owner_id:
+            await sb.delete(key)
+            return True
+        return False
     script = """
     if redis.call("get", KEYS[1]) == ARGV[1] then
         return redis.call("del", KEYS[1])
@@ -443,6 +542,9 @@ async def release_run_lease(run_id: str, owner_id: str) -> bool:
 
 
 async def is_run_lease_held(run_id: str, *, default_on_error: bool = False) -> bool:
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        return bool(await sb.exists(run_lease_key(run_id)))
     try:
         return bool(await get_redis().exists(run_lease_key(run_id)))
     except Exception:
@@ -462,6 +564,22 @@ async def acquire_leader_lock(lock_name: str, ttl_seconds: int = 40) -> bool:
 async def get_canvas_presence_entries(canvas_id: str) -> list[dict[str, Any]]:
     """Read non-stale collaborator presence entries (filtering out entries older than 45s)."""
     now = time.time()
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        raw_map = await sb.hgetall(f"lumen:presence:{canvas_id}")
+        out: list[dict[str, Any]] = []
+        for raw in raw_map.values():
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(parsed, dict):
+                    continue
+                ts = float(parsed.get("ts") or 0.0)
+                if ts > 0 and (now - ts) > PRESENCE_ACTIVE_TTL_SEC:
+                    continue
+                out.append(parsed)
+            except Exception:
+                continue
+        return out
     try:
         raw_map = await get_redis().hgetall(f"lumen:presence:{canvas_id}")
         out: list[dict[str, Any]] = []

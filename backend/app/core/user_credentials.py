@@ -42,6 +42,9 @@ MISSING_DASHSCOPE_ENDPOINT_DETAIL = (
     "未配置阿里云百炼业务空间 ID 或专属域名（HappyWan 必须使用 "
     "https://{WorkspaceId}.{region}.maas.aliyuncs.com），请先在「个人设置 → 模型服务」中补充"
 )
+MISSING_OPENAI_KEY_DETAIL = (
+    "未配置 OpenAI / OpenAI 兼容 API Key，请先配置对应的 API Key"
+)
 
 
 def read_user_credentials(user: User | None) -> dict[str, str]:
@@ -187,7 +190,24 @@ def assert_registry_can_generate(
     """Worker-side guard ensuring generation never runs without the requester's own key."""
     prefix = _extract_provider_prefix(model_spec)
     if requires_agent:
-        if not models.settings.deepseek_api_key:
+        if bool(getattr(models, "allow_unrestricted_agent_models", False)) and model_spec:
+            eff_prefix = prefix
+            if not eff_prefix:
+                try:
+                    resolved_prov, _ = models.resolve_agent_llm(model_spec)
+                    eff_prefix = str(getattr(resolved_prov, "provider_name", "") or "").strip().lower()
+                except Exception:
+                    eff_prefix = ""
+            if eff_prefix == "volcengine":
+                if not models.settings.volcengine_ark_api_key:
+                    raise RuntimeError(MISSING_ARK_KEY_DETAIL)
+            elif eff_prefix == "openai":
+                if not models.settings.openai_api_key:
+                    raise RuntimeError(MISSING_OPENAI_KEY_DETAIL)
+            else:
+                if not models.settings.deepseek_api_key:
+                    raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
+        elif not models.settings.deepseek_api_key:
             raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
     if modality == "text":
         if prefix == "deepseek":

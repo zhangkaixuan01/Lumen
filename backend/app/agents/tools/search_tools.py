@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect as py_inspect
 import re
+import sys
 from typing import Any
 
 from pydantic_ai import RunContext
@@ -13,6 +14,11 @@ from app.agents.deps import AgentDeps
 from app.agents.ops.serializers import _extract_latest_turn_text
 from app.agents.tools.common import _check_loop_breaker, _emit_cost, emit_step
 from app.providers.deepseek.search import call_deepseek_fetch_api, call_deepseek_search_api
+
+
+def _get_eval_search_stub() -> Any:
+    sb_mod = sys.modules.get("app.evals.sandbox_context")
+    return sb_mod.eval_search_stub.get() if sb_mod is not None else None
 
 _CLOSING_EXT_TAG_RE = re.compile(r"</\s*external_content\s*>", re.IGNORECASE)
 
@@ -95,6 +101,91 @@ def merge_search_results_round_robin(
     return merged
 
 
+def _normalize_stub_search_items(raw_items: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw_items, list):
+        return out
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        summary = str(item.get("summary") or item.get("snippet") or item.get("content") or "").strip()
+        out.append(
+            {
+                **item,
+                "title": str(item.get("title") or url),
+                "url": url,
+                "site": str(item.get("site") or ""),
+                "snippet": str(item.get("snippet") or summary[:160]),
+                "summary": summary,
+            }
+        )
+    return out
+
+
+async def _invoke_eval_search_stub(
+    stub: Any,
+    *,
+    affordable_q: list[str],
+    count: int,
+    need_content: bool,
+) -> tuple[str, Any, float]:
+    """Call `stub.web_search(...)` supporting multi-query, single-query, str, list, or `(list, cost)` returns."""
+    fn = stub.web_search
+    try:
+        sig = py_inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+
+    if "queries" in params or has_var_kw:
+        raw_kw: dict[str, Any] = {
+            "query": affordable_q[0],
+            "count": count,
+            "queries": list(affordable_q),
+            "need_content": bool(need_content),
+        }
+        call_kw = raw_kw if has_var_kw else {k: v for k, v in raw_kw.items() if k in params}
+        res = fn(**call_kw)
+        if py_inspect.isawaitable(res):
+            res = await res
+        if isinstance(res, str):
+            return ("str", res, 0.0)
+        if isinstance(res, tuple) and len(res) == 2:
+            return ("list", [_normalize_stub_search_items(res[0])], float(res[1] or 0.0))
+        if isinstance(res, list):
+            return ("list", [_normalize_stub_search_items(res)], 0.0)
+        return ("str", str(res or ""), 0.0)
+
+    per_query_lists: list[list[dict[str, Any]]] = []
+    str_parts: list[str] = []
+    total_cost = 0.0
+    for q_item in affordable_q:
+        raw_kw = {
+            "query": q_item,
+            "count": count,
+            "need_content": bool(need_content),
+        }
+        call_kw = {k: v for k, v in raw_kw.items() if k in params}
+        res = fn(**call_kw) if call_kw else fn(q_item)
+        if py_inspect.isawaitable(res):
+            res = await res
+        if isinstance(res, str):
+            str_parts.append(res)
+        elif isinstance(res, tuple) and len(res) == 2:
+            per_query_lists.append(_normalize_stub_search_items(res[0]))
+            total_cost += float(res[1] or 0.0)
+        elif isinstance(res, list):
+            per_query_lists.append(_normalize_stub_search_items(res))
+    if str_parts and not per_query_lists:
+        return ("str", "\n\n".join(str_parts), total_cost)
+    return ("list", per_query_lists, total_cost)
+
+
 async def web_search_tool(
     ctx: RunContext[AgentDeps],
     query: str = "",
@@ -150,46 +241,86 @@ async def web_search_tool(
         est_reserve = round(0.005 * len(affordable_q), 6)
         _reserve_tool_cost(deps, est_reserve)
 
-    raw_ori_q = (
-        str(getattr(deps, "latest_user_prompt", None) or "").strip()
-        or _extract_latest_turn_text(str(getattr(deps, "latest_user_text", None) or ""))
-        or str(deps.goal or "").strip()
-    )
-    ori_question = raw_ori_q[:128]
-    search_sig_params = py_inspect.signature(call_deepseek_search_api).parameters
-    supports_need_content = "need_content" in search_sig_params
-
-    def _call_one_search(q_item: str) -> Any:
-        call_kwargs: dict[str, Any] = {
-            "api_key": deps.models.settings.deepseek_api_key,
-            "base_url": deps.models.settings.deepseek_base_url,
-            "query": q_item,
-            "count": count,
-            "ori_question": ori_question,
-        }
-        if supports_need_content:
-            call_kwargs["need_content"] = bool(need_content)
-        return call_deepseek_search_api(**call_kwargs)
-
-    try:
-        outcomes = await asyncio.gather(
-            *(_call_one_search(q_item) for q_item in affordable_q),
-            return_exceptions=True,
-        )
-    except BaseException:
-        _release_tool_cost(deps, est_reserve)
-        raise
-
     per_query_lists: list[list[dict[str, Any]]] = []
     total_cost = 0.0
     errors: list[str] = []
-    for outcome in outcomes:
-        if isinstance(outcome, BaseException):
-            errors.append(str(outcome))
-            continue
-        r_list, c_val = outcome
-        per_query_lists.append(r_list)
-        total_cost += c_val
+    search_stub = _get_eval_search_stub()
+    if search_stub is not None:
+        try:
+            stub_kind, stub_payload, stub_cost = await _invoke_eval_search_stub(
+                search_stub,
+                affordable_q=affordable_q,
+                count=count,
+                need_content=bool(need_content),
+            )
+        except Exception as exc:
+            async with deps.op_lock:
+                _release_tool_cost(deps, est_reserve)
+            err_out = f"联网搜索失败：{exc}"
+            return f"{err_out}\n\n{reminder}" if reminder else err_out
+        except BaseException:
+            _release_tool_cost(deps, est_reserve)
+            raise
+        if stub_kind == "str":
+            async with deps.op_lock:
+                _release_tool_cost(deps, est_reserve)
+                if stub_cost > 0:
+                    deps.cost.tools_cny = round(deps.cost.tools_cny + stub_cost, 6)
+                    await _emit_cost(deps)
+                await _persist_tool_run_state(deps)
+            label_q = (
+                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
+                if len(affordable_q) > 1
+                else affordable_q[0][:26]
+            )
+            await emit_step(
+                deps,
+                tool="web_search",
+                summary=f"搜索「{label_q}」(eval_stub)",
+                tool_call_id=tc_id,
+            )
+            stub_text = str(stub_payload or "")
+            return f"{stub_text}\n\n{reminder}" if reminder else stub_text
+        per_query_lists = list(stub_payload or [])
+        total_cost = float(stub_cost or 0.0)
+    else:
+        raw_ori_q = (
+            str(getattr(deps, "latest_user_prompt", None) or "").strip()
+            or _extract_latest_turn_text(str(getattr(deps, "latest_user_text", None) or ""))
+            or str(deps.goal or "").strip()
+        )
+        ori_question = raw_ori_q[:128]
+        search_sig_params = py_inspect.signature(call_deepseek_search_api).parameters
+        supports_need_content = "need_content" in search_sig_params
+
+        def _call_one_search(q_item: str) -> Any:
+            call_kwargs: dict[str, Any] = {
+                "api_key": deps.models.settings.deepseek_api_key,
+                "base_url": deps.models.settings.deepseek_base_url,
+                "query": q_item,
+                "count": count,
+                "ori_question": ori_question,
+            }
+            if supports_need_content:
+                call_kwargs["need_content"] = bool(need_content)
+            return call_deepseek_search_api(**call_kwargs)
+
+        try:
+            outcomes = await asyncio.gather(
+                *(_call_one_search(q_item) for q_item in affordable_q),
+                return_exceptions=True,
+            )
+        except BaseException:
+            _release_tool_cost(deps, est_reserve)
+            raise
+
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                errors.append(str(outcome))
+                continue
+            r_list, c_val = outcome
+            per_query_lists.append(r_list)
+            total_cost += c_val
 
     results = merge_search_results_round_robin(
         per_query_lists, limit=max(5, min(20, int(count or 5) * len(affordable_q)))
@@ -299,12 +430,35 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         if not deps.cost.can_spend(0.005):
             return "预算不足，已跳过本次网页抓取。"
         _reserve_tool_cost(deps, 0.005)
+    fetch_stub = _get_eval_search_stub()
     try:
-        page, cost = await call_deepseek_fetch_api(
-            api_key=deps.models.settings.deepseek_api_key,
-            base_url=deps.models.settings.deepseek_base_url,
-            url=url,
-        )
+        if fetch_stub is not None:
+            stub_fetch_res = fetch_stub.web_fetch(url)
+            if py_inspect.isawaitable(stub_fetch_res):
+                stub_fetch_res = await stub_fetch_res
+            if isinstance(stub_fetch_res, str):
+                async with deps.op_lock:
+                    _release_tool_cost(deps, 0.005)
+                    await _persist_tool_run_state(deps)
+                await emit_step(
+                    deps,
+                    tool="web_fetch",
+                    summary=f"读取网页「{url[:26]}」",
+                    tool_call_id=tc_id,
+                )
+                return f"{stub_fetch_res}\n\n{reminder}" if reminder else stub_fetch_res
+            if isinstance(stub_fetch_res, tuple) and len(stub_fetch_res) == 2:
+                page, cost = dict(stub_fetch_res[0] or {}), float(stub_fetch_res[1] or 0.0)
+            elif isinstance(stub_fetch_res, dict):
+                page, cost = dict(stub_fetch_res), 0.0
+            else:
+                page, cost = {"url": url, "title": url, "content": str(stub_fetch_res or "")}, 0.0
+        else:
+            page, cost = await call_deepseek_fetch_api(
+                api_key=deps.models.settings.deepseek_api_key,
+                base_url=deps.models.settings.deepseek_base_url,
+                url=url,
+            )
     except Exception as exc:
         async with deps.op_lock:
             _release_tool_cost(deps, 0.005)

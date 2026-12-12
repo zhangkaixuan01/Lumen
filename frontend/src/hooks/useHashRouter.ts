@@ -1,10 +1,20 @@
 import { useEffect } from 'react';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+
+function isAdminEvalsHash(hash: string): boolean {
+  return (
+    hash === '#/admin/evals' ||
+    hash.startsWith('#/admin/evals?') ||
+    hash === '#admin/evals' ||
+    hash.startsWith('#admin/evals?')
+  );
+}
 
 /**
- * Synchronizes URL hash routes (`#share/<id>`, `#canvas/<id>`, `#workspace`, `#/audit`, `#login`, `#register`, `#`),
- * hydrates authenticated `#canvas/<id>` deep links, and enforces the protected-view auth guard.
+ * Synchronizes URL hash routes (`#share/<id>`, `#canvas/<id>`, `#workspace`, `#/audit`, `#/admin/evals`, `#login`, `#register`, `#`),
+ * hydrates authenticated `#canvas/<id>` deep links, and enforces the protected-view & admin RBAC guards.
  */
 export function useHashRouter(isAuthenticated: boolean, mustChangePassword = false) {
   const currentView = useCanvasStore((s) => s.currentView);
@@ -12,11 +22,13 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
   const enterAuth = useCanvasStore((s) => s.enterAuth);
   const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
   const enterAudit = useCanvasStore((s) => s.enterAudit);
+  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
   const enterSharedCanvas = useCanvasStore((s) => s.enterSharedCanvas);
   const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
   const applyCanvasDeepLinkParams = useCanvasStore((s) => s.applyCanvasDeepLinkParams);
   const goHome = useCanvasStore((s) => s.goHome);
 
+  const isAdmin = Boolean(useAuthStore((s) => s.user?.is_admin));
   const setAuthMode = useAuthStore((s) => s.setAuthMode);
   const setPendingIntent = useAuthStore((s) => s.setPendingIntent);
 
@@ -90,6 +102,19 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
         hash.startsWith('#audit?')
       ) {
         enterAudit();
+      } else if (isAdminEvalsHash(hash)) {
+        const auth = useAuthStore.getState();
+        if (!auth.token || !auth.user) {
+          setPendingIntent({ type: 'enter_admin_evals', hash });
+          setAuthMode('login');
+          enterAuth('login');
+        } else if (!auth.user.is_admin) {
+          window.history.replaceState(null, '', '#workspace');
+          enterWorkspace();
+          useRuntimeStore.getState().showToast('仅超级管理员可访问 Agent 评测中心', 'warning');
+        } else {
+          enterAdminEvals();
+        }
       } else if (hash === '#login') {
         setAuthMode('login');
         enterAuth('login');
@@ -110,6 +135,7 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
     enterAuth,
     enterWorkspace,
     enterAudit,
+    enterAdminEvals,
     enterSharedCanvas,
     openCanvasInWorkspace,
     applyCanvasDeepLinkParams,
@@ -120,14 +146,24 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
 
   // Route guard for protected views ('shared' is intentionally public read-only)
   useEffect(() => {
+    if (mustChangePassword) return;
     if (
-      (currentView === 'canvas' || currentView === 'workspace' || currentView === 'audit') &&
+      (currentView === 'canvas' ||
+        currentView === 'workspace' ||
+        currentView === 'audit' ||
+        currentView === 'admin_evals') &&
       !isAuthenticated
     ) {
       if (currentView === 'workspace') {
         setPendingIntent({ type: 'enter_workspace' });
       } else if (currentView === 'audit') {
         setPendingIntent({ type: 'enter_audit' });
+      } else if (currentView === 'admin_evals') {
+        const hash = window.location.hash;
+        setPendingIntent({
+          type: 'enter_admin_evals',
+          ...(isAdminEvalsHash(hash) ? { hash } : {}),
+        });
       } else {
         const hash = window.location.hash;
         const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';
@@ -139,6 +175,22 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
       }
       setAuthMode('login');
       enterAuth('login');
+      return;
     }
-  }, [currentView, isAuthenticated, enterAuth, setAuthMode, setPendingIntent]);
+
+    if (currentView === 'admin_evals' && isAuthenticated && !isAdmin) {
+      window.history.replaceState(null, '', '#workspace');
+      enterWorkspace();
+      useRuntimeStore.getState().showToast('仅超级管理员可访问 Agent 评测中心', 'warning');
+    }
+  }, [
+    currentView,
+    isAuthenticated,
+    isAdmin,
+    mustChangePassword,
+    enterAuth,
+    enterWorkspace,
+    setAuthMode,
+    setPendingIntent,
+  ]);
 }

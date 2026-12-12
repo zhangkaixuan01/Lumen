@@ -98,6 +98,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await ensure_default_admin_user()
         except Exception as exc:
             logger.warning("ensure_default_admin_user failed: %s", exc, exc_info=True)
+        try:
+            from app.evals.spec_registry import ensure_current_agent_spec_version
+
+            await ensure_current_agent_spec_version()
+        except Exception as exc:
+            logger.warning("ensure_current_agent_spec_version failed: %s", exc, exc_info=True)
+        try:
+            from app.evals.dataset_loader import sync_git_eval_cases
+
+            await sync_git_eval_cases()
+        except Exception as exc:
+            logger.warning("sync_git_eval_cases failed: %s", exc, exc_info=True)
     # Warm up pluggable storage & model registries on startup so misconfiguration fails fast
     get_storage_provider()
     get_model_registry()

@@ -2,6 +2,8 @@ import {
   type CSSProperties,
   type FormEvent,
   type ReactNode,
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useId,
@@ -93,7 +95,9 @@ import type { CanvasMemoryItem, GenerationAutonomy, MemoryScope } from '@/types/
 const APP_VERSION = 'v0.1.0';
 const EMPTY_MEMORIES: CanvasMemoryItem[] = [];
 
-const SECTION_TABS: readonly SegmentedOption<SettingsSection>[] = [
+const EvalSettingsSection = lazy(() => import('./EvalSettingsSection'));
+
+const BASE_SECTION_TABS: readonly SegmentedOption<SettingsSection>[] = [
   { value: 'profile', label: '个人资料' },
   { value: 'preferences', label: '偏好' },
   { value: 'memory', label: '记忆' },
@@ -2772,8 +2776,20 @@ export function SettingsModal() {
   const open = useRuntimeStore((s) => s.settingsModalOpen);
   const section = useRuntimeStore((s) => s.settingsSection);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const isAdmin = Boolean(useAuthStore((s) => s.user?.is_admin));
   const logout = useAuthStore((s) => s.logout);
   const goHome = useCanvasStore((s) => s.goHome);
+
+  const sectionTabs = useMemo<readonly SegmentedOption<SettingsSection>[]>(() => {
+    if (!isAdmin) return BASE_SECTION_TABS;
+    return [...BASE_SECTION_TABS, { value: 'eval', label: '评测配置' }];
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (open && !isAdmin && section === 'eval') {
+      openSettingsModal(true, 'profile');
+    }
+  }, [open, isAdmin, section, openSettingsModal]);
 
   const presence = usePresence(open, 200);
   const keepPendingByokOnCloseRef = useRef(false);
@@ -2807,7 +2823,10 @@ export function SettingsModal() {
       if (targetSection === section && memoryScope === undefined) return;
       if (saving) return;
       if (
-        (section === 'profile' || section === 'preferences' || section === 'providers') &&
+        (section === 'profile' ||
+          section === 'preferences' ||
+          section === 'providers' ||
+          section === 'eval') &&
         dirtyRef.current &&
         saveRef.current
       ) {
@@ -2823,7 +2842,9 @@ export function SettingsModal() {
               ? '保存个人资料失败'
               : section === 'providers'
                 ? '保存模型服务配置失败'
-                : '保存偏好设置失败';
+                : section === 'eval'
+                  ? '保存评测配置失败'
+                  : '保存偏好设置失败';
           const msg = err instanceof Error ? err.message : fallbackMsg;
           setSaveError(msg);
           useRuntimeStore.getState().showToast(msg, 'warning');
@@ -2956,9 +2977,9 @@ export function SettingsModal() {
               <span className="shrink-0 text-[16px] leading-8 font-semibold text-fg">设置</span>
               <SegmentedControl
                 className="min-w-0 shrink overflow-x-auto"
-                value={section}
+                value={!isAdmin && section === 'eval' ? 'profile' : section}
                 onChange={(next) => void handleNavigateSection(next)}
-                options={SECTION_TABS}
+                options={sectionTabs}
               />
               <span className="hidden shrink-0 font-mono text-[11px] text-fg-faint tabular-nums sm:inline">
                 {APP_VERSION}
@@ -3003,6 +3024,24 @@ export function SettingsModal() {
                   onSubmitEnter={handleSubmitEnter}
                   closeModal={closeModal}
                 />
+              )}
+              {section === 'eval' && isAdmin && (
+                <Suspense
+                  fallback={
+                    <div
+                      className={`${PANEL_CLS} flex items-center justify-center py-16 text-fg-faint`}
+                    >
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    </div>
+                  }
+                >
+                  <EvalSettingsSection
+                    registerSave={registerSave}
+                    onDirtyChange={handleSectionDirtyChange}
+                    onSubmitEnter={handleSubmitEnter}
+                    closeModal={closeModal}
+                  />
+                </Suspense>
               )}
             </div>
           </div>

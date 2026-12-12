@@ -31,6 +31,7 @@ from app.core.security import (
     verify_token_password_fingerprint,
 )
 from app.models.audit import UsageAuditLog
+from app.models.evals import AgentSpecVersion, EvalCase
 from app.models.team import Team, TeamMember
 from app.models.user import User
 
@@ -81,7 +82,7 @@ def _parse_iso_datetime(raw: str | None, *, is_end: bool = False) -> datetime | 
             d = date.fromisoformat(clean)
         except ValueError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"无效的日期格式: {clean}",
             ) from exc
         if is_end:
@@ -93,7 +94,7 @@ def _parse_iso_datetime(raw: str | None, *, is_end: bool = False) -> datetime | 
         parsed = datetime.fromisoformat(clean)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"无效的时间格式: {clean}",
         ) from exc
     if parsed.tzinfo is None:
@@ -978,6 +979,22 @@ async def get_audit_log_detail(
             ).all()
         )
 
+    is_admin = bool(getattr(current_user, "is_admin", False))
+    agent_spec_version_id: str | None = None
+    agent_spec_version_tag: str | None = None
+    existing_eval_case_id: str | None = None
+    if is_admin:
+        agent_spec_version_id = row.agent_spec_version_id
+        if agent_spec_version_id:
+            agent_spec_version_tag = await db.scalar(
+                select(AgentSpecVersion.version_tag)
+                .where(AgentSpecVersion.id == agent_spec_version_id)
+                .limit(1)
+            )
+        existing_eval_case_id = await db.scalar(
+            select(EvalCase.id).where(EvalCase.source_audit_id == row.id).limit(1)
+        )
+
     item = _serialize_log_item(row, can_view_client_ip=can_view_client_ip)
     item.update(
         {
@@ -987,6 +1004,9 @@ async def get_audit_log_detail(
             "pricing_detail": row.pricing_detail if isinstance(row.pricing_detail, dict) else {},
             "thread_id": row.thread_id,
             "task_item_id": row.task_item_id,
+            "agent_spec_version_id": agent_spec_version_id,
+            "agent_spec_version_tag": agent_spec_version_tag,
+            "existing_eval_case_id": existing_eval_case_id,
             "can_view_client_ip": can_view_client_ip,
             "related_logs": [
                 _serialize_log_item(rel, can_view_client_ip=can_view_client_ip)
