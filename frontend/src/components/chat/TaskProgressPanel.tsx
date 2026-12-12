@@ -813,13 +813,15 @@ export function FloatingAgentReplyCard({
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="lumen-anim-pill-float pointer-events-auto flex min-h-0 max-h-[calc(100dvh-148px)] w-full flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-[18px] shadow-lm-md @container/copilot"
+      className={`lumen-anim-pill-float pointer-events-auto flex min-h-0 w-full flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated px-3.5 py-2.5 shadow-lm-md @container/copilot ${
+        richActions.length > 0 ? 'max-h-[min(320px,40dvh)]' : 'max-h-[min(230px,30dvh)]'
+      }`}
     >
       {/* Header Bar */}
       <div
         className={`flex shrink-0 items-center justify-between gap-2 ${
           hasScrollableBody || (!readOnly && card.suggestions && card.suggestions.length > 0)
-            ? 'mb-2.5'
+            ? 'mb-1.5'
             : ''
         }`}
       >
@@ -893,7 +895,7 @@ export function FloatingAgentReplyCard({
 
       {/* Scrollable Body + Interactive Rich Cards + Client Actions */}
       {hasScrollableBody && (
-      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
         {card.content.trim() && (
           <AssistantReplyBody
             text={card.content}
@@ -957,7 +959,7 @@ export function FloatingAgentReplyCard({
 
       {/* Quick-Reply Suggestion Chips */}
       {!readOnly && card.suggestions && card.suggestions.length > 0 && (
-        <div className="mt-2.5 flex shrink-0 flex-wrap gap-1.5 border-t border-line pt-2.5">
+        <div className="mt-2 flex shrink-0 flex-wrap gap-1.5 border-t border-line pt-2">
           {card.suggestions.map((sug, sIdx) => (
             <button
               key={`float_sug_${sIdx}`}

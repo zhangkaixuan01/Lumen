@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowUp,
   Brain,
   Check,
@@ -46,6 +47,7 @@ import {
   ChatMessageCard,
   type SendPromptOptions,
 } from '@/components/chat/ChatMessageCard';
+import { ChatTimelineMinimap } from '@/components/chat/ChatTimelineMinimap';
 import {
   AgentSignalBars,
   formatTokens,
@@ -532,7 +534,18 @@ export function MainChatDrawer({
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const isNearBottomRef = useRef(true);
+  const autoFollowRef = useRef(true);
+  const isProgrammaticScrollRef = useRef(false);
+  const smoothScrollingToBottomRef = useRef(false);
+  const smoothScrollResetTimerRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const pendingAutoScrollRafRef = useRef<number | null>(null);
+  const activeTurnRafRef = useRef<number | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const jumpHighlightTimerRef = useRef<number | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [activeTurnMsgId, setActiveTurnMsgId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const threadMenuRef = useRef<HTMLDivElement | null>(null);
   const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
   const headerRenameDoneRef = useRef(false);
@@ -993,6 +1006,7 @@ export function MainChatDrawer({
   const receptionThread = threads.find((th) => th.role === 'reception_desk') ?? threads[0];
   const currentThread = threads.find((th) => th.id === activeThreadId) ?? receptionThread;
   const messages = currentThread ? (messagesByThread[currentThread.id] ?? []) : [];
+  const hasUserTurns = useMemo(() => messages.some((m) => m.role === 'user'), [messages]);
   const activeStream = currentThread ? streamingByThread[currentThread.id] : undefined;
   const currentContextUsage = currentThread ? threadContextUsage[currentThread.id] : undefined;
 
@@ -1055,22 +1069,258 @@ export function MainChatDrawer({
     });
   }, [currentThread, latestThreadRunId, pendingConfirmations, receptionThread?.id]);
 
-  // Smart auto-scroll: ONLY stick to bottom when user is already within ~120px of the bottom
-  const handleFeedScroll = () => {
+  // Streaming-safe smart auto-scroll:
+  // Any upward user scroll (even a single wheel notch, touch drag, scrollbar drag, or jump)
+  // immediately disengages auto-follow so streaming deltas never yank the user back down.
+  const cancelPendingAutoScroll = useCallback(() => {
+    if (pendingAutoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(pendingAutoScrollRafRef.current);
+      pendingAutoScrollRafRef.current = null;
+    }
+  }, []);
+
+  const clearSmoothScrollGuard = useCallback(() => {
+    smoothScrollingToBottomRef.current = false;
+    if (smoothScrollResetTimerRef.current !== null) {
+      window.clearTimeout(smoothScrollResetTimerRef.current);
+      smoothScrollResetTimerRef.current = null;
+    }
+  }, []);
+
+  const disengageAutoFollow = useCallback(() => {
+    cancelPendingAutoScroll();
+    clearSmoothScrollGuard();
+    autoFollowRef.current = false;
+    isProgrammaticScrollRef.current = false;
+  }, [cancelPendingAutoScroll, clearSmoothScrollGuard]);
+
+  const syncActiveTurnFromScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const userNodes = el.querySelectorAll<HTMLElement>('[data-chat-user-msg-id]');
+    if (userNodes.length === 0) {
+      setActiveTurnMsgId((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= 24) {
+      const lastId = userNodes[userNodes.length - 1]?.dataset.chatUserMsgId ?? null;
+      setActiveTurnMsgId((prev) => (prev === lastId ? prev : lastId));
+      return;
+    }
+    const containerTop = el.getBoundingClientRect().top;
+    let activeId = userNodes[0]?.dataset.chatUserMsgId ?? null;
+    for (let i = 0; i < userNodes.length; i += 1) {
+      const node = userNodes[i];
+      const relTop = node.getBoundingClientRect().top - containerTop;
+      if (relTop <= 112) {
+        activeId = node.dataset.chatUserMsgId ?? activeId;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnMsgId((prev) => (prev === activeId ? prev : activeId));
+  }, []);
+
+  const scrollFeedToBottom = useCallback(
+    (behavior: 'auto' | 'smooth' = 'auto') => {
+      const el = scrollContainerRef.current;
+      cancelPendingAutoScroll();
+      autoFollowRef.current = true;
+      setShowScrollToBottom(false);
+      if (!el) return;
+
+      if (behavior === 'smooth') {
+        clearSmoothScrollGuard();
+        smoothScrollingToBottomRef.current = true;
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        // Safety fallback so rapid streaming resumes sticking once smooth animation settles
+        smoothScrollResetTimerRef.current = window.setTimeout(() => {
+          smoothScrollResetTimerRef.current = null;
+          if (smoothScrollingToBottomRef.current) {
+            smoothScrollingToBottomRef.current = false;
+            const cur = scrollContainerRef.current;
+            if (cur && autoFollowRef.current) {
+              isProgrammaticScrollRef.current = true;
+              cur.scrollTop = cur.scrollHeight;
+              lastScrollTopRef.current = cur.scrollTop;
+              window.requestAnimationFrame(() => {
+                isProgrammaticScrollRef.current = false;
+              });
+            }
+          }
+        }, 480);
+        return;
+      }
+
+      clearSmoothScrollGuard();
+      pendingAutoScrollRafRef.current = window.requestAnimationFrame(() => {
+        pendingAutoScrollRafRef.current = null;
+        const cur = scrollContainerRef.current;
+        if (!cur || !autoFollowRef.current) return;
+        isProgrammaticScrollRef.current = true;
+        cur.scrollTop = cur.scrollHeight;
+        lastScrollTopRef.current = cur.scrollTop;
+        window.requestAnimationFrame(() => {
+          isProgrammaticScrollRef.current = false;
+        });
+      });
+    },
+    [cancelPendingAutoScroll, clearSmoothScrollGuard],
+  );
+
+  const handleFeedWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      if (e.deltaY < 0) {
+        const el = scrollContainerRef.current;
+        if (el && el.scrollHeight > el.clientHeight + 2) {
+          disengageAutoFollow();
+        }
+      }
+    },
+    [disengageAutoFollow],
+  );
+
+  const handleFeedTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    touchStartYRef.current = e.touches[0]?.clientY ?? null;
+  }, []);
+
+  const handleFeedTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const startY = touchStartYRef.current;
+      const curY = e.touches[0]?.clientY;
+      if (startY !== null && curY !== undefined && curY > startY + 3) {
+        const el = scrollContainerRef.current;
+        if (el && el.scrollHeight > el.clientHeight + 2) {
+          disengageAutoFollow();
+        }
+      }
+    },
+    [disengageAutoFollow],
+  );
+
+  const handleFeedPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      // Clicking/dragging on native or overlay vertical scrollbar immediately cancels auto-follow
+      const rect = el.getBoundingClientRect();
+      if (e.clientX > rect.left + el.clientWidth || e.clientX >= rect.right - 14) {
+        disengageAutoFollow();
+      }
+    },
+    [disengageAutoFollow],
+  );
+
+  const handleFeedScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isNearBottomRef.current = distanceFromBottom <= 120;
-  };
+    const isScrollable = el.scrollHeight - el.clientHeight > 60;
 
+    if (smoothScrollingToBottomRef.current) {
+      if (distanceFromBottom <= 16) {
+        clearSmoothScrollGuard();
+        autoFollowRef.current = true;
+        setShowScrollToBottom(false);
+      }
+    } else if (!isProgrammaticScrollRef.current) {
+      if (el.scrollTop < lastScrollTopRef.current - 2) {
+        // User scrolled upward via scrollbar drag, trackpad momentum, or keyboard
+        disengageAutoFollow();
+      } else if (distanceFromBottom <= 24) {
+        // User explicitly scrolled back to the bottom
+        autoFollowRef.current = true;
+      }
+    }
+
+    lastScrollTopRef.current = el.scrollTop;
+
+    const shouldShowBtn =
+      isScrollable && distanceFromBottom > 96 && !smoothScrollingToBottomRef.current;
+    setShowScrollToBottom((prev) => (prev === shouldShowBtn ? prev : shouldShowBtn));
+
+    if (activeTurnRafRef.current === null) {
+      activeTurnRafRef.current = window.requestAnimationFrame(() => {
+        activeTurnRafRef.current = null;
+        syncActiveTurnFromScroll();
+      });
+    }
+  }, [clearSmoothScrollGuard, disengageAutoFollow, syncActiveTurnFromScroll]);
+
+  const handleJumpToMessage = useCallback(
+    (messageId: string) => {
+      const el = scrollContainerRef.current;
+      if (!el || !messageId) return;
+      disengageAutoFollow();
+      const userNodes = el.querySelectorAll<HTMLElement>('[data-chat-user-msg-id]');
+      let targetEl: HTMLElement | null = null;
+      for (let i = 0; i < userNodes.length; i += 1) {
+        if (userNodes[i]?.dataset.chatUserMsgId === messageId) {
+          targetEl = userNodes[i];
+          break;
+        }
+      }
+      if (!targetEl) return;
+
+      const targetTop =
+        targetEl.getBoundingClientRect().top -
+        el.getBoundingClientRect().top +
+        el.scrollTop -
+        16;
+      el.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      setActiveTurnMsgId(messageId);
+
+      setHighlightedMsgId(null);
+      window.requestAnimationFrame(() => {
+        setHighlightedMsgId(messageId);
+      });
+      if (jumpHighlightTimerRef.current !== null) {
+        window.clearTimeout(jumpHighlightTimerRef.current);
+      }
+      jumpHighlightTimerRef.current = window.setTimeout(() => {
+        jumpHighlightTimerRef.current = null;
+        setHighlightedMsgId(null);
+      }, 1300);
+    },
+    [disengageAutoFollow],
+  );
+
+  // Cleanup scroll timers/rAFs on unmount
+  useEffect(() => {
+    return () => {
+      cancelPendingAutoScroll();
+      clearSmoothScrollGuard();
+      if (activeTurnRafRef.current !== null) {
+        window.cancelAnimationFrame(activeTurnRafRef.current);
+      }
+      if (jumpHighlightTimerRef.current !== null) {
+        window.clearTimeout(jumpHighlightTimerRef.current);
+      }
+    };
+  }, [cancelPendingAutoScroll, clearSmoothScrollGuard]);
+
+  // Reset scroll follow when switching canvas/thread or re-opening the panel
+  useEffect(() => {
+    if (!receptionOpen) return;
+    scrollFeedToBottom('auto');
+    window.requestAnimationFrame(() => syncActiveTurnFromScroll());
+  }, [activeCanvasId, currentThread?.id, receptionOpen, scrollFeedToBottom, syncActiveTurnFromScroll]);
+
+  // Auto-follow live output ONLY while autoFollowRef is explicitly engaged
   useEffect(() => {
     const el = scrollContainerRef.current;
-    if (!el || !isNearBottomRef.current) return;
-    requestAnimationFrame(() => {
-      if (isNearBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (!autoFollowRef.current) {
+      // Streaming grew content below the user's current position: reveal scroll-to-bottom button
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (el.scrollHeight - el.clientHeight > 60 && distanceFromBottom > 96) {
+        setShowScrollToBottom((prev) => (prev ? prev : true));
       }
-    });
+      return;
+    }
+    if (smoothScrollingToBottomRef.current) return;
+    scrollFeedToBottom('auto');
   }, [
     messages.length,
     isRunBusy,
@@ -1082,7 +1332,13 @@ export function MainChatDrawer({
     activeStream?.suggestions?.length,
     visibleConfirmations.length,
     visibleQueuedSteers.length,
+    scrollFeedToBottom,
   ]);
+
+  // Keep active timeline indicator in sync when messages list updates
+  useEffect(() => {
+    syncActiveTurnFromScroll();
+  }, [messages.length, syncActiveTurnFromScroll]);
 
   useEffect(() => {
     if (!canEditActiveCanvas) {
@@ -1978,7 +2234,7 @@ export function MainChatDrawer({
       mentionedNodeIdsRef.current.clear();
       clearComposerRefNodes();
     }
-    isNearBottomRef.current = true;
+    scrollFeedToBottom('auto');
 
     const targetThreadId = currentThread?.id ?? receptionThread?.id ?? '';
     const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -2571,151 +2827,211 @@ export function MainChatDrawer({
         </div>
       </header>
 
-      {/* Conversation Feed */}
-      <div
-        ref={scrollContainerRef}
-        onScroll={handleFeedScroll}
-        className="flex-1 overflow-x-hidden overflow-y-auto px-4 py-4"
-      >
-        {messages.length === 0 &&
-        !showTaskBoardInCurrent &&
-        !showLiveStreamCard &&
-        visibleConfirmations.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center px-4 text-center">
-            <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-[12px] border border-line bg-panel shadow-lm-sm">
-              <LumenLogo size={22} tone={isDark ? 'light' : 'dark'} />
+      {/* Conversation Feed + Left Timeline Minimap + Floating Scroll-to-Bottom */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <ChatTimelineMinimap
+          messages={messages}
+          activeTurnMsgId={activeTurnMsgId}
+          visible={receptionOpen}
+          onJumpToMessage={handleJumpToMessage}
+        />
+
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleFeedScroll}
+          onWheel={handleFeedWheel}
+          onTouchStart={handleFeedTouchStart}
+          onTouchMove={handleFeedTouchMove}
+          onPointerDown={handleFeedPointerDown}
+          className={`min-w-0 flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] py-4 ${
+            hasUserTurns ? 'pr-3.5 pl-2' : 'px-4'
+          }`}
+        >
+          {messages.length === 0 &&
+          !showTaskBoardInCurrent &&
+          !showLiveStreamCard &&
+          visibleConfirmations.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center px-4 text-center">
+              <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-[12px] border border-line bg-panel shadow-lm-sm">
+                <LumenLogo size={22} tone={isDark ? 'light' : 'dark'} />
+              </div>
+              <h2 className="text-[14px] font-semibold text-fg">{currentThreadDisplayTitle}</h2>
+              <p className="mt-1.5 max-w-[260px] text-[12px] leading-relaxed text-fg-faint">
+                {t.canvas.receptionEmptyDesc}
+              </p>
             </div>
-            <h2 className="text-[14px] font-semibold text-fg">{currentThreadDisplayTitle}</h2>
-            <p className="mt-1.5 max-w-[260px] text-[12px] leading-relaxed text-fg-faint">
-              {t.canvas.receptionEmptyDesc}
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-5">
-            {messages.map((m, idx) => {
-              let nextUserMessage: (typeof messages)[number] | null = null;
-              for (let j = idx + 1; j < messages.length; j += 1) {
-                const cand = messages[j];
-                if (cand.role === 'system_compacted' || cand.role === 'system_stopped') {
-                  continue;
+          ) : (
+            <div className="space-y-5">
+              {messages.map((m, idx) => {
+                let nextUserMessage: (typeof messages)[number] | null = null;
+                for (let j = idx + 1; j < messages.length; j += 1) {
+                  const cand = messages[j];
+                  if (cand.role === 'system_compacted' || cand.role === 'system_stopped') {
+                    continue;
+                  }
+                  if (cand.role === 'user') {
+                    nextUserMessage = cand;
+                  }
+                  break;
                 }
-                if (cand.role === 'user') {
-                  nextUserMessage = cand;
-                }
-                break;
-              }
-              const isLast = idx === messages.length - 1;
-              return (
-                <ChatMessageCard
-                  key={m.id}
-                  message={m}
-                  prevMessage={idx > 0 ? messages[idx - 1] : null}
-                  nextMessage={nextUserMessage}
-                  isLastMessage={isLast}
-                  showLiveStreamCard={isLast ? showLiveStreamCard : false}
-                  readOnly={!canEditActiveCanvas}
+                const isLast = idx === messages.length - 1;
+                const card = (
+                  <ChatMessageCard
+                    key={m.id}
+                    message={m}
+                    prevMessage={idx > 0 ? messages[idx - 1] : null}
+                    nextMessage={nextUserMessage}
+                    isLastMessage={isLast}
+                    showLiveStreamCard={isLast ? showLiveStreamCard : false}
+                    readOnly={!canEditActiveCanvas}
+                    nodesById={nodesById}
+                    nodesByTitle={nodesByTitle}
+                    copiedId={copiedId === m.id ? copiedId : null}
+                    summaryOpen={Boolean(openThinkingIds[m.id])}
+                    reactions={reactionsByMsg[m.id] ?? EMPTY_REACTIONS}
+                    reactionPickerOpen={reactionPickerMsgId === m.id}
+                    moreMenuOpen={moreMenuMsgId === m.id}
+                    isRunBusy={isRunBusy}
+                    activeRunId={threadRunId}
+                    revertingRunId={revertingRunId}
+                    downloadingActionKey={m.clientActions?.length ? downloadingActionKey : null}
+                    onToggleSummary={handleToggleSummary}
+                    onFocusNode={handleFocusCanvasNode}
+                    onPreviewNode={handlePreviewCanvasNode}
+                    onCopyText={handleCopyText}
+                    onToggleReaction={handleToggleReaction}
+                    onToggleReactionPicker={handleToggleReactionPicker}
+                    onToggleMoreMenu={handleToggleMoreMenu}
+                    onCloseMoreMenu={handleCloseMoreMenu}
+                    onSaveAsTextNode={handleSaveAsTextNode}
+                    onSendPrompt={handleCardSendPrompt}
+                    onRevertRun={handleCardRevertRun}
+                    onOpenSettings={handleOpenSettings}
+                    onClientAction={handleCardClientAction}
+                  />
+                );
+                if (m.role !== 'user') return card;
+                return (
+                  <div
+                    key={m.id}
+                    data-chat-user-msg-id={m.id}
+                    className={
+                      highlightedMsgId === m.id ? 'lumen-chat-jump-highlight' : undefined
+                    }
+                  >
+                    {card}
+                  </div>
+                );
+              })}
+
+              {showLiveStreamCard && (
+                <LiveStreamProgressCard
+                  threadRunStatus={threadRunStatus}
+                  threadRunId={threadRunId}
+                  activeStream={activeStream}
+                  activeRunCost={activeRunCost}
+                  liveCostWarn={liveCostWarn}
+                  liveThinkingOpen={liveThinkingOpen}
+                  onToggleLiveThinking={() => setLiveThinkingOpen((v) => !v)}
+                  showTaskBoardInCurrent={showTaskBoardInCurrent}
+                  approvingRunId={approvingRunId}
+                  rejectingRunId={rejectingRunId}
+                  onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
+                  onRejectRun={(rid) => void handleRejectRun(rid)}
                   nodesById={nodesById}
                   nodesByTitle={nodesByTitle}
-                  copiedId={copiedId === m.id ? copiedId : null}
-                  summaryOpen={Boolean(openThinkingIds[m.id])}
-                  reactions={reactionsByMsg[m.id] ?? EMPTY_REACTIONS}
-                  reactionPickerOpen={reactionPickerMsgId === m.id}
-                  moreMenuOpen={moreMenuMsgId === m.id}
-                  isRunBusy={isRunBusy}
-                  activeRunId={threadRunId}
-                  revertingRunId={revertingRunId}
-                  downloadingActionKey={m.clientActions?.length ? downloadingActionKey : null}
-                  onToggleSummary={handleToggleSummary}
                   onFocusNode={handleFocusCanvasNode}
                   onPreviewNode={handlePreviewCanvasNode}
-                  onCopyText={handleCopyText}
-                  onToggleReaction={handleToggleReaction}
-                  onToggleReactionPicker={handleToggleReactionPicker}
-                  onToggleMoreMenu={handleToggleMoreMenu}
-                  onCloseMoreMenu={handleCloseMoreMenu}
-                  onSaveAsTextNode={handleSaveAsTextNode}
                   onSendPrompt={handleCardSendPrompt}
-                  onRevertRun={handleCardRevertRun}
                   onOpenSettings={handleOpenSettings}
-                  onClientAction={handleCardClientAction}
+                  visibleQueuedSteers={visibleQueuedSteers}
+                  busySteerId={busySteerId}
+                  onRecallSteer={handleRecallSteer}
+                  onRemoveSteer={handleRemoveSteer}
+                  readOnly={!canEditActiveCanvas}
+                  renderLiveClientActions={() => (
+                    <ClientActionButtons
+                      actions={activeStream?.clientActions ?? []}
+                      keyPrefix="live"
+                      downloadingActionKey={downloadingActionKey}
+                      onClientAction={(act, key) => void handleClientAction(act, key)}
+                      readOnly={!canEditActiveCanvas}
+                    />
+                  )}
                 />
-              );
-            })}
+              )}
 
-            {showLiveStreamCard && (
-              <LiveStreamProgressCard
-                threadRunStatus={threadRunStatus}
-                threadRunId={threadRunId}
-                activeStream={activeStream}
-                activeRunCost={activeRunCost}
-                liveCostWarn={liveCostWarn}
-                liveThinkingOpen={liveThinkingOpen}
-                onToggleLiveThinking={() => setLiveThinkingOpen((v) => !v)}
-                showTaskBoardInCurrent={showTaskBoardInCurrent}
-                approvingRunId={approvingRunId}
-                rejectingRunId={rejectingRunId}
-                onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
-                onRejectRun={(rid) => void handleRejectRun(rid)}
-                nodesById={nodesById}
-                nodesByTitle={nodesByTitle}
-                onFocusNode={handleFocusCanvasNode}
-                onPreviewNode={handlePreviewCanvasNode}
-                onSendPrompt={handleCardSendPrompt}
-                onOpenSettings={handleOpenSettings}
-                visibleQueuedSteers={visibleQueuedSteers}
-                busySteerId={busySteerId}
-                onRecallSteer={handleRecallSteer}
-                onRemoveSteer={handleRemoveSteer}
+              <DrawerDeleteConfirmationCards
+                confirmations={visibleConfirmations}
+                confirmingRequestId={confirmingRequestId}
                 readOnly={!canEditActiveCanvas}
-                renderLiveClientActions={() => (
-                  <ClientActionButtons
-                    actions={activeStream?.clientActions ?? []}
-                    keyPrefix="live"
-                    downloadingActionKey={downloadingActionKey}
-                    onClientAction={(act, key) => void handleClientAction(act, key)}
-                    readOnly={!canEditActiveCanvas}
-                  />
-                )}
-              />
-            )}
-
-            <DrawerDeleteConfirmationCards
-              confirmations={visibleConfirmations}
-              confirmingRequestId={confirmingRequestId}
-              readOnly={!canEditActiveCanvas}
-              folderCanEdit={activeFolderCanEdit}
-              onInspectLibrary={(tab) => {
-                if (tab === 'characters') {
-                  openCharacterModal(true);
-                } else {
-                  openLibraryDrawer(true, tab);
-                }
-              }}
-              onFocusNode={handleFocusCanvasNode}
-              onConfirmRequest={(runId, requestId, approve) =>
-                void handleConfirmRequest(runId, requestId, approve)
-              }
-            />
-
-            {showTaskBoardInCurrent && (
-              <TaskBoardPanel
-                title={t.canvas.taskBoardTitle}
-                tasks={visibleTaskBoard}
-                isRunBusy={isRunBusy}
-                threadRunStatus={threadRunStatus}
-                threadRunId={threadRunId}
-                approvingRunId={approvingRunId}
-                rejectingRunId={rejectingRunId}
-                readOnly={!canEditActiveCanvas}
-                onStopRun={() => void handleStopActiveRun()}
-                onSelectTask={(task) => {
-                  if (task.targetNodeId) handleFocusCanvasNode(task.targetNodeId);
-                  if (task.threadId) setActiveThreadId(task.threadId);
+                folderCanEdit={activeFolderCanEdit}
+                onInspectLibrary={(tab) => {
+                  if (tab === 'characters') {
+                    openCharacterModal(true);
+                  } else {
+                    openLibraryDrawer(true, tab);
+                  }
                 }}
-                onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
-                onRejectRun={(rid) => void handleRejectRun(rid)}
+                onFocusNode={handleFocusCanvasNode}
+                onConfirmRequest={(runId, requestId, approve) =>
+                  void handleConfirmRequest(runId, requestId, approve)
+                }
               />
-            )}
+
+              {showTaskBoardInCurrent && (
+                <TaskBoardPanel
+                  title={t.canvas.taskBoardTitle}
+                  tasks={visibleTaskBoard}
+                  isRunBusy={isRunBusy}
+                  threadRunStatus={threadRunStatus}
+                  threadRunId={threadRunId}
+                  approvingRunId={approvingRunId}
+                  rejectingRunId={rejectingRunId}
+                  readOnly={!canEditActiveCanvas}
+                  onStopRun={() => void handleStopActiveRun()}
+                  onSelectTask={(task) => {
+                    if (task.targetNodeId) handleFocusCanvasNode(task.targetNodeId);
+                    if (task.threadId) setActiveThreadId(task.threadId);
+                  }}
+                  onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
+                  onRejectRun={(rid) => void handleRejectRun(rid)}
+                />
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* One-Click Scroll-to-Bottom Floating Button */}
+        {showScrollToBottom && (messages.length > 0 || showLiveStreamCard) && (
+          <div
+            style={{ zIndex: LAYERS.DOCK_DRAWER + 2 }}
+            className={`pointer-events-none absolute right-0 bottom-3 flex justify-center ${
+              hasUserTurns ? 'left-[22px]' : 'left-0'
+            }`}
+          >
+            <div className="group/stb pointer-events-auto relative flex flex-col items-center">
+              <span className="pointer-events-none absolute bottom-full mb-1.5 whitespace-nowrap rounded-full border border-line-strong bg-elevated/95 px-2.5 py-1 text-[11.5px] font-medium text-fg-muted opacity-0 shadow-lm-md backdrop-blur-md translate-y-1 transition-all duration-150 ease-[var(--ease-out-smooth)] group-hover/stb:translate-y-0 group-hover/stb:opacity-100">
+                {isLiveRunBusy ? '有新输出 · 回到当前聊天' : '回到当前聊天'}
+              </span>
+              <button
+                type="button"
+                aria-label="回到当前聊天"
+                onClick={() => scrollFeedToBottom('smooth')}
+                className="lumen-anim-pill-float relative flex h-8 w-8 items-center justify-center rounded-full border border-line-strong bg-elevated/95 text-fg shadow-lm-md backdrop-blur-md transition-all duration-150 hover:scale-105 hover:bg-control active:scale-95 cursor-pointer"
+              >
+                <ArrowDown className="h-4 w-4" strokeWidth={1.85} />
+                {isLiveRunBusy && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -top-0.5 -right-0.5 flex h-2.5 w-2.5"
+                  >
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-accent" />
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
         )}
       </div>

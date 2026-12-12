@@ -868,6 +868,36 @@ button:not(:disabled) {
   animation: lumenBrandLetterIn 560ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* Hide scrollbars cleanly for slim timeline rail */
+.lumen-scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.lumen-scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Subtle jump-to-turn highlight ring in chat feed */
+@keyframes lumenChatJumpPulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--lm-accent-ring);
+    background-color: var(--lm-accent-soft);
+  }
+  30% {
+    box-shadow: 0 0 0 4px var(--lm-accent-ring);
+    background-color: var(--lm-accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+
+.lumen-chat-jump-highlight {
+  border-radius: 12px;
+  animation: lumenChatJumpPulse 1250ms var(--ease-out-smooth) both;
+}
+
 /* ==========================================================================
    Global Reduced-Motion Accessibility Guard
    ========================================================================== */

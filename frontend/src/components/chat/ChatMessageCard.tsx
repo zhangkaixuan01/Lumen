@@ -28,7 +28,9 @@ import {
   formatHm,
   MODALITY_DOT_COLORS,
   MODALITY_ICONS,
+  parseIsoTimestamp,
   QUICK_REACTIONS,
+  RelativeMessageTime,
   stripAnnotationBreakdown,
 } from '@/components/chat/chatHelpers';
 import { cleanCompactedSummaryText } from '@/components/chat/ContextMeter';
@@ -137,10 +139,11 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     };
   }, [m.rawAnnotations]);
 
+  const curMs = parseIsoTimestamp(m.createdAt)?.getTime() ?? NaN;
+  const prevMs = prevMessage ? (parseIsoTimestamp(prevMessage.createdAt)?.getTime() ?? NaN) : NaN;
   const showTimeSep =
     !prevMessage ||
-    Math.abs(new Date(m.createdAt).getTime() - new Date(prevMessage.createdAt).getTime()) >
-      5 * 60 * 1000;
+    (Number.isFinite(curMs) && Number.isFinite(prevMs) && Math.abs(curMs - prevMs) > 5 * 60 * 1000);
   const hm = formatHm(m.createdAt);
 
   if (m.role === 'system_stopped') {
@@ -380,12 +383,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             )}
           </div>
 
-          <div className="mt-1 flex items-center pr-0.5 opacity-0 transition-opacity duration-150 group-hover/umsg:opacity-100">
+          <div className="mt-1 flex items-center justify-end gap-1 pr-0.5 text-fg-faint opacity-0 transition-opacity duration-150 group-hover/umsg:opacity-100 focus-within:opacity-100">
+            <RelativeMessageTime iso={m.createdAt} />
             <button
               type="button"
               onClick={() => onCopyText(m.id, cleanText)}
               title="复制"
-              className="rounded-[6px] p-1 text-fg-faint hover:bg-control hover:text-fg cursor-pointer"
+              className="rounded-[6px] p-1 text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
             >
               {copiedId === m.id ? (
                 <Check className="h-3.5 w-3.5 text-ok" strokeWidth={2} />
@@ -952,6 +956,11 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             )}
           </div>
         )}
+
+        <RelativeMessageTime
+          iso={m.createdAt}
+          className="ml-1 text-[11.5px] text-fg-faint tabular-nums select-none"
+        />
       </div>
     </div>
   );

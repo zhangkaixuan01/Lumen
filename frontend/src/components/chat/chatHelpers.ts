@@ -1,4 +1,4 @@
-import { createElement } from 'react';
+import { createElement, useSyncExternalStore } from 'react';
 import { FileText, Image as ImageIcon, Music, TimerOff, Video } from 'lucide-react';
 import type {
   AgentChangesetSummary,
@@ -70,14 +70,115 @@ export const MODALITY_DOT_COLORS: Record<NodeModality, string> = {
 
 export const QUICK_REACTIONS = ['👍', '❤️', '🔥', '✨'];
 
+export function parseIsoTimestamp(iso?: string | null): Date | null {
+  if (!iso) return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+  const normalized =
+    /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 export function formatHm(iso: string): string {
   try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
+    const d = parseIsoTimestamp(iso);
+    if (!d) return '';
     return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
   } catch {
     return '';
   }
+}
+
+export function formatFullDateTime(iso: string): string {
+  const d = parseIsoTimestamp(iso);
+  if (!d) return '';
+  const y = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${y}-${mo}-${da} ${hh}:${mi}:${ss}`;
+}
+
+export function formatRelativeMessageTime(iso: string, nowMs: number = Date.now()): string {
+  const d = parseIsoTimestamp(iso);
+  if (!d) return '';
+  const diffSec = Math.floor((nowMs - d.getTime()) / 1000);
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+
+  const now = new Date(nowMs);
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfMsgDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const calendarDays = Math.round((startOfToday - startOfMsgDay) / 86_400_000);
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+
+  if (calendarDays === 1) return `昨天 ${hm}`;
+  if (calendarDays > 1 && calendarDays < 7) return `${calendarDays} 天前`;
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  }
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+// Single shared 30-second clock so all message timestamps stay fresh with zero extra timers
+const _clockListeners = new Set<() => void>();
+let _clockNowMs = Date.now();
+let _clockIntervalId: number | null = null;
+
+function _subscribeRelativeClock(listener: () => void): () => void {
+  _clockListeners.add(listener);
+  if (_clockIntervalId === null && typeof window !== 'undefined') {
+    _clockNowMs = Date.now();
+    _clockIntervalId = window.setInterval(() => {
+      _clockNowMs = Date.now();
+      for (const fn of _clockListeners) fn();
+    }, 30_000);
+  }
+  return () => {
+    _clockListeners.delete(listener);
+    if (_clockListeners.size === 0 && _clockIntervalId !== null && typeof window !== 'undefined') {
+      window.clearInterval(_clockIntervalId);
+      _clockIntervalId = null;
+    }
+  };
+}
+
+function _getRelativeClockNow(): number {
+  return _clockNowMs;
+}
+
+export function RelativeMessageTime({
+  iso,
+  className = 'text-[11.5px] text-fg-faint tabular-nums select-none',
+}: {
+  iso?: string | null;
+  className?: string;
+}) {
+  const nowMs = useSyncExternalStore(
+    _subscribeRelativeClock,
+    _getRelativeClockNow,
+    _getRelativeClockNow,
+  );
+  if (!iso) return null;
+  const label = formatRelativeMessageTime(iso, nowMs);
+  if (!label) return null;
+  return createElement(
+    'time',
+    {
+      dateTime: iso,
+      title: formatFullDateTime(iso),
+      className,
+    },
+    label,
+  );
 }
 
 export function formatTokens(n: number): string {
