@@ -15,6 +15,7 @@ import re
 from typing import Any, Literal
 
 import httpx
+from httpx import AsyncClient as _RealHttpxAsyncClient
 from openai import AsyncOpenAI
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
@@ -430,25 +431,146 @@ def _extract_vendor_request_id(resp: Any) -> str | None:
     return None
 
 
+def _extract_deepseek_text_only(response: Any) -> str:
+    parts: list[str] = []
+    output_items = (
+        response.get("output")
+        if isinstance(response, dict)
+        else getattr(response, "output", None)
+    ) or []
+    for item in output_items:
+        itype = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+        if itype == "message":
+            contents = (
+                item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
+            ) or []
+            for part in contents:
+                ptype = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
+                ptext = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+                if ptype == "output_text" and ptext:
+                    parts.append(str(ptext))
+    fallback_txt = (
+        response.get("output_text", "")
+        if isinstance(response, dict)
+        else getattr(response, "output_text", "")
+    ) or ""
+    return ("\n".join(p for p in parts if p) or str(fallback_txt)).strip()
+
+
+def _check_deepseek_response_error(
+    response: Any,
+    *,
+    out_text: str | None = None,
+) -> None:
+    """Raise a clear RuntimeError if a non-streaming DeepSeek `/responses` payload failed or is unusable."""
+    resp_status = (
+        response.get("status")
+        if isinstance(response, dict)
+        else getattr(response, "status", None)
+    )
+    resp_err = (
+        response.get("error")
+        if isinstance(response, dict)
+        else getattr(response, "error", None)
+    )
+    status_low = str(resp_status or "").strip().lower()
+    if resp_err is not None or status_low == "failed":
+        err_code = (
+            resp_err.get("code")
+            if isinstance(resp_err, dict)
+            else getattr(resp_err, "code", None)
+        )
+        err_msg = (
+            resp_err.get("message")
+            if isinstance(resp_err, dict)
+            else getattr(resp_err, "message", None)
+        )
+        detail = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(
+            resp_err or f"status={resp_status}"
+        )
+        exc = RuntimeError(f"DeepSeek response failed: {detail}")
+        req_id = _extract_vendor_request_id(response)
+        if req_id:
+            exc.vendor_request_id = req_id  # type: ignore[attr-defined]
+        if err_code is not None and not isinstance(err_code, bool) and str(err_code).strip():
+            exc.code = str(err_code).strip()  # type: ignore[attr-defined]
+        raise exc
+    if status_low == "incomplete":
+        inc_details = (
+            response.get("incomplete_details")
+            if isinstance(response, dict)
+            else getattr(response, "incomplete_details", None)
+        )
+        inc_reason = (
+            (
+                inc_details.get("reason")
+                if isinstance(inc_details, dict)
+                else getattr(inc_details, "reason", None)
+            )
+            if inc_details is not None
+            else None
+        )
+        effective_text = (
+            out_text.strip()
+            if out_text is not None
+            else _extract_deepseek_text_only(response)
+        )
+        if not effective_text or str(inc_reason or "").strip().lower() == "content_filter":
+            detail = str(inc_reason or inc_details or "incomplete")
+            exc = RuntimeError(f"DeepSeek response incomplete: {detail}")
+            req_id = _extract_vendor_request_id(response)
+            if req_id:
+                exc.vendor_request_id = req_id  # type: ignore[attr-defined]
+            if inc_reason is not None and str(inc_reason).strip():
+                exc.code = str(inc_reason).strip()  # type: ignore[attr-defined]
+            raise exc
+
+
 class DeepSeekLLMProvider(LLMProvider):
     provider_name = "deepseek"
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._client = AsyncOpenAI(
-            api_key=settings.deepseek_api_key or "UNSET_API_KEY",
-            base_url=settings.deepseek_base_url.rstrip("/"),
-            timeout=httpx.Timeout(
-                connect=20.0,
-                read=float(settings.deepseek_stream_idle_timeout_sec),
-                write=60.0,
-                pool=20.0,
-            ),
-        )
-        self._pydantic_provider = DeepSeekProvider(openai_client=self._client)
+        self._http_client: _RealHttpxAsyncClient | None = None
+        self._client: AsyncOpenAI | None = None
+        self._pydantic_provider: DeepSeekProvider | None = None
+
+    def _get_client(self) -> AsyncOpenAI:
+        if self._client is None:
+            self._http_client = _RealHttpxAsyncClient(
+                timeout=httpx.Timeout(
+                    connect=20.0,
+                    read=float(self.settings.deepseek_stream_idle_timeout_sec),
+                    write=60.0,
+                    pool=20.0,
+                ),
+                trust_env=False,
+                follow_redirects=False,
+            )
+            self._client = AsyncOpenAI(
+                api_key=self.settings.deepseek_api_key or "UNSET_API_KEY",
+                base_url=self.settings.deepseek_base_url.rstrip("/"),
+                http_client=self._http_client,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        client = self._client
+        http_client = self._http_client
+        self._client = None
+        self._http_client = None
+        self._pydantic_provider = None
+        try:
+            if client is not None:
+                await client.close()
+        finally:
+            if http_client is not None:
+                await http_client.aclose()
 
     def build_pydantic_ai_model(self, model_id: str) -> Any:
         """Build PydanticAI `OpenAIResponsesModel` targeting `https://api.deepseek.com/responses`."""
+        if self._pydantic_provider is None:
+            self._pydantic_provider = DeepSeekProvider(openai_client=self._get_client())
         return OpenAIResponsesModel(model_id, provider=self._pydantic_provider)
 
     async def _summarize_images_with_flash(self, image_urls: list[str]) -> str:
@@ -479,7 +601,7 @@ class DeepSeekLLMProvider(LLMProvider):
                 }
             )
             with audit.bind():
-                flash_resp = await self._client.responses.create(
+                flash_resp = await self._get_client().responses.create(
                     model="deepseek-flash",
                     input=[{"role": "user", "content": flash_content}],  # type: ignore[arg-type]
                     reasoning={"effort": "none"},  # type: ignore[arg-type]
@@ -496,6 +618,7 @@ class DeepSeekLLMProvider(LLMProvider):
             summary = "\n".join(p for p in parts if p).strip() or str(
                 getattr(flash_resp, "output_text", "") or ""
             ).strip()
+            _check_deepseek_response_error(flash_resp, out_text=summary)
             usage_obj = getattr(flash_resp, "usage", None)
             flash_usage = (
                 usage_obj.model_dump()
@@ -563,14 +686,13 @@ class DeepSeekLLMProvider(LLMProvider):
                 effective_prompt = f"[上游参考图视觉摘要]\n{vision_summary}\n\n{req.prompt}"
         user_content.append({"type": "input_text", "text": effective_prompt})
 
-        response = await self._client.responses.create(
+        response = await self._get_client().responses.create(
             model=req.model_id,
             instructions=req.system_prompt or None,
             input=[{"role": "user", "content": user_content}],  # type: ignore[arg-type]
             reasoning={"effort": effort},  # type: ignore[arg-type]
             **extra_params,
         )
-
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         for item in getattr(response, "output", None) or []:
@@ -588,6 +710,7 @@ class DeepSeekLLMProvider(LLMProvider):
                         text_parts.append(str(part.text))
 
         out_text = "\n".join(p for p in text_parts if p) or getattr(response, "output_text", "") or ""
+        _check_deepseek_response_error(response, out_text=out_text)
         usage_obj = getattr(response, "usage", None)
         usage = usage_obj.model_dump() if hasattr(usage_obj, "model_dump") else {}
 

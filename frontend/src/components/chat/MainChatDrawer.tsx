@@ -98,6 +98,7 @@ import {
   type MediaQualityTier,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
@@ -123,7 +124,6 @@ import {
   type SettingsSection,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
-import { useTeamStore } from '@/store/useTeamStore';
 import {
   type AgentClientAction,
   type CharacterCardItem,
@@ -342,20 +342,6 @@ export function MainChatDrawer({
   willCollapse?: boolean;
 }) {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
-  const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
-  const activeCanvasTeamId = useCanvasStore(
-    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.team_id ?? null,
-  );
-  const storeActiveTeamId = useTeamStore((s) => s.activeTeamId);
-  const teams = useTeamStore((s) => s.teams);
-  const activeTeamId =
-    activeSpaceType === 'team'
-      ? activeCanvasTeamId ||
-        storeActiveTeamId ||
-        teams.find((t) => t.is_default)?.id ||
-        teams[0]?.id ||
-        null
-      : null;
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
   const activeFolderName = useCanvasStore((s) => s.activeFolderName);
   const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
@@ -539,6 +525,7 @@ export function MainChatDrawer({
   const smoothScrollingToBottomRef = useRef(false);
   const smoothScrollResetTimerRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
+  const lastMaxScrollTopRef = useRef(0);
   const pendingAutoScrollRafRef = useRef<number | null>(null);
   const activeTurnRafRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
@@ -614,6 +601,7 @@ export function MainChatDrawer({
 
   useEffect(() => {
     if (!receptionOpen) {
+      stopDictation();
       headerRenameDoneRef.current = true;
       setThreadMenuOpen(false);
       setPlusMenuOpen(false);
@@ -626,7 +614,7 @@ export function MainChatDrawer({
       setMenuRenamingThreadId(null);
       setAtMatch(null);
     }
-  }, [receptionOpen]);
+  }, [receptionOpen, stopDictation]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -1144,6 +1132,7 @@ export function MainChatDrawer({
               isProgrammaticScrollRef.current = true;
               cur.scrollTop = cur.scrollHeight;
               lastScrollTopRef.current = cur.scrollTop;
+              lastMaxScrollTopRef.current = Math.max(0, cur.scrollHeight - cur.clientHeight);
               window.requestAnimationFrame(() => {
                 isProgrammaticScrollRef.current = false;
               });
@@ -1161,6 +1150,7 @@ export function MainChatDrawer({
         isProgrammaticScrollRef.current = true;
         cur.scrollTop = cur.scrollHeight;
         lastScrollTopRef.current = cur.scrollTop;
+        lastMaxScrollTopRef.current = Math.max(0, cur.scrollHeight - cur.clientHeight);
         window.requestAnimationFrame(() => {
           isProgrammaticScrollRef.current = false;
         });
@@ -1215,8 +1205,9 @@ export function MainChatDrawer({
   const handleFeedScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    const curMaxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const isScrollable = el.scrollHeight - el.clientHeight > 60;
+    const isScrollable = curMaxScrollTop > 60;
 
     if (smoothScrollingToBottomRef.current) {
       if (distanceFromBottom <= 16) {
@@ -1226,8 +1217,12 @@ export function MainChatDrawer({
       }
     } else if (!isProgrammaticScrollRef.current) {
       if (el.scrollTop < lastScrollTopRef.current - 2) {
-        // User scrolled upward via scrollbar drag, trackpad momentum, or keyboard
-        disengageAutoFollow();
+        const isResizeShrinkClamp =
+          distanceFromBottom <= 4 && curMaxScrollTop < lastMaxScrollTopRef.current - 2;
+        if (!isResizeShrinkClamp) {
+          // User scrolled upward via scrollbar drag, trackpad momentum, or keyboard
+          disengageAutoFollow();
+        }
       } else if (distanceFromBottom <= 24) {
         // User explicitly scrolled back to the bottom
         autoFollowRef.current = true;
@@ -1235,6 +1230,7 @@ export function MainChatDrawer({
     }
 
     lastScrollTopRef.current = el.scrollTop;
+    lastMaxScrollTopRef.current = curMaxScrollTop;
 
     const shouldShowBtn =
       isScrollable && distanceFromBottom > 96 && !smoothScrollingToBottomRef.current;
@@ -1342,7 +1338,7 @@ export function MainChatDrawer({
 
   useEffect(() => {
     if (!canEditActiveCanvas) {
-      if (dictating) stopDictation({ discardPending: true });
+      stopDictation({ discardPending: true });
       headerRenameDoneRef.current = true;
       setHeaderRenaming(false);
       setMenuRenamingThreadId(null);
@@ -1363,7 +1359,7 @@ export function MainChatDrawer({
         setAttachedFiles([]);
       }
     }
-  }, [canEditActiveCanvas, dictating, stopDictation]);
+  }, [canEditActiveCanvas, stopDictation]);
 
   useEffect(() => {
     if (!canEditActiveCanvas) return;
@@ -1455,13 +1451,23 @@ export function MainChatDrawer({
     [handleFocusCanvasNode, openFullscreenNode],
   );
 
-  const handleCopyText = useCallback((id: string, textToCopy: string) => {
-    void navigator.clipboard?.writeText(textToCopy);
-    setCopiedId(id);
-    window.setTimeout(() => {
-      setCopiedId((cur) => (cur === id ? null : cur));
-    }, 1400);
-  }, []);
+  const handleCopyText = useCallback(
+    async (id: string, textToCopy: string) => {
+      try {
+        if (!navigator.clipboard?.writeText) {
+          throw new Error('Clipboard unavailable');
+        }
+        await navigator.clipboard.writeText(textToCopy);
+        setCopiedId(id);
+        window.setTimeout(() => {
+          setCopiedId((cur) => (cur === id ? null : cur));
+        }, 1400);
+      } catch {
+        showToast('复制失败，请检查浏览器剪贴板权限', 'warning');
+      }
+    },
+    [showToast],
+  );
 
   const handleToggleReaction = useCallback((msgId: string, emoji: string) => {
     setReactionsByMsg((prev) => {
@@ -1893,7 +1899,7 @@ export function MainChatDrawer({
       );
 
       const originCanvasId = useCanvasStore.getState().activeCanvasId;
-      const p = uploadAssetApi(file, { spaceType: activeSpaceType, teamId: activeTeamId })
+      const p = uploadAssetApi(file, resolveActiveCanvasUploadSpace())
         .then((uploaded): UploadedAssetPayload => {
           if (
             !unmountedRef.current &&
@@ -1935,7 +1941,7 @@ export function MainChatDrawer({
       uploadPromisesRef.current.set(itemId, p);
       return p;
     },
-    [activeSpaceType, activeTeamId],
+    [],
   );
 
   const prevCanvasIdRef = useRef(activeCanvasId);
@@ -2053,7 +2059,7 @@ export function MainChatDrawer({
       return false;
     }
     if (awaitingSendUploads) return false;
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
 
     const pendingComposerFiles = fromComposer ? [...attachedFilesRef.current] : [];
     if (pendingComposerFiles.some((f) => f.status === 'error')) {
@@ -2063,7 +2069,7 @@ export function MainChatDrawer({
 
     const firstFileName =
       pendingComposerFiles[0]?.file.name ?? retryOpts?.attachments?.[0]?.name ?? '';
-    const text =
+    let text =
       rawText.trim() ||
       (firstFileName
         ? `基于参考素材「${firstFileName}」进行画布分析与创作`
@@ -2127,12 +2133,26 @@ export function MainChatDrawer({
         if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
           return false;
         }
-        if (results.some((r) => r === null)) {
+        const currentAttachedIds = new Set(attachedFilesRef.current.map((f) => f.id));
+        const survivingResults = results.filter((_, idx) =>
+          currentAttachedIds.has(pendingComposerFiles[idx].id),
+        );
+        if (survivingResults.some((r) => r === null)) {
           showToast('部分素材上传失败，请点击重试后再发送', 'warning');
           return false;
         }
-        for (const r of results) {
+        for (const r of survivingResults) {
           if (r) resolvedAssets.push(r);
+        }
+        if (
+          resolvedAssets.length === 0 &&
+          !rawText.trim() &&
+          !(retryOpts?.attachments && retryOpts.attachments.length > 0)
+        ) {
+          return false;
+        }
+        if (!rawText.trim() && resolvedAssets.length > 0) {
+          text = `基于参考素材「${resolvedAssets[0].item.file.name}」进行画布分析与创作`;
         }
       } finally {
         if (needsWait) {
@@ -2261,6 +2281,7 @@ export function MainChatDrawer({
         id: tempMsgId,
         role: 'user',
         content: text,
+        isOptimistic: true,
         selectedNodeIds: boundNodeIds,
         attachments:
           wireAttachments.length > 0

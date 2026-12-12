@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -693,16 +693,27 @@ async def mark_request_notifications_resolved(
     resolved_scope: str | None = None,
 ) -> None:
     """Mark matching `edit_request` notifications read & resolved across all manager recipients."""
-    if not request_ids:
+    req_id_list = [str(rid) for rid in request_ids if rid]
+    if not req_id_list:
         return
-    notifs = (
-        await db.scalars(
-            select(UserNotification)
-            .where(UserNotification.kind == "edit_request")
-            .order_by(UserNotification.created_at.desc())
-            .limit(500)
-        )
-    ).all()
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+    req_id_expr = (
+        UserNotification.payload.op("->>")("request_id")
+        if is_pg
+        else func.json_extract(UserNotification.payload, "$.request_id")
+    )
+    notifs: list[UserNotification] = []
+    for idx in range(0, len(req_id_list), 500):
+        chunk = req_id_list[idx : idx + 500]
+        batch = (
+            await db.scalars(
+                select(UserNotification).where(
+                    UserNotification.kind == "edit_request",
+                    req_id_expr.in_(chunk),
+                )
+            )
+        ).all()
+        notifs.extend(batch)
     now_utc = datetime.now(UTC)
     affected_recipients: set[str] = set()
     for n in notifs:
@@ -791,6 +802,145 @@ async def cleanup_resource_permissions(
     await db.execute(delete(EditPermissionRequest).where(or_(*req_clauses)))
 
 
+def _reset_cancelled_node_status(nd: CanvasNode) -> str:
+    out = dict(nd.output or {})
+    versions = out.get("versions")
+    has_output = bool(
+        out.get("url")
+        or str(out.get("text") or "").strip()
+        or (
+            isinstance(versions, list)
+            and any(
+                isinstance(v, dict)
+                and (v.get("url") or str(v.get("text") or "").strip())
+                for v in versions
+            )
+        )
+    )
+    return "done" if has_output else "idle"
+
+
+async def cancel_agent_run_in_tx(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    reason: str = "cancelled",
+    actor_user_id: str | None = None,
+    task_error_message: str | None = None,
+) -> list[CanvasEvent]:
+    """Completely cancel an active AgentRun inside the caller's DB transaction.
+
+    Cancels pending/ready/running TaskItems, resets queued/planning/needs_review/generating
+    CanvasNodes, clears queued steers & pending approvals, increments `lease_epoch`,
+    recomputes SSOT task costs, and returns SSE events for post-commit publication.
+    """
+    if run.status in ("completed", "failed", "cancelled"):
+        return []
+
+    from app.agents.deps import RunCostTracker
+    from app.core.redis import set_run_cancelled
+    from app.orchestration.approvals import _refresh_changeset_node_timestamps
+    from app.orchestration.lease import _recompute_task_costs_ssot
+
+    try:
+        await set_run_cancelled(run.id)
+    except Exception:
+        pass
+
+    active_tasks = list(
+        (
+            await db.scalars(
+                select(TaskItem).where(
+                    TaskItem.run_id == run.id,
+                    TaskItem.status.in_(("pending", "ready", "running")),
+                )
+            )
+        ).all()
+    )
+    reset_nodes: list[CanvasNode] = []
+    seen_node_ids: set[str] = set()
+    for pt in active_tasks:
+        pt.status = "cancelled"
+        if task_error_message:
+            pt.error_message = pt.error_message or task_error_message
+        if pt.target_node_id and pt.target_node_id not in seen_node_ids:
+            nd = await db.get(CanvasNode, pt.target_node_id)
+            if nd is not None and nd.status in (
+                "queued",
+                "planning",
+                "needs_review",
+                "generating",
+            ):
+                nd.status = _reset_cancelled_node_status(nd)
+                reset_nodes.append(nd)
+                seen_node_ids.add(nd.id)
+    await db.flush()
+
+    st = dict(run.state or {})
+    _refresh_changeset_node_timestamps(st, reset_nodes)
+    st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
+    st["queued_steers"] = []
+    st["waiting_approval_task_ids"] = []
+    cost_obj = RunCostTracker.from_dict(st.get("cost"))
+    gen_cny, res_cny = await _recompute_task_costs_ssot(db, run.id)
+    cost_obj.generation_cny = gen_cny
+    cost_obj.reserved_cny = res_cny
+    st["cost"] = cost_obj.to_dict()
+    run.state = st
+    run.status = "cancelled"
+    flag_modified(run, "state")
+
+    events: list[CanvasEvent] = []
+    for pt in active_tasks:
+        events.append(
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=run.canvas_id,
+                run_id=run.id,
+                node_id=pt.target_node_id,
+                data={"task_id": pt.id, "status": "cancelled", "progress": 0},
+            )
+        )
+    for nd in reset_nodes:
+        events.append(
+            CanvasEvent(
+                type="node.status",
+                canvas_id=run.canvas_id,
+                run_id=run.id,
+                node_id=nd.id,
+                data={"status": nd.status, "progress": 0, "message": "已停止"},
+            )
+        )
+    events.append(
+        CanvasEvent(
+            type="run.cost",
+            canvas_id=run.canvas_id,
+            run_id=run.id,
+            thread_id=run.thread_id,
+            data={"run_id": run.id, **cost_obj.to_dict()},
+        )
+    )
+    req_uid = actor_user_id or (st.get("run_config") or {}).get("requester_user_id")
+    stopped_data: dict[str, Any] = {
+        "status": "cancelled",
+        "run_id": run.id,
+    }
+    if req_uid:
+        stopped_data["requester_user_id"] = req_uid
+    if reason and reason != "cancelled":
+        stopped_data["reason"] = reason
+    events.append(
+        CanvasEvent(
+            type="run.stopped",
+            canvas_id=run.canvas_id,
+            run_id=run.id,
+            thread_id=run.thread_id,
+            data=stopped_data,
+        )
+    )
+    return events
+
+
 async def cancel_user_runs_on_canvases(
     db: AsyncSession,
     *,
@@ -801,10 +951,6 @@ async def cancel_user_runs_on_canvases(
     cids = [c for c in set(canvas_ids) if c]
     if not user_id or not cids:
         return []
-
-    from app.agents.deps import RunCostTracker
-    from app.core.redis import set_run_cancelled
-    from app.orchestration.lease import _recompute_task_costs_ssot
 
     active_runs = list(
         (
@@ -823,89 +969,12 @@ async def cancel_user_runs_on_canvases(
         req_uid = ((run.state or {}).get("run_config") or {}).get("requester_user_id")
         if req_uid != user_id:
             continue
-
-        try:
-            await set_run_cancelled(run.id)
-        except Exception:
-            pass
-
-        pending_tasks = list(
-            (
-                await db.scalars(
-                    select(TaskItem).where(
-                        TaskItem.run_id == run.id,
-                        TaskItem.status.in_(("pending", "ready")),
-                    )
-                )
-            ).all()
-        )
-        reset_nodes: list[CanvasNode] = []
-        for pt in pending_tasks:
-            pt.status = "cancelled"
-            if pt.target_node_id:
-                nd = await db.get(CanvasNode, pt.target_node_id)
-                if nd is not None and nd.status in ("queued", "planning", "needs_review"):
-                    out = dict(nd.output or {})
-                    nd.status = (
-                        "done"
-                        if bool(out.get("url") or str(out.get("text") or "").strip())
-                        else "idle"
-                    )
-                    reset_nodes.append(nd)
-        await db.flush()
-
-        st = dict(run.state or {})
-        st["queued_steers"] = []
-        st["waiting_approval_task_ids"] = []
-        cost_obj = RunCostTracker.from_dict(st.get("cost"))
-        gen_cny, res_cny = await _recompute_task_costs_ssot(db, run.id)
-        cost_obj.generation_cny = gen_cny
-        cost_obj.reserved_cny = res_cny
-        st["cost"] = cost_obj.to_dict()
-        run.state = st
-        run.status = "cancelled"
-        flag_modified(run, "state")
-
-        for pt in pending_tasks:
-            events.append(
-                CanvasEvent(
-                    type="task.item.updated",
-                    canvas_id=run.canvas_id,
-                    run_id=run.id,
-                    node_id=pt.target_node_id,
-                    data={"task_id": pt.id, "status": "cancelled", "progress": 0},
-                )
-            )
-        for nd in reset_nodes:
-            events.append(
-                CanvasEvent(
-                    type="node.status",
-                    canvas_id=run.canvas_id,
-                    run_id=run.id,
-                    node_id=nd.id,
-                    data={"status": nd.status, "progress": 0, "message": "已停止"},
-                )
-            )
-        events.append(
-            CanvasEvent(
-                type="run.cost",
-                canvas_id=run.canvas_id,
-                run_id=run.id,
-                thread_id=run.thread_id,
-                data={"run_id": run.id, **cost_obj.to_dict()},
-            )
-        )
-        events.append(
-            CanvasEvent(
-                type="run.stopped",
-                canvas_id=run.canvas_id,
-                run_id=run.id,
-                thread_id=run.thread_id,
-                data={
-                    "status": "cancelled",
-                    "run_id": run.id,
-                    "requester_user_id": user_id,
-                },
+        events.extend(
+            await cancel_agent_run_in_tx(
+                db,
+                run,
+                reason="access_revoked",
+                actor_user_id=user_id,
             )
         )
     return events

@@ -1454,7 +1454,9 @@ async def search_workspace(
                     else {}
                 )
                 node_cnt = len(list(gdata.get("nodes") or []))
-                can_del = can_modify_template(t, req_uid)
+                can_del = can_modify_template(
+                    t, req_uid, accessible_team_ids=accessible_tids
+                )
                 safe_name = _escape_memory_guidance_tags(t.name or "")
                 safe_desc = _escape_memory_guidance_tags((t.description or "")[:120])
                 raw_t_tags = gdata.get("tags")

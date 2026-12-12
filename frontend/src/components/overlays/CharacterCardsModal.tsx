@@ -36,6 +36,7 @@ import { AUDIO_VOICE_OPTIONS } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -218,6 +219,10 @@ export function CharacterCardsModal() {
   const draftBaselineRef = useRef<string>('');
   const draftRef = useRef<DraftCardForm>(draft);
   draftRef.current = draft;
+  const editingKeyRef = useRef<string | null>(editingKey);
+  editingKeyRef.current = editingKey;
+  const openRef = useRef(open);
+  openRef.current = open;
   const permissionsRef = useRef({ activeFolderCanEdit, canEditActiveCanvas });
   permissionsRef.current = { activeFolderCanEdit, canEditActiveCanvas };
 
@@ -385,6 +390,10 @@ export function CharacterCardsModal() {
     }
   }, [open, pendingDeleteCard, currentCards, saving]);
 
+  useEffect(() => {
+    setUploadingRef(false);
+  }, [open, editingKey, draft.id]);
+
   if (!presence.mounted || typeof document === 'undefined') return null;
 
   const handleStartNew = () => {
@@ -449,11 +458,23 @@ export function CharacterCardsModal() {
       setFormError(check.error || '请上传 PNG / JPG / WEBP 图片');
       return;
     }
+    const originEditingKey = editingKeyRef.current;
+    const originDraftId = draftRef.current.id;
     setUploadingRef(true);
     setFormError('');
     try {
-      const uploaded = await uploadAssetFile(file);
+      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+      if (
+        !openRef.current ||
+        editingKeyRef.current !== originEditingKey ||
+        draftRef.current.id !== originDraftId
+      ) {
+        return;
+      }
       setDraft((prev) => {
+        if (prev.id !== originDraftId) {
+          return prev;
+        }
         if (prev.reference_image_urls.includes(uploaded.url)) {
           return prev;
         }
@@ -468,9 +489,20 @@ export function CharacterCardsModal() {
         };
       });
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : '上传参考图失败');
+      if (
+        openRef.current &&
+        editingKeyRef.current === originEditingKey &&
+        draftRef.current.id === originDraftId
+      ) {
+        setFormError(err instanceof Error ? err.message : '上传参考图失败');
+      }
     } finally {
-      setUploadingRef(false);
+      if (
+        editingKeyRef.current === originEditingKey &&
+        draftRef.current.id === originDraftId
+      ) {
+        setUploadingRef(false);
+      }
     }
   };
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import concurrent.futures
 import contextvars
 import io
 import ipaddress
@@ -29,7 +31,8 @@ from app.storage.auth import (
     is_internal_storage_url,
     normalize_storage_object_key,
 )
-from app.storage.base import create_ssrf_safe_sync_client
+from app.storage.base import StorageObjectTooLargeError, create_ssrf_safe_sync_client
+from app.storage.local import resolve_safe_local_path
 
 MAX_STUDIO_IMAGE_PIXELS = 64_000_000
 STUDIO_MAX_MEDIA_BYTES = 150 * 1024 * 1024
@@ -311,11 +314,14 @@ def validate_safe_studio_url(
     if scheme not in ("http", "https"):
         raise ValueError(f"拒绝不安全的媒体协议 '{scheme or 'unknown'}'（仅支持内部存储或 HTTP/HTTPS）")
 
-    hostname = (parsed.hostname or "").strip().lower()
+    hostname = (parsed.hostname or "").strip().rstrip(".").lower()
     if not hostname:
         raise ValueError("媒体 URL 缺少有效主机名")
 
-    if hostname in ("localhost", "localhost.localdomain", "metadata.google.internal"):
+    if (
+        hostname in ("localhost", "localhost.localdomain", "metadata.google.internal", "0.0.0.0")
+        or hostname.endswith(".localhost")
+    ):
         raise ValueError("拒绝访问本地回环或元数据主机")
 
     matches_configured_storage = bool(
@@ -326,6 +332,13 @@ def validate_safe_studio_url(
             storage=storage,
         )
     )
+
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("媒体 URL 端口号无效") from exc
+    if not matches_configured_storage and raw_port not in (None, 80, 443):
+        raise ValueError(f"拒绝访问非标准 HTTP/HTTPS 端口 ({raw_port})")
 
     # Check literal IP first
     try:
@@ -419,28 +432,88 @@ def resolve_internal_storage_path(
         rel_candidates.append(url_key)
 
     local_root: Path | None = getattr(store, "root", None)
+    legacy_root: Path | None = None
     if local_root is None:
+        cand_legacy = getattr(store, "_legacy_local_root", None)
+        if isinstance(cand_legacy, Path) and cand_legacy.is_dir():
+            legacy_root = cand_legacy
+
+    effective_root = local_root if local_root is not None else legacy_root
+    if effective_root is None:
         return None
-    root_resolved = local_root.resolve()
 
     for rel in dict.fromkeys(rel_candidates):
         norm_rel = normalize_storage_object_key(rel)
         if norm_rel is None:
             raise ValueError("拒绝越界存储路径访问")
-        if hasattr(store, "_resolve_safe_path"):
+        if local_root is not None and hasattr(store, "_resolve_safe_path"):
             try:
                 cand = store._resolve_safe_path(norm_rel)  # type: ignore[attr-defined]
             except ValueError:
                 raise ValueError("拒绝越界存储路径访问") from None
         else:
-            cand = (root_resolved / norm_rel).resolve()
             try:
-                cand.relative_to(root_resolved)
+                cand = resolve_safe_local_path(effective_root, norm_rel)
             except ValueError:
                 raise ValueError("拒绝越界存储路径访问") from None
         if cand.is_file():
             return cand
     return None
+
+
+def _read_non_local_storage_bytes_sync(
+    store: StorageProvider,
+    object_key: str,
+    *,
+    max_bytes: int,
+    timeout_sec: float,
+    event_loop: asyncio.AbstractEventLoop | None = None,
+) -> bytes | None:
+    """Read an authorized object from non-local storage (`tos`/`s3`/`oss`) via authenticated SDK."""
+
+    async def _fetch() -> bytes | None:
+        return await asyncio.wait_for(
+            store.get_bytes(object_key, max_bytes=max_bytes),
+            timeout=timeout_sec,
+        )
+
+    try:
+        if event_loop is not None and event_loop.is_running():
+            try:
+                cur_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                cur_loop = None
+            if cur_loop is not event_loop:
+                fut = asyncio.run_coroutine_threadsafe(
+                    store.get_bytes(object_key, max_bytes=max_bytes),
+                    event_loop,
+                )
+                try:
+                    return fut.result(timeout=timeout_sec)
+                except BaseException:
+                    fut.cancel()
+                    raise
+
+        try:
+            asyncio.get_running_loop()
+            has_running_loop = True
+        except RuntimeError:
+            has_running_loop = False
+
+        if not has_running_loop:
+            return asyncio.run(_fetch())
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fut = pool.submit(asyncio.run, _fetch())
+        try:
+            return fut.result(timeout=timeout_sec)
+        except BaseException:
+            fut.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    except StorageObjectTooLargeError as exc:
+        raise ValueError(f"媒体文件大小超出上限 ({max_bytes // (1024 * 1024)}MB)") from exc
 
 
 def load_studio_media_bytes_sync(
@@ -451,6 +524,8 @@ def load_studio_media_bytes_sync(
     max_bytes: int = STUDIO_MAX_MEDIA_BYTES,
     timeout_sec: float = 45.0,
     authorized_internal: bool = False,
+    event_loop: asyncio.AbstractEventLoop | None = None,
+    _skip_sdk_fetch: bool = False,
 ) -> tuple[bytes, str]:
     """Synchronously load media `(bytes, mime_type)` via authorized internal storage or pinned SSRF-safe HTTP(S)."""
     store = storage or get_storage_provider()
@@ -468,16 +543,36 @@ def load_studio_media_bytes_sync(
         return local_file.read_bytes(), mime
 
     clean_url = str(url or "").strip()
+    raw_obj_key = str(object_key or "").strip() if object_key is not None else ""
     orig_was_internal = bool(clean_url and is_internal_storage_url(clean_url, storage=store))
     orig_key = (
-        extract_storage_object_key(clean_url, storage=store) if orig_was_internal else None
+        extract_storage_object_key(
+            clean_url,
+            object_key=raw_obj_key or None,
+            storage=store,
+        )
+        if (orig_was_internal or raw_obj_key)
+        else None
     )
-    if orig_was_internal:
+    if orig_was_internal or raw_obj_key:
         if not authorized_internal:
             raise ValueError("拒绝未授权访问内部存储媒体资源")
         if orig_key is None:
             raise ValueError("拒绝越界或非法内部存储链接")
         if getattr(store, "root", None) is not None:
+            raise ValueError("内部存储媒体文件不存在")
+        if not _skip_sdk_fetch:
+            sdk_bytes = _read_non_local_storage_bytes_sync(
+                store,
+                orig_key,
+                max_bytes=max_bytes,
+                timeout_sec=timeout_sec,
+                event_loop=event_loop,
+            )
+            if sdk_bytes is not None:
+                mime = mimetypes.guess_type(orig_key)[0] or "application/octet-stream"
+                return sdk_bytes, mime
+        if not clean_url.startswith(("http://", "https://")):
             raise ValueError("内部存储媒体文件不存在")
 
     if clean_url.startswith("data:"):
@@ -561,6 +656,7 @@ def load_studio_media_to_path_sync(
     max_bytes: int = STUDIO_MAX_MEDIA_BYTES,
     timeout_sec: float = 60.0,
     authorized_internal: bool = False,
+    event_loop: asyncio.AbstractEventLoop | None = None,
 ) -> Path:
     """Resolve media to a local `Path` (reusing `LocalStorageProvider` file directly when authorized)."""
     local_file = resolve_internal_storage_path(
@@ -581,10 +677,121 @@ def load_studio_media_to_path_sync(
         max_bytes=max_bytes,
         timeout_sec=timeout_sec,
         authorized_internal=authorized_internal,
+        event_loop=event_loop,
     )
     ext = mimetypes.guess_extension(mime) or default_ext
     out_path = dest_dir / f"{filename_prefix}{ext}"
     out_path.write_bytes(data)
+    return out_path
+
+
+async def load_studio_media_bytes(
+    url: str,
+    *,
+    storage: StorageProvider | None = None,
+    object_key: str | None = None,
+    max_bytes: int = STUDIO_MAX_MEDIA_BYTES,
+    timeout_sec: float = 45.0,
+    authorized_internal: bool = False,
+) -> tuple[bytes, str]:
+    """Asynchronously load media `(bytes, mime_type)` via local path, authenticated SDK, or SSRF-safe HTTP."""
+    store = storage or get_storage_provider()
+    local_file = resolve_internal_storage_path(
+        url,
+        storage=store,
+        object_key=object_key,
+        authorized_internal=authorized_internal,
+    )
+    if local_file is not None:
+        sz = (await asyncio.to_thread(local_file.stat)).st_size
+        if sz > max_bytes:
+            raise ValueError(f"媒体文件大小超出上限 ({max_bytes // (1024 * 1024)}MB)")
+        mime = mimetypes.guess_type(local_file.name)[0] or "application/octet-stream"
+        return await asyncio.to_thread(local_file.read_bytes), mime
+
+    clean_url = str(url or "").strip()
+    raw_obj_key = str(object_key or "").strip() if object_key is not None else ""
+    orig_was_internal = bool(clean_url and is_internal_storage_url(clean_url, storage=store))
+    orig_key = (
+        extract_storage_object_key(
+            clean_url,
+            object_key=raw_obj_key or None,
+            storage=store,
+        )
+        if (orig_was_internal or raw_obj_key)
+        else None
+    )
+    if orig_was_internal or raw_obj_key:
+        if not authorized_internal:
+            raise ValueError("拒绝未授权访问内部存储媒体资源")
+        if orig_key is None:
+            raise ValueError("拒绝越界或非法内部存储链接")
+        if getattr(store, "root", None) is not None:
+            raise ValueError("内部存储媒体文件不存在")
+        try:
+            sdk_bytes = await asyncio.wait_for(
+                store.get_bytes(orig_key, max_bytes=max_bytes),
+                timeout=timeout_sec,
+            )
+        except StorageObjectTooLargeError as exc:
+            raise ValueError(f"媒体文件大小超出上限 ({max_bytes // (1024 * 1024)}MB)") from exc
+        if sdk_bytes is not None:
+            mime = mimetypes.guess_type(orig_key)[0] or "application/octet-stream"
+            return sdk_bytes, mime
+        if not clean_url.startswith(("http://", "https://")):
+            raise ValueError("内部存储媒体文件不存在")
+
+    loop = asyncio.get_running_loop()
+    return await asyncio.to_thread(
+        load_studio_media_bytes_sync,
+        url,
+        storage=store,
+        object_key=object_key,
+        max_bytes=max_bytes,
+        timeout_sec=timeout_sec,
+        authorized_internal=authorized_internal,
+        event_loop=loop,
+        _skip_sdk_fetch=True,
+    )
+
+
+async def load_studio_media_to_path(
+    url: str,
+    dest_dir: Path,
+    *,
+    filename_prefix: str = "studio_src",
+    default_ext: str = ".bin",
+    storage: StorageProvider | None = None,
+    object_key: str | None = None,
+    max_bytes: int = STUDIO_MAX_MEDIA_BYTES,
+    timeout_sec: float = 60.0,
+    authorized_internal: bool = False,
+) -> Path:
+    """Asynchronously resolve media to a local `Path` (reusing authorized local file or loading via SDK/HTTP)."""
+    store = storage or get_storage_provider()
+    local_file = resolve_internal_storage_path(
+        url,
+        storage=store,
+        object_key=object_key,
+        authorized_internal=authorized_internal,
+    )
+    if local_file is not None:
+        sz = (await asyncio.to_thread(local_file.stat)).st_size
+        if sz > max_bytes:
+            raise ValueError(f"媒体文件大小超出上限 ({max_bytes // (1024 * 1024)}MB)")
+        return local_file
+
+    data, mime = await load_studio_media_bytes(
+        url,
+        storage=store,
+        object_key=object_key,
+        max_bytes=max_bytes,
+        timeout_sec=timeout_sec,
+        authorized_internal=authorized_internal,
+    )
+    ext = mimetypes.guess_extension(mime) or default_ext
+    out_path = dest_dir / f"{filename_prefix}{ext}"
+    await asyncio.to_thread(out_path.write_bytes, data)
     return out_path
 
 

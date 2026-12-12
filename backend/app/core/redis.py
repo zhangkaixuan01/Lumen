@@ -54,6 +54,16 @@ def get_latest_local_user_notification_cursor(user_id: str) -> str:
     return "0-0"
 
 
+def _parse_stream_id_tuple(raw: str) -> tuple[int, int] | None:
+    parts = (raw or "").strip().split("-", 1)
+    if len(parts) != 2:
+        return None
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except ValueError:
+        return None
+
+
 def read_local_user_notifications_after(
     user_id: str,
     after_id: str,
@@ -63,6 +73,14 @@ def read_local_user_notifications_after(
         return []
     if not after_id or after_id == "0-0":
         return items
+    after_tuple = _parse_stream_id_tuple(after_id)
+    if after_tuple is not None:
+        out: list[tuple[str, dict[str, Any]]] = []
+        for eid, payload in items:
+            eid_tuple = _parse_stream_id_tuple(eid)
+            if eid_tuple is not None and eid_tuple > after_tuple:
+                out.append((eid, payload))
+        return out
     for idx, (eid, _) in enumerate(items):
         if eid == after_id:
             return items[idx + 1 :]
@@ -128,12 +146,24 @@ async def publish_user_notification_event(user_id: str, payload: dict[str, Any])
     try:
         redis = get_redis()
         skey = user_notification_stream_key(user_id)
-        await redis.xadd(
+        redis_id = await redis.xadd(
             skey,
             {"payload": json.dumps(event_copy, ensure_ascii=False)},
             maxlen=100,
             approximate=True,
         )
+        if redis_id:
+            rid = (
+                redis_id.decode("utf-8", errors="ignore")
+                if isinstance(redis_id, bytes)
+                else str(redis_id)
+            )
+            cur_bucket = _LOCAL_USER_NOTIFICATION_FALLBACK.get(user_id)
+            if cur_bucket and rid:
+                for idx in range(len(cur_bucket) - 1, -1, -1):
+                    if cur_bucket[idx][0] == local_id and cur_bucket[idx][1] is event_copy:
+                        cur_bucket[idx] = (rid, event_copy)
+                        break
         await redis.expire(skey, 86400)
     except Exception:
         pass
@@ -146,22 +176,41 @@ async def stream_user_notifications(
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Yield `(event_id, parsed_payload)` tuples from `lumen:user_notifications:{user_id}` with in-process fallback."""
     stream_key = user_notification_stream_key(user_id)
-    local_cursor = get_latest_local_user_notification_cursor(user_id)
     req_cursor = normalize_stream_cursor(last_event_id)
+    local_cursor = (
+        get_latest_local_user_notification_cursor(user_id)
+        if req_cursor == "$"
+        else req_cursor
+    )
     redis_available = True
-    last_id = "0-0"
+    redis_retry_after = 0.0
+    last_id = "0-0" if req_cursor == "$" else req_cursor
+    redis_cursor_initialized = req_cursor != "$"
     try:
         redis = get_redis()
         if req_cursor == "$":
             entries = await redis.xrevrange(stream_key, count=1)
             last_id = str(entries[0][0]) if entries else "0-0"
-        else:
-            last_id = req_cursor
+            redis_cursor_initialized = True
     except Exception:
         redis_available = False
+        redis_retry_after = time.monotonic() + 30.0
 
     while True:
         emitted: list[tuple[str, dict[str, Any]]] = []
+        if not redis_available and time.monotonic() >= redis_retry_after:
+            try:
+                probe_redis = get_redis()
+                entries = await probe_redis.xrevrange(stream_key, count=1)
+                if not redis_cursor_initialized:
+                    last_id = str(entries[0][0]) if entries else "0-0"
+                    redis_cursor_initialized = True
+                redis_available = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                redis_retry_after = time.monotonic() + 30.0
+
         if redis_available:
             try:
                 redis_conn = get_redis()
@@ -182,6 +231,7 @@ async def stream_user_notifications(
                 raise
             except Exception:
                 redis_available = False
+                redis_retry_after = time.monotonic() + 30.0
 
         if not redis_available:
             pending_local = read_local_user_notifications_after(user_id, local_cursor)
@@ -215,7 +265,13 @@ def get_redis() -> Redis:
     loop_id = _current_loop_id()
     if _redis is None or (_redis_loop_id is not None and loop_id is not None and _redis_loop_id != loop_id):
         settings = get_settings()
-        _redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        _redis = Redis.from_url(
+            settings.redis_url,
+            decode_responses=True,
+            socket_connect_timeout=2.0,
+            health_check_interval=30,
+            max_connections=200,
+        )
         _redis_loop_id = loop_id
     return _redis
 
@@ -331,6 +387,7 @@ async def publish_canvas_event(
 ) -> str:
     """Append an event to the canvas Redis Stream for real-time fan-out & reconnect replay."""
     sb = _get_eval_redis_sandbox()
+    skey = canvas_stream_key(canvas_id)
     if sb is not None:
         sb.published_events.append(event.model_dump(mode="json"))
         sb_payload = {
@@ -338,12 +395,14 @@ async def publish_canvas_event(
             "canvas_id": canvas_id,
             "payload": event.model_dump_json(),
         }
-        return await sb.xadd(
-            canvas_stream_key(canvas_id),
+        sb_event_id = await sb.xadd(
+            skey,
             sb_payload,
             maxlen=maxlen,
             approximate=True,
         )
+        await sb.expire(skey, 86400 * 7)
+        return sb_event_id
     redis = get_redis()
     payload = {
         "type": event.type,
@@ -351,12 +410,28 @@ async def publish_canvas_event(
         "payload": event.model_dump_json(),
     }
     event_id: str = await redis.xadd(
-        canvas_stream_key(canvas_id),
+        skey,
         payload,
         maxlen=maxlen,
         approximate=True,
     )
+    await redis.expire(skey, 86400 * 7)
     return event_id
+
+
+async def delete_canvas_stream(canvas_id: str) -> None:
+    """Expire a canvas Redis Stream key shortly (60s) so tombstone events still reach SSE listeners."""
+    sb = _get_eval_redis_sandbox()
+    if sb is not None:
+        try:
+            await sb.expire(canvas_stream_key(canvas_id), 60)
+        except Exception:
+            pass
+        return
+    try:
+        await get_redis().expire(canvas_stream_key(canvas_id), 60)
+    except Exception:
+        pass
 
 
 async def get_latest_stream_id(canvas_id: str) -> str:
@@ -376,7 +451,6 @@ async def stream_canvas_events(
     block_ms: int = 4_000,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Yield (event_id, parsed_event) tuples from a canvas Redis Stream without '$' window gaps."""
-    redis = get_redis()
     stream_key = canvas_stream_key(canvas_id)
     cursor = normalize_stream_cursor(last_event_id)
     if cursor == "$":
@@ -385,6 +459,7 @@ async def stream_canvas_events(
     idle_ticks = 0
     while True:
         try:
+            redis = get_redis()
             records = await redis.xread({stream_key: cursor}, block=block_ms, count=50)
         except asyncio.CancelledError:
             raise

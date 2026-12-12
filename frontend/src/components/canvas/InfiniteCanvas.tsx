@@ -65,10 +65,10 @@ import { useCanvasHotkeys } from '@/hooks/useCanvasHotkeys';
 import { useCanvasStream } from '@/hooks/useCanvasStream';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
+import { updateCanvasCommentApi } from '@/api/workspace';
 import {
   createCanvasCommentApi,
   deleteCanvasCommentApi,
-  fetchCanvasCommentsApi,
   fetchCanvasPresenceApi,
   replyCanvasCommentApi,
   reportCanvasPresenceApi,
@@ -77,6 +77,7 @@ import {
   uploadAssetFile,
 } from '@/lib/api';
 import { getAvatarGradient } from '@/lib/avatar';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { getClientId } from '@/lib/clientId';
 import {
   type DropCreateCandidate,
@@ -410,16 +411,43 @@ const WireDragCursorFeedback = memo(function WireDragCursorFeedback() {
       setHoverState(null);
       return;
     }
-    const onMove = (ev: PointerEvent) => {
-      const hid = findMediaNodeIdAtScreenPoint(ev.clientX, ev.clientY);
-      setHoverState({
-        x: ev.clientX,
-        y: ev.clientY,
-        hoveredNodeId: hid && hid !== session.anchorNodeId ? hid : null,
+    let rafId: number | null = null;
+    let latestX = 0;
+    let latestY = 0;
+
+    const flush = () => {
+      rafId = null;
+      const hid = findMediaNodeIdAtScreenPoint(latestX, latestY);
+      const targetId = hid && hid !== session.anchorNodeId ? hid : null;
+      if (!targetId) {
+        setHoverState((prev) => (prev === null ? prev : null));
+        return;
+      }
+      setHoverState((prev) => {
+        if (
+          prev &&
+          prev.hoveredNodeId === targetId &&
+          Math.abs(prev.x - latestX) < 1 &&
+          Math.abs(prev.y - latestY) < 1
+        ) {
+          return prev;
+        }
+        return { x: latestX, y: latestY, hoveredNodeId: targetId };
       });
     };
+
+    const onMove = (ev: PointerEvent) => {
+      latestX = ev.clientX;
+      latestY = ev.clientY;
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flush);
+      }
+    };
     window.addEventListener('pointermove', onMove, { passive: true });
-    return () => window.removeEventListener('pointermove', onMove);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('pointermove', onMove);
+    };
   }, [session]);
 
   if (!session || !hoverState || !hoverState.hoveredNodeId || typeof document === 'undefined') {
@@ -1058,7 +1086,6 @@ function CanvasInner() {
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const clipboardCount = useCanvasStore((s) => s.clipboardNodes.length);
   const canvasSettings = useCanvasStore((s) => s.canvasSettings);
-  const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
   const setServerComments = useCanvasStore((s) => s.setServerComments);
   const persistNodePosition = useCanvasStore((s) => s.persistNodePosition);
   const addNode = useCanvasStore((s) => s.addNode);
@@ -1484,11 +1511,13 @@ function CanvasInner() {
     let cancelled = false;
     const syncPresence = () => {
       void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload());
-      void fetchCanvasPresenceApi(activeCanvasId).then((list) => {
-        if (!cancelled) {
-          setCollaborators(list);
-        }
-      });
+      void fetchCanvasPresenceApi(activeCanvasId)
+        .then((list) => {
+          if (!cancelled) {
+            setCollaborators(list);
+          }
+        })
+        .catch(() => {});
     };
     syncPresence();
     const timer = window.setInterval(syncPresence, 8000);
@@ -1546,14 +1575,79 @@ function CanvasInner() {
     return () => window.clearTimeout(timer);
   }, [viewportSuggestion, setViewportSuggestion]);
 
-  // Follow Collaborator Viewport when active
+  // Follow Collaborator Viewport when active (auto-clear if collaborator leaves or stays absent >5s)
+  const followedSeenOnlineRef = useRef<string | null>(null);
+  const followedLastNameRef = useRef<string>('');
+  const prevFollowingUserIdRef = useRef<string | null>(null);
+  const absentTimerRef = useRef<number | null>(null);
+  const absentTargetRef = useRef<string | null>(null);
+
+  if (prevFollowingUserIdRef.current !== followingUserId) {
+    prevFollowingUserIdRef.current = followingUserId;
+    followedSeenOnlineRef.current = null;
+    followedLastNameRef.current = '';
+  }
+
+  const clearFollowAbsentTimer = useCallback(() => {
+    if (absentTimerRef.current !== null) {
+      window.clearTimeout(absentTimerRef.current);
+      absentTimerRef.current = null;
+    }
+    absentTargetRef.current = null;
+  }, []);
+
+  useEffect(() => clearFollowAbsentTimer, [clearFollowAbsentTimer]);
+
   useEffect(() => {
-    if (!followingUserId) return;
+    followedSeenOnlineRef.current = null;
+    followedLastNameRef.current = '';
+    clearFollowAbsentTimer();
+  }, [followingUserId, clearFollowAbsentTimer]);
+
+  useEffect(() => {
+    if (!followingUserId) {
+      followedSeenOnlineRef.current = null;
+      followedLastNameRef.current = '';
+      clearFollowAbsentTimer();
+      return;
+    }
     const target = collaborators.find((c) => c.user_id === followingUserId);
     if (target) {
+      clearFollowAbsentTimer();
+      followedSeenOnlineRef.current = followingUserId;
+      followedLastNameRef.current = target.nickname || target.username || '';
       void setViewport({ x: target.x, y: target.y, zoom: target.zoom }, { duration: 300 });
+      return;
     }
-  }, [collaborators, followingUserId, setViewport]);
+    if (followedSeenOnlineRef.current === followingUserId) {
+      clearFollowAbsentTimer();
+      const leftName = followedLastNameRef.current;
+      followedSeenOnlineRef.current = null;
+      followedLastNameRef.current = '';
+      setFollowingUserId(null);
+      useRuntimeStore
+        .getState()
+        .showToast(
+          leftName ? `${leftName} 已离开当前画布，已停止跟随` : '被跟随的协作者已离开画布，已停止跟随',
+          'info',
+        );
+      return;
+    }
+    if (absentTimerRef.current !== null && absentTargetRef.current === followingUserId) {
+      return;
+    }
+    clearFollowAbsentTimer();
+    const absentTargetId = followingUserId;
+    absentTargetRef.current = absentTargetId;
+    absentTimerRef.current = window.setTimeout(() => {
+      absentTimerRef.current = null;
+      absentTargetRef.current = null;
+      if (useRuntimeStore.getState().followingUserId === absentTargetId) {
+        setFollowingUserId(null);
+        useRuntimeStore.getState().showToast('未检测到该协作者在线，已停止跟随', 'info');
+      }
+    }, 5000);
+  }, [collaborators, followingUserId, setFollowingUserId, setViewport, clearFollowAbsentTimer]);
 
   const handleSpotlightMe = useCallback(() => {
     if (!activeCanvasId) return;
@@ -1976,7 +2070,7 @@ function CanvasInner() {
         continue;
       }
       try {
-        const uploaded = await uploadAssetFile(file);
+        const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
         if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const nid = addNode(
           check.modality,
@@ -1986,8 +2080,10 @@ function CanvasInner() {
             executionMode: 'manual',
             params: { is_uploaded: true },
             output: {
+              asset_id: uploaded.id,
               url: uploaded.url,
               thumbnail_url: uploaded.thumbnail_url,
+              ...(file.type ? { mime_type: file.type } : {}),
               active_version: 1,
               versions: [
                 {
@@ -1996,6 +2092,7 @@ function CanvasInner() {
                   created_at: new Date().toISOString(),
                   url: uploaded.url,
                   thumbnail_url: uploaded.thumbnail_url,
+                  ...(file.type ? { mime_type: file.type } : {}),
                 },
               ],
             },
@@ -2180,14 +2277,17 @@ function CanvasInner() {
     setEditingCommentId(null);
     if (!clean) return;
     try {
-      const latest = await fetchCanvasCommentsApi(originCanvasId);
+      const res = await updateCanvasCommentApi(originCanvasId, cmtId, { text: clean });
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      if (!latest.some((c) => c.id === cmtId)) {
-        setServerComments(latest);
-        return;
+      if (Array.isArray(res.items)) {
+        setServerComments(res.items);
+      } else if (res.comment) {
+        const prev = useCanvasStore.getState().canvasSettings.comments ?? [];
+        setServerComments(prev.map((c) => (c.id === cmtId ? res.comment! : c)));
+      } else {
+        const prev = useCanvasStore.getState().canvasSettings.comments ?? [];
+        setServerComments(prev.map((c) => (c.id === cmtId ? { ...c, text: clean } : c)));
       }
-      const next = latest.map((c) => (c.id === cmtId ? { ...c, text: clean } : c));
-      await updateCanvasSettings({ comments: next });
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
         useRuntimeStore
@@ -2276,18 +2376,26 @@ function CanvasInner() {
       <MultiSelectToolbar isDragging={isDragging} />
 
       {/* Team Viewport Following / Spotlight Banners */}
-      {followedMember && (
+      {followingUserId && (
         <div
           style={{ zIndex: LAYERS.CANVAS_FLOATING }}
           className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md"
         >
           <span
-            style={{ backgroundImage: getAvatarGradient(String(followedMember.user_id)) }}
+            style={{
+              backgroundImage: getAvatarGradient(String(followedMember?.user_id ?? followingUserId)),
+            }}
             className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold text-white"
           >
             <Eye className="h-2.5 w-2.5" />
           </span>
-          <span>正在跟随 {followedMember.nickname || followedMember.username} 的视角</span>
+          <span>
+            {followedMember
+              ? `正在跟随 ${followedMember.nickname || followedMember.username} 的视角`
+              : followedSeenOnlineRef.current === followingUserId && followedLastNameRef.current
+                ? `正在等待 ${followedLastNameRef.current} 的视角同步…`
+                : '正在等待协作者视角同步…'}
+          </span>
           <Button
             size="sm"
             variant="secondary"
@@ -2407,7 +2515,7 @@ function CanvasInner() {
       {savedComments.length > 0 && (
         <div
           data-canvas-popover="true"
-          style={{ zIndex: LAYERS.CANVAS_CHROME }}
+          style={{ zIndex: activeComment ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
           className="pointer-events-auto absolute top-14 left-16 flex max-w-[280px] flex-col gap-1.5"
         >
           {savedComments.slice(-5).map((cmt) => (

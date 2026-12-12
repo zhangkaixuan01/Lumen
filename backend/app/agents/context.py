@@ -1312,6 +1312,7 @@ async def build_thread_history_messages(
     ):
         pending_draft = dict(entry.get("pending_compaction") or {})
         draft_ts = float(pending_draft.get("covered_until_ts") or 0.0)
+        need_sync_compact = True
         if (
             pending_draft.get("summary")
             and pending_draft.get("covered_until_id")
@@ -1381,7 +1382,14 @@ async def build_thread_history_messages(
                     compacted_count=int(entry.get("compacted_count") or 1),
                     summary=summary_text,
                 )
-        else:
+            to_compact_post_swap, _ = _split_by_keep_recent_tokens(
+                active_msgs, eff_keep, node_titles=eff_titles, group_ids=eff_grp_ids
+            )
+            need_sync_compact = bool(
+                (est_zone23 >= eff_hard or projected_tokens >= eff_hard)
+                and len(to_compact_post_swap) > 0
+            )
+        if need_sync_compact:
             await compact_thread_history(
                 db=db,
                 canvas=canvas,

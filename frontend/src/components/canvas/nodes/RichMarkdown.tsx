@@ -920,13 +920,20 @@ export function FullscreenTextEditor({
     scheduleSave();
   };
 
-  const handleCopyAll = () => {
+  const handleCopyAll = async () => {
     const md =
       !readOnly && editorRef.current ? editorDomToMarkdown(editorRef.current) : latestMdRef.current;
     if (!md.trim()) return;
-    void navigator.clipboard.writeText(md);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(md);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      useRuntimeStore.getState().showToast('复制失败，请检查浏览器剪贴板权限', 'warning');
+    }
   };
 
   const isOpen = phase === 'open';

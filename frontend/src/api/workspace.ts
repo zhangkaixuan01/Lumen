@@ -428,21 +428,35 @@ export async function replyCanvasCommentApi(
   return normalizeCommentsMutationResult(await res.json());
 }
 
-export async function resolveCanvasCommentApi(
+export async function updateCanvasCommentApi(
   canvasId: string,
   commentId: string,
-  resolved: boolean,
+  payload: { resolved?: boolean; text?: string },
 ): Promise<CanvasCommentMutationResponse> {
   const res = await fetch(
     `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/comments/${encodeURIComponent(commentId)}`,
     {
       method: 'PATCH',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ resolved }),
+      body: JSON.stringify(payload),
     },
   );
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '更新批注状态失败'));
+  if (!res.ok) {
+    const fallback =
+      payload.text === undefined && payload.resolved !== undefined
+        ? '更新批注状态失败'
+        : '更新批注失败';
+    throw new Error(await parseErrorMessage(res, fallback));
+  }
   return normalizeCommentsMutationResult(await res.json());
+}
+
+export async function resolveCanvasCommentApi(
+  canvasId: string,
+  commentId: string,
+  resolved: boolean,
+): Promise<CanvasCommentMutationResponse> {
+  return updateCanvasCommentApi(canvasId, commentId, { resolved });
 }
 
 export async function deleteCanvasCommentApi(

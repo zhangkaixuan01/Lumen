@@ -33,6 +33,7 @@ import {
   updateCanvasEdgeApi,
   uploadAssetFile,
 } from '@/api';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import {
   NodeRefPickOverlay,
   useNodeRefPickState,
@@ -360,17 +361,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       !refPick.active,
     160,
   );
-  const bottomComposerPresence = usePresence(
+  const canEditVideoDictation =
     canEditActiveCanvas &&
-      !data.locked &&
-      !lockedByAgent &&
-      isSingleSelected &&
-      !leftBranchOpen &&
-      !rightBranchOpen &&
-      !isUploadedVideo &&
-      !refPick.active,
-    160,
-  );
+    !data.locked &&
+    !lockedByAgent &&
+    isSingleSelected &&
+    !leftBranchOpen &&
+    !rightBranchOpen &&
+    !isUploadedVideo &&
+    !refPick.active;
+  const bottomComposerPresence = usePresence(canEditVideoDictation, 160);
   const isHighlighted = useRuntimeStore((s) => s.highlightedNodeId === id);
   const isFlashing = useRuntimeStore((s) => Boolean(s.flashingNodeIds[id]));
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
@@ -532,6 +532,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     onTranscript: setLocalPrompt,
     focusElement: () => promptInputRef.current?.focus(),
   });
+
+  useEffect(() => {
+    if (!canEditVideoDictation || isLowDetail) {
+      stopDictation({ discardPending: true });
+    }
+  }, [canEditVideoDictation, isLowDetail, stopDictation]);
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
@@ -1529,9 +1535,11 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见视频格式 (MP4/MOV/WEBM)' });
       return;
     }
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
     try {
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传视频中...' });
-      const uploaded = await uploadAssetFile(file);
+      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const nextVer = versions.length + 1;
       const newVerItem = {
         version: nextVer,
@@ -1554,6 +1562,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         },
         output: {
           ...data.output,
+          asset_id: uploaded.id,
           url: uploaded.url,
           thumbnail_url: uploaded.thumbnail_url,
           mime_type: file.type || 'video/mp4',
@@ -1566,6 +1575,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       setNodeRuntime(id, {
         status: 'failed',
         progress: 0,
@@ -1616,7 +1626,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleDraftUpscale = async (targetRes: '1080p' | '4k' = '1080p') => {
     if (!canTwoStepDraftUpscale || !activeVendorTaskId) return;
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
     const targetLabel = targetRes === '4k' ? '4K' : '1080p';
     const trimmedPrompt = localPrompt.trim() || (data.prompt ?? '').trim();
     const promptToRun = trimmedPrompt || data.title || 'Video';
@@ -1670,7 +1680,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handlePromoteDraftTo1080p = () => {
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
     const prompt = localPrompt.trim() || data.prompt || data.title;
     const newId = branchDownstreamNode(id, 'video');
     if (!newId) return;
@@ -1725,7 +1735,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleRunGenerate = async (overrideResolution?: VideoResolution) => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
     const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
     if (!promptToRun || isBusy) return;
 
@@ -1850,6 +1860,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const handleContinueFromLastFrame = async () => {
     if (!canEditActiveCanvas || isBusy || continuingLastFrame) return;
     setCtxMenuPos(null);
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
     setContinuingLastFrame(true);
     try {
       const safeFallbackImg = data.output?.thumbnail_url || (!isRealVideo ? previewSrc : '');
@@ -1863,12 +1874,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             null,
             `${id}_last_frame.png`,
           );
-          const uploaded = await uploadAssetFile(frameFile);
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          const uploaded = await uploadAssetFile(frameFile, resolveActiveCanvasUploadSpace());
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
           resolvedFrameUrl = uploaded.url;
         } catch {
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
           resolvedFrameUrl = safeFallbackImg;
         }
       }
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       if (!resolvedFrameUrl) {
         resolvedFrameUrl = safeFallbackImg;
       }
@@ -1904,6 +1919,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           generate_audio: audioOn,
         },
       });
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
 
       runWithoutTemporalHistory(() => {
         useCanvasStore.setState((s) => ({
@@ -1916,6 +1932,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       showToast(msg, 'success');
       setComposerBanner({ kind: 'delivered', agentText: msg });
     } catch (err) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       showToast(err instanceof Error ? err.message : '提取尾帧续拍失败', 'warning');
     } finally {
       setContinuingLastFrame(false);

@@ -74,16 +74,34 @@ async def _serialize_folders(
     ).all()
     counts_by_fid = {str(fid): int(cnt) for fid, cnt in count_rows if fid}
 
+    ranked_covers = (
+        select(
+            Canvas.folder_id.label("folder_id"),
+            Canvas.cover_url.label("cover_url"),
+            func.row_number()
+            .over(
+                partition_by=Canvas.folder_id,
+                order_by=(Canvas.updated_at.desc(), Canvas.id.desc()),
+            )
+            .label("rn"),
+        )
+        .where(Canvas.folder_id.in_(fids))
+        .subquery()
+    )
+    cover_rows = (
+        await db.execute(
+            select(ranked_covers.c.folder_id, ranked_covers.c.cover_url)
+            .where(ranked_covers.c.rn <= 3)
+            .order_by(ranked_covers.c.folder_id, ranked_covers.c.rn.asc())
+        )
+    ).all()
+    covers_by_fid: dict[str, list[str | None]] = {fid: [] for fid in fids}
+    for fid, cover_url in cover_rows:
+        if fid:
+            covers_by_fid.setdefault(str(fid), []).append(cover_url)
+
     reads: list[FolderRead] = []
     for fld in folders:
-        preview_rows = (
-            await db.scalars(
-                select(Canvas.cover_url)
-                .where(Canvas.folder_id == fld.id)
-                .order_by(Canvas.updated_at.desc())
-                .limit(3)
-            )
-        ).all()
         reads.append(
             FolderRead(
                 id=fld.id,
@@ -91,7 +109,7 @@ async def _serialize_folders(
                 space_type=fld.space_type,  # type: ignore[arg-type]
                 team_id=fld.team_id,
                 canvas_count=counts_by_fid.get(fld.id, 0),
-                preview_covers=list(preview_rows),
+                preview_covers=covers_by_fid.get(fld.id, []),
                 settings=dict(fld.settings or {}),
                 created_at=fld.created_at,
                 updated_at=fld.updated_at,

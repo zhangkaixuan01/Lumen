@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import secrets
+
 from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin, generate_id
+
+
+def generate_team_invite_code() -> str:
+    """Generate a 128-bit CSPRNG team invite code preserving the `inv_` prefix."""
+    return f"inv_{secrets.token_urlsafe(16)}"
 
 
 class Team(TimestampMixin, Base):
@@ -24,7 +31,7 @@ class Team(TimestampMixin, Base):
         unique=True,
         index=True,
         nullable=True,
-        default=lambda: generate_id("inv"),
+        default=generate_team_invite_code,
     )
 
 

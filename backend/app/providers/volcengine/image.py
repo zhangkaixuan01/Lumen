@@ -8,6 +8,8 @@ Supports:
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import re
 from typing import Any
 
@@ -20,6 +22,7 @@ from app.providers.base import (
 )
 from app.providers.volcengine.client import (
     build_volcengine_ark_client,
+    build_volcengine_http_client,
     translate_volcengine_error,
 )
 
@@ -334,7 +337,33 @@ class VolcengineImageProvider(ImageGenProvider):
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._ark = build_volcengine_ark_client(settings)
+        self._ark: Any = None
+        self._ark_http_client: Any = None
+
+    def _get_ark(self) -> Any:
+        if self._ark is None:
+            self._ark_http_client = build_volcengine_http_client()
+            self._ark = build_volcengine_ark_client(
+                self.settings, http_client=self._ark_http_client
+            )
+        return self._ark
+
+    async def aclose(self) -> None:
+        ark = self._ark
+        ark_http = self._ark_http_client
+        self._ark = None
+        self._ark_http_client = None
+        for cli in (ark, ark_http):
+            if cli is None:
+                continue
+            for mname in ("aclose", "close"):
+                fn = getattr(cli, mname, None)
+                if callable(fn):
+                    with contextlib.suppress(Exception):
+                        res = fn()
+                        if inspect.isawaitable(res):
+                            await res
+                    break
 
     def build_request_kwargs(self, req: ImageGenerationRequest) -> dict[str, Any]:
         """Build strictly validated kwargs for `AsyncArk.images.generate`."""
@@ -490,7 +519,7 @@ class VolcengineImageProvider(ImageGenProvider):
 
         kwargs = self.build_request_kwargs(req)
         try:
-            response = await self._ark.images.generate(**kwargs)
+            response = await self._get_ark().images.generate(**kwargs)
         except Exception as exc:
             friendly = translate_volcengine_error(exc, model_id=req.model_id)
             if friendly is not None:
@@ -551,22 +580,25 @@ class VolcengineImageProvider(ImageGenProvider):
                 if item_err:
                     err_details.append(_format_ark_error(item_err))
                     err_code = err_code or _extract_ark_error_code(item_err)
-            if err_details:
-                raw_err = f"Volcengine image generation failed: {'; '.join(err_details)}"
-                friendly = translate_volcengine_error(RuntimeError(raw_err), model_id=req.model_id)
-                err: Exception = friendly if friendly is not None else RuntimeError(raw_err)
-                err_req_id = _extract_ark_response_request_id(response)
-                if err_req_id:
-                    try:
-                        err.vendor_request_id = err_req_id  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                if err_code:
-                    try:
-                        err.code = err_code  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                raise err
+            raw_err = (
+                f"Volcengine image generation failed: {'; '.join(err_details)}"
+                if err_details
+                else "Volcengine image generation succeeded without image URL."
+            )
+            friendly = translate_volcengine_error(RuntimeError(raw_err), model_id=req.model_id)
+            err: Exception = friendly if friendly is not None else RuntimeError(raw_err)
+            err_req_id = _extract_ark_response_request_id(response)
+            if err_req_id:
+                try:
+                    err.vendor_request_id = err_req_id  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            if err_code:
+                try:
+                    err.code = err_code  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            raise err
 
         if on_progress:
             await on_progress(85, "图片生成完成，正在转存至对象存储...")

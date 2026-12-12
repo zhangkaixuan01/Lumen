@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +19,9 @@ from app.core.config import get_settings
 from app.core.database import close_db, ensure_default_admin_user, init_db_tables
 from app.core.redis import close_redis
 from app.providers import get_model_registry
+from app.providers.registry import close_cached_registries
 from app.storage import get_storage_provider
+from app.storage.local import resolve_local_storage_root
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +93,7 @@ class _ClientIPContextMiddleware:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    if settings.app_env == "development":
+    if settings.app_env in ("development", "dev", "local"):
         await init_db_tables()
     if settings.app_env != "test":
         try:
@@ -114,6 +116,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     get_storage_provider()
     get_model_registry()
     yield
+    with contextlib.suppress(Exception):
+        from app.services.usage_audit import drain_pending_audit_tasks
+
+        await drain_pending_audit_tasks(timeout_sec=5.0)
+    with contextlib.suppress(Exception):
+        await close_cached_registries()
+    with contextlib.suppress(Exception):
+        await get_model_registry().aclose()
     await close_redis()
     await close_db()
 
@@ -139,11 +149,11 @@ def create_app() -> FastAPI:
 
     raw_local_root = (settings.storage_local_root or "").strip()
     if settings.storage_provider == "local":
-        local_root = Path(raw_local_root or "./data/storage").resolve()
+        local_root = resolve_local_storage_root(raw_local_root or "./data/storage")
         local_root.mkdir(parents=True, exist_ok=True)
         app.mount("/static/storage", StaticFiles(directory=str(local_root)), name="local-storage")
     elif raw_local_root:
-        local_root = Path(raw_local_root).resolve()
+        local_root = resolve_local_storage_root(raw_local_root)
         if local_root.is_dir():
             # Plan A read-only fallback for pre-migration `/static/storage/...` assets
             app.mount("/static/storage", StaticFiles(directory=str(local_root)), name="local-storage")

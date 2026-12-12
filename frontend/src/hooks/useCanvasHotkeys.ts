@@ -9,8 +9,11 @@ import {
   updateCanvasNodeApi,
   uploadAssetFile,
 } from '@/lib/api';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
+import { validateMediaUploadFile } from '@/lib/mediaTools';
 import {
   enqueueBatchNodeMutation,
+  getCanvasSessionGeneration,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -438,56 +441,120 @@ export function useCanvasHotkeys(opts: {
           affectedNodeIds.push(ce.source, ce.target);
         }
 
+        const gen = getCanvasSessionGeneration();
         const prevChain = temporalGraphSyncChain;
+        let hadSyncError = false;
+        let firstErrorMsg = '';
+        const isStale = () =>
+          gen !== getCanvasSessionGeneration() || useCanvasStore.getState().activeCanvasId !== cid;
+        const runSyncStep = async (fn: () => Promise<unknown>): Promise<boolean> => {
+          if (isStale()) return false;
+          try {
+            await fn();
+          } catch (err) {
+            if (isStale()) return false;
+            hadSyncError = true;
+            if (!firstErrorMsg && err instanceof Error && err.message) {
+              firstErrorMsg = err.message;
+            }
+          }
+          return !isStale();
+        };
+
         const syncPromise = enqueueBatchNodeMutation(affectedNodeIds, async () => {
           await prevChain.catch(() => {});
+          if (isStale()) return;
           // 1. Delete removed edges first
           for (const oldEdge of removedEdges) {
-            await deleteCanvasEdgeApi(cid, oldEdge.id).catch(() => {});
+            if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, oldEdge.id)))) return;
           }
           // 2. Delete removed nodes (`force=true`)
           for (const oldNid of removedNodeIds) {
-            await deleteCanvasNodeApi(cid, oldNid, true).catch(() => {});
+            if (!(await runSyncStep(() => deleteCanvasNodeApi(cid, oldNid, true)))) return;
           }
           // 3. Recreate restored nodes BEFORE restoring edges referencing them
           for (const newNd of createdNodesSnapshot) {
-            await createCanvasNodeApi(cid, buildNodeCreatePayloadFromLumen(newNd)).catch(() => {});
+            if (
+              !(await runSyncStep(() =>
+                createCanvasNodeApi(cid, buildNodeCreatePayloadFromLumen(newNd)),
+              ))
+            ) {
+              return;
+            }
           }
           // 4. Persist all modified persisted fields (position, size, title, prompt, pinColors, locked, output, model, params, group config, etc.)
           for (const modItem of modifiedNodePatches) {
-            await updateCanvasNodeApi(cid, modItem.id, modItem.payload).catch(() => {});
+            if (
+              !(await runSyncStep(() => updateCanvasNodeApi(cid, modItem.id, modItem.payload)))
+            ) {
+              return;
+            }
           }
           // 5. Create / update restored or modified edges
           for (const item of changedEdges) {
             if (!item.prevEd) {
-              await createCanvasEdgeApi(cid, {
-                id: item.id,
-                source_node_id: item.source,
-                target_node_id: item.target,
-                source_handle: item.sourceHandle,
-                target_handle: item.targetHandle,
-                ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
-              }).catch(() => {});
+              if (
+                !(await runSyncStep(() =>
+                  createCanvasEdgeApi(cid, {
+                    id: item.id,
+                    source_node_id: item.source,
+                    target_node_id: item.target,
+                    source_handle: item.sourceHandle,
+                    target_handle: item.targetHandle,
+                    ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
+                  }),
+                ))
+              ) {
+                return;
+              }
             } else {
               const endpointDiff =
                 item.prevEd.source !== item.source || item.prevEd.target !== item.target;
               if (endpointDiff) {
-                await deleteCanvasEdgeApi(cid, item.id).catch(() => {});
-                await createCanvasEdgeApi(cid, {
-                  id: item.id,
-                  source_node_id: item.source,
-                  target_node_id: item.target,
-                  source_handle: item.sourceHandle,
-                  target_handle: item.targetHandle,
-                  ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
-                }).catch(() => {});
+                if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, item.id)))) return;
+                if (
+                  !(await runSyncStep(() =>
+                    createCanvasEdgeApi(cid, {
+                      id: item.id,
+                      source_node_id: item.source,
+                      target_node_id: item.target,
+                      source_handle: item.sourceHandle,
+                      target_handle: item.targetHandle,
+                      ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
+                    }),
+                  ))
+                ) {
+                  return;
+                }
               } else {
-                await updateCanvasEdgeApi(cid, item.id, {
-                  source_handle: item.sourceHandle,
-                  target_handle: item.targetHandle,
-                  edge_meta: { ...item.curMeta, slot: item.slot },
-                }).catch(() => {});
+                if (
+                  !(await runSyncStep(() =>
+                    updateCanvasEdgeApi(cid, item.id, {
+                      source_handle: item.sourceHandle,
+                      target_handle: item.targetHandle,
+                      edge_meta: { ...item.curMeta, slot: item.slot },
+                    }),
+                  ))
+                ) {
+                  return;
+                }
               }
+            }
+          }
+        }).then(() => {
+          if (hadSyncError && !isStale()) {
+            useRuntimeStore
+              .getState()
+              .showToast(
+                firstErrorMsg
+                  ? `撤销/重做同步失败：${firstErrorMsg}，正在重新同步画布`
+                  : '撤销/重做同步失败，正在重新同步画布',
+                'warning',
+              );
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('lumen:canvas-reconcile', { detail: { canvasId: cid } }),
+              );
             }
           }
         });
@@ -647,6 +714,7 @@ export function useCanvasHotkeys(opts: {
           const selEdgeIds = canvas.edges.filter((ed) => ed.selected).map((ed) => ed.id);
           if (selNodes.length > 0 || selEdgeIds.length > 0) {
             e.preventDefault();
+            let idsToDelete: string[] = [];
             if (selNodes.length > 0) {
               const visNodeIdSet = new Set(
                 allNodes.filter((n) => !n.hidden && n.type !== 'groupNode').map((n) => n.id),
@@ -675,14 +743,13 @@ export function useCanvasHotkeys(opts: {
                 }
               }
               if (!hasPartialGroup) {
-                const idsToDelete = Array.from(
+                idsToDelete = Array.from(
                   new Set([...selNodes.map((n) => n.id), ...wholeGroupIds]),
                 );
-                canvas.removeNodes(idsToDelete);
               }
             }
-            for (const eid of selEdgeIds) {
-              canvas.removeEdge(eid);
+            if (idsToDelete.length > 0 || selEdgeIds.length > 0) {
+              canvas.removeNodesAndEdges(idsToDelete, selEdgeIds);
             }
           }
           break;
@@ -746,31 +813,56 @@ export function useCanvasHotkeys(opts: {
 
       if (!isLumenNodesClipboard && files.length > 0) {
         e.preventDefault();
+        const originGen = getCanvasSessionGeneration();
         const originCanvasId = useCanvasStore.getState().activeCanvasId;
+        const uploadSpace = resolveActiveCanvasUploadSpace();
         const center = getViewportCenter();
+        let createdIdx = 0;
         for (let idx = 0; idx < files.length; idx += 1) {
           const file = files[idx];
+          const check = validateMediaUploadFile(file);
+          if (!check.ok) {
+            useRuntimeStore
+              .getState()
+              .showToast(check.error || `不支持的文件「${file.name}」`, 'warning');
+            continue;
+          }
           try {
-            const uploaded = await uploadAssetFile(file);
+            const uploaded = await uploadAssetFile(file, uploadSpace);
             const latestCanvas = useCanvasStore.getState();
-            if (latestCanvas.activeCanvasId !== originCanvasId || !latestCanvas.canEditActiveCanvas) {
+            if (
+              originGen !== getCanvasSessionGeneration() ||
+              latestCanvas.activeCanvasId !== originCanvasId ||
+              !latestCanvas.canEditActiveCanvas
+            ) {
               return;
             }
-            const mType: NodeModality = file.type.startsWith('video/')
-              ? 'video'
-              : file.type.startsWith('audio/')
-                ? 'audio'
-                : 'image';
+            const srvType = (uploaded.media_type || '').toLowerCase();
+            const mType: NodeModality =
+              srvType === 'video' || srvType === 'audio' || srvType === 'image' || srvType === 'text'
+                ? srvType
+                : check.modality;
+            const resolvedMime =
+              file.type ||
+              (mType === 'video'
+                ? 'video/mp4'
+                : mType === 'audio'
+                  ? 'audio/mpeg'
+                  : mType === 'text'
+                    ? 'text/plain'
+                    : 'image/png');
             const nid = latestCanvas.addNode(
               mType,
-              { x: center.x + idx * 44, y: center.y + idx * 44 },
+              { x: center.x + createdIdx * 44, y: center.y + createdIdx * 44 },
               {
-                title: file.name.slice(0, 32),
+                title: (file.name || '粘贴素材').slice(0, 32),
                 executionMode: 'manual',
                 params: { is_uploaded: true },
                 output: {
+                  asset_id: uploaded.id,
                   url: uploaded.url,
-                  thumbnail_url: uploaded.thumbnail_url,
+                  thumbnail_url: uploaded.thumbnail_url || uploaded.url,
+                  mime_type: resolvedMime,
                   active_version: 1,
                   versions: [
                     {
@@ -778,17 +870,30 @@ export function useCanvasHotkeys(opts: {
                       prompt: `粘贴上传: ${file.name}`,
                       created_at: new Date().toISOString(),
                       url: uploaded.url,
-                      thumbnail_url: uploaded.thumbnail_url,
+                      thumbnail_url: uploaded.thumbnail_url || uploaded.url,
+                      mime_type: resolvedMime,
                     },
                   ],
                 },
               },
             );
+            createdIdx += 1;
             if (nid) {
               useRuntimeStore.getState().setNodeRuntime(nid, { status: 'done', progress: 100 });
             }
-          } catch {
-            // ignore upload errors on paste
+          } catch (err) {
+            if (
+              originGen !== getCanvasSessionGeneration() ||
+              useCanvasStore.getState().activeCanvasId !== originCanvasId
+            ) {
+              return;
+            }
+            useRuntimeStore
+              .getState()
+              .showToast(
+                err instanceof Error ? err.message : `上传「${file.name}」失败`,
+                'warning',
+              );
           }
         }
         return;

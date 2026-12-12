@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import contextlib
 import gzip
 import json
 import logging
@@ -270,6 +272,10 @@ def decode_sauc_response(raw: bytes) -> dict[str, Any]:
     if len(raw) < 4:
         raise ValueError(f"Invalid SAUC frame: expected at least 4 header bytes, got {len(raw)}")
     header_size = raw[0] & 0x0F
+    if header_size < 1 or len(raw) < header_size * 4:
+        raise ValueError(
+            f"Invalid SAUC frame: header_size={header_size} requires {header_size * 4} bytes, got {len(raw)}"
+        )
     msg_type = raw[1] >> 4
     flags = raw[1] & 0x0F
     serialization = raw[2] >> 4
@@ -1004,7 +1010,9 @@ class VolcengineAudioProvider(AudioProvider):
         if on_progress:
             await on_progress(20, f"正在调用豆包音频生成 ({payload['model']})...")
 
-        async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
+        async with httpx.AsyncClient(
+            timeout=300.0, trust_env=False, follow_redirects=False
+        ) as client:
             resp = await client.post(AUDIO_CREATE_URL, headers=headers, json=payload)
             tts_req_id = _extract_http_request_id(resp)
             if resp.status_code >= 400:
@@ -1037,7 +1045,24 @@ class VolcengineAudioProvider(AudioProvider):
                         status_exc, request_id=tts_req_id, status_code=resp.status_code
                     )
                     raise
-            body = resp.json()
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                raise _attach_audio_err_meta(
+                    RuntimeError(
+                        f"Volcengine audio generation returned invalid JSON (HTTP {resp.status_code})."
+                    ),
+                    request_id=tts_req_id,
+                    status_code=resp.status_code,
+                ) from exc
+            if not isinstance(body, dict):
+                raise _attach_audio_err_meta(
+                    RuntimeError(
+                        f"Volcengine audio generation returned non-object JSON payload (HTTP {resp.status_code})."
+                    ),
+                    request_id=tts_req_id,
+                    status_code=resp.status_code,
+                )
 
         tts_req_id = tts_req_id or _extract_http_request_id(resp, body)
         code = body.get("code")
@@ -1051,8 +1076,23 @@ class VolcengineAudioProvider(AudioProvider):
                 code=code,
             )
 
-        audio_b64 = body.get("audio") or body.get("data")
-        audio_bytes = base64.b64decode(audio_b64) if audio_b64 else None
+        raw_audio_b64 = body.get("audio") if body.get("audio") not in (None, "") else body.get("data")
+        audio_bytes: bytes | None = None
+        if raw_audio_b64 is not None and raw_audio_b64 != "":
+            if not isinstance(raw_audio_b64, str):
+                raise _attach_audio_err_meta(
+                    RuntimeError("Volcengine audio generation returned non-string audio payload."),
+                    request_id=tts_req_id,
+                    status_code=resp.status_code,
+                )
+            try:
+                audio_bytes = base64.b64decode("".join(raw_audio_b64.split()), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise _attach_audio_err_meta(
+                    RuntimeError(f"Volcengine audio generation returned invalid base64 audio: {exc}"),
+                    request_id=tts_req_id,
+                    status_code=resp.status_code,
+                ) from exc
         audio_url = None if audio_bytes else body.get("url")
         if not audio_bytes and not audio_url:
             raise _attach_audio_err_meta(
@@ -1166,22 +1206,67 @@ class VolcengineAudioProvider(AudioProvider):
                         code=ack["code"],
                     )
 
+            sender_error: list[BaseException] = []
+
             async def _sender() -> None:
                 nonlocal seq
                 pending: bytes | None = None
-                async for chunk in audio_chunks:
-                    if not chunk:
-                        continue
-                    if pending is not None:
-                        await ws.send(encode_sauc_audio_frame(seq, pending, is_last=False))
-                        seq += 1
-                    pending = chunk
-                # Mark final audio packet with negative sequence flag
-                await ws.send(encode_sauc_audio_frame(seq, pending or b"", is_last=True))
+                try:
+                    async for chunk in audio_chunks:
+                        if not chunk:
+                            continue
+                        if pending is not None:
+                            await ws.send(encode_sauc_audio_frame(seq, pending, is_last=False))
+                            seq += 1
+                        pending = chunk
+                    # Mark final audio packet with negative sequence flag
+                    await ws.send(encode_sauc_audio_frame(seq, pending or b"", is_last=True))
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    sender_error.append(exc)
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                    raise
 
             sender_task = asyncio.create_task(_sender())
+            recv_task: asyncio.Task[Any] | None = None
             try:
-                async for raw_msg in ws:
+                ws_iter = ws.__aiter__()
+                while True:
+                    if sender_task.done():
+                        if not sender_task.cancelled():
+                            s_exc = sender_task.exception()
+                            if s_exc is not None:
+                                raise s_exc
+                        if sender_error:
+                            raise sender_error[0]
+                    recv_task = asyncio.create_task(ws_iter.__anext__())
+                    wait_set = {recv_task, sender_task} if not sender_task.done() else {recv_task}
+                    done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                    if sender_task in done:
+                        if not sender_task.cancelled():
+                            s_exc = sender_task.exception()
+                            if s_exc is not None:
+                                recv_task.cancel()
+                                with contextlib.suppress(Exception, asyncio.CancelledError):
+                                    await recv_task
+                                raise s_exc
+                        if recv_task not in done:
+                            try:
+                                raw_msg = await recv_task
+                            except StopAsyncIteration:
+                                break
+                        else:
+                            try:
+                                raw_msg = recv_task.result()
+                            except StopAsyncIteration:
+                                break
+                    else:
+                        try:
+                            raw_msg = recv_task.result()
+                        except StopAsyncIteration:
+                            break
                     if not isinstance(raw_msg, bytes):
                         continue
                     parsed = decode_sauc_response(raw_msg)
@@ -1202,7 +1287,9 @@ class VolcengineAudioProvider(AudioProvider):
                     else:
                         res = {}
                     text = str(res.get("text") or "")
-                    utterances = res.get("utterances") if isinstance(res.get("utterances"), list) else []
+                    utterances = (
+                        res.get("utterances") if isinstance(res.get("utterances"), list) else []
+                    )
                     additions = res.get("additions")
                     raw_add_log_id = additions.get("log_id") if isinstance(additions, dict) else None
                     clean_add_log_id = (
@@ -1222,9 +1309,16 @@ class VolcengineAudioProvider(AudioProvider):
                         )
                     if parsed["is_last_package"]:
                         break
+                if sender_error:
+                    raise sender_error[0]
             finally:
+                if recv_task is not None and not recv_task.done():
+                    recv_task.cancel()
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await recv_task
+                elif recv_task is not None and not recv_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        recv_task.exception()
                 sender_task.cancel()
-                try:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
                     await sender_task
-                except asyncio.CancelledError:
-                    pass

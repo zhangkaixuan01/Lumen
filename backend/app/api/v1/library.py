@@ -18,6 +18,7 @@ from app.models.user import User
 from app.services.library_ops import (
     _is_postgres,
     can_modify_template,
+    get_user_team_ids,
     json_text_field,
     normalize_template_tags,
 )
@@ -97,15 +98,37 @@ async def list_templates(
     is_pg = _is_postgres(db)
 
     if scope == "mine":
+        accessible_tids = await get_user_team_ids(db, current_user.id)
+        tpl_tid_expr = json_text_field(WorkflowTemplate.graph_data, "team_id", is_pg=is_pg)
+        tpl_tid_empty = or_(tpl_tid_expr.is_(None), tpl_tid_expr == "")
+        mine_team_clauses: list[Any] = [
+            WorkflowTemplate.space_type != "team",
+            tpl_tid_empty,
+        ]
+        if accessible_tids:
+            mine_team_clauses.append(tpl_tid_expr.in_(list(accessible_tids)))
         rows = (
             await db.scalars(
                 select(WorkflowTemplate)
-                .where(WorkflowTemplate.user_id == current_user.id)
+                .where(
+                    WorkflowTemplate.user_id == current_user.id,
+                    or_(*mine_team_clauses),
+                )
                 .order_by(WorkflowTemplate.created_at.desc())
                 .limit(limit)
             )
         ).all()
-        return [_serialize_template(r) for r in rows]
+        return [
+            _serialize_template(r)
+            for r in rows
+            if r.space_type != "team"
+            or _can_user_see_team_template(
+                r,
+                current_user_id=current_user.id,
+                accessible_team_ids=accessible_tids,
+                filter_team_id=clean_filter_tid,
+            )
+        ]
 
     if scope == "public":
         rows = (
@@ -250,10 +273,15 @@ async def batch_delete_templates(
         return {"deleted_count": 0, "skipped_count": 0}
 
     rows = (await db.scalars(select(WorkflowTemplate).where(WorkflowTemplate.id.in_(clean_ids)))).all()
+    accessible_tids = await get_user_team_ids(db, current_user.id)
     deleted_count = 0
     skipped_count = 0
     for tpl in rows:
-        if not can_modify_template(tpl, current_user.id):
+        if not can_modify_template(
+            tpl,
+            current_user.id,
+            accessible_team_ids=accessible_tids,
+        ):
             skipped_count += 1
             continue
         await db.delete(tpl)
@@ -275,7 +303,12 @@ async def update_template(
     tpl = await db.get(WorkflowTemplate, template_id)
     if tpl is None:
         raise HTTPException(status_code=404, detail="模板不存在")
-    if not can_modify_template(tpl, current_user.id):
+    accessible_tids = await get_user_team_ids(db, current_user.id)
+    if not can_modify_template(
+        tpl,
+        current_user.id,
+        accessible_team_ids=accessible_tids,
+    ):
         detail = "系统预置模板不可修改" if tpl.space_type == "public" else "仅模板创建者可编辑"
         raise HTTPException(status_code=403, detail=detail)
     if payload.name is not None:
@@ -304,7 +337,12 @@ async def delete_template(
     tpl = await db.get(WorkflowTemplate, template_id)
     if tpl is None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-    if not can_modify_template(tpl, current_user.id):
+    accessible_tids = await get_user_team_ids(db, current_user.id)
+    if not can_modify_template(
+        tpl,
+        current_user.id,
+        accessible_team_ids=accessible_tids,
+    ):
         detail = "系统预置模板不可删除" if tpl.space_type == "public" else "仅模板创建者可删除"
         raise HTTPException(status_code=403, detail=detail)
     await db.delete(tpl)

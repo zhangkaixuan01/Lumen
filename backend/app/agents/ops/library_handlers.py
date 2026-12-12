@@ -513,6 +513,7 @@ async def handle_save_to_assets(
                         deps.requester_user_id,
                         raw_folder,
                         space_type=eff_space_type,
+                        team_id=eff_team_id,
                         commit=False,
                     )
                 except ValueError as exc:
@@ -555,6 +556,7 @@ async def handle_save_to_assets(
                     "created_folder": created_folder,
                     "folder_name": raw_folder if created_folder else None,
                     "folder_space_type": eff_space_type if created_folder else None,
+                    "team_id": eff_team_id if created_folder else None,
                     "after_updated_at": (
                         existing_ast.updated_at.isoformat() if existing_ast.updated_at else ""
                     ),
@@ -608,6 +610,7 @@ async def handle_save_to_assets(
                     deps.requester_user_id,
                     raw_folder,
                     space_type=eff_space_type,
+                    team_id=eff_team_id,
                     commit=False,
                 )
             except ValueError as exc:
@@ -654,6 +657,7 @@ async def handle_save_to_assets(
                 "created_folder": created_folder,
                 "folder_name": raw_folder if created_folder else None,
                 "folder_space_type": eff_space_type if created_folder else None,
+                "team_id": eff_team_id if created_folder else None,
             }
         )
         _enqueue_library_event(
@@ -837,6 +841,7 @@ async def handle_save_to_assets(
                     deps.requester_user_id,
                     raw_folder,
                     space_type=eff_space_type,
+                    team_id=eff_team_id,
                     commit=False,
                 )
             except ValueError as exc:
@@ -886,6 +891,7 @@ async def handle_save_to_assets(
                 "created_folder": created_folder,
                 "folder_name": raw_folder if created_folder else None,
                 "folder_space_type": eff_space_type if created_folder else None,
+                "team_id": eff_team_id if created_folder else None,
                 "after_updated_at": (
                     existing_node_ast.updated_at.isoformat()
                     if existing_node_ast.updated_at
@@ -940,6 +946,7 @@ async def handle_save_to_assets(
                 deps.requester_user_id,
                 raw_folder,
                 space_type=eff_space_type,
+                team_id=eff_team_id,
                 commit=False,
             )
         except ValueError as exc:
@@ -1011,6 +1018,7 @@ async def handle_save_to_assets(
             "created_folder": created_folder,
             "folder_name": raw_folder if created_folder else None,
             "folder_space_type": eff_space_type if created_folder else None,
+            "team_id": eff_team_id if created_folder else None,
         }
     )
     _enqueue_library_event(
@@ -1141,6 +1149,7 @@ async def handle_update_asset(
                 uid,
                 new_folder,
                 space_type=target_space,
+                team_id=eff_team_id,
                 commit=False,
             )
         except ValueError as exc:
@@ -1181,6 +1190,7 @@ async def handle_update_asset(
             "created_folder": created_folder,
             "folder_name": new_folder if created_folder else None,
             "folder_space_type": target_space if created_folder else None,
+            "team_id": eff_team_id if created_folder else None,
             "after_updated_at": asset.updated_at.isoformat() if asset.updated_at else "",
         }
     )
@@ -1245,6 +1255,28 @@ async def handle_manage_asset_folder(
     eff_space = raw_space or "personal"
     space_label = "团队空间" if eff_space == "team" else "个人空间"
 
+    eff_tid: str | None = None
+    if eff_space == "team":
+        req_tid = str(raw_op.get("team_id") or "").strip() or None
+        must_fail_closed = bool(
+            action == "create"
+            or req_tid
+            or (canvas is not None and canvas.space_type == "team" and canvas.team_id)
+        )
+        try:
+            eff_tid = await resolve_team_id_for_asset_write(
+                db,
+                uid,
+                req_tid,
+                fallback_canvas=canvas,
+                raise_http=False,
+            )
+        except ValueError as exc:
+            if must_fail_closed:
+                results_lines.append(f"#{idx + 1} manage_asset_folder 失败: {exc}")
+                return
+            eff_tid = None
+
     if action == "create":
         try:
             _, created_new = await ensure_user_asset_folder(
@@ -1252,6 +1284,7 @@ async def handle_manage_asset_folder(
                 uid,
                 folder_name,
                 space_type=eff_space,
+                team_id=eff_tid,
                 commit=False,
             )
         except ValueError as exc:
@@ -1263,6 +1296,7 @@ async def handle_manage_asset_folder(
                 "action": "create",
                 "user_id": uid,
                 "space_type": eff_space,
+                "team_id": eff_tid,
                 "folder_name": folder_name,
                 "created_new": created_new,
             }
@@ -1278,33 +1312,6 @@ async def handle_manage_asset_folder(
         results_lines.append(f"#{idx + 1} 已{verb}素材目录「{folder_name}」（{space_label}）")
         summary_tags.append("管理素材目录")
         return
-
-    eff_tid: str | None = None
-    if eff_space == "team":
-        req_tid = str(raw_op.get("team_id") or "").strip() or None
-        if req_tid or (canvas is not None and canvas.space_type == "team" and canvas.team_id):
-            try:
-                eff_tid = await resolve_team_id_for_asset_write(
-                    db,
-                    uid,
-                    req_tid,
-                    fallback_canvas=canvas,
-                    raise_http=False,
-                )
-            except ValueError as exc:
-                results_lines.append(f"#{idx + 1} manage_asset_folder 失败: {exc}")
-                return
-        else:
-            try:
-                eff_tid = await resolve_team_id_for_asset_write(
-                    db,
-                    uid,
-                    None,
-                    fallback_canvas=canvas,
-                    raise_http=False,
-                )
-            except ValueError:
-                eff_tid = None
 
     try:
         del_kwargs: dict[str, Any] = {"space_type": eff_space, "commit": False}
@@ -1836,7 +1843,12 @@ async def handle_update_template(
         results_lines.append(f"#{idx + 1} update_template 失败: 未找到模板 ({tpl_id})")
         return
 
-    if not can_modify_template(tpl, deps.requester_user_id):
+    accessible_tids = (
+        await get_user_team_ids(db, deps.requester_user_id)
+        if deps.requester_user_id
+        else set()
+    )
+    if not can_modify_template(tpl, deps.requester_user_id, accessible_team_ids=accessible_tids):
         reason = "系统预置模板不可修改" if tpl.space_type == "public" else "仅模板创建者本人可修改"
         results_lines.append(f"#{idx + 1} update_template 拒绝: {reason} ({tpl_id})")
         return
@@ -1952,13 +1964,14 @@ async def handle_delete_templates(
         results_lines.append(f"#{idx + 1} delete_templates 失败: 未提供要删除的 template_ids")
         return
 
+    accessible_tids = await get_user_team_ids(db, uid)
     valid_tpls: list[WorkflowTemplate] = []
     for tid in raw_ids:
         tpl = await db.get(WorkflowTemplate, tid)
         if tpl is None:
             results_lines.append(f"#{idx + 1} delete_templates 失败: 未找到模板 ({tid})")
             continue
-        if not can_modify_template(tpl, uid):
+        if not can_modify_template(tpl, uid, accessible_team_ids=accessible_tids):
             reason = "系统预置模板不可删除" if tpl.space_type == "public" else "仅模板创建者本人可删除"
             results_lines.append(f"#{idx + 1} delete_templates 拒绝: {reason} ({tid})")
             continue

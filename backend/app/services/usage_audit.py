@@ -127,6 +127,29 @@ def _track_pending_audit_task(task: asyncio.Task[Any]) -> None:
         task.add_done_callback(eval_tasks.discard)
 
 
+async def drain_pending_audit_tasks(timeout_sec: float = 5.0) -> None:
+    """Await or cancel in-flight background audit tasks cleanly on API/worker shutdown."""
+    cur_loop = asyncio.get_running_loop()
+    pending: list[asyncio.Task[Any]] = []
+    for t in list(_PENDING_AUDIT_TASKS):
+        if t.done():
+            _PENDING_AUDIT_TASKS.discard(t)
+            continue
+        try:
+            if t.get_loop() is not cur_loop:
+                continue
+        except Exception:
+            continue
+        pending.append(t)
+    if not pending:
+        return
+    _, still_pending = await asyncio.wait(pending, timeout=max(0.05, float(timeout_sec)))
+    if still_pending:
+        for t in still_pending:
+            t.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+
+
 async def drain_eval_pending_audit_tasks(
     tasks: set[asyncio.Task[Any]],
     timeout: float = 3.0,
@@ -593,7 +616,7 @@ class AuditHandle:
             self.vendor_request_id = new_req
         if new_parent:
             self.parent_vendor_task_id = new_parent
-        if not self.audit_id:
+        if not self.audit_id or self._finished:
             return
 
         has_change = (
@@ -604,10 +627,10 @@ class AuditHandle:
         if not has_change:
             return
 
-        try:
+        async def _commit_vendor_ids() -> None:
             async with _get_session_factory()() as db:
                 row = await db.get(UsageAuditLog, self.audit_id)
-                if row is None:
+                if row is None or row.status == "success":
                     return
                 if self.vendor_task_id:
                     row.vendor_task_id = self.vendor_task_id
@@ -616,6 +639,9 @@ class AuditHandle:
                 if self.parent_vendor_task_id:
                     row.parent_vendor_task_id = self.parent_vendor_task_id
                 await db.commit()
+
+        try:
+            await asyncio.wait_for(_commit_vendor_ids(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC)
             if self.vendor_task_id:
                 self._last_vendor_task_id = self.vendor_task_id
             if self.vendor_request_id:
@@ -702,7 +728,7 @@ class AuditHandle:
         async def _commit_finish() -> None:
             async with _get_session_factory()() as db:
                 row = await db.get(UsageAuditLog, audit_id)
-                if row is None:
+                if row is None or row.status == "success":
                     return
                 row.status = status[:24]
                 row.completed_at = completed_at
@@ -828,47 +854,50 @@ async def begin_audit(
             sanitized_in = {}
         if not isinstance(sanitized_params, dict):
             sanitized_params = {}
-        async with _get_session_factory()() as db:
-            snap = await _load_snapshots(
-                db, user_id=eff_uid, canvas_id=eff_cid, node_id=eff_nid
-            )
-            final_uid = eff_uid or snap.get("resolved_user_id")
-            eff_creds = ctx_creds if ctx_creds is not None else snap.get("user_creds")
-            eff_key_source = key_source or resolve_key_source(
-                prov, category=category, model_id=mid, user_credentials=eff_creds
-            )
-            row = UsageAuditLog(
-                status="running",
-                user_id=final_uid,
-                username_snapshot=snap["username_snapshot"],
-                client_ip=eff_ip[:64] if eff_ip else None,
-                space_type=snap["space_type"],
-                team_id=snap["team_id"],
-                team_name_snapshot=snap["team_name_snapshot"],
-                folder_id=snap["folder_id"],
-                folder_name_snapshot=snap["folder_name_snapshot"],
-                canvas_id=eff_cid,
-                canvas_title_snapshot=snap["canvas_title_snapshot"],
-                node_id=eff_nid,
-                node_title_snapshot=snap["node_title_snapshot"],
-                thread_id=eff_tid,
-                run_id=eff_rid,
-                task_item_id=eff_task,
-                category=category[:32],
-                action=action[:64] if action else None,
-                provider=prov,
-                model_id=mid,
-                parent_vendor_task_id=clean_parent,
-                input_summary=_truncate_text(input_summary, 500),
-                input_payload=sanitized_in,
-                params=sanitized_params,
-                key_source=eff_key_source[:16],
-                started_at=started_at,
-                **extra_audit_cols,
-            )
-            db.add(row)
-            await db.commit()
-            audit_id = row.id
+        async def _insert_audit_row() -> str:
+            async with _get_session_factory()() as db:
+                snap = await _load_snapshots(
+                    db, user_id=eff_uid, canvas_id=eff_cid, node_id=eff_nid
+                )
+                final_uid = eff_uid or snap.get("resolved_user_id")
+                eff_creds = ctx_creds if ctx_creds is not None else snap.get("user_creds")
+                eff_key_source = key_source or resolve_key_source(
+                    prov, category=category, model_id=mid, user_credentials=eff_creds
+                )
+                row = UsageAuditLog(
+                    status="running",
+                    user_id=final_uid,
+                    username_snapshot=snap["username_snapshot"],
+                    client_ip=eff_ip[:64] if eff_ip else None,
+                    space_type=snap["space_type"],
+                    team_id=snap["team_id"],
+                    team_name_snapshot=snap["team_name_snapshot"],
+                    folder_id=snap["folder_id"],
+                    folder_name_snapshot=snap["folder_name_snapshot"],
+                    canvas_id=eff_cid,
+                    canvas_title_snapshot=snap["canvas_title_snapshot"],
+                    node_id=eff_nid,
+                    node_title_snapshot=snap["node_title_snapshot"],
+                    thread_id=eff_tid,
+                    run_id=eff_rid,
+                    task_item_id=eff_task,
+                    category=category[:32],
+                    action=action[:64] if action else None,
+                    provider=prov,
+                    model_id=mid,
+                    parent_vendor_task_id=clean_parent,
+                    input_summary=_truncate_text(input_summary, 500),
+                    input_payload=sanitized_in,
+                    params=sanitized_params,
+                    key_source=eff_key_source[:16],
+                    started_at=started_at,
+                    **extra_audit_cols,
+                )
+                db.add(row)
+                await db.commit()
+                return row.id
+
+        audit_id = await asyncio.wait_for(_insert_audit_row(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC)
     except Exception as exc:
         logger.warning("Audit begin_audit failed (%s/%s): %s", category, mid, exc)
 
@@ -921,7 +950,7 @@ async def resume_audit_by_vendor_task(
     clean_parent = str(parent_vendor_task_id).strip()[:128] if parent_vendor_task_id else None
 
     if clean_vtid:
-        try:
+        async def _lookup_and_resume() -> AuditHandle | None:
             async with _get_session_factory()() as db:
                 stmt = select(UsageAuditLog).where(UsageAuditLog.vendor_task_id == clean_vtid)
                 if eff_task:
@@ -932,24 +961,18 @@ async def resume_audit_by_vendor_task(
                         stmt = stmt.where(UsageAuditLog.node_id == eff_nid)
                 stmt = stmt.order_by(UsageAuditLog.started_at.desc()).limit(1)
                 row = await db.scalar(stmt)
-                if row is not None:
-                    now = datetime.now(UTC)
-                    row_started = _normalize_utc(row.started_at, now)
-                    elapsed_s = max(0.0, (now - row_started).total_seconds())
-                    row.status = "running"
-                    row.completed_at = None
-                    row.error_code = None
-                    row.error_message = None
-                    row.updated_at = now
-                    if clean_parent and not row.parent_vendor_task_id:
-                        row.parent_vendor_task_id = clean_parent
-                    await db.commit()
-
-                    merged_params = {
-                        **(row.params if isinstance(row.params, dict) else {}),
-                        **(params or {}),
-                    }
-                    handle = AuditHandle(
+                if row is None:
+                    return None
+                now = datetime.now(UTC)
+                row_started = _normalize_utc(row.started_at, now)
+                elapsed_s = max(0.0, (now - row_started).total_seconds())
+                merged_params = {
+                    **(row.params if isinstance(row.params, dict) else {}),
+                    **(params or {}),
+                }
+                if row.status == "success":
+                    # Already settled: NEVER reset to 'running' or overwrite settled cost/billing!
+                    settled_handle = AuditHandle(
                         audit_id=row.id,
                         category=row.category or category,
                         provider=row.provider or prov,
@@ -958,15 +981,51 @@ async def resume_audit_by_vendor_task(
                         started_mono=time.monotonic() - elapsed_s,
                         params=merged_params,
                     )
-                    handle.vendor_task_id = clean_vtid
-                    handle._last_vendor_task_id = clean_vtid
+                    settled_handle._finished = True
+                    settled_handle.vendor_task_id = clean_vtid
+                    settled_handle._last_vendor_task_id = clean_vtid
                     if row.vendor_request_id:
-                        handle.vendor_request_id = row.vendor_request_id
-                        handle._last_vendor_request_id = row.vendor_request_id
+                        settled_handle.vendor_request_id = row.vendor_request_id
+                        settled_handle._last_vendor_request_id = row.vendor_request_id
                     if row.parent_vendor_task_id:
-                        handle.parent_vendor_task_id = row.parent_vendor_task_id
-                        handle._last_parent_vendor_task_id = row.parent_vendor_task_id
-                    return handle
+                        settled_handle.parent_vendor_task_id = row.parent_vendor_task_id
+                        settled_handle._last_parent_vendor_task_id = row.parent_vendor_task_id
+                    return settled_handle
+
+                row.status = "running"
+                row.completed_at = None
+                row.error_code = None
+                row.error_message = None
+                row.updated_at = now
+                if clean_parent and not row.parent_vendor_task_id:
+                    row.parent_vendor_task_id = clean_parent
+                await db.commit()
+
+                handle = AuditHandle(
+                    audit_id=row.id,
+                    category=row.category or category,
+                    provider=row.provider or prov,
+                    model_id=row.model_id or mid,
+                    started_at=row_started,
+                    started_mono=time.monotonic() - elapsed_s,
+                    params=merged_params,
+                )
+                handle.vendor_task_id = clean_vtid
+                handle._last_vendor_task_id = clean_vtid
+                if row.vendor_request_id:
+                    handle.vendor_request_id = row.vendor_request_id
+                    handle._last_vendor_request_id = row.vendor_request_id
+                if row.parent_vendor_task_id:
+                    handle.parent_vendor_task_id = row.parent_vendor_task_id
+                    handle._last_parent_vendor_task_id = row.parent_vendor_task_id
+                return handle
+
+        try:
+            resumed = await asyncio.wait_for(
+                _lookup_and_resume(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC
+            )
+            if resumed is not None:
+                return resumed
         except Exception as exc:
             logger.warning(
                 "Audit resume_audit_by_vendor_task lookup failed (%s/%s): %s",
@@ -974,6 +1033,23 @@ async def resume_audit_by_vendor_task(
                 clean_vtid,
                 exc,
             )
+            now = datetime.now(UTC)
+            noop_handle = AuditHandle(
+                audit_id=None,
+                category=category,
+                provider=prov,
+                model_id=mid,
+                started_at=now,
+                started_mono=time.monotonic(),
+                params=params,
+            )
+            noop_handle._finished = True
+            noop_handle.vendor_task_id = clean_vtid
+            noop_handle._last_vendor_task_id = clean_vtid
+            if clean_parent:
+                noop_handle.parent_vendor_task_id = clean_parent
+                noop_handle._last_parent_vendor_task_id = clean_parent
+            return noop_handle
 
     handle = await begin_audit(
         category=category,

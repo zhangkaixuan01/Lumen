@@ -149,8 +149,10 @@ export function FullscreenMediaModal() {
     setEditMode(canEditActiveCanvas && fullscreenStartEdit);
   }, [fullscreenNodeId, fullscreenStartEdit, node?.id, canEditActiveCanvas]);
 
-  // Reset compare mode state whenever switching target node
+  // Reset compare mode & follow-up state whenever closing or switching target node
   useEffect(() => {
+    setComparingPrev(false);
+    setFollowUpText('');
     if (!node) {
       setCompareOpen(false);
       setSyncVideoPlaying(false);
@@ -229,11 +231,17 @@ export function FullscreenMediaModal() {
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === '\\') setComparingPrev(false);
     };
+    const onWindowBlur = () => {
+      setComparingPrev(false);
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+      setComparingPrev(false);
     };
   }, [node, loupeMediaNodes, currentIdx, openFullscreenNode, canEditActiveCanvas, compareOpen]);
 
@@ -495,10 +503,16 @@ export function FullscreenMediaModal() {
       rt.openSettingsModal(true, 'providers');
       return;
     }
+    const originCanvasId = activeCanvasId;
+    const targetThreadId = useCanvasStore.getState().activeThreadId || undefined;
     setSendingFollowUp(true);
     setFollowUpText('');
     try {
-      const res = await triggerReceptionRun(activeCanvasId, clean, { selectedNodeIds: [node.id] });
+      const res = await triggerReceptionRun(originCanvasId, clean, {
+        selectedNodeIds: [node.id],
+        threadId: targetThreadId,
+      });
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       if (res.status === 'queued') {
         showToast('已发送追问至右侧智能体', 'info');
         setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步处理你的插话' });
@@ -508,6 +522,7 @@ export function FullscreenMediaModal() {
         setComposerBanner({ kind: 'delivered', agentText: `已向 Agent 发送修改需求：${clean}` });
       }
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       setFollowUpText((prev) => (prev.trim() ? prev : clean));
       const msg = err instanceof Error ? err.message : '发送失败';
       showToast(msg, 'warning');
@@ -1231,10 +1246,17 @@ export function FullscreenMediaModal() {
                 {node.data.prompt && (
                   <button
                     type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(node.data.prompt);
-                      setCopied(true);
-                      window.setTimeout(() => setCopied(false), 1400);
+                    onClick={async () => {
+                      try {
+                        if (!navigator.clipboard?.writeText) {
+                          throw new Error('Clipboard unavailable');
+                        }
+                        await navigator.clipboard.writeText(node.data.prompt);
+                        setCopied(true);
+                        window.setTimeout(() => setCopied(false), 1400);
+                      } catch {
+                        showToast('复制失败，请检查浏览器剪贴板权限', 'warning');
+                      }
                     }}
                     title="点击复制提示词"
                     className={`h-8 shrink-0 items-center gap-1.5 truncate rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer ${

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import inspect as py_inspect
 import math
@@ -1256,193 +1257,217 @@ async def ui_action(
     - download_zip / open_preview / open_settings: 在消息下方附带可点击的动作按钮
     """
     deps = ctx.deps
-    breaker = _check_loop_breaker(
-        deps,
-        "ui_action",
-        {"kind": kind, "targets": targets, "options": options, "label": label},
-    )
-    if breaker:
-        return breaker
-    resolved_ids = [
-        nid
-        for tok in _as_str_list(targets)
-        if (nid := deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None))
-    ]
-    if kind == "focus_viewport":
-        if not resolved_ids:
-            return "未指定有效的聚焦目标。"
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="agent.viewport",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data={
-                    "requester_user_id": deps.requester_user_id,
-                    "client_id": deps.client_id,
-                    "node_ids": resolved_ids,
-                    "highlight": highlight,
-                    "label": label or "查看目标节点",
-                },
-            ),
+    # Yield one tick so any parallel `canvas_ops` in the same model turn registers first!
+    await asyncio.sleep(0)
+    if getattr(deps, "canvas_ops_in_flight", 0) > 0:
+        idle_ev = getattr(deps, "canvas_ops_idle_event", None)
+        if idle_ev is not None:
+            await idle_ev.wait()
+    async with deps.op_lock:
+        questions_sig = (
+            [q.model_dump() if isinstance(q, BaseModel) else q for q in questions]
+            if questions is not None
+            else None
         )
-        return f"已向发起人发送视口聚焦建议（{len(resolved_ids)} 个目标）。"
-
-    if kind == "suggest_replies":
-        clean_opts = [str(o).strip()[:40] for o in _as_str_list(options) if str(o).strip()][:4]
-        if not clean_opts:
-            return "快捷选项为空，已忽略。"
-        deps.suggestions = clean_opts
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="agent.client_action",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data={
-                    "run_id": deps.run_id,
-                    "action": "suggest_replies",
-                    "options": clean_opts,
-                },
-            ),
+        breaker = _check_loop_breaker(
+            deps,
+            "ui_action",
+            {
+                "kind": kind,
+                "targets": targets,
+                "options": options,
+                "questions": questions_sig,
+                "label": label,
+            },
         )
-        return f"已附加 {len(clean_opts)} 个快捷回复芯片。"
-
-    if kind == "ask_specs":
-        normalized_questions = _normalize_spec_questions(questions)
-        if not normalized_questions:
-            return "规格确认问题列表为空或格式无效，已忽略。"
-        if hasattr(deps, "pending_spec_confirmation"):
-            deps.pending_spec_confirmation = True
-        spec_payload: dict[str, Any] = {
-            "run_id": deps.run_id,
-            "action": "ask_specs",
-            "node_ids": [],
-            "label": label or "确认创作规格",
-            "questions": normalized_questions,
-        }
-        deps.client_actions = [
-            a for a in deps.client_actions if a.get("action") != "ask_specs"
+        if breaker:
+            return breaker
+        resolved_ids = [
+            nid
+            for tok in _as_str_list(targets)
+            if (nid := deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None))
         ]
-        deps.client_actions.append(spec_payload)
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="agent.client_action",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data=spec_payload,
-            ),
-        )
-        return f"已展示结构化规格确认卡片（共 {len(normalized_questions)} 项待确认规格）。"
-
-    if kind == "compare_candidates":
-        cand_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
-        if len(cand_ids) < 1:
-            return "未指定有效的候选方案节点，已忽略。"
-        if unready:
-            return (
-                f"比稿卡片拦截：候选节点尚未生成完成（{'、'.join(unready)}）。"
-                "请先调用 generate / await_generations() 等待全部候选出图/出片完成后，再调用 compare_candidates。"
+        if kind == "focus_viewport":
+            if not resolved_ids:
+                return "未指定有效的聚焦目标。"
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="agent.viewport",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data={
+                        "requester_user_id": deps.requester_user_id,
+                        "client_id": deps.client_id,
+                        "node_ids": resolved_ids,
+                        "highlight": highlight,
+                        "label": label or "查看目标节点",
+                    },
+                ),
             )
+            return f"已向发起人发送视口聚焦建议（{len(resolved_ids)} 个目标）。"
 
-        eff_label = label or "多方案比稿选片"
-        clean_notes = [str(o).strip()[:80] for o in _as_str_list(options) if str(o).strip()][:6]
-        cmp_payload: dict[str, Any] = {
+        if kind == "suggest_replies":
+            clean_opts = [str(o).strip()[:40] for o in _as_str_list(options) if str(o).strip()][:4]
+            if not clean_opts:
+                return "快捷选项为空，已忽略。"
+            deps.suggestions = clean_opts
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="agent.client_action",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data={
+                        "run_id": deps.run_id,
+                        "action": "suggest_replies",
+                        "options": clean_opts,
+                    },
+                ),
+            )
+            return f"已附加 {len(clean_opts)} 个快捷回复芯片。"
+
+        if kind == "ask_specs":
+            normalized_questions = _normalize_spec_questions(questions)
+            if not normalized_questions:
+                return "规格确认问题列表为空或格式无效，已忽略。"
+            if hasattr(deps, "pending_spec_confirmation"):
+                deps.pending_spec_confirmation = True
+            spec_payload: dict[str, Any] = {
+                "run_id": deps.run_id,
+                "action": "ask_specs",
+                "node_ids": [],
+                "label": label or "确认创作规格",
+                "questions": normalized_questions,
+            }
+            deps.client_actions = [
+                a for a in deps.client_actions if a.get("action") != "ask_specs"
+            ]
+            deps.client_actions.append(spec_payload)
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="agent.client_action",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data=spec_payload,
+                ),
+            )
+            return f"已展示结构化规格确认卡片（共 {len(normalized_questions)} 项待确认规格）。"
+
+        if kind == "compare_candidates":
+            cand_ids, unready = await _expand_and_gate_card_targets(
+                deps, resolved_ids, max_items=6
+            )
+            if len(cand_ids) < 1:
+                return "未指定有效的候选方案节点，已忽略。"
+            if unready:
+                return (
+                    f"比稿卡片拦截：候选节点尚未生成完成（{'、'.join(unready)}）。"
+                    "请先调用 generate / await_generations() 等待全部候选出图/出片完成后，再调用 compare_candidates。"
+                )
+
+            eff_label = label or "多方案比稿选片"
+            clean_notes = [
+                str(o).strip()[:80] for o in _as_str_list(options) if str(o).strip()
+            ][:6]
+            cmp_payload: dict[str, Any] = {
+                "run_id": deps.run_id,
+                "action": "compare_candidates",
+                "node_ids": cand_ids,
+                "label": eff_label,
+                **({"options": clean_notes} if clean_notes else {}),
+            }
+            deps.client_actions = [
+                a
+                for a in deps.client_actions
+                if not (
+                    a.get("action") == "compare_candidates"
+                    and bool(a.get("node_ids"))
+                    and set(a.get("node_ids") or []).issubset(set(cand_ids))
+                )
+            ]
+            deps.client_actions.append(cmp_payload)
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="agent.client_action",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data=cmp_payload,
+                ),
+            )
+            return f"已展示多方案比稿选片卡片（共 {len(cand_ids)} 项候选方案）。"
+
+        if kind == "present_deliverables":
+            deliv_ids, unready = await _expand_and_gate_card_targets(
+                deps, resolved_ids, max_items=6
+            )
+            if not deliv_ids:
+                return "未指定有效的最终成片交付节点，已忽略。"
+            if unready:
+                return (
+                    f"交付卡片拦截：目标节点尚未生成完成（{'、'.join(unready)}）。"
+                    "请先调用 generate / await_generations() 等待生成完毕后，再调用 present_deliverables。"
+                )
+
+            eff_label = label or "最终成片交付"
+            deliv_payload: dict[str, Any] = {
+                "run_id": deps.run_id,
+                "action": "present_deliverables",
+                "node_ids": deliv_ids,
+                "label": eff_label,
+            }
+            deps.client_actions = [
+                a
+                for a in deps.client_actions
+                if not (
+                    a.get("action") == "present_deliverables"
+                    and bool(a.get("node_ids"))
+                    and set(a.get("node_ids") or []).issubset(set(deliv_ids))
+                )
+            ]
+            deps.client_actions.append(deliv_payload)
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="agent.client_action",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data=deliv_payload,
+                ),
+            )
+            return f"已展示最终成片交付卡片（共 {len(deliv_ids)} 项成果）。"
+
+        act_payload = {
             "run_id": deps.run_id,
-            "action": "compare_candidates",
-            "node_ids": cand_ids,
-            "label": eff_label,
-            **({"options": clean_notes} if clean_notes else {}),
+            "action": kind,
+            "node_ids": resolved_ids,
+            "label": label
+            or {
+                "download_zip": "打包下载选中作品",
+                "open_preview": "全屏预览作品",
+                "open_settings": "打开个人设置",
+            }.get(kind, kind),
         }
-        deps.client_actions = [
-            a
+        if not any(
+            a.get("action") == kind and list(a.get("node_ids") or []) == resolved_ids
             for a in deps.client_actions
-            if not (
-                a.get("action") == "compare_candidates"
-                and bool(a.get("node_ids"))
-                and set(a.get("node_ids") or []).issubset(set(cand_ids))
+        ):
+            deps.client_actions.append(act_payload)
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="agent.client_action",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data=act_payload,
+                ),
             )
-        ]
-        deps.client_actions.append(cmp_payload)
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="agent.client_action",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data=cmp_payload,
-            ),
-        )
-        return f"已展示多方案比稿选片卡片（共 {len(cand_ids)} 项候选方案）。"
-
-    if kind == "present_deliverables":
-        deliv_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
-        if not deliv_ids:
-            return "未指定有效的最终成片交付节点，已忽略。"
-        if unready:
-            return (
-                f"交付卡片拦截：目标节点尚未生成完成（{'、'.join(unready)}）。"
-                "请先调用 generate / await_generations() 等待生成完毕后，再调用 present_deliverables。"
-            )
-
-        eff_label = label or "最终成片交付"
-        deliv_payload: dict[str, Any] = {
-            "run_id": deps.run_id,
-            "action": "present_deliverables",
-            "node_ids": deliv_ids,
-            "label": eff_label,
-        }
-        deps.client_actions = [
-            a
-            for a in deps.client_actions
-            if not (
-                a.get("action") == "present_deliverables"
-                and bool(a.get("node_ids"))
-                and set(a.get("node_ids") or []).issubset(set(deliv_ids))
-            )
-        ]
-        deps.client_actions.append(deliv_payload)
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="agent.client_action",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data=deliv_payload,
-            ),
-        )
-        return f"已展示最终成片交付卡片（共 {len(deliv_ids)} 项成果）。"
-
-    act_payload = {
-        "run_id": deps.run_id,
-        "action": kind,
-        "node_ids": resolved_ids,
-        "label": label
-        or {
-            "download_zip": "打包下载选中作品",
-            "open_preview": "全屏预览作品",
-            "open_settings": "打开个人设置",
-        }.get(kind, kind),
-    }
-    if not any(
-        a.get("action") == kind and list(a.get("node_ids") or []) == resolved_ids
-        for a in deps.client_actions
-    ):
-        deps.client_actions.append(act_payload)
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="agent.client_action",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data=act_payload,
-            ),
-        )
-    return f"已在界面添加操作卡片「{act_payload['label']}」。"
+        return f"已在界面添加操作卡片「{act_payload['label']}」。"

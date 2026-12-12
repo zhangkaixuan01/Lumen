@@ -557,6 +557,7 @@ export interface ReceptionMessage {
   role: 'user' | 'assistant' | 'system_stopped' | 'system_compacted';
   content: string;
   displayText?: string;
+  isOptimistic?: boolean;
   streaming?: boolean;
   isError?: boolean;
   selectedNodeIds?: string[];

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Boolean, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Index, String, Text, UniqueConstraint, desc
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
@@ -60,6 +60,14 @@ class EditPermissionRequest(TimestampMixin, Base):
 
 class UserNotification(TimestampMixin, Base):
     __tablename__ = "user_notifications"
+    __table_args__ = (
+        Index(
+            "ix_user_notifications_recipient_read_created",
+            "recipient_user_id",
+            "is_read",
+            desc("created_at"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("ntf")

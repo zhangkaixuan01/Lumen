@@ -28,6 +28,24 @@ USER_CONCURRENCY_LIMITS: dict[str, int] = {"video": 2, "image": 4, "audio": 4, "
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
+def _coerce_lease_epoch(deps: Any) -> int | None:
+    """Safely coerce `deps.lease_epoch` (`int | str | None`) into an integer fencing token."""
+    raw = getattr(deps, "lease_epoch", None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
 def _build_canvas_event(
     *,
     type: str,
@@ -101,7 +119,22 @@ def start_lease_heartbeat_task(
             try:
                 await asyncio.wait_for(stop_hb.wait(), timeout=20.0)
             except TimeoutError:
-                ok = await _ar.renew_run_lease(run_id, lease_owner, ttl_seconds=90)
+                ok = False
+                for attempt in range(2):
+                    try:
+                        ok = await _ar.renew_run_lease(run_id, lease_owner, ttl_seconds=90)
+                    except Exception:
+                        ok = False
+                    if ok or stop_hb.is_set():
+                        break
+                    if attempt == 0:
+                        try:
+                            await asyncio.wait_for(stop_hb.wait(), timeout=1.5)
+                            return
+                        except TimeoutError:
+                            pass
+                if stop_hb.is_set():
+                    return
                 if not ok:
                     lease_lost.set()
                     return
@@ -390,6 +423,7 @@ async def _persist_run_state(
     messages: list[ModelMessage] | None = None,
     prune_messages: bool = False,
     lease_epoch: int | None = None,
+    enforce_lease: bool = True,
     new_status: str | None = None,
     new_summary: str | None = None,
     throttler: DeltaStreamThrottler | None = None,
@@ -398,6 +432,8 @@ async def _persist_run_state(
     """Persist mutable run state via a fresh locked DB session (never stale!).
     Returns `(still_owner, merged_state)`.
     """
+    if lease_epoch is None and enforce_lease:
+        lease_epoch = _coerce_lease_epoch(deps)
     async with _fresh_db_scope(deps.db) as sdb:
         stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
         if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":

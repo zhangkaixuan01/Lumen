@@ -14,13 +14,13 @@ import {
 import { uploadAssetApi } from '@/api';
 import { IconButton, Kbd, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import { useTeamStore } from '@/store/useTeamStore';
 import type { NodeModality } from '@/types/canvas';
 
 export interface CanvasCreationRailProps {
@@ -69,20 +69,6 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
   onFocusNode,
 }: CanvasCreationRailProps) {
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
-  const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
-  const activeCanvasTeamId = useCanvasStore(
-    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.team_id ?? null,
-  );
-  const storeActiveTeamId = useTeamStore((s) => s.activeTeamId);
-  const teams = useTeamStore((s) => s.teams);
-  const activeTeamId =
-    activeSpaceType === 'team'
-      ? activeCanvasTeamId ||
-        storeActiveTeamId ||
-        teams.find((t) => t.is_default)?.id ||
-        teams[0]?.id ||
-        null
-      : null;
   const addNode = useCanvasStore((s) => s.addNode);
 
   const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
@@ -170,9 +156,11 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
     if (!canEditActiveCanvas || files.length === 0) return;
     setQuickAddOpen(false);
 
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
     const baseCenter = getViewportCenter();
     let createdCount = 0;
     for (let i = 0; i < files.length; i += 1) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const file = files[i];
       const check = validateMediaUploadFile(file);
       if (!check.ok) {
@@ -180,10 +168,8 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         continue;
       }
       try {
-        const asset = await uploadAssetApi(file, {
-          spaceType: activeSpaceType,
-          teamId: activeTeamId,
-        });
+        const asset = await uploadAssetApi(file, resolveActiveCanvasUploadSpace());
+        if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const modality: NodeModality = check.modality;
         const curNodes = useCanvasStore.getState().nodes;
         const pos = findNonOverlappingPosition(baseCenter, curNodes, i);
@@ -215,9 +201,11 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
           createdCount += 1;
         }
       } catch (err) {
+        if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         showToast(err instanceof Error ? err.message : '上传素材失败', 'warning');
       }
     }
+    if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
     if (createdCount > 0) {
       showToast(`已导入 ${createdCount} 个素材节点`, 'success');
     }

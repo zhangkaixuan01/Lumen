@@ -48,13 +48,37 @@ import {
   type TaskBoardItem,
 } from '@/types/canvas';
 
-function playAgentChime(kind: 'done' | 'attention') {
-  try {
+let sharedChimeAudioCtx: AudioContext | null = null;
+let chimeResumeArmed = false;
+
+function getSharedChimeAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (!sharedChimeAudioCtx || sharedChimeAudioCtx.state === 'closed') {
     const AudioCtx =
       window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    sharedChimeAudioCtx = new AudioCtx();
+  }
+  if (sharedChimeAudioCtx.state === 'suspended' && !chimeResumeArmed) {
+    chimeResumeArmed = true;
+    const unlock = () => {
+      chimeResumeArmed = false;
+      if (sharedChimeAudioCtx && sharedChimeAudioCtx.state === 'suspended') {
+        void sharedChimeAudioCtx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { once: true, capture: true });
+    window.addEventListener('keydown', unlock, { once: true, capture: true });
+  }
+  return sharedChimeAudioCtx;
+}
+
+function playAgentChime(kind: 'done' | 'attention') {
+  if (!useCanvasStore.getState().canvasSettings.agent_sound) return;
+  try {
+    const ctx = getSharedChimeAudioContext();
+    if (!ctx || ctx.state === 'suspended') return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     const now = ctx.currentTime;
@@ -69,7 +93,8 @@ function playAgentChime(kind: 'done' | 'attention') {
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.onended = () => {
-      void ctx.close().catch(() => {});
+      osc.disconnect();
+      gain.disconnect();
     };
     osc.start(now);
     osc.stop(now + 0.28);
@@ -1577,6 +1602,11 @@ export function useCanvasStream(canvasId: string) {
           if (!isCanvasStillActive()) return;
           streamDisconnected = true;
         },
+        onFatalStatus: () => {
+          if (!isCanvasStillActive()) return;
+          streamDisconnected = true;
+          void runReconcile();
+        },
       },
     );
 
@@ -1599,11 +1629,20 @@ export function useCanvasStream(canvasId: string) {
       }
     };
 
+    const handleReconcileRequest = (ev: Event) => {
+      const targetCid = (ev as CustomEvent<{ canvasId?: string }>).detail?.canvasId;
+      if (targetCid && targetCid !== originCanvasId) return;
+      if (isCanvasStillActive()) {
+        scheduleReconcile(150);
+      }
+    };
+
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('online', handleOnline);
+      window.addEventListener('lumen:canvas-reconcile', handleReconcileRequest);
     }
 
     return () => {
@@ -1614,6 +1653,7 @@ export function useCanvasStream(canvasId: string) {
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
+        window.removeEventListener('lumen:canvas-reconcile', handleReconcileRequest);
       }
       unsubscribe();
     };

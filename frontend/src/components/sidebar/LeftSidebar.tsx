@@ -371,12 +371,36 @@ export function LeftSidebar({
   const handleMoveCanvasToTeam = async (cid: string) => {
     setMenuCanvas(null);
     const nextSpace = activeSpaceType === 'personal' ? 'team' : 'personal';
+    let targetTeamId: string | null = null;
+    if (nextSpace === 'team') {
+      let resolvedTeamId = useTeamStore.getState().activeTeamId;
+      if (!resolvedTeamId) {
+        try {
+          const loaded = await useTeamStore.getState().loadTeams();
+          resolvedTeamId =
+            useTeamStore.getState().activeTeamId ||
+            loaded.find((item) => item.is_default)?.id ||
+            loaded[0]?.id ||
+            '';
+        } catch (err) {
+          useRuntimeStore
+            .getState()
+            .showToast(err instanceof Error ? err.message : '加载团队空间失败', 'warning');
+          return;
+        }
+      }
+      if (!resolvedTeamId) {
+        useRuntimeStore.getState().showToast('当前暂无可用团队空间', 'warning');
+        return;
+      }
+      targetTeamId = resolvedTeamId;
+    }
     try {
       await batchCanvasesApi({
         canvas_ids: [cid],
         action: 'move_to_space',
         target_space_type: nextSpace,
-        target_team_id: nextSpace === 'team' ? activeTeamId : null,
+        target_team_id: targetTeamId,
       });
     } catch (err) {
       useRuntimeStore
@@ -385,12 +409,20 @@ export function LeftSidebar({
       return;
     }
     try {
-      const list = await loadScopedCanvases(activeSpaceType, activeFolderId);
-      if (useCanvasStore.getState().activeCanvasId === cid) {
-        if (list.length > 0) {
-          await selectCanvas(list[0].id);
+      if (activeFolderId === null) {
+        if (useCanvasStore.getState().activeCanvasId === cid) {
+          await useCanvasStore.getState().openCanvasInWorkspace(cid);
         } else {
-          enterWorkspace();
+          await loadScopedCanvases(activeSpaceType, activeFolderId);
+        }
+      } else {
+        const list = await loadScopedCanvases(activeSpaceType, activeFolderId);
+        if (useCanvasStore.getState().activeCanvasId === cid) {
+          if (list.length > 0) {
+            await selectCanvas(list[0].id);
+          } else {
+            enterWorkspace();
+          }
         }
       }
     } catch (err) {
@@ -582,7 +614,13 @@ export function LeftSidebar({
             {canCreateCanvasInScope && (
               <IconButton
                 size="xs"
-                onClick={() => void createSiblingCanvasInCurrentScope()}
+                onClick={() =>
+                  void createSiblingCanvasInCurrentScope().catch((err) => {
+                    useRuntimeStore
+                      .getState()
+                      .showToast(err instanceof Error ? err.message : '新建画布失败', 'warning');
+                  })
+                }
                 title="新建画布"
                 aria-label="新建画布"
               >
@@ -631,7 +669,16 @@ export function LeftSidebar({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => void selectCanvas(canvas.id)}
+                      onClick={() =>
+                        void selectCanvas(canvas.id).catch((err) => {
+                          useRuntimeStore
+                            .getState()
+                            .showToast(
+                              err instanceof Error ? err.message : '打开画布失败',
+                              'warning',
+                            );
+                        })
+                      }
                       onDoubleClick={(e) => {
                         e.stopPropagation();
                         if (!canvasCanEdit) return;
@@ -773,6 +820,13 @@ export function LeftSidebar({
                           id: proj.id,
                           name: proj.name,
                           can_edit: proj.can_edit,
+                        }).catch((err) => {
+                          useRuntimeStore
+                            .getState()
+                            .showToast(
+                              err instanceof Error ? err.message : '切换项目失败',
+                              'warning',
+                            );
                         });
                       }}
                       className={`flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2.5 text-left text-[12px] transition-colors cursor-pointer ${
@@ -795,7 +849,11 @@ export function LeftSidebar({
               onClick={() => {
                 setTopSwitcherOpen(false);
                 setTopSwitcherSearch('');
-                void createProjectAndOpenCanvas();
+                void createProjectAndOpenCanvas().catch((err) => {
+                  useRuntimeStore
+                    .getState()
+                    .showToast(err instanceof Error ? err.message : '新建项目失败', 'warning');
+                });
               }}
               className="flex h-8 w-full items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft cursor-pointer"
             >

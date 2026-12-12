@@ -21,6 +21,7 @@ import {
   uploadAssetApi,
   uploadAssetFile,
 } from '@/lib/api';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
@@ -547,7 +548,7 @@ async function tryUploadImageRegionCrop(
               const file = new File([blob], `region_crop_${Date.now()}.jpg`, {
                 type: 'image/jpeg',
               });
-              uploadAssetApi(file)
+              uploadAssetApi(file, resolveActiveCanvasUploadSpace())
                 .then((res) => resolve(res.url))
                 .catch(() => resolve(null));
             },
@@ -708,6 +709,15 @@ export function CircleToAgentOverlay({
   summaryTextRef.current = summaryText;
   const inheritedDraftRef = useRef<string | null>(null);
   const summaryHoverTimerRef = useRef<number | null>(null);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const submitTokenRef = useRef(0);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const brushColorRef = useRef(brushColor);
+  brushColorRef.current = brushColor;
+  const strokeWidthRef = useRef(strokeWidth);
+  strokeWidthRef.current = strokeWidth;
 
   const handleUpdateMarkNote = useCallback((markId: string, note: string) => {
     setMarks((prev) => prev.map((m) => (m.id === markId ? { ...m, note } : m)));
@@ -760,6 +770,8 @@ export function CircleToAgentOverlay({
       }
       return;
     }
+    submitTokenRef.current += 1;
+    setSubmitting(false);
     setMarks([]);
     setDraftPoints(null);
     setActiveMarkId(null);
@@ -812,7 +824,10 @@ export function CircleToAgentOverlay({
   }, [stopVoiceDictation]);
 
   const handleClearAllMarks = useCallback(() => {
-    if (dictating && dictatingTargetRef.current !== SUMMARY_DICTATION_KEY) {
+    if (
+      dictatingTargetRef.current !== null &&
+      dictatingTargetRef.current !== SUMMARY_DICTATION_KEY
+    ) {
       stopVoiceDictation({ discardPending: true });
       dictatingTargetRef.current = null;
       setDictatingTargetId(null);
@@ -821,7 +836,7 @@ export function CircleToAgentOverlay({
     setActiveMarkId(null);
     setNoteFocused(false);
     setSummaryHoverOpen(false);
-  }, [dictating, stopVoiceDictation]);
+  }, [stopVoiceDictation]);
 
   const handleSendAllRef = useRef<(opts?: { bypassByok?: boolean }) => Promise<void>>(
     async () => {},
@@ -846,11 +861,10 @@ export function CircleToAgentOverlay({
         return;
       }
 
-    if (dictating) {
-      stopVoiceDictation({ discardPending: true });
-      dictatingTargetRef.current = null;
-      setDictatingTargetId(null);
-    }
+    stopVoiceDictation({ discardPending: true });
+    dictatingTargetRef.current = null;
+    setDictatingTargetId(null);
+    const submitToken = ++submitTokenRef.current;
     setSubmitting(true);
 
     const rtPre = useRuntimeStore.getState();
@@ -913,7 +927,7 @@ export function CircleToAgentOverlay({
                   `region_mask_${m.id}.png`,
                 );
                 bboxByMarkId.set(m.id, bboxPct);
-                const uploaded = await uploadAssetFile(maskFile);
+                const uploaded = await uploadAssetFile(maskFile, resolveActiveCanvasUploadSpace());
                 if (uploaded?.url) {
                   maskUrlsByMarkId.set(m.id, uploaded.url);
                 }
@@ -926,8 +940,14 @@ export function CircleToAgentOverlay({
       }),
     );
 
-    if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
-      setSubmitting(false);
+    if (
+      !isActiveRef.current ||
+      submitTokenRef.current !== submitToken ||
+      useCanvasStore.getState().activeCanvasId !== originCanvasId
+    ) {
+      if (submitTokenRef.current === submitToken) {
+        setSubmitting(false);
+      }
       return;
     }
 
@@ -1036,6 +1056,7 @@ export function CircleToAgentOverlay({
         role: 'user',
         content: composedPrompt,
         displayText: overall || `按 ${marks.length} 处画布批注处理`,
+        isOptimistic: true,
         selectedNodeIds: mergedNodeIds,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
@@ -1161,13 +1182,14 @@ export function CircleToAgentOverlay({
         });
       }
     } finally {
-      setSubmitting(false);
+      if (submitTokenRef.current === submitToken) {
+        setSubmitting(false);
+      }
     }
   }, [
     activeCanvasId,
     appendThreadMessage,
     clearThreadStreaming,
-    dictating,
     dismissFloatingAgentCard,
     marks,
     setActiveRun,
@@ -1287,7 +1309,7 @@ export function CircleToAgentOverlay({
       const onMove = (ev: PointerEvent) => {
         const nextPt = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
         const prev = collected[collected.length - 1];
-        if (dist(prev, nextPt) * zoom >= 3) {
+        if (dist(prev, nextPt) * zoomRef.current >= 3) {
           collected.push(nextPt);
           setDraftPoints([...collected]);
         }
@@ -1304,7 +1326,7 @@ export function CircleToAgentOverlay({
       const onUp = () => {
         detachStrokeListeners();
 
-        const curZoom = zoom || 1;
+        const curZoom = zoomRef.current || 1;
         const kind = classifyGesture(collected, curZoom);
         const analysis = detectTargetNodes(kind, collected);
         const newId = `mk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1315,8 +1337,8 @@ export function CircleToAgentOverlay({
           id: newId,
           kind,
           points: finalPts,
-          color: brushColor,
-          strokeWidth,
+          color: brushColorRef.current,
+          strokeWidth: strokeWidthRef.current,
           note: '',
           targetNodes: analysis.targetNodes,
           targetNodeId: primaryTarget?.id,
@@ -1347,9 +1369,10 @@ export function CircleToAgentOverlay({
     return () => {
       activeStrokeCleanup?.();
       activeStrokeCleanup = null;
+      setDraftPoints(null);
       parentEl.removeEventListener('pointerdown', onPointerDown, true);
     };
-  }, [brushColor, isActive, screenToFlowPosition, strokeWidth, zoom]);
+  }, [isActive, screenToFlowPosition]);
 
   const handleDeleteMark = useCallback(
     (markId: string) => {
@@ -1367,20 +1390,18 @@ export function CircleToAgentOverlay({
 
   const handleToggleTargetDictation = useCallback(
     (targetId: string) => {
-      if (dictating && dictatingTargetRef.current === targetId) {
+      if (dictatingTargetRef.current === targetId) {
         stopVoiceDictation();
         dictatingTargetRef.current = null;
         setDictatingTargetId(null);
         return;
       }
-      if (dictating) {
-        stopVoiceDictation({ discardPending: true });
-      }
+      stopVoiceDictation({ discardPending: true });
       dictatingTargetRef.current = targetId;
       setDictatingTargetId(targetId);
       startVoiceDictation();
     },
-    [dictating, startVoiceDictation, stopVoiceDictation],
+    [startVoiceDictation, stopVoiceDictation],
   );
 
   const draftKind: MarkKind = draftPoints ? classifyGesture(draftPoints, zoom) : 'loop';

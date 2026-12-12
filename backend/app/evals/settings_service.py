@@ -1094,7 +1094,9 @@ async def _probe_provider_model(
         api_key = secrets.get("eval_deepseek_api_key", "").strip()
         if not api_key:
             return _result(False, 0, "未配置评测专用 DeepSeek API Key")
-        base_url = (app_settings.deepseek_base_url or "https://api.deepseek.com").strip().rstrip("/")
+        from app.providers.deepseek.search import _deepseek_api_root
+
+        base_url = _deepseek_api_root(app_settings.deepseek_base_url or "https://api.deepseek.com")
         headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
         t0 = time.perf_counter()
         used_balance_endpoint = True

@@ -1,6 +1,5 @@
 import {
   type PointerEvent as ReactPointerEvent,
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -41,6 +40,7 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { executeNodeDirect, uploadAssetFile } from '@/lib/api';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import {
   compositeMaskOverlayToFile,
@@ -160,7 +160,6 @@ export function ImageStudioModal() {
 
   // 4. Brush mask state (inpaint / erase / annotate)
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const binaryPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
@@ -208,35 +207,6 @@ export function ImageStudioModal() {
     };
   }, [origSize.h, origSize.w]);
 
-  const syncBinaryMaskPreviewCanvas = useCallback(() => {
-    const srcCvs = maskCanvasRef.current;
-    const dstCvs = binaryPreviewCanvasRef.current;
-    if (!srcCvs || !dstCvs) return;
-    const srcCtx = srcCvs.getContext('2d');
-    const dstCtx = dstCvs.getContext('2d');
-    if (!srcCtx || !dstCtx) return;
-
-    const w = srcCvs.width;
-    const h = srcCvs.height;
-    if (w <= 0 || h <= 0) return;
-    if (dstCvs.width !== w) dstCvs.width = w;
-    if (dstCvs.height !== h) dstCvs.height = h;
-
-    const srcImg = srcCtx.getImageData(0, 0, w, h);
-    const outImg = dstCtx.createImageData(w, h);
-    const s = srcImg.data;
-    const d = outImg.data;
-
-    for (let i = 0; i < s.length; i += 4) {
-      const fg = s[i + 3] > 16 ? 255 : 0;
-      d[i] = fg;
-      d[i + 1] = fg;
-      d[i + 2] = fg;
-      d[i + 3] = 255;
-    }
-    dstCtx.putImageData(outImg, 0, 0);
-  }, []);
-
   const isBrushTool =
     activeTool === 'inpaint' || activeTool === 'erase' || activeTool === 'annotate';
 
@@ -244,6 +214,15 @@ export function ImageStudioModal() {
     if (!open || !nodeId) {
       backdropPointerDownRef.current = false;
       relightDragRef.current = null;
+      drawingRef.current = false;
+      lastPtRef.current = null;
+      undoStackRef.current = [];
+      setUndoCount(0);
+      const cvs = maskCanvasRef.current;
+      if (cvs) {
+        cvs.width = 0;
+        cvs.height = 0;
+      }
       return;
     }
     backdropPointerDownRef.current = false;
@@ -309,7 +288,7 @@ export function ImageStudioModal() {
   }, [activeTool, nodeId]);
 
   useLayoutEffect(() => {
-    if (!isBrushTool) return;
+    if (!open || !isBrushTool) return;
     const cvs = maskCanvasRef.current;
     if (!cvs) return;
     const hasActiveStrokes = drawingRef.current || undoStackRef.current.length > 0;
@@ -318,12 +297,8 @@ export function ImageStudioModal() {
     }
     if (cvs.width !== maskIntrinsicSize.w) cvs.width = maskIntrinsicSize.w;
     if (cvs.height !== maskIntrinsicSize.h) cvs.height = maskIntrinsicSize.h;
-    const binCvs = binaryPreviewCanvasRef.current;
-    if (binCvs) {
-      if (binCvs.width !== maskIntrinsicSize.w) binCvs.width = maskIntrinsicSize.w;
-      if (binCvs.height !== maskIntrinsicSize.h) binCvs.height = maskIntrinsicSize.h;
-    }
   }, [
+    open,
     isBrushTool,
     activeTool,
     nodeId,
@@ -331,12 +306,6 @@ export function ImageStudioModal() {
     maskIntrinsicSize.w,
     maskIntrinsicSize.h,
   ]);
-
-  useEffect(() => {
-    if (showBinaryMaskPreview) {
-      syncBinaryMaskPreviewCanvas();
-    }
-  }, [showBinaryMaskPreview, syncBinaryMaskPreviewCanvas]);
 
   const activeNode = node ?? lastNodeRef.current;
   const activeImgUrl = imgUrl || lastUrlRef.current;
@@ -350,7 +319,7 @@ export function ImageStudioModal() {
     titleSuffix: string,
     posOffset = { dx: 320, dy: 0 },
   ) => {
-    const uploaded = await uploadAssetFile(file);
+    const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
     const nid = addNode(
       'image',
       { x: activeNode.position.x + posOffset.dx, y: activeNode.position.y + posOffset.dy },
@@ -408,9 +377,11 @@ export function ImageStudioModal() {
       openImageStudio(null);
       setComposerBanner({ kind: 'delivered', agentText: '已裁剪并在右侧生成相连的新图片节点' });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : '裁剪导出失败';
+      showToast(msg, 'warning');
       setComposerBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : '裁剪导出失败',
+        text: msg,
       });
     } finally {
       setBusy(false);
@@ -439,9 +410,11 @@ export function ImageStudioModal() {
         agentText: `已按 ${gridDim}×${gridDim} 宫格切分为 ${slices.length} 个独立图片节点`,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : '宫格切分失败';
+      showToast(msg, 'warning');
       setComposerBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : '宫格切分失败',
+        text: msg,
       });
     } finally {
       setBusy(false);
@@ -461,9 +434,11 @@ export function ImageStudioModal() {
       openImageStudio(null);
       setComposerBanner({ kind: 'delivered', agentText: '已将打光效果直接导出为新图片节点' });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : '打光导出失败';
+      showToast(msg, 'warning');
       setComposerBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : '打光导出失败',
+        text: msg,
       });
     } finally {
       setBusy(false);
@@ -540,10 +515,6 @@ export function ImageStudioModal() {
     ctx.lineTo(from.x === to.x && from.y === to.y ? to.x + 0.01 : to.x, to.y);
     ctx.stroke();
     ctx.restore();
-
-    if (showBinaryMaskPreview) {
-      syncBinaryMaskPreviewCanvas();
-    }
   };
 
   const handleMaskPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -591,9 +562,6 @@ export function ImageStudioModal() {
     setUndoCount(undoStackRef.current.length);
     if (ctx && prev) {
       ctx.putImageData(prev, 0, 0);
-      if (showBinaryMaskPreview) {
-        syncBinaryMaskPreviewCanvas();
-      }
     }
   };
 
@@ -614,9 +582,6 @@ export function ImageStudioModal() {
       }
     }
     ctx.clearRect(0, 0, cvs.width, cvs.height);
-    if (showBinaryMaskPreview) {
-      syncBinaryMaskPreviewCanvas();
-    }
   };
 
   const handleSubmitBrushTask = async () => {
@@ -651,7 +616,7 @@ export function ImageStudioModal() {
           setComposerBanner({ kind: 'delivered', agentText: '已将画笔标注保存为新参考节点' });
           return;
         }
-        const uploadedRef = await uploadAssetFile(compFile);
+        const uploadedRef = await uploadAssetFile(compFile, resolveActiveCanvasUploadSpace());
         const label = '按画笔标注修改';
         const prompt = `根据图片上的画笔标注进行编辑：${trimmedEditPrompt}。移除所有标注/涂鸦线条，保持原构图不变。`;
         const nextParams: Record<string, unknown> = {
@@ -685,7 +650,7 @@ export function ImageStudioModal() {
         return;
       }
 
-      const uploadedMask = await uploadAssetFile(maskFile);
+      const uploadedMask = await uploadAssetFile(maskFile, resolveActiveCanvasUploadSpace());
       const label = activeTool === 'erase' ? '智能擦除涂抹区域' : '局部重绘';
       const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${editPrompt.trim() || '自然修复融合涂抹区域'}]`;
       const nextParams: Record<string, unknown> = {
@@ -716,9 +681,11 @@ export function ImageStudioModal() {
         }
       })();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : '提交涂抹编辑失败';
+      showToast(msg, 'warning');
       setComposerBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : '提交涂抹编辑失败',
+        text: msg,
       });
     } finally {
       setBusy(false);
@@ -773,9 +740,11 @@ export function ImageStudioModal() {
         agentText: `已调整像素尺寸为 ${targetW}×${targetH} 并生成新节点`,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : '调整尺寸失败';
+      showToast(msg, 'warning');
       setComposerBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : '调整尺寸失败',
+        text: msg,
       });
     } finally {
       setBusy(false);
@@ -1172,20 +1141,29 @@ export function ImageStudioModal() {
               {/* Brush Canvas Overlay (Inpaint / Erase / Annotate) */}
               {isBrushTool && (
                 <>
+                  {showBinaryMaskPreview && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 rounded-[8px] bg-black"
+                    />
+                  )}
                   <canvas
                     ref={maskCanvasRef}
                     onPointerDown={handleMaskPointerDown}
                     onPointerMove={handleMaskPointerMove}
                     onPointerUp={handleMaskPointerUp}
                     onPointerCancel={handleMaskPointerUp}
+                    style={
+                      showBinaryMaskPreview ? { filter: 'brightness(0) invert(1)' } : undefined
+                    }
                     className={`absolute inset-0 h-full w-full touch-none rounded-[8px] ${
                       canEditActiveCanvas ? 'cursor-crosshair' : 'cursor-not-allowed'
-                    } ${activeTool === 'annotate' ? 'opacity-95' : 'opacity-65'}`}
-                  />
-                  <canvas
-                    ref={binaryPreviewCanvasRef}
-                    className={`pointer-events-none absolute inset-0 h-full w-full rounded-[8px] transition-opacity duration-150 ${
-                      showBinaryMaskPreview ? 'opacity-95' : 'opacity-0'
+                    } ${
+                      showBinaryMaskPreview
+                        ? 'opacity-100'
+                        : activeTool === 'annotate'
+                          ? 'opacity-95'
+                          : 'opacity-65'
                     }`}
                   />
                   {showBinaryMaskPreview && (

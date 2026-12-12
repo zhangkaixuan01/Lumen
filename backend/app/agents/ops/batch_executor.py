@@ -30,9 +30,12 @@ from app.agents.ops.library_handlers import (
     HITL_PENDING_DELETE_GUARDRAIL,
     _authorize_media_url,
     _enqueue_library_event,
+    _infer_attachment_media_type,
     _is_forbidden_active_media_url,
     _is_non_image_media_url,
     _normalize_template_tags,
+    _parse_attachment_index,
+    _validate_attachment_media,
     dedupe_deferred_sse_events,
     handle_delete_assets,
     handle_delete_character_card,
@@ -166,6 +169,7 @@ IMAGE_STUDIO_PROMPT_MODES = frozenset({"multi_angle", "relight", "erase", "cutou
 VALID_IMAGE_PROCESS_MODES = ("split_grid", "crop", "resize", "relight", "multi_angle", "erase", "cutout")
 CANVAS_SETTINGS_OPS = frozenset(
     {
+        "rename_canvas",
         "add_comment",
         "resolve_comment",
         "reopen_comment",
@@ -2438,6 +2442,8 @@ async def _stage_a_and_b_prepare_media(
             or str(src_obj_key or "").strip()
         )
 
+    stage_b_loop = asyncio.get_running_loop()
+
     for idx in sorted(stage_a_jobs.keys()):
         job = stage_a_jobs[idx]
         op_type = job["op"]
@@ -2473,6 +2479,7 @@ async def _stage_a_and_b_prepare_media(
                                 authorized_internal=_is_stage_b_internal_authorized(
                                     tspec["url"], tspec.get("object_key")
                                 ),
+                                event_loop=stage_b_loop,
                             )
                             has_audio, total_dur = probe_video_stream_sync(ffmpeg_exe, src_path)
                             eff_total = total_dur if total_dur > 0 else 5.0
@@ -2545,6 +2552,7 @@ async def _stage_a_and_b_prepare_media(
                             op_uploaded_keys.append(stored_v.object_key)
                             all_uploaded_keys.append(stored_v.object_key)
                             thumb_url = stored_v.public_url
+                            thumb_object_key: str | None = None
                             if thumb_bytes:
                                 t_key = deps.storage.build_object_key(
                                     category=f"canvas/{deps.canvas_id}/video_clips",
@@ -2557,11 +2565,13 @@ async def _stage_a_and_b_prepare_media(
                                 op_uploaded_keys.append(stored_t.object_key)
                                 all_uploaded_keys.append(stored_t.object_key)
                                 thumb_url = stored_t.public_url
+                                thumb_object_key = stored_t.object_key
                             uploaded_segments.append(
                                 {
                                     "title": seg_title,
                                     "stored": stored_v,
                                     "thumbnail_url": thumb_url,
+                                    "thumbnail_object_key": thumb_object_key,
                                     "duration": seg_dur,
                                 }
                             )
@@ -2619,6 +2629,7 @@ async def _stage_a_and_b_prepare_media(
                                         authorized_internal=_is_stage_b_internal_authorized(
                                             fast_last_url
                                         ),
+                                        event_loop=stage_b_loop,
                                     )
                                     Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
                                     with Image.open(io.BytesIO(img_bytes)) as im:
@@ -2637,6 +2648,7 @@ async def _stage_a_and_b_prepare_media(
                                 authorized_internal=_is_stage_b_internal_authorized(
                                     tspec["url"], tspec.get("object_key")
                                 ),
+                                event_loop=stage_b_loop,
                             )
                             png_bytes, w, h = extract_video_frame_sync(
                                 src_path,
@@ -2701,6 +2713,7 @@ async def _stage_a_and_b_prepare_media(
                                     authorized_internal=_is_stage_b_internal_authorized(
                                         tspec["url"], tspec.get("object_key")
                                     ),
+                                    event_loop=stage_b_loop,
                                 )
                                 dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
                                 eff_total = dur if dur > 0 else 10.0
@@ -2784,6 +2797,7 @@ async def _stage_a_and_b_prepare_media(
                                         authorized_internal=_is_stage_b_internal_authorized(
                                             tspec["url"], tspec.get("object_key")
                                         ),
+                                        event_loop=stage_b_loop,
                                     )
                                     dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
                                     fallback_d = _safe_float(a_out_spec.get("duration"), 5.0)
@@ -2865,6 +2879,7 @@ async def _stage_a_and_b_prepare_media(
                                 authorized_internal=_is_stage_b_internal_authorized(
                                     tspec["url"], tspec.get("object_key")
                                 ),
+                                event_loop=stage_b_loop,
                             )
                             return process_image_studio_sync(
                                 img_bytes,
@@ -2989,6 +3004,7 @@ async def _stage_a_and_b_prepare_media(
                                     authorized_internal=_is_stage_b_internal_authorized(
                                         cs["url"], cs.get("object_key")
                                     ),
+                                    event_loop=stage_b_loop,
                                 )
                                 c_paths.append(cp)
 
@@ -3005,6 +3021,7 @@ async def _stage_a_and_b_prepare_media(
                                         authorized_internal=_is_stage_b_internal_authorized(
                                             vs["url"], vs.get("object_key")
                                         ),
+                                        event_loop=stage_b_loop,
                                     )
                                     vo_paths.append(vp)
                                 else:
@@ -3022,6 +3039,7 @@ async def _stage_a_and_b_prepare_media(
                                     authorized_internal=_is_stage_b_internal_authorized(
                                         hydrated_aud["url"], hydrated_aud.get("object_key")
                                     ),
+                                    event_loop=stage_b_loop,
                                 )
 
                             b_path: Path | None = None
@@ -3036,6 +3054,7 @@ async def _stage_a_and_b_prepare_media(
                                     authorized_internal=_is_stage_b_internal_authorized(
                                         hydrated_bgm["url"], hydrated_bgm.get("object_key")
                                     ),
+                                    event_loop=stage_b_loop,
                                 )
                             elif job["bgm_url"]:
                                 b_path = load_studio_media_to_path_sync(
@@ -3047,6 +3066,7 @@ async def _stage_a_and_b_prepare_media(
                                     authorized_internal=_is_stage_b_internal_authorized(
                                         job["bgm_url"]
                                     ),
+                                    event_loop=stage_b_loop,
                                 )
 
                             return render_rough_cut_media_sync(
@@ -3161,6 +3181,7 @@ async def _stage_a_and_b_prepare_media(
                                 authorized_internal=_is_stage_b_internal_authorized(
                                     tspec_vb["url"], tspec_vb.get("object_key")
                                 ),
+                                event_loop=stage_b_loop,
                             )
                             vout_vb = dict(tspec_vb.get("output") or {})
                             fb_ratio_vb = str(
@@ -3455,12 +3476,14 @@ async def execute_canvas_ops_batch(
             return
         parent_grp: CanvasNode | None = None
         if is_group_node(anchor_src):
-            if pl in ("in_group", "", "right_of", "below"):
+            if pl in ("in_group", ""):
                 parent_grp = anchor_src
         elif pl in ("", "right_of", "below", "left_of", "above"):
             parent_grp = _find_containing_group(anchor_src.id, all_nodes, removed_node_ids)
 
         if parent_grp is not None and parent_grp.id not in removed_node_ids:
+            if (parent_grp.config or {}).get("locked"):
+                return
             _record_group_before_once(parent_grp)
             gcfg = dict(parent_grp.config or {})
             mids = list(gcfg.get("member_node_ids") or [])
@@ -3745,31 +3768,116 @@ async def execute_canvas_ops_batch(
 
                 att_idx = raw_op.get("attachment_index")
                 if att_idx is not None:
-                    try:
-                        att_idx_int = int(att_idx)
-                        if att_idx_int < 0:
-                            raise ValueError("negative attachment_index")
-                        att = deps.attachments[att_idx_int]
-                        att_url = str(att.get("url") or att.get("public_url") or "").strip()
-                        if att_url:
-                            out = {
-                                "url": att_url,
-                                "thumbnail_url": att.get("thumbnail_url") or att_url,
-                                "mime_type": att.get("mime_type") or "image/png",
-                                "active_version": 1,
-                                "versions": [
-                                    {
-                                        "version": 1,
-                                        "url": att_url,
-                                        "prompt": title,
-                                        "created_at": datetime.now(UTC).isoformat(),
-                                    }
-                                ],
-                            }
-                            status_val = "done"
-                            summary_val = f"来自附件: {title}"
-                    except (ValueError, IndexError, TypeError):
-                        pass
+                    parsed_att_idx, idx_err = _parse_attachment_index(att_idx, deps.attachments)
+                    if idx_err is not None or parsed_att_idx is None:
+                        results_lines.append(f"#{idx + 1} create_node 失败: {idx_err}")
+                        continue
+                    att = deps.attachments[parsed_att_idx]
+                    validated_att, val_err = await _validate_attachment_media(
+                        att, deps=deps, db=db
+                    )
+                    if val_err is not None or validated_att is None:
+                        results_lines.append(f"#{idx + 1} create_node {val_err}")
+                        continue
+                    att_url = str(validated_att["url"] or "").strip()
+                    att_thumb = str(validated_att["thumbnail_url"] or att_url).strip()
+                    att_obj_key = validated_att.get("object_key")
+                    default_att_mime = {
+                        "video": "video/mp4",
+                        "audio": "audio/mpeg",
+                        "image": "image/png",
+                        "text": "text/plain",
+                    }.get(modality, "image/png")
+                    raw_att_mime = str(validated_att.get("mime_type") or "").strip()
+                    if not raw_att_mime or raw_att_mime.lower() == "application/octet-stream":
+                        url_path_clean = att_url.split("#", 1)[0].split("?", 1)[0]
+                        guessed_mime = (mimetypes.guess_type(url_path_clean)[0] or "").strip()
+                        if guessed_mime:
+                            raw_att_mime = guessed_mime
+                        elif raw_att_mime.lower() == "application/octet-stream":
+                            raw_att_mime = ""
+                    att_mime = raw_att_mime or default_att_mime
+                    att_media_type = _infer_attachment_media_type(att, att_mime)
+                    if (
+                        att_media_type in ("image", "video", "audio", "text")
+                        and att_media_type != modality
+                    ) or (att_media_type == "file" and modality in ("image", "video", "audio")):
+                        results_lines.append(
+                            f"#{idx + 1} create_node 失败: 附件类型 ({att_media_type}) 与目标节点类型 ({modality}) 不匹配"
+                        )
+                        continue
+
+                    att_asset_id: str | None = None
+                    raw_att_aid = str(att.get("asset_id") or att.get("id") or "").strip()
+                    if raw_att_aid:
+                        cand_att_ast = await db.get(Asset, raw_att_aid)
+                        if cand_att_ast is not None:
+                            cand_att_canvas = (
+                                await db.get(Canvas, cand_att_ast.canvas_id)
+                                if (cand_att_ast.canvas_id and cand_att_ast.canvas_id != canvas.id)
+                                else (canvas if cand_att_ast.canvas_id == canvas.id else None)
+                            )
+                            cand_auth_cids: set[str] = set()
+                            if (
+                                cand_att_canvas is not None
+                                and cand_att_canvas.id != canvas.id
+                                and deps.requester_user_id
+                            ):
+                                from app.api.deps import has_canvas_access
+
+                                if await has_canvas_access(
+                                    db, cand_att_canvas, deps.requester_user_id
+                                ):
+                                    cand_auth_cids.add(cand_att_canvas.id)
+                            acc_tids_att = await _get_stage_c_accessible_tids()
+                            if _is_asset_authorized(
+                                cand_att_ast,
+                                canvas=canvas,
+                                requester_user_id=deps.requester_user_id,
+                                asset_canvas=cand_att_canvas,
+                                authorized_canvas_ids=cand_auth_cids,
+                                accessible_team_ids=acc_tids_att,
+                            ):
+                                key_match = bool(
+                                    att_obj_key
+                                    and cand_att_ast.object_key
+                                    and str(cand_att_ast.object_key).strip().lower()
+                                    == str(att_obj_key).lower()
+                                )
+                                url_match = bool(
+                                    not att_obj_key
+                                    and att_url
+                                    and str(cand_att_ast.public_url or "").strip() == att_url
+                                )
+                                if key_match or url_match:
+                                    att_asset_id = cand_att_ast.id
+
+                    ver_entry: dict[str, Any] = {
+                        "version": 1,
+                        "url": att_url,
+                        "thumbnail_url": att_thumb,
+                        "mime_type": att_mime,
+                        "prompt": title,
+                        "created_at": datetime.now(UTC).isoformat(),
+                    }
+                    if att_obj_key:
+                        ver_entry["object_key"] = att_obj_key
+                    if att_asset_id:
+                        ver_entry["asset_id"] = att_asset_id
+
+                    out = {
+                        "url": att_url,
+                        "thumbnail_url": att_thumb,
+                        "mime_type": att_mime,
+                        "active_version": 1,
+                        "versions": [ver_entry],
+                    }
+                    if att_obj_key:
+                        out["object_key"] = att_obj_key
+                    if att_asset_id:
+                        out["asset_id"] = att_asset_id
+                    status_val = "done"
+                    summary_val = f"来自附件: {title}"
 
                 asset_id = str(raw_op.get("asset_id") or "").strip()
                 if asset_id and not out:
@@ -4824,6 +4932,8 @@ async def execute_canvas_ops_batch(
                         )
                         removed_node_ids.add(old_g.id)
                         upserted_nodes.pop(old_g.id, None)
+                        if hasattr(deps.aliases, "unregister_node"):
+                            deps.aliases.unregister_node(old_g.id)
                         await db.delete(old_g)
                     else:
                         if old_g.id not in recorded_group_snapshots:
@@ -4937,7 +5047,8 @@ async def execute_canvas_ops_batch(
                 if err:
                     results_lines.append(f"#{idx + 1} update_group 拒绝: {err}")
                     continue
-                _record_group_before_once(grp)
+                grp_before_snap = _node_snapshot(grp)
+                grp_before_title = grp.title
                 gcfg = dict(grp.config or {})
                 members = [
                     m for m in list(gcfg.get("member_node_ids") or []) if m not in removed_node_ids
@@ -4955,7 +5066,8 @@ async def execute_canvas_ops_batch(
                             other_grouped_map[str(mid)] = nd
 
                 skipped_grouped_titles: list[str] = []
-                touched_old_groups: set[str] = set()
+                touched_old_groups: list[CanvasNode] = []
+                old_grp_snaps_ug: dict[str, dict[str, Any]] = {}
                 for tok in _as_str_list(raw_op.get("add_members")):
                     m = _resolve_node(tok)
                     if not m or is_group_node(m) or m.id in members:
@@ -4970,24 +5082,68 @@ async def execute_canvas_ops_batch(
                                 f"{deps.aliases.alias_of(m.id)}「{m.title}」(原组锁定)"
                             )
                             continue
-                        _record_group_before_once(old_g)
+                        if old_g.id not in old_grp_snaps_ug:
+                            old_grp_snaps_ug[old_g.id] = _node_snapshot(old_g)
                         og_cfg = dict(old_g.config or {})
                         og_cfg["member_node_ids"] = [
                             x for x in list(og_cfg.get("member_node_ids") or []) if x != m.id
                         ]
                         old_g.config = og_cfg
                         flag_modified(old_g, "config")
-                        upserted_nodes[old_g.id] = old_g
-                        touched_old_groups.add(old_g.id)
+                        if old_g not in touched_old_groups:
+                            touched_old_groups.append(old_g)
                     members.append(m.id)
 
-                for og_id in touched_old_groups:
-                    og_nd = by_id.get(og_id)
-                    if og_nd is not None and og_nd.id not in removed_node_ids:
+                deleted_any_donor_group = False
+                for og_nd in touched_old_groups:
+                    if og_nd.id in removed_node_ids:
+                        continue
+                    rem_mids = [
+                        x
+                        for x in list(dict(og_nd.config or {}).get("member_node_ids") or [])
+                        if x in by_id and x not in removed_node_ids
+                    ]
+                    if not rem_mids:
+                        new_changeset_entries.append(
+                            {
+                                "kind": "delete_group",
+                                "node_id": og_nd.id,
+                                "title": og_nd.title,
+                                "before": old_grp_snaps_ug[og_nd.id],
+                            }
+                        )
+                        deleted_any_donor_group = True
+                        removed_node_ids.add(og_nd.id)
+                        upserted_nodes.pop(og_nd.id, None)
+                        if hasattr(deps.aliases, "unregister_node"):
+                            deps.aliases.unregister_node(og_nd.id)
+                        await db.delete(og_nd)
+                    else:
+                        if og_nd.id not in recorded_group_snapshots:
+                            recorded_group_snapshots.add(og_nd.id)
+                            new_changeset_entries.append(
+                                {
+                                    "kind": "update_group",
+                                    "node_id": og_nd.id,
+                                    "title": og_nd.title,
+                                    "before": old_grp_snaps_ug[og_nd.id],
+                                }
+                            )
                         _recompute_group_bounds(
                             og_nd, by_id, push_apart=False, removed_ids=removed_node_ids
                         )
                         upserted_nodes[og_nd.id] = og_nd
+
+                if grp.id not in recorded_group_snapshots or deleted_any_donor_group:
+                    recorded_group_snapshots.add(grp.id)
+                    new_changeset_entries.append(
+                        {
+                            "kind": "update_group",
+                            "node_id": grp.id,
+                            "title": grp_before_title,
+                            "before": grp_before_snap,
+                        }
+                    )
 
                 rm_ids = {
                     nid
@@ -5642,6 +5798,7 @@ async def execute_canvas_ops_batch(
                 from app.models.folder import CanvasFolder
                 from app.services.library_ops import (
                     can_modify_template,
+                    get_user_team_ids,
                     resolve_team_id_for_asset_write,
                 )
 
@@ -5657,7 +5814,16 @@ async def execute_canvas_ops_batch(
                             f"#{idx + 1} save_template 失败: 未找到要覆写的模板 ({overwrite_tpl_id})"
                         )
                         continue
-                    if not can_modify_template(existing_tpl, deps.requester_user_id):
+                    accessible_tids_tpl = (
+                        await get_user_team_ids(db, deps.requester_user_id)
+                        if deps.requester_user_id
+                        else set()
+                    )
+                    if not can_modify_template(
+                        existing_tpl,
+                        deps.requester_user_id,
+                        accessible_team_ids=accessible_tids_tpl,
+                    ):
                         reason_ov = (
                             "系统预置模板不可覆写"
                             if existing_tpl.space_type == "public"
@@ -6714,10 +6880,21 @@ async def execute_canvas_ops_batch(
                 from app.api.deps import resolve_folder_access
                 from app.models.folder import CanvasFolder
 
-                req_pb_scope = str(raw_op.get("scope") or "canvas").strip().lower()
+                raw_pb_scope = str(raw_op.get("scope") or "").strip().lower()
+                if raw_pb_scope not in ("", "canvas", "project", "folder"):
+                    results_lines.append(
+                        f"#{idx + 1} upsert_production_bible 失败: 不支持的 scope '{raw_pb_scope}'（仅支持 canvas 或 project/folder）"
+                    )
+                    continue
+                req_pb_scope = raw_pb_scope or "canvas"
                 pb_is_folder = False
                 pb_folder: CanvasFolder | None = None
-                if req_pb_scope in ("project", "folder") and canvas.folder_id:
+                if req_pb_scope in ("project", "folder"):
+                    if not canvas.folder_id:
+                        results_lines.append(
+                            f"#{idx + 1} upsert_production_bible 失败: 当前画布未归属项目文件夹，无法写入项目级创作圣经"
+                        )
+                        continue
                     fld_pb_stmt = (
                         select(CanvasFolder)
                         .where(CanvasFolder.id == canvas.folder_id)
@@ -6726,16 +6903,24 @@ async def execute_canvas_ops_batch(
                     if is_pg:
                         fld_pb_stmt = fld_pb_stmt.with_for_update()
                     fld_pb_cand = await db.scalar(fld_pb_stmt)
-                    if fld_pb_cand is not None:
-                        if deps.requester_user_id:
-                            can_edit_pb_fld, _ = await resolve_folder_access(
-                                db, fld_pb_cand, deps.requester_user_id
-                            )
-                        else:
-                            can_edit_pb_fld = True
-                        if can_edit_pb_fld:
-                            pb_is_folder = True
-                            pb_folder = fld_pb_cand
+                    if fld_pb_cand is None:
+                        results_lines.append(
+                            f"#{idx + 1} upsert_production_bible 失败: 项目文件夹不存在，无法写入项目级创作圣经"
+                        )
+                        continue
+                    if deps.requester_user_id:
+                        can_edit_pb_fld, _ = await resolve_folder_access(
+                            db, fld_pb_cand, deps.requester_user_id
+                        )
+                    else:
+                        can_edit_pb_fld = True
+                    if not can_edit_pb_fld:
+                        results_lines.append(
+                            f"#{idx + 1} upsert_production_bible 拒绝: 无权编辑项目创作圣经"
+                        )
+                        continue
+                    pb_is_folder = True
+                    pb_folder = fld_pb_cand
 
                 if pb_is_folder and pb_folder is not None:
                     f_pb_settings = dict(pb_folder.settings or {})
@@ -6864,6 +7049,7 @@ async def execute_canvas_ops_batch(
                     summary_tags.append("更新创作圣经")
 
             elif op_name == "upsert_character_card":
+                prev_cs_len_ucc = len(new_changeset_entries)
                 did_touch_cards = await handle_upsert_character_card(
                     idx=idx,
                     raw_op=raw_op,
@@ -6881,6 +7067,49 @@ async def execute_canvas_ops_batch(
                 )
                 if did_touch_cards:
                     touched_character_cards = True
+                    if len(new_changeset_entries) > prev_cs_len_ucc:
+                        cc_entry = new_changeset_entries[-1]
+                        cc_id = str(cc_entry.get("card_id") or "").strip()
+                        if cc_entry.get("kind") == "upsert_character_card" and cc_id:
+                            now_cc_iso = datetime.now(UTC).isoformat()
+                            cc_container: Any = canvas
+                            if cc_entry.get("scope") == "folder" and cc_entry.get("folder_id"):
+                                from app.models.folder import CanvasFolder
+
+                                cc_container = await db.get(
+                                    CanvasFolder, str(cc_entry["folder_id"])
+                                )
+                            if cc_container is not None:
+                                cc_settings = dict(cc_container.settings or {})
+                                cc_items = [
+                                    dict(c) if isinstance(c, dict) else c
+                                    for c in list(cc_settings.get("character_cards") or [])
+                                ]
+                                stamped_ts = ""
+                                for c_item in cc_items:
+                                    if (
+                                        isinstance(c_item, dict)
+                                        and str(c_item.get("id") or "").strip() == cc_id
+                                    ):
+                                        c_item["updated_at"] = now_cc_iso
+                                        stamped_ts = now_cc_iso
+                                        break
+                                if stamped_ts:
+                                    cc_settings["character_cards"] = cc_items
+                                    cc_container.settings = cc_settings
+                                    flag_modified(cc_container, "settings")
+                                    cc_entry["after_updated_at"] = stamped_ts
+                                    for ev_i in range(len(deferred_sse_events) - 1, -1, -1):
+                                        _, ev_obj = deferred_sse_events[ev_i]
+                                        if (
+                                            ev_obj.type == "canvas.character_cards.updated"
+                                            and isinstance(ev_obj.data, dict)
+                                        ):
+                                            ev_scope = str(ev_obj.data.get("scope") or "canvas")
+                                            if ev_scope == cc_entry.get("scope"):
+                                                ev_obj.data["items"] = cc_items
+                                                if ev_scope == "canvas":
+                                                    break
 
             elif op_name == "video_clip":
                 s_res = staged_media.get(idx)
@@ -6989,12 +7218,16 @@ async def execute_canvas_ops_batch(
                     upserted_nodes[target.id] = target
                     _record_op_node(idx, target.id)
                     _touch(target.id)
+                    vc_inplace_keys = [stored_v.object_key]
+                    if seg0.get("thumbnail_object_key"):
+                        vc_inplace_keys.append(str(seg0["thumbnail_object_key"]))
                     new_changeset_entries.append(
                         {
                             "kind": "create_asset",
                             "asset_id": ast.id,
                             "linked_node_id": target.id,
                             "created_storage_object": True,
+                            "created_object_keys": vc_inplace_keys,
                         }
                     )
                     new_changeset_entries.append(
@@ -7116,12 +7349,16 @@ async def execute_canvas_ops_batch(
                         if sub_nid_vc and sub_nid_vc in by_id and sub_nid_vc not in removed_node_ids:
                             _create_edge_internal(sub_nid_vc, seg_nd.id)
                         _auto_enroll_derived_node(target, seg_nd, placement_vc)
+                        seg_created_keys = [stored_v.object_key]
+                        if seg.get("thumbnail_object_key"):
+                            seg_created_keys.append(str(seg["thumbnail_object_key"]))
                         new_changeset_entries.append(
                             {
                                 "kind": "create_asset",
                                 "asset_id": ast.id,
                                 "linked_node_id": seg_nd.id,
                                 "created_storage_object": True,
+                                "created_object_keys": seg_created_keys,
                             }
                         )
                         new_changeset_entries.append(
@@ -7427,21 +7664,14 @@ async def execute_canvas_ops_batch(
 
                     # Model-aware duration, protocol & resolution clamping AFTER resolving `vid_model`.
                     vm_ev_low = str(vid_model or "").strip().lower().replace("_", "-")
-                    is_hw_ev = (
-                        vm_ev_low.startswith(("dashscope:", "bailian:"))
-                        or "happywan" in vm_ev_low
-                        or "happy-wan" in vm_ev_low
-                    )
-                    is_20_ev = (not is_hw_ev) and (
+                    is_20_ev = (
                         "seedance-2-0" in vm_ev_low
                         or "seedance-2.0" in vm_ev_low
                         or "seedance2.0" in vm_ev_low
                         or "seedance2-0" in vm_ev_low
                     )
-                    is_flash_ev = (not is_hw_ev) and (not is_20_ev) and ("flash" in vm_ev_low)
-                    min_ev_dur, max_ev_dur = (
-                        (2, 45) if is_hw_ev else (4, 15) if is_20_ev else (4, 30)
-                    )
+                    is_flash_ev = (not is_20_ev) and ("flash" in vm_ev_low)
+                    min_ev_dur, max_ev_dur = (4, 15) if is_20_ev else (4, 30)
                     if eff_dur != -1:
                         eff_dur = max(min_ev_dur, min(max_ev_dur, eff_dur))
                     vid_params["duration"] = eff_dur
@@ -7451,10 +7681,6 @@ async def execute_canvas_ops_batch(
                         vid_params["output_format"] = "mp4"
                         if ("fast" in vm_ev_low or "mini" in vm_ev_low) and res_ev_low in ("1080p", "4k"):
                             vid_params["resolution"] = "720p"
-                    elif is_hw_ev:
-                        vid_params["output_format"] = "mp4"
-                        if res_ev_low == "4k":
-                            vid_params["resolution"] = "1080p"
                     elif is_flash_ev:
                         if res_ev_low in ("1080p", "4k"):
                             vid_params["resolution"] = "720p"
@@ -8980,12 +9206,16 @@ async def execute_canvas_ops_batch(
                     )
                     db.add(ast)
                     await db.flush()
+                    vb_obj_keys = [stored_img.object_key]
+                    if stored_thumb.object_key and stored_thumb.object_key != stored_img.object_key:
+                        vb_obj_keys.append(stored_thumb.object_key)
                     new_changeset_entries.append(
                         {
                             "kind": "create_asset",
                             "asset_id": ast.id,
                             "linked_node_id": None,
                             "created_storage_object": True,
+                            "created_object_keys": vb_obj_keys,
                         }
                     )
                     apply_shots.append(
@@ -9191,9 +9421,13 @@ async def execute_canvas_ops_batch(
     if tool_call_id:
         deps.executed_tool_calls[tool_call_id] = joined_result
     if deps.run_id:
-        from app.orchestration.lease import _persist_run_state
+        from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-        await _persist_run_state(deps.run_id, deps)
+        await _persist_run_state(
+            deps.run_id,
+            deps,
+            lease_epoch=_coerce_lease_epoch(deps),
+        )
 
     if upserted_nodes or upserted_edges or renamed_canvas_title is not None:
         patch_data: dict[str, Any] = {

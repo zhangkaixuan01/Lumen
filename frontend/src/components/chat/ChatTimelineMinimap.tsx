@@ -225,7 +225,17 @@ export const ChatTimelineMinimap = memo(function ChatTimelineMinimap({
   }, [items.length, syncRailOverflow]);
 
   useEffect(() => {
-    setHovered(null);
+    if (!visible) {
+      setHovered(null);
+      return;
+    }
+    setHovered((prev) => {
+      if (!prev) return null;
+      const refreshed = items.find((it) => it.key === prev.item.key);
+      if (!refreshed) return null;
+      if (refreshed === prev.item) return prev;
+      return { ...prev, item: refreshed };
+    });
   }, [items, visible]);
 
   useEffect(() => {
@@ -478,6 +488,8 @@ export const ChatTimelineMinimap = memo(function ChatTimelineMinimap({
             style={popoverStyle}
             onMouseEnter={cancelClose}
             onMouseLeave={scheduleClose}
+            onFocusCapture={cancelClose}
+            onBlur={scheduleClose}
             className="lumen-anim-popover-tl rounded-[14px] border border-line-strong bg-elevated/98 shadow-lm-lg backdrop-blur-xl"
           >
             {hovered.item.kind === 'turn' ? (

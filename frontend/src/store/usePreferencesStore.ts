@@ -123,6 +123,7 @@ interface PreferencesState {
   setMediaQualityTier: (tier: MediaQualityTier) => void;
   hydrateUserMediaTier: (rawTier: unknown) => void;
   resetAgentComposerDefaults: () => void;
+  resetUserSessionPreferences: () => void;
 }
 
 export const usePreferencesStore = create<PreferencesState>()((set, get) => ({
@@ -188,6 +189,17 @@ export const usePreferencesStore = create<PreferencesState>()((set, get) => ({
       agentThinkingEffort: DEFAULT_AGENT_THINKING,
       agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
     }),
+
+  resetUserSessionPreferences: () => {
+    try {
+      localStorage.removeItem(MEDIA_TIER_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    set({
+      mediaQualityTier: DEFAULT_MEDIA_QUALITY_TIER,
+    });
+  },
 }));
 
 // Live listener for OS color scheme changes when themeMode === 'system'

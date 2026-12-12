@@ -92,6 +92,13 @@ function isLiveRunStatus(status: string | null | undefined): boolean {
   );
 }
 
+export function isOptimisticUserMessage(msg: ReceptionMessage): boolean {
+  if (msg.role !== 'user') return false;
+  if (msg.isOptimistic === true) return true;
+  if (msg.isOptimistic === false) return false;
+  return /^msg_(?:u|user|ann|sb|cmt)_\d+$|^msg_\d{13,}$/.test(msg.id);
+}
+
 function isWorkingRunStatus(status: string | null | undefined): boolean {
   return status === 'running' || status === 'planning';
 }
@@ -1021,6 +1028,39 @@ const initialPanelWidths = readInitialPanelWidths();
 let cursorFadeTimer: number | null = null;
 let toastClearTimer: number | null = null;
 let memoryBannerTimer: number | null = null;
+let highlightClearTimer: number | null = null;
+
+function parseStreamIdParts(id: string): [number, number] | null {
+  const trimmed = id.trim();
+  if (!trimmed || trimmed === '$') return null;
+  const dashIdx = trimmed.indexOf('-');
+  if (dashIdx < 0) {
+    const ms = Number(trimmed);
+    return Number.isFinite(ms) ? [ms, 0] : null;
+  }
+  const ms = Number(trimmed.slice(0, dashIdx));
+  const seq = Number(trimmed.slice(dashIdx + 1));
+  if (!Number.isFinite(ms) || !Number.isFinite(seq)) return null;
+  return [ms, seq];
+}
+
+export function compareStreamIds(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): number {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const pa = parseStreamIdParts(a);
+  const pb = parseStreamIdParts(b);
+  if (pa && pb) {
+    if (pa[0] !== pb[0]) return pa[0] - pb[0];
+    return pa[1] - pb[1];
+  }
+  if (pa) return 1;
+  if (pb) return -1;
+  return a.localeCompare(b);
+}
 
 const terminatedRunIds = new Set<string>();
 
@@ -1345,7 +1385,9 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       }
       const idx = existing.findIndex((m) => m.id === tempId);
       if (idx < 0) return state;
-      const nextList = existing.map((m, i) => (i === idx ? { ...m, id: serverId } : m));
+      const nextList = existing.map((m, i) =>
+        i === idx ? { ...m, id: serverId, isOptimistic: false } : m,
+      );
       return {
         messagesByThread: {
           ...state.messagesByThread,
@@ -2261,8 +2303,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           for (let i = list.length - 1; i >= 0; i -= 1) {
             const candidate = list[i];
             if (
-              candidate.role === 'user' &&
-              candidate.id.startsWith('msg_') &&
+              isOptimisticUserMessage(candidate) &&
               candidate.content.trim() === cleanContent
             ) {
               matchIdx = i;
@@ -2273,7 +2314,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
             nextMessagesByThread = {
               ...state.messagesByThread,
               [steer.threadId]: list.map((m, idx) =>
-                idx === matchIdx ? { ...m, id: steer.id } : m,
+                idx === matchIdx ? { ...m, id: steer.id, isOptimistic: false } : m,
               ),
             };
           }
@@ -2322,8 +2363,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           for (let i = list.length - 1; i >= 0; i -= 1) {
             const candidate = list[i];
             if (
-              candidate.role === 'user' &&
-              candidate.id.startsWith('msg_') &&
+              isOptimisticUserMessage(candidate) &&
               candidate.content.trim() === fallbackContent
             ) {
               nextMessagesByThread[tid] = list.filter((_, idx) => idx !== i);
@@ -2674,10 +2714,17 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   },
 
   pulseHighlightNode: (nodeId) => {
+    if (highlightClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(highlightClearTimer);
+      highlightClearTimer = null;
+    }
     set({ highlightedNodeId: nodeId });
-    window.setTimeout(() => {
-      set((s) => (s.highlightedNodeId === nodeId ? { highlightedNodeId: null } : {}));
-    }, 2000);
+    if (typeof window !== 'undefined') {
+      highlightClearTimer = window.setTimeout(() => {
+        highlightClearTimer = null;
+        set((s) => (s.highlightedNodeId === nodeId ? { highlightedNodeId: null } : s));
+      }, 2000);
+    }
   },
 
   setCollaborators: (items) => set({ collaborators: items }),
@@ -2976,18 +3023,38 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
                 .filter(Boolean)
                 .slice(0, 4)
             : undefined;
+          const prevStream = preserveTransientUi ? prevState.streamingByThread[targetTid] : undefined;
+          const sameRun = Boolean(prevStream && prevStream.runId === ar.id);
+          const snapThinking = typeof ar.partial_thinking === 'string' ? ar.partial_thinking : '';
+          const snapText = typeof ar.partial_text === 'string' ? ar.partial_text : '';
+          const mergedThinking =
+            sameRun && prevStream && prevStream.thinking.length > snapThinking.length
+              ? prevStream.thinking
+              : snapThinking;
+          const mergedText =
+            sameRun && prevStream && prevStream.text.length > snapText.length
+              ? prevStream.text
+              : snapText;
+          const mergedSteps =
+            sameRun && prevStream && prevStream.steps.length > steps.length
+              ? prevStream.steps
+              : steps;
           streamingByThread[targetTid] = {
             runId: ar.id,
-            thinking: typeof ar.partial_thinking === 'string' ? ar.partial_thinking : '',
-            text: typeof ar.partial_text === 'string' ? ar.partial_text : '',
-            steps,
-            startedAt: Date.now(),
+            thinking: mergedThinking,
+            text: mergedText,
+            steps: mergedSteps,
+            startedAt: sameRun && prevStream ? prevStream.startedAt : Date.now(),
             ...(liveClientActions && liveClientActions.length > 0
               ? { clientActions: liveClientActions }
-              : {}),
+              : sameRun && prevStream?.clientActions && prevStream.clientActions.length > 0
+                ? { clientActions: prevStream.clientActions }
+                : {}),
             ...(liveSuggestions && liveSuggestions.length > 0
               ? { suggestions: liveSuggestions }
-              : {}),
+              : sameRun && prevStream?.suggestions && prevStream.suggestions.length > 0
+                ? { suggestions: prevStream.suggestions }
+                : {}),
             waitingGeneration:
               ar.status === 'waiting_generation'
                 ? {
@@ -2996,6 +3063,22 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
                   }
                 : null,
           };
+        }
+      }
+
+      if (preserveTransientUi) {
+        const nowMs = Date.now();
+        const validThreadIds = new Set((snapshot.threads ?? []).map((th) => th.id));
+        for (const [tid, prevStream] of Object.entries(prevState.streamingByThread)) {
+          if (
+            !streamingByThread[tid] &&
+            !nextActiveRuns[tid] &&
+            prevStream.runId === 'pending' &&
+            nowMs - prevStream.startedAt < 30_000 &&
+            (validThreadIds.size === 0 || validThreadIds.has(tid))
+          ) {
+            streamingByThread[tid] = prevStream;
+          }
         }
       }
 
@@ -3146,6 +3229,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
                     ? 'system_compacted'
                     : 'assistant',
             content: m.content,
+            isOptimistic: false,
             ...(isStreaming ? { streaming: true } : meta.streaming ? { streaming: false } : {}),
             isError: isErr || undefined,
             selectedNodeIds: mergedSelIds,
@@ -3183,6 +3267,55 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         });
       }
 
+      if (preserveTransientUi) {
+        const validThreadIds = new Set((snapshot.threads ?? []).map((th) => th.id));
+        for (const [tid, prevList] of Object.entries(prevState.messagesByThread)) {
+          if (!prevList || prevList.length === 0) continue;
+          if (validThreadIds.size > 0 && !validThreadIds.has(tid) && !(tid in messagesByThread)) {
+            continue;
+          }
+          const trailingOptimistic: ReceptionMessage[] = [];
+          for (let i = prevList.length - 1; i >= 0; i -= 1) {
+            const msg = prevList[i];
+            if (isOptimisticUserMessage(msg)) {
+              trailingOptimistic.unshift(msg);
+            } else {
+              break;
+            }
+          }
+          if (trailingOptimistic.length === 0) continue;
+
+          const serverList = messagesByThread[tid] ?? [];
+          const prevServerIds = new Set(
+            prevList.filter((m) => !isOptimisticUserMessage(m)).map((m) => m.id),
+          );
+          const serverIds = new Set(serverList.map((m) => m.id));
+          const newlyArrivedUserCounts = new Map<string, number>();
+          for (const sm of serverList) {
+            if (sm.role === 'user' && !prevServerIds.has(sm.id)) {
+              const key = sm.content.trim();
+              newlyArrivedUserCounts.set(key, (newlyArrivedUserCounts.get(key) ?? 0) + 1);
+            }
+          }
+
+          const toPreserve: ReceptionMessage[] = [];
+          for (const optMsg of trailingOptimistic) {
+            if (serverIds.has(optMsg.id)) continue;
+            const key = optMsg.content.trim();
+            const matchCount = newlyArrivedUserCounts.get(key) ?? 0;
+            if (matchCount > 0) {
+              newlyArrivedUserCounts.set(key, matchCount - 1);
+              continue;
+            }
+            toPreserve.push(optMsg);
+          }
+
+          if (toPreserve.length > 0) {
+            messagesByThread[tid] = [...serverList, ...toPreserve];
+          }
+        }
+      }
+
       const nodeRuntime: Record<string, NodeRuntimeInfo> = initialNodeStatuses
         ? {}
         : preserveTransientUi
@@ -3190,10 +3323,21 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           : {};
       if (initialNodeStatuses) {
         for (const [nid, st] of Object.entries(initialNodeStatuses)) {
+          const prevNode = preserveTransientUi ? prevState.nodeRuntime[nid] : undefined;
+          const isActiveStatus = st === 'generating' || st === 'planning' || st === 'queued';
+          const sameActiveStatus = Boolean(prevNode && isActiveStatus && prevNode.status === st);
           nodeRuntime[nid] = {
             status: st,
-            progress: st === 'done' ? 100 : st === 'idle' || st === 'failed' ? 0 : 15,
-            lockedByAgent: st === 'generating' || st === 'planning' || st === 'queued',
+            progress:
+              st === 'done'
+                ? 100
+                : st === 'idle' || st === 'failed'
+                  ? 0
+                  : sameActiveStatus && prevNode
+                    ? Math.max(prevNode.progress, 15)
+                    : 15,
+            lockedByAgent: isActiveStatus,
+            ...(sameActiveStatus && prevNode?.message ? { message: prevNode.message } : {}),
           };
         }
       }
@@ -3246,6 +3390,15 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           titles: pendingTitles,
         };
       }
+      if (
+        preserveTransientUi &&
+        composerBanner === null &&
+        prevState.composerBanner &&
+        prevState.composerBanner.kind !== 'waiting_approval' &&
+        prevState.composerBanner.kind !== 'waiting_generation'
+      ) {
+        composerBanner = prevState.composerBanner;
+      }
 
       const confirmById = new Map<string, AgentConfirmItem>();
       if (Array.isArray(snapshot.pending_confirmations)) {
@@ -3295,6 +3448,10 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         if (memoryBannerTimer !== null && typeof window !== 'undefined') {
           window.clearTimeout(memoryBannerTimer);
           memoryBannerTimer = null;
+        }
+        if (highlightClearTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(highlightClearTimer);
+          highlightClearTimer = null;
         }
         clearCursorFadeTimer();
       }
@@ -3375,6 +3532,16 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           ? prevState.floatingAgentCard
           : null);
 
+      const snapshotStreamId =
+        typeof snapshot.latest_stream_id === 'string' && snapshot.latest_stream_id
+          ? snapshot.latest_stream_id
+          : null;
+      const resolvedLatestStreamId = preserveTransientUi
+        ? compareStreamIds(prevState.latestStreamId, snapshotStreamId) >= 0
+          ? prevState.latestStreamId
+          : snapshotStreamId
+        : snapshotStreamId;
+
       return {
         messagesByThread,
         taskBoard,
@@ -3386,10 +3553,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         memorySavedBanner: preserveTransientUi ? prevState.memorySavedBanner : null,
         floatingAgentCard: resolvedFloatingCard,
         waitingApprovalMinimized: preserveTransientUi ? prevState.waitingApprovalMinimized : false,
-        latestStreamId:
-          typeof snapshot.latest_stream_id === 'string' && snapshot.latest_stream_id
-            ? snapshot.latest_stream_id
-            : null,
+        latestStreamId: resolvedLatestStreamId,
         streamingByThread,
         pendingConfirmations,
         runCostByRunId,
@@ -3458,6 +3622,10 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     if (memoryBannerTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(memoryBannerTimer);
       memoryBannerTimer = null;
+    }
+    if (highlightClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(highlightClearTimer);
+      highlightClearTimer = null;
     }
     if (toastClearTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(toastClearTimer);

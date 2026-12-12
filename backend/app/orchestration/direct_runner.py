@@ -13,6 +13,7 @@ import logging
 import math
 import re
 import subprocess
+import sys
 import tempfile
 import wave
 from collections.abc import Awaitable, Callable, Sequence
@@ -2558,7 +2559,22 @@ async def execute_node_directly(
             try:
                 await asyncio.wait_for(stop_renew.wait(), timeout=60.0)
             except TimeoutError:
-                ok = await renew_node_lock(node_id, lock_token, ttl_seconds=300)
+                ok = False
+                for attempt in range(2):
+                    try:
+                        ok = await renew_node_lock(node_id, lock_token, ttl_seconds=300)
+                    except Exception:
+                        ok = False
+                    if ok or stop_renew.is_set():
+                        break
+                    if attempt == 0:
+                        try:
+                            await asyncio.wait_for(stop_renew.wait(), timeout=1.5)
+                            return
+                        except TimeoutError:
+                            pass
+                if stop_renew.is_set():
+                    return
                 if not ok:
                     lock_lost.set()
                     return
@@ -6823,15 +6839,29 @@ async def execute_node_directly(
         )
         raise
     finally:
+        unwinding_exc = sys.exc_info()[0] is not None
         with contextlib.suppress(Exception):
             audit_stack.close()
         stop_renew.set()
         renew_task.cancel()
-        try:
+        with contextlib.suppress(Exception, asyncio.CancelledError):
             await renew_task
-        except asyncio.CancelledError:
+
+        async def _release_lock_safe() -> None:
+            try:
+                await asyncio.wait_for(release_node_lock(node_id, lock_token), timeout=5.0)
+            except Exception:
+                pass
+
+        cancelled_in_finally: asyncio.CancelledError | None = None
+        try:
+            await asyncio.shield(_release_lock_safe())
+        except asyncio.CancelledError as c_fin:
+            cancelled_in_finally = c_fin
+        except Exception:
             pass
-        await release_node_lock(node_id, lock_token)
+        if cancelled_in_finally is not None and not unwinding_exc:
+            raise cancelled_in_finally
 
 
 async def _persist_media_result(

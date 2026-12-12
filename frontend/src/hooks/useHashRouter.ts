@@ -43,7 +43,11 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
       const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
       if (cleanId && cleanId !== activeCanvasId) {
         if (cleanId !== useCanvasStore.getState().openingCanvasId) {
-          void openCanvasInWorkspace(rawTarget);
+          void openCanvasInWorkspace(rawTarget).catch((err) => {
+            useRuntimeStore
+              .getState()
+              .showToast(err instanceof Error ? err.message : '打开画布失败', 'warning');
+          });
         }
       } else if (cleanId && cleanId === activeCanvasId && rawQuery) {
         applyCanvasDeepLinkParams(rawQuery);
@@ -83,7 +87,11 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
               applyCanvasDeepLinkParams(rawQuery);
             }
           } else if (cleanId && cleanId !== cvsState.openingCanvasId) {
-            void openCanvasInWorkspace(rawTarget);
+            void openCanvasInWorkspace(rawTarget).catch((err) => {
+              useRuntimeStore
+                .getState()
+                .showToast(err instanceof Error ? err.message : '打开画布失败', 'warning');
+            });
           }
         } else {
           setPendingIntent({

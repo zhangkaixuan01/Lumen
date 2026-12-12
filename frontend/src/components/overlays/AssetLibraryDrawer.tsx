@@ -546,7 +546,11 @@ export function AssetLibraryDrawer({
       return;
     }
     creatingFolderRef.current = true;
-    await createAssetFolderApi(trimmed, spaceScope)
+    await createAssetFolderApi(
+      trimmed,
+      spaceScope,
+      spaceScope === 'team' ? effectiveTeamId || null : null,
+    )
       .then((res) => {
         setFolders(res);
         setNewFolderName('');
@@ -590,6 +594,7 @@ export function AssetLibraryDrawer({
           text: item.text || undefined,
           url: item.url,
           thumbnail_url: item.thumbnail_url || item.url,
+          ...(item.mime_type ? { mime_type: item.mime_type } : {}),
           active_version: 1,
           versions: [
             {
@@ -599,6 +604,7 @@ export function AssetLibraryDrawer({
               text: item.text || undefined,
               url: item.url,
               thumbnail_url: item.thumbnail_url || item.url,
+              ...(item.mime_type ? { mime_type: item.mime_type } : {}),
             },
           ],
         },
@@ -1514,7 +1520,13 @@ export function AssetLibraryDrawer({
                 >
                   {ast.media_type === 'image' || ast.media_type === 'video' ? (
                     <MediaThumbPreview
-                      url={ast.thumbnail_url || ast.url}
+                      url={
+                        ast.media_type === 'video'
+                          ? ast.url || ast.thumbnail_url || ''
+                          : ast.thumbnail_url || ast.url
+                      }
+                      poster={ast.thumbnail_url || undefined}
+                      modality={ast.media_type}
                       alt={ast.title}
                       className="h-24 w-full object-cover"
                     />

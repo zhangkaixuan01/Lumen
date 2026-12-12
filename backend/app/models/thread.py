@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import ForeignKey, String, Text
+from sqlalchemy import ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
@@ -23,7 +23,7 @@ class Thread(TimestampMixin, Base):
     role: Mapped[str] = mapped_column(String(32), default="general", nullable=False)
     title: Mapped[str] = mapped_column(String(200), default="主对话", nullable=False)
     bound_node_id: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("canvas_nodes.id", ondelete="SET NULL"), nullable=True
+        String(64), ForeignKey("canvas_nodes.id", ondelete="SET NULL"), index=True, nullable=True
     )
 
     messages: Mapped[list[Message]] = relationship(
@@ -33,6 +33,7 @@ class Thread(TimestampMixin, Base):
 
 class Message(TimestampMixin, Base):
     __tablename__ = "messages"
+    __table_args__ = (Index("ix_messages_thread_created", "thread_id", "created_at"),)
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("msg")

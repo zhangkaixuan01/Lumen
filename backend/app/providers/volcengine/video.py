@@ -7,6 +7,8 @@ and enforces documented parameter constraints upfront to avoid async task reject
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -21,6 +23,7 @@ from app.providers.base import (
 )
 from app.providers.volcengine.client import (
     build_volcengine_ark_client,
+    build_volcengine_http_client,
     translate_volcengine_error,
 )
 from app.services.usage_audit import notify_current_audit_vendor_ids
@@ -260,7 +263,33 @@ class VolcengineVideoProvider(VideoGenProvider):
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._ark = build_volcengine_ark_client(settings)
+        self._ark: Any = None
+        self._ark_http_client: Any = None
+
+    def _get_ark(self) -> Any:
+        if self._ark is None:
+            self._ark_http_client = build_volcengine_http_client()
+            self._ark = build_volcengine_ark_client(
+                self.settings, http_client=self._ark_http_client
+            )
+        return self._ark
+
+    async def aclose(self) -> None:
+        ark = self._ark
+        ark_http = self._ark_http_client
+        self._ark = None
+        self._ark_http_client = None
+        for cli in (ark, ark_http):
+            if cli is None:
+                continue
+            for mname in ("aclose", "close"):
+                fn = getattr(cli, mname, None)
+                if callable(fn):
+                    with contextlib.suppress(Exception):
+                        res = fn()
+                        if inspect.isawaitable(res):
+                            await res
+                    break
 
     def build_create_kwargs(self, req: VideoGenerationRequest) -> dict[str, Any]:
         """Build `AsyncArk.content_generation.tasks.create` kwargs with per-model protocol isolation."""
@@ -518,7 +547,7 @@ class VolcengineVideoProvider(VideoGenProvider):
             if on_progress:
                 await on_progress(8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
             try:
-                created = await self._ark.content_generation.tasks.create(**create_kwargs)
+                created = await self._get_ark().content_generation.tasks.create(**create_kwargs)
             except Exception as exc:
                 friendly = translate_volcengine_error(exc, model_id=wire_model_id)
                 if friendly is not None:
@@ -555,12 +584,13 @@ class VolcengineVideoProvider(VideoGenProvider):
         while time.monotonic() < deadline:
             attempt += 1
             await _raise_if_cancelled(cancel_check)
-            await _sleep_with_cancel(poll_interval_seconds, cancel_check)
+            if not (attempt == 1 and clean_resume_id):
+                await _sleep_with_cancel(poll_interval_seconds, cancel_check)
             task = None
             while True:
                 await _raise_if_cancelled(cancel_check)
                 try:
-                    task = await self._ark.content_generation.tasks.get(task_id=task_id)
+                    task = await self._get_ark().content_generation.tasks.get(task_id=task_id)
                     poll_req_id = _extract_request_id(task)
                     if poll_req_id:
                         last_req_id = poll_req_id
@@ -588,10 +618,11 @@ class VolcengineVideoProvider(VideoGenProvider):
                         backoff,
                     )
                     await _sleep_with_cancel(backoff, cancel_check)
-            status = str(getattr(task, "status", ""))
+            status = str(getattr(task, "status", "") or "").strip()
+            status_low = status.lower()
             eff_req_id = _extract_request_id(task) or last_req_id
 
-            if status == "succeeded":
+            if status_low == "succeeded":
                 task_content = getattr(task, "content", None)
                 video_url = getattr(task_content, "video_url", None) if task_content else None
                 if not video_url:
@@ -678,7 +709,7 @@ class VolcengineVideoProvider(VideoGenProvider):
                     vendor_request_id=eff_req_id,
                 )
 
-            if status.lower() in ("failed", "cancelled", "canceled", "expired"):
+            if status_low in ("failed", "cancelled", "canceled", "expired"):
                 task_err_obj = getattr(task, "error", None)
                 task_err_code = (
                     task_err_obj.get("code")

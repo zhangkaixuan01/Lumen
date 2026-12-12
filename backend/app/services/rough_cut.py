@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import imageio_ffmpeg
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,7 +30,7 @@ from app.services.audio_clip import probe_audio_duration_sync
 from app.services.image_studio import (
     SubprocessCancelToken,
     activate_subprocess_cancel_token,
-    load_studio_media_to_path_sync,
+    load_studio_media_to_path,
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
@@ -45,6 +45,7 @@ from app.storage.auth import (
     is_internal_storage_url,
     is_storage_object_key_authorized,
 )
+from app.storage.base import cleanup_orphan_storage_keys
 
 ROUGH_CUT_MAX_BYTES = 150 * 1024 * 1024
 UNGENERATED_VIDEO_DETAIL = (
@@ -79,16 +80,20 @@ _RESOLUTION_TABLE: dict[tuple[str, str], tuple[int, int]] = {
 
 
 class RoughCutAudioSpec(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     node_id: str | None = None
-    url: str | None = None
+    url: str | None = Field(default=None, max_length=2048)
     volume_db: float = -12.0
 
 
 class RoughCutExportRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     video_node_ids: list[str] = Field(..., min_length=1, max_length=24)
     audio_node_id: str | None = None
     bgm_node_id: str | None = None
-    bgm_url: str | None = None
+    bgm_url: str | None = Field(default=None, max_length=2048)
     bgm_clip: RoughCutAudioSpec | None = None
     bgm_volume_db: float = -12.0
     subtitle_node_id: str | None = None
@@ -958,6 +963,44 @@ async def export_storyboard_rough_cut(
         subtitle_srt=payload.subtitle_srt,
     )
 
+    # Snapshot plain node attributes before loading media & releasing idle read transaction
+    video_node_ids_ordered = [vn.id for vn in video_nodes]
+    audio_node_id_ref = audio_node.id if audio_node is not None else None
+    bgm_node_id_ref = bgm_node.id if bgm_node is not None else None
+    subtitle_node_id_ref = subtitle_node.id if subtitle_node is not None else None
+    first_thumb_url = str((video_nodes[0].output or {}).get("thumbnail_url") or "")
+    fallback_pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in video_nodes) + 120.0
+    fallback_pos_y = sum(float(v.position_y) for v in video_nodes) / len(video_nodes)
+    node_ratio_hints: list[str] = []
+    node_dim_hints: list[tuple[int, int]] = []
+    for vn in video_nodes:
+        v_out = dict(vn.output or {})
+        v_params = dict((vn.config or {}).get("params") or {})
+        r_hint = str(v_out.get("ratio") or v_params.get("ratio") or "").strip()
+        if r_hint:
+            node_ratio_hints.append(r_hint)
+        ow = _safe_finite_float(v_out.get("width"), 0.0)
+        oh = _safe_finite_float(v_out.get("height"), 0.0)
+        if ow > 0 and oh > 0:
+            node_dim_hints.append((int(round(ow)), int(round(oh))))
+
+    bgm_url_clean = (
+        str(eff_bgm_url).strip() if (bgm_node is None and eff_bgm_url and str(eff_bgm_url).strip()) else ""
+    )
+    bgm_authorized_internal = False
+    if bgm_url_clean and is_internal_storage_url(bgm_url_clean, storage=store):
+        bgm_obj_key = extract_storage_object_key(bgm_url_clean, storage=store)
+        if not bgm_obj_key or not await is_storage_object_key_authorized(
+            bgm_obj_key,
+            db=db,
+            requester_user_id=requester_user_id,
+            canvas_id=canvas_id,
+        ):
+            raise HTTPException(
+                status_code=403, detail="无权访问该内部存储 BGM 音频文件"
+            )
+        bgm_authorized_internal = True
+
     cancel_token = SubprocessCancelToken()
     ctx_tok = activate_subprocess_cancel_token(cancel_token)
     try:
@@ -1036,24 +1079,19 @@ async def export_storyboard_rough_cut(
                         tmp_bgm = tmpdir / f"src_bgm{b_ext}"
                         await asyncio.to_thread(tmp_bgm.write_bytes, bmedia.data)
                         bgm_path = tmp_bgm
-                elif eff_bgm_url and str(eff_bgm_url).strip():
-                    bgm_url_clean = str(eff_bgm_url).strip()
-                    bgm_authorized_internal = False
-                    if is_internal_storage_url(bgm_url_clean, storage=store):
-                        bgm_obj_key = extract_storage_object_key(bgm_url_clean, storage=store)
-                        if not bgm_obj_key or not await is_storage_object_key_authorized(
-                            bgm_obj_key,
-                            db=db,
-                            requester_user_id=requester_user_id,
-                            canvas_id=canvas_id,
-                        ):
-                            raise HTTPException(
-                                status_code=403, detail="无权访问该内部存储 BGM 音频文件"
-                            )
-                        bgm_authorized_internal = True
+
+                # Release idle read-only transaction BEFORE BGM download / FFmpeg / upload
+                # (use commit instead of rollback so expire_on_commit=False preserves caller ORM state)
+                if (
+                    commit
+                    and db.in_transaction()
+                    and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
+                ):
+                    await db.commit()
+
+                if bgm_path is None and bgm_url_clean:
                     try:
-                        bgm_path = await asyncio.to_thread(
-                            load_studio_media_to_path_sync,
+                        bgm_path = await load_studio_media_to_path(
                             bgm_url_clean,
                             tmpdir,
                             filename_prefix="src_bgm_url",
@@ -1064,19 +1102,6 @@ async def export_storyboard_rough_cut(
                         )
                     except Exception as exc:
                         raise HTTPException(status_code=400, detail=f"无法加载 BGM 链接：{exc}") from exc
-
-                node_ratio_hints: list[str] = []
-                node_dim_hints: list[tuple[int, int]] = []
-                for vn in video_nodes:
-                    v_out = dict(vn.output or {})
-                    v_params = dict((vn.config or {}).get("params") or {})
-                    r_hint = str(v_out.get("ratio") or v_params.get("ratio") or "").strip()
-                    if r_hint:
-                        node_ratio_hints.append(r_hint)
-                    ow = _safe_finite_float(v_out.get("width"), 0.0)
-                    oh = _safe_finite_float(v_out.get("height"), 0.0)
-                    if ow > 0 and oh > 0:
-                        node_dim_hints.append((int(round(ow)), int(round(oh))))
 
                 try:
                     final_bytes, total_dur, target_w, target_h, resolved_ratio = await asyncio.to_thread(
@@ -1119,115 +1144,138 @@ async def export_storyboard_rough_cut(
         filename="rough_cut.mp4",
         content_type="video/mp4",
     )
-    stored = await store.put_bytes(final_bytes, object_key=obj_key, content_type="video/mp4")
 
-    clean_title = (payload.title or "").strip()[:200] or "分镜粗剪成片"
-    prompt_desc = f"分镜粗剪合成（共 {len(video_nodes)} 镜 · {resolved_ratio}）"
-    first_out = dict(video_nodes[0].output or {})
-    thumb_url = str(first_out.get("thumbnail_url") or stored.public_url)
-    new_node_id = generate_id("nod") if payload.save_to_canvas else None
-
-    asset = Asset(
-        canvas_id=None if is_personal_export else canvas_id,
-        media_type="video",
-        storage_provider=stored.provider,
-        object_key=stored.object_key,
-        public_url=stored.public_url,
-        thumbnail_url=thumb_url,
-        mime_type="video/mp4",
-        file_size=stored.size,
-        meta={
-            "user_id": requester_user_id,
-            "source_node_id": None if is_personal_export else new_node_id,
-            "title": clean_title,
-            "prompt": prompt_desc,
-            "saved": False,
-            **({"export_only": True} if is_personal_export else {}),
-        },
-    )
-    db.add(asset)
-    await db.flush()
-
+    uploaded_keys: list[str] = []
+    db_persisted = False
     new_node: CanvasNode | None = None
     created_edges: list[CanvasEdge] = []
+    try:
+        stored = await store.put_bytes(final_bytes, object_key=obj_key, content_type="video/mp4")
+        uploaded_keys.append(stored.object_key)
 
-    if payload.save_to_canvas and new_node_id is not None:
-        pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in video_nodes) + 120.0
-        pos_y = sum(float(v.position_y) for v in video_nodes) / len(video_nodes)
-        now_iso = datetime.now(UTC).isoformat()
-        dur_rounded = round(total_dur, 1)
-        card_w, card_h = _estimate_node_dimensions("video", {"ratio": resolved_ratio})
+        clean_title = (payload.title or "").strip()[:200] or "分镜粗剪成片"
+        prompt_desc = f"分镜粗剪合成（共 {len(video_node_ids_ordered)} 镜 · {resolved_ratio}）"
+        thumb_url = first_thumb_url or stored.public_url
+        new_node_id = generate_id("nod") if payload.save_to_canvas else None
 
-        base_entry: dict[str, Any] = {
-            "url": stored.public_url,
-            "thumbnail_url": thumb_url,
-            "object_key": stored.object_key,
-            "mime_type": "video/mp4",
-            "size_bytes": stored.size,
-            "asset_id": asset.id,
-            "duration": dur_rounded,
-            "ratio": resolved_ratio,
-            "resolution": payload.resolution,
-            "width": target_w,
-            "height": target_h,
-        }
-        version_item = {
-            "version": 1,
-            "prompt": prompt_desc,
-            "created_at": now_iso,
-            **base_entry,
-        }
-        new_node = CanvasNode(
-            id=new_node_id,
-            canvas_id=canvas_id,
-            node_type="video",
-            title=clean_title,
-            status="done",
-            execution_mode="manual",
-            position_x=pos_x,
-            position_y=pos_y,
-            width=card_w,
-            height=card_h,
-            config={
+        asset = Asset(
+            canvas_id=None if is_personal_export else canvas_id,
+            media_type="video",
+            storage_provider=stored.provider,
+            object_key=stored.object_key,
+            public_url=stored.public_url,
+            thumbnail_url=thumb_url,
+            mime_type="video/mp4",
+            file_size=stored.size,
+            meta={
+                "user_id": requester_user_id,
+                "source_node_id": None if is_personal_export else new_node_id,
+                "title": clean_title,
                 "prompt": prompt_desc,
-                "params": {
-                    "ratio": resolved_ratio,
-                    "resolution": payload.resolution,
-                    "duration": max(4, round(total_dur)),
-                },
+                "saved": False,
+                **({"export_only": True} if is_personal_export else {}),
             },
-            output={
-                **base_entry,
-                "active_version": 1,
-                "versions": [version_item],
-                "error": None,
-            },
-            summary=f"粗剪成片 ({len(video_nodes)} 镜 · {resolved_ratio} · {dur_rounded}s)",
-            version=1,
         )
-        db.add(new_node)
-
-        source_ids = list(dict.fromkeys(v.id for v in video_nodes))
-        if audio_node is not None and audio_node.id not in source_ids:
-            source_ids.append(audio_node.id)
-        if bgm_node is not None and bgm_node.id not in source_ids:
-            source_ids.append(bgm_node.id)
-        if subtitle_node is not None and subtitle_node.id not in source_ids:
-            source_ids.append(subtitle_node.id)
-        for src_id in source_ids:
-            edge = CanvasEdge(
-                id=generate_id("edg"),
-                canvas_id=canvas_id,
-                source_node_id=src_id,
-                target_node_id=new_node_id,
-            )
-            db.add(edge)
-            created_edges.append(edge)
-
-    if commit:
-        await db.commit()
-    else:
+        db.add(asset)
         await db.flush()
+
+        if payload.save_to_canvas and new_node_id is not None:
+            candidate_src_ids = list(dict.fromkeys(video_node_ids_ordered))
+            for extra_id in (audio_node_id_ref, bgm_node_id_ref, subtitle_node_id_ref):
+                if extra_id and extra_id not in candidate_src_ids:
+                    candidate_src_ids.append(extra_id)
+            live_src_rows = list(
+                (
+                    await db.scalars(
+                        select(CanvasNode).where(
+                            CanvasNode.canvas_id == canvas_id,
+                            CanvasNode.id.in_(candidate_src_ids),
+                        )
+                    )
+                ).all()
+            )
+            live_by_id = {n.id: n for n in live_src_rows}
+            live_videos = [live_by_id[vid] for vid in video_node_ids_ordered if vid in live_by_id]
+            if live_videos:
+                pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in live_videos) + 120.0
+                pos_y = sum(float(v.position_y) for v in live_videos) / len(live_videos)
+            else:
+                pos_x = fallback_pos_x
+                pos_y = fallback_pos_y
+            now_iso = datetime.now(UTC).isoformat()
+            dur_rounded = round(total_dur, 1)
+            card_w, card_h = _estimate_node_dimensions("video", {"ratio": resolved_ratio})
+
+            base_entry: dict[str, Any] = {
+                "url": stored.public_url,
+                "thumbnail_url": thumb_url,
+                "object_key": stored.object_key,
+                "mime_type": "video/mp4",
+                "size_bytes": stored.size,
+                "asset_id": asset.id,
+                "duration": dur_rounded,
+                "ratio": resolved_ratio,
+                "resolution": payload.resolution,
+                "width": target_w,
+                "height": target_h,
+            }
+            version_item = {
+                "version": 1,
+                "prompt": prompt_desc,
+                "created_at": now_iso,
+                **base_entry,
+            }
+            new_node = CanvasNode(
+                id=new_node_id,
+                canvas_id=canvas_id,
+                node_type="video",
+                title=clean_title,
+                status="done",
+                execution_mode="manual",
+                position_x=pos_x,
+                position_y=pos_y,
+                width=card_w,
+                height=card_h,
+                config={
+                    "prompt": prompt_desc,
+                    "params": {
+                        "ratio": resolved_ratio,
+                        "resolution": payload.resolution,
+                        "duration": max(4, round(total_dur)),
+                    },
+                },
+                output={
+                    **base_entry,
+                    "active_version": 1,
+                    "versions": [version_item],
+                    "error": None,
+                },
+                summary=f"粗剪成片 ({len(video_node_ids_ordered)} 镜 · {resolved_ratio} · {dur_rounded}s)",
+                version=1,
+            )
+            db.add(new_node)
+
+            for src_id in candidate_src_ids:
+                if src_id not in live_by_id:
+                    continue
+                edge = CanvasEdge(
+                    id=generate_id("edg"),
+                    canvas_id=canvas_id,
+                    source_node_id=src_id,
+                    target_node_id=new_node_id,
+                )
+                db.add(edge)
+                created_edges.append(edge)
+
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
+        db_persisted = True
+    except BaseException:
+        if not db_persisted:
+            await cleanup_orphan_storage_keys(store, uploaded_keys)
+        raise
 
     if commit and new_node is not None:
         try:
@@ -1251,7 +1299,7 @@ async def export_storyboard_rough_cut(
     return {
         "url": stored.public_url,
         "node_id": new_node.id if new_node is not None else None,
-        "clip_count": len(video_nodes),
+        "clip_count": len(video_node_ids_ordered),
         "duration_seconds": round(total_dur, 2),
         "ratio": resolved_ratio,
         "width": target_w,

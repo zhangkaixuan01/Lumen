@@ -382,16 +382,28 @@ export function CanvasCommentsModal({
 
     setBusyKey('agent_fix');
     useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
+    const rtPre = useRuntimeStore.getState();
+    const existingRun = targetTid ? rtPre.activeRunsByThread[targetTid] : undefined;
+    const isExistingRunLive = Boolean(
+      existingRun?.status &&
+        existingRun.status !== 'completed' &&
+        existingRun.status !== 'failed' &&
+        existingRun.status !== 'cancelled' &&
+        existingRun.status !== 'stopped',
+    );
+    const hadExistingRun = Boolean(
+      targetTid && (isExistingRunLive || rtPre.streamingByThread[targetTid]?.runId),
+    );
     if (targetTid) {
       appendThreadMessage(targetTid, {
         id: tempMsgId,
         role: 'user',
         content: promptText,
+        isOptimistic: true,
         selectedNodeIds,
         createdAt: new Date().toISOString(),
       });
-      const rt = useRuntimeStore.getState();
-      if (!rt.activeRunsByThread[targetTid] && !rt.streamingByThread[targetTid]) {
+      if (!hadExistingRun) {
         startThreadStreaming(targetTid, 'pending');
       }
     }
@@ -436,12 +448,18 @@ export function CanvasCommentsModal({
         showToast('已加入 Agent 队列，将在下一步处理审片批注', 'info');
         setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步处理审片批注' });
       } else {
+        if (resolvedTid) {
+          useCanvasStore.getState().setActiveThreadId(resolvedTid);
+          if (res.run_id) {
+            startThreadStreaming(resolvedTid, res.run_id);
+          }
+        }
         setActiveRun(res.run_id, res.status, resolvedTid || undefined);
         setComposerBanner({ kind: 'delivered', agentText: 'Agent 正在按审片批注执行修改...' });
       }
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      if (targetTid) clearThreadStreaming(targetTid);
+      if (targetTid && !hadExistingRun) clearThreadStreaming(targetTid);
       const msg = err instanceof Error ? err.message : '交给 Agent 修改失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });

@@ -76,6 +76,9 @@ from app.services.video_clip import (
     probe_video_stream_sync,
 )
 from app.storage import StorageProvider, get_storage_provider
+from app.storage.auth import normalize_storage_object_key
+from app.storage.base import StorageObjectTooLargeError, cleanup_orphan_storage_keys
+from app.storage.local import resolve_safe_local_path
 
 logger = logging.getLogger(__name__)
 
@@ -1393,11 +1396,7 @@ async def analyze_node_video_breakdown(
                     3.0 if cancel_token.has_active_procs() else 0.2,
                 )
     except BaseException:
-        for k in dict.fromkeys(uploaded_keys):
-            try:
-                await asyncio.shield(store.delete(k))
-            except Exception:
-                pass
+        await cleanup_orphan_storage_keys(store, uploaded_keys)
         raise
     finally:
         reset_subprocess_cancel_token(ctx_tok)
@@ -1480,11 +1479,9 @@ def _normalize_canvas_breakdown_key(raw_key: str | None, canvas_id: str) -> str 
     """Strictly verify `raw_key` belongs to `canvas/{canvas_id}/video_breakdown/` without traversal."""
     if not raw_key or not str(raw_key).strip():
         return None
-    norm = str(raw_key).strip().replace("\\", "/").lstrip("/")
-    parts = [p for p in norm.split("/") if p]
-    if ".." in parts or "." in parts:
+    canonical = normalize_storage_object_key(str(raw_key).strip())
+    if canonical is None:
         raise HTTPException(status_code=400, detail="非法的媒体存储路径")
-    canonical = "/".join(parts)
     expected_prefix = f"canvas/{canvas_id}/video_breakdown/"
     if not canonical.startswith(expected_prefix):
         raise HTTPException(status_code=403, detail="无权绑定跨画布或非拉片生成的本地存储对象")
@@ -1542,14 +1539,44 @@ async def _authorize_and_resolve_shot_frame(
         local_root: Path | None = getattr(store, "root", None)
         file_sz = 0
         if local_root is not None:
-            resolved_p = (local_root / norm_key).resolve()
             try:
-                resolved_p.relative_to(local_root.resolve())
+                resolved_p = resolve_safe_local_path(local_root, norm_key)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="拒绝越界存储路径访问") from exc
             if not resolved_p.is_file():
                 raise HTTPException(status_code=400, detail="首帧图像文件不存在或已过期，请重新拉片")
             file_sz = resolved_p.stat().st_size
+        else:
+            head = await store.head_object(norm_key)
+            exists = head is not None
+            if head is not None:
+                file_sz = max(0, int(head.size or 0))
+            elif type(store).head_object is StorageProvider.head_object:
+                try:
+                    raw = await store.get_bytes(norm_key, max_bytes=VIDEO_CLIP_MAX_BYTES)
+                except StorageObjectTooLargeError as exc:
+                    exists = True
+                    file_sz = max(0, int(exc.actual_size or 0))
+                else:
+                    if raw is not None:
+                        exists = True
+                        file_sz = len(raw)
+            if not exists:
+                legacy_root = getattr(store, "_legacy_local_root", None)
+                legacy_ok = False
+                if isinstance(legacy_root, Path) and legacy_root.is_dir():
+                    try:
+                        legacy_p = resolve_safe_local_path(legacy_root, norm_key)
+                        if legacy_p.is_file():
+                            file_sz = legacy_p.stat().st_size
+                            legacy_ok = True
+                    except ValueError:
+                        pass
+                if not legacy_ok:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="首帧图像文件不存在或已过期，请重新拉片",
+                    )
 
         pub_u = store.get_public_url(norm_key)
         norm_th_key = _normalize_canvas_breakdown_key(shot.thumbnail_object_key, canvas_id)
@@ -1620,7 +1647,8 @@ async def apply_video_breakdown_to_canvas(
     now_iso = datetime.now(UTC).isoformat()
 
     user_row = await db.get(User, requester_user_id)
-    media_tier = str(((user_row.preferences or {}) if user_row else {}).get("media_quality_tier") or "auto")
+    prefs = dict(user_row.preferences or {}) if user_row is not None else {}
+    media_tier = str(prefs.get("media_tier") or prefs.get("media_quality_tier") or "auto")
     batch_cnt = len(payload.shots)
     default_img_model = resolve_smart_default_node_model(
         "image", media_tier=media_tier, batch_modality_count=batch_cnt
@@ -1657,7 +1685,7 @@ async def apply_video_breakdown_to_canvas(
                     and db.in_transaction()
                     and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
                 ):
-                    await db.rollback()
+                    await db.commit()
                 if loaded is not None and (loaded.data or loaded.local_path):
                     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
                     clip_cancel_token = SubprocessCancelToken()
@@ -1672,7 +1700,7 @@ async def apply_video_breakdown_to_canvas(
                                     else (c_dir / "src.mp4")
                                 )
                                 if not src_p.is_file() and loaded.data:
-                                    src_p.write_bytes(loaded.data)
+                                    await asyncio.to_thread(src_p.write_bytes, loaded.data)
                                 has_aud_c, probed_dur_c = await asyncio.to_thread(
                                     probe_video_stream_sync, ffmpeg_exe, src_p
                                 )
@@ -1717,9 +1745,12 @@ async def apply_video_breakdown_to_canvas(
                                         )
                                     )
                             finally:
-                                clip_cancel_token.cancel_and_kill_all(
-                                    3.0 if clip_cancel_token.has_active_procs() else 0.2
-                                )
+                                if clip_cancel_token.has_active_procs():
+                                    await asyncio.to_thread(
+                                        clip_cancel_token.cancel_and_kill_all, 3.0
+                                    )
+                                else:
+                                    clip_cancel_token.cancel_and_kill_all(0.2)
                     except subprocess.TimeoutExpired as exc:
                         raise HTTPException(
                             status_code=504, detail="切分原片视频片段超时，请关闭切片开关后重试"
@@ -2168,11 +2199,7 @@ async def apply_video_breakdown_to_canvas(
         db_persisted = True
     except BaseException:
         if not db_persisted and clip_uploaded_keys:
-            for k in dict.fromkeys(clip_uploaded_keys):
-                try:
-                    await asyncio.shield(store.delete(k))
-                except Exception:
-                    pass
+            await cleanup_orphan_storage_keys(store, clip_uploaded_keys)
         raise
 
     if return_orm:

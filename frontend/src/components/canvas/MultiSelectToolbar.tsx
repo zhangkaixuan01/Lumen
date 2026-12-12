@@ -309,7 +309,11 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
   return (
     <div
-      style={{ left: pillLeft, top: pillTop, zIndex: LAYERS.CANVAS_FLOATING }}
+      style={{
+        left: pillLeft,
+        top: pillTop,
+        zIndex: fanInOpen ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_FLOATING,
+      }}
       className="lumen-anim-pill-float pointer-events-auto absolute flex -translate-x-1/2 items-center gap-1 rounded-[10px] border border-line-strong bg-elevated/95 p-1 shadow-lm-md backdrop-blur-md"
     >
       {canStoryboard && (

@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 import imageio_ffmpeg
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
@@ -30,6 +30,7 @@ from app.services.image_studio import (
     run_ffmpeg_killable,
 )
 from app.storage import StorageProvider, get_storage_provider
+from app.storage.base import cleanup_orphan_storage_keys
 
 VIDEO_CLIP_MAX_BYTES = 150 * 1024 * 1024
 UNGENERATED_CLIP_VIDEO_DETAIL = (
@@ -52,12 +53,16 @@ _SRT_TIMELINE_RE = re.compile(
 
 
 class VideoClipSegmentSpec(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     start_sec: float = Field(..., ge=0.0)
     end_sec: float = Field(..., gt=0.0)
     title: str | None = Field(default=None, max_length=200)
 
 
 class NodeVideoClipRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     mode: Literal["trim", "split", "burn_subtitles"] = "trim"
     start_sec: float = Field(default=0.0, ge=0.0)
     end_sec: float | None = Field(default=None, gt=0.0)
@@ -450,6 +455,7 @@ async def execute_node_video_clip(
     payload: NodeVideoClipRequest,
     requester_user_id: str,
     storage: StorageProvider | None = None,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Run lossless/clean H.264 FFmpeg `trim`, `split`, or `burn_subtitles` on a video CanvasNode."""
     if node.node_type != "video":
@@ -459,12 +465,26 @@ async def execute_node_video_clip(
     if not str(vout.get("url") or "").strip() or is_svg_video_output(vout):
         raise HTTPException(status_code=400, detail=UNGENERATED_CLIP_VIDEO_DETAIL)
 
+    node_id = node.id
+    canvas_id = node.canvas_id
+    base_node_title = (node.title or "视频").strip()[:140]
+    node_pos_x = float(node.position_x)
+    node_pos_y = float(node.position_y)
+    node_width = float(node.width or 336.0)
+    node_height = float(node.height or 189.0)
+    src_ratio = str(vout.get("ratio") or (node.config or {}).get("params", {}).get("ratio") or "16:9")
+    src_res = str(
+        vout.get("resolution") or (node.config or {}).get("params", {}).get("resolution") or "720p"
+    )
+    fallback_thumb = str(vout.get("thumbnail_url") or "")
+
     raw_sub_text, sub_node = await resolve_subtitle_text_and_node(
         db,
-        canvas_id=node.canvas_id,
+        canvas_id=canvas_id,
         subtitle_node_id=payload.subtitle_node_id,
         subtitle_srt=payload.subtitle_srt,
     )
+    sub_node_id = sub_node.id if sub_node is not None else None
     if payload.mode == "burn_subtitles" and not raw_sub_text.strip():
         raise HTTPException(
             status_code=400,
@@ -482,13 +502,21 @@ async def execute_node_video_clip(
     if media is None or (media.local_path is None and not media.data):
         raise HTTPException(
             status_code=400,
-            detail=f"无法读取视频节点「{node.title or node.id}」的视频文件",
+            detail=f"无法读取视频节点「{base_node_title or node_id}」的视频文件",
         )
     if media.mime_type == "image/svg+xml":
         raise HTTPException(status_code=400, detail=UNGENERATED_CLIP_VIDEO_DETAIL)
 
+    # Release idle read-only transaction before FFmpeg & object storage upload
+    # (commit preserves expire_on_commit=False for caller-held ORM instances)
+    if (
+        commit
+        and db.in_transaction()
+        and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
+    ):
+        await db.commit()
+
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    base_node_title = (node.title or "视频").strip()[:140]
 
     cancel_token = SubprocessCancelToken()
     ctx_tok = activate_subprocess_cancel_token(cancel_token)
@@ -582,15 +610,10 @@ async def execute_node_video_clip(
     finally:
         reset_subprocess_cancel_token(ctx_tok)
 
-    canvas_id = node.canvas_id
     created_nodes: list[CanvasNode] = []
     created_edges: list[CanvasEdge] = []
     response_items: list[dict[str, Any]] = []
     now_iso = datetime.now(UTC).isoformat()
-    src_ratio = str(vout.get("ratio") or (node.config or {}).get("params", {}).get("ratio") or "16:9")
-    src_res = str(
-        vout.get("resolution") or (node.config or {}).get("params", {}).get("resolution") or "720p"
-    )
 
     is_personal_export = (not payload.save_to_canvas) and bool(requester_user_id)
     clip_category = (
@@ -604,126 +627,161 @@ async def execute_node_video_clip(
         else f"canvas/{canvas_id}/video_clips/thumbs"
     )
 
-    for idx, (seg_title, mp4_bytes, thumb_bytes, dur_sec) in enumerate(rendered_clips):
-        mp4_key = store.build_object_key(
-            category=clip_category,
-            filename=f"clip_{idx + 1}.mp4",
-            content_type="video/mp4",
-        )
-        stored_mp4 = await store.put_bytes(mp4_bytes, object_key=mp4_key, content_type="video/mp4")
-
-        thumb_url = str(vout.get("thumbnail_url") or stored_mp4.public_url)
-        if thumb_bytes:
-            thumb_key = store.build_object_key(
-                category=thumb_category,
-                filename=f"clip_{idx + 1}.png",
-                content_type="image/png",
+    uploaded_keys: list[str] = []
+    db_persisted = False
+    try:
+        uploaded_clips: list[tuple[str, Any, str, float]] = []
+        for idx, (seg_title, mp4_bytes, thumb_bytes, dur_sec) in enumerate(rendered_clips):
+            mp4_key = store.build_object_key(
+                category=clip_category,
+                filename=f"clip_{idx + 1}.mp4",
+                content_type="video/mp4",
             )
-            stored_thumb = await store.put_bytes(
-                thumb_bytes, object_key=thumb_key, content_type="image/png"
+            stored_mp4 = await store.put_bytes(
+                mp4_bytes, object_key=mp4_key, content_type="video/mp4"
             )
-            thumb_url = stored_thumb.public_url
+            uploaded_keys.append(stored_mp4.object_key)
 
-        new_nid = generate_id("nod") if payload.save_to_canvas else None
-        asset = Asset(
-            canvas_id=None if is_personal_export else canvas_id,
-            media_type="video",
-            storage_provider=stored_mp4.provider,
-            object_key=stored_mp4.object_key,
-            public_url=stored_mp4.public_url,
-            thumbnail_url=thumb_url,
-            mime_type="video/mp4",
-            file_size=stored_mp4.size,
-            meta={
-                "user_id": requester_user_id,
-                "source_node_id": None if is_personal_export else (new_nid or node.id),
-                "title": seg_title,
-                "prompt": f"视频剪辑 ({payload.mode})",
-                "saved": False,
-                **({"export_only": True} if is_personal_export else {}),
-            },
-        )
-        db.add(asset)
-        await db.flush()
-
-        if payload.save_to_canvas and new_nid is not None:
-            pos_x = round(float(node.position_x) + 360.0, 1)
-            pos_y = round(float(node.position_y) + idx * 240.0, 1)
-            base_entry: dict[str, Any] = {
-                "url": stored_mp4.public_url,
-                "thumbnail_url": thumb_url,
-                "object_key": stored_mp4.object_key,
-                "mime_type": "video/mp4",
-                "size_bytes": stored_mp4.size,
-                "asset_id": asset.id,
-                "duration": dur_sec,
-                "ratio": src_ratio,
-                "resolution": src_res,
-            }
-            ver_item = {
-                "version": 1,
-                "prompt": seg_title,
-                "created_at": now_iso,
-                **base_entry,
-            }
-            new_nd = CanvasNode(
-                id=new_nid,
-                canvas_id=canvas_id,
-                node_type="video",
-                title=seg_title,
-                status="done",
-                execution_mode="manual",
-                position_x=pos_x,
-                position_y=pos_y,
-                width=float(node.width or 336.0),
-                height=float(node.height or 189.0),
-                config={
-                    "prompt": seg_title,
-                    "params": {
-                        "ratio": src_ratio,
-                        "resolution": src_res,
-                        "duration": max(4, round(dur_sec)),
-                    },
-                },
-                output={
-                    **base_entry,
-                    "active_version": 1,
-                    "versions": [ver_item],
-                    "error": None,
-                },
-                summary=f"{seg_title} ({dur_sec}s)",
-                version=1,
-            )
-            db.add(new_nd)
-            created_nodes.append(new_nd)
-
-            edge_src_ids = [node.id]
-            if sub_node is not None and sub_node.id not in edge_src_ids:
-                edge_src_ids.append(sub_node.id)
-            for s_id in edge_src_ids:
-                ed = CanvasEdge(
-                    id=generate_id("edg"),
-                    canvas_id=canvas_id,
-                    source_node_id=s_id,
-                    target_node_id=new_nid,
+            thumb_url = fallback_thumb or stored_mp4.public_url
+            if thumb_bytes:
+                thumb_key = store.build_object_key(
+                    category=thumb_category,
+                    filename=f"clip_{idx + 1}.png",
+                    content_type="image/png",
                 )
-                db.add(ed)
-                created_edges.append(ed)
+                stored_thumb = await store.put_bytes(
+                    thumb_bytes, object_key=thumb_key, content_type="image/png"
+                )
+                uploaded_keys.append(stored_thumb.object_key)
+                thumb_url = stored_thumb.public_url
 
-        response_items.append(
-            {
-                "url": stored_mp4.public_url,
-                "thumbnail_url": thumb_url,
-                "node_id": new_nid,
-                "title": seg_title,
-                "duration_seconds": dur_sec,
-                "size_bytes": stored_mp4.size,
-            }
+            uploaded_clips.append((seg_title, stored_mp4, thumb_url, dur_sec))
+
+        live_node = await db.get(CanvasNode, node_id)
+        if live_node is not None:
+            node_pos_x = float(live_node.position_x)
+            node_pos_y = float(live_node.position_y)
+            node_width = float(live_node.width or 336.0)
+            node_height = float(live_node.height or 189.0)
+        live_sub_node = (
+            await db.get(CanvasNode, sub_node_id) if sub_node_id is not None else None
         )
 
-    await db.commit()
+        for idx, (seg_title, stored_mp4, thumb_url, dur_sec) in enumerate(uploaded_clips):
+            new_nid = generate_id("nod") if payload.save_to_canvas else None
+            asset = Asset(
+                canvas_id=None if is_personal_export else canvas_id,
+                media_type="video",
+                storage_provider=stored_mp4.provider,
+                object_key=stored_mp4.object_key,
+                public_url=stored_mp4.public_url,
+                thumbnail_url=thumb_url,
+                mime_type="video/mp4",
+                file_size=stored_mp4.size,
+                meta={
+                    "user_id": requester_user_id,
+                    "source_node_id": None if is_personal_export else (new_nid or node_id),
+                    "title": seg_title,
+                    "prompt": f"视频剪辑 ({payload.mode})",
+                    "saved": False,
+                    **({"export_only": True} if is_personal_export else {}),
+                },
+            )
+            db.add(asset)
+            await db.flush()
 
-    if created_nodes:
+            if payload.save_to_canvas and new_nid is not None:
+                pos_x = round(node_pos_x + 360.0, 1)
+                pos_y = round(node_pos_y + idx * 240.0, 1)
+                base_entry: dict[str, Any] = {
+                    "url": stored_mp4.public_url,
+                    "thumbnail_url": thumb_url,
+                    "object_key": stored_mp4.object_key,
+                    "mime_type": "video/mp4",
+                    "size_bytes": stored_mp4.size,
+                    "asset_id": asset.id,
+                    "duration": dur_sec,
+                    "ratio": src_ratio,
+                    "resolution": src_res,
+                }
+                ver_item = {
+                    "version": 1,
+                    "prompt": seg_title,
+                    "created_at": now_iso,
+                    **base_entry,
+                }
+                new_nd = CanvasNode(
+                    id=new_nid,
+                    canvas_id=canvas_id,
+                    node_type="video",
+                    title=seg_title,
+                    status="done",
+                    execution_mode="manual",
+                    position_x=pos_x,
+                    position_y=pos_y,
+                    width=node_width,
+                    height=node_height,
+                    config={
+                        "prompt": seg_title,
+                        "params": {
+                            "ratio": src_ratio,
+                            "resolution": src_res,
+                            "duration": max(4, round(dur_sec)),
+                        },
+                    },
+                    output={
+                        **base_entry,
+                        "active_version": 1,
+                        "versions": [ver_item],
+                        "error": None,
+                    },
+                    summary=f"{seg_title} ({dur_sec}s)",
+                    version=1,
+                )
+                db.add(new_nd)
+                created_nodes.append(new_nd)
+
+                edge_src_ids: list[str] = []
+                if live_node is not None:
+                    edge_src_ids.append(live_node.id)
+                if (
+                    live_sub_node is not None
+                    and live_sub_node.canvas_id == canvas_id
+                    and live_sub_node.id not in edge_src_ids
+                ):
+                    edge_src_ids.append(live_sub_node.id)
+                for s_id in edge_src_ids:
+                    ed = CanvasEdge(
+                        id=generate_id("edg"),
+                        canvas_id=canvas_id,
+                        source_node_id=s_id,
+                        target_node_id=new_nid,
+                    )
+                    db.add(ed)
+                    created_edges.append(ed)
+
+            response_items.append(
+                {
+                    "url": stored_mp4.public_url,
+                    "thumbnail_url": thumb_url,
+                    "node_id": new_nid,
+                    "title": seg_title,
+                    "duration_seconds": dur_sec,
+                    "size_bytes": stored_mp4.size,
+                }
+            )
+
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
+        db_persisted = True
+    except BaseException:
+        if not db_persisted:
+            await cleanup_orphan_storage_keys(store, uploaded_keys)
+        raise
+
+    if commit and created_nodes:
         try:
             import app.api.v1.canvases as _canvases_api
 

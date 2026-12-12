@@ -683,39 +683,16 @@ async def load_node_media(
                 norm_key, node=node, db=db, requester_user_id=requester_user_id
             ):
                 return None
-            sdk_limit = MAX_MEDIA_DISK_BYTES if allow_temp_file else max_inline_bytes
-            try:
-                try:
-                    raw_sdk = await storage.get_bytes(norm_key, max_bytes=sdk_limit)
-                except TypeError:
-                    raw_sdk = await storage.get_bytes(norm_key)
-            except StorageObjectTooLargeError as exc:
-                mime = _detect_mime_type(None, hint_mime=hint_mime, url=url)
-                return LoadedMedia(
-                    mime_type=mime,
-                    url=url,
-                    size=int(exc.actual_size or (sdk_limit + 1)),
-                    data=None,
-                )
-            except Exception:
-                raw_sdk = None
-            if raw_sdk:
-                size = len(raw_sdk)
-                mime = _detect_mime_type(raw_sdk[:512], hint_mime=hint_mime, url=url)
-                if size <= max_inline_bytes:
-                    return LoadedMedia(mime_type=mime, url=url, size=size, data=raw_sdk)
-                if allow_temp_file and size <= MAX_MEDIA_DISK_BYTES:
-                    suffix = _guess_temp_suffix(mime, url)
-                    tmp_path = await asyncio.to_thread(_write_bytes_to_temp_file_sync, raw_sdk, suffix)
-                    return LoadedMedia(
-                        mime_type=mime,
-                        url=url,
-                        size=size,
-                        data=None,
-                        local_path=tmp_path,
-                        is_temp_file=True,
-                    )
-                return LoadedMedia(mime_type=mime, url=url, size=size, data=None)
+            loaded_cloud = await _load_cloud_object_media(
+                storage,
+                norm_key,
+                url=url,
+                hint_mime=hint_mime,
+                max_inline_bytes=max_inline_bytes,
+                allow_temp_file=allow_temp_file,
+            )
+            if loaded_cloud is not None:
+                return loaded_cloud
             if is_internal:
                 return None
 
@@ -734,6 +711,161 @@ async def load_node_media(
         except Exception:
             return None
 
+    return None
+
+
+def _alloc_temp_media_path_sync(suffix: str) -> Path:
+    with tempfile.NamedTemporaryFile(prefix="lumen_media_", suffix=suffix or ".bin", delete=False) as tf:
+        return Path(tf.name)
+
+
+def _read_head_bytes_sync(path: Path, n: int = 512) -> bytes:
+    with open(path, "rb") as fp:
+        return fp.read(n)
+
+
+async def _load_cloud_object_media(
+    storage: StorageProvider,
+    norm_key: str,
+    *,
+    url: str,
+    hint_mime: str = "",
+    max_inline_bytes: int = MAX_IMAGE_INLINE_BYTES,
+    allow_temp_file: bool = False,
+) -> LoadedMedia | None:
+    """Load an already-authorized object from cloud storage without buffering 200MB payloads in RAM."""
+    eff_hint = hint_mime
+    sdk_limit = MAX_MEDIA_DISK_BYTES if allow_temp_file else max_inline_bytes
+    use_disk_stream = (
+        allow_temp_file
+        and type(storage).download_to_file is not StorageProvider.download_to_file
+    )
+    found_in_cloud = False
+    if use_disk_stream:
+        head = None
+        try:
+            head = await storage.head_object(norm_key)
+        except Exception:
+            head = None
+        if head is not None:
+            found_in_cloud = True
+            if head.content_type and (
+                not eff_hint or eff_hint.strip().lower() == "application/octet-stream"
+            ):
+                eff_hint = head.content_type
+            if head.size > sdk_limit:
+                return LoadedMedia(
+                    mime_type=_detect_mime_type(None, hint_mime=eff_hint, url=url),
+                    url=url,
+                    size=head.size,
+                    data=None,
+                )
+            if head.size <= max_inline_bytes:
+                use_disk_stream = False
+
+    if use_disk_stream:
+        suffix = _guess_temp_suffix(eff_hint, url)
+        tmp_path = await asyncio.to_thread(_alloc_temp_media_path_sync, suffix)
+        keep_temp = False
+        try:
+            try:
+                written = await storage.download_to_file(norm_key, tmp_path, max_bytes=sdk_limit)
+            except StorageObjectTooLargeError as exc:
+                return LoadedMedia(
+                    mime_type=_detect_mime_type(None, hint_mime=eff_hint, url=url),
+                    url=url,
+                    size=int(exc.actual_size or (sdk_limit + 1)),
+                    data=None,
+                )
+            except Exception:
+                written = 0
+            if written and written > 0:
+                try:
+                    head_bytes = await asyncio.to_thread(_read_head_bytes_sync, tmp_path, 512)
+                    mime = _detect_mime_type(head_bytes, hint_mime=eff_hint, url=url)
+                    if written <= max_inline_bytes:
+                        raw_small = await asyncio.to_thread(tmp_path.read_bytes)
+                        return LoadedMedia(mime_type=mime, url=url, size=written, data=raw_small)
+                    keep_temp = True
+                    return LoadedMedia(
+                        mime_type=mime,
+                        url=url,
+                        size=written,
+                        data=None,
+                        local_path=tmp_path,
+                        is_temp_file=True,
+                    )
+                except Exception:
+                    keep_temp = False
+        finally:
+            if not keep_temp:
+                tmp_path.unlink(missing_ok=True)
+        if found_in_cloud:
+            return None
+    else:
+        try:
+            try:
+                raw_sdk = await storage.get_bytes(norm_key, max_bytes=sdk_limit)
+            except TypeError:
+                raw_sdk = await storage.get_bytes(norm_key)
+        except StorageObjectTooLargeError as exc:
+            mime = _detect_mime_type(None, hint_mime=eff_hint, url=url)
+            return LoadedMedia(
+                mime_type=mime,
+                url=url,
+                size=int(exc.actual_size or (sdk_limit + 1)),
+                data=None,
+            )
+        except Exception:
+            raw_sdk = None
+        if raw_sdk:
+            size = len(raw_sdk)
+            mime = _detect_mime_type(raw_sdk[:512], hint_mime=eff_hint, url=url)
+            if size <= max_inline_bytes:
+                return LoadedMedia(mime_type=mime, url=url, size=size, data=raw_sdk)
+            if allow_temp_file and size <= MAX_MEDIA_DISK_BYTES:
+                suffix = _guess_temp_suffix(mime, url)
+                tmp_path = await asyncio.to_thread(_write_bytes_to_temp_file_sync, raw_sdk, suffix)
+                return LoadedMedia(
+                    mime_type=mime,
+                    url=url,
+                    size=size,
+                    data=None,
+                    local_path=tmp_path,
+                    is_temp_file=True,
+                )
+            return LoadedMedia(mime_type=mime, url=url, size=size, data=None)
+        if found_in_cloud:
+            return None
+
+    legacy_root = getattr(storage, "_legacy_local_root", None)
+    if isinstance(legacy_root, Path):
+        try:
+            root_r = legacy_root.resolve()
+            cand = (root_r / norm_key).resolve()
+            cand.relative_to(root_r)
+        except Exception:
+            cand = None
+        if cand is not None and cand.is_file():
+            sz = cand.stat().st_size
+            if sz <= max_inline_bytes:
+                raw_legacy = await asyncio.to_thread(cand.read_bytes)
+                mime_legacy = _detect_mime_type(raw_legacy[:512], hint_mime=eff_hint, url=url)
+                return LoadedMedia(
+                    mime_type=mime_legacy,
+                    url=url,
+                    size=sz,
+                    data=raw_legacy,
+                    local_path=cand,
+                )
+            mime_legacy = _detect_mime_type(None, hint_mime=eff_hint, url=url)
+            return LoadedMedia(
+                mime_type=mime_legacy,
+                url=url,
+                size=sz,
+                data=None,
+                local_path=cand,
+            )
     return None
 
 
@@ -812,40 +944,16 @@ async def _load_Standalone_url_media(
                 if is_internal:
                     return None
             else:
-                sdk_limit = MAX_MEDIA_DISK_BYTES if allow_temp_file else max_inline_bytes
-                try:
-                    try:
-                        raw_sdk = await storage.get_bytes(norm_k, max_bytes=sdk_limit)
-                    except TypeError:
-                        raw_sdk = await storage.get_bytes(norm_k)
-                except StorageObjectTooLargeError as exc:
-                    return LoadedMedia(
-                        mime_type=_detect_mime_type(None, url=clean_u),
-                        url=clean_u,
-                        size=int(exc.actual_size or (sdk_limit + 1)),
-                        data=None,
-                    )
-                except Exception:
-                    raw_sdk = None
-                if raw_sdk:
-                    sz = len(raw_sdk)
-                    mime = _detect_mime_type(raw_sdk[:512], url=clean_u)
-                    if sz <= max_inline_bytes:
-                        return LoadedMedia(mime_type=mime, url=clean_u, size=sz, data=raw_sdk)
-                    if allow_temp_file and sz <= MAX_MEDIA_DISK_BYTES:
-                        suffix = _guess_temp_suffix(mime, clean_u)
-                        tmp_path = await asyncio.to_thread(
-                            _write_bytes_to_temp_file_sync, raw_sdk, suffix
-                        )
-                        return LoadedMedia(
-                            mime_type=mime,
-                            url=clean_u,
-                            size=sz,
-                            data=None,
-                            local_path=tmp_path,
-                            is_temp_file=True,
-                        )
-                    return LoadedMedia(mime_type=mime, url=clean_u, size=sz, data=None)
+                loaded_cloud = await _load_cloud_object_media(
+                    storage,
+                    norm_k,
+                    url=clean_u,
+                    hint_mime="",
+                    max_inline_bytes=max_inline_bytes,
+                    allow_temp_file=allow_temp_file,
+                )
+                if loaded_cloud is not None:
+                    return loaded_cloud
                 if is_internal:
                     return None
     if is_internal:
@@ -1329,7 +1437,7 @@ async def answer_visual_question_with_vlm(
 
     ds_all_imgs = [*ds_main, *ds_refs]
     ark_all_imgs = [*ark_main, *ark_refs]
-    if ds_all_imgs and has_ds_key and not any_heic:
+    if ds_main and not video_urls and has_ds_key and not any_heic:
         try:
             flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
             res = await _audited_vlm_generate_text(

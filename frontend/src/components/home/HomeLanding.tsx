@@ -1171,7 +1171,7 @@ export function HomeLanding() {
                           style={
                             cvs.cover_url
                               ? {
-                                  backgroundImage: `url(${cvs.cover_url})`,
+                                  backgroundImage: `url("${cvs.cover_url.trim().replace(/[\r\n\0]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`,
                                   backgroundSize: 'cover',
                                   backgroundPosition: 'center',
                                 }

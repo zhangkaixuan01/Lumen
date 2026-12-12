@@ -89,10 +89,10 @@ class CanvasEdge(TimestampMixin, Base):
         String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
     )
     source_node_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("canvas_nodes.id", ondelete="CASCADE"), nullable=False
+        String(64), ForeignKey("canvas_nodes.id", ondelete="CASCADE"), index=True, nullable=False
     )
     target_node_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("canvas_nodes.id", ondelete="CASCADE"), nullable=False
+        String(64), ForeignKey("canvas_nodes.id", ondelete="CASCADE"), index=True, nullable=False
     )
     source_handle: Mapped[str | None] = mapped_column(String(64), nullable=True)
     target_handle: Mapped[str | None] = mapped_column(String(64), nullable=True)

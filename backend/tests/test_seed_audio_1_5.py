@@ -312,7 +312,7 @@ def test_seed_audio_1_5_credentials_routing_probe_and_connection_validator() -> 
         )
         == "volcengine:doubao-seed-audio-1-5-261128"
     )
-    assert estimate_generation_cost_cny("audio", "volcengine:doubao-seed-audio-1-5-261128", {"purpose": "dubbing"}) == (0.3, False)
+    assert estimate_generation_cost_cny("audio", "volcengine:doubao-seed-audio-1-5-261128", {"purpose": "dubbing"}) == (0.75, False)
 
     # 4. Connection validator allows 1 video + up to 6 audios on Seed Audio 1.5, rejects video on 1.0
     aud15 = CanvasNode(

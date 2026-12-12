@@ -71,6 +71,10 @@ import { useTeamStore } from '@/store/useTeamStore';
 import type { CanvasSummary, FolderItem } from '@/types/canvas';
 
 type FilterKind = 'all' | 'folders' | 'canvases';
+
+function toCssCoverUrl(url: string): string {
+  return `url("${url.trim().replace(/[\r\n\0]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`;
+}
 type ViewMode = 'grid' | 'list';
 type SortKey = 'updated_desc' | 'created_desc' | 'created_asc';
 
@@ -568,7 +572,10 @@ export function WorkspacePage() {
   const handleCoverFileSelected = async (file: File | undefined) => {
     if (!file || !coverTargetCanvasId) return;
     try {
-      const uploaded = await uploadAssetFile(file);
+      const uploaded = await uploadAssetFile(file, {
+        spaceType: workspaceSpace,
+        teamId: workspaceSpace === 'team' ? effectiveTeamId : null,
+      });
       await updateCanvasApi(coverTargetCanvasId, { cover_url: uploaded.url });
       setCoverTargetCanvasId(null);
       await loadWorkspaceData();
@@ -1682,7 +1689,9 @@ export function WorkspacePage() {
           type="button"
           onClick={() => {
             setOpenMenu(null);
-            void openCanvasInWorkspace(canvas.id, workspaceFolder);
+            void openCanvasInWorkspace(canvas.id, workspaceFolder).catch((err) => {
+              showToast(err instanceof Error ? err.message : t.workspace.toastLoadFailed, 'warning');
+            });
           }}
           className={menuItemCls}
         >
@@ -2478,7 +2487,7 @@ export function WorkspacePage() {
                               style={
                                 cover
                                   ? {
-                                      backgroundImage: `url(${cover})`,
+                                      backgroundImage: toCssCoverUrl(cover),
                                       backgroundSize: 'cover',
                                       backgroundPosition: 'center',
                                     }
@@ -2628,7 +2637,12 @@ export function WorkspacePage() {
                         if (selectionMode) {
                           if (canvasOwned) toggleCanvasSelection(canvas.id);
                         } else if (!openingCanvasId) {
-                          void openCanvasInWorkspace(canvas.id, workspaceFolder);
+                          void openCanvasInWorkspace(canvas.id, workspaceFolder).catch((err) => {
+                            showToast(
+                              err instanceof Error ? err.message : t.workspace.toastLoadFailed,
+                              'warning',
+                            );
+                          });
                         }
                       }}
                       className={`group relative flex flex-col rounded-[16px] border p-3 shadow-lm-sm transition-all duration-200 select-none ${
@@ -2648,7 +2662,7 @@ export function WorkspacePage() {
                         style={
                           canvas.cover_url
                             ? {
-                                backgroundImage: `url(${canvas.cover_url})`,
+                                backgroundImage: toCssCoverUrl(canvas.cover_url),
                                 backgroundSize: 'cover',
                                 backgroundPosition: 'center',
                               }
@@ -2812,7 +2826,7 @@ export function WorkspacePage() {
                                 style={
                                   cover
                                     ? {
-                                        backgroundImage: `url(${cover})`,
+                                        backgroundImage: toCssCoverUrl(cover),
                                         backgroundSize: 'cover',
                                         backgroundPosition: 'center',
                                       }
@@ -2965,7 +2979,12 @@ export function WorkspacePage() {
                         if (selectionMode) {
                           if (canvasOwned) toggleCanvasSelection(canvas.id);
                         } else if (!openingCanvasId) {
-                          void openCanvasInWorkspace(canvas.id, workspaceFolder);
+                          void openCanvasInWorkspace(canvas.id, workspaceFolder).catch((err) => {
+                            showToast(
+                              err instanceof Error ? err.message : t.workspace.toastLoadFailed,
+                              'warning',
+                            );
+                          });
                         }
                       }}
                       className={`group flex items-center justify-between gap-4 px-4 py-2.5 transition-colors first:rounded-t-[12px] last:rounded-b-[12px] select-none ${
@@ -2994,7 +3013,7 @@ export function WorkspacePage() {
                           style={
                             canvas.cover_url
                               ? {
-                                  backgroundImage: `url(${canvas.cover_url})`,
+                                  backgroundImage: toCssCoverUrl(canvas.cover_url),
                                   backgroundSize: 'cover',
                                   backgroundPosition: 'center',
                                 }

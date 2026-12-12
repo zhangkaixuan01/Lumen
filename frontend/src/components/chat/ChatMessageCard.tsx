@@ -618,6 +618,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           </div>
 
           <div
+            inert={!summaryOpen || undefined}
+            aria-hidden={!summaryOpen}
             className={`grid transition-[grid-template-rows,opacity,margin] duration-180 ease-out ${
               summaryOpen ? 'mt-2 grid-rows-[1fr] opacity-100' : 'mt-0 grid-rows-[0fr] opacity-0'
             }`}
@@ -736,19 +738,34 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             <Globe className="h-3 w-3" strokeWidth={1.75} />
             <span>已参考 {m.searchSources.length} 个网页：</span>
           </span>
-          {m.searchSources.map((src, sIdx) => (
-            <a
-              key={`${src.url}_${sIdx}`}
-              href={src.url}
-              target="_blank"
-              rel="noreferrer"
-              title={src.snippet || src.title}
-              className="inline-flex max-w-[190px] items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg"
-            >
-              <span className="truncate">{src.title || src.site || '来源'}</span>
-              <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-65" strokeWidth={1.75} />
-            </a>
-          ))}
+          {m.searchSources.map((src, sIdx) => {
+            const safeUrl =
+              typeof src.url === 'string' && /^https?:\/\//i.test(src.url.trim())
+                ? src.url.trim()
+                : null;
+            const label = src.title || src.site || '来源';
+            return safeUrl ? (
+              <a
+                key={`${safeUrl}_${sIdx}`}
+                href={safeUrl}
+                target="_blank"
+                rel="noreferrer"
+                title={src.snippet || src.title}
+                className="inline-flex max-w-[190px] items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg"
+              >
+                <span className="truncate">{label}</span>
+                <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-65" strokeWidth={1.75} />
+              </a>
+            ) : (
+              <span
+                key={`${src.url || label}_${sIdx}`}
+                title={src.snippet || src.title}
+                className="inline-flex max-w-[190px] items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] text-fg-muted"
+              >
+                <span className="truncate">{label}</span>
+              </span>
+            );
+          })}
         </div>
       )}
 

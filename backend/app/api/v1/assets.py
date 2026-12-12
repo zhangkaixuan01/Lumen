@@ -6,12 +6,10 @@ import io
 import mimetypes
 import re
 import zipfile
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urljoin
 
-import jwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
@@ -21,7 +19,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.api.deps import get_accessible_node, has_canvas_access
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import create_scoped_token, decode_scoped_token, get_current_user
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.models.user import User
@@ -154,6 +152,76 @@ def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]
     )
 
 
+_ISOBMFF_BOX_TYPES = (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
+
+
+def _is_valid_isobmff_header(raw: bytes) -> bool:
+    if len(raw) < 12 or raw[4:8] not in _ISOBMFF_BOX_TYPES:
+        return False
+    box_size = int.from_bytes(raw[:4], "big")
+    # ISO BMFF box size is 0 (to EOF), 1 (64-bit extended size), or >= 8 and within upload cap;
+    # rejecting printable ASCII/whitespace sizes blocks text/HTML polyglots like "    ftyp<script>".
+    return box_size in (0, 1) or 8 <= box_size <= MAX_VIDEO_BYTES
+
+
+def _validate_upload_magic_bytes(raw: bytes, media_type: str) -> None:
+    """Sniff binary magic bytes for image/video/audio uploads and reject disguised HTML/SVG/scripts."""
+    if media_type not in ("image", "video", "audio"):
+        return
+
+    head_probe = raw[:512].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if head_probe.startswith((b"<svg", b"<!doctype html", b"<html", b"<script", b"<?xml")):
+        raise HTTPException(
+            status_code=400,
+            detail="文件内容与声明格式不符，禁止上传 SVG/HTML 或可执行脚本文件",
+        )
+
+    matched = False
+    invalid_detail = ""
+    if media_type == "image":
+        is_png = raw.startswith(b"\x89PNG\r\n\x1a\n")
+        is_jpeg = raw.startswith(b"\xff\xd8\xff")
+        is_webp = len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+        is_gif = raw.startswith((b"GIF87a", b"GIF89a"))
+        matched = is_png or is_jpeg or is_webp or is_gif
+        invalid_detail = "图片文件内容无效，仅支持有效的 JPG/PNG/WEBP/GIF 图片"
+    elif media_type == "video":
+        is_isobmff = _is_valid_isobmff_header(raw)
+        is_ebml = raw.startswith(b"\x1a\x45\xdf\xa3")
+        matched = is_isobmff or is_ebml
+        invalid_detail = "视频文件内容无效，仅支持有效的 MP4/MOV/WEBM 视频"
+    elif media_type == "audio":
+        is_mp3_or_adts = raw.startswith(b"ID3") or (
+            len(raw) >= 2 and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0
+        )
+        is_adif = raw.startswith(b"ADIF")
+        is_wav = len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+        is_ogg = raw.startswith(b"OggS")
+        is_flac = raw.startswith(b"fLaC")
+        is_m4a = _is_valid_isobmff_header(raw)
+        is_webm_audio = raw.startswith(b"\x1a\x45\xdf\xa3")
+        matched = (
+            is_mp3_or_adts
+            or is_adif
+            or is_wav
+            or is_ogg
+            or is_flac
+            or is_m4a
+            or is_webm_audio
+        )
+        invalid_detail = "音频文件内容无效，仅支持有效的 MP3/WAV/FLAC/AAC/OGG/M4A 音频"
+
+    if matched:
+        return
+
+    if b"<script" in head_probe or b"<svg" in head_probe:
+        raise HTTPException(
+            status_code=400,
+            detail="文件内容与声明格式不符，禁止上传 SVG/HTML 或可执行脚本文件",
+        )
+    raise HTTPException(status_code=400, detail=invalid_detail)
+
+
 def _serialize_asset(a: Asset, *, can_delete: bool = True) -> dict[str, Any]:
     meta = dict(a.meta or {})
     return {
@@ -192,12 +260,13 @@ class AssetUpdatePayload(BaseModel):
 class AssetFolderPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     space_type: str = "personal"
+    team_id: str | None = None
 
 
 class BatchZipItem(BaseModel):
     url: str | None = None
     filename: str = "asset"
-    text: str | None = None
+    text: str | None = Field(default=None, max_length=200000)
 
 
 class BatchZipRequest(BaseModel):
@@ -344,7 +413,12 @@ async def list_user_assets(
             continue
         item_space = str(meta.get("space_type") or "personal")
         is_own = await is_asset_owner(
-            db, a, meta, current_user.id, canvas_cache=canvas_cache
+            db,
+            a,
+            meta,
+            current_user.id,
+            canvas_cache=canvas_cache,
+            accessible_team_ids=accessible_tids,
         )
         if space_type == "team":
             if item_space != "team":
@@ -414,17 +488,29 @@ async def create_asset_folder(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[str]:
+    eff_space = payload.space_type if payload.space_type in ("personal", "team") else "personal"
+    eff_team_id: str | None = None
+    if eff_space == "team":
+        eff_team_id = await resolve_team_id_for_asset_write(
+            db, current_user.id, payload.team_id, raise_http=True
+        )
     try:
-        folders, _ = await ensure_user_asset_folder(
+        await ensure_user_asset_folder(
             db,
             current_user.id,
             payload.name,
-            space_type=payload.space_type,
+            space_type=eff_space,
+            team_id=eff_team_id,
             commit=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return folders
+    return await list_user_asset_folder_names(
+        db,
+        current_user.id,
+        space_type=eff_space,
+        team_id=eff_team_id,
+    )
 
 
 @router.delete("/folders")
@@ -490,6 +576,7 @@ async def upload_asset_file(
     raw = b"".join(chunks)
     if not raw:
         raise HTTPException(status_code=400, detail="上传文件为空")
+    _validate_upload_magic_bytes(raw, media_type)
 
     storage = get_storage_provider()
     object_key = storage.build_object_key(
@@ -572,13 +659,9 @@ async def create_asset_upload_presign(
     if presigned is None:
         return {"mode": "proxy"}
 
-    settings = get_settings()
     clean_title = (Path(payload.filename.replace("\\", "/")).name or "上传素材")[:255]
     clean_folder = (payload.folder or "").strip()[:80] or None
     token_claims: dict[str, Any] = {
-        "sub": current_user.id,
-        "purpose": _DIRECT_UPLOAD_TOKEN_PURPOSE,
-        "exp": datetime.now(UTC) + timedelta(seconds=DIRECT_UPLOAD_TOKEN_EXPIRES_SEC),
         "object_key": object_key,
         "media_type": media_type,
         "content_type": effective_ct,
@@ -589,10 +672,11 @@ async def create_asset_upload_presign(
         "team_id": eff_team_id,
         "folder": clean_folder,
     }
-    upload_token = jwt.encode(
-        token_claims,
-        settings.jwt_secret_key,
-        algorithm=settings.jwt_algorithm,
+    upload_token = create_scoped_token(
+        current_user.id,
+        purpose=_DIRECT_UPLOAD_TOKEN_PURPOSE,
+        expires_minutes=DIRECT_UPLOAD_TOKEN_EXPIRES_SEC / 60,
+        extra_claims=token_claims,
     )
     return {
         "mode": "direct",
@@ -611,17 +695,12 @@ async def complete_asset_direct_upload(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str | None]:
     """Verify a direct-uploaded object via HEAD and register it in the Asset Library."""
-    settings = get_settings()
-    try:
-        claims = jwt.decode(
-            payload.upload_token,
-            settings.jwt_secret_key,
-            algorithms=[settings.jwt_algorithm],
-        )
-    except jwt.ExpiredSignatureError as exc:
-        raise HTTPException(status_code=400, detail="上传凭证已过期，请重新上传") from exc
-    except jwt.InvalidTokenError as exc:
-        raise HTTPException(status_code=400, detail="无效的上传凭证") from exc
+    claims = decode_scoped_token(
+        payload.upload_token,
+        expected_purpose=_DIRECT_UPLOAD_TOKEN_PURPOSE,
+    )
+    if claims is None:
+        raise HTTPException(status_code=400, detail="无效或已过期的上传凭证，请重新上传")
 
     if claims.get("purpose") != _DIRECT_UPLOAD_TOKEN_PURPOSE:
         raise HTTPException(status_code=400, detail="无效的上传凭证类型")
@@ -1019,7 +1098,12 @@ async def batch_download_zip(
         for ast in assets:
             meta = dict(ast.meta or {})
             is_own = await is_asset_owner(
-                db, ast, meta, current_user.id, canvas_cache=canvas_cache
+                db,
+                ast,
+                meta,
+                current_user.id,
+                canvas_cache=canvas_cache,
+                accessible_team_ids=accessible_tids,
             )
             is_team_ok = await is_team_asset_visible(
                 db,
@@ -1114,12 +1198,21 @@ async def batch_delete_assets(
         return {"deleted_count": 0, "skipped_count": 0}
 
     rows = (await db.scalars(select(Asset).where(Asset.id.in_(clean_ids)))).all()
+    accessible_tids = await get_user_team_ids(db, current_user.id)
+    canvas_cache: dict[str, Canvas | None] = {}
     deleted_count = 0
     skipped_count = 0
 
     for asset in rows:
         meta = dict(asset.meta or {})
-        if not await is_asset_owner(db, asset, meta, current_user.id):
+        if not await is_asset_owner(
+            db,
+            asset,
+            meta,
+            current_user.id,
+            canvas_cache=canvas_cache,
+            accessible_team_ids=accessible_tids,
+        ):
             skipped_count += 1
             continue
         soft_delete_asset_in_place(asset, scope=payload.scope)
@@ -1142,9 +1235,15 @@ async def update_asset_meta(
     if asset is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     meta = dict(asset.meta or {})
-    is_owner = await is_asset_owner(db, asset, meta, current_user.id)
+    accessible_tids = await get_user_team_ids(db, current_user.id)
+    is_owner = await is_asset_owner(
+        db,
+        asset,
+        meta,
+        current_user.id,
+        accessible_team_ids=accessible_tids,
+    )
     if not is_owner:
-        accessible_tids = await get_user_team_ids(db, current_user.id)
         if await is_team_asset_visible(
             db,
             asset,
@@ -1204,9 +1303,19 @@ async def duplicate_asset(
     if src is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     src_meta = dict(src.meta or {})
-    is_owner = await is_asset_owner(db, src, src_meta, current_user.id)
+    if src_meta.get("team_deleted") or (
+        src_meta.get("deleted_from_library") and src_meta.get("deleted_from_history")
+    ):
+        raise HTTPException(status_code=404, detail="素材不存在")
+    accessible_tids = await get_user_team_ids(db, current_user.id)
+    is_owner = await is_asset_owner(
+        db,
+        src,
+        src_meta,
+        current_user.id,
+        accessible_team_ids=accessible_tids,
+    )
     if not is_owner:
-        accessible_tids = await get_user_team_ids(db, current_user.id)
         if not await is_team_asset_visible(
             db,
             src,
@@ -1221,6 +1330,11 @@ async def duplicate_asset(
         "title": f"{src_meta.get('title', '素材')} (副本)",
         "saved": True,
     }
+    src_orig_uid = str(
+        src_meta.get("original_user_id") or src_meta.get("user_id") or ""
+    ).strip()
+    if src_orig_uid and src_orig_uid != current_user.id:
+        copy_meta["original_user_id"] = src_orig_uid
     copy_meta.pop("deleted_from_library", None)
     copy_meta.pop("deleted_from_history", None)
     src_cvs = await db.get(Canvas, src.canvas_id) if src.canvas_id else None
@@ -1231,11 +1345,15 @@ async def duplicate_asset(
             src_meta,
             canvas_cache={src.canvas_id: src_cvs} if src.canvas_id else None,
         )
-        if resolved_src_tid:
+        if resolved_src_tid and resolved_src_tid in accessible_tids:
             copy_meta["team_id"] = resolved_src_tid
-        elif not copy_meta.get("team_id"):
+        else:
             copy_meta["team_id"] = await resolve_team_id_for_asset_write(
-                db, current_user.id, None, fallback_canvas=src_cvs, raise_http=True
+                db,
+                current_user.id,
+                resolved_src_tid,
+                fallback_canvas=src_cvs,
+                raise_http=True,
             )
 
     if not is_owner:
@@ -1276,7 +1394,14 @@ async def delete_asset(
     if asset is None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
     meta = dict(asset.meta or {})
-    if not await is_asset_owner(db, asset, meta, current_user.id):
+    accessible_tids = await get_user_team_ids(db, current_user.id)
+    if not await is_asset_owner(
+        db,
+        asset,
+        meta,
+        current_user.id,
+        accessible_team_ids=accessible_tids,
+    ):
         raise HTTPException(status_code=403, detail="无权修改或删除他人创建的素材")
     soft_delete_asset_in_place(asset, scope=scope)
     await db.commit()

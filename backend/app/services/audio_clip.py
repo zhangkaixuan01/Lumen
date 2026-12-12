@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 import imageio_ffmpeg
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -55,6 +55,7 @@ from app.services.image_studio import (
 )
 from app.services.usage_audit import audit_scope, begin_audit
 from app.storage import StorageProvider, get_storage_provider
+from app.storage.base import cleanup_orphan_storage_keys
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,8 @@ def _is_non_speech_reply(raw_text: str) -> bool:
 
 
 class NodeAudioClipRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     mode: Literal["process", "extract_subtitles"] = "process"
     start_sec: float = Field(default=0.0, ge=0.0)
     end_sec: float | None = Field(default=None, gt=0.0)
@@ -989,12 +992,23 @@ async def execute_node_audio_clip(
     payload: NodeAudioClipRequest,
     requester_user_id: str,
     storage: StorageProvider | None = None,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Run lossless FFmpeg audio studio processing (`process`) or SRT extraction (`extract_subtitles`)."""
     if node.node_type != "audio":
         raise HTTPException(status_code=400, detail="仅音频节点支持无损裁剪、调音与字幕提取")
 
+    node_id = node.id
+    canvas_id = node.canvas_id
+    node_title = node.title or "音频"
+    base_title = node_title.strip()[:140]
     aout = dict(node.output or {})
+    node_cfg = dict(node.config or {})
+    node_pos_x = float(node.position_x)
+    node_pos_y = float(node.position_y)
+    node_width = float(node.width or 300.0)
+    node_height = float(node.height or 200.0)
+
     audio_url = str(aout.get("url") or "").strip()
     if not audio_url:
         raise HTTPException(
@@ -1013,13 +1027,38 @@ async def execute_node_audio_clip(
     if media is None or (media.local_path is None and not media.data) or media.mime_type == "image/svg+xml":
         raise HTTPException(
             status_code=400,
-            detail=f"无法读取音频节点「{node.title or node.id}」的音频文件",
+            detail=f"无法读取音频节点「{node_title or node_id}」的音频文件",
         )
 
+    user_models: Any = None
+    if payload.mode == "extract_subtitles" and requester_user_id:
+        try:
+            user_models = await resolve_user_registry(db, requester_user_id)
+        except Exception as reg_exc:
+            logger.warning(
+                "Failed to resolve user registry for subtitle waterfall: %s",
+                reg_exc,
+            )
+            user_models = None
+
+    # Release idle read-only transaction before FFmpeg / VLM / upload
+    # (commit preserves expire_on_commit=False for caller-held ORM instances)
+    if (
+        commit
+        and db.in_transaction()
+        and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
+    ):
+        await db.commit()
+
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    canvas_id = node.canvas_id
-    base_title = (node.title or "音频").strip()[:140]
     now_iso = datetime.now(UTC).isoformat()
+    node_snapshot: dict[str, Any] = {
+        "id": node_id,
+        "canvas_id": canvas_id,
+        "title": node_title,
+        "output": aout,
+        "config": node_cfg,
+    }
 
     srt_md = ""
     dialogue_text = ""
@@ -1079,25 +1118,15 @@ async def execute_node_audio_clip(
                     out_bytes = b""
                     actual_dur = eff_probed_dur
                     # Run Tier 1 / Tier 2 / Tier 3 subtitle extraction waterfall while `src_path` is alive in `tmpdir`!
-                    user_models: Any = None
-                    if requester_user_id:
-                        try:
-                            user_models = await resolve_user_registry(db, requester_user_id)
-                        except Exception as reg_exc:
-                            logger.warning(
-                                "Failed to resolve user registry for subtitle waterfall: %s",
-                                reg_exc,
-                            )
-                            user_models = None
                     with audit_scope(
                         user_id=requester_user_id,
                         canvas_id=canvas_id,
-                        node_id=node.id,
+                        node_id=node_id,
                     ):
                         srt_md, dialogue_text = await extract_subtitles_via_ark_waterfall(
                             models=user_models,
                             storage=store,
-                            node=node,
+                            node=node_snapshot,
                             audio_url=audio_url,
                             dialogue_hint=payload.dialogue_hint or "",
                             probed_duration=eff_probed_dur,
@@ -1132,118 +1161,138 @@ async def execute_node_audio_clip(
             filename=f"audio_clip{out_ext}",
             content_type=out_mime,
         )
-        stored = await store.put_bytes(out_bytes, object_key=obj_key, content_type=out_mime)
-
-        new_nid = generate_id("nod") if payload.save_to_canvas else None
-        new_title = f"{base_title} · 音频精修"[:200]
-        asset = Asset(
-            canvas_id=None if is_personal_export else canvas_id,
-            media_type="audio",
-            storage_provider=stored.provider,
-            object_key=stored.object_key,
-            public_url=stored.public_url,
-            thumbnail_url=stored.public_url,
-            mime_type=out_mime,
-            file_size=stored.size,
-            meta={
-                "user_id": requester_user_id,
-                "source_node_id": None if is_personal_export else (new_nid or node.id),
-                "title": new_title,
-                "prompt": "FFmpeg 音频精修",
-                "saved": False,
-                **({"export_only": True} if is_personal_export else {}),
-            },
-        )
-        db.add(asset)
-        await db.flush()
-
+        uploaded_keys: list[str] = []
+        db_persisted = False
         new_node: CanvasNode | None = None
         new_edge: CanvasEdge | None = None
         updated_grp: CanvasNode | None = None
-        if payload.save_to_canvas and new_nid is not None:
-            all_cvs_nodes = list(
-                (
-                    await db.scalars(
-                        select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
-                    )
-                ).all()
-            )
-            dur_round = round(actual_dur, 2)
-            carried_text = str(aout.get("text") or "").strip()
-            base_entry: dict[str, Any] = {
-                "url": stored.public_url,
-                "thumbnail_url": stored.public_url,
-                "object_key": stored.object_key,
-                "mime_type": out_mime,
-                "size_bytes": stored.size,
-                "asset_id": asset.id,
-                "duration": dur_round,
-                "purpose": str(
-                    aout.get("purpose")
-                    or (node.config or {}).get("params", {}).get("purpose")
-                    or "voice"
-                ),
-                **({"text": carried_text} if carried_text else {}),
-            }
-            ver_item = {
-                "version": 1,
-                "prompt": new_title,
-                "created_at": now_iso,
-                **base_entry,
-            }
-            new_node = CanvasNode(
-                id=new_nid,
-                canvas_id=canvas_id,
-                node_type="audio",
-                title=new_title,
-                status="done",
-                execution_mode="manual",
-                position_x=round(float(node.position_x) + 360.0, 1),
-                position_y=round(float(node.position_y), 1),
-                width=float(node.width or 300.0),
-                height=float(node.height or 200.0),
-                config={
-                    "prompt": carried_text or new_title,
-                    "params": {
-                        "format": payload.output_format,
-                        "duration": max(1, round(actual_dur)),
-                    },
+        try:
+            stored = await store.put_bytes(out_bytes, object_key=obj_key, content_type=out_mime)
+            uploaded_keys.append(stored.object_key)
+
+            live_node = await db.get(CanvasNode, node_id)
+            if live_node is not None:
+                node_pos_x = float(live_node.position_x)
+                node_pos_y = float(live_node.position_y)
+                node_width = float(live_node.width or 300.0)
+                node_height = float(live_node.height or 200.0)
+
+            new_nid = generate_id("nod") if payload.save_to_canvas else None
+            new_title = f"{base_title} · 音频精修"[:200]
+            asset = Asset(
+                canvas_id=None if is_personal_export else canvas_id,
+                media_type="audio",
+                storage_provider=stored.provider,
+                object_key=stored.object_key,
+                public_url=stored.public_url,
+                thumbnail_url=stored.public_url,
+                mime_type=out_mime,
+                file_size=stored.size,
+                meta={
+                    "user_id": requester_user_id,
+                    "source_node_id": None if is_personal_export else (new_nid or node_id),
+                    "title": new_title,
+                    "prompt": "FFmpeg 音频精修",
+                    "saved": False,
+                    **({"export_only": True} if is_personal_export else {}),
                 },
-                output={
-                    **base_entry,
-                    "active_version": 1,
-                    "versions": [ver_item],
-                    "error": None,
-                },
-                summary=f"{new_title} ({dur_round}s)",
-                version=1,
             )
-            new_edge = CanvasEdge(
-                id=generate_id("edg"),
-                canvas_id=canvas_id,
-                source_node_id=node.id,
-                target_node_id=new_nid,
-            )
-            db.add(new_node)
-            db.add(new_edge)
+            db.add(asset)
             await db.flush()
 
-            parent_grp = _find_containing_group(node.id, all_cvs_nodes)
-            if parent_grp is not None:
-                gcfg = dict(parent_grp.config or {})
-                mids = list(gcfg.get("member_node_ids") or [])
-                if new_nid not in mids:
-                    mids.append(new_nid)
-                    gcfg["member_node_ids"] = mids
-                    parent_grp.config = gcfg
-                    flag_modified(parent_grp, "config")
-                    by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, new_node]}
-                    _recompute_group_bounds(parent_grp, by_id_map)
-                    updated_grp = parent_grp
+            if payload.save_to_canvas and new_nid is not None:
+                all_cvs_nodes = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
+                        )
+                    ).all()
+                )
+                dur_round = round(actual_dur, 2)
+                carried_text = str(aout.get("text") or "").strip()
+                base_entry: dict[str, Any] = {
+                    "url": stored.public_url,
+                    "thumbnail_url": stored.public_url,
+                    "object_key": stored.object_key,
+                    "mime_type": out_mime,
+                    "size_bytes": stored.size,
+                    "asset_id": asset.id,
+                    "duration": dur_round,
+                    "purpose": str(
+                        aout.get("purpose")
+                        or (node_cfg.get("params") or {}).get("purpose")
+                        or "voice"
+                    ),
+                    **({"text": carried_text} if carried_text else {}),
+                }
+                ver_item = {
+                    "version": 1,
+                    "prompt": new_title,
+                    "created_at": now_iso,
+                    **base_entry,
+                }
+                new_node = CanvasNode(
+                    id=new_nid,
+                    canvas_id=canvas_id,
+                    node_type="audio",
+                    title=new_title,
+                    status="done",
+                    execution_mode="manual",
+                    position_x=round(node_pos_x + 360.0, 1),
+                    position_y=round(node_pos_y, 1),
+                    width=node_width,
+                    height=node_height,
+                    config={
+                        "prompt": carried_text or new_title,
+                        "params": {
+                            "format": payload.output_format,
+                            "duration": max(1, round(actual_dur)),
+                        },
+                    },
+                    output={
+                        **base_entry,
+                        "active_version": 1,
+                        "versions": [ver_item],
+                        "error": None,
+                    },
+                    summary=f"{new_title} ({dur_round}s)",
+                    version=1,
+                )
+                db.add(new_node)
+                if live_node is not None:
+                    new_edge = CanvasEdge(
+                        id=generate_id("edg"),
+                        canvas_id=canvas_id,
+                        source_node_id=live_node.id,
+                        target_node_id=new_nid,
+                    )
+                    db.add(new_edge)
+                await db.flush()
 
-        await db.commit()
+                parent_grp = _find_containing_group(node_id, all_cvs_nodes)
+                if parent_grp is not None:
+                    gcfg = dict(parent_grp.config or {})
+                    mids = list(gcfg.get("member_node_ids") or [])
+                    if new_nid not in mids:
+                        mids.append(new_nid)
+                        gcfg["member_node_ids"] = mids
+                        parent_grp.config = gcfg
+                        flag_modified(parent_grp, "config")
+                        by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, new_node]}
+                        _recompute_group_bounds(parent_grp, by_id_map)
+                        updated_grp = parent_grp
 
-        if new_node is not None:
+            if commit:
+                await db.commit()
+            else:
+                await db.flush()
+            db_persisted = True
+        except BaseException:
+            if not db_persisted:
+                await cleanup_orphan_storage_keys(store, uploaded_keys)
+            raise
+
+        if commit and new_node is not None:
             try:
                 import app.api.v1.canvases as _canvases_api
 
@@ -1283,12 +1332,15 @@ async def execute_node_audio_clip(
     updated_sub_grp: CanvasNode | None = None
 
     if payload.save_to_canvas:
+        live_node = await db.get(CanvasNode, node_id)
+        if live_node is None:
+            raise HTTPException(status_code=404, detail="源音频节点不存在或已被删除")
         out_edges = list(
             (
                 await db.scalars(
                     select(CanvasEdge).where(
                         CanvasEdge.canvas_id == canvas_id,
-                        CanvasEdge.source_node_id == node.id,
+                        CanvasEdge.source_node_id == live_node.id,
                     )
                 )
             ).all()
@@ -1342,7 +1394,7 @@ async def execute_node_audio_clip(
             )
             sub_x, sub_y = _compute_semantic_position(
                 placement="right_of",
-                anchor_node=node,
+                anchor_node=live_node,
                 nodes=all_cvs_nodes,
                 selected_ids=[],
                 point_anchor=None,
@@ -1353,7 +1405,7 @@ async def execute_node_audio_clip(
                 id=sub_id,
                 canvas_id=canvas_id,
                 node_type="text",
-                title=f"{node.title or '音频'} · 音频字幕"[:200],
+                title=f"{live_node.title or '音频'} · 音频字幕"[:200],
                 status="done",
                 execution_mode="manual",
                 position_x=sub_x,
@@ -1384,14 +1436,14 @@ async def execute_node_audio_clip(
             sub_edge = CanvasEdge(
                 id=generate_id("edg"),
                 canvas_id=canvas_id,
-                source_node_id=node.id,
+                source_node_id=live_node.id,
                 target_node_id=sub_id,
             )
             db.add(sub_node)
             db.add(sub_edge)
             await db.flush()
 
-            parent_grp = _find_containing_group(node.id, all_cvs_nodes)
+            parent_grp = _find_containing_group(live_node.id, all_cvs_nodes)
             if parent_grp is not None:
                 gcfg = dict(parent_grp.config or {})
                 mids = list(gcfg.get("member_node_ids") or [])
@@ -1404,9 +1456,12 @@ async def execute_node_audio_clip(
                     _recompute_group_bounds(parent_grp, by_id_map)
                     updated_sub_grp = parent_grp
 
-        await db.commit()
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
 
-        if sub_node is not None:
+        if commit and sub_node is not None:
             try:
                 import app.api.v1.canvases as _canvases_api
 

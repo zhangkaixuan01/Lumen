@@ -6,7 +6,19 @@ import asyncio
 from pathlib import Path
 
 from app.core.config import Settings
+from app.storage.auth import normalize_storage_object_key
 from app.storage.base import StorageObjectTooLargeError, StorageProvider, StoredObject
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+def resolve_local_storage_root(raw_root: str | None) -> Path:
+    """Resolve local storage root consistently (relative paths anchor to `backend/` regardless of CWD)."""
+    cleaned = (raw_root or "").strip() or "./data/storage"
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (_BACKEND_DIR / candidate).resolve()
 
 
 def resolve_safe_local_path(root: Path, object_key: str) -> Path:
@@ -62,7 +74,7 @@ class LocalStorageProvider(StorageProvider):
     name = "local"
 
     def __init__(self, settings: Settings) -> None:
-        self.root = Path(settings.storage_local_root).resolve()
+        self.root = resolve_local_storage_root(settings.storage_local_root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.public_base_url = settings.storage_public_base_url.rstrip("/")
 
@@ -112,5 +124,7 @@ class LocalStorageProvider(StorageProvider):
         return await asyncio.to_thread(target.read_bytes)
 
     def get_public_url(self, object_key: str) -> str:
-        clean_key = object_key.lstrip("/")
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
         return f"{self.public_base_url}/{clean_key}"

@@ -37,7 +37,7 @@ from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.evals.sandbox_context import set_cached_spec_version_id
 from app.models.evals import AgentSpecVersion
-from app.providers.registry import ALLOWED_AGENT_SPECS, ModelRegistry
+from app.providers.registry import ALLOWED_AGENT_SPECS, get_model_registry
 
 logger = logging.getLogger(__name__)
 
@@ -100,9 +100,8 @@ def _extract_skills_surface() -> tuple[dict[str, Any], dict[str, str]]:
 
 
 def _extract_tools_surface() -> tuple[dict[str, Any], dict[str, str]]:
-    settings = get_settings()
     agent = build_unified_canvas_agent(
-        ModelRegistry(settings),
+        get_model_registry(),
         override_model=TestModel(),
     )
     toolset = getattr(agent, "_function_toolset", None)

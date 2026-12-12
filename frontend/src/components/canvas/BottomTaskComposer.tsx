@@ -80,6 +80,7 @@ import {
   type MediaQualityTier,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition, resolveViewportFlowRect } from '@/lib/viewportGeometry';
@@ -97,7 +98,6 @@ import {
   resolveThreadIdForRun,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
-import { useTeamStore } from '@/store/useTeamStore';
 import type {
   AgentClientAction,
   CharacterCardItem,
@@ -346,20 +346,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   getViewportCenter,
 }: BottomTaskComposerProps) {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
-  const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
-  const activeCanvasTeamId = useCanvasStore(
-    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.team_id ?? null,
-  );
-  const storeActiveTeamId = useTeamStore((s) => s.activeTeamId);
-  const teams = useTeamStore((s) => s.teams);
-  const activeTeamId =
-    activeSpaceType === 'team'
-      ? activeCanvasTeamId ||
-        storeActiveTeamId ||
-        teams.find((t) => t.is_default)?.id ||
-        teams[0]?.id ||
-        null
-      : null;
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
   const activeFolderName = useCanvasStore((s) => s.activeFolderName);
   const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
@@ -476,6 +462,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const [uploadingCount, setUploadingCount] = useState(0);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [lastFailedText, setLastFailedText] = useState<string | null>(null);
+  const [dismissedLiveKeys, setDismissedLiveKeys] = useState<Record<string, boolean>>({});
   const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
   const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
@@ -495,6 +482,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   useEffect(() => {
     uploadedAttachmentsByNodeIdRef.current.clear();
+    mentionLinkedNodesRef.current.clear();
+    mentionedCharacterIdsRef.current.clear();
+    setLastFailedText(null);
+    setDismissedLiveKeys({});
   }, [activeCanvasId]);
 
   const setText = useCallback(
@@ -536,6 +527,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   useEffect(() => {
     if (receptionOpen) {
+      stopDictation();
       setExpanded(false);
       setAtMatch(null);
       setModelPopoverOpen(false);
@@ -553,12 +545,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }
       });
     }
-  }, [expanded, receptionOpen]);
+  }, [expanded, receptionOpen, stopDictation]);
 
   useEscapeLayer(
     expanded && !receptionOpen && canvasToolMode !== 'annotate',
     () => {
       if (useRuntimeStore.getState().refPickSession) return false;
+      stopDictation();
       setExpanded(false);
       setAtMatch(null);
       return true;
@@ -734,15 +727,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   useEffect(() => {
     if (!canEditActiveCanvas) {
-      if (dictating) stopDictation({ discardPending: true });
+      stopDictation({ discardPending: true });
       setExpanded(false);
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
       setAtMatch(null);
     }
-  }, [canEditActiveCanvas, dictating, stopDictation]);
+  }, [canEditActiveCanvas, stopDictation]);
 
-  const [dismissedLiveKeys, setDismissedLiveKeys] = useState<Record<string, boolean>>({});
   const activeThreadId = useCanvasStore((s) => s.activeThreadId);
   const setActiveThreadId = useCanvasStore((s) => s.setActiveThreadId);
 
@@ -1077,7 +1069,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       explicitThreadId?: string;
     },
   ): Promise<boolean> => {
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
       return false;
@@ -1208,6 +1200,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         id: tempMsgId,
         role: 'user',
         content: clean,
+        isOptimistic: true,
         selectedNodeIds: selIds,
         ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         pointAnchor: anchor ?? undefined,
@@ -1383,10 +1376,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
             continue;
           }
-          const uploaded = await uploadAssetApi(file, {
-            spaceType: activeSpaceType,
-            teamId: activeTeamId,
-          });
+          const uploaded = await uploadAssetApi(file, resolveActiveCanvasUploadSpace());
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
             continue;
           }
@@ -1468,8 +1458,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       }
     },
     [
-      activeSpaceType,
-      activeTeamId,
       addNode,
       getViewportCenter,
       setComposerBanner,

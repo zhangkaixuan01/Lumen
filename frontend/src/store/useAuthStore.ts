@@ -1,5 +1,7 @@
 import { create } from 'zustand';
+import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import { type AuthUser, fetchCurrentUser, TOKEN_STORAGE_KEY } from '@/lib/api';
+import { stopActiveVoiceAsrSession } from '@/lib/voiceAsrCoordinator';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { type DeepSeekThinkingEffort, usePreferencesStore } from '@/store/usePreferencesStore';
@@ -7,6 +9,17 @@ import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 
 const USER_STORAGE_KEY = 'lumen_auth_user';
+
+function resetAllUserSessionStores(opts?: { preserveView?: boolean }): void {
+  stopActiveVoiceAsrSession();
+  useRequestEditModalStore.getState().closeRequestEditModal();
+  useNotificationStore.getState().resetNotifications();
+  useRuntimeStore.getState().resetRuntimeSession();
+  useCanvasStore.getState().resetCanvasSession(opts);
+  useTeamStore.getState().resetTeams();
+  usePreferencesStore.getState().resetAgentComposerDefaults();
+  usePreferencesStore.getState().resetUserSessionPreferences();
+}
 
 export type PendingIntent =
   | { type: 'enter_canvas'; canvasId?: string }
@@ -106,12 +119,17 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
   setCompletingPostAuth: (v) => set({ completingPostAuth: v }),
 
   setSession: (token, user) => {
+    const prevUser = get().user;
+    const isAccountSwitch = Boolean(prevUser && prevUser.id !== user.id);
+    if (isAccountSwitch) {
+      resetAllUserSessionStores({ preserveView: true });
+    }
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
     localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
     if (user?.preferences?.media_tier) {
       usePreferencesStore.getState().hydrateUserMediaTier(user.preferences.media_tier);
     }
-    set({ token, user });
+    set(isAccountSwitch ? { token, user, pendingIntent: null } : { token, user });
   },
 
   markPasswordChangeRequired: () => {
@@ -129,11 +147,7 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
   logout: () => {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     localStorage.removeItem(USER_STORAGE_KEY);
-    usePreferencesStore.getState().resetAgentComposerDefaults();
-    useTeamStore.getState().resetTeams();
-    useNotificationStore.getState().resetNotifications();
-    useRuntimeStore.getState().resetRuntimeSession();
-    useCanvasStore.getState().resetCanvasSession();
+    resetAllUserSessionStores();
     set({ token: null, user: null, pendingIntent: null, completingPostAuth: false });
   },
 
@@ -147,12 +161,23 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
     const run = (async () => {
       try {
         const freshUser = await fetchCurrentUser();
-        if (get().token !== token) return;
+        let storedToken: string | null = null;
+        try {
+          storedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+        } catch {
+          storedToken = null;
+        }
+        if (get().token !== token || storedToken !== token) return;
+        const prevUser = get().user;
+        const isAccountSwitch = Boolean(prevUser && prevUser.id !== freshUser.id);
+        if (isAccountSwitch) {
+          resetAllUserSessionStores();
+        }
         localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(freshUser));
         if (freshUser?.preferences?.media_tier) {
           usePreferencesStore.getState().hydrateUserMediaTier(freshUser.preferences.media_tier);
         }
-        set({ user: freshUser });
+        set(isAccountSwitch ? { user: freshUser, pendingIntent: null } : { user: freshUser });
       } catch (err) {
         if (get().token !== token) return;
         const status =
@@ -165,11 +190,7 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
         }
         localStorage.removeItem(TOKEN_STORAGE_KEY);
         localStorage.removeItem(USER_STORAGE_KEY);
-        usePreferencesStore.getState().resetAgentComposerDefaults();
-        useTeamStore.getState().resetTeams();
-        useNotificationStore.getState().resetNotifications();
-        useRuntimeStore.getState().resetRuntimeSession();
-        useCanvasStore.getState().resetCanvasSession();
+        resetAllUserSessionStores();
 
         const hash = typeof window !== 'undefined' ? window.location.hash : '';
         if (hash.startsWith('#share/')) {

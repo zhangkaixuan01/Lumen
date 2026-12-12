@@ -189,6 +189,9 @@ function AvatarCropModal({
 }) {
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const cropViewportRef = useRef<HTMLDivElement | null>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const imgRef = useRef<HTMLImageElement | null>(null);
   const dragStateRef = useRef<{
     pointerId: number;
@@ -221,6 +224,20 @@ function AvatarCropModal({
     },
     [source.naturalH, source.naturalW],
   );
+
+  useEffect(() => {
+    const el = cropViewportRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.08 : -0.08;
+      applyZoom(zoomRef.current + delta);
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+    };
+  }, [applyZoom]);
 
   const handleConfirmCrop = async () => {
     if (saving) return;
@@ -306,12 +323,8 @@ function AvatarCropModal({
         {/* Circular Interactive Crop Viewport */}
         <div className="my-5 flex flex-col items-center">
           <div
+            ref={cropViewportRef}
             style={{ width: CROP_VIEW_SIZE, height: CROP_VIEW_SIZE }}
-            onWheel={(e) => {
-              e.preventDefault();
-              const delta = e.deltaY < 0 ? 0.08 : -0.08;
-              applyZoom(zoom + delta);
-            }}
             onPointerDown={(e) => {
               if (saving) return;
               e.preventDefault();
@@ -698,6 +711,23 @@ function ProfileSection({
     }
   }, [user]);
 
+  const mountedRef = useRef(true);
+  const pendingProbeRef = useRef<{ probe: HTMLImageElement; objectUrl: string } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const pending = pendingProbeRef.current;
+      if (pending) {
+        pending.probe.onload = null;
+        pending.probe.onerror = null;
+        URL.revokeObjectURL(pending.objectUrl);
+        pendingProbeRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       if (cropSource?.objectUrl) {
@@ -726,9 +756,23 @@ function ProfileSection({
         showToast('头像图片大小不能超过 10MB', 'warning');
         return;
       }
+      if (pendingProbeRef.current) {
+        pendingProbeRef.current.probe.onload = null;
+        pendingProbeRef.current.probe.onerror = null;
+        URL.revokeObjectURL(pendingProbeRef.current.objectUrl);
+        pendingProbeRef.current = null;
+      }
       const objectUrl = URL.createObjectURL(file);
       const probe = new Image();
+      pendingProbeRef.current = { probe, objectUrl };
       probe.onload = () => {
+        if (pendingProbeRef.current?.objectUrl === objectUrl) {
+          pendingProbeRef.current = null;
+        }
+        if (!mountedRef.current) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
         setCropSource((prev) => {
           if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
           return {
@@ -740,7 +784,11 @@ function ProfileSection({
         });
       };
       probe.onerror = () => {
+        if (pendingProbeRef.current?.objectUrl === objectUrl) {
+          pendingProbeRef.current = null;
+        }
         URL.revokeObjectURL(objectUrl);
+        if (!mountedRef.current) return;
         showToast('无法读取该图片文件，请更换其他图片', 'warning');
       };
       probe.src = objectUrl;
@@ -1779,35 +1827,58 @@ function ProvidersSection({
     return () => onDirtyChange(false);
   }, [isDirty, onDirtyChange]);
 
+  const balanceReqSeqRef = useRef(0);
+  const volcengineCheckSeqRef = useRef(0);
+  const dashScopeCheckSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      balanceReqSeqRef.current += 1;
+      volcengineCheckSeqRef.current += 1;
+      dashScopeCheckSeqRef.current += 1;
+    };
+  }, []);
+
   const loadBalance = useCallback(async (draftKey?: string) => {
+    const seq = ++balanceReqSeqRef.current;
     setBalanceLoading(true);
     setBalanceError('');
     try {
       const res = await fetchDeepSeekBalanceApi(draftKey);
+      if (seq !== balanceReqSeqRef.current) return;
       setBalance(res);
     } catch (err) {
+      if (seq !== balanceReqSeqRef.current) return;
       setBalance(null);
       setBalanceError(err instanceof Error ? err.message : '查询余额失败');
     } finally {
-      setBalanceLoading(false);
+      if (seq === balanceReqSeqRef.current) {
+        setBalanceLoading(false);
+      }
     }
   }, []);
 
   const runVolcengineModelCheck = useCallback(async (draftKey?: string) => {
+    const seq = ++volcengineCheckSeqRef.current;
     setCheckLoading(true);
     setCheckError('');
     try {
       const res = await checkVolcengineModelsApi(draftKey);
+      if (seq !== volcengineCheckSeqRef.current) return;
       setModelCheck(res);
     } catch (err) {
+      if (seq !== volcengineCheckSeqRef.current) return;
       setModelCheck(null);
       setCheckError(err instanceof Error ? err.message : '检测模型开通状态失败');
     } finally {
-      setCheckLoading(false);
+      if (seq === volcengineCheckSeqRef.current) {
+        setCheckLoading(false);
+      }
     }
   }, []);
 
   const runDashScopeCheck = useCallback(async (draftKey?: string, draftEndpoint?: string) => {
+    const seq = ++dashScopeCheckSeqRef.current;
     setDashCheckLoading(true);
     setDashCheckError('');
     try {
@@ -1815,12 +1886,16 @@ function ProvidersSection({
         apiKey: draftKey,
         endpoint: draftEndpoint,
       });
+      if (seq !== dashScopeCheckSeqRef.current) return;
       setDashCheck(res);
     } catch (err) {
+      if (seq !== dashScopeCheckSeqRef.current) return;
       setDashCheck(null);
       setDashCheckError(err instanceof Error ? err.message : '检测阿里云百炼连通状态失败');
     } finally {
-      setDashCheckLoading(false);
+      if (seq === dashScopeCheckSeqRef.current) {
+        setDashCheckLoading(false);
+      }
     }
   }, []);
 
@@ -1839,14 +1914,20 @@ function ProvidersSection({
       if (next.deepseek_enabled) {
         void loadBalance();
       } else {
+        balanceReqSeqRef.current += 1;
+        setBalanceLoading(false);
         setBalance(null);
         setBalanceError('');
       }
       if (!next.ark_enabled) {
+        volcengineCheckSeqRef.current += 1;
+        setCheckLoading(false);
         setModelCheck(null);
         setCheckError('');
       }
       if (!next.dashscope_enabled) {
+        dashScopeCheckSeqRef.current += 1;
+        setDashCheckLoading(false);
         setDashCheck(null);
         setDashCheckError('');
       }

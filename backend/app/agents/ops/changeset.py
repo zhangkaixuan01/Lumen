@@ -6,6 +6,7 @@ import copy
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
+from urllib.parse import quote
 
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,13 +37,16 @@ from app.models.user import User
 from app.services.library_ops import (
     _sqlite_json_text_match_clause,
     can_modify_template,
+    ensure_user_asset_folder,
     get_user_team_ids,
     is_asset_owner,
     is_team_asset_visible,
     normalize_template_tags,
+    resolve_asset_team_id,
     soft_delete_asset_in_place,
 )
 from app.storage import get_storage_provider
+from app.storage.auth import extract_storage_object_key
 
 
 def new_changeset_entry_id() -> str:
@@ -178,6 +182,14 @@ def _revert_character_cards_diff(
     )
 
 
+def _asset_folder_pref_key(space_type: str, team_id: str | None = None) -> str:
+    eff_space = space_type if space_type in ("personal", "team") else "personal"
+    clean_tid = str(team_id or "").strip()
+    if eff_space == "team" and clean_tid:
+        return f"team:{clean_tid}"
+    return eff_space
+
+
 async def _cleanup_created_folder_if_empty(
     db: AsyncSession,
     *,
@@ -185,13 +197,16 @@ async def _cleanup_created_folder_if_empty(
     folder_name: str,
     space_type: str,
     is_pg: bool,
+    team_id: str | None = None,
 ) -> bool:
-    """Remove `folder_name` from `User.preferences['asset_folders'][space_type]` when no active asset uses it."""
+    """Remove `folder_name` from `User.preferences['asset_folders'][key]` when no active asset uses it."""
     clean = str(folder_name or "").strip()
     uid = str(user_id or "").strip()
     if not clean or not uid:
         return False
     eff_space = space_type if space_type in ("personal", "team") else "personal"
+    clean_tid = str(team_id or "").strip() or None
+    pref_key = _asset_folder_pref_key(eff_space, clean_tid)
 
     user_stmt = (
         select(User).where(User.id == uid).execution_options(populate_existing=True)
@@ -204,12 +219,23 @@ async def _cleanup_created_folder_if_empty(
 
     prefs = dict(user.preferences or {})
     by_space = dict(prefs.get("asset_folders") or {})
-    existing_folders = list(by_space.get(eff_space) or [])
+    target_key = pref_key
+    existing_folders = list(by_space.get(target_key) or [])
+    if clean not in existing_folders and target_key != eff_space:
+        legacy_folders = list(by_space.get(eff_space) or [])
+        if clean in legacy_folders:
+            target_key = eff_space
+            existing_folders = legacy_folders
     if clean not in existing_folders:
         return False
 
     # Check whether any non-deleted visible/owned asset still references this folder in `eff_space`
     accessible_tids = await get_user_team_ids(db, uid) if eff_space == "team" else set()
+    effective_tids = (
+        ({clean_tid} if clean_tid in accessible_tids else set())
+        if (eff_space == "team" and clean_tid)
+        else accessible_tids
+    )
     canvas_cache: dict[str, Canvas | None] = {}
 
     stmt = select(Asset)
@@ -239,13 +265,13 @@ async def _cleanup_created_folder_if_empty(
     )
     if eff_space == "team":
         team_canvas_ids: set[str] = set()
-        if accessible_tids:
+        if effective_tids:
             team_canvas_ids = set(
                 (
                     await db.scalars(
                         select(Canvas.id).where(
                             Canvas.space_type == "team",
-                            Canvas.team_id.in_(accessible_tids),
+                            Canvas.team_id.in_(effective_tids),
                         )
                     )
                 ).all()
@@ -254,16 +280,16 @@ async def _cleanup_created_folder_if_empty(
         all_cand_cids = team_canvas_ids | owned_canvas_ids
         if all_cand_cids:
             tenant_clauses.append(Asset.canvas_id.in_(all_cand_cids))
-        if accessible_tids:
+        if effective_tids:
             if is_pg:
                 tenant_clauses.append(
-                    Asset.meta.op("->>")("team_id").in_(list(accessible_tids))
+                    Asset.meta.op("->>")("team_id").in_(list(effective_tids))
                 )
-            elif len(accessible_tids) <= 40:
+            elif len(effective_tids) <= 40:
                 tenant_clauses.extend(
-                    cast(Asset.meta, String).contains(tid) for tid in accessible_tids
+                    cast(Asset.meta, String).contains(tid) for tid in effective_tids
                 )
-        if is_pg or len(accessible_tids) <= 40:
+        if is_pg or len(effective_tids) <= 40:
             stmt = stmt.where(or_(*tenant_clauses))
     else:
         if owned_canvas_ids:
@@ -281,18 +307,24 @@ async def _cleanup_created_folder_if_empty(
         item_space = str(m.get("space_type") or "personal")
         if item_space != eff_space or str(m.get("folder") or "") != clean:
             continue
+        if eff_space == "team" and clean_tid:
+            resolved_tid = await resolve_asset_team_id(
+                db, ast, m, canvas_cache=canvas_cache
+            )
+            if resolved_tid is not None and resolved_tid != clean_tid:
+                continue
         if await is_asset_owner(db, ast, m, uid, canvas_cache=canvas_cache):
             return False
         if eff_space == "team" and await is_team_asset_visible(
             db,
             ast,
             m,
-            accessible_tids=accessible_tids,
+            accessible_tids=effective_tids,
             canvas_cache=canvas_cache,
         ):
             return False
 
-    by_space[eff_space] = [f for f in existing_folders if f != clean]
+    by_space[target_key] = [f for f in existing_folders if f != clean]
     prefs["asset_folders"] = by_space
     user.preferences = prefs
     flag_modified(user, "preferences")
@@ -455,8 +487,11 @@ async def execute_confirmed_delete(
             if is_pg:
                 t_stmt = t_stmt.with_for_update()
             target_templates = list((await db.scalars(t_stmt)).all())
+            accessible_tids_del = await get_user_team_ids(db, eff_actor)
             for tpl in target_templates:
-                if not can_modify_template(tpl, eff_actor):
+                if not can_modify_template(
+                    tpl, eff_actor, accessible_team_ids=accessible_tids_del
+                ):
                     detail = (
                         "系统预置模板不可删除"
                         if tpl.space_type == "public"
@@ -1925,12 +1960,13 @@ async def revert_run_changeset(
                         if str(ast_meta_c.get("space_type") or "personal") == "team"
                         else "personal"
                     )
-                    if (
-                        entry.get("created_storage_object")
-                        and ast.object_key
-                        and not str(ast.object_key).startswith("node/")
-                    ):
-                        pending_storage_deletes.append(str(ast.object_key))
+                    if entry.get("created_storage_object"):
+                        if ast.object_key and not str(ast.object_key).startswith("node/"):
+                            pending_storage_deletes.append(str(ast.object_key))
+                        for extra_key in list(entry.get("created_object_keys") or []):
+                            ek = str(extra_key or "").strip()
+                            if ek and not ek.startswith("node/"):
+                                pending_storage_deletes.append(ek)
                     await db.delete(ast)
                     await db.flush()
                     if (
@@ -1939,12 +1975,17 @@ async def revert_run_changeset(
                         and entry.get("folder_name")
                     ):
                         fld_sp_c = str(entry.get("folder_space_type") or "personal")
+                        fld_tid_c = (
+                            str(entry.get("team_id") or ast_meta_c.get("team_id") or "").strip()
+                            or None
+                        )
                         await _cleanup_created_folder_if_empty(
                             db,
                             user_id=ast_uid or run_uid_rev,
                             folder_name=str(entry.get("folder_name") or ""),
                             space_type=fld_sp_c,
                             is_pg=is_pg,
+                            team_id=fld_tid_c,
                         )
                         reverted_asset_spaces.add(
                             "team" if fld_sp_c == "team" else "personal"
@@ -2049,25 +2090,29 @@ async def revert_run_changeset(
                     else ""
                 ) or run_uid_rev
                 fld_sp_u = str(entry.get("folder_space_type") or "personal")
+                fld_tid_u = (
+                    str(entry.get("team_id") or cur_ast_meta.get("team_id") or "").strip() or None
+                )
                 await _cleanup_created_folder_if_empty(
                     db,
                     user_id=uid_for_fld,
                     folder_name=str(entry.get("folder_name") or ""),
                     space_type=fld_sp_u,
                     is_pg=is_pg,
+                    team_id=fld_tid_u,
                 )
                 reverted_asset_spaces.add("team" if fld_sp_u == "team" else "personal")
             reverted_asset_spaces.add(
                 "team"
-                if (
-                    str(cur_ast_meta.get("space_type") or "personal") == "team"
-                    or (
-                        restored_meta is not None
-                        and str(restored_meta.get("space_type") or "personal") == "team"
-                    )
-                )
+                if str(cur_ast_meta.get("space_type") or "personal").strip().lower() == "team"
                 else "personal"
             )
+            if restored_meta is not None:
+                reverted_asset_spaces.add(
+                    "team"
+                    if str(restored_meta.get("space_type") or "personal").strip().lower() == "team"
+                    else "personal"
+                )
             reverted_library_assets = True
             reverted_count += 1
 
@@ -2196,6 +2241,7 @@ async def revert_run_changeset(
                     )
                 has_actor_skipped = True
                 continue
+            tid_f = str(entry.get("team_id") or "").strip() or None
             if action_f == "create":
                 if entry.get("created_new", True) and uid_f and folder_name_f:
                     removed_empty = await _cleanup_created_folder_if_empty(
@@ -2204,6 +2250,7 @@ async def revert_run_changeset(
                         folder_name=folder_name_f,
                         space_type=eff_sp_f,
                         is_pg=is_pg,
+                        team_id=tid_f,
                     )
                     if removed_empty:
                         reverted_asset_spaces.add(eff_sp_f)
@@ -2212,29 +2259,60 @@ async def revert_run_changeset(
             elif action_f == "delete" and folder_name_f:
                 restored_folder_any = False
                 if entry.get("had_pref_entry") and uid_f:
-                    u_stmt = (
-                        select(User)
-                        .where(User.id == uid_f)
-                        .execution_options(populate_existing=True)
-                    )
-                    if is_pg:
-                        u_stmt = u_stmt.with_for_update()
-                    u_row = await db.scalar(u_stmt)
-                    if u_row is not None:
-                        prefs = dict(u_row.preferences or {})
-                        by_space = dict(prefs.get("asset_folders") or {})
-                        cur_f = list(by_space.get(eff_sp_f) or [])
-                        if folder_name_f not in cur_f:
-                            cur_f.append(folder_name_f)
-                            by_space[eff_sp_f] = cur_f
-                            prefs["asset_folders"] = by_space
-                            u_row.preferences = prefs
-                            flag_modified(u_row, "preferences")
-                            restored_folder_any = True
+                    import inspect as _inspect
+
+                    ensure_params = _inspect.signature(ensure_user_asset_folder).parameters
+                    if "team_id" in ensure_params:
+                        try:
+                            _, created_back = await ensure_user_asset_folder(
+                                db,
+                                uid_f,
+                                folder_name_f,
+                                space_type=eff_sp_f,
+                                team_id=tid_f,
+                                commit=False,
+                            )
+                            if created_back:
+                                restored_folder_any = True
+                        except ValueError:
+                            pass
+                    else:
+                        u_stmt = (
+                            select(User)
+                            .where(User.id == uid_f)
+                            .execution_options(populate_existing=True)
+                        )
+                        if is_pg:
+                            u_stmt = u_stmt.with_for_update()
+                        u_row = await db.scalar(u_stmt)
+                        if u_row is not None:
+                            prefs = dict(u_row.preferences or {})
+                            by_space = dict(prefs.get("asset_folders") or {})
+                            pref_key = _asset_folder_pref_key(eff_sp_f, tid_f)
+                            cur_f = list(by_space.get(pref_key) or [])
+                            if folder_name_f not in cur_f:
+                                cur_f.append(folder_name_f)
+                                by_space[pref_key] = cur_f
+                                prefs["asset_folders"] = by_space
+                                u_row.preferences = prefs
+                                flag_modified(u_row, "preferences")
+                                restored_folder_any = True
                 for aff_aid in list(entry.get("affected_asset_ids") or []):
                     aff_ast = await db.get(Asset, str(aff_aid))
                     if aff_ast is not None:
                         ameta = dict(aff_ast.meta or {})
+                        if aff_ast.id in conflicted_asset_ids:
+                            skip_key = f"asset:{aff_ast.id}"
+                            if skip_key not in skipped_recorded:
+                                skipped_recorded.add(skip_key)
+                                skipped.append(
+                                    {
+                                        "node_id": skip_key,
+                                        "title": str(ameta.get("title") or aff_ast.id),
+                                        "reason": "之后被手动修改过，已跳过",
+                                    }
+                                )
+                            continue
                         if (
                             ameta.get("folder") is None
                             and str(ameta.get("space_type") or "personal") == eff_sp_f
@@ -2282,6 +2360,40 @@ async def revert_run_changeset(
                         for c in list(f_settings.get("character_cards") or [])
                         if isinstance(c, dict)
                     ]
+                    expected_card_ts_f = str(entry.get("after_updated_at") or "").strip()
+                    card_id_f = str(entry.get("card_id") or "").strip()
+                    if kind == "upsert_character_card" and expected_card_ts_f and card_id_f:
+                        cur_match_f = next(
+                            (
+                                c
+                                for c in cur_f_cards
+                                if str(c.get("id") or "").strip() == card_id_f
+                            ),
+                            None,
+                        )
+                        cur_ts_f = (
+                            str(cur_match_f.get("updated_at") or "").strip()
+                            if isinstance(cur_match_f, dict)
+                            else ""
+                        )
+                        if cur_match_f is not None and cur_ts_f and cur_ts_f != expected_card_ts_f:
+                            card_title = str(
+                                cur_match_f.get("name")
+                                or (entry.get("before_card") or {}).get("name")
+                                or card_id_f
+                                or "角色卡"
+                            )
+                            skip_key = f"character_card:{fld.id}:{card_id_f}"
+                            if skip_key not in skipped_recorded:
+                                skipped_recorded.add(skip_key)
+                                skipped.append(
+                                    {
+                                        "node_id": skip_key,
+                                        "title": f"角色卡「{card_title}」",
+                                        "reason": "之后被手动修改过，已跳过",
+                                    }
+                                )
+                            continue
                     updated_f_cards, conflicted_f_card = _revert_character_cards_diff(
                         cur_f_cards, entry
                     )
@@ -2314,6 +2426,40 @@ async def revert_run_changeset(
                     for c in list(c_settings.get("character_cards") or [])
                     if isinstance(c, dict)
                 ]
+                expected_card_ts_c = str(entry.get("after_updated_at") or "").strip()
+                card_id_c = str(entry.get("card_id") or "").strip()
+                if kind == "upsert_character_card" and expected_card_ts_c and card_id_c:
+                    cur_match_c = next(
+                        (
+                            c
+                            for c in cur_c_cards
+                            if str(c.get("id") or "").strip() == card_id_c
+                        ),
+                        None,
+                    )
+                    cur_ts_c = (
+                        str(cur_match_c.get("updated_at") or "").strip()
+                        if isinstance(cur_match_c, dict)
+                        else ""
+                    )
+                    if cur_match_c is not None and cur_ts_c and cur_ts_c != expected_card_ts_c:
+                        card_title = str(
+                            cur_match_c.get("name")
+                            or (entry.get("before_card") or {}).get("name")
+                            or card_id_c
+                            or "角色卡"
+                        )
+                        skip_key = f"character_card:{canvas.id}:{card_id_c}"
+                        if skip_key not in skipped_recorded:
+                            skipped_recorded.add(skip_key)
+                            skipped.append(
+                                {
+                                    "node_id": skip_key,
+                                    "title": f"角色卡「{card_title}」",
+                                    "reason": "之后被手动修改过，已跳过",
+                                }
+                            )
+                        continue
                 updated_c_cards, conflicted_c_card = _revert_character_cards_diff(
                     cur_c_cards, entry
                 )
@@ -2402,16 +2548,56 @@ async def revert_run_changeset(
                 r_out = dict(r_nd.output or {})
                 if r_out.get("object_key"):
                     referenced_keys.add(str(r_out["object_key"]))
+                if r_out.get("thumbnail_url"):
+                    th_k = extract_storage_object_key(str(r_out["thumbnail_url"]), storage=storage)
+                    if th_k:
+                        referenced_keys.add(th_k)
                 for r_ver in list(r_out.get("versions") or []):
-                    if isinstance(r_ver, dict) and r_ver.get("object_key"):
-                        referenced_keys.add(str(r_ver["object_key"]))
+                    if isinstance(r_ver, dict):
+                        if r_ver.get("object_key"):
+                            referenced_keys.add(str(r_ver["object_key"]))
+                        if r_ver.get("thumbnail_url"):
+                            th_vk = extract_storage_object_key(
+                                str(r_ver["thumbnail_url"]), storage=storage
+                            )
+                            if th_vk:
+                                referenced_keys.add(th_vk)
             for del_key in dict.fromkeys(pending_storage_deletes):
-                if del_key in referenced_keys:
+                norm_del_key = (
+                    extract_storage_object_key(object_key=del_key, storage=storage) or del_key
+                )
+                if del_key in referenced_keys or norm_del_key in referenced_keys:
                     continue
                 other_ast = await db.scalar(
                     select(Asset.id).where(Asset.object_key == del_key).limit(1)
                 )
                 if other_ast is not None:
+                    continue
+                encoded_del_key = quote(norm_del_key, safe="/")
+                thumb_cond = (
+                    or_(
+                        Asset.thumbnail_url.contains(norm_del_key),
+                        Asset.thumbnail_url.contains(encoded_del_key),
+                    )
+                    if encoded_del_key != norm_del_key
+                    else Asset.thumbnail_url.contains(norm_del_key)
+                )
+                thumb_candidates = list(
+                    (
+                        await db.scalars(
+                            select(Asset.thumbnail_url).where(
+                                Asset.thumbnail_url.is_not(None),
+                                thumb_cond,
+                            )
+                        )
+                    ).all()
+                )
+                if any(
+                    extract_storage_object_key(str(cand_url), storage=storage)
+                    in (del_key, norm_del_key)
+                    for cand_url in thumb_candidates
+                    if cand_url
+                ):
                     continue
                 try:
                     await storage.delete(del_key)
@@ -2457,38 +2643,38 @@ async def revert_run_changeset(
 
     ev_req_uid_rev = clean_actor or run_uid_rev or None
     if reverted_library_assets:
-        ev_asset_space = "team" if "team" in reverted_asset_spaces else "personal"
-        await _safe_publish(
-            locked_run.canvas_id,
-            CanvasEvent(
-                type="library.assets.updated",
-                canvas_id=locked_run.canvas_id,
-                run_id=locked_run.id,
-                thread_id=locked_run.thread_id,
-                data={
-                    "action": "revert",
-                    "space_type": ev_asset_space,
-                    "requester_user_id": ev_req_uid_rev,
-                },
-            ),
-        )
+        for ev_asset_space in sorted(reverted_asset_spaces or {"personal"}):
+            await _safe_publish(
+                locked_run.canvas_id,
+                CanvasEvent(
+                    type="library.assets.updated",
+                    canvas_id=locked_run.canvas_id,
+                    run_id=locked_run.id,
+                    thread_id=locked_run.thread_id,
+                    data={
+                        "action": "revert",
+                        "space_type": ev_asset_space,
+                        "requester_user_id": ev_req_uid_rev,
+                    },
+                ),
+            )
 
     if reverted_library_templates:
-        ev_tpl_space = "team" if "team" in reverted_template_spaces else "personal"
-        await _safe_publish(
-            locked_run.canvas_id,
-            CanvasEvent(
-                type="library.templates.updated",
-                canvas_id=locked_run.canvas_id,
-                run_id=locked_run.id,
-                thread_id=locked_run.thread_id,
-                data={
-                    "action": "revert",
-                    "space_type": ev_tpl_space,
-                    "requester_user_id": ev_req_uid_rev,
-                },
-            ),
-        )
+        for ev_tpl_space in sorted(reverted_template_spaces or {"personal"}):
+            await _safe_publish(
+                locked_run.canvas_id,
+                CanvasEvent(
+                    type="library.templates.updated",
+                    canvas_id=locked_run.canvas_id,
+                    run_id=locked_run.id,
+                    thread_id=locked_run.thread_id,
+                    data={
+                        "action": "revert",
+                        "space_type": ev_tpl_space,
+                        "requester_user_id": ev_req_uid_rev,
+                    },
+                ),
+            )
 
     if reverted_comments is not None:
         await _safe_publish(

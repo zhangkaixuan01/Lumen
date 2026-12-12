@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { TOKEN_STORAGE_KEY, wsBaseUrl } from '@/api/client';
+import { claimActiveVoiceAsr, releaseActiveVoiceAsr } from '@/lib/voiceAsrCoordinator';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
@@ -23,6 +24,9 @@ export interface UseVoiceAsrOptions {
 
 function downsampleTo16kPcm16(input: Float32Array, inputSampleRate: number): ArrayBuffer {
   const targetRate = 16000;
+  if (input.length === 0) {
+    return new Int16Array(0).buffer;
+  }
   if (inputSampleRate === targetRate) {
     const pcm16 = new Int16Array(input.length);
     for (let i = 0; i < input.length; i += 1) {
@@ -34,6 +38,18 @@ function downsampleTo16kPcm16(input: Float32Array, inputSampleRate: number): Arr
   const ratio = inputSampleRate / targetRate;
   const newLength = Math.max(1, Math.round(input.length / ratio));
   const pcm16 = new Int16Array(newLength);
+  if (inputSampleRate < targetRate) {
+    for (let i = 0; i < newLength; i += 1) {
+      const srcPos = i * ratio;
+      const idx0 = Math.min(input.length - 1, Math.floor(srcPos));
+      const idx1 = Math.min(input.length - 1, idx0 + 1);
+      const frac = srcPos - idx0;
+      const sample = input[idx0] * (1 - frac) + input[idx1] * frac;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    }
+    return pcm16.buffer;
+  }
   let offsetResult = 0;
   let offsetBuffer = 0;
   while (offsetResult < pcm16.length) {
@@ -44,7 +60,8 @@ function downsampleTo16kPcm16(input: Float32Array, inputSampleRate: number): Arr
       accum += input[i];
       count += 1;
     }
-    const sample = count > 0 ? accum / count : 0;
+    const sample =
+      count > 0 ? accum / count : input[Math.min(input.length - 1, offsetBuffer)];
     const clamped = Math.max(-1, Math.min(1, sample));
     pcm16[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
     offsetResult += 1;
@@ -76,12 +93,19 @@ export function useVoiceAsr({
   const wsRef = useRef<WebSocket | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const closingGracefullyRef = useRef(false);
+  const connectingRef = useRef(false);
+  const unmountedRef = useRef(false);
   const stoppedTextSnapshotRef = useRef<string | null>(null);
   const lastEmittedTextRef = useRef<string | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const speechRecRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
+  const stopDictationRef = useRef<(opts?: { discardPending?: boolean }) => void>(() => {});
+  const coordinatorStopRef = useRef<() => void>(() => {
+    stopDictationRef.current({ discardPending: true });
+  });
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -91,6 +115,14 @@ export function useVoiceAsr({
   }, []);
 
   const stopAudioCapture = useCallback(() => {
+    if (sourceRef.current) {
+      try {
+        sourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      sourceRef.current = null;
+    }
     if (processorRef.current) {
       processorRef.current.onaudioprocess = null;
       try {
@@ -113,6 +145,7 @@ export function useVoiceAsr({
   }, []);
 
   const hardCleanupStreaming = useCallback(() => {
+    connectingRef.current = false;
     clearCloseTimer();
     closingGracefullyRef.current = false;
     stoppedTextSnapshotRef.current = null;
@@ -127,10 +160,14 @@ export function useVoiceAsr({
         // ignore
       }
     }
+    releaseActiveVoiceAsr(coordinatorStopRef.current);
   }, [clearCloseTimer, stopAudioCapture]);
 
   const stopDictation = useCallback(
     (opts?: { discardPending?: boolean }) => {
+      const wasConnecting = connectingRef.current;
+      connectingRef.current = false;
+      releaseActiveVoiceAsr(coordinatorStopRef.current);
       if (speechRecRef.current) {
         const rec = speechRecRef.current;
         speechRecRef.current = null;
@@ -143,7 +180,7 @@ export function useVoiceAsr({
           // ignore
         }
       }
-      if (opts?.discardPending) {
+      if (opts?.discardPending || wasConnecting) {
         hardCleanupStreaming();
         setDictating(false);
         return;
@@ -185,9 +222,14 @@ export function useVoiceAsr({
     },
     [clearCloseTimer, hardCleanupStreaming, stopAudioCapture],
   );
+  stopDictationRef.current = stopDictation;
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      connectingRef.current = false;
+      releaseActiveVoiceAsr(coordinatorStopRef.current);
       if (speechRecRef.current) {
         const rec = speechRecRef.current;
         speechRecRef.current = null;
@@ -205,6 +247,8 @@ export function useVoiceAsr({
   }, [hardCleanupStreaming]);
 
   const startBrowserFallback = useCallback((): boolean => {
+    if (unmountedRef.current) return false;
+    claimActiveVoiceAsr(coordinatorStopRef.current);
     const SpeechRec =
       (
         window as unknown as {
@@ -219,6 +263,7 @@ export function useVoiceAsr({
       ).webkitSpeechRecognition;
 
     if (!SpeechRec) {
+      releaseActiveVoiceAsr(coordinatorStopRef.current);
       useRuntimeStore.getState().setComposerBanner({
         kind: 'error',
         text: unsupportedMessage,
@@ -251,12 +296,14 @@ export function useVoiceAsr({
         if (speechRecRef.current === rec) {
           speechRecRef.current = null;
         }
+        releaseActiveVoiceAsr(coordinatorStopRef.current);
         setDictating(false);
       };
       rec.onerror = () => {
         if (speechRecRef.current === rec) {
           speechRecRef.current = null;
         }
+        releaseActiveVoiceAsr(coordinatorStopRef.current);
         setDictating(false);
       };
       speechRecRef.current = rec;
@@ -265,6 +312,8 @@ export function useVoiceAsr({
       rec.start();
       return true;
     } catch {
+      speechRecRef.current = null;
+      releaseActiveVoiceAsr(coordinatorStopRef.current);
       setDictating(false);
       return false;
     }
@@ -272,6 +321,7 @@ export function useVoiceAsr({
 
   const startWebSocketPcmAsr = useCallback(async () => {
     hardCleanupStreaming();
+    if (unmountedRef.current) return;
 
     const cur = getCurrentTextRef.current?.().trim() ?? '';
     baseTextRef.current = cur ? `${cur} ` : '';
@@ -286,6 +336,9 @@ export function useVoiceAsr({
       return;
     }
 
+    connectingRef.current = true;
+    claimActiveVoiceAsr(coordinatorStopRef.current);
+
     let openedAndStreaming = false;
     const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
     const activeCanvasId = useCanvasStore.getState().activeCanvasId?.trim() || '';
@@ -298,9 +351,11 @@ export function useVoiceAsr({
     wsRef.current = ws;
 
     ws.onopen = async () => {
-      if (wsRef.current !== ws || closingGracefullyRef.current) return;
+      if (wsRef.current !== ws || closingGracefullyRef.current || unmountedRef.current) return;
+      let mediaStream: MediaStream | null = null;
+      let audioCtx: AudioContext | null = null;
       try {
-        const mediaStream = await navigator.mediaDevices.getUserMedia({
+        mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             channelCount: 1,
             sampleRate: 16000,
@@ -308,31 +363,79 @@ export function useVoiceAsr({
             noiseSuppression: true,
           },
         });
-        if (wsRef.current !== ws || closingGracefullyRef.current) {
+        if (wsRef.current !== ws || closingGracefullyRef.current || unmountedRef.current) {
           for (const t of mediaStream.getTracks()) t.stop();
           return;
         }
         streamRef.current = mediaStream;
-        const audioCtx = new AudioCtxCtor({ sampleRate: 16000 });
+        audioCtx = new AudioCtxCtor();
         audioCtxRef.current = audioCtx;
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume();
+        }
+        if (wsRef.current !== ws || closingGracefullyRef.current || unmountedRef.current) {
+          for (const t of mediaStream.getTracks()) t.stop();
+          if (streamRef.current === mediaStream) streamRef.current = null;
+          void audioCtx.close().catch(() => {});
+          if (audioCtxRef.current === audioCtx) audioCtxRef.current = null;
+          return;
+        }
         const source = audioCtx.createMediaStreamSource(mediaStream);
+        sourceRef.current = source;
         const processor = audioCtx.createScriptProcessor(4096, 1, 1);
         processorRef.current = processor;
 
         processor.onaudioprocess = (ev) => {
           if (ws.readyState !== WebSocket.OPEN || closingGracefullyRef.current) return;
           const inputData = ev.inputBuffer.getChannelData(0);
-          const pcmBuffer = downsampleTo16kPcm16(inputData, audioCtx.sampleRate);
+          const pcmBuffer = downsampleTo16kPcm16(inputData, audioCtx!.sampleRate);
           ws.send(pcmBuffer);
         };
 
         source.connect(processor);
         processor.connect(audioCtx.destination);
+        connectingRef.current = false;
         openedAndStreaming = true;
         setDictating(true);
         onStartedRef.current?.();
-      } catch {
+      } catch (err) {
+        const wasCancelled =
+          wsRef.current !== ws || closingGracefullyRef.current || unmountedRef.current;
+        if (mediaStream) {
+          for (const t of mediaStream.getTracks()) t.stop();
+        }
+        if (audioCtx) {
+          void audioCtx.close().catch(() => {});
+        }
         hardCleanupStreaming();
+        if (wasCancelled) {
+          if (!unmountedRef.current) setDictating(false);
+          return;
+        }
+        const errName =
+          err && typeof err === 'object' && 'name' in err
+            ? String((err as { name?: unknown }).name)
+            : '';
+        if (
+          errName === 'NotAllowedError' ||
+          errName === 'PermissionDeniedError' ||
+          errName === 'NotFoundError' ||
+          errName === 'NotReadableError'
+        ) {
+          const msg =
+            errName === 'NotFoundError'
+              ? '未检测到可用的麦克风设备，请检查麦克风连接后重试'
+              : errName === 'NotReadableError'
+                ? '麦克风正被其他应用占用或无法读取，请释放后重试'
+                : '麦克风权限被拒绝，请在浏览器地址栏允许访问麦克风后重试';
+          useRuntimeStore.getState().setComposerBanner({
+            kind: 'error',
+            text: msg,
+          });
+          useRuntimeStore.getState().showToast(msg, 'warning');
+          setDictating(false);
+          return;
+        }
         startBrowserFallback();
       }
     };
@@ -349,14 +452,14 @@ export function useVoiceAsr({
         if (payload.error) {
           const wasGracefulClosing = closingGracefullyRef.current;
           hardCleanupStreaming();
-          if (!openedAndStreaming && !wasGracefulClosing) {
+          if (!openedAndStreaming && !wasGracefulClosing && !unmountedRef.current) {
             startBrowserFallback();
           } else {
             useRuntimeStore.getState().setComposerBanner({
               kind: 'error',
               text: payload.error,
             });
-            setDictating(false);
+            if (!unmountedRef.current) setDictating(false);
           }
           return;
         }
@@ -380,7 +483,7 @@ export function useVoiceAsr({
         }
         if (payload.is_final) {
           hardCleanupStreaming();
-          setDictating(false);
+          if (!unmountedRef.current) setDictating(false);
         }
       } catch {
         // ignore non-JSON frames
@@ -391,9 +494,9 @@ export function useVoiceAsr({
       if (wsRef.current !== ws) return;
       const wasGracefulClosing = closingGracefullyRef.current;
       hardCleanupStreaming();
-      if (!openedAndStreaming && !wasGracefulClosing) {
+      if (!openedAndStreaming && !wasGracefulClosing && !unmountedRef.current) {
         startBrowserFallback();
-      } else {
+      } else if (!unmountedRef.current) {
         setDictating(false);
       }
     };
@@ -413,7 +516,7 @@ export function useVoiceAsr({
           }
         }
         hardCleanupStreaming();
-        setDictating(false);
+        if (!unmountedRef.current) setDictating(false);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent(
@@ -426,9 +529,9 @@ export function useVoiceAsr({
       if (wsRef.current === ws) {
         const wasGracefulClosing = closingGracefullyRef.current;
         hardCleanupStreaming();
-        if (!openedAndStreaming && !wasGracefulClosing) {
+        if (!openedAndStreaming && !wasGracefulClosing && !unmountedRef.current) {
           startBrowserFallback();
-        } else {
+        } else if (!unmountedRef.current) {
           setDictating(false);
         }
       }
@@ -446,8 +549,8 @@ export function useVoiceAsr({
   }, [startBrowserFallback, startWebSocketPcmAsr, stopDictation]);
 
   const toggleDictation = useCallback(() => {
-    if (dictating) {
-      stopDictation();
+    if (dictating || connectingRef.current) {
+      stopDictation({ discardPending: connectingRef.current && !dictating });
       return;
     }
     startDictation();

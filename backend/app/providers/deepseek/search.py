@@ -12,14 +12,16 @@ import contextlib
 import ipaddress
 import math
 import time
+import weakref
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from httpx import AsyncClient as _RealHttpxAsyncClient
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -33,26 +35,63 @@ _SEARCH_QPS_LIMIT = 50
 _FETCH_QPS_LIMIT = 15
 _RATE_WINDOW_SEC = 1.01
 _SEARCH_TIMESTAMPS: deque[float] = deque()
-_SEARCH_LOCK_BY_LOOP: dict[int, asyncio.Lock] = {}
+_SEARCH_LOCK_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 _FETCH_TIMESTAMPS: deque[float] = deque()
-_FETCH_LOCK_BY_LOOP: dict[int, asyncio.Lock] = {}
+_FETCH_LOCK_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_TRANSIENT_RETRIES = 2
+_SEARCH_HTTP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, _RealHttpxAsyncClient
+] = weakref.WeakKeyDictionary()
+
+
+async def aclose_deepseek_search_clients() -> None:
+    """Close pooled DeepSeek Search/Fetch HTTP client bound to the current running event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    cli = _SEARCH_HTTP_CLIENTS_BY_LOOP.pop(loop, None)
+    if cli is not None and not cli.is_closed:
+        with contextlib.suppress(Exception):
+            await cli.aclose()
+
+
+@contextlib.asynccontextmanager
+async def _borrow_search_http_client(timeout: float) -> AsyncIterator[httpx.AsyncClient]:
+    if httpx.AsyncClient is not _RealHttpxAsyncClient:
+        async with httpx.AsyncClient(
+            timeout=timeout, trust_env=False, follow_redirects=False
+        ) as temp_client:
+            yield temp_client
+        return
+    loop = asyncio.get_running_loop()
+    client = _SEARCH_HTTP_CLIENTS_BY_LOOP.get(loop)
+    if client is None or client.is_closed:
+        client = _RealHttpxAsyncClient(
+            timeout=httpx.Timeout(connect=15.0, read=35.0, write=30.0, pool=15.0),
+            trust_env=False,
+            follow_redirects=False,
+        )
+        _SEARCH_HTTP_CLIENTS_BY_LOOP[loop] = client
+    yield client
 
 
 async def _acquire_rate_slot(
     timestamps: deque[float],
-    lock_by_loop: dict[int, asyncio.Lock],
+    lock_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock],
     qps_limit: int,
 ) -> None:
     """Process-wide sliding-window rate limiter (`qps_limit` requests per `1.01s`)."""
-    loop_id = id(asyncio.get_running_loop())
-    lock = lock_by_loop.get(loop_id)
+    loop = asyncio.get_running_loop()
+    lock = lock_by_loop.get(loop)
     if lock is None:
-        if len(lock_by_loop) > 16:
-            lock_by_loop.clear()
         lock = asyncio.Lock()
-        lock_by_loop[loop_id] = lock
+        lock_by_loop[loop] = lock
 
     while True:
         async with lock:
@@ -234,11 +273,13 @@ async def call_deepseek_search_api(
     last_http_status: int | None = None
     body: Any = None
     try:
-        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+        async with _borrow_search_http_client(30.0) as client:
             for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
                 await _acquire_search_rate_slot()
                 try:
-                    resp = await client.post(endpoint, headers=headers, json=payload)
+                    resp = await client.post(
+                        endpoint, headers=headers, json=payload, timeout=30.0
+                    )
                 except (
                     httpx.TimeoutException,
                     httpx.ConnectError,
@@ -366,11 +407,13 @@ async def call_deepseek_fetch_api(
     body: Any = None
     early_result: dict[str, str] | None = None
     try:
-        async with httpx.AsyncClient(timeout=35.0, trust_env=False) as client:
+        async with _borrow_search_http_client(35.0) as client:
             for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
                 await _acquire_fetch_rate_slot()
                 try:
-                    resp = await client.post(endpoint, headers=headers, json={"url": clean_url})
+                    resp = await client.post(
+                        endpoint, headers=headers, json={"url": clean_url}, timeout=35.0
+                    )
                 except (
                     httpx.TimeoutException,
                     httpx.ConnectError,

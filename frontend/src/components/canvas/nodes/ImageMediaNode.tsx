@@ -78,6 +78,7 @@ import {
   type ImageResolution,
 } from '@/config/models';
 import { getImageModelSwitchBlockReason } from '@/lib/connectionValidator';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { useI18n } from '@/lib/i18n';
@@ -359,17 +360,22 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
       ));
   const canMutateNode = canEditActiveCanvas && !data.locked && !lockedByAgent;
-  const bottomComposerPresence = usePresence(
+  const canEditImageDictation =
     canEditActiveCanvas &&
-      !data.locked &&
-      !lockedByAgent &&
-      isSingleSelected &&
-      !leftBranchOpen &&
-      !rightBranchOpen &&
-      !isUploadedImage &&
-      !refPick.active,
-    160,
-  );
+    !data.locked &&
+    !lockedByAgent &&
+    isSingleSelected &&
+    !leftBranchOpen &&
+    !rightBranchOpen &&
+    !isUploadedImage &&
+    !refPick.active;
+  const bottomComposerPresence = usePresence(canEditImageDictation, 160);
+
+  useEffect(() => {
+    if (!canEditImageDictation || isLowDetail) {
+      stopDictation({ discardPending: true });
+    }
+  }, [canEditImageDictation, isLowDetail, stopDictation]);
 
   const activeRatioSpec = getImageRatioSpec(ratio);
   const displayCardSize =
@@ -509,9 +515,11 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见图片格式 (PNG/JPG/WEBP)' });
       return;
     }
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
     try {
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传图片中...' });
-      const uploaded = await uploadAssetFile(file);
+      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const nextVer = versions.length + 1;
       const newVerItem = {
         version: nextVer,
@@ -519,6 +527,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         created_at: new Date().toISOString(),
         url: uploaded.url,
         thumbnail_url: uploaded.thumbnail_url,
+        ...(file.type ? { mime_type: file.type } : {}),
         ratio,
       };
       updateNodeData(id, {
@@ -532,8 +541,10 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         },
         output: {
           ...data.output,
+          asset_id: uploaded.id,
           url: uploaded.url,
           thumbnail_url: uploaded.thumbnail_url,
+          ...(file.type ? { mime_type: file.type } : {}),
           ratio,
           active_version: nextVer,
           versions: [...versions, newVerItem],
@@ -541,6 +552,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       setNodeRuntime(id, {
         status: 'failed',
         progress: 0,
@@ -659,7 +671,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleRunGenerate = async () => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
     const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
     if ((!promptToRun && !isLayerDecomp) || isBusy) return;
     const effectiveRes = clampImageResolutionForModel(resolution, selectedModel, '2K');

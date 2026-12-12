@@ -93,6 +93,7 @@ export function RequestEditPermissionModal() {
 
   const handleSubmit = async () => {
     if (!target || submitting || !effectiveResourceId) return;
+    const submitTarget = target;
     setSubmitting(true);
     setErrorText(null);
     try {
@@ -102,6 +103,7 @@ export function RequestEditPermissionModal() {
         resource_id: effectiveResourceId,
         ...(cleanNote ? { message: cleanNote } : {}),
       });
+      if (useRequestEditModalStore.getState().target !== submitTarget) return;
 
       if (res.already_can_edit) {
         unlockActivePermissionsIfMatched();
@@ -139,6 +141,7 @@ export function RequestEditPermissionModal() {
         .showToast(`已向 ${ownerDisplay} 发送编辑权限申请`, 'success');
       closeModal();
     } catch (err) {
+      if (useRequestEditModalStore.getState().target !== submitTarget) return;
       const status = (err as { status?: number } | null)?.status;
       const msg = err instanceof Error ? err.message : '提交编辑权限申请失败';
       if (
@@ -161,7 +164,9 @@ export function RequestEditPermissionModal() {
       }
       setErrorText(msg);
     } finally {
-      setSubmitting(false);
+      if (useRequestEditModalStore.getState().target === submitTarget) {
+        setSubmitting(false);
+      }
     }
   };
 

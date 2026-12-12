@@ -1487,7 +1487,7 @@ def test_pricing_round2_guards_and_provider_normalization() -> None:
     assert r_ark_sa15.cost_cny == pytest.approx(1.0, rel=1e-4)
 
     est_ark_sa15, _ = estimate_generation_cost_cny("audio", "ark:seed-audio-1.5", {})
-    assert est_ark_sa15 == pytest.approx(0.12, rel=1e-4)
+    assert est_ark_sa15 == pytest.approx(0.50, rel=1e-4)
 
     # P2-3: External OpenAI LLM with empty usage returns 0.0 / unknown (not text_estimate 0.02)
     r_oai_empty = calculate_actual_cost_cny(

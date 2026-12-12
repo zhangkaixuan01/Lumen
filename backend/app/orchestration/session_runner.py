@@ -1348,8 +1348,8 @@ async def _conclude_run(
             user_cache_key=user_cache_key,
         )
 
-    # If steers arrived right as this Run completed, drain & spawn a follow-up Run!
-    if status == "completed":
+    # If steers arrived right as this Run completed or failed (not explicit cancel), drain & spawn a follow-up Run!
+    if status in ("completed", "failed"):
         async with _fresh_db_scope(db) as sdb:
             stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
             if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":
@@ -4198,6 +4198,11 @@ async def run_canvas_agent_session(
 
         if deps.suspend_reason == "waiting_generation":
             wg_raw_reply = final_output_text or throttler.accumulated_text or ""
+            pending_interim_clean = ""
+            pending_interim_links: list[dict[str, Any]] = []
+            pending_interim_steps: list[dict[str, Any]] = []
+            pending_interim_suggestions: list[str] = []
+            pending_interim_client_actions: list[dict[str, Any]] = []
             if (
                 resume_reason in ("user_steer", "approval_rejected")
                 and run.thread_id
@@ -4208,50 +4213,18 @@ async def run_canvas_agent_session(
                     raw_interim, deps.aliases
                 )
                 if clean_interim:
-                    interim_msg = Message(
-                        thread_id=run.thread_id,
-                        sender_role="assistant",
-                        content=clean_interim,
-                        metadata_json={
-                            "run_id": run.id,
-                            "interim_steer_reply": True,
-                            "model": deps.agent_model,
-                            "steps": list(deps.steps),
-                            "suggestions": list(deps.suggestions),
-                            "client_actions": list(deps.client_actions),
-                            "entity_links": interim_links,
-                        },
-                    )
-                    db.add(interim_msg)
-                    await db.commit()
-                    await _safe_publish(
-                        run.canvas_id,
-                        CanvasEvent(
-                            type="reception.message.done",
-                            canvas_id=run.canvas_id,
-                            run_id=run.id,
-                            thread_id=run.thread_id,
-                            data={
-                                "id": interim_msg.id,
-                                "run_id": run.id,
-                                "requester_user_id": deps.requester_user_id,
-                                "reply": clean_interim,
-                                "entity_links": interim_links,
-                                "interim": True,
-                                "is_error": False,
-                                "steps": deps.steps,
-                                "suggestions": list(deps.suggestions),
-                                "client_actions": list(deps.client_actions),
-                            },
-                        ),
-                    )
+                    pending_interim_clean = clean_interim
+                    pending_interim_links = interim_links
+                    pending_interim_steps = list(deps.steps)
+                    pending_interim_suggestions = list(deps.suggestions)
+                    pending_interim_client_actions = list(deps.client_actions)
                     deps.suggestions = []
                     throttler.accumulated_text = ""
                     throttler.accumulated_thinking = ""
                     throttler.emitted_any_text = False
 
-            # ALWAYS persist & commit `waiting_generation` WHILE holding Redis lease to prevent split-brain,
-            # THEN release Redis lease, THEN trigger downstream wakeups/steers!
+            # ALWAYS verify lease ownership & persist `waiting_generation` WHILE holding Redis lease
+            # BEFORE inserting `interim_msg` or publishing `reception.message.done` to prevent split-brain!
             still_owner, _merged_wg_state = await _persist_run_state(
                 run_id,
                 deps,
@@ -4264,9 +4237,48 @@ async def run_canvas_agent_session(
             if not still_owner:
                 turn_audit_status = "cancelled"
                 turn_audit_outcome = "lease_superseded"
-                turn_audit_output_text = final_output_text or throttler.accumulated_text
+                turn_audit_output_text = wg_raw_reply
                 return {"status": "lease_superseded", "run_id": run_id}
             run.status = "waiting_generation"
+
+            if pending_interim_clean and run.thread_id:
+                interim_msg = Message(
+                    thread_id=run.thread_id,
+                    sender_role="assistant",
+                    content=pending_interim_clean,
+                    metadata_json={
+                        "run_id": run.id,
+                        "interim_steer_reply": True,
+                        "model": deps.agent_model,
+                        "steps": pending_interim_steps,
+                        "suggestions": pending_interim_suggestions,
+                        "client_actions": pending_interim_client_actions,
+                        "entity_links": pending_interim_links,
+                    },
+                )
+                db.add(interim_msg)
+                await db.commit()
+                await _safe_publish(
+                    run.canvas_id,
+                    CanvasEvent(
+                        type="reception.message.done",
+                        canvas_id=run.canvas_id,
+                        run_id=run.id,
+                        thread_id=run.thread_id,
+                        data={
+                            "id": interim_msg.id,
+                            "run_id": run.id,
+                            "requester_user_id": deps.requester_user_id,
+                            "reply": pending_interim_clean,
+                            "entity_links": pending_interim_links,
+                            "interim": True,
+                            "is_error": False,
+                            "steps": pending_interim_steps,
+                            "suggestions": pending_interim_suggestions,
+                            "client_actions": pending_interim_client_actions,
+                        },
+                    ),
+                )
 
             stop_hb.set()
             if hb_task is not None:

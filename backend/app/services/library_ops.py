@@ -170,6 +170,32 @@ async def get_user_team_ids(db: AsyncSession, user_id: str) -> set[str]:
     return owned_tids | joined_tids
 
 
+def _asset_folder_pref_key(space_type: str, team_id: str | None = None) -> str:
+    eff_space = space_type if space_type in ("personal", "team") else "personal"
+    clean_tid = str(team_id or "").strip() or None
+    if eff_space == "team" and clean_tid:
+        return f"team:{clean_tid}"
+    return eff_space
+
+
+def _normalize_asset_folders_pref_map(raw: Any) -> dict[str, list[str]]:
+    """Return a clean flat `dict[str, list[str]]` map for `user.preferences['asset_folders']`."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        if not ks or not isinstance(v, (list, tuple, set)):
+            continue
+        cleaned: list[str] = []
+        for item in v:
+            s = str(item or "").strip()
+            if s and s not in cleaned:
+                cleaned.append(s)
+        out[ks] = cleaned
+    return out
+
+
 async def is_asset_owner(
     db: AsyncSession,
     asset: Asset,
@@ -177,13 +203,15 @@ async def is_asset_owner(
     user_id: str,
     *,
     canvas_cache: dict[str, Canvas | None] | None = None,
+    accessible_team_ids: set[str] | None = None,
 ) -> bool:
     """Return True if `user_id` owns `asset`.
 
     When `meta['user_id']` is present, ownership strictly requires `meta['user_id'] == user_id`.
     Only falls back to `asset.canvas_id`'s `Canvas.user_id == user_id` when `meta['user_id']`
     is absent. If `asset.canvas_id` points to an existing canvas, `user_id` must still have
-    current canvas access (preventing revoked team members from owning team-canvas assets).
+    current canvas access (using O(1) `accessible_team_ids` lookup when provided). For team-space
+    assets (including `canvas_id=None`), `user_id` must also still belong to the asset's team.
     """
     uid = str(user_id or "").strip()
     if not uid:
@@ -197,8 +225,31 @@ async def is_asset_owner(
             cvs = await db.get(Canvas, asset.canvas_id)
             if canvas_cache is not None:
                 canvas_cache[asset.canvas_id] = cvs
-        if cvs is not None and not await has_canvas_access(db, cvs, uid):
-            return False
+        if cvs is not None:
+            if accessible_team_ids is not None:
+                if cvs.space_type == "team":
+                    if cvs.team_id:
+                        if cvs.team_id not in accessible_team_ids:
+                            return False
+                    elif cvs.user_id != uid:
+                        return False
+                elif cvs.user_id != uid:
+                    return False
+            elif not await has_canvas_access(db, cvs, uid):
+                return False
+
+    if str(meta.get("space_type") or "") == "team":
+        resolved_tid = str(meta.get("team_id") or "").strip() or (
+            str(cvs.team_id)
+            if (cvs is not None and cvs.space_type == "team" and cvs.team_id)
+            else None
+        )
+        if resolved_tid:
+            if accessible_team_ids is not None:
+                if resolved_tid not in accessible_team_ids:
+                    return False
+            elif not await is_team_member_or_owner(db, resolved_tid, uid):
+                return False
 
     meta_uid = str(meta.get("user_id") or "").strip()
     if meta_uid:
@@ -311,9 +362,10 @@ async def ensure_user_asset_folder(
     folder_name: str,
     space_type: str = "personal",
     *,
+    team_id: str | None = None,
     commit: bool = False,
 ) -> tuple[list[str], bool]:
-    """Ensure `folder_name` exists in `User.preferences['asset_folders'][space_type]`.
+    """Ensure `folder_name` exists in `User.preferences['asset_folders'][key]` (flat `team:{team_id}` key).
 
     Uses row-level `FOR UPDATE` on PostgreSQL to avoid concurrent preference overwrites.
     Returns `(folders, created_new)`.
@@ -329,6 +381,12 @@ async def ensure_user_asset_folder(
         raise ValueError("缺少有效的操作用户身份")
 
     eff_space = space_type if space_type in ("personal", "team") else "personal"
+    clean_tid = str(team_id or "").strip() or None
+    if eff_space == "team" and clean_tid:
+        if not await is_team_member_or_owner(db, clean_tid, uid):
+            raise ValueError("团队不存在或无权访问")
+
+    pref_key = _asset_folder_pref_key(eff_space, clean_tid)
     stmt = (
         select(User)
         .where(User.id == uid)
@@ -341,12 +399,12 @@ async def ensure_user_asset_folder(
         raise ValueError("用户不存在")
 
     prefs = dict(user.preferences or {})
-    by_space = dict(prefs.get("asset_folders") or {})
-    existing = list(by_space.get(eff_space) or [])
+    by_space = _normalize_asset_folders_pref_map(prefs.get("asset_folders"))
+    existing = list(by_space.get(pref_key) or [])
     created_new = clean not in existing
     if created_new:
         existing.append(clean)
-        by_space[eff_space] = existing
+        by_space[pref_key] = existing
         prefs["asset_folders"] = by_space
         user.preferences = prefs
         flag_modified(user, "preferences")
@@ -368,10 +426,10 @@ async def delete_user_asset_folder(
 ) -> dict[str, Any]:
     """Remove `folder_name` from `user.preferences` and clear `meta['folder']` on owned assets.
 
-    Uses a bounded SQL query filtered by folder & space (never a full-table scan).
-    When `space_type == "team"` and `team_id` is provided, scopes both the foreign-teammate
-    conflict check and owned-asset folder clearing to that `team_id` (plus legacy unassigned
-    owned assets). Skips assets already soft-deleted from the library.
+    Uses keyset-batched SQL queries filtered by folder & space (no full-table scan and no silent
+    truncation cap). When `space_type == "team"` and `team_id` is provided, scopes preferences,
+    foreign-teammate conflict checks, and owned-asset folder clearing to that `team_id` (plus
+    legacy unassigned owned assets / legacy `"team"` preference bucket).
     Raises `PermissionError("无权修改或删除他人创建的素材")` if `space_type == "team"` and any
     visible foreign teammate asset currently resides in that folder.
     Returns `{"folders", "had_pref_entry", "affected_asset_ids", "affected_after_updated_at"}`.
@@ -409,8 +467,8 @@ async def delete_user_asset_folder(
 
     canvas_cache: dict[str, Canvas | None] = {}
 
-    # Bounded SQL query filtered by folder, space, and non-deleted library state
-    stmt = select(Asset).where(
+    # SQL query filtered by folder, space, and non-deleted library state (batched via keyset cursor)
+    base_stmt = select(Asset).where(
         *build_asset_meta_sql_filters(
             is_pg=is_pg,
             exclude_deleted_library=True,
@@ -445,7 +503,7 @@ async def delete_user_asset_folder(
             tenant_clauses.append(Asset.canvas_id.in_(all_cand_cids))
         if effective_tids:
             tenant_clauses.append(meta_tid_expr.in_(list(effective_tids)))
-        stmt = stmt.where(or_(*tenant_clauses))
+        base_stmt = base_stmt.where(or_(*tenant_clauses))
     else:
         owned_canvas_ids = set(
             (
@@ -453,49 +511,86 @@ async def delete_user_asset_folder(
             ).all()
         )
         if owned_canvas_ids:
-            stmt = stmt.where(
+            base_stmt = base_stmt.where(
                 or_(Asset.canvas_id.in_(owned_canvas_ids), meta_uid_expr == uid)
             )
         else:
-            stmt = stmt.where(meta_uid_expr == uid)
+            base_stmt = base_stmt.where(meta_uid_expr == uid)
 
-    rows = (await db.scalars(stmt.limit(2000))).all()
     owned_matching: list[tuple[Asset, dict[str, Any]]] = []
     foreign_matching = 0
-    for r in rows:
-        meta = dict(r.meta or {})
-        if meta.get("deleted_from_library"):
-            continue
-        item_space = str(meta.get("space_type") or "personal")
-        if item_space != eff_space or str(meta.get("folder") or "") != clean:
-            continue
-        is_owner = await is_asset_owner(db, r, meta, uid, canvas_cache=canvas_cache)
-        if is_owner:
-            if eff_space == "team" and clean_tid:
-                resolved_tid = await resolve_asset_team_id(
-                    db, r, meta, canvas_cache=canvas_cache
-                )
-                if resolved_tid is not None and resolved_tid != clean_tid:
-                    continue
-            owned_matching.append((r, meta))
-        elif eff_space == "team" and await is_team_asset_visible(
-            db,
-            r,
-            meta,
-            accessible_tids=effective_tids,
-            canvas_cache=canvas_cache,
-        ):
-            foreign_matching += 1
+    batch_size = 500
+    last_asset_id: str | None = None
+    while True:
+        page_stmt = base_stmt.order_by(Asset.id.asc()).limit(batch_size)
+        if last_asset_id is not None:
+            page_stmt = page_stmt.where(Asset.id > last_asset_id)
+        batch_rows = list((await db.scalars(page_stmt)).all())
+        if not batch_rows:
+            break
+        last_asset_id = batch_rows[-1].id
+        for r in batch_rows:
+            meta = dict(r.meta or {})
+            if meta.get("deleted_from_library"):
+                continue
+            item_space = str(meta.get("space_type") or "personal")
+            if item_space != eff_space or str(meta.get("folder") or "") != clean:
+                continue
+            is_owner = await is_asset_owner(
+                db,
+                r,
+                meta,
+                uid,
+                canvas_cache=canvas_cache,
+                accessible_team_ids=accessible_tids,
+            )
+            if is_owner:
+                if eff_space == "team" and clean_tid:
+                    resolved_tid = await resolve_asset_team_id(
+                        db, r, meta, canvas_cache=canvas_cache
+                    )
+                    if resolved_tid is not None and resolved_tid != clean_tid:
+                        continue
+                owned_matching.append((r, meta))
+            elif eff_space == "team" and await is_team_asset_visible(
+                db,
+                r,
+                meta,
+                accessible_tids=effective_tids,
+                canvas_cache=canvas_cache,
+            ):
+                foreign_matching += 1
+        if len(batch_rows) < batch_size:
+            break
 
     if eff_space == "team" and foreign_matching > 0:
         raise PermissionError("无权修改或删除他人创建的素材")
 
     prefs = dict(user.preferences or {})
-    by_space = dict(prefs.get("asset_folders") or {})
-    prev_folders = list(by_space.get(eff_space) or [])
-    had_pref_entry = clean in prev_folders
-    existing = [f for f in prev_folders if f != clean]
-    by_space[eff_space] = existing
+    by_space = _normalize_asset_folders_pref_map(prefs.get("asset_folders"))
+    had_pref_entry = False
+    if eff_space == "team":
+        if clean_tid:
+            keys_to_prune = [_asset_folder_pref_key("team", clean_tid), "team"]
+        else:
+            keys_to_prune = ["team", *(f"team:{tid}" for tid in sorted(accessible_tids))]
+        for pkey in keys_to_prune:
+            if pkey in by_space:
+                prev_list = list(by_space.get(pkey) or [])
+                if clean in prev_list:
+                    had_pref_entry = True
+                by_space[pkey] = [f for f in prev_list if f != clean]
+        existing: list[str] = []
+        for pkey in keys_to_prune:
+            for f in by_space.get(pkey) or []:
+                if f not in existing:
+                    existing.append(f)
+    else:
+        prev_folders = list(by_space.get("personal") or [])
+        had_pref_entry = clean in prev_folders
+        existing = [f for f in prev_folders if f != clean]
+        by_space["personal"] = existing
+
     prefs["asset_folders"] = by_space
     user.preferences = prefs
     flag_modified(user, "preferences")
@@ -548,10 +643,21 @@ def soft_delete_asset_in_place(
     return before_meta
 
 
-def can_modify_template(tpl: WorkflowTemplate, user_id: str | None) -> bool:
-    """Return True strictly when `user_id` is the owner of a non-public template."""
+def can_modify_template(
+    tpl: WorkflowTemplate,
+    user_id: str | None,
+    *,
+    accessible_team_ids: set[str] | None = None,
+) -> bool:
+    """Return True strictly when `user_id` owns a non-public template (and still belongs to its team)."""
     uid = str(user_id or "").strip()
-    return bool(uid and tpl.space_type != "public" and tpl.user_id == uid)
+    if not uid or tpl.space_type == "public" or tpl.user_id != uid:
+        return False
+    if tpl.space_type == "team" and accessible_team_ids is not None:
+        tpl_tid = str((tpl.graph_data or {}).get("team_id") or "").strip()
+        if tpl_tid and tpl_tid not in accessible_team_ids:
+            return False
+    return True
 
 
 async def list_user_asset_folder_names(
@@ -567,58 +673,71 @@ async def list_user_asset_folder_names(
         return []
 
     eff_space = space_type if space_type in ("personal", "team") else "personal"
+    clean_tid = str(team_id or "").strip() or None
     is_pg = _is_postgres(db)
 
     user = await db.scalar(
         select(User).where(User.id == uid).execution_options(populate_existing=True)
     )
     prefs = dict(user.preferences or {}) if user is not None else {}
-    by_space = dict(prefs.get("asset_folders") or {})
+    by_space = _normalize_asset_folders_pref_map(prefs.get("asset_folders"))
     folders: list[str] = []
-    for raw_f in list(by_space.get(eff_space) or []):
-        fname = str(raw_f or "").strip()
-        if fname and fname not in folders:
-            folders.append(fname)
 
-    canvas_cache: dict[str, Canvas | None] = {}
+    def _add_pref_bucket(key: str) -> None:
+        for raw_f in list(by_space.get(key) or []):
+            fname = str(raw_f or "").strip()
+            if fname and fname not in folders:
+                folders.append(fname)
+
     if eff_space == "team":
         accessible_tids = await get_user_team_ids(db, uid)
-        clean_tid = str(team_id or "").strip() or None
         if clean_tid:
             if clean_tid not in accessible_tids:
                 return []
             effective_tids = {clean_tid}
+            _add_pref_bucket(_asset_folder_pref_key("team", clean_tid))
+            _add_pref_bucket("team")
         else:
             effective_tids = accessible_tids
+            _add_pref_bucket("team")
+            for tid in sorted(accessible_tids):
+                _add_pref_bucket(f"team:{tid}")
         if not effective_tids:
             return folders
 
-        team_canvas_ids = set(
-            (
-                await db.scalars(
-                    select(Canvas.id).where(
-                        Canvas.space_type == "team",
-                        Canvas.team_id.in_(effective_tids),
-                    )
+        team_canvas_rows = (
+            await db.execute(
+                select(Canvas.id, Canvas.team_id).where(
+                    Canvas.space_type == "team",
+                    Canvas.team_id.in_(effective_tids),
                 )
-            ).all()
-        )
+            )
+        ).all()
+        team_canvas_ids = {str(cid) for cid, _ in team_canvas_rows if cid}
         owned_canvas_ids = set(
             (await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all()
         )
         fld_expr = json_text_field(Asset.meta, "folder", is_pg=is_pg)
-        stmt = select(Asset).where(
-            *build_asset_meta_sql_filters(
-                is_pg=is_pg,
-                saved_only=True,
-                exclude_deleted_library=True,
-                space_type="team",
-            ),
-            fld_expr.is_not(None),
-            fld_expr != "",
-        )
         meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
         meta_tid_expr = json_text_field(Asset.meta, "team_id", is_pg=is_pg)
+        stmt = (
+            select(
+                fld_expr.label("folder"),
+                Asset.canvas_id,
+                meta_uid_expr.label("meta_uid"),
+                meta_tid_expr.label("meta_tid"),
+            )
+            .where(
+                *build_asset_meta_sql_filters(
+                    is_pg=is_pg,
+                    saved_only=True,
+                    exclude_deleted_library=True,
+                    space_type="team",
+                ),
+                fld_expr.is_not(None),
+                fld_expr != "",
+            )
+        )
         tenant_clauses: list[Any] = [
             meta_uid_expr == uid,
             meta_tid_expr.in_(list(effective_tids)),
@@ -626,65 +745,103 @@ async def list_user_asset_folder_names(
         all_cand_cids = team_canvas_ids | owned_canvas_ids
         if all_cand_cids:
             tenant_clauses.append(Asset.canvas_id.in_(all_cand_cids))
-        stmt = stmt.where(or_(*tenant_clauses))
+        stmt = (
+            stmt.where(or_(*tenant_clauses))
+            .group_by(fld_expr, Asset.canvas_id, meta_uid_expr, meta_tid_expr)
+            .order_by(func.max(Asset.created_at).desc())
+        )
 
-        rows = (await db.scalars(stmt.order_by(Asset.created_at.desc()).limit(300))).all()
-        for r in rows:
-            m = dict(r.meta or {})
-            if m.get("deleted_from_library") or not bool(m.get("saved", False)):
+        grouped_rows = (await db.execute(stmt)).all()
+        ref_cids = list({str(cid) for _, cid, _, _ in grouped_rows if cid})
+        canvas_map: dict[str, Canvas] = {}
+        if ref_cids:
+            c_rows = (await db.scalars(select(Canvas).where(Canvas.id.in_(ref_cids)))).all()
+            canvas_map = {c.id: c for c in c_rows}
+
+        for raw_fname, cid, raw_muid, raw_mtid in grouped_rows:
+            fname = str(raw_fname or "").strip()
+            if not fname or fname in folders:
                 continue
-            fname = str(m.get("folder") or "").strip()
-            if m.get("space_type") == "team" and fname:
-                resolved_tid = await resolve_asset_team_id(
-                    db, r, m, canvas_cache=canvas_cache
-                )
-                if clean_tid and resolved_tid != clean_tid:
-                    continue
-                is_own = await is_asset_owner(db, r, m, uid, canvas_cache=canvas_cache)
-                own_ok = (
-                    is_own
-                    and bool(m.get("saved", False))
-                    and (resolved_tid is None or resolved_tid in effective_tids)
-                )
-                if own_ok or await is_team_asset_visible(
-                    db,
-                    r,
-                    m,
-                    accessible_tids=effective_tids,
-                    canvas_cache=canvas_cache,
-                ):
-                    if fname not in folders:
-                        folders.append(fname)
+            cvs = canvas_map.get(str(cid)) if cid else None
+            resolved_tid = str(raw_mtid or "").strip() or (
+                str(cvs.team_id)
+                if (cvs is not None and cvs.space_type == "team" and cvs.team_id)
+                else None
+            )
+            if clean_tid and resolved_tid != clean_tid:
+                continue
+            if resolved_tid and resolved_tid in effective_tids:
+                folders.append(fname)
+                continue
+            if resolved_tid is None:
+                # Legacy unassigned team asset: visible only if owned by uid & canvas accessible
+                if cvs is not None:
+                    if cvs.space_type == "team":
+                        if cvs.team_id and cvs.team_id not in accessible_tids:
+                            continue
+                        if not cvs.team_id and cvs.user_id != uid:
+                            continue
+                    elif cvs.user_id != uid:
+                        continue
+                muid = str(raw_muid or "").strip()
+                is_own = (muid == uid) if muid else bool(cvs is not None and cvs.user_id == uid)
+                if is_own:
+                    folders.append(fname)
     else:
+        _add_pref_bucket("personal")
         owned_canvas_ids = set(
             (await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all()
         )
+        accessible_tids = await get_user_team_ids(db, uid)
         fld_expr = json_text_field(Asset.meta, "folder", is_pg=is_pg)
-        stmt = select(Asset).where(
-            *build_asset_meta_sql_filters(
-                is_pg=is_pg,
-                saved_only=True,
-                exclude_deleted_library=True,
-                space_type="personal",
-            ),
-            fld_expr.is_not(None),
-            fld_expr != "",
+        meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
+        stmt = (
+            select(
+                fld_expr.label("folder"),
+                Asset.canvas_id,
+                meta_uid_expr.label("meta_uid"),
+            )
+            .where(
+                *build_asset_meta_sql_filters(
+                    is_pg=is_pg,
+                    saved_only=True,
+                    exclude_deleted_library=True,
+                    space_type="personal",
+                ),
+                fld_expr.is_not(None),
+                fld_expr != "",
+            )
         )
-        user_clause = json_text_field(Asset.meta, "user_id", is_pg=is_pg) == uid
+        user_clause = meta_uid_expr == uid
         if owned_canvas_ids:
             stmt = stmt.where(or_(Asset.canvas_id.in_(owned_canvas_ids), user_clause))
         else:
             stmt = stmt.where(user_clause)
-        rows = (await db.scalars(stmt.order_by(Asset.created_at.desc()).limit(300))).all()
-        for r in rows:
-            m = dict(r.meta or {})
-            if m.get("deleted_from_library") or not bool(m.get("saved", False)):
+        stmt = stmt.group_by(fld_expr, Asset.canvas_id, meta_uid_expr).order_by(
+            func.max(Asset.created_at).desc()
+        )
+        grouped_rows = (await db.execute(stmt)).all()
+        ref_cids = list({str(cid) for _, cid, _ in grouped_rows if cid})
+        canvas_map = {}
+        if ref_cids:
+            c_rows = (await db.scalars(select(Canvas).where(Canvas.id.in_(ref_cids)))).all()
+            canvas_map = {c.id: c for c in c_rows}
+        for raw_fname, cid, raw_muid in grouped_rows:
+            fname = str(raw_fname or "").strip()
+            if not fname or fname in folders:
                 continue
-            if str(m.get("space_type") or "personal") != "personal":
-                continue
-            fname = str(m.get("folder") or "").strip()
-            if fname and fname not in folders:
-                if await is_asset_owner(db, r, m, uid, canvas_cache=canvas_cache):
-                    folders.append(fname)
+            cvs = canvas_map.get(str(cid)) if cid else None
+            if cvs is not None:
+                if cvs.space_type == "team":
+                    if cvs.team_id and cvs.team_id not in accessible_tids:
+                        continue
+                    if not cvs.team_id and cvs.user_id != uid:
+                        continue
+                elif cvs.user_id != uid:
+                    continue
+            muid = str(raw_muid or "").strip()
+            is_own = (muid == uid) if muid else bool(cvs is not None and cvs.user_id == uid)
+            if is_own:
+                folders.append(fname)
 
     return folders

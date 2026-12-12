@@ -300,10 +300,13 @@ _RETIRED_REGISTRY_MAX = 256
 _RETIRED_REGISTRIES: deque[tuple[int | None, ModelRegistry]] = deque(
     maxlen=_RETIRED_REGISTRY_MAX
 )
+_BG_CLOSE_TASKS: set[asyncio.Task[None]] = set()
 
 
 async def close_cached_registries() -> None:
     """Drain & close cached and retired per-credential registries bound to the current event loop."""
+    from app.providers.deepseek.search import aclose_deepseek_search_clients
+
     cur_loop_id = _current_loop_id()
     to_close: list[ModelRegistry] = []
     seen_ids: set[int] = set()
@@ -328,6 +331,7 @@ async def close_cached_registries() -> None:
 
     for reg in to_close:
         await reg.aclose()
+    await aclose_deepseek_search_clients()
 
 
 def get_registry_for_credentials(
@@ -376,5 +380,17 @@ def get_registry_for_credentials(
     _CREDENTIAL_REGISTRY_CACHE[cache_key] = registry
     while len(_CREDENTIAL_REGISTRY_CACHE) > _CREDENTIAL_REGISTRY_MAX:
         evicted_key, evicted_registry = _CREDENTIAL_REGISTRY_CACHE.popitem(last=False)
+        if len(_RETIRED_REGISTRIES) >= _RETIRED_REGISTRY_MAX:
+            old_loop_id, oldest_registry = _RETIRED_REGISTRIES.popleft()
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is not None and (
+                old_loop_id is None or old_loop_id == id(running_loop)
+            ):
+                close_task = running_loop.create_task(oldest_registry.aclose())
+                _BG_CLOSE_TASKS.add(close_task)
+                close_task.add_done_callback(_BG_CLOSE_TASKS.discard)
         _RETIRED_REGISTRIES.append((evicted_key[0], evicted_registry))
     return registry

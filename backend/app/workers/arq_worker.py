@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.aliases import is_group_node
 from app.agents.deps import RunCostTracker
 from app.core.config import get_settings
-from app.core.database import get_session_factory
+from app.core.database import close_db, get_session_factory
 from app.core.events import CanvasEvent
 from app.core.redis import (
     acquire_leader_lock,
@@ -53,7 +54,8 @@ from app.orchestration.direct_runner import (
     NodeLockLostError,
     execute_node_directly,
 )
-from app.services.usage_audit import audit_scope
+from app.providers.registry import close_cached_registries, get_model_registry
+from app.services.usage_audit import audit_scope, drain_pending_audit_tasks
 from app.storage import get_storage_provider
 
 logger = logging.getLogger(__name__)
@@ -91,7 +93,17 @@ async def cron_recover_orphaned_work(ctx: dict[str, Any]) -> None:
 
 
 async def on_worker_shutdown(ctx: dict[str, Any]) -> None:
-    await close_redis()
+    for cleanup in (
+        lambda: drain_pending_audit_tasks(timeout_sec=5.0),
+        close_cached_registries,
+        lambda: get_model_registry().aclose(),
+        close_redis,
+        close_db,
+    ):
+        try:
+            await cleanup()
+        except Exception as exc:
+            logger.warning("Worker shutdown cleanup step failed: %s", exc)
 
 
 async def _check_run_lease_fail_closed(run_id: str) -> bool:
@@ -454,7 +466,37 @@ async def job_execute_node_direct(
                     )
                 except Exception:
                     pass
-            raise
+            return {"status": "failed", "node_id": node_id, "error": str(exc)[:500]}
+
+
+async def _drain_stream_tail(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_lines: int = 200,
+    max_bytes: int = 128 * 1024,
+) -> str:
+    """Drain an async subprocess pipe into a bounded memory tail (prevents OOM on verbose logs)."""
+    if stream is None:
+        return ""
+    chunks: deque[bytes] = deque()
+    buffered = 0
+    while True:
+        chunk = await stream.read(8192)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        buffered += len(chunk)
+        while buffered > max_bytes and len(chunks) > 1:
+            buffered -= len(chunks.popleft())
+        if buffered > max_bytes and len(chunks) == 1:
+            only = chunks[0][-max_bytes:]
+            chunks[0] = only
+            buffered = len(only)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    return "\n".join(lines).strip()
 
 
 async def job_run_eval(
@@ -516,23 +558,14 @@ async def job_run_eval(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        try:
-            stdout_b, stderr_b = await proc.communicate()
-        except asyncio.CancelledError:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    with contextlib.suppress(Exception):
-                        await proc.wait()
-            raise
+        stdout_text, stderr_text, rc_val = await asyncio.gather(
+            _drain_stream_tail(proc.stdout, max_lines=200),
+            _drain_stream_tail(proc.stderr, max_lines=200),
+            proc.wait(),
+        )
 
-        rc = int(proc.returncode or 0)
-        stderr_tail = stderr_b.decode("utf-8", errors="replace").strip()[-1000:] if stderr_b else ""
+        rc = int(rc_val or 0)
+        stderr_tail = stderr_text[-1000:] if stderr_text else ""
         if rc != 0:
             logger.warning(
                 "Eval subprocess for %s exited with rc=%d: %s",
@@ -557,9 +590,24 @@ async def job_run_eval(
             "status": "ok" if rc == 0 else "failed",
             "eval_run_id": eval_run_id,
             "returncode": rc,
-            "stdout_tail": stdout_b.decode("utf-8", errors="replace").strip()[-300:] if stdout_b else "",
+            "stdout_tail": stdout_text[-300:] if stdout_text else "",
         }
     finally:
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except (TimeoutError, asyncio.CancelledError):
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
         shutil.rmtree(tmp_storage_dir, ignore_errors=True)
 
 
@@ -567,7 +615,7 @@ class WorkerSettings:
     functions = [
         arq.func(job_run_reception, max_tries=20),
         arq.func(job_execute_generation_task, max_tries=240),
-        job_execute_node_direct,
+        arq.func(job_execute_node_direct, max_tries=1),
         arq.func(job_run_eval, max_tries=1, timeout=7200),
     ]
     cron_jobs = [

@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import httpx
 from arkruntime import AsyncArk
+from httpx import AsyncClient as _RealHttpxAsyncClient
 from openai import AsyncOpenAI
 
 from app.core.config import Settings
@@ -617,19 +618,47 @@ def _translate_volcengine_error_inner(
     return None
 
 
-def build_volcengine_ark_client(settings: Settings) -> AsyncArk:
-    """Create the official Volcengine Ark async runtime client (`arkruntime.AsyncArk`)."""
-    return AsyncArk(
-        api_key=settings.volcengine_ark_api_key or "UNSET_ARK_API_KEY",
-        base_url=settings.volcengine_ark_base_url,
-        timeout=180.0,
+def build_volcengine_http_client(
+    timeout: float | httpx.Timeout | None = None,
+) -> _RealHttpxAsyncClient:
+    """Create an isolated httpx AsyncClient (`trust_env=False, follow_redirects=False`)."""
+    eff_timeout = (
+        timeout
+        if timeout is not None
+        else httpx.Timeout(connect=20.0, read=180.0, write=60.0, pool=20.0)
+    )
+    return _RealHttpxAsyncClient(
+        timeout=eff_timeout,
+        trust_env=False,
+        follow_redirects=False,
     )
 
 
-def build_volcengine_openai_client(settings: Settings) -> AsyncOpenAI:
+def build_volcengine_ark_client(
+    settings: Settings,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> AsyncArk:
+    """Create the official Volcengine Ark async runtime client (`arkruntime.AsyncArk`)."""
+    eff_http = http_client or build_volcengine_http_client()
+    return AsyncArk(
+        api_key=settings.volcengine_ark_api_key or "UNSET_ARK_API_KEY",
+        base_url=settings.volcengine_ark_base_url,
+        timeout=eff_http.timeout,
+        http_client=eff_http,
+    )
+
+
+def build_volcengine_openai_client(
+    settings: Settings,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> AsyncOpenAI:
     """Create an AsyncOpenAI client pointed at Ark v3 for PydanticAI OpenAIChatModel."""
+    eff_http = http_client or build_volcengine_http_client()
     return AsyncOpenAI(
         api_key=settings.volcengine_ark_api_key or "UNSET_ARK_API_KEY",
         base_url=settings.volcengine_ark_base_url,
-        timeout=180.0,
+        timeout=eff_http.timeout,
+        http_client=eff_http,
     )

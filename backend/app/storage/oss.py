@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 from typing import Any
 
 from app.core.config import Settings
-from app.storage.base import StorageObjectTooLargeError, StorageProvider, StoredObject
+from app.storage.auth import normalize_storage_object_key
+from app.storage.base import (
+    ObjectHead,
+    StorageObjectTooLargeError,
+    StorageProvider,
+    StoredObject,
+    normalize_cdn_domain,
+)
 
 
 class AliyunOSSProvider(StorageProvider):
@@ -20,7 +28,7 @@ class AliyunOSSProvider(StorageProvider):
             r"^https?://", "", (settings.oss_endpoint or "").strip(), flags=re.IGNORECASE
         ).rstrip("/")
         self.bucket_name = settings.oss_bucket
-        self.cdn_domain = (settings.oss_cdn_domain or "").strip().rstrip("/")
+        self.cdn_domain = normalize_cdn_domain(settings.oss_cdn_domain)
         self._bucket: Any = None
 
     def _get_bucket(self) -> Any:
@@ -40,18 +48,21 @@ class AliyunOSSProvider(StorageProvider):
         object_key: str,
         content_type: str = "application/octet-stream",
     ) -> StoredObject:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
         bucket = self._get_bucket()
         await asyncio.to_thread(
             bucket.put_object,
-            object_key,
+            clean_key,
             data,
             headers={"Content-Type": content_type},
         )
-        public_url = self.get_public_url(object_key)
-        thumb = self.get_thumbnail_url(object_key) if content_type.startswith("image/") else None
+        public_url = self.get_public_url(clean_key)
+        thumb = self.get_thumbnail_url(clean_key) if content_type.startswith("image/") else None
         return StoredObject(
             provider=self.name,
-            object_key=object_key,
+            object_key=clean_key,
             public_url=public_url,
             thumbnail_url=thumb,
             content_type=content_type,
@@ -59,12 +70,35 @@ class AliyunOSSProvider(StorageProvider):
         )
 
     async def delete(self, object_key: str) -> None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
         bucket = self._get_bucket()
-        await asyncio.to_thread(bucket.delete_object, object_key)
+        await asyncio.to_thread(bucket.delete_object, clean_key)
+
+    async def head_object(self, object_key: str) -> ObjectHead | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        try:
+            bucket = self._get_bucket()
+            out = await asyncio.to_thread(bucket.head_object, clean_key)
+            raw_len = getattr(out, "content_length", None)
+            if raw_len is None:
+                return None
+            try:
+                size = int(raw_len)
+            except (TypeError, ValueError):
+                return None
+            ct = str(getattr(out, "content_type", "") or "application/octet-stream")
+            etag = getattr(out, "etag", None)
+            return ObjectHead(size=size, content_type=ct, etag=str(etag) if etag else None)
+        except Exception:
+            return None
 
     async def get_bytes(self, object_key: str, *, max_bytes: int | None = None) -> bytes | None:
-        clean_key = (object_key or "").lstrip("/")
-        if not clean_key:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
             return None
         try:
             bucket = self._get_bucket()
@@ -85,7 +119,7 @@ class AliyunOSSProvider(StorageProvider):
                             )
                     if max_bytes is None:
                         return bytes(out.read())
-                    chunks: list[bytes] = []
+                    buf = bytearray()
                     total = 0
                     while True:
                         chunk = out.read(65536)
@@ -97,8 +131,8 @@ class AliyunOSSProvider(StorageProvider):
                                 f"OSS object {clean_key} exceeds limit ({max_bytes} bytes).",
                                 actual_size=total,
                             )
-                        chunks.append(bytes(chunk))
-                    return b"".join(chunks)
+                        buf.extend(chunk)
+                    return bytes(buf)
                 finally:
                     close_fn = getattr(out, "close", None)
                     if callable(close_fn):
@@ -110,8 +144,65 @@ class AliyunOSSProvider(StorageProvider):
         except Exception:
             return None
 
+    async def download_to_file(
+        self,
+        object_key: str,
+        dest_path: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> int | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        try:
+            bucket = self._get_bucket()
+
+            def _stream_sync() -> int | None:
+                out = bucket.get_object(clean_key)
+                try:
+                    raw_len = getattr(out, "content_length", None)
+                    if max_bytes is not None and raw_len is not None:
+                        try:
+                            cl = int(raw_len)
+                        except (TypeError, ValueError):
+                            cl = None
+                        if cl is not None and cl > max_bytes:
+                            raise StorageObjectTooLargeError(
+                                f"OSS object {clean_key} ({cl} bytes) exceeds limit ({max_bytes} bytes).",
+                                actual_size=cl,
+                            )
+                    total = 0
+                    with open(dest_path, "wb") as fp:
+                        while True:
+                            chunk = out.read(65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if max_bytes is not None and total > max_bytes:
+                                raise StorageObjectTooLargeError(
+                                    f"OSS object {clean_key} exceeds limit ({max_bytes} bytes).",
+                                    actual_size=total,
+                                )
+                            fp.write(chunk)
+                    return total
+                except Exception:
+                    dest_path.unlink(missing_ok=True)
+                    raise
+                finally:
+                    close_fn = getattr(out, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+            return await asyncio.to_thread(_stream_sync)
+        except StorageObjectTooLargeError:
+            raise
+        except Exception:
+            return None
+
     def get_public_url(self, object_key: str) -> str:
-        clean_key = object_key.lstrip("/")
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
         if self.cdn_domain:
             return f"{self.cdn_domain}/{clean_key}"
         return f"https://{self.bucket_name}.{self.endpoint}/{clean_key}"

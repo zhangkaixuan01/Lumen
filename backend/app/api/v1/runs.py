@@ -6,6 +6,7 @@ import math
 import sys
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy import func, or_, select, update
@@ -28,7 +29,7 @@ from app.agents.title_generator import (
     schedule_auto_title_generation,
 )
 from app.agents.turn_intent import classify_turn_intent
-from app.api.deps import can_manage_canvas, get_editable_canvas
+from app.api.deps import can_manage_canvas, cancel_agent_run_in_tx, get_editable_canvas
 from app.core.client_ip import get_current_client_ip
 from app.core.database import get_db, get_session_factory
 from app.core.events import CanvasEvent
@@ -38,7 +39,6 @@ from app.core.redis import (
     is_node_locked,
     is_run_lease_held,
     publish_canvas_event,
-    set_run_cancelled,
 )
 from app.core.security import get_current_user
 from app.core.user_credentials import (
@@ -71,10 +71,29 @@ from app.schemas.execution import (
     ThreadCompactResponse,
 )
 from app.services.usage_audit import audit_scope
+from app.storage import get_storage_provider
+from app.storage.auth import (
+    extract_storage_object_key,
+    is_internal_storage_url,
+    is_storage_object_key_authorized,
+    normalize_storage_object_key,
+)
+from app.storage.base import is_safe_remote_http_url
 
 router = APIRouter(prefix="/canvases", tags=["runs"])
 
 MAX_ACTIVE_RUNS_PER_USER = 3
+_FORBIDDEN_ATTACHMENT_EXTS = (".svg", ".svgz", ".html", ".htm", ".xhtml")
+_FORBIDDEN_ATTACHMENT_MIMES = frozenset(
+    {
+        "image/svg+xml",
+        "text/html",
+        "application/xhtml+xml",
+        "application/javascript",
+        "text/javascript",
+    }
+)
+_FORBIDDEN_ATTACHMENT_SCHEMES = ("javascript:", "vbscript:", "data:", "file:", "blob:")
 
 
 async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
@@ -154,6 +173,133 @@ def _validate_request_viewport_rect(raw: Any) -> dict[str, float] | None:
         if not math.isfinite(fval):
             raise HTTPException(status_code=422, detail=f"Non-finite viewport_rect coordinate: {k}")
     return _sanitize_viewport_rect(raw)
+
+
+def _has_forbidden_active_attachment_ext(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s:
+        return False
+    for cand in (s, unquote(s)):
+        path_only = cand.split("?", 1)[0].split("#", 1)[0].strip().lower()
+        if any(path_only.endswith(ext) for ext in _FORBIDDEN_ATTACHMENT_EXTS):
+            return True
+    return False
+
+
+async def _validate_request_attachments(
+    db: AsyncSession,
+    canvas: Canvas,
+    current_user: User,
+    attachments: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Fail-closed validation of request attachments before persisting Message or Run state.
+
+    Rejects active SVG/HTML/`javascript:`/`data:` URLs, non-public/SSRF URLs, and
+    unauthorized internal storage keys.
+    """
+    if not attachments:
+        return []
+    storage = get_storage_provider()
+    validated: list[dict[str, Any]] = []
+
+    async def _validate_url_field(raw_u: str, *, field_name: str) -> str | None:
+        clean_u = raw_u.strip()
+        if not clean_u:
+            return None
+        low_u = clean_u.lower()
+        if low_u.startswith(_FORBIDDEN_ATTACHMENT_SCHEMES):
+            raise HTTPException(
+                status_code=400,
+                detail=f"附件 {field_name} 包含不受支持的危险协议",
+            )
+        if _has_forbidden_active_attachment_ext(clean_u):
+            raise HTTPException(
+                status_code=400,
+                detail="不允许附带 SVG/HTML 等可执行文档作为附件",
+            )
+        if is_internal_storage_url(clean_u, storage=storage) or not low_u.startswith(
+            ("http://", "https://")
+        ):
+            url_key = extract_storage_object_key(clean_u, storage=storage)
+            if not url_key or _has_forbidden_active_attachment_ext(url_key):
+                raise HTTPException(
+                    status_code=400,
+                    detail="附件包含非法的内部存储地址",
+                )
+            if not await is_storage_object_key_authorized(
+                url_key,
+                db=db,
+                requester_user_id=current_user.id,
+                canvas_id=canvas.id,
+                allow_unauthenticated_same_canvas=False,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="无权引用未授权的内部存储附件",
+                )
+            return url_key
+        if not await is_safe_remote_http_url(clean_u):
+            raise HTTPException(
+                status_code=400,
+                detail="附件链接不合法或指向受限内网地址",
+            )
+        return None
+
+    for raw_item in attachments:
+        if not isinstance(raw_item, dict):
+            raise HTTPException(status_code=400, detail="附件格式无效")
+        item = dict(raw_item)
+        raw_mime = str(item.get("mime_type") or "").split(";", 1)[0].strip().lower()
+        if raw_mime in _FORBIDDEN_ATTACHMENT_MIMES:
+            raise HTTPException(
+                status_code=400,
+                detail="不允许附带 SVG/HTML 等可执行文档作为附件",
+            )
+        for name_field in ("name", "filename"):
+            raw_name = str(item.get(name_field) or "").strip()
+            if raw_name and _has_forbidden_active_attachment_ext(raw_name):
+                raise HTTPException(
+                    status_code=400,
+                    detail="不允许附带 SVG/HTML 等可执行文档作为附件",
+                )
+
+        norm_obj_key: str | None = None
+        raw_obj_key = str(item.get("object_key") or "").strip()
+        if raw_obj_key:
+            norm_obj_key = normalize_storage_object_key(raw_obj_key)
+            if not norm_obj_key or _has_forbidden_active_attachment_ext(norm_obj_key):
+                raise HTTPException(status_code=400, detail="附件包含非法的内部存储路径")
+            if not await is_storage_object_key_authorized(
+                norm_obj_key,
+                db=db,
+                requester_user_id=current_user.id,
+                canvas_id=canvas.id,
+                allow_unauthenticated_same_canvas=False,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="无权引用未授权的内部存储附件",
+                )
+
+        url_key: str | None = None
+        for url_field in ("url", "public_url"):
+            raw_u = str(item.get(url_field) or "").strip()
+            if raw_u:
+                k = await _validate_url_field(raw_u, field_name=url_field)
+                if k is not None:
+                    if url_key is not None and url_key.lower() != k.lower():
+                        raise HTTPException(status_code=400, detail="附件媒体链接不一致")
+                    url_key = k
+
+        if norm_obj_key and url_key and norm_obj_key.lower() != url_key.lower():
+            raise HTTPException(status_code=400, detail="附件存储键值与媒体链接不一致")
+
+        raw_thumb = str(item.get("thumbnail_url") or "").strip()
+        if raw_thumb:
+            await _validate_url_field(raw_thumb, field_name="thumbnail_url")
+
+        validated.append(item)
+    return validated
 
 
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
@@ -302,6 +448,9 @@ async def start_reception_run(
             )
 
     clean_viewport_rect = _validate_request_viewport_rect(getattr(payload, "viewport_rect", None))
+    clean_attachments = await _validate_request_attachments(
+        db, canvas, current_user, payload.attachments
+    )
     clean_character_ids = [
         str(cid).strip()[:64]
         for cid in list(getattr(payload, "character_ids", None) or [])
@@ -312,7 +461,7 @@ async def start_reception_run(
         thread_id=target_thread.id,
         sender_role="user",
         content=payload.message,
-        attachments=payload.attachments,
+        attachments=clean_attachments,
         metadata_json={
             "selected_node_ids": payload.selected_node_ids,
             "character_ids": clean_character_ids,
@@ -378,7 +527,7 @@ async def start_reception_run(
                 rcfg["media_tier"] = payload.media_tier
             rcfg["selected_node_ids"] = payload.selected_node_ids
             rcfg["character_ids"] = clean_character_ids
-            rcfg["attachments"] = payload.attachments
+            rcfg["attachments"] = clean_attachments
             rcfg["point_anchor"] = payload.point_anchor
             if clean_viewport_rect is not None:
                 rcfg["viewport_rect"] = clean_viewport_rect
@@ -515,7 +664,7 @@ async def start_reception_run(
                 "character_ids": clean_character_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
-                "attachments": list(payload.attachments or []),
+                "attachments": list(clean_attachments),
                 "annotations": list(payload.annotations or []),
                 "created_at": datetime.now(UTC).isoformat(),
             }
@@ -595,7 +744,7 @@ async def start_reception_run(
                 "character_ids": clean_character_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
-                "attachments": list(payload.attachments or []),
+                "attachments": list(clean_attachments),
                 "annotations": list(payload.annotations or []),
                 "created_at": datetime.now(UTC).isoformat(),
             }
@@ -751,7 +900,7 @@ async def start_reception_run(
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "annotations": payload.annotations,
-                "attachments": payload.attachments,
+                "attachments": clean_attachments,
             },
             **({"client_ip": client_ip} if client_ip else {}),
         },
@@ -839,93 +988,17 @@ async def stop_reception_run(
     if run.status in TERMINAL_RUN_STATUSES:
         return {"status": run.status, "run_id": run_id}
 
-    try:
-        await set_run_cancelled(run_id)
-    except Exception:
-        pass
-
-    pending_tasks = list(
-        (
-            await db.scalars(
-                select(TaskItem).where(
-                    TaskItem.run_id == run_id,
-                    TaskItem.status.in_(("pending", "ready", "running")),
-                )
-            )
-        ).all()
+    cancel_events = await cancel_agent_run_in_tx(
+        db,
+        run,
+        reason="manual_stop",
+        actor_user_id=current_user.id,
+        task_error_message="任务已手动停止",
     )
-    reset_nodes: list[CanvasNode] = []
-    for pt in pending_tasks:
-        pt.status = "cancelled"
-        pt.error_message = pt.error_message or "任务已手动停止"
-        if pt.target_node_id:
-            nd = await db.get(CanvasNode, pt.target_node_id)
-            if nd and nd.status in ("queued", "planning", "needs_review", "generating"):
-                nd.status = _reset_cancelled_node_status(nd)
-                reset_nodes.append(nd)
-
-    await db.flush()
-    st = dict(run.state or {})
-    _refresh_changeset_node_timestamps(st, reset_nodes)
-    st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
-    st["queued_steers"] = []
-    st["waiting_approval_task_ids"] = []
-    cost_obj = RunCostTracker.from_dict(st.get("cost"))
-    gen_cny, res_cny = await _recompute_task_costs_ssot(db, run_id)
-    cost_obj.generation_cny = gen_cny
-    cost_obj.reserved_cny = res_cny
-    st["cost"] = cost_obj.to_dict()
-    run.state = st
-    run.status = "cancelled"
-    flag_modified(run, "state")
     await db.commit()
 
-    for pt in pending_tasks:
-        await _safe_publish(
-            canvas_id,
-            CanvasEvent(
-                type="task.item.updated",
-                canvas_id=canvas_id,
-                run_id=run_id,
-                node_id=pt.target_node_id,
-                data={"task_id": pt.id, "status": "cancelled", "progress": 0},
-            ),
-        )
-    for nd in reset_nodes:
-        await _safe_publish(
-            canvas_id,
-            CanvasEvent(
-                type="node.status",
-                canvas_id=canvas_id,
-                run_id=run_id,
-                node_id=nd.id,
-                data={"status": nd.status, "progress": 0, "message": "已停止"},
-            ),
-        )
-    await _safe_publish(
-        canvas_id,
-        CanvasEvent(
-            type="run.cost",
-            canvas_id=canvas_id,
-            run_id=run_id,
-            thread_id=run.thread_id,
-            data={"run_id": run_id, **cost_obj.to_dict()},
-        ),
-    )
-    await _safe_publish(
-        canvas_id,
-        CanvasEvent(
-            type="run.stopped",
-            canvas_id=canvas_id,
-            run_id=run_id,
-            thread_id=run.thread_id,
-            data={
-                "status": "cancelled",
-                "run_id": run_id,
-                "requester_user_id": current_user.id,
-            },
-        ),
-    )
+    for ev in cancel_events:
+        await _safe_publish(ev.canvas_id, ev)
     return {"status": "cancelled", "run_id": run_id}
 
 
@@ -1243,15 +1316,14 @@ async def reject_reception_run_approval(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    canvas = await get_editable_canvas(
+    await get_editable_canvas(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
 
     run = await db.get(AgentRun, run_id)
     if run is None or run.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Run not found")
-    if not await can_manage_canvas(db, canvas, current_user.id):
-        _require_run_requester(run, current_user)
+    _require_run_requester(run, current_user)
 
     rejected_ids = await reject_run_pending_generations(
         db=db, run=run, requester_user_id=current_user.id

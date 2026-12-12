@@ -38,6 +38,25 @@ _MIME_EXT_FALLBACKS: dict[str, str] = {
 }
 
 
+def normalize_cdn_domain(raw: str | None) -> str:
+    """Normalize an optional CDN base URL: prepend https:// if scheme missing and strip trailing slash."""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if val.startswith("//"):
+        val = f"https:{val}"
+    elif not re.match(r"^https?://", val, flags=re.IGNORECASE):
+        val = f"https://{val}"
+    val = val.rstrip("/")
+    try:
+        parsed = urlparse(val)
+    except ValueError:
+        return ""
+    if not parsed.netloc:
+        return ""
+    return val
+
+
 def _strip_url_scheme_host(raw: str) -> str:
     val = (raw or "").strip().rstrip("/")
     if not val:
@@ -712,6 +731,24 @@ class StorageProvider(ABC):
         """
         return None
 
+    async def download_to_file(
+        self,
+        object_key: str,
+        dest_path: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> int | None:
+        """Stream object bytes directly to `dest_path` without buffering large payloads in RAM.
+
+        Returns the number of bytes written, or `None` if the object is missing/unsupported.
+        Raises `StorageObjectTooLargeError` when the object exceeds `max_bytes`.
+        """
+        data = await self.get_bytes(object_key, max_bytes=max_bytes)
+        if data is None:
+            return None
+        await asyncio.to_thread(dest_path.write_bytes, data)
+        return len(data)
+
     async def create_presigned_put(
         self,
         *,
@@ -791,7 +828,7 @@ class StorageProvider(ABC):
                         raise ValueError(
                             f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit."
                         )
-                    chunks: list[bytes] = []
+                    buf = bytearray()
                     total = 0
                     async for chunk in resp.aiter_bytes(chunk_size=65536):
                         total += len(chunk)
@@ -799,8 +836,8 @@ class StorageProvider(ABC):
                             raise ValueError(
                                 f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit."
                             )
-                        chunks.append(chunk)
-                    body = b"".join(chunks)
+                        buf.extend(chunk)
+                    body = bytes(buf)
                     completed = True
                     break
             if not completed:
@@ -815,3 +852,32 @@ class StorageProvider(ABC):
             object_key=object_key,
             content_type=content_type,
         )
+
+
+async def cleanup_orphan_storage_keys(
+    store: StorageProvider,
+    keys: Iterable[str],
+    *,
+    timeout_sec: float = 5.0,
+) -> None:
+    """Best-effort bounded concurrent deletion of orphan uploaded storage keys."""
+    unique_keys = list(dict.fromkeys(k for k in keys if k))
+    if not unique_keys:
+        return
+
+    async def _delete_all() -> None:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(store.delete(k) for k in unique_keys),
+                    return_exceptions=True,
+                ),
+                timeout=timeout_sec,
+            )
+        except Exception:
+            pass
+
+    try:
+        await asyncio.shield(_delete_all())
+    except BaseException:
+        pass

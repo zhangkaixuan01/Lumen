@@ -181,6 +181,7 @@ export function EvalSettingsSection({
   const [checkLoading, setCheckLoading] = useState(false);
   const [checkError, setCheckError] = useState('');
   const [checkResult, setCheckResult] = useState<EvalConnectivityCheckResponse | null>(null);
+  const [guardrailError, setGuardrailError] = useState('');
 
   const applyLoaded = useCallback((res: EvalSettingsResponse) => {
     setData(res);
@@ -200,6 +201,7 @@ export function EvalSettingsSection({
       trial_timeout_sec: String(res.defaults?.trial_timeout_sec ?? 180),
       judge_timeout_sec: String(res.defaults?.judge_timeout_sec ?? 60),
     });
+    setGuardrailError('');
   }, []);
 
   useEffect(() => {
@@ -217,8 +219,14 @@ export function EvalSettingsSection({
     return () => controller.abort();
   }, [applyLoaded, reloadTick]);
 
-  const buildUpdatePayload = useCallback((): EvalSettingsUpdatePayload => {
+  const buildUpdateResult = useCallback((): {
+    patch: EvalSettingsUpdatePayload;
+    validationError: string;
+    hasNumericChange: boolean;
+  } => {
     const patch: EvalSettingsUpdatePayload = {};
+    let validationError = '';
+    let hasNumericChange = false;
 
     for (const meta of EVAL_SECRET_META) {
       const k = meta.key;
@@ -251,39 +259,71 @@ export function EvalSettingsSection({
       if (defaultsDraft.default_judge_model.trim() !== (d?.default_judge_model ?? '')) {
         patch.default_judge_model = defaultsDraft.default_judge_model.trim();
       }
-      if (defaultsDraft.default_concurrency.trim() !== String(d?.default_concurrency ?? 4)) {
-        const parsed = Number(defaultsDraft.default_concurrency);
-        patch.default_concurrency = defaultsDraft.default_concurrency.trim() === '' ? null : parsed;
-      }
-      if (defaultsDraft.max_cost_cny_per_run.trim() !== String(d?.max_cost_cny_per_run ?? 20)) {
-        const parsed = Number(defaultsDraft.max_cost_cny_per_run);
-        patch.max_cost_cny_per_run = defaultsDraft.max_cost_cny_per_run.trim() === '' ? null : parsed;
-      }
-      if (
-        defaultsDraft.max_total_tokens_per_run.trim() !==
-        String(d?.max_total_tokens_per_run ?? 2_000_000)
-      ) {
-        const parsed = Number(defaultsDraft.max_total_tokens_per_run);
-        patch.max_total_tokens_per_run =
-          defaultsDraft.max_total_tokens_per_run.trim() === '' ? null : parsed;
-      }
-      if (defaultsDraft.trial_timeout_sec.trim() !== String(d?.trial_timeout_sec ?? 180)) {
-        const parsed = Number(defaultsDraft.trial_timeout_sec);
-        patch.trial_timeout_sec = defaultsDraft.trial_timeout_sec.trim() === '' ? null : parsed;
-      }
-      if (defaultsDraft.judge_timeout_sec.trim() !== String(d?.judge_timeout_sec ?? 60)) {
-        const parsed = Number(defaultsDraft.judge_timeout_sec);
-        patch.judge_timeout_sec = defaultsDraft.judge_timeout_sec.trim() === '' ? null : parsed;
-      }
+
+      const parseNumericField = (
+        raw: string,
+        savedDefault: number,
+        label: string,
+      ): { changed: boolean; value?: number | null } => {
+        const trimmed = raw.trim();
+        if (trimmed === String(savedDefault)) return { changed: false };
+        hasNumericChange = true;
+        if (trimmed === '') return { changed: true, value: null };
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed)) {
+          if (!validationError) {
+            validationError = `「${label}」请输入有效的数字`;
+          }
+          return { changed: false };
+        }
+        return { changed: true, value: parsed };
+      };
+
+      const concurrencyRes = parseNumericField(
+        defaultsDraft.default_concurrency,
+        d?.default_concurrency ?? 4,
+        '默认并发度',
+      );
+      if (concurrencyRes.changed) patch.default_concurrency = concurrencyRes.value;
+
+      const maxCostRes = parseNumericField(
+        defaultsDraft.max_cost_cny_per_run,
+        d?.max_cost_cny_per_run ?? 20,
+        '单次费用上限 (¥)',
+      );
+      if (maxCostRes.changed) patch.max_cost_cny_per_run = maxCostRes.value;
+
+      const maxTokensRes = parseNumericField(
+        defaultsDraft.max_total_tokens_per_run,
+        d?.max_total_tokens_per_run ?? 2_000_000,
+        'Token 上限',
+      );
+      if (maxTokensRes.changed) patch.max_total_tokens_per_run = maxTokensRes.value;
+
+      const trialTimeoutRes = parseNumericField(
+        defaultsDraft.trial_timeout_sec,
+        d?.trial_timeout_sec ?? 180,
+        'Trial 超时 (秒)',
+      );
+      if (trialTimeoutRes.changed) patch.trial_timeout_sec = trialTimeoutRes.value;
+
+      const judgeTimeoutRes = parseNumericField(
+        defaultsDraft.judge_timeout_sec,
+        d?.judge_timeout_sec ?? 60,
+        '裁判超时 (秒)',
+      );
+      if (judgeTimeoutRes.changed) patch.judge_timeout_sec = judgeTimeoutRes.value;
     }
 
-    return patch;
+    return { patch, validationError, hasNumericChange };
   }, [data, secretDrafts, clearedSecrets, endpointDrafts, clearedEndpoints, defaultsDraft]);
+
+  const updatePreview = useMemo(() => buildUpdateResult(), [buildUpdateResult]);
 
   const isDirty = useMemo(() => {
     if (!data) return false;
-    return Object.keys(buildUpdatePayload()).length > 0;
-  }, [data, buildUpdatePayload]);
+    return Object.keys(updatePreview.patch).length > 0 || updatePreview.hasNumericChange;
+  }, [data, updatePreview]);
 
   useEffect(() => {
     onDirtyChange(isDirty);
@@ -291,7 +331,12 @@ export function EvalSettingsSection({
   }, [isDirty, onDirtyChange]);
 
   const save = useCallback(async () => {
-    const patch = buildUpdatePayload();
+    const { patch, validationError } = buildUpdateResult();
+    if (validationError) {
+      setGuardrailError(validationError);
+      throw new Error(validationError);
+    }
+    setGuardrailError('');
     if (Object.keys(patch).length === 0) return;
     const next = await updateEvalSettingsApi(patch);
     applyLoaded(next);
@@ -301,7 +346,7 @@ export function EvalSettingsSection({
       window.dispatchEvent(new CustomEvent('lumen:eval-settings-updated', { detail: next }));
     }
     showToast('评测配置已加密保存', 'success');
-  }, [buildUpdatePayload, applyLoaded, showToast]);
+  }, [buildUpdateResult, applyLoaded, showToast]);
 
   const canSave = Boolean(data) && !loadError;
 
@@ -316,11 +361,18 @@ export function EvalSettingsSection({
 
   const handleTestConnectivity = async () => {
     if (checkLoading) return;
+    const { patch, validationError } = buildUpdateResult();
+    if (validationError) {
+      setGuardrailError(validationError);
+      setCheckError(validationError);
+      return;
+    }
+    setGuardrailError('');
     setCheckLoading(true);
     setCheckError('');
     try {
       const draftPayload: EvalSettingsCheckPayload = {
-        ...buildUpdatePayload(),
+        ...patch,
         default_candidate_model: defaultsDraft.default_candidate_model.trim() || undefined,
         default_judge_model: defaultsDraft.default_judge_model.trim() || undefined,
       };
@@ -756,9 +808,10 @@ export function EvalSettingsSection({
               max={16}
               value={defaultsDraft.default_concurrency}
               className="font-mono text-[12px] tabular-nums"
-              onChange={(e) =>
-                setDefaultsDraft((prev) => ({ ...prev, default_concurrency: e.target.value }))
-              }
+              onChange={(e) => {
+                setGuardrailError('');
+                setDefaultsDraft((prev) => ({ ...prev, default_concurrency: e.target.value }));
+              }}
             />
           </FieldLabelRow>
 
@@ -770,9 +823,10 @@ export function EvalSettingsSection({
               step={0.5}
               value={defaultsDraft.max_cost_cny_per_run}
               className="font-mono text-[12px] tabular-nums"
-              onChange={(e) =>
-                setDefaultsDraft((prev) => ({ ...prev, max_cost_cny_per_run: e.target.value }))
-              }
+              onChange={(e) => {
+                setGuardrailError('');
+                setDefaultsDraft((prev) => ({ ...prev, max_cost_cny_per_run: e.target.value }));
+              }}
             />
           </FieldLabelRow>
 
@@ -784,12 +838,13 @@ export function EvalSettingsSection({
               step={100000}
               value={defaultsDraft.max_total_tokens_per_run}
               className="font-mono text-[12px] tabular-nums"
-              onChange={(e) =>
+              onChange={(e) => {
+                setGuardrailError('');
                 setDefaultsDraft((prev) => ({
                   ...prev,
                   max_total_tokens_per_run: e.target.value,
-                }))
-              }
+                }));
+              }}
             />
           </FieldLabelRow>
 
@@ -800,9 +855,10 @@ export function EvalSettingsSection({
               max={1800}
               value={defaultsDraft.trial_timeout_sec}
               className="font-mono text-[12px] tabular-nums"
-              onChange={(e) =>
-                setDefaultsDraft((prev) => ({ ...prev, trial_timeout_sec: e.target.value }))
-              }
+              onChange={(e) => {
+                setGuardrailError('');
+                setDefaultsDraft((prev) => ({ ...prev, trial_timeout_sec: e.target.value }));
+              }}
             />
           </FieldLabelRow>
 
@@ -813,12 +869,23 @@ export function EvalSettingsSection({
               max={600}
               value={defaultsDraft.judge_timeout_sec}
               className="font-mono text-[12px] tabular-nums"
-              onChange={(e) =>
-                setDefaultsDraft((prev) => ({ ...prev, judge_timeout_sec: e.target.value }))
-              }
+              onChange={(e) => {
+                setGuardrailError('');
+                setDefaultsDraft((prev) => ({ ...prev, judge_timeout_sec: e.target.value }));
+              }}
             />
           </FieldLabelRow>
         </div>
+
+        {(guardrailError || updatePreview.validationError) && (
+          <div
+            role="alert"
+            className="mt-3 flex items-center gap-2 rounded-[10px] border border-danger/30 bg-danger/10 px-3 py-2 text-[12px] text-danger"
+          >
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>{guardrailError || updatePreview.validationError}</span>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -32,22 +32,29 @@ def get_engine() -> AsyncEngine:
         settings = get_settings()
         url = settings.database_url
         kwargs: dict[str, Any] = {"echo": False, "pool_pre_ping": True}
-        if url.startswith("sqlite"):
+        is_sqlite = url.startswith("sqlite")
+        is_sqlite_file = False
+        if is_sqlite:
             # Ensure parent directory exists for local SQLite file
             if ":///" in url:
                 raw_path = url.split(":///", 1)[1].split("?", 1)[0]
-                if raw_path and raw_path != ":memory:":
+                if raw_path and raw_path != ":memory:" and "mode=memory" not in url:
+                    is_sqlite_file = True
                     Path(raw_path).resolve().parent.mkdir(parents=True, exist_ok=True)
         else:
-            kwargs["pool_size"] = 20
-            kwargs["max_overflow"] = 20
+            kwargs["pool_size"] = 10
+            kwargs["max_overflow"] = 15
+            kwargs["pool_recycle"] = 1800
         _engine = create_async_engine(url, **kwargs)
-        if url.startswith("sqlite"):
+        if is_sqlite:
 
             @event.listens_for(_engine.sync_engine, "connect")
             def _set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON")
+                if is_sqlite_file:
+                    cursor.execute("PRAGMA busy_timeout=5000")
+                    cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.close()
 
     return _engine
@@ -167,6 +174,78 @@ async def init_db_tables() -> None:
                     "WHERE source_audit_id IS NOT NULL"
                 )
             )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_username "
+                    "ON users (lower(username))"
+                )
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_assets_object_key ON assets (object_key)")
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_assets_lower_object_key "
+                    "ON assets (lower(object_key))"
+                )
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_assets_created_at ON assets (created_at)")
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_assets_meta_user_created "
+                    "ON assets ((meta->>'user_id'), created_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_assets_meta_team_created "
+                    "ON assets ((meta->>'team_id'), created_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_source_node_id "
+                    "ON canvas_edges (source_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_target_node_id "
+                    "ON canvas_edges (target_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_threads_bound_node_id "
+                    "ON threads (bound_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_task_items_target_node_id "
+                    "ON task_items (target_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_messages_thread_created "
+                    "ON messages (thread_id, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_canvas_created "
+                    "ON agent_runs (canvas_id, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_user_notifications_recipient_read_created "
+                    "ON user_notifications (recipient_user_id, is_read, created_at DESC)"
+                )
+            )
         elif dialect_name == "sqlite":
             pragma_rows = (await conn.execute(text("PRAGMA table_info(canvas_folders)"))).fetchall()
             col_names = {str(row[1]) for row in pragma_rows}
@@ -256,6 +335,60 @@ async def init_db_tables() -> None:
                     "WHERE source_audit_id IS NOT NULL"
                 )
             )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_username "
+                    "ON users (lower(username))"
+                )
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_assets_object_key ON assets (object_key)")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_assets_created_at ON assets (created_at)")
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_source_node_id "
+                    "ON canvas_edges (source_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_target_node_id "
+                    "ON canvas_edges (target_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_threads_bound_node_id "
+                    "ON threads (bound_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_task_items_target_node_id "
+                    "ON task_items (target_node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_messages_thread_created "
+                    "ON messages (thread_id, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_canvas_created "
+                    "ON agent_runs (canvas_id, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_user_notifications_recipient_read_created "
+                    "ON user_notifications (recipient_user_id, is_read, created_at DESC)"
+                )
+            )
 
 
 async def ensure_default_admin_user(
@@ -290,7 +423,13 @@ async def ensure_default_admin_user(
             return False
 
         settings = get_settings()
-        initial_pw = (settings.bootstrap_admin_password or "").strip() or "admin"
+        initial_pw = (settings.bootstrap_admin_password or "").strip()
+        if not initial_pw:
+            logger.info(
+                "BOOTSTRAP_ADMIN_PASSWORD is empty; skipping automatic default admin creation. "
+                "Run `python -m app.cli admin grant <username>` after registering a user."
+            )
+            return False
         if settings.app_env not in ("development", "dev", "local", "test") and (
             settings.bootstrap_admin_password == "admin" or initial_pw == "admin"
         ):

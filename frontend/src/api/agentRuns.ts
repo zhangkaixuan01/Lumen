@@ -412,6 +412,7 @@ export async function polishNodePromptApi(
 export interface CanvasStreamLifecycleCallbacks {
   onOpen?: (info: { isReconnect: boolean }) => void;
   onError?: (info: { readyState: number }) => void;
+  onFatalStatus?: (status: number) => void;
 }
 
 export function subscribeCanvasEvents(
@@ -462,9 +463,11 @@ export function subscribeCanvasEvents(
     'library.templates.updated',
     'notification.created',
   ];
+  const allowedEventTypes = new Set<string>(eventTypes);
 
   let closedByCaller = false;
-  let currentSource: EventSource | null = null;
+  let activeController: AbortController | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let retryTimer: number | null = null;
   let retryAttempt = 0;
   let connectGen = 0;
@@ -480,6 +483,18 @@ export function subscribeCanvasEvents(
     }
   };
 
+  const cleanupActiveTransport = () => {
+    const readerToCancel = activeReader;
+    activeReader = null;
+    if (readerToCancel) {
+      void readerToCancel.cancel().catch(() => {});
+    }
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+  };
+
   const scheduleReconnect = (gen: number) => {
     if (closedByCaller || gen !== connectGen || typeof window === 'undefined') return;
     if (useAuthStore.getState().user?.must_change_password) return;
@@ -488,119 +503,192 @@ export function subscribeCanvasEvents(
     retryAttempt += 1;
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
-      connect();
+      void connect();
     }, delayMs);
   };
 
-  const connect = () => {
+  const connect = async () => {
     if (closedByCaller) return;
     if (useAuthStore.getState().user?.must_change_password) return;
     const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
     if (!token) return;
+
     const gen = ++connectGen;
     clearRetryTimer();
-    if (currentSource) {
-      currentSource.close();
-      currentSource = null;
-    }
+    cleanupActiveTransport();
 
-    const qs = new URLSearchParams();
-    qs.set('token', token);
-    if (lastSeenEventId && lastSeenEventId !== '$') {
-      qs.set('last_event_id', lastSeenEventId);
-    }
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    const source = new EventSource(`${API_BASE}/canvases/${canvasId}/events${suffix}`);
-    currentSource = source;
+    const controller = new AbortController();
+    activeController = controller;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
-    source.onopen = () => {
-      if (closedByCaller || currentSource !== source) return;
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream',
+        Authorization: `Bearer ${token}`,
+      };
+      if (lastSeenEventId && lastSeenEventId !== '$') {
+        headers['Last-Event-ID'] = lastSeenEventId;
+      }
+
+      const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/events`, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (closedByCaller || gen !== connectGen) {
+        void res.body?.cancel().catch(() => {});
+        return;
+      }
+
+      if (res.status === 401) {
+        sawError = true;
+        lifecycle?.onError?.({ readyState: 2 });
+        void useAuthStore.getState().hydrateSession();
+        return;
+      }
+      if (
+        res.status === 403 &&
+        res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED'
+      ) {
+        sawError = true;
+        lifecycle?.onError?.({ readyState: 2 });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
+        }
+        return;
+      }
+      if (res.status === 403 || res.status === 404) {
+        sawError = true;
+        lifecycle?.onError?.({ readyState: 2 });
+        lifecycle?.onFatalStatus?.(res.status);
+        return;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+        void res.body?.cancel().catch(() => {});
+        sawError = true;
+        lifecycle?.onError?.({ readyState: 2 });
+        scheduleReconnect(gen);
+        return;
+      }
+
       const isReconnect = hasOpenedOnce || sawError;
       hasOpenedOnce = true;
       sawError = false;
       retryAttempt = 0;
       lifecycle?.onOpen?.({ isReconnect });
-    };
 
-    source.onerror = () => {
-      if (closedByCaller || currentSource !== source) return;
-      sawError = true;
-      const readyState = source.readyState;
-      lifecycle?.onError?.({ readyState });
-      // Browser EventSource stops auto-reconnecting when readyState transitions to CLOSED (e.g. HTTP 502/503 on restart, or 401/403)
-      if (readyState === EventSource.CLOSED && typeof window !== 'undefined') {
-        source.close();
-        if (currentSource === source) {
-          currentSource = null;
-        }
-        if (useAuthStore.getState().user?.must_change_password) {
-          return;
-        }
-        if (!localStorage.getItem(TOKEN_STORAGE_KEY)) {
-          return;
-        }
-        // Probe /auth/me to distinguish 401 / 403 PASSWORD_CHANGE_REQUIRED from transient network/5xx errors
-        void fetch(`${API_BASE}/auth/me`, { headers: authHeaders() })
-          .then(async (res) => {
-            if (closedByCaller || gen !== connectGen) return;
-            if (res.status === 401) {
-              void useAuthStore.getState().hydrateSession();
-              return;
-            }
-            if (
-              res.status === 403 &&
-              res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED'
-            ) {
-              window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
-              return;
-            }
-            if (res.ok) {
-              try {
-                const me = (await res.json()) as { must_change_password?: boolean };
-                if (me?.must_change_password) {
-                  window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
-                  return;
-                }
-              } catch {
-                // ignore JSON parse errors
-              }
-            }
-            scheduleReconnect(gen);
-          })
-          .catch(() => {
-            // Network outage or backend restarting — keep exponential backoff reconnect
-            scheduleReconnect(gen);
-          });
-      }
-    };
+      reader = res.body.getReader();
+      activeReader = reader;
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let currentEventName = '';
+      let currentEventId: string | null = null;
+      let dataLines: string[] = [];
 
-    for (const type of eventTypes) {
-      source.addEventListener(type, (raw) => {
-        if (closedByCaller || currentSource !== source) return;
-        try {
-          const msgEvt = raw as MessageEvent;
-          const evId = msgEvt.lastEventId;
-          if (evId) {
-            lastSeenEventId = evId;
-            onEventId?.(evId);
+      const dispatchFrame = () => {
+        const frameEventName = currentEventName;
+        const frameEventId = currentEventId;
+        const frameData = dataLines;
+        currentEventName = '';
+        currentEventId = null;
+        dataLines = [];
+
+        if (frameData.length === 0) return;
+
+        if (frameEventId !== null) {
+          lastSeenEventId = frameEventId || lastSeenEventId;
+          if (frameEventId) {
+            onEventId?.(frameEventId);
           }
-          const parsed = JSON.parse(msgEvt.data) as CanvasEventPayload;
-          onEvent(parsed);
+        }
+
+        const rawPayload = frameData.join('\n');
+        if (!rawPayload) return;
+        try {
+          const parsed = JSON.parse(rawPayload) as CanvasEventPayload;
+          const resolvedType =
+            parsed && typeof parsed.type === 'string' && parsed.type
+              ? parsed.type
+              : frameEventName;
+          if (!resolvedType || !allowedEventTypes.has(resolvedType)) return;
+          if (closedByCaller || gen !== connectGen) return;
+          onEvent(
+            parsed.type
+              ? parsed
+              : ({ ...parsed, type: resolvedType } as CanvasEventPayload),
+          );
         } catch {
           // Ignore malformed frames
         }
-      });
+      };
+
+      while (!closedByCaller && gen === connectGen) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (closedByCaller || gen !== connectGen) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIdx = buffer.indexOf('\n');
+        while (newlineIdx !== -1) {
+          const rawLine = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          newlineIdx = buffer.indexOf('\n');
+
+          const line = rawLine.replace(/\r$/, '');
+          if (line === '') {
+            dispatchFrame();
+            continue;
+          }
+          if (line.startsWith(':')) {
+            continue;
+          }
+          const colonIdx = line.indexOf(':');
+          const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+          const rawVal = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+          const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
+
+          if (field === 'event') {
+            currentEventName = val;
+          } else if (field === 'data') {
+            dataLines.push(val);
+          } else if (field === 'id') {
+            if (!val.includes('\0')) {
+              currentEventId = val;
+            }
+          }
+        }
+      }
+
+      if (!closedByCaller && gen === connectGen) {
+        sawError = true;
+        lifecycle?.onError?.({ readyState: 2 });
+        scheduleReconnect(gen);
+      }
+    } catch {
+      if (closedByCaller || gen !== connectGen || controller.signal.aborted) return;
+      sawError = true;
+      lifecycle?.onError?.({ readyState: 2 });
+      scheduleReconnect(gen);
+    } finally {
+      if (activeReader === reader) {
+        activeReader = null;
+      }
+      if (activeController === controller) {
+        activeController = null;
+      }
     }
   };
 
-  connect();
+  void connect();
 
   return () => {
     closedByCaller = true;
+    connectGen += 1;
     clearRetryTimer();
-    if (currentSource) {
-      currentSource.close();
-      currentSource = null;
-    }
+    cleanupActiveTransport();
   };
 }

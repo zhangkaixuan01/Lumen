@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from typing import Any
+from urllib.parse import unquote
 
 from pydantic import BaseModel, EmailStr, Field, TypeAdapter, field_validator
 
@@ -94,6 +95,22 @@ class UserPreferencesUpdate(BaseModel):
     agent_budget_cny: float | None = Field(default=None, gt=0.0, le=100000.0)
     memories: list[dict[str, Any]] | None = None
 
+    @field_validator("preferred_models")
+    @classmethod
+    def validate_preferred_models(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        if v is None:
+            return None
+        if len(v) > 32:
+            raise ValueError("preferred_models 最多支持 32 项配置")
+        cleaned: dict[str, str] = {}
+        for k, val in v.items():
+            ks = str(k or "").strip()
+            vs = str(val or "").strip()
+            if not ks or len(ks) > 64 or len(vs) > 128:
+                raise ValueError("preferred_models 键值长度超出限制")
+            cleaned[ks] = vs
+        return cleaned
+
     @field_validator("memories")
     @classmethod
     def validate_memories(cls, v: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
@@ -117,6 +134,13 @@ class UserProfileUpdate(BaseModel):
         cleaned = v.strip()
         if not cleaned:
             return ""
+        if (
+            "\\" in cleaned
+            or ".." in cleaned
+            or ".." in unquote(cleaned)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        ):
+            raise ValueError("头像地址包含非法字符")
         if not (
             cleaned.startswith("/static/")
             or cleaned.startswith("http://")

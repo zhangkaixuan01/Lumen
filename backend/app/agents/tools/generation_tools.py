@@ -1131,9 +1131,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             if tc_id:
                 deps.executed_tool_calls[tc_id] = manual_out
             if deps.run_id:
-                from app.orchestration.lease import _persist_run_state
+                from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-                await _persist_run_state(deps.run_id, deps)
+                await _persist_run_state(
+                    deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
+                )
             return manual_out
 
         # Pre-validate depends_on targets & merge node params BEFORE estimating cost!
@@ -1682,9 +1684,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             if tc_id:
                 deps.executed_tool_calls[tc_id] = base_dispatched_out
         if deps.run_id:
-            from app.orchestration.lease import _persist_run_state
+            from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-            await _persist_run_state(deps.run_id, deps)
+            await _persist_run_state(
+                deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
+            )
 
         await _safe_publish(
             deps.canvas_id,
@@ -1800,9 +1804,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     deps.executed_tool_calls.pop(tc_id, None)
                 await db.commit()
                 if deps.run_id:
-                    from app.orchestration.lease import _persist_run_state
+                    from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-                    await _persist_run_state(deps.run_id, deps)
+                    await _persist_run_state(
+                        deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
+                    )
                 await _emit_cost(deps)
                 return f"派发生成任务到后台队列失败（已退回预留预算）：{exc}"
 
@@ -1952,9 +1958,11 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                 tool_call_id=tc_id,
             )
             if deps.run_id:
-                from app.orchestration.lease import _persist_run_state
+                from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-                await _persist_run_state(deps.run_id, deps)
+                await _persist_run_state(
+                    deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
+                )
             steer = await _drain_steers_suffix(deps)
             txt = "所有生成任务已结束，结果如下：\n" + "\n".join(lines)
             if perception.context_block:
@@ -2184,9 +2192,11 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                 ),
             )
         if deps.run_id:
-            from app.orchestration.lease import _persist_run_state
+            from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-            await _persist_run_state(deps.run_id, deps)
+            await _persist_run_state(
+                deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
+            )
         await emit_step(
             deps,
             tool="cancel_generations",

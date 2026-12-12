@@ -27,6 +27,7 @@ from app.api.deps import (
     can_access_canvas,
     can_manage_canvas,
     can_manage_folder,
+    cancel_agent_run_in_tx,
     cancel_user_runs_on_canvases,
     cleanup_resource_permissions,
     get_accessible_canvas,
@@ -45,16 +46,17 @@ from app.api.v1.teams import resolve_accessible_team
 from app.core.database import get_db
 from app.core.events import CanvasEvent
 from app.core.redis import (
+    delete_canvas_stream,
     get_latest_stream_id,
     get_redis,
     publish_canvas_event,
-    set_run_cancelled,
 )
 from app.core.security import get_current_user
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
+from app.models.collaboration import EditPermissionGrant
 from app.models.folder import CanvasFolder
-from app.models.task import AgentRun, TaskItem
+from app.models.task import AgentRun
 from app.models.team import Team, TeamMember
 from app.models.thread import Thread
 from app.models.user import User
@@ -84,11 +86,35 @@ router = APIRouter(prefix="/canvases", tags=["canvases"])
 
 _LOCAL_PRESENCE_FALLBACK: dict[str, dict[str, dict[str, Any]]] = {}
 PRESENCE_TTL_SEC = 45.0
+MAX_PRESENCE_ENTRIES_PER_CANVAS = 64
+
+_EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS = frozenset(
+    {
+        "memories",
+        "character_cards",
+        "production_bible",
+        "agent_appearance",
+        "agent_sound",
+        "generation_mode",
+        "media_tier",
+        "snap_to_grid",
+        "allow_node_lock",
+    }
+)
+_MANAGER_ONLY_CANVAS_SETTINGS_KEYS = frozenset({"shared_public"})
 
 
 async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
     try:
         await publish_canvas_event(canvas_id, event)
+    except Exception:
+        pass
+
+
+async def _safe_delete_canvas_stream(canvas_id: str) -> None:
+    _LOCAL_PRESENCE_FALLBACK.pop(canvas_id, None)
+    try:
+        await delete_canvas_stream(canvas_id)
     except Exception:
         pass
 
@@ -149,34 +175,78 @@ async def cancel_runs_for_revoked_access(
         events.extend(await cancel_user_runs_on_canvases(db, user_id=uid, canvas_ids=cids))
 
     for run in unattributed_runs:
-        try:
-            await set_run_cancelled(run.id)
-        except Exception:
-            pass
-        pending_tasks = list(
-            (
-                await db.scalars(
-                    select(TaskItem).where(
-                        TaskItem.run_id == run.id,
-                        TaskItem.status.in_(("pending", "ready")),
-                    )
-                )
-            ).all()
-        )
-        for pt in pending_tasks:
-            pt.status = "cancelled"
-        run.status = "cancelled"
-        events.append(
-            CanvasEvent(
-                type="run.stopped",
-                canvas_id=run.canvas_id,
-                run_id=run.id,
-                thread_id=run.thread_id,
-                data={"status": "cancelled", "run_id": run.id},
-            )
+        events.extend(
+            await cancel_agent_run_in_tx(db, run, reason="access_revoked")
         )
 
     return events
+
+
+async def _prepare_same_team_folder_move_revocations(
+    db: AsyncSession,
+    moved_items: Sequence[tuple[Canvas, str]],
+) -> tuple[list[CanvasEvent], list[CanvasEvent]]:
+    """Cancel active runs & emit `canvas.permission.updated` for users losing inherited folder edit access."""
+    cancel_events: list[CanvasEvent] = []
+    perm_events: list[CanvasEvent] = []
+    if not moved_items:
+        return cancel_events, perm_events
+
+    old_fids = list({old_fid for _, old_fid in moved_items if old_fid})
+    grantees_by_fid: dict[str, set[str]] = {fid: set() for fid in old_fids}
+    if old_fids:
+        grant_rows = (
+            await db.execute(
+                select(
+                    EditPermissionGrant.resource_id,
+                    EditPermissionGrant.grantee_user_id,
+                ).where(
+                    EditPermissionGrant.resource_type == "folder",
+                    EditPermissionGrant.resource_id.in_(old_fids),
+                )
+            )
+        ).all()
+        for rid, grantee_uid in grant_rows:
+            if rid and grantee_uid:
+                grantees_by_fid.setdefault(str(rid), set()).add(str(grantee_uid))
+
+        folder_owner_rows = (
+            await db.execute(
+                select(CanvasFolder.id, CanvasFolder.user_id).where(
+                    CanvasFolder.id.in_(old_fids)
+                )
+            )
+        ).all()
+        for fid, owner_uid in folder_owner_rows:
+            if fid and owner_uid:
+                grantees_by_fid.setdefault(str(fid), set()).add(str(owner_uid))
+
+    for canvas_obj, old_fid in moved_items:
+        candidate_uids = grantees_by_fid.get(old_fid, set())
+        for uid in sorted(candidate_uids):
+            still_can_edit, new_role = await resolve_canvas_access(db, canvas_obj, uid)
+            if still_can_edit:
+                continue
+            cancel_events.extend(
+                await cancel_user_runs_on_canvases(
+                    db, user_id=uid, canvas_ids=[canvas_obj.id]
+                )
+            )
+            perm_events.append(
+                CanvasEvent(
+                    type="canvas.permission.updated",
+                    canvas_id=canvas_obj.id,
+                    data={
+                        "user_id": uid,
+                        "can_edit": False,
+                        "access_role": new_role,
+                        "scope": "canvas",
+                        "folder_id": canvas_obj.folder_id,
+                        "pending_request_id": None,
+                    },
+                )
+            )
+    return cancel_events, perm_events
 
 
 async def _prepare_relocated_canvas_revocations(
@@ -455,6 +525,7 @@ async def batch_canvas_action(
                     data={"revoke_all": True, "reason": "canvas_deleted"},
                 ),
             )
+            await _safe_delete_canvas_stream(cid)
         return {"affected": len(canvases)}
 
     if payload.action == "move_to_folder":
@@ -489,9 +560,11 @@ async def batch_canvas_action(
             folder.updated_at = datetime.now(UTC)
 
         cleanup_canvases: list[Canvas] = []
+        same_team_folder_moved: list[tuple[Canvas, str]] = []
         for c in canvases:
             old_space = c.space_type
             old_tid = c.team_id
+            old_fid = c.folder_id
             c.folder_id = payload.target_folder_id
             if has_target_folder and target_space is not None:
                 c.space_type = target_space
@@ -503,6 +576,14 @@ async def batch_canvas_action(
                 old_tid is not None and old_tid != c.team_id
             ):
                 cleanup_canvases.append(c)
+            elif (
+                old_space == "team"
+                and c.space_type == "team"
+                and old_tid == c.team_id
+                and old_fid is not None
+                and old_fid != c.folder_id
+            ):
+                same_team_folder_moved.append((c, old_fid))
             c.updated_at = datetime.now(UTC)
 
         cancel_events: list[CanvasEvent] = []
@@ -514,6 +595,12 @@ async def batch_canvas_action(
             cancel_events, revoke_events = await _prepare_relocated_canvas_revocations(
                 db, cleanup_canvases
             )
+        if same_team_folder_moved:
+            f_cancels, f_perms = await _prepare_same_team_folder_move_revocations(
+                db, same_team_folder_moved
+            )
+            cancel_events.extend(f_cancels)
+            revoke_events.extend(f_perms)
         await db.commit()
         for ev in (*cancel_events, *revoke_events):
             await _safe_publish(ev.canvas_id, ev)
@@ -540,9 +627,11 @@ async def batch_canvas_action(
                     require_canvas_owner(c, current_user.id)
 
         cleanup_canvases = []
+        same_team_folder_moved = []
         for c in canvases:
             old_space = c.space_type
             old_tid = c.team_id
+            old_fid = c.folder_id
             c.space_type = payload.target_space_type
             c.team_id = resolved_move_team_id
             c.folder_id = None
@@ -551,6 +640,14 @@ async def batch_canvas_action(
                 old_tid is not None and old_tid != c.team_id
             ):
                 cleanup_canvases.append(c)
+            elif (
+                old_space == "team"
+                and c.space_type == "team"
+                and old_tid == c.team_id
+                and old_fid is not None
+                and old_fid != c.folder_id
+            ):
+                same_team_folder_moved.append((c, old_fid))
 
         cancel_events = []
         revoke_events = []
@@ -561,6 +658,12 @@ async def batch_canvas_action(
             cancel_events, revoke_events = await _prepare_relocated_canvas_revocations(
                 db, cleanup_canvases
             )
+        if same_team_folder_moved:
+            f_cancels, f_perms = await _prepare_same_team_folder_move_revocations(
+                db, same_team_folder_moved
+            )
+            cancel_events.extend(f_cancels)
+            revoke_events.extend(f_perms)
         await db.commit()
         for ev in (*cancel_events, *revoke_events):
             await _safe_publish(ev.canvas_id, ev)
@@ -630,6 +733,11 @@ async def report_canvas_presence(
         if now_ts - float(old_info.get("ts", 0)) > PRESENCE_TTL_SEC:
             bucket.pop(k, None)
     bucket[member_key] = entry
+    if len(bucket) > MAX_PRESENCE_ENTRIES_PER_CANVAS:
+        ordered_keys = sorted(bucket.keys(), key=lambda k: float(bucket[k].get("ts", 0)))
+        for stale_k in ordered_keys[: len(bucket) - MAX_PRESENCE_ENTRIES_PER_CANVAS]:
+            if stale_k != member_key:
+                bucket.pop(stale_k, None)
     if len(_LOCAL_PRESENCE_FALLBACK) > 512:
         oldest_cid = next(iter(_LOCAL_PRESENCE_FALLBACK))
         if oldest_cid != canvas_id:
@@ -640,6 +748,34 @@ async def report_canvas_presence(
         pkey = f"lumen:presence:{canvas_id}"
         await redis.hset(pkey, member_key, json.dumps(entry, ensure_ascii=False))
         await redis.expire(pkey, 60)
+        try:
+            raw_map = await redis.hgetall(pkey)
+            stale_keys: list[str] = []
+            live_ts: list[tuple[float, str]] = []
+            for mkey, raw_json in raw_map.items():
+                try:
+                    parsed = json.loads(raw_json)
+                    ts_val = float(parsed.get("ts", 0))
+                except Exception:
+                    stale_keys.append(mkey)
+                    continue
+                if now_ts - ts_val > PRESENCE_TTL_SEC:
+                    stale_keys.append(mkey)
+                else:
+                    live_ts.append((ts_val, mkey))
+            if len(live_ts) > MAX_PRESENCE_ENTRIES_PER_CANVAS:
+                live_ts.sort(key=lambda item: item[0])
+                for _, evict_k in live_ts[: len(live_ts) - MAX_PRESENCE_ENTRIES_PER_CANVAS]:
+                    if evict_k != member_key:
+                        stale_keys.append(evict_k)
+            if stale_keys:
+                await redis.hdel(pkey, *stale_keys)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    try:
         await publish_canvas_event(
             canvas_id,
             CanvasEvent(
@@ -680,11 +816,14 @@ async def list_canvas_presence(
 
     try:
         redis = get_redis()
-        raw_map = await redis.hgetall(f"lumen:presence:{canvas_id}")
+        pkey = f"lumen:presence:{canvas_id}"
+        raw_map = await redis.hgetall(pkey)
+        stale_keys: list[str] = []
         for mkey, raw_json in raw_map.items():
             try:
                 parsed = json.loads(raw_json)
             except Exception:
+                stale_keys.append(mkey)
                 continue
             ts_val = float(parsed.get("ts", 0))
             if now_ts - ts_val <= PRESENCE_TTL_SEC:
@@ -692,6 +831,10 @@ async def list_canvas_presence(
                 prev = members_by_user.get(uid)
                 if prev is None or ts_val >= float(prev.get("ts", 0)):
                     members_by_user[uid] = parsed
+            else:
+                stale_keys.append(mkey)
+        if stale_keys:
+            await redis.hdel(pkey, *stale_keys)
     except Exception:
         pass
 
@@ -706,7 +849,11 @@ async def list_canvas_presence(
             "zoom": 1.0,
             "ts": now_ts,
         }
-    return list(members_by_user.values())
+    entries = list(members_by_user.values())
+    if len(entries) > MAX_PRESENCE_ENTRIES_PER_CANVAS:
+        entries.sort(key=lambda item: float(item.get("ts", 0)), reverse=True)
+        entries = entries[:MAX_PRESENCE_ENTRIES_PER_CANVAS]
+    return entries
 
 
 @router.get("/{canvas_id}/character-cards")
@@ -771,7 +918,8 @@ class CanvasCommentReplyCreate(BaseModel):
 
 
 class CanvasCommentResolveUpdate(BaseModel):
-    resolved: bool
+    resolved: bool | None = None
+    text: str | None = Field(default=None, max_length=500)
 
 
 async def _publish_comments_updated(canvas_id: str, items: list[dict[str, Any]]) -> None:
@@ -945,6 +1093,15 @@ async def update_canvas_comment_resolved(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if payload.resolved is None and payload.text is None:
+        raise HTTPException(status_code=400, detail="请至少提供 resolved 或 text 字段")
+
+    clean_text: str | None = None
+    if payload.text is not None:
+        clean_text = payload.text.strip()
+        if not clean_text or len(clean_text) > 500:
+            raise HTTPException(status_code=400, detail="批注内容长度需在 1~500 字之间")
+
     canvas = await get_accessible_canvas(db, canvas_id, current_user.id, for_update=True)
     can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
 
@@ -954,14 +1111,23 @@ async def update_canvas_comment_resolved(
     if target_cmt is None:
         raise HTTPException(status_code=404, detail="未找到该批注")
 
-    if not (can_edit or target_cmt.get("author_id") == current_user.id):
-        raise HTTPException(status_code=403, detail="仅画布编辑者或批注发布人可更改解决状态")
+    is_author = bool(target_cmt.get("author_id") and target_cmt.get("author_id") == current_user.id)
+    is_legacy_unauthored = not str(target_cmt.get("author_id") or "").strip()
+    if clean_text is not None and not (is_author or (is_legacy_unauthored and can_edit)):
+        raise HTTPException(status_code=403, detail="仅批注发布人可编辑批注内容")
+    if payload.resolved is not None and not (can_edit or is_author):
+        raise HTTPException(status_code=403, detail="仅画布编辑者或批注发布人可修改该批注状态")
 
-    target_cmt["resolved"] = bool(payload.resolved)
+    now_utc = datetime.now(UTC)
+    if payload.resolved is not None:
+        target_cmt["resolved"] = bool(payload.resolved)
+    if clean_text is not None:
+        target_cmt["text"] = clean_text
+        target_cmt["updated_at"] = now_utc.isoformat()
     c_settings["comments"] = comments
     canvas.settings = c_settings
     flag_modified(canvas, "settings")
-    canvas.updated_at = datetime.now(UTC)
+    canvas.updated_at = now_utc
     await db.commit()
 
     await _publish_comments_updated(canvas.id, comments)
@@ -1084,6 +1250,7 @@ async def update_canvas(
 
     old_space_type = canvas.space_type
     old_team_id = canvas.team_id
+    old_folder_id = canvas.folder_id
     is_manager = await can_manage_canvas(db, canvas, current_user.id)
 
     updates = payload.model_dump(exclude_unset=True)
@@ -1151,11 +1318,16 @@ async def update_canvas(
 
     production_bible_changed = False
     if "settings" in updates and updates["settings"] is not None:
-        inc_settings = dict(updates.pop("settings"))
+        raw_inc_settings = dict(updates.pop("settings"))
+        allowed_keys = (
+            _EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS | _MANAGER_ONLY_CANVAS_SETTINGS_KEYS
+            if is_manager
+            else _EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS
+        )
+        inc_settings = {
+            k: v for k, v in raw_inc_settings.items() if k in allowed_keys
+        }
         cur_settings = dict(canvas.settings or {})
-        inc_settings.pop("thread_summaries", None)
-        if not is_manager:
-            inc_settings.pop("shared_public", None)
         if "memories" in inc_settings and inc_settings["memories"] is not None:
             inc_settings["memories"] = sanitize_memory_items(
                 inc_settings["memories"], max_items=MAX_PROJECT_MEMORIES
@@ -1171,9 +1343,10 @@ async def update_canvas(
             production_bible_changed = cur_settings.get("production_bible") != inc_settings.get(
                 "production_bible"
             )
-        merged_settings = {**cur_settings, **inc_settings}
-        canvas.settings = merged_settings
-        flag_modified(canvas, "settings")
+        if inc_settings:
+            merged_settings = {**cur_settings, **inc_settings}
+            canvas.settings = merged_settings
+            flag_modified(canvas, "settings")
 
     if "viewport" in updates and updates["viewport"] is not None:
         canvas.viewport = dict(updates.pop("viewport"))
@@ -1195,6 +1368,16 @@ async def update_canvas(
         await cleanup_resource_permissions(db, canvas_ids=[canvas.id])
         cancel_events, revoke_events = await _prepare_relocated_canvas_revocations(
             db, [canvas]
+        )
+    elif (
+        old_space_type == "team"
+        and canvas.space_type == "team"
+        and old_team_id == canvas.team_id
+        and old_folder_id is not None
+        and old_folder_id != canvas.folder_id
+    ):
+        cancel_events, revoke_events = await _prepare_same_team_folder_move_revocations(
+            db, [(canvas, old_folder_id)]
         )
 
     canvas.updated_at = datetime.now(UTC)
@@ -1267,4 +1450,5 @@ async def delete_canvas(
             data={"revoke_all": True, "reason": "canvas_deleted"},
         ),
     )
+    await _safe_delete_canvas_stream(cid)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

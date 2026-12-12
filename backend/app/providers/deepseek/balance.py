@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from app.providers.deepseek.search import _deepseek_api_root
+
 
 class DeepSeekAPIError(RuntimeError):
     """Raised when an official DeepSeek utility endpoint returns an error."""
@@ -25,9 +27,11 @@ async def fetch_deepseek_user_balance(
     if not cleaned_key:
         raise DeepSeekAPIError("未配置 DeepSeek API Key", status_code=400)
 
-    url = f"{base_url.rstrip('/')}/user/balance"
+    url = f"{_deepseek_api_root(base_url)}/user/balance"
     try:
-        async with httpx.AsyncClient(timeout=12.0, trust_env=False) as client:
+        async with httpx.AsyncClient(
+            timeout=12.0, trust_env=False, follow_redirects=False
+        ) as client:
             res = await client.get(
                 url,
                 headers={

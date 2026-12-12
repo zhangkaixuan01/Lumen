@@ -496,8 +496,10 @@ async def is_storage_object_key_authorized(
                 and not ast_meta.get("deleted_from_library")
             ):
                 ast_owner_uid = str(ast_meta.get("user_id") or "").strip()
-                if ast_owner_uid != owner_uid:
-                    if ast_owner_uid or not ast.canvas_id:
+                ast_orig_uid = str(ast_meta.get("original_user_id") or "").strip()
+                provenance_uids = {u for u in (ast_owner_uid, ast_orig_uid) if u}
+                if owner_uid not in provenance_uids:
+                    if provenance_uids or not ast.canvas_id:
                         continue
                     if ast.canvas_id not in canvas_cache:
                         canvas_cache[ast.canvas_id] = await db.get(Canvas, ast.canvas_id)
@@ -576,15 +578,25 @@ async def is_storage_object_key_authorized(
                 ):
                     if target_canvas is not None:
                         ast_owner_uid = str(ast_meta.get("user_id") or "").strip()
-                        if not ast_owner_uid and ast.canvas_id == target_cid and target_canvas.user_id:
-                            ast_owner_uid = str(target_canvas.user_id)
-                        if not ast_owner_uid:
+                        ast_orig_uid = str(ast_meta.get("original_user_id") or "").strip()
+                        candidate_uids: list[str] = []
+                        for uid_cand in (ast_owner_uid, ast_orig_uid):
+                            if uid_cand and uid_cand not in candidate_uids:
+                                candidate_uids.append(uid_cand)
+                        if not candidate_uids and ast.canvas_id == target_cid and target_canvas.user_id:
+                            candidate_uids.append(str(target_canvas.user_id))
+                        if not candidate_uids:
                             continue
-                        if ast_owner_uid not in owner_canvas_access_cache:
-                            owner_canvas_access_cache[ast_owner_uid] = await has_canvas_access(
-                                db, target_canvas, ast_owner_uid
-                            )
-                        if not owner_canvas_access_cache[ast_owner_uid]:
+                        owner_has_access = False
+                        for cand_uid in candidate_uids:
+                            if cand_uid not in owner_canvas_access_cache:
+                                owner_canvas_access_cache[cand_uid] = await has_canvas_access(
+                                    db, target_canvas, cand_uid
+                                )
+                            if owner_canvas_access_cache[cand_uid]:
+                                owner_has_access = True
+                                break
+                        if not owner_has_access:
                             continue
                     ast_team_id = str(ast_meta.get("team_id") or "").strip() or None
                     if not ast_team_id and ast.canvas_id:
@@ -657,19 +669,29 @@ async def is_storage_object_key_authorized(
                     ):
                         if target_canvas is not None:
                             ast_owner_uid = str(ast_meta.get("user_id") or "").strip()
+                            ast_orig_uid = str(ast_meta.get("original_user_id") or "").strip()
+                            candidate_uids_unauth: list[str] = []
+                            for uid_cand in (ast_owner_uid, ast_orig_uid):
+                                if uid_cand and uid_cand not in candidate_uids_unauth:
+                                    candidate_uids_unauth.append(uid_cand)
                             if (
-                                not ast_owner_uid
+                                not candidate_uids_unauth
                                 and ast.canvas_id == target_cid
                                 and target_canvas.user_id
                             ):
-                                ast_owner_uid = str(target_canvas.user_id)
-                            if not ast_owner_uid:
+                                candidate_uids_unauth.append(str(target_canvas.user_id))
+                            if not candidate_uids_unauth:
                                 continue
-                            if ast_owner_uid not in owner_canvas_access_cache_unauth:
-                                owner_canvas_access_cache_unauth[ast_owner_uid] = (
-                                    await has_canvas_access(db, target_canvas, ast_owner_uid)
-                                )
-                            if not owner_canvas_access_cache_unauth[ast_owner_uid]:
+                            owner_has_access_unauth = False
+                            for cand_uid in candidate_uids_unauth:
+                                if cand_uid not in owner_canvas_access_cache_unauth:
+                                    owner_canvas_access_cache_unauth[cand_uid] = (
+                                        await has_canvas_access(db, target_canvas, cand_uid)
+                                    )
+                                if owner_canvas_access_cache_unauth[cand_uid]:
+                                    owner_has_access_unauth = True
+                                    break
+                            if not owner_has_access_unauth:
                                 continue
                         ast_team_id = str(ast_meta.get("team_id") or "").strip() or None
                         if not ast_team_id and ast.canvas_id:

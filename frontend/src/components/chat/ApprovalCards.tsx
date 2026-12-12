@@ -269,6 +269,30 @@ function applyTaskModelSwitch(
   }
 }
 
+let nextApprovalParamsObjId = 1;
+const approvalParamsObjIdMap = new WeakMap<object, number>();
+function getApprovalParamsObjId(params: Record<string, unknown> | undefined): number {
+  if (!params) return 0;
+  let id = approvalParamsObjIdMap.get(params);
+  if (id === undefined) {
+    id = nextApprovalParamsObjId++;
+    approvalParamsObjIdMap.set(params, id);
+  }
+  return id;
+}
+
+function selectApprovalNodesSignature(state: ReturnType<typeof useCanvasStore.getState>): string {
+  let sig = '';
+  for (const n of state.nodes) {
+    if (n.type !== 'mediaNode' || n.hidden) continue;
+    const d = n.data;
+    const mime = d.modality === 'image' ? String(d.output?.mime_type ?? '') : '';
+    const url = d.modality === 'image' ? d.output?.url || d.output?.thumbnail_url || '' : '';
+    sig += `${n.id}|${d.modality}|${d.locked ? 1 : 0}|${d.model ?? ''}|${d.prompt ?? ''}|${mime}|${url}|${getApprovalParamsObjId(d.params)};`;
+  }
+  return sig;
+}
+
 export function InlineWaitingApprovalBanner({
   runId,
   approvingRunId,
@@ -291,7 +315,11 @@ export function InlineWaitingApprovalBanner({
   className?: string;
 }) {
   const storeTasks = useRuntimeStore((s) => s.taskBoard);
-  const canvasNodes = useCanvasStore((s) => s.nodes);
+  const approvalNodesSig = useCanvasStore(selectApprovalNodesSignature);
+  const canvasNodes = useMemo(() => {
+    void approvalNodesSig;
+    return useCanvasStore.getState().nodes;
+  }, [approvalNodesSig]);
   const canvasEdges = useCanvasStore((s) => s.edges);
 
   const {
@@ -490,10 +518,10 @@ export function InlineWaitingApprovalBanner({
       if (modality === 'image') {
         const taskExtra = task as TaskBoardItem & { instruction?: string; prompt?: string };
         const promptText = String(
-          taskExtra.instruction ??
-            taskExtra.prompt ??
-            nodeInfo?.prompt ??
-            mergedParams.prompt ??
+          taskExtra.instruction ||
+            taskExtra.prompt ||
+            nodeInfo?.prompt ||
+            mergedParams.prompt ||
             '',
         ).trim();
         const paramUrlSet = new Set<string>();
@@ -1336,7 +1364,7 @@ export function DrawerDeleteConfirmationCards({
           conf.kind === 'delete_character_cards' &&
           (conf.scope === 'project' || conf.scope === 'folder') &&
           folderCanEdit === false;
-        const actionDisabled = isAnyConfirming || isProjectCharBlocked;
+        const approveDisabled = isAnyConfirming || isProjectCharBlocked;
         const blockedTooltip = isProjectCharBlocked
           ? '当前无项目编辑权限，无法操作项目级角色卡'
           : undefined;
@@ -1377,8 +1405,7 @@ export function DrawerDeleteConfirmationCards({
                       <>
                         <button
                           type="button"
-                          disabled={actionDisabled}
-                          title={blockedTooltip}
+                          disabled={isAnyConfirming}
                           onClick={() => onConfirmRequest(conf.runId, conf.requestId, false)}
                           className="h-7 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                         >
@@ -1386,7 +1413,7 @@ export function DrawerDeleteConfirmationCards({
                         </button>
                         <button
                           type="button"
-                          disabled={actionDisabled}
+                          disabled={approveDisabled}
                           title={blockedTooltip}
                           onClick={() => onConfirmRequest(conf.runId, conf.requestId, true)}
                           className="lm-press inline-flex h-7 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
@@ -1436,7 +1463,7 @@ export function FloatingDeleteConfirmationCards({
           conf.kind === 'delete_character_cards' &&
           (conf.scope === 'project' || conf.scope === 'folder') &&
           folderCanEdit === false;
-        const actionDisabled = isAnyConfirming || isProjectCharBlocked;
+        const approveDisabled = isAnyConfirming || isProjectCharBlocked;
         const blockedTooltip = isProjectCharBlocked
           ? '当前无项目编辑权限，无法操作项目级角色卡'
           : undefined;
@@ -1481,8 +1508,7 @@ export function FloatingDeleteConfirmationCards({
                   <>
                     <button
                       type="button"
-                      disabled={actionDisabled}
-                      title={blockedTooltip}
+                      disabled={isAnyConfirming}
                       onClick={() => onConfirmDelete(conf.runId, conf.requestId, false)}
                       className="h-8 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
@@ -1490,7 +1516,7 @@ export function FloatingDeleteConfirmationCards({
                     </button>
                     <button
                       type="button"
-                      disabled={actionDisabled}
+                      disabled={approveDisabled}
                       title={blockedTooltip}
                       onClick={() => onConfirmDelete(conf.runId, conf.requestId, true)}
                       className="lm-press inline-flex h-8 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
@@ -1533,7 +1559,11 @@ export function FloatingWaitingApprovalCard({
   readOnly?: boolean;
 }) {
   const storeTasks = useRuntimeStore((s) => s.taskBoard);
-  const canvasNodes = useCanvasStore((s) => s.nodes);
+  const approvalNodesSig = useCanvasStore(selectApprovalNodesSignature);
+  const canvasNodes = useMemo(() => {
+    void approvalNodesSig;
+    return useCanvasStore.getState().nodes;
+  }, [approvalNodesSig]);
   const canvasEdges = useCanvasStore((s) => s.edges);
 
   const { floatingUpstreamRefCountsByTargetId, upstreamImageMimeByTargetId } = useMemo(() => {

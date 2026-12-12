@@ -875,6 +875,7 @@ export function EvalCompareDrawer({
   const dirtyRef = useRef(false);
   const reviewEditSeqRef = useRef(0);
   const reviewContextKeyRef = useRef('');
+  const backdropPointerDownRef = useRef(false);
 
   useEscapeLayer(
     isOpen,
@@ -1027,7 +1028,18 @@ export function EvalCompareDrawer({
       aria-modal="true"
       aria-label="用例轨迹对比详情"
       style={{ zIndex: LAYERS.MODAL }}
-      onClick={onClose}
+      onPointerDown={(e) => {
+        backdropPointerDownRef.current = e.target === e.currentTarget;
+      }}
+      onPointerUp={(e) => {
+        if (e.target !== e.currentTarget) backdropPointerDownRef.current = false;
+      }}
+      onClick={(e) => {
+        const shouldClose =
+          e.target === e.currentTarget && backdropPointerDownRef.current;
+        backdropPointerDownRef.current = false;
+        if (shouldClose) onClose();
+      }}
       className={`fixed inset-0 flex justify-end transition-opacity duration-200 ${
         presence.active ? 'bg-scrim opacity-100 backdrop-blur-[4px]' : 'pointer-events-none opacity-0'
       }`}

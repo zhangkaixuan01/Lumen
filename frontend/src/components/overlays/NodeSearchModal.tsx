@@ -102,13 +102,19 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
 
   const renderNodeLeadingIcon = (nd: LumenNode) => {
     if (nd.type === 'mediaNode') {
-      const thumb = nd.data.output?.thumbnail_url || nd.data.output?.url;
+      const isVideoNode = nd.data.modality === 'video';
+      const thumb = isVideoNode
+        ? nd.data.output?.url || nd.data.output?.thumbnail_url
+        : nd.data.output?.thumbnail_url || nd.data.output?.url;
+      const poster = nd.data.output?.thumbnail_url || undefined;
       const modColor = MODALITY_DOT_VAR[nd.data.modality] || 'var(--lm-fg-muted)';
       if ((nd.data.modality === 'image' || nd.data.modality === 'video') && thumb) {
         return (
           <div className="relative h-9 w-9 shrink-0">
             <MediaThumbPreview
               url={thumb}
+              poster={poster}
+              modality={nd.data.modality}
               alt={nd.data.title}
               className="h-9 w-9 rounded-[8px] border border-line object-cover"
             />

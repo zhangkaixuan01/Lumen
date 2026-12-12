@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import (
     cancel_user_runs_on_canvases,
@@ -23,7 +24,7 @@ from app.core.database import get_db
 from app.core.events import CanvasEvent
 from app.core.redis import publish_canvas_event, publish_user_notification_event
 from app.core.security import get_current_user
-from app.models.base import generate_id
+from app.models.asset import Asset
 from app.models.canvas import Canvas
 from app.models.collaboration import (
     EditPermissionGrant,
@@ -31,9 +32,15 @@ from app.models.collaboration import (
     UserNotification,
 )
 from app.models.folder import CanvasFolder
-from app.models.team import Team, TeamMember
+from app.models.library import WorkflowTemplate
+from app.models.team import Team, TeamMember, generate_team_invite_code
 from app.models.user import User
 from app.schemas.canvas import TeamCreate, TeamRead, TeamUpdate
+from app.services.library_ops import (
+    _is_postgres,
+    json_text_field,
+    soft_delete_asset_in_place,
+)
 
 router = APIRouter(prefix="/teams", tags=["teams"])
 
@@ -80,7 +87,7 @@ async def _ensure_team_invite_code(
     if team.invite_code:
         return
     was_clean = not db.new and not db.dirty and not db.deleted
-    team.invite_code = generate_id("inv")
+    team.invite_code = generate_team_invite_code()
     if commit_if_clean and was_clean:
         await db.commit()
         await db.refresh(team)
@@ -153,7 +160,7 @@ async def ensure_user_default_team(db: AsyncSession, user: User) -> Team:
             owner_id=user.id,
             name=default_team_name_for_user(user),
             is_default=True,
-            invite_code=generate_id("inv"),
+            invite_code=generate_team_invite_code(),
         )
         db.add(default_team)
         await db.flush()
@@ -219,7 +226,7 @@ async def list_teams(
     backfilled = False
     for tm in teams:
         if not tm.invite_code:
-            tm.invite_code = generate_id("inv")
+            tm.invite_code = generate_team_invite_code()
             backfilled = True
     if backfilled:
         await db.commit()
@@ -292,7 +299,7 @@ async def create_team(
         owner_id=current_user.id,
         name=clean_name,
         is_default=False,
-        invite_code=generate_id("inv"),
+        invite_code=generate_team_invite_code(),
     )
     db.add(team)
     await db.commit()
@@ -368,7 +375,7 @@ async def add_team_member(
     target = await db.scalar(
         select(User).where(
             or_(
-                User.username == ident,
+                func.lower(User.username) == ident.lower(),
                 func.lower(User.email) == ident.lower(),
             )
         )
@@ -467,7 +474,7 @@ async def reset_team_invite_code(
             raise HTTPException(status_code=403, detail="仅团队创建者可重置邀请码")
         raise HTTPException(status_code=404, detail="团队不存在")
 
-    team.invite_code = generate_id("inv")
+    team.invite_code = generate_team_invite_code()
     team.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(team)
@@ -524,6 +531,58 @@ async def remove_team_member(
         )
         .values(user_id=team.owner_id, updated_at=now_utc)
     )
+
+    # Reassign departing member's team WorkflowTemplates & team Assets to `team.owner_id`
+    is_pg = _is_postgres(db)
+    tpl_tid_expr = json_text_field(WorkflowTemplate.graph_data, "team_id", is_pg=is_pg)
+    departed_templates = list(
+        (
+            await db.scalars(
+                select(WorkflowTemplate).where(
+                    WorkflowTemplate.space_type == "team",
+                    WorkflowTemplate.user_id == member_user_id,
+                    tpl_tid_expr == team.id,
+                )
+            )
+        ).all()
+    )
+    for tpl in departed_templates:
+        if str((tpl.graph_data or {}).get("team_id") or "").strip() == team.id:
+            tpl.user_id = team.owner_id
+            tpl.updated_at = now_utc
+
+    meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
+    meta_tid_expr = json_text_field(Asset.meta, "team_id", is_pg=is_pg)
+    asset_team_clauses: list[Any] = [meta_tid_expr == team.id]
+    if cids:
+        asset_team_clauses.append(Asset.canvas_id.in_(cids))
+    cids_set = set(cids)
+    departed_assets = list(
+        (
+            await db.scalars(
+                select(Asset).where(
+                    meta_uid_expr == member_user_id,
+                    or_(*asset_team_clauses),
+                )
+            )
+        ).all()
+    )
+    for ast in departed_assets:
+        meta = dict(ast.meta or {})
+        if str(meta.get("user_id") or "").strip() != member_user_id:
+            continue
+        ast_tid = str(meta.get("team_id") or "").strip()
+        is_this_team = ast_tid == team.id or (
+            ast.canvas_id in cids_set and (not ast_tid or ast_tid == team.id)
+        )
+        if not is_this_team:
+            continue
+        if not str(meta.get("original_user_id") or "").strip():
+            meta["original_user_id"] = member_user_id
+        meta["user_id"] = team.owner_id
+        ast.meta = meta
+        ast.updated_at = now_utc
+        flag_modified(ast, "meta")
 
     grant_clauses = []
     req_clauses = []
@@ -714,6 +773,54 @@ async def delete_team(
         canvas_ids=team_cids,
         folder_ids=team_fids,
     )
+
+    # Clean up orphan team WorkflowTemplates and soft-delete orphan team Assets for this team
+    is_pg = _is_postgres(db)
+    now_utc = datetime.now(UTC)
+    tpl_tid_expr = json_text_field(WorkflowTemplate.graph_data, "team_id", is_pg=is_pg)
+    team_templates = list(
+        (
+            await db.scalars(
+                select(WorkflowTemplate).where(
+                    WorkflowTemplate.space_type == "team",
+                    tpl_tid_expr == team.id,
+                )
+            )
+        ).all()
+    )
+    for tpl in team_templates:
+        if str((tpl.graph_data or {}).get("team_id") or "").strip() == team.id:
+            await db.delete(tpl)
+
+    meta_tid_expr = json_text_field(Asset.meta, "team_id", is_pg=is_pg)
+    orphan_asset_clauses: list[Any] = [meta_tid_expr == team.id]
+    if team_cids:
+        orphan_asset_clauses.append(Asset.canvas_id.in_(team_cids))
+    orphan_assets = list(
+        (
+            await db.scalars(
+                select(Asset).where(or_(*orphan_asset_clauses))
+            )
+        ).all()
+    )
+    team_cids_set = set(team_cids)
+    for ast in orphan_assets:
+        meta = dict(ast.meta or {})
+        ast_tid = str(meta.get("team_id") or "").strip()
+        is_team_match = ast_tid == team.id or (
+            ast.canvas_id in team_cids_set and (not ast_tid or ast_tid == team.id)
+        )
+        if not is_team_match:
+            continue
+        soft_delete_asset_in_place(ast, scope="library")
+        soft_delete_asset_in_place(ast, scope="history")
+        ast_meta = dict(ast.meta or {})
+        ast_meta["team_deleted"] = True
+        ast.meta = ast_meta
+        flag_modified(ast, "meta")
+        ast.updated_at = now_utc
+
+    await db.flush()
     await db.delete(team)
     await db.commit()
 

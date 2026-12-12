@@ -1,5 +1,6 @@
 import { triggerReceptionRun, uploadAssetApi } from '@/lib/api';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { useAuthStore } from '@/store/useAuthStore';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
 import {
   type AgentModelSpec,
@@ -87,6 +88,10 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     seedStarterNode: false,
   });
 
+  if (useCanvasStore.getState().activeCanvasId !== created.id || !useAuthStore.getState().token) {
+    return;
+  }
+
   // Connect SSE from the beginning of the brand-new canvas stream instead of "$"
   useRuntimeStore.getState().setLatestStreamId('0-0');
 
@@ -100,6 +105,12 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       const file = payload.uploadedFiles[i];
       try {
         const asset = await uploadAssetApi(file, { spaceType: created.space_type });
+        if (
+          useCanvasStore.getState().activeCanvasId !== created.id ||
+          !useAuthStore.getState().token
+        ) {
+          return;
+        }
         const modality = inferModalityFromUpload(file, asset.media_type);
         const resolvedMime = resolveFallbackMimeType(file, modality);
         const curNodes = useCanvasStore.getState().nodes;
@@ -141,6 +152,12 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           });
         }
       } catch (err) {
+        if (
+          useCanvasStore.getState().activeCanvasId !== created.id ||
+          !useAuthStore.getState().token
+        ) {
+          return;
+        }
         failedFileNames.push(file.name);
         lastUploadError = err instanceof Error ? err.message : '参考素材上传失败，请重新上传后再试';
       }
@@ -205,6 +222,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         id: tempMsgId,
         role: 'user',
         content: finalPrompt,
+        isOptimistic: true,
         selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
         attachments:
           wireAttachments.length > 0
@@ -242,6 +260,12 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     try {
       if (uploadedNodeIds.length > 0) {
         await flushPendingNodeMutations(uploadedNodeIds);
+        if (
+          useCanvasStore.getState().activeCanvasId !== created.id ||
+          !useAuthStore.getState().token
+        ) {
+          return;
+        }
       }
       if (!useRuntimeStore.getState().latestStreamId) {
         useRuntimeStore.getState().setLatestStreamId('0-0');
@@ -253,6 +277,12 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         selectedNodeIds: uploadedNodeIds,
         attachments: wireAttachments as unknown as Record<string, unknown>[],
       });
+      if (
+        useCanvasStore.getState().activeCanvasId !== created.id ||
+        !useAuthStore.getState().token
+      ) {
+        return;
+      }
       const targetTid = res.thread_id || receptionThreadId;
       if (res.thread_title && targetTid) {
         useCanvasStore.getState().updateThreadTitle(targetTid, res.thread_title);
@@ -269,6 +299,12 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           .setActiveRun(res.run_id, res.status, targetTid || undefined);
       }
     } catch (err) {
+      if (
+        useCanvasStore.getState().activeCanvasId !== created.id ||
+        !useAuthStore.getState().token
+      ) {
+        return;
+      }
       const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
       if (receptionThreadId) {
         useRuntimeStore.getState().clearThreadStreaming(receptionThreadId);

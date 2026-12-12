@@ -49,6 +49,7 @@ import {
   type VideoBreakdownAnalyzeResponse,
   type VideoBreakdownShotItem,
 } from '@/lib/api';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
 import {
@@ -365,7 +366,7 @@ export function VideoStudioModal() {
         videoRef.current,
         `${activeNode.id}_${mode}.png`,
       );
-      const uploaded = await uploadAssetFile(file);
+      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
       const nid = addNode(
         'image',
         { x: activeNode.position.x + 320, y: activeNode.position.y + 40 },
@@ -395,9 +396,11 @@ export function VideoStudioModal() {
       openVideoStudio(null);
       setComposerBanner({ kind: 'delivered', agentText: `已提取「${label}」为右侧新图片节点` });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : '截取视频帧失败';
+      showToast(msg, 'warning');
       setComposerBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : '截取视频帧失败',
+        text: msg,
       });
     } finally {
       setBusy(false);

@@ -11,14 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.memory import MAX_USER_MEMORIES, sanitize_memory_items
-from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import (
     create_access_token,
     get_authenticated_user,
     get_current_user,
-    hash_password,
-    verify_password,
+    hash_password_async,
+    verify_password_async,
 )
 from app.models.team import Team
 from app.models.user import User
@@ -32,6 +31,7 @@ from app.schemas.auth import (
     UserRead,
 )
 from app.storage import get_storage_provider
+from app.storage.auth import extract_storage_object_key, normalize_storage_object_key
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -60,16 +60,8 @@ async def _try_delete_owned_avatar(old_url: str | None, user_id: str) -> None:
         return
     try:
         storage = get_storage_provider()
-        settings = get_settings()
-        prefixes = [
-            settings.storage_public_base_url.rstrip("/") + "/",
-            "/static/storage/",
-        ]
-        object_key = ""
-        for pfx in prefixes:
-            if pfx != "/" and old_url.startswith(pfx):
-                object_key = old_url[len(pfx) :].split("?", 1)[0].lstrip("/")
-                break
+        raw_key = extract_storage_object_key(old_url, storage=storage)
+        object_key = normalize_storage_object_key(raw_key)
         if object_key and object_key.startswith(f"avatars/{user_id}/"):
             await storage.delete(object_key)
     except Exception:
@@ -104,7 +96,7 @@ async def register_user(
     user = User(
         username=payload.username,
         nickname=payload.nickname,
-        password_hash=hash_password(payload.password),
+        password_hash=await hash_password_async(payload.password),
         email=payload.email,
         phone=payload.phone,
         is_admin=False,
@@ -142,7 +134,7 @@ async def login_user(
 ) -> AuthTokenResponse:
     uname = payload.username.strip()
     user = await db.scalar(select(User).where(func.lower(User.username) == uname.lower()))
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None or not await verify_password_async(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="用户名或密码不正确",
@@ -177,7 +169,7 @@ async def change_password(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="用户不存在或已被禁用",
         )
-    if not verify_password(payload.current_password, user.password_hash):
+    if not await verify_password_async(payload.current_password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="当前密码不正确",
@@ -187,7 +179,7 @@ async def change_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="新密码不能与当前密码相同",
         )
-    user.password_hash = hash_password(payload.new_password)
+    user.password_hash = await hash_password_async(payload.new_password)
     user.must_change_password = False
     prefs = dict(user.preferences or {})
     prefs["_password_changed_at"] = int(datetime.now(UTC).timestamp())

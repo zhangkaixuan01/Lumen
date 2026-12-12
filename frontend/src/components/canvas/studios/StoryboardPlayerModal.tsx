@@ -154,34 +154,50 @@ function resolveAbsoluteAssetUrl(rawUrl?: string | null): string {
 function captureOffscreenVideoPosterDataUrl(videoUrl: string): Promise<string | null> {
   return new Promise((resolve) => {
     let settled = false;
+    let vid: HTMLVideoElement | null = null;
     const finish = (res: string | null) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
+      if (vid) {
+        vid.onloadedmetadata = null;
+        vid.onloadeddata = null;
+        vid.onseeked = null;
+        vid.onerror = null;
+        try {
+          vid.pause();
+          vid.removeAttribute('src');
+          vid.load();
+        } catch {
+          // ignore media cleanup error
+        }
+        vid = null;
+      }
       resolve(res);
     };
     const timer = window.setTimeout(() => finish(null), 1600);
 
     try {
-      const vid = document.createElement('video');
-      vid.crossOrigin = 'anonymous';
-      vid.muted = true;
-      vid.playsInline = true;
-      vid.preload = 'auto';
+      const videoEl = document.createElement('video');
+      vid = videoEl;
+      videoEl.crossOrigin = 'anonymous';
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.preload = 'auto';
 
-      vid.onloadedmetadata = () => {
-        const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 1;
+      videoEl.onloadedmetadata = () => {
+        const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 1;
         try {
-          vid.currentTime = Math.min(0.12, dur * 0.15);
+          videoEl.currentTime = Math.min(0.12, dur * 0.15);
         } catch {
           finish(null);
         }
       };
 
-      vid.onseeked = () => {
+      videoEl.onseeked = () => {
         try {
-          const vw = vid.videoWidth || 640;
-          const vh = vid.videoHeight || 360;
+          const vw = videoEl.videoWidth || 640;
+          const vh = videoEl.videoHeight || 360;
           const scale = Math.min(1, 640 / Math.max(vw, 1));
           const cvs = document.createElement('canvas');
           cvs.width = Math.max(32, Math.round(vw * scale));
@@ -191,15 +207,15 @@ function captureOffscreenVideoPosterDataUrl(videoUrl: string): Promise<string | 
             finish(null);
             return;
           }
-          ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
+          ctx.drawImage(videoEl, 0, 0, cvs.width, cvs.height);
           finish(cvs.toDataURL('image/jpeg', 0.86));
         } catch {
           finish(null);
         }
       };
 
-      vid.onerror = () => finish(null);
-      vid.src = resolveAbsoluteAssetUrl(videoUrl);
+      videoEl.onerror = () => finish(null);
+      videoEl.src = resolveAbsoluteAssetUrl(videoUrl);
     } catch {
       finish(null);
     }
@@ -599,10 +615,12 @@ export function StoryboardPlayerModal() {
   isPlayingRef.current = isPlaying;
   const shotStartOffsetsRef = useRef(shotStartOffsets);
   shotStartOffsetsRef.current = shotStartOffsets;
+  const safeShotIdxRef = useRef(safeShotIdx);
+  safeShotIdxRef.current = safeShotIdx;
   const syncBgmPlaybackRef = useRef(syncBgmPlayback);
   syncBgmPlaybackRef.current = syncBgmPlayback;
 
-  // Auto-play active shot ONLY when opening or switching shots (never on pause/resume or loadedmetadata updates!)
+  // Auto-play active shot ONLY when opening or switching shots (never on pause/resume, reordering, or loadedmetadata updates!)
   const currentShotId = currentShot?.id ?? null;
   useEffect(() => {
     if (!storyboardOpen || !currentShotId) return;
@@ -617,14 +635,17 @@ export function StoryboardPlayerModal() {
         .play()
         .then(() => {
           setIsPlaying(true);
-          syncBgmPlaybackRef.current(true, shotStartOffsetsRef.current[safeShotIdx] ?? 0);
+          syncBgmPlaybackRef.current(
+            true,
+            shotStartOffsetsRef.current[safeShotIdxRef.current] ?? 0,
+          );
         })
         .catch(() => {
           setIsPlaying(false);
           syncBgmPlaybackRef.current(false);
         });
     }
-  }, [storyboardOpen, currentShotId, safeShotIdx]);
+  }, [storyboardOpen, currentShotId]);
 
   // Sync audio track change (without re-firing 60Hz on shotCurrentTime ticks)
   useEffect(() => {

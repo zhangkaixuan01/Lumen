@@ -374,8 +374,12 @@ async def execute_eval_run(
                 judge_prov, _ = parse_eval_model_spec(judge_model_spec)
                 if judge_prov:
                     required_providers.add(judge_prov)
-            if (run.execution_mode or "").strip().lower() == "live_media":
-                required_providers.update({"dashscope", "volcengine"})
+            exec_mode = (run.execution_mode or "mock_media").strip().lower()
+            if exec_mode != "mock_media":
+                raise RuntimeError(
+                    f"Unsupported eval execution_mode={exec_mode!r}: "
+                    "only 'mock_media' is currently wired into trial_driver ('live_media' is not yet supported)."
+                )
 
             runtime_settings = await build_eval_runtime_settings_async(
                 resolved_settings,

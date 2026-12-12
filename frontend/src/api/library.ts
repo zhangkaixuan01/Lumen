@@ -50,11 +50,16 @@ export async function fetchAssetFoldersApi(
 export async function createAssetFolderApi(
   name: string,
   spaceType: SpaceType = 'personal',
+  teamId?: string | null,
 ): Promise<string[]> {
   const res = await fetch(`${API_BASE}/assets/folders`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ name, space_type: spaceType }),
+    body: JSON.stringify({
+      name,
+      space_type: spaceType,
+      ...(teamId ? { team_id: teamId } : {}),
+    }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '新建素材文件夹失败'));
   return res.json();

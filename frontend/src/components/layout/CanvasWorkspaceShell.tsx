@@ -513,11 +513,11 @@ export function CanvasWorkspaceShell() {
     };
   }, [dragging, setReceptionOpen, setSidebarCollapsed]);
 
-  const renderedReceptionWidth = receptionOpen
-    ? viewportWidth < 690
+  const targetOpenReceptionWidth =
+    viewportWidth < 690
       ? Math.min(receptionWidth, Math.min(viewportWidth, Math.max(240, viewportWidth - 120)))
-      : receptionWidth
-    : 0;
+      : receptionWidth;
+  const renderedReceptionWidth = receptionOpen ? targetOpenReceptionWidth : 0;
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-shell text-fg">
@@ -618,7 +618,12 @@ export function CanvasWorkspaceShell() {
             : 'transition-[width] duration-[180ms] ease-[var(--ease-out-smooth)]'
         }`}
       >
-        <MainChatDrawer willCollapse={willCollapse === 'reception'} />
+        <div
+          style={{ width: targetOpenReceptionWidth, minWidth: targetOpenReceptionWidth }}
+          className="flex h-full shrink-0"
+        >
+          <MainChatDrawer willCollapse={willCollapse === 'reception'} />
+        </div>
       </div>
     </div>
   );

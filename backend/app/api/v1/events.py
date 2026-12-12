@@ -141,6 +141,10 @@ async def subscribe_canvas_events(
                 return f"event: canvas.access.revoked\ndata: {data_str}\n\n"
             return None
 
+        # Flush SSE response headers immediately so fetch()/EventSource clients and proxies
+        # complete handshake without waiting up to 15s for the first heartbeat or event.
+        yield ": connected\n\n"
+
         async for event_id, payload in stream_canvas_events(canvas_id, last_event_id=cursor):
             if await request.is_disconnected():
                 break

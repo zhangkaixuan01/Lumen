@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 NodeType = Literal["text", "image", "video", "audio"]
 NodeStatus = Literal["idle", "queued", "planning", "generating", "needs_review", "done", "failed"]
@@ -76,9 +77,11 @@ class FolderRead(BaseModel):
 
 
 class NodeCreate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     id: str | None = None
     node_type: NodeType
-    title: str = ""
+    title: str = Field(default="", max_length=200)
     status: NodeStatus = "idle"
     execution_mode: ExecutionMode = "manual"
     position_x: float = 0.0
@@ -100,7 +103,9 @@ class NodeCreate(BaseModel):
 
 
 class NodeUpdate(BaseModel):
-    title: str | None = None
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    title: str | None = Field(default=None, max_length=200)
     status: NodeStatus | None = None
     execution_mode: ExecutionMode | None = None
     position_x: float | None = None
@@ -134,11 +139,11 @@ class NodeRead(BaseModel):
 
 
 class EdgeCreate(BaseModel):
-    id: str | None = None
-    source_node_id: str
-    target_node_id: str
-    source_handle: str | None = None
-    target_handle: str | None = None
+    id: str | None = Field(default=None, max_length=64)
+    source_node_id: str = Field(..., min_length=1, max_length=64)
+    target_node_id: str = Field(..., min_length=1, max_length=64)
+    source_handle: str | None = Field(default=None, max_length=64)
+    target_handle: str | None = Field(default=None, max_length=64)
     edge_meta: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("id")
@@ -152,8 +157,8 @@ class EdgeCreate(BaseModel):
 
 
 class EdgeUpdate(BaseModel):
-    source_handle: str | None = None
-    target_handle: str | None = None
+    source_handle: str | None = Field(default=None, max_length=64)
+    target_handle: str | None = Field(default=None, max_length=64)
     edge_meta: dict[str, Any] | None = None
 
 
@@ -239,8 +244,20 @@ class CanvasUpdate(BaseModel):
         return cleaned
 
 
+    @field_validator("viewport")
+    @classmethod
+    def validate_viewport(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        for k, val in v.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if not math.isfinite(float(val)):
+                    raise ValueError(f"Invalid non-finite viewport coordinate: {k}")
+        return v
+
+
 class CanvasBatchActionRequest(BaseModel):
-    canvas_ids: list[str] = Field(..., min_length=1)
+    canvas_ids: list[str] = Field(..., min_length=1, max_length=200)
     action: Literal["move_to_folder", "move_to_space", "delete"]
     target_folder_id: str | None = None
     target_space_type: SpaceType | None = None
@@ -248,16 +265,23 @@ class CanvasBatchActionRequest(BaseModel):
 
 
 class PresencePayload(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     x: float = 0.0
     y: float = 0.0
     zoom: float = 1.0
     spotlight: bool = False
     viewport_w: float | None = None
     viewport_h: float | None = None
-    client_id: str | None = None
-    active_node_ids: list[str] = Field(default_factory=list)
+    client_id: str | None = Field(default=None, max_length=64)
+    active_node_ids: list[str] = Field(default_factory=list, max_length=2000)
     editing_node_id: str | None = Field(default=None, max_length=64)
     editing_node_title: str | None = Field(default=None, max_length=120)
+
+    @field_validator("active_node_ids", mode="after")
+    @classmethod
+    def clamp_active_node_ids(cls, v: list[str]) -> list[str]:
+        return v[:64]
 
 
 class CanvasRead(BaseModel):

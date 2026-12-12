@@ -166,16 +166,15 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     isSingleSelected && !leftBranchOpen && !rightBranchOpen && !refPick.active,
     160,
   );
-  const bottomComposerPresence = usePresence(
+  const canEditTextDictation =
     canEditActiveCanvas &&
-      !data.locked &&
-      !lockedByAgent &&
-      isSingleSelected &&
-      !leftBranchOpen &&
-      !rightBranchOpen &&
-      !refPick.active,
-    160,
-  );
+    !data.locked &&
+    !lockedByAgent &&
+    isSingleSelected &&
+    !leftBranchOpen &&
+    !rightBranchOpen &&
+    !refPick.active;
+  const bottomComposerPresence = usePresence(canEditTextDictation, 160);
   const isHighlighted = useRuntimeStore((s) => s.highlightedNodeId === id);
   const isFlashing = useRuntimeStore((s) => Boolean(s.flashingNodeIds[id]));
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
@@ -272,6 +271,12 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     onTranscript: setLocalPrompt,
     focusElement: () => promptInputRef.current?.focus(),
   });
+
+  useEffect(() => {
+    if (!canEditTextDictation || isLowDetail) {
+      stopDictation({ discardPending: true });
+    }
+  }, [canEditTextDictation, isLowDetail, stopDictation]);
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
@@ -418,16 +423,23 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     updateNodeData(id, { pinColors: next });
   };
 
-  const handleCopyAll = () => {
+  const handleCopyAll = async () => {
     const textToCopy = data.output?.text || localPrompt || '';
     if (!textToCopy.trim()) {
       setComposerBanner({ kind: 'error', text: '当前文本节点暂无内容可复制' });
       return;
     }
-    void navigator.clipboard.writeText(textToCopy);
-    setCopiedFlag(true);
-    window.setTimeout(() => setCopiedFlag(false), 1600);
-    setComposerBanner({ kind: 'delivered', agentText: '已复制全部文本到剪贴板' });
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedFlag(true);
+      window.setTimeout(() => setCopiedFlag(false), 1600);
+      setComposerBanner({ kind: 'delivered', agentText: '已复制全部文本到剪贴板' });
+    } catch {
+      showToast('复制失败，请检查浏览器剪贴板权限', 'warning');
+    }
   };
 
   const handleSaveAsset = async () => {
@@ -465,7 +477,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
 
   const handleRunGenerate = async () => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
     const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
     if (!promptToRun || isBusy) return;
     const cleanParams: Record<string, unknown> = {
@@ -563,7 +575,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       return;
     }
 
-    const activeCanvasId = canvasStore.activeCanvasId;
+    const originCanvasId = canvasStore.activeCanvasId;
     const promptText = `请基于文本节点 [@${data.title || '文本'}] 的剧本内容，在右侧自动拆解并排布相连的分镜工作流（含角色设定锚点、分镜画面/视频节点及旁白配音节点）。`;
     const receptionThread =
       canvasStore.threads.find((th) => th.role === 'reception_desk') ?? canvasStore.threads[0];
@@ -585,6 +597,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         id: tempMsgId,
         role: 'user',
         content: promptText,
+        isOptimistic: true,
         selectedNodeIds: [id],
         createdAt: new Date().toISOString(),
       });
@@ -597,11 +610,13 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
 
     try {
       await flushPendingNodeMutations();
-      const res = await triggerReceptionRun(activeCanvasId, promptText, {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const res = await triggerReceptionRun(originCanvasId, promptText, {
         threadId: targetTid || undefined,
         selectedNodeIds: [id],
         viewportRect: resolveViewportFlowRect(),
       });
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const resolvedTid = res.thread_id || targetTid;
       if (resolvedTid) {
         canvasStore.setActiveThreadId(resolvedTid);
@@ -623,6 +638,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         });
       }
     } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       if (targetTid && !hasLiveRunOnThread) {
         runtime.clearThreadStreaming(targetTid);
       }

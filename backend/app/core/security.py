@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -63,6 +64,14 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+async def hash_password_async(password: str) -> str:
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, stored_hash: str) -> bool:
+    return await asyncio.to_thread(verify_password, password, stored_hash)
+
+
 def compute_password_fingerprint(password_hash: str) -> str:
     settings = get_settings()
     return hmac.new(
@@ -72,12 +81,74 @@ def compute_password_fingerprint(password_hash: str) -> str:
     ).hexdigest()[:16]
 
 
+def _derive_scoped_token_key(purpose: str) -> str:
+    settings = get_settings()
+    return hmac.new(
+        settings.jwt_secret_key.encode("utf-8"),
+        f"lumen:scoped:{purpose}:v1".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def create_scoped_token(
+    subject: str,
+    *,
+    purpose: str,
+    expires_minutes: int | float = 30,
+    extra_claims: dict[str, Any] | None = None,
+) -> str:
+    settings = get_settings()
+    now = datetime.now(UTC)
+    expire = now + timedelta(minutes=expires_minutes)
+    payload: dict[str, Any] = {
+        **(extra_claims or {}),
+        "sub": subject,
+        "purpose": purpose,
+        "typ": f"scoped:{purpose}",
+        "iat": int(now.timestamp()),
+        "exp": int(expire.timestamp()),
+    }
+    return jwt.encode(
+        payload,
+        _derive_scoped_token_key(purpose),
+        algorithm=settings.jwt_algorithm,
+    )
+
+
+def decode_scoped_token(
+    token: str,
+    *,
+    expected_purpose: str,
+) -> dict[str, Any] | None:
+    settings = get_settings()
+    try:
+        payload = jwt.decode(
+            token,
+            _derive_scoped_token_key(expected_purpose),
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "sub", "purpose"]},
+        )
+    except jwt.PyJWTError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("purpose") != expected_purpose:
+        return None
+    if payload.get("typ") not in (None, f"scoped:{expected_purpose}"):
+        return None
+    sub = payload.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        return None
+    return payload
+
+
 def create_access_token(user_id: str, *, password_hash: str | None = None) -> str:
     settings = get_settings()
     now = datetime.now(UTC)
     expire = now + timedelta(minutes=settings.access_token_expire_minutes)
     payload: dict[str, Any] = {
         "sub": user_id,
+        "typ": "access",
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
@@ -93,9 +164,14 @@ def decode_access_token_payload(token: str) -> dict[str, Any]:
             token,
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "sub"]},
         )
         if not isinstance(payload, dict):
             raise jwt.InvalidTokenError("Invalid token payload")
+        if "purpose" in payload:
+            raise jwt.InvalidTokenError("Scoped token cannot be used as access token")
+        if payload.get("typ") not in (None, "access"):
+            raise jwt.InvalidTokenError("Invalid token type")
         sub = payload.get("sub")
         if not isinstance(sub, str) or not sub.strip():
             raise jwt.InvalidTokenError("Missing subject")

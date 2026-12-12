@@ -71,6 +71,7 @@ class AliasRegistry:
         self.ref_to_id: dict[str, str] = {}
         self.node_order: list[str] = []
         self.preferred_ids: list[str] = [str(x) for x in (preferred_ids or ()) if x]
+        self._retired_alias_to_title: dict[str, str] = {}
         for nd in nodes:
             self.register_node(nd)
         if saved_refs:
@@ -95,6 +96,7 @@ class AliasRegistry:
         dict[str, str],
         list[str],
         dict[str, float],
+        dict[str, str],
     ]:
         return (
             dict(self.id_to_alias),
@@ -103,6 +105,7 @@ class AliasRegistry:
             dict(self.ref_to_id),
             list(self.preferred_ids),
             dict(self.id_to_updated_ts),
+            dict(self._retired_alias_to_title),
         )
 
     def restore(self, snap: tuple[Any, ...]) -> None:
@@ -116,6 +119,10 @@ class AliasRegistry:
             self.preferred_ids = [str(x) for x in snap[4] if x]
         if len(snap) >= 6 and isinstance(snap[5], dict):
             self.id_to_updated_ts = {str(k): float(v) for k, v in snap[5].items()}
+        if len(snap) >= 7 and isinstance(snap[6], dict):
+            self._retired_alias_to_title = {str(k): str(v) for k, v in snap[6].items()}
+        else:
+            self._retired_alias_to_title = {}
         self.node_order = list(self.id_to_title.keys())
         self._rebuild_title_index()
 
@@ -142,6 +149,7 @@ class AliasRegistry:
                 alias = compute_node_alias(node.id, is_group=grp, width=width)
             self.id_to_alias[node.id] = alias
             self.alias_to_id[alias] = node.id
+        self._retired_alias_to_title.pop(alias, None)
         if node.id not in self.node_order:
             self.node_order.append(node.id)
         old_title = self.id_to_title.get(node.id)
@@ -175,10 +183,18 @@ class AliasRegistry:
         nid = str(node_id or "").strip()
         if not nid:
             return
-        old_alias = self.id_to_alias.pop(nid, None)
+        old_alias = self.id_to_alias.get(nid)
+        old_aliases = [k for k, v in self.alias_to_id.items() if v == nid]
+        old_title_val = (self.id_to_title.get(nid) or "").strip()
+        if old_title_val:
+            if old_alias:
+                self._retired_alias_to_title[old_alias] = old_title_val
+            for al_k in old_aliases:
+                self._retired_alias_to_title[al_k] = old_title_val
+        self.id_to_alias.pop(nid, None)
         if old_alias and self.alias_to_id.get(old_alias) == nid:
             self.alias_to_id.pop(old_alias, None)
-        for al_k in [k for k, v in self.alias_to_id.items() if v == nid]:
+        for al_k in old_aliases:
             self.alias_to_id.pop(al_k, None)
         old_title = self.id_to_title.pop(nid, None)
         if old_title and old_title in self.title_to_ids:
@@ -319,6 +335,33 @@ def sanitize_reply_aliases_with_links(
             nid = registry.alias_to_id.get(tok) or ""
             title = registry.id_to_title.get(nid) if nid else None
             if not nid or not title:
+                retired_title = getattr(registry, "_retired_alias_to_title", {}).get(tok)
+                if retired_title:
+                    wrap_s, wrap_e = s, e
+                    while (
+                        wrap_s > last_end
+                        and src[wrap_s - 1] == "["
+                        and wrap_e < len(src)
+                        and src[wrap_e] == "]"
+                    ):
+                        wrap_s -= 1
+                        wrap_e += 1
+                    if (
+                        wrap_s > last_end
+                        and src[wrap_s - 1] == "「"
+                        and wrap_e < len(src)
+                        and src[wrap_e] == "」"
+                    ):
+                        wrap_s -= 1
+                        wrap_e += 1
+                    seg = src[last_end:wrap_s]
+                    out_parts.append(seg)
+                    cur_len += len(seg)
+                    emitted_retired = f"「{retired_title}」"
+                    out_parts.append(emitted_retired)
+                    cur_len += len(emitted_retired)
+                    last_end = wrap_e
+                    continue
                 seg = src[last_end:e]
                 out_parts.append(seg)
                 cur_len += len(seg)

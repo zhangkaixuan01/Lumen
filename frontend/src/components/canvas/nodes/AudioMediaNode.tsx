@@ -35,6 +35,7 @@ import {
   saveNodeToAssetsApi,
   uploadAssetFile,
 } from '@/api';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import {
   NodeRefPickOverlay,
   useNodeRefPickState,
@@ -580,6 +581,17 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const canMutateNode = canEditActiveCanvas && !data.locked && !lockedByAgent;
 
+  const canEditAudioDictation =
+    canEditActiveCanvas &&
+    !data.locked &&
+    !lockedByAgent &&
+    isSingleSelected &&
+    !leftBranchOpen &&
+    !rightBranchOpen &&
+    !isUploadedAudio &&
+    !refPick.active &&
+    !isDubbingMode;
+
   const bottomComposerPresence = usePresence(
     canEditActiveCanvas &&
       !data.locked &&
@@ -591,6 +603,12 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       !refPick.active,
     160,
   );
+
+  useEffect(() => {
+    if (!canEditAudioDictation || isLowDetail) {
+      stopDictation({ discardPending: true });
+    }
+  }, [canEditAudioDictation, isLowDetail, stopDictation]);
 
   const activeModelMeta =
     AUDIO_MODELS.find((m) => m.id === selectedModel) ??
@@ -1084,12 +1102,14 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
       return;
     }
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
     try {
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传音频中...' });
       const [uploaded, probedDuration] = await Promise.all([
-        uploadAssetFile(file),
+        uploadAssetFile(file, resolveActiveCanvasUploadSpace()),
         probeLocalAudioDuration(file),
       ]);
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const nextVer = versions.length + 1;
       const newVerItem = {
         version: nextVer,
@@ -1101,6 +1121,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       };
       const nextOutput: Record<string, unknown> = {
         ...(data.output ?? {}),
+        asset_id: uploaded.id,
         url: uploaded.url,
         mime_type: file.type || 'audio/mpeg',
         active_version: nextVer,
@@ -1127,6 +1148,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       }
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       setNodeRuntime(id, {
         status: 'failed',
         progress: 0,
@@ -1178,7 +1200,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleRunGenerate = async () => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
-    if (dictating) stopDictation({ discardPending: true });
+    stopDictation({ discardPending: true });
 
     const { edges, nodes } = useCanvasStore.getState();
     const nodeById = new Map(nodes.map((n) => [n.id, n]));
@@ -1280,14 +1302,21 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     />
   );
 
-  // Low-zoom LOD card
-  if (
+  const shouldRenderLowDetail =
     isLowDetail &&
     !toolbarPresence.mounted &&
     !bottomComposerPresence.mounted &&
     !leftBranchOpen &&
-    !rightBranchOpen
-  ) {
+    !rightBranchOpen;
+
+  useEffect(() => {
+    if (shouldRenderLowDetail) {
+      setIsPlaying(false);
+    }
+  }, [shouldRenderLowDetail]);
+
+  // Low-zoom LOD card
+  if (shouldRenderLowDetail) {
     return (
       <div
         ref={nodeRootRef}
@@ -2152,7 +2181,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           type="button"
                           onClick={() => {
                             if (opt.id === 'dubbing') {
-                              if (dictating) stopDictation({ discardPending: true });
+                              stopDictation({ discardPending: true });
                               setAtMatch(null);
                             } else {
                               setLangMenuOpen(false);

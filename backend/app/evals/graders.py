@@ -651,7 +651,9 @@ def evaluate_code_checks(
         elif tname == "canvas_ops" and isinstance(args, dict):
             for op in list(args.get("ops") or []):
                 if isinstance(op, dict):
-                    op_name = str(op.get("op") or op.get("action") or "").strip()
+                    op_name = str(
+                        op.get("op") or op.get("type") or op.get("action") or ""
+                    ).strip()
                     if op_name:
                         canvas_ops_called.append(op_name)
     canvas_ops_set = set(canvas_ops_called)

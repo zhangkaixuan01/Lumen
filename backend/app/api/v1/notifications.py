@@ -119,7 +119,7 @@ async def subscribe_notification_stream(
         sync_frame = {"type": "notification.sync", "unread_count": initial_unread}
         yield f"data: {json.dumps(sync_frame, ensure_ascii=False)}\n\n"
 
-        async for _event_id, payload in stream_user_notifications(user_id, last_event_id=cursor):
+        async for event_id, payload in stream_user_notifications(user_id, last_event_id=cursor):
             if await request.is_disconnected():
                 break
             if payload.get("type") == "keepalive":
@@ -142,20 +142,26 @@ async def subscribe_notification_stream(
                 yield ": keepalive\n\n"
                 continue
             last_recheck = time.monotonic()
-            still_ok, unread_now = await _is_notification_stream_authorized(
-                db_dep,
-                user_id,
-                token_payload,
-                include_unread=True,
-            )
-            if not still_ok or unread_now is None:
+            try:
+                still_ok, unread_now = await _is_notification_stream_authorized(
+                    db_dep,
+                    user_id,
+                    token_payload,
+                    include_unread=True,
+                )
+            except Exception:
+                still_ok, unread_now = True, None
+            if not still_ok:
                 break
-            out_frame = {
+            out_frame: dict[str, Any] = {
                 "type": "notification.updated",
                 **payload,
-                "unread_count": unread_now,
             }
-            yield f"data: {json.dumps(out_frame, ensure_ascii=False)}\n\n"
+            if unread_now is not None:
+                out_frame["unread_count"] = unread_now
+            clean_eid = str(event_id or "").replace("\r", "").replace("\n", "").strip()
+            id_prefix = f"id: {clean_eid}\n" if clean_eid else ""
+            yield f"{id_prefix}data: {json.dumps(out_frame, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         event_generator(),

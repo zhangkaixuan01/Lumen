@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import BigInteger, ForeignKey, String, Text
+from sqlalchemy import BigInteger, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
@@ -12,6 +12,7 @@ from app.models.base import Base, JSONType, TimestampMixin, generate_id
 
 class Asset(TimestampMixin, Base):
     __tablename__ = "assets"
+    __table_args__ = (Index("ix_assets_created_at", "created_at"),)
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("ast")

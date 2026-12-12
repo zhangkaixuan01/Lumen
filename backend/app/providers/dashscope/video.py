@@ -515,7 +515,8 @@ class DashScopeVideoProvider(VideoGenProvider):
             while time.monotonic() < deadline:
                 attempt += 1
                 await _raise_if_cancelled(cancel_check)
-                await _sleep_with_cancel(poll_interval_seconds, cancel_check)
+                if not (attempt == 1 and clean_resume_id):
+                    await _sleep_with_cancel(poll_interval_seconds, cancel_check)
 
                 poll_resp: httpx.Response | None = None
                 poll_body: Any = None

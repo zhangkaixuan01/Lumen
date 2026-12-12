@@ -319,7 +319,15 @@ def estimate_generation_cost_cny(
         if mspec.startswith(("ark:", "doubao:")):
             sa_spec = f"volcengine:{mspec.split(':', 1)[1]}"
         is_sa15 = is_seed_audio_1_5_model(sa_spec)
-        base_unit = 0.12 if is_sa15 else GENERATION_ESTIMATE_CNY["audio"]
+        # Align 30s estimate unit directly with SEED_AUDIO_CNY_PER_MINUTE settlement rates:
+        # - Seed Audio 1.5 standard: ¥1.00/min -> ¥0.50 / 30s
+        # - Seed Audio 1.5 dubbing:  ¥1.50/min -> ¥0.75 / 30s
+        # - Seed Audio 1.0 / TTS:    ¥0.16/min -> ¥0.08 / 30s
+        base_unit = (
+            SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_5"] * 0.5
+            if is_sa15
+            else GENERATION_ESTIMATE_CNY["audio"]
+        )
         purpose_a = str(p.get("audio_task_type") or p.get("purpose") or "").strip().lower()
         has_dubbing_cfg = isinstance(p.get("dubbing_config"), dict) and bool(p.get("dubbing_config"))
         if is_sa15 and purpose_a in ("separate", "split", "stem", "stems"):
@@ -357,7 +365,7 @@ def estimate_generation_cost_cny(
         elif is_sa15 and (
             purpose_a in ("dubbing", "dub", "translate_dub") or (not purpose_a and has_dubbing_cfg)
         ):
-            base_unit *= 2.5
+            base_unit = SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_5_dubbing"] * 0.5
         raw_aud_dur = p.get("duration") or p.get("estimated_duration")
         if raw_aud_dur is not None and str(raw_aud_dur).strip() != "":
             aud_dur = _coerce_duration_sec(raw_aud_dur, default=0)
