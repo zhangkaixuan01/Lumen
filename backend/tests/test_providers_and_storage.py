@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import struct
+from typing import Any
 
 import pytest
 
@@ -413,6 +414,7 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path, monkeypatch
             # 4. Unreachable public OSS/CDN URL fails closed with unreadable notice (no raw dead ImageUrl crash!),
             #    while reachable public URLs download & normalize into safe inline BinaryContent!
             from pydantic_ai import BinaryContent
+
             import app.agents.perception as _perc
 
             oss_node = CanvasNode(
@@ -461,3 +463,99 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path, monkeypatch
             assert isinstance(bundle_oss_ok.binary_images[0], BinaryContent)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_tos_provider_legacy_local_fallback_and_safety(tmp_path) -> None:
+    import io
+
+    from app.storage.base import StorageObjectTooLargeError
+    from app.storage.tos import VolcengineTOSProvider
+
+    legacy_dir = tmp_path / "legacy_storage"
+    legacy_file = legacy_dir / "users" / "u1" / "old.png"
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_file.write_bytes(b"LEGACY-PNG-BYTES")
+
+    outside_file = tmp_path / "secret.txt"
+    outside_file.write_bytes(b"TOP-SECRET")
+
+    settings = Settings(
+        storage_provider="tos",
+        storage_local_root=str(legacy_dir),
+        storage_public_base_url="http://localhost:8000/static/storage",
+        tos_access_key="ak-test",
+        tos_secret_key="sk-test",
+        tos_bucket="lumen-media-dev",
+        tos_region="cn-beijing",
+        tos_endpoint="tos-cn-beijing.volces.com",
+    )
+    provider = VolcengineTOSProvider(settings)
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = io.BytesIO(payload)
+            self.content_length = len(payload)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def close(self) -> None:
+            self._buf.close()
+
+    class _FakeTosClient:
+        def get_object(self, bucket: str, key: str) -> _FakeResp:
+            if key == "users/u1/new.png":
+                return _FakeResp(b"CLOUD-TOS-BYTES")
+            raise RuntimeError("NoSuchKey")
+
+    provider._client = _FakeTosClient()
+
+    # 1. Cloud TOS hit takes priority over local disk
+    assert await provider.get_bytes("users/u1/new.png") == b"CLOUD-TOS-BYTES"
+    # 2. TOS miss falls back read-only to pre-migration local file
+    assert await provider.get_bytes("users/u1/old.png") == b"LEGACY-PNG-BYTES"
+    # 3. Missing from both TOS and local returns None
+    assert await provider.get_bytes("users/u1/missing.png") is None
+    # 4. Path traversal fails closed
+    assert await provider.get_bytes("../secret.txt") is None
+    # 5. max_bytes limit is enforced on legacy local fallback
+    with pytest.raises(StorageObjectTooLargeError):
+        await provider.get_bytes("users/u1/old.png", max_bytes=4)
+
+
+def test_create_app_mounts_legacy_static_storage_under_tos(tmp_path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app import main as app_main
+
+    legacy_dir = tmp_path / "legacy_static"
+    sample = legacy_dir / "canvas" / "c1" / "old.png"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    sample.write_bytes(b"\x89PNG\r\n\x1a\nlegacy")
+
+    settings = Settings(
+        storage_provider="tos",
+        storage_local_root=str(legacy_dir),
+        storage_public_base_url="http://localhost:8000/static/storage",
+        tos_access_key="ak-test",
+        tos_secret_key="sk-test",
+        tos_bucket="lumen-media-dev",
+        tos_region="cn-beijing",
+        tos_endpoint="tos-cn-beijing.volces.com",
+    )
+    monkeypatch.setattr(app_main, "get_settings", lambda: settings)
+
+    app = app_main.create_app()
+    client = TestClient(app)
+    resp = client.get("/static/storage/canvas/c1/old.png")
+    assert resp.status_code == 200
+    assert resp.content == b"\x89PNG\r\n\x1a\nlegacy"
+    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert "sandbox" in (resp.headers.get("content-security-policy") or "")
+
+    # Empty storage_local_root must NOT mount the current working directory!
+    empty_settings = settings.model_copy(update={"storage_local_root": ""})
+    monkeypatch.setattr(app_main, "get_settings", lambda: empty_settings)
+    app_no_mount = app_main.create_app()
+    assert not any(getattr(r, "path", "") == "/static/storage" for r in app_no_mount.routes)

@@ -86,10 +86,16 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(_StaticStorageSecurityHeadersMiddleware)
 
+    raw_local_root = (settings.storage_local_root or "").strip()
     if settings.storage_provider == "local":
-        local_root = Path(settings.storage_local_root).resolve()
+        local_root = Path(raw_local_root or "./data/storage").resolve()
         local_root.mkdir(parents=True, exist_ok=True)
         app.mount("/static/storage", StaticFiles(directory=str(local_root)), name="local-storage")
+    elif raw_local_root:
+        local_root = Path(raw_local_root).resolve()
+        if local_root.is_dir():
+            # Plan A read-only fallback for pre-migration `/static/storage/...` assets
+            app.mount("/static/storage", StaticFiles(directory=str(local_root)), name="local-storage")
 
     app.include_router(api_router)
     return app

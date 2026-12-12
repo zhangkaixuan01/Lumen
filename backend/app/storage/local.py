@@ -9,6 +9,55 @@ from app.core.config import Settings
 from app.storage.base import StorageObjectTooLargeError, StorageProvider, StoredObject
 
 
+def resolve_safe_local_path(root: Path, object_key: str) -> Path:
+    if (
+        not object_key
+        or "\\" in object_key
+        or "\x00" in object_key
+        or ":" in object_key
+        or object_key.startswith("//")
+    ):
+        raise ValueError("Invalid storage object key")
+    clean_key = object_key[1:] if object_key.startswith("/") else object_key
+    parts = clean_key.split("/")
+    if not clean_key or any(p in ("", ".", "..") for p in parts):
+        raise ValueError("Invalid storage object key")
+    root_resolved = root.resolve()
+    target = (root_resolved / clean_key).resolve()
+    try:
+        target.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError("Invalid storage object key") from exc
+    if target == root_resolved:
+        raise ValueError("Invalid storage object key")
+    return target
+
+
+async def read_legacy_local_bytes(
+    root: Path | None,
+    object_key: str,
+    *,
+    max_bytes: int | None = None,
+) -> bytes | None:
+    """Read-only fallback into `storage_local_root` for pre-migration `/static/storage/...` files."""
+    if root is None or not root.is_dir():
+        return None
+    try:
+        target = resolve_safe_local_path(root, object_key)
+    except ValueError:
+        return None
+    if not target.is_file():
+        return None
+    if max_bytes is not None:
+        size = (await asyncio.to_thread(target.stat)).st_size
+        if size > max_bytes:
+            raise StorageObjectTooLargeError(
+                f"Local object {object_key} ({size} bytes) exceeds limit ({max_bytes} bytes).",
+                actual_size=size,
+            )
+    return await asyncio.to_thread(target.read_bytes)
+
+
 class LocalStorageProvider(StorageProvider):
     name = "local"
 
@@ -18,27 +67,7 @@ class LocalStorageProvider(StorageProvider):
         self.public_base_url = settings.storage_public_base_url.rstrip("/")
 
     def _resolve_safe_path(self, object_key: str) -> Path:
-        if (
-            not object_key
-            or "\\" in object_key
-            or "\x00" in object_key
-            or ":" in object_key
-            or object_key.startswith("//")
-        ):
-            raise ValueError("Invalid storage object key")
-        clean_key = object_key[1:] if object_key.startswith("/") else object_key
-        parts = clean_key.split("/")
-        if not clean_key or any(p in ("", ".", "..") for p in parts):
-            raise ValueError("Invalid storage object key")
-        root_resolved = self.root.resolve()
-        target = (root_resolved / clean_key).resolve()
-        try:
-            target.relative_to(root_resolved)
-        except ValueError as exc:
-            raise ValueError("Invalid storage object key") from exc
-        if target == root_resolved:
-            raise ValueError("Invalid storage object key")
-        return target
+        return resolve_safe_local_path(self.root, object_key)
 
     async def put_bytes(
         self,
