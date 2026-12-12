@@ -160,7 +160,9 @@ flowchart TB
 
 ## 安全与成本护栏
 
-- **严格个人密钥隔离（BYOK）**：每位创作者在「设置 → 模型服务」中独立配置个人 DeepSeek 与火山引擎密钥，服务端经 Fernet 对称加密落盘；无论是个人空间还是团队协作画布，模型调用均严格按触发者身份隔离计费，绝不跨账号混用。
+- **严格个人密钥隔离（BYOK）**：每位创作者在「设置 → 模型服务」中独立配置个人 DeepSeek、火山引擎与阿里云百炼密钥，服务端经 Fernet 对称加密落盘；无论是个人空间还是团队协作画布，模型调用均严格按触发者身份隔离计费，绝不跨账号混用。
+- **全链路用量审计与三视角成本中心（`#/audit`）**：完整记录全站每一笔 LLM 对话、会话压缩、VLM 理解、生图、生视频、音频、ASR 与联网搜索调用；自动按厂商真实返回 `usage` 做**事后精确结算**，保留第三方 `vendor_task_id` / `vendor_request_id` 便于账单对账，并支持 CSV 导出。严格后端三视角隔离：**个人视角**（仅看本人）、**团队视角**（仅团队 Owner 可见团队空间消耗且隐藏成员客户端 IP）、**全站视角**（仅超管可见全站用户与客户端 IP 排查）。
+- **默认超管首登强制改密 & 账号安全**：仅在全新空库（`users` 表为空）启动时自动引导默认超级管理员 `admin`（初始密码 `admin`，可通过 `.env` 的 `BOOTSTRAP_ADMIN_PASSWORD` 自定义），**首次登录后后端硬拦截全部业务接口并强制修改为 ≥ 6 位非纯空格新密码**（已有用户的数据库绝不会自动重建或提权 `admin`）；修改密码后旧 JWT 自动失效，所有用户均可在「设置 → 个人资料」自助修改密码。
 - **预算透明与高消耗人工确认（HITL）**：实时展示上下文窗口水位、KV 缓存命中率与当轮预估开销；在「智能确认」模式下，批量高消耗生图生视频或删除节点操作会自动挂起并弹出审批卡片，确认后无缝恢复执行。
 - **单轮变更原子回滚**：Agent 每一轮对画布的新建、修改、连线与打组均记录完整事务快照（Changeset），支持带手动编辑冲突检测的一键无损回退。
 
@@ -205,7 +207,17 @@ npm install
 npm run dev
 ```
 
-浏览器访问 `http://localhost:5173` 注册并登录账号，点击右上角头像菜单进入 **「设置 → 模型服务」** 填入您的 API Key 即可开始创作（支持明暗主题切换及简 / 繁 / 英三语界面）。
+浏览器访问 `http://localhost:5173`，可使用默认超管账号登录或自行注册新账号：
+
+- **默认超级管理员（仅全新空库自动初始化）**：用户名 `admin`，初始密码 `admin`（或 `.env` 中配置的 `BOOTSTRAP_ADMIN_PASSWORD`）。首次登录后会强制弹出修改密码页面，设置新密码（≥ 6 位非纯空格字符）后即可解锁全部功能并访问全站审计中心（右上角头像菜单 → **「用量与审计」**）。
+- **管理超管权限（CLI）**：
+  ```bash
+  cd backend
+  uv run python -m app.cli admin list               # 查看当前超管列表
+  uv run python -m app.cli admin grant <username>   # 授予指定用户超管权限
+  uv run python -m app.cli admin revoke <username>  # 撤销指定用户超管权限（撤销最后一位活跃超管需加 --force）
+  ```
+- 登录后点击右上角头像菜单进入 **「设置 → 模型服务」** 填入您的 API Key 即可开始创作（支持明暗主题切换、自助修改密码及简 / 繁 / 英三语界面）。
 
 <details>
 <summary><b>⚙️ 展开查看核心环境变量说明（.env）</b></summary>
@@ -213,12 +225,15 @@ npm run dev
 | 变量名 | 默认值 / 示例 | 说明 |
 | :--- | :--- | :--- |
 | `JWT_SECRET_KEY` | `change-this-secret-...` | 生产环境请替换为至少 32 位高强度随机密钥（同时派生 BYOK 存储加密密钥） |
+| `BOOTSTRAP_ADMIN_PASSWORD` | `admin` | 仅全新空库首次启动创建默认超管 `admin` 时使用的初始密码（首登强制改密；非空库绝不自动重建或提权） |
+| `TRUSTED_PROXY_IPS` | *(可选，逗号分隔 IP/CIDR)* | 除本地回环（`127.0.0.1,::1`）外额外信任的反向代理 IP/网段（如 `10.0.0.0/8`），用于安全提取客户端真实 IP |
 | `DATABASE_URL` | `postgresql+asyncpg://...` | PostgreSQL 16 异步连接串 |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis 7 连接串（承载 Streams 事件总线、租约锁与 ARQ 队列） |
-| `STORAGE_PROVIDER` | `local` | 媒体对象存储后端，支持 `local` \| `tos`（火山引擎）\| `oss`（阿里云）\| `s3`（AWS / R2 / MinIO） |
-| `DEEPSEEK_API_KEY` | *(可选，推荐界面 BYOK 配置)* | 服务端兜底 DeepSeek API Key；用户在界面「设置 → 模型服务」配置后优先使用个人密钥 |
-| `VOLCENGINE_ARK_API_KEY` | *(可选，推荐界面 BYOK 配置)* | 服务端兜底火山方舟 API Key（驱动 Seedream 图像与 Seedance 视频模型） |
-| `VOLCENGINE_SPEECH_API_KEY` | *(可选，推荐界面 BYOK 配置)* | 服务端兜底豆包语音 Key（驱动 Seed Audio 配音配乐与 SAUC 2.0 流式语音识别） |
+| `STORAGE_PROVIDER` | `local` | 媒体对象存储后端，支持 `local` \| `tos`（火山引擎，支持 >5MB 预签名直传）\| `oss`（阿里云）\| `s3`（AWS / R2 / MinIO） |
+| `DEEPSEEK_API_KEY` | *(可选，仅 CLI / 健康检查 / 测试)* | 仅用于服务端 CLI、健康检查与自动化测试；**Web UI 用户的模型调用严格隔离，仅使用用户在「设置 → 模型服务」中配置的个人 BYOK 密钥** |
+| `VOLCENGINE_ARK_API_KEY` | *(可选，仅 CLI / 健康检查 / 测试)* | 仅用于服务端 CLI、健康检查与自动化测试；UI 用户需在个人设置配置火山方舟 BYOK 密钥（Seedream / Seedance / Seed Audio 1.5） |
+| `VOLCENGINE_SPEECH_API_KEY` | *(可选，仅 CLI / 健康检查 / 测试)* | 仅用于服务端 CLI、健康检查与自动化测试；UI 用户需在个人设置配置豆包语音 BYOK 密钥（Seed Audio 1.0 / SAUC 2.0） |
+| `DASHSCOPE_API_KEY` | *(可选，仅 CLI / 健康检查 / 测试)* | 仅用于服务端 CLI、健康检查与自动化测试；UI 用户需在个人设置配置阿里云百炼 BYOK 密钥与专属域名（HappyWan） |
 
 </details>
 
@@ -251,11 +266,12 @@ Lumen/
 │   │   ├── common/          # 顶部导航、品牌标识与按需加载滚轮缩放灯箱 (MediaLightboxModal)
 │   │   ├── home/            # 丝绸极光着陆页与多模态创作入口
 │   │   ├── workspace/       # 个人/团队双空间项目夹、批量管理与画布画廊
+│   │   ├── audit/           # 三视角用量与审计中心 (#/audit)、趋势图、明细表与详情抽屉
 │   │   ├── layout/          # 左工程导航 + 中央画布 + 右侧 Agent 面板弹性三栏壳层
 │   │   ├── chat/            # 右侧 Agent 面板、审批卡片、任务进度与流式语音 Hook
 │   │   ├── canvas/          # 无限画布、框选批注、四模态节点底座 (nodes/shared) 与精修工坊 (studios)
 │   │   ├── overlays/        # 素材库抽屉、角色资产卡、审片批注、搜索、分享与快捷键面板
-│   │   └── settings/        # 个人资料与头像裁剪、偏好、三级记忆库、预算护栏与 BYOK 密钥中心
+│   │   └── settings/        # 个人资料、修改密码、头像裁剪、偏好、三级记忆库与 BYOK 密钥中心
 │   └── store/               # 画布可撤销拓扑态与高频流式运行态分层 Store
 └── backend/
     ├── alembic/             # 数据库版本迁移脚本

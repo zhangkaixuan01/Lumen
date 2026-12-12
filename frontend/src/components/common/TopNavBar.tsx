@@ -9,12 +9,13 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 
 interface TopNavBarProps {
-  activeTab: 'home' | 'workspace';
+  activeTab: 'home' | 'workspace' | 'audit';
 }
 
 export function TopNavBar({ activeTab }: TopNavBarProps) {
   const goHome = useCanvasStore((s) => s.goHome);
   const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
+  const enterAudit = useCanvasStore((s) => s.enterAudit);
   const enterAuth = useCanvasStore((s) => s.enterAuth);
 
   const token = useAuthStore((s) => s.token);
@@ -93,6 +94,17 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
           >
             {t.nav.workspace}
           </button>
+
+          {activeTab === 'audit' && (
+            <button
+              type="button"
+              aria-current="page"
+              onClick={enterAudit}
+              className="inline-flex h-7 items-center rounded-full bg-panel px-3.5 text-[13px] font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
+            >
+              用量与审计
+            </button>
+          )}
         </nav>
       </div>
 

@@ -1,0 +1,286 @@
+import { type FormEvent, useId, useState } from 'react';
+import { AlertCircle, Eye, EyeOff, KeyRound, LogOut, ShieldAlert } from 'lucide-react';
+import { changePasswordApi } from '@/api';
+import { continueAfterAuth } from '@/components/auth/postAuthRedirect';
+import { LumenLogo } from '@/components/common/LumenLogo';
+import { Button, Input } from '@/components/ui';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { useI18n } from '@/lib/i18n';
+import { LAYERS } from '@/lib/layers';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+
+/**
+ * Non-dismissible full-screen gate displayed whenever `user.must_change_password === true`
+ * (e.g. default bootstrapped `admin` account on first sign-in).
+ */
+export function ForceChangePasswordModal() {
+  const user = useAuthStore((s) => s.user);
+  const setSession = useAuthStore((s) => s.setSession);
+  const logout = useAuthStore((s) => s.logout);
+  const goHome = useCanvasStore((s) => s.goHome);
+  const showToast = useRuntimeStore((s) => s.showToast);
+  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
+  const { t } = useI18n();
+
+  const idPrefix = useId();
+  const currentPwId = `${idPrefix}-current-password`;
+  const newPwId = `${idPrefix}-new-password`;
+  const confirmPwId = `${idPrefix}-confirm-password`;
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrent, setShowCurrent] = useState(false);
+  const [showNew, setShowNew] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  // Absorb ESC so the user cannot dismiss this security gate
+  useEscapeLayer(true, () => true, LAYERS.MODAL + 20);
+
+  const handleLogout = () => {
+    logout();
+    goHome();
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+
+    if (!currentPassword) {
+      setErrorMsg('请输入当前密码');
+      return;
+    }
+    if (newPassword.length < 6 || !newPassword.trim()) {
+      setErrorMsg('新密码长度至少 6 位且不能全为空格');
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setErrorMsg('新密码不能与当前密码相同');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setErrorMsg('两次输入的新密码不一致');
+      return;
+    }
+
+    setSubmitting(true);
+    let res: Awaited<ReturnType<typeof changePasswordApi>>;
+    try {
+      res = await changePasswordApi({
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '修改密码失败，请重试');
+      setSubmitting(false);
+      return;
+    }
+
+    useAuthStore.getState().setCompletingPostAuth(true);
+    try {
+      setSession(res.access_token, res.user);
+      showToast('密码已更新，欢迎使用 Lumen', 'success');
+
+      if (typeof window !== 'undefined' && window.location.hash.startsWith('#canvas/')) {
+        // Hydrate deep-link before clearing completingPostAuth so AuthPage never flashes
+        const rawTarget = window.location.hash.slice('#canvas/'.length);
+        if (useAuthStore.getState().pendingIntent?.type === 'enter_canvas') {
+          useAuthStore.getState().consumePendingIntent();
+        }
+        if (rawTarget) {
+          const cleanId = rawTarget.split('?')[0];
+          const cvsState = useCanvasStore.getState();
+          if (cleanId && cleanId !== cvsState.activeCanvasId && cleanId !== cvsState.openingCanvasId) {
+            try {
+              await cvsState.openCanvasInWorkspace(rawTarget);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '打开画布失败', 'warning');
+              goHome();
+            }
+          }
+        }
+        return;
+      }
+
+      await continueAfterAuth({
+        untitledCanvasTitle: t.workspace.untitledCanvas,
+        createFailedToast: t.workspace.toastCreateFailed,
+        fallbackIfAuthOnly: true,
+      });
+    } finally {
+      useAuthStore.getState().setCompletingPostAuth(false);
+      setSubmitting(false);
+    }
+  };
+
+  const isBootstrapAdmin = user?.username === 'admin';
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="force-change-pw-title"
+      style={{ zIndex: LAYERS.MODAL + 20 }}
+      className="fixed inset-0 flex min-h-screen w-screen items-center justify-center bg-canvas px-4 py-8 text-fg"
+    >
+      <div
+        aria-hidden="true"
+        style={{
+          background:
+            'radial-gradient(640px 280px at 50% 10%, rgba(110, 175, 254, 0.14), transparent 72%), radial-gradient(520px 240px at 80% 85%, rgba(148, 150, 253, 0.12), transparent 72%)',
+        }}
+        className="pointer-events-none fixed inset-0"
+      />
+
+      <div className="relative z-10 w-full max-w-[440px] rounded-[20px] border border-line bg-panel p-6 shadow-lm-lg sm:p-7">
+        <div className="mb-5 flex items-center justify-between">
+          <LumenLogo size={20} tone={resolvedTheme === 'dark' ? 'light' : 'dark'} showWordmark />
+          <span className="inline-flex items-center gap-1 rounded-full border border-warn/30 bg-warn/10 px-2.5 py-0.5 text-[11.5px] font-medium text-warn">
+            <ShieldAlert className="h-3.5 w-3.5" />
+            首次登录安全校验
+          </span>
+        </div>
+
+        <h1
+          id="force-change-pw-title"
+          className="text-[18px] font-semibold tracking-[-0.015em] text-fg"
+        >
+          请先修改初始密码
+        </h1>
+        <p className="mt-1.5 text-[13px] leading-relaxed text-fg-muted">
+          当前账号 <span className="font-medium text-fg">@{user?.username || 'admin'}</span>{' '}
+          正在使用需要更新的密码。为保护工作台与模型资产安全，请先设置一个至少 6 位的新密码后继续使用。
+        </p>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4">
+          <div>
+            <label
+              htmlFor={currentPwId}
+              className="mb-1.5 block text-[12px] font-medium text-fg-muted"
+            >
+              当前密码
+            </label>
+            <div className="relative">
+              <Input
+                id={currentPwId}
+                type={showCurrent ? 'text' : 'password'}
+                maxLength={128}
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder={
+                  isBootstrapAdmin ? '输入当前密码（首次默认密码 admin）' : '输入当前密码'
+                }
+                autoComplete="current-password"
+                autoFocus
+                className="pr-9"
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => setShowCurrent((v) => !v)}
+                aria-label={showCurrent ? '隐藏密码' : '显示密码'}
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-faint hover:text-fg cursor-pointer"
+              >
+                {showCurrent ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor={newPwId}
+              className="mb-1.5 block text-[12px] font-medium text-fg-muted"
+            >
+              新密码（至少 6 位）
+            </label>
+            <div className="relative">
+              <Input
+                id={newPwId}
+                type={showNew ? 'text' : 'password'}
+                maxLength={128}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="设置新的高强度密码"
+                autoComplete="new-password"
+                className="pr-9"
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => setShowNew((v) => !v)}
+                aria-label={showNew ? '隐藏密码' : '显示密码'}
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-faint hover:text-fg cursor-pointer"
+              >
+                {showNew ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor={confirmPwId}
+              className="mb-1.5 block text-[12px] font-medium text-fg-muted"
+            >
+              确认新密码
+            </label>
+            <div className="relative">
+              <Input
+                id={confirmPwId}
+                type={showConfirm ? 'text' : 'password'}
+                maxLength={128}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="再次输入新密码"
+                autoComplete="new-password"
+                className="pr-9"
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => setShowConfirm((v) => !v)}
+                aria-label={showConfirm ? '隐藏密码' : '显示密码'}
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-faint hover:text-fg cursor-pointer"
+              >
+                {showConfirm ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+
+          {errorMsg && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-[10px] border border-danger/30 bg-danger/10 px-3 py-2 text-[12.5px] text-danger"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={handleLogout}
+              disabled={submitting}
+              className="text-fg-muted hover:text-fg"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              退出登录
+            </Button>
+
+            <Button type="submit" variant="primary" disabled={submitting}>
+              <KeyRound className="h-4 w-4" />
+              {submitting ? '正在保存…' : '确认修改并进入'}
+            </Button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

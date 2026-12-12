@@ -5,18 +5,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect as py_inspect
+import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
 from app.agents.character_cards import merge_character_cards
 from app.api.deps import has_canvas_access
+from app.core.client_ip import extract_client_ip
 from app.core.database import get_session_factory
-from app.core.security import decode_access_token
+from app.core.security import decode_access_token_payload, verify_token_password_fingerprint
 from app.core.user_credentials import MISSING_SPEECH_KEY_DETAIL, registry_for_user
 from app.models.canvas import Canvas
 from app.models.folder import CanvasFolder
 from app.models.user import User
+from app.services.usage_audit import audit_scope, record_completed_audit
 
 router = APIRouter(prefix="/asr", tags=["asr"])
 
@@ -72,27 +76,46 @@ async def stream_asr_websocket(
     canvas_id: str | None = Query(default=None),
 ) -> None:
     """Bridge browser microphone binary chunks to the configured AudioProvider streaming ASR."""
+    client_ip = extract_client_ip(websocket)
     if not token:
         await websocket.close(code=4401)
         return
     try:
-        user_id = decode_access_token(token)
+        token_payload = decode_access_token_payload(token)
+        user_id = str(token_payload["sub"])
     except Exception:
         await websocket.close(code=4401)
         return
 
     hotwords: list[str] = list(_CORE_ASR_HOTWORDS)
+    auth_user_id: str | None = None
+    user_creds: dict[str, object] | None = None
+    valid_canvas_id: str | None = None
     factory = get_session_factory()
     async with factory() as db:
         user = await db.get(User, user_id) if isinstance(user_id, str) else None
-        if user is None or not user.is_active:
+        if (
+            user is None
+            or not user.is_active
+            or not verify_token_password_fingerprint(token_payload, user)
+        ):
             await websocket.close(code=4401)
             return
+        if bool(getattr(user, "must_change_password", False)):
+            await websocket.close(code=4403)
+            return
+        auth_user_id = user.id
+        user_creds = (
+            dict(user.provider_credentials)
+            if isinstance(user.provider_credentials, dict)
+            else None
+        )
         registry = registry_for_user(user)
         clean_cid = str(canvas_id or "").strip()
         if clean_cid:
             cvs = await db.get(Canvas, clean_cid)
             if cvs is not None and await has_canvas_access(db, cvs, user.id):
+                valid_canvas_id = cvs.id
                 folder_cards: list[dict[str, object]] = []
                 if cvs.folder_id:
                     fld = await db.get(CanvasFolder, cvs.folder_id)
@@ -168,15 +191,34 @@ async def stream_asr_websocket(
         return
 
     queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+    started_at = datetime.now(UTC)
+    started_mono = time.monotonic()
+    audio_bytes_received = 0
+    audio_chunks_received = 0
+    last_log_id: str | None = None
+    final_transcript = ""
+    max_utterance_end_sec = 0.0
+    asr_status = "success"
+    asr_error: BaseException | None = None
+    asr_provider_name = str(getattr(audio_provider, "provider_name", "") or "unknown")
+    eff_asr_model_id = (
+        "deepseek-asr"
+        if asr_provider_name == "deepseek"
+        else (registry.settings.volcengine_asr_resource_id or "volcengine-asr")
+    )
 
     async def _receive_from_browser() -> None:
+        nonlocal audio_bytes_received, audio_chunks_received
         try:
             while True:
                 msg = await websocket.receive()
                 if msg.get("type") == "websocket.disconnect":
                     break
                 if msg.get("bytes"):
-                    await queue.put(msg["bytes"])
+                    raw_b = msg["bytes"]
+                    audio_bytes_received += len(raw_b)
+                    audio_chunks_received += 1
+                    await queue.put(raw_b)
                 elif msg.get("text") == "END":
                     break
         except WebSocketDisconnect:
@@ -215,6 +257,24 @@ async def stream_asr_websocket(
             _chunk_iter(),
             **transcribe_kwargs,  # type: ignore[arg-type]
         ):
+            if chunk.log_id:
+                last_log_id = str(chunk.log_id)
+            if chunk.text:
+                final_transcript = str(chunk.text)
+            if isinstance(chunk.utterances, list):
+                for utt in chunk.utterances:
+                    if isinstance(utt, dict):
+                        raw_et = utt.get("end_time")
+                        if raw_et is not None and not isinstance(raw_et, bool):
+                            try:
+                                et_f = float(raw_et)
+                                if et_f > 0:
+                                    # Volcengine SAUC utterance timestamps are always in milliseconds
+                                    cand_s = et_f / 1000.0
+                                    if cand_s > max_utterance_end_sec:
+                                        max_utterance_end_sec = cand_s
+                            except (TypeError, ValueError):
+                                pass
             await websocket.send_json(
                 {
                     "text": chunk.text,
@@ -223,14 +283,86 @@ async def stream_asr_websocket(
                     "log_id": chunk.log_id,
                 }
             )
+    except asyncio.CancelledError as c_exc:
+        asr_status = "cancelled"
+        asr_error = c_exc
+        raise
     except Exception as exc:
+        asr_status = "failed"
+        asr_error = exc
         with contextlib.suppress(Exception):
             await websocket.send_json({"error": str(exc), "is_final": True})
     finally:
         receiver_task.cancel()
-        try:
+        with contextlib.suppress(Exception, asyncio.CancelledError):
             await receiver_task
-        except asyncio.CancelledError:
-            pass
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception, asyncio.CancelledError):
             await websocket.close()
+
+        elapsed_sec = max(0.0, time.monotonic() - started_mono)
+        latency_ms = int(elapsed_sec * 1000)
+        if clean_fmt == "pcm" and audio_bytes_received > 0:
+            duration_sec = round(audio_bytes_received / float(safe_sample_rate * 2), 2)
+        elif clean_fmt == "wav" and audio_bytes_received > 44:
+            duration_sec = round((audio_bytes_received - 44) / float(safe_sample_rate * 2), 2)
+        elif max_utterance_end_sec > 0.0:
+            duration_sec = round(max_utterance_end_sec, 2)
+        elif audio_bytes_received > 0:
+            duration_sec = round(elapsed_sec, 2)
+        else:
+            duration_sec = 0.0
+
+        vendor_processed = (
+            asr_status == "success"
+            or last_log_id is not None
+            or max_utterance_end_sec > 0.0
+        )
+        eff_usage = (
+            {
+                "duration_sec": duration_sec,
+                "audio_bytes": audio_bytes_received,
+            }
+            if vendor_processed
+            else None
+        )
+
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            with audit_scope(
+                user_id=auth_user_id,
+                canvas_id=valid_canvas_id,
+                client_ip=client_ip,
+                user_provider_credentials=user_creds,
+            ):
+                await record_completed_audit(
+                    category="asr",
+                    provider=asr_provider_name,
+                    model_id=eff_asr_model_id,
+                    action="asr_stream",
+                    status=asr_status,
+                    input_summary=f"实时语音识别 ({clean_fmt}, {safe_sample_rate}Hz, {audio_bytes_received}B)",
+                    input_payload={
+                        "audio_format": clean_fmt,
+                        "sample_rate": safe_sample_rate,
+                        "audio_bytes": audio_bytes_received,
+                        "chunk_count": audio_chunks_received,
+                        "hotwords_count": len(hotwords),
+                    },
+                    params={
+                        "audio_format": clean_fmt,
+                        "sample_rate": safe_sample_rate,
+                    },
+                    output_summary=final_transcript or None,
+                    output_payload={
+                        "transcript": final_transcript,
+                        "log_id": last_log_id,
+                    },
+                    usage=eff_usage,
+                    vendor_request_id=last_log_id,
+                    duration_sec=duration_sec if vendor_processed else None,
+                    latency_ms=latency_ms,
+                    started_at=started_at,
+                    error=asr_error,
+                    user_id=auth_user_id,
+                    canvas_id=valid_canvas_id,
+                    client_ip=client_ip,
+                )

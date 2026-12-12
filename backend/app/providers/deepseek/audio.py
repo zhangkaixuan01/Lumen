@@ -143,6 +143,34 @@ def _parse_error_detail(raw_bytes: bytes) -> str:
     return ""
 
 
+def _extract_request_id(resp: Any) -> str | None:
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        rid = headers.get("x-request-id") or headers.get("X-Request-Id")
+        if isinstance(rid, str) and rid.strip():
+            return rid.strip()
+    return None
+
+
+def _attach_request_id(
+    exc: Exception,
+    req_id: str | None,
+    *,
+    status_code: int | None = None,
+) -> Exception:
+    if req_id:
+        try:
+            exc.vendor_request_id = req_id  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if status_code is not None:
+        try:
+            exc.status_code = status_code  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return exc
+
+
 class DeepSeekAudioProvider(AudioProvider):
     """DeepSeek `/v1/tools/tts` & `/v1/tools/asr` audio synthesis and transcription provider."""
 
@@ -183,12 +211,18 @@ class DeepSeekAudioProvider(AudioProvider):
 
         timeout = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
         pcm_chunks: list[bytes] = []
+        req_id: str | None = None
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, trust_env=False
         ) as client:
             async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
+                req_id = _extract_request_id(resp)
                 if resp.status_code == 401:
-                    raise RuntimeError("DeepSeek API Key 无效或已失效")
+                    raise _attach_request_id(
+                        RuntimeError("DeepSeek API Key 无效或已失效"),
+                        req_id,
+                        status_code=401,
+                    )
 
                 ctype = (resp.headers.get("content-type") or "").strip().lower()
                 # Note: DeepSeek TTS returns `application/json` error bodies even under HTTP 200!
@@ -203,7 +237,11 @@ class DeepSeekAudioProvider(AudioProvider):
                             break
                     detail = _parse_error_detail(b"".join(err_chunks))
                     suffix = f": {detail}" if detail else ""
-                    raise RuntimeError(f"DeepSeek TTS failed (HTTP {resp.status_code}{suffix})")
+                    raise _attach_request_id(
+                        RuntimeError(f"DeepSeek TTS failed (HTTP {resp.status_code}{suffix})"),
+                        req_id,
+                        status_code=resp.status_code,
+                    )
 
                 async for ch in resp.aiter_bytes():
                     if ch:
@@ -211,7 +249,10 @@ class DeepSeekAudioProvider(AudioProvider):
 
         pcm_bytes = b"".join(pcm_chunks)
         if len(pcm_bytes) < 2:
-            raise RuntimeError("DeepSeek TTS returned empty audio stream")
+            raise _attach_request_id(
+                RuntimeError("DeepSeek TTS returned empty audio stream"),
+                req_id,
+            )
 
         wav_bytes = wrap_pcm16_as_wav(
             pcm_bytes, sample_rate=DEEPSEEK_TTS_SAMPLE_RATE, channels=1, bits_per_sample=16
@@ -221,16 +262,21 @@ class DeepSeekAudioProvider(AudioProvider):
         if on_progress:
             await on_progress(85, "语音合成完成，正在转存至对象存储...")
 
+        tts_meta: dict[str, Any] = {
+            "voice_id": voice,
+            "sample_rate": DEEPSEEK_TTS_SAMPLE_RATE,
+            "duration": duration_sec,
+        }
+        if req_id:
+            tts_meta["request_id"] = req_id
+
         return MediaGenerationResult(
             provider="deepseek",
             model_id="deepseek-tts",
             media_bytes=wav_bytes,
             mime_type="audio/wav",
-            metadata={
-                "voice_id": voice,
-                "sample_rate": DEEPSEEK_TTS_SAMPLE_RATE,
-                "duration": duration_sec,
-            },
+            metadata=tts_meta,
+            vendor_request_id=req_id,
         )
 
     async def stream_transcribe(
@@ -286,18 +332,34 @@ class DeepSeekAudioProvider(AudioProvider):
             "Content-Type": content_type,
         }
 
+        req_id: str | None = None
+        resp_status: int | None = None
         async with httpx.AsyncClient(
             timeout=30.0, follow_redirects=False, trust_env=False
         ) as client:
             resp = await client.post(endpoint, headers=headers, content=body_bytes)
+            req_id = _extract_request_id(resp)
+            resp_status = resp.status_code
             if resp.status_code == 401:
-                raise RuntimeError("DeepSeek API Key 无效或已失效")
+                raise _attach_request_id(
+                    RuntimeError("DeepSeek API Key 无效或已失效"),
+                    req_id,
+                    status_code=401,
+                )
             if resp.status_code == 402:
-                raise RuntimeError("DeepSeek 账号余额不足，无法执行语音识别")
+                raise _attach_request_id(
+                    RuntimeError("DeepSeek 账号余额不足，无法执行语音识别"),
+                    req_id,
+                    status_code=402,
+                )
             if resp.status_code != 200:
                 detail = _parse_error_detail(resp.content[:_ERROR_BODY_LIMIT])
                 suffix = f": {detail}" if detail else ""
-                raise RuntimeError(f"DeepSeek ASR failed (HTTP {resp.status_code}{suffix})")
+                raise _attach_request_id(
+                    RuntimeError(f"DeepSeek ASR failed (HTTP {resp.status_code}{suffix})"),
+                    req_id,
+                    status_code=resp.status_code,
+                )
             payload = resp.json()
 
         if isinstance(payload, dict) and payload.get("error"):
@@ -307,7 +369,11 @@ class DeepSeekAudioProvider(AudioProvider):
                 if isinstance(err_val, dict)
                 else str(err_val)
             ).strip()[:200]
-            raise RuntimeError(f"DeepSeek ASR failed: {err_msg}")
+            raise _attach_request_id(
+                RuntimeError(f"DeepSeek ASR failed: {err_msg}"),
+                req_id,
+                status_code=resp_status,
+            )
 
         recognized_text = str(payload.get("text") or "") if isinstance(payload, dict) else ""
-        yield ASRTranscriptChunk(text=recognized_text, is_final=True)
+        yield ASRTranscriptChunk(text=recognized_text, is_final=True, log_id=req_id)

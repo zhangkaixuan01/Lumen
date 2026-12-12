@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowUpRight,
+  BarChart3,
   Brain,
   Check,
   CheckSquare,
@@ -112,6 +113,7 @@ export function WorkspacePage() {
   const cleanupDeletedFolder = useCanvasStore((s) => s.cleanupDeletedFolder);
   const setWorkspaceSpace = useCanvasStore((s) => s.setWorkspaceSpace);
   const setWorkspaceFolder = useCanvasStore((s) => s.setWorkspaceFolder);
+  const enterAudit = useCanvasStore((s) => s.enterAudit);
   const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
   const openingCanvasId = useCanvasStore((s) => s.openingCanvasId);
   const createAndOpenCanvas = useCanvasStore((s) => s.createAndOpenCanvas);
@@ -1523,6 +1525,26 @@ export function WorkspacePage() {
             );
           })}
         </div>
+      </div>
+
+      <div className="mx-2.5 h-px shrink-0 bg-line" />
+
+      {/* Section 3: Usage & Audit Entrypoint */}
+      <div className="shrink-0 p-2.5">
+        <button
+          type="button"
+          onClick={() => {
+            setMobileRailOpen(false);
+            enterAudit();
+          }}
+          className="flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2.5 text-left text-[13px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <BarChart3 className="h-4 w-4 shrink-0 text-fg-faint" />
+            <span className="truncate">用量与审计</span>
+          </span>
+          <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+        </button>
       </div>
     </>
   );

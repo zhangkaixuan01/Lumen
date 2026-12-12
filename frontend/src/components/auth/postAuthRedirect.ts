@@ -1,0 +1,126 @@
+import { fetchProviderSettingsApi } from '@/lib/api';
+import { continuePromptIntoCanvas } from '@/lib/continueToCanvas';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+
+export interface ContinueAfterAuthOptions {
+  untitledCanvasTitle?: string;
+  createFailedToast?: string;
+  /**
+   * When true and no pendingIntent is queued, only navigate to Home if the current
+   * view is `'auth'` (or hash is `#login`/`#register`), preserving already-active
+   * views such as `'workspace'`, `'audit'`, `'shared'`, or `'canvas'`.
+   */
+  fallbackIfAuthOnly?: boolean;
+}
+
+/**
+ * Shared post-authentication continuation flow used by both `AuthPage` (normal sign-in)
+ * and `ForceChangePasswordModal` (after clearing `must_change_password`).
+ */
+export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Promise<void> {
+  const untitledCanvasTitle = opts.untitledCanvasTitle || '未命名画布';
+  const createFailedToast = opts.createFailedToast || '创建画布失败，请重试';
+
+  const { consumePendingIntent } = useAuthStore.getState();
+  const {
+    enterWorkspace,
+    enterAudit,
+    enterSharedCanvas,
+    openCanvasInWorkspace,
+    createAndOpenCanvas,
+    goHome,
+  } = useCanvasStore.getState();
+
+  try {
+    const intent = consumePendingIntent();
+    if (intent?.type === 'submit_prompt') {
+      const runPromptContinuation = async () => {
+        await continuePromptIntoCanvas({
+          prompt: intent.prompt,
+          attachedName: intent.attachedName,
+          uploadedFiles: intent.uploadedFiles,
+          modelId: intent.modelId,
+          modelLabel: intent.modelLabel,
+          thinkingEffort: intent.thinkingEffort,
+          webSearch: intent.webSearch,
+        });
+      };
+
+      let deepseekEnabled = true;
+      try {
+        const prov = await fetchProviderSettingsApi();
+        deepseekEnabled = Boolean(prov.deepseek_enabled);
+        useRuntimeStore.getState().setProviderStatus({
+          loaded: true,
+          deepseekEnabled,
+          arkEnabled: Boolean(prov.ark_enabled),
+          speechEnabled: Boolean(prov.speech_enabled),
+          dashscopeEnabled: Boolean(prov.dashscope_enabled),
+        });
+      } catch {
+        deepseekEnabled = true;
+      }
+
+      if (!deepseekEnabled) {
+        useRuntimeStore.getState().setPendingByokAction(async () => {
+          try {
+            await runPromptContinuation();
+          } catch (err) {
+            useRuntimeStore
+              .getState()
+              .showToast(
+                err instanceof Error ? err.message : createFailedToast,
+                'warning',
+              );
+          }
+        });
+        goHome();
+        useRuntimeStore.getState().openSettingsModal(true, 'providers');
+      } else {
+        await runPromptContinuation();
+      }
+    } else if (intent?.type === 'open_share') {
+      enterSharedCanvas(intent.canvasId);
+    } else if (intent?.type === 'enter_workspace') {
+      enterWorkspace();
+    } else if (intent?.type === 'enter_audit') {
+      enterAudit();
+    } else if (intent?.type === 'enter_canvas') {
+      if (intent.canvasId) {
+        try {
+          await openCanvasInWorkspace(intent.canvasId);
+        } catch {
+          await createAndOpenCanvas({
+            title: untitledCanvasTitle,
+            spaceType: 'personal',
+            folderId: null,
+          });
+        }
+      } else {
+        await createAndOpenCanvas({
+          title: untitledCanvasTitle,
+          spaceType: 'personal',
+          folderId: null,
+        });
+      }
+    } else {
+      const curView = useCanvasStore.getState().currentView;
+      const curHash = typeof window !== 'undefined' ? window.location.hash : '';
+      if (
+        !opts.fallbackIfAuthOnly ||
+        curView === 'auth' ||
+        curHash === '#login' ||
+        curHash === '#register'
+      ) {
+        goHome();
+      }
+    }
+  } catch (err) {
+    useRuntimeStore
+      .getState()
+      .showToast(err instanceof Error ? err.message : createFailedToast, 'warning');
+    goHome();
+  }
+}

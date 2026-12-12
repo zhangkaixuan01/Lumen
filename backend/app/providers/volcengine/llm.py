@@ -21,6 +21,53 @@ from app.providers.volcengine.client import (
 )
 
 
+def _extract_vendor_request_id(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        raw = obj.get("id") or obj.get("request_id") or obj.get("response_id")
+    else:
+        raw = (
+            getattr(obj, "id", None)
+            or getattr(obj, "request_id", None)
+            or getattr(obj, "_request_id", None)
+            or getattr(obj, "response_id", None)
+        )
+    if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+        clean = str(raw).strip()
+        if clean:
+            return clean
+    headers = getattr(obj, "headers", None)
+    if headers is None:
+        http_resp = getattr(obj, "response", None)
+        headers = getattr(http_resp, "headers", None) if http_resp is not None else None
+    if headers is not None and hasattr(headers, "get"):
+        h = headers.get("x-request-id") or headers.get("X-Request-Id")
+        if isinstance(h, str) and h.strip():
+            return h.strip()
+    return None
+
+
+def _attach_stream_err_meta(
+    exc: Exception,
+    *,
+    request_id: str | None = None,
+    code: Any = None,
+) -> Exception:
+    if request_id:
+        try:
+            exc.vendor_request_id = request_id  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if code is not None and not isinstance(code, bool) and str(code).strip():
+        try:
+            if not getattr(exc, "code", None):
+                exc.code = str(code).strip()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return exc
+
+
 def _extract_response_output(response: Any) -> tuple[list[str], list[str], dict[str, Any]]:
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -212,6 +259,7 @@ class VolcengineLLMProvider(LLMProvider):
 
         if use_stream:
             already_translated = False
+            stream_request_id: str | None = None
             try:
                 stream_resp = await self._ark.responses.create(**kwargs, stream=True)
                 if hasattr(stream_resp, "__aiter__"):
@@ -222,8 +270,26 @@ class VolcengineLLMProvider(LLMProvider):
                     final_response: Any = None
                     incomplete_response: Any = None
                     stream_usage: dict[str, Any] = {}
+                    stream_request_id = _extract_vendor_request_id(stream_resp)
 
                     async for event in stream_resp:
+                        ev_resp_obj = (
+                            event.get("response")
+                            if isinstance(event, dict)
+                            else getattr(event, "response", None)
+                        )
+                        if ev_resp_obj is not None:
+                            cand_rid = _extract_vendor_request_id(ev_resp_obj)
+                            if cand_rid:
+                                stream_request_id = cand_rid
+                        elif stream_request_id is None:
+                            raw_ev_rid = (
+                                event.get("response_id")
+                                if isinstance(event, dict)
+                                else getattr(event, "response_id", None)
+                            )
+                            if isinstance(raw_ev_rid, (str, int)) and not isinstance(raw_ev_rid, bool) and str(raw_ev_rid).strip():
+                                stream_request_id = str(raw_ev_rid).strip()
                         ev_type = (
                             event.get("type")
                             if isinstance(event, dict)
@@ -301,11 +367,18 @@ class VolcengineLLMProvider(LLMProvider):
                             raw_err = (
                                 f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(event)
                             )
+                            err_rid = stream_request_id or _extract_vendor_request_id(event)
                             friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
                             if friendly is not None:
                                 already_translated = True
-                                raise friendly
-                            raise RuntimeError(f"Volcengine Ark stream error: {raw_err}")
+                                raise _attach_stream_err_meta(
+                                    friendly, request_id=err_rid, code=err_code
+                                )
+                            raise _attach_stream_err_meta(
+                                RuntimeError(f"Volcengine Ark stream error: {raw_err}"),
+                                request_id=err_rid,
+                                code=err_code,
+                            )
                         elif ev_type == "response.failed":
                             failed_resp = (
                                 event.get("response")
@@ -347,11 +420,22 @@ class VolcengineLLMProvider(LLMProvider):
                                 f"{err_code or ''}: {err_msg or ''}".strip(": ")
                                 or str(resp_err or failed_resp or event)
                             )
+                            err_rid = (
+                                _extract_vendor_request_id(failed_resp)
+                                or stream_request_id
+                                or _extract_vendor_request_id(event)
+                            )
                             friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
                             if friendly is not None:
                                 already_translated = True
-                                raise friendly
-                            raise RuntimeError(f"Volcengine Ark response failed: {raw_err}")
+                                raise _attach_stream_err_meta(
+                                    friendly, request_id=err_rid, code=err_code
+                                )
+                            raise _attach_stream_err_meta(
+                                RuntimeError(f"Volcengine Ark response failed: {raw_err}"),
+                                request_id=err_rid,
+                                code=err_code,
+                            )
                         elif ev_type == "response.incomplete":
                             incomplete_response = (
                                 event.get("response")
@@ -424,6 +508,7 @@ class VolcengineLLMProvider(LLMProvider):
                             else None
                         )
                         detail_msg = ""
+                        inc_code: Any = None
                         if inc_err is not None:
                             e_code = (
                                 inc_err.get("code")
@@ -435,17 +520,30 @@ class VolcengineLLMProvider(LLMProvider):
                                 if isinstance(inc_err, dict)
                                 else getattr(inc_err, "message", None)
                             )
+                            inc_code = e_code
                             detail_msg = f"{e_code or ''}: {e_msg or ''}".strip(": ") or str(inc_err)
                         elif inc_reason:
+                            inc_code = inc_reason
                             detail_msg = str(inc_reason)
                         elif inc_details:
                             detail_msg = str(inc_details)
                         if detail_msg:
+                            inc_rid = (
+                                _extract_vendor_request_id(incomplete_response)
+                                or stream_request_id
+                                or _extract_vendor_request_id(stream_resp)
+                            )
                             friendly = translate_volcengine_error(detail_msg, model_id=req.model_id)
                             if friendly is not None:
                                 already_translated = True
-                                raise friendly
-                            raise RuntimeError(f"Volcengine Ark response incomplete: {detail_msg}")
+                                raise _attach_stream_err_meta(
+                                    friendly, request_id=inc_rid, code=inc_code
+                                )
+                            raise _attach_stream_err_meta(
+                                RuntimeError(f"Volcengine Ark response incomplete: {detail_msg}"),
+                                request_id=inc_rid,
+                                code=inc_code,
+                            )
                     reasoning_out = (
                         "".join(reasoning_deltas)
                         if reasoning_deltas
@@ -455,18 +553,28 @@ class VolcengineLLMProvider(LLMProvider):
                             else "\n".join(final_r_parts)
                         )
                     )
+                    vendor_request_id = (
+                        _extract_vendor_request_id(final_response)
+                        or stream_request_id
+                        or _extract_vendor_request_id(stream_resp)
+                    )
                     return TextGenerationResult(
                         provider=self.provider_name,
                         model_id=req.model_id,
                         text=text_out,
                         reasoning=reasoning_out or None,
                         usage=stream_usage,
+                        vendor_request_id=vendor_request_id,
                     )
                 response = stream_resp
             except Exception as exc:
+                if stream_request_id and not getattr(exc, "vendor_request_id", None):
+                    _attach_stream_err_meta(exc, request_id=stream_request_id)
                 if not already_translated:
                     friendly = translate_volcengine_error(exc, model_id=req.model_id)
                     if friendly is not None:
+                        if stream_request_id and not getattr(friendly, "vendor_request_id", None):
+                            _attach_stream_err_meta(friendly, request_id=stream_request_id)
                         raise friendly from exc
                 raise
         else:
@@ -486,4 +594,5 @@ class VolcengineLLMProvider(LLMProvider):
             text="\n".join(p for p in text_parts if p),
             reasoning="\n".join(p for p in reasoning_parts if p) or None,
             usage=usage,
+            vendor_request_id=_extract_vendor_request_id(response),
         )

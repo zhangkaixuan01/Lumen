@@ -303,7 +303,20 @@ export function subscribeNotificationStream(
       });
 
       if (!res.ok || !res.body) {
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) {
+          if (!closed && typeof window !== 'undefined' && localStorage.getItem(TOKEN_STORAGE_KEY)) {
+            window.dispatchEvent(new CustomEvent('lumen:auth-unauthorized'));
+          }
+          return;
+        }
+        if (res.status === 403) {
+          if (
+            !closed &&
+            res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED' &&
+            typeof window !== 'undefined'
+          ) {
+            window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
+          }
           return;
         }
         throw new Error(`Notification SSE status ${res.status}`);

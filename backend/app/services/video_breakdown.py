@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import logging
@@ -67,6 +68,7 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.usage_audit import audit_scope, begin_audit
 from app.services.video_clip import (
     VIDEO_CLIP_MAX_BYTES,
     _run_video_clips_pipeline_sync,
@@ -803,6 +805,53 @@ def _transcode_video_to_ark_mp4_sync(ffmpeg_exe: str, src_path: Path, work_dir: 
     return out_mp4
 
 
+async def _audited_breakdown_generate_text(
+    prov: Any,
+    req: TextGenerationRequest,
+    *,
+    canvas_id: str,
+    engine_tag: str,
+    params_meta: dict[str, Any],
+    timeout_sec: float | None = None,
+) -> Any:
+    audit = await begin_audit(
+        category="vlm",
+        provider=getattr(prov, "provider_name", None),
+        model_id=req.model_id,
+        action="video_breakdown",
+        input_summary=f"视频分镜拉片 ({engine_tag})",
+        input_payload={
+            "engine": engine_tag,
+            "image_count": len(req.image_urls or ()),
+            "video_count": len(req.video_urls or ()),
+            "file_count": len(req.file_ids or ()),
+        },
+        params=params_meta,
+        canvas_id=canvas_id,
+    )
+    try:
+        with audit.bind():
+            coro = prov.generate_text(req)
+            res = (
+                await asyncio.wait_for(coro, timeout=timeout_sec)
+                if timeout_sec is not None
+                else await coro
+            )
+    except BaseException as exc:
+        st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await audit.finish(status=st, error=exc)
+        raise
+    await audit.finish(
+        status="success",
+        usage=getattr(res, "usage", None),
+        vendor_request_id=getattr(res, "vendor_request_id", None),
+        output_summary=getattr(res, "text", None),
+        output_payload={"engine": engine_tag, "text_length": len(getattr(res, "text", "") or "")},
+    )
+    return res
+
+
 async def run_video_breakdown_pipeline_lockfree(
     *,
     canvas_id: str,
@@ -847,6 +896,9 @@ async def run_video_breakdown_pipeline_lockfree(
     rem_for_ark = total_budget_sec - (time.monotonic() - started_mono) - 10.0
     if has_ark and rem_for_ark >= 12.0:
         try:
+            ark_timeout_budget = min(62.0, rem_for_ark)
+            ark_deadline = time.monotonic() + ark_timeout_budget
+
             async def _run_ark_vlm() -> Any:
                 vlm_prov, vlm_mid = models.resolve_vlm()
                 if payload.sensitivity == "fine":
@@ -954,8 +1006,12 @@ async def run_video_breakdown_pipeline_lockfree(
                         }
                     },
                 }
+                rem_ark = ark_deadline - time.monotonic()
+                if rem_ark < 5.0:
+                    raise TimeoutError("Remaining Ark video breakdown budget too low")
                 try:
-                    return await vlm_prov.generate_text(
+                    return await _audited_breakdown_generate_text(
+                        vlm_prov,
                         TextGenerationRequest(
                             model_id=vlm_mid,
                             prompt=prompt_txt,
@@ -964,7 +1020,17 @@ async def run_video_breakdown_pipeline_lockfree(
                             video_fps=fps if video_urls_arg else None,
                             thinking_enabled=False,
                             params=schema_params,
-                        )
+                        ),
+                        canvas_id=canvas_id,
+                        engine_tag="seed_2_1_hybrid",
+                        params_meta={
+                            "max_shots": payload.max_shots,
+                            "sensitivity": payload.sensitivity,
+                            "fps": fps,
+                            "structured_schema": True,
+                            "duration_sec": total_duration,
+                        },
+                        timeout_sec=rem_ark,
                     )
                 except Exception as schema_exc:
                     if not _should_retry_without_json_schema(schema_exc):
@@ -973,7 +1039,13 @@ async def run_video_breakdown_pipeline_lockfree(
                         "Ark VLM video breakdown json_schema call failed, retrying without json_schema: %s",
                         schema_exc,
                     )
-                    return await vlm_prov.generate_text(
+                    rem_ark = ark_deadline - time.monotonic()
+                    if rem_ark < 5.0:
+                        raise TimeoutError(
+                            "Remaining Ark video breakdown budget too low"
+                        ) from schema_exc
+                    return await _audited_breakdown_generate_text(
+                        vlm_prov,
                         TextGenerationRequest(
                             model_id=vlm_mid,
                             prompt=prompt_txt,
@@ -982,10 +1054,20 @@ async def run_video_breakdown_pipeline_lockfree(
                             video_fps=fps if video_urls_arg else None,
                             thinking_enabled=False,
                             params=base_params,
-                        )
+                        ),
+                        canvas_id=canvas_id,
+                        engine_tag="seed_2_1_hybrid_fallback",
+                        params_meta={
+                            "max_shots": payload.max_shots,
+                            "sensitivity": payload.sensitivity,
+                            "fps": fps,
+                            "structured_schema": False,
+                            "duration_sec": total_duration,
+                        },
+                        timeout_sec=rem_ark,
                     )
 
-            vlm_res = await asyncio.wait_for(_run_ark_vlm(), timeout=min(62.0, rem_for_ark))
+            vlm_res = await asyncio.wait_for(_run_ark_vlm(), timeout=ark_timeout_budget + 3.0)
             if vlm_res is not None:
                 parsed = _parse_json_object_loose(vlm_res.text)
                 if isinstance(parsed, dict) and isinstance(parsed.get("shots"), list):
@@ -1045,17 +1127,24 @@ async def run_video_breakdown_pipeline_lockfree(
                     )
                     + f"\n已锁定的分镜时间区间如下（请按完全一致的镜头数量与顺序输出）：\n{shot_windows_desc}"
                 )
-                ds_res = await asyncio.wait_for(
-                    ds_prov.generate_text(
-                        TextGenerationRequest(
-                            model_id=ds_mid,
-                            prompt=ds_prompt,
-                            image_urls=inline_uris,
-                            thinking_enabled=False,
-                            params={"thinking_effort": "none", "max_output_tokens": 3600},
-                        )
+                ds_res = await _audited_breakdown_generate_text(
+                    ds_prov,
+                    TextGenerationRequest(
+                        model_id=ds_mid,
+                        prompt=ds_prompt,
+                        image_urls=inline_uris,
+                        thinking_enabled=False,
+                        params={"thinking_effort": "none", "max_output_tokens": 3600},
                     ),
-                    timeout=min(42.0, rem_for_ds),
+                    canvas_id=canvas_id,
+                    engine_tag="deepseek_vision_hybrid",
+                    params_meta={
+                        "max_shots": len(base_intervals),
+                        "sensitivity": payload.sensitivity,
+                        "keyframe_count": len(inline_uris),
+                        "duration_sec": total_duration,
+                    },
+                    timeout_sec=min(42.0, rem_for_ds),
                 )
                 parsed_ds = _parse_json_object_loose(ds_res.text)
                 ds_shots = list(parsed_ds.get("shots") or []) if isinstance(parsed_ds, dict) else []
@@ -1278,21 +1367,26 @@ async def analyze_node_video_breakdown(
                     assert loaded.data is not None
                     await asyncio.to_thread(src_video_path.write_bytes, loaded.data)
 
-                res = await run_video_breakdown_pipeline_lockfree(
+                with audit_scope(
+                    user_id=requester_user_id,
                     canvas_id=canvas_id,
-                    raw_url=raw_url,
-                    vout=vout,
-                    fallback_ratio=fallback_ratio,
-                    src_video_path=src_video_path,
-                    src_mime_type=loaded.mime_type or "",
-                    src_video_bytes=loaded.data,
-                    payload=payload,
-                    models=models,
-                    store=store,
-                    work_dir=work_dir,
-                    uploaded_keys_out=uploaded_keys,
-                    total_budget_sec=105.0,
-                )
+                    node_id=node_id,
+                ):
+                    res = await run_video_breakdown_pipeline_lockfree(
+                        canvas_id=canvas_id,
+                        raw_url=raw_url,
+                        vout=vout,
+                        fallback_ratio=fallback_ratio,
+                        src_video_path=src_video_path,
+                        src_mime_type=loaded.mime_type or "",
+                        src_video_bytes=loaded.data,
+                        payload=payload,
+                        models=models,
+                        store=store,
+                        work_dir=work_dir,
+                        uploaded_keys_out=uploaded_keys,
+                        total_budget_sec=105.0,
+                    )
             finally:
                 await asyncio.to_thread(
                     cancel_token.cancel_and_kill_all,

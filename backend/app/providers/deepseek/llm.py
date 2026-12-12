@@ -9,6 +9,8 @@ Supports:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import re
 from typing import Any, Literal
 
@@ -19,6 +21,7 @@ from pydantic_ai.providers.deepseek import DeepSeekProvider
 
 from app.core.config import Settings
 from app.providers.base import LLMProvider, TextGenerationRequest, TextGenerationResult
+from app.services.usage_audit import begin_audit
 
 DeepSeekEffort = Literal["none", "low", "high", "max"]
 
@@ -401,6 +404,32 @@ def resolve_adaptive_deepseek_effort(
 resolve_auto_thinking_effort = resolve_adaptive_deepseek_effort
 
 
+def _extract_vendor_request_id(resp: Any) -> str | None:
+    if resp is None:
+        return None
+    if isinstance(resp, dict):
+        raw = resp.get("id") or resp.get("request_id")
+    else:
+        raw = (
+            getattr(resp, "id", None)
+            or getattr(resp, "request_id", None)
+            or getattr(resp, "_request_id", None)
+        )
+    if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+        clean = str(raw).strip()
+        if clean:
+            return clean
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        http_resp = getattr(resp, "response", None)
+        headers = getattr(http_resp, "headers", None) if http_resp is not None else None
+    if headers is not None and hasattr(headers, "get"):
+        h = headers.get("x-request-id") or headers.get("X-Request-Id")
+        if isinstance(h, str) and h.strip():
+            return h.strip()
+    return None
+
+
 class DeepSeekLLMProvider(LLMProvider):
     provider_name = "deepseek"
 
@@ -427,6 +456,15 @@ class DeepSeekLLMProvider(LLMProvider):
         valid_urls = [str(u).strip() for u in image_urls[:4] if str(u or "").strip()]
         if not valid_urls:
             return ""
+        audit = await begin_audit(
+            category="vlm",
+            provider=self.provider_name,
+            model_id="deepseek-flash",
+            action="vision_fallback_caption",
+            input_summary=f"参考图视觉摘要 ({len(valid_urls)}张)",
+            input_payload={"image_count": len(valid_urls), "image_urls": valid_urls},
+            params={"reasoning_effort": "none", "max_output_tokens": 512},
+        )
         try:
             flash_content: list[dict[str, Any]] = [
                 {"type": "input_image", "image_url": u} for u in valid_urls
@@ -440,12 +478,13 @@ class DeepSeekLLMProvider(LLMProvider):
                     ),
                 }
             )
-            flash_resp = await self._client.responses.create(
-                model="deepseek-flash",
-                input=[{"role": "user", "content": flash_content}],  # type: ignore[arg-type]
-                reasoning={"effort": "none"},  # type: ignore[arg-type]
-                max_output_tokens=512,
-            )
+            with audit.bind():
+                flash_resp = await self._client.responses.create(
+                    model="deepseek-flash",
+                    input=[{"role": "user", "content": flash_content}],  # type: ignore[arg-type]
+                    reasoning={"effort": "none"},  # type: ignore[arg-type]
+                    max_output_tokens=512,
+                )
             parts: list[str] = []
             for item in getattr(flash_resp, "output", None) or []:
                 if getattr(item, "type", None) == "message":
@@ -457,9 +496,28 @@ class DeepSeekLLMProvider(LLMProvider):
             summary = "\n".join(p for p in parts if p).strip() or str(
                 getattr(flash_resp, "output_text", "") or ""
             ).strip()
-            return summary[:1200]
-        except Exception:
+            usage_obj = getattr(flash_resp, "usage", None)
+            flash_usage = (
+                usage_obj.model_dump()
+                if hasattr(usage_obj, "model_dump")
+                else (dict(usage_obj) if isinstance(usage_obj, dict) else {})
+            )
+            flash_req_id = _extract_vendor_request_id(flash_resp)
+        except asyncio.CancelledError as c_exc:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await audit.finish(status="cancelled", error=c_exc)
+            raise
+        except Exception as exc:
+            await audit.finish(status="failed", error=exc)
             return ""
+        await audit.finish(
+            status="success",
+            usage=flash_usage or None,
+            vendor_request_id=flash_req_id,
+            output_summary=summary[:500] if summary else None,
+            output_payload={"text_length": len(summary)},
+        )
+        return summary[:1200]
 
     async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
         """Execute direct text/reasoning request over DeepSeek's official `/responses` endpoint."""
@@ -539,4 +597,5 @@ class DeepSeekLLMProvider(LLMProvider):
             text=out_text,
             reasoning="\n".join(p for p in reasoning_parts if p) or None,
             usage=usage,
+            vendor_request_id=_extract_vendor_request_id(response),
         )

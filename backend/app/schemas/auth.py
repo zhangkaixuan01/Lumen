@@ -69,6 +69,18 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        if len(v) < 6 or not v.strip():
+            raise ValueError("新密码长度至少 6 位且不能全为空格")
+        return v
+
+
 class UserPreferencesUpdate(BaseModel):
     custom_instructions: str | None = Field(default=None, max_length=8000)
     generation_mode: str | None = Field(default=None, max_length=32)
@@ -155,6 +167,8 @@ class UserRead(BaseModel):
     phone: str | None = None
     avatar_url: str | None = None
     preferences: dict[str, Any] = Field(default_factory=dict)
+    is_admin: bool = False
+    must_change_password: bool = False
     created_at: datetime
 
     model_config = {"from_attributes": True}

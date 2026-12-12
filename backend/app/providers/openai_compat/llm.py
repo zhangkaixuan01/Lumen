@@ -11,6 +11,32 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from app.providers.base import LLMProvider, TextGenerationRequest, TextGenerationResult
 
 
+def _extract_vendor_request_id(resp: Any) -> str | None:
+    if resp is None:
+        return None
+    if isinstance(resp, dict):
+        raw = resp.get("id") or resp.get("request_id")
+    else:
+        raw = (
+            getattr(resp, "id", None)
+            or getattr(resp, "request_id", None)
+            or getattr(resp, "_request_id", None)
+        )
+    if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+        clean = str(raw).strip()
+        if clean:
+            return clean
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        http_resp = getattr(resp, "response", None)
+        headers = getattr(http_resp, "headers", None) if http_resp is not None else None
+    if headers is not None and hasattr(headers, "get"):
+        h = headers.get("x-request-id") or headers.get("X-Request-Id")
+        if isinstance(h, str) and h.strip():
+            return h.strip()
+    return None
+
+
 class OpenAICompatLLMProvider(LLMProvider):
     def __init__(
         self,
@@ -44,4 +70,5 @@ class OpenAICompatLLMProvider(LLMProvider):
             model_id=req.model_id,
             text=text,
             usage=usage,
+            vendor_request_id=_extract_vendor_request_id(resp),
         )

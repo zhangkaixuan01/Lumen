@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -19,11 +20,19 @@ from app.core.redis import (
     publish_user_notification_event,
     stream_user_notifications,
 )
-from app.core.security import bearer_scheme, decode_access_token, get_current_user
+from app.core.security import (
+    bearer_scheme,
+    decode_access_token_payload,
+    get_current_user,
+    is_token_payload_expired,
+    verify_token_password_fingerprint,
+)
 from app.models.collaboration import UserNotification
 from app.models.user import User
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
+
+_AUTH_RECHECK_INTERVAL_SEC = 30.0
 
 
 async def _count_unread(db: AsyncSession, user_id: str) -> int:
@@ -38,18 +47,32 @@ async def _count_unread(db: AsyncSession, user_id: str) -> int:
     return int(cnt or 0)
 
 
-async def _count_unread_short_lived(request: Request, user_id: str) -> int:
-    """Open and close a short-lived DB session strictly to read `unread_count` (zero idle pool hold)."""
-    db_dep = request.app.dependency_overrides.get(get_db, get_db)
+async def _is_notification_stream_authorized(
+    db_dep: Any,
+    user_id: str,
+    token_payload: dict[str, Any] | None = None,
+    *,
+    include_unread: bool = False,
+) -> tuple[bool, int | None]:
+    """Short-lived check verifying the notification SSE session is still authorized (zero idle pool hold)."""
+    if token_payload is not None and is_token_payload_expired(token_payload):
+        return False, None
     gen = db_dep()
-    db = await anext(gen)
     try:
-        return await _count_unread(db, user_id)
+        db = await anext(gen)
+        user = await db.get(User, user_id)
+        if user is None or not user.is_active:
+            return False, None
+        if bool(getattr(user, "must_change_password", False)):
+            return False, None
+        if token_payload is not None and not verify_token_password_fingerprint(
+            token_payload, user
+        ):
+            return False, None
+        unread = await _count_unread(db, user_id) if include_unread else None
+        return True, unread
     finally:
-        try:
-            await anext(gen)
-        except StopAsyncIteration:
-            pass
+        await gen.aclose()
 
 
 @router.get("/stream")
@@ -64,25 +87,35 @@ async def subscribe_notification_stream(
     raw_token = (credentials.credentials if credentials else None) or token
     if not raw_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
-    user_id = decode_access_token(raw_token)
+    token_payload = decode_access_token_payload(raw_token)
+    user_id = str(token_payload["sub"])
 
     db_dep = request.app.dependency_overrides.get(get_db, get_db)
     gen = db_dep()
-    db = await anext(gen)
     try:
+        db = await anext(gen)
         user = await db.get(User, user_id)
         if user is None or not user.is_active:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在或已被禁用")
+        if not verify_token_password_fingerprint(token_payload, user):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="密码已变更或登录已失效，请重新登录",
+            )
+        if bool(getattr(user, "must_change_password", False)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="首次登录请先修改默认密码后再继续使用",
+                headers={"X-Lumen-Error-Code": "PASSWORD_CHANGE_REQUIRED"},
+            )
         initial_unread = await _count_unread(db, user_id)
     finally:
-        try:
-            await anext(gen)
-        except StopAsyncIteration:
-            pass
+        await gen.aclose()
 
     cursor = normalize_stream_cursor(last_event_id_header or last_event_id_query or "$")
 
     async def event_generator() -> AsyncIterator[str]:
+        last_recheck = time.monotonic()
         sync_frame = {"type": "notification.sync", "unread_count": initial_unread}
         yield f"data: {json.dumps(sync_frame, ensure_ascii=False)}\n\n"
 
@@ -90,9 +123,33 @@ async def subscribe_notification_stream(
             if await request.is_disconnected():
                 break
             if payload.get("type") == "keepalive":
+                if (
+                    is_token_payload_expired(token_payload)
+                    or (time.monotonic() - last_recheck) >= _AUTH_RECHECK_INTERVAL_SEC
+                ):
+                    last_recheck = time.monotonic()
+                    try:
+                        still_ok, _ = await _is_notification_stream_authorized(
+                            db_dep,
+                            user_id,
+                            token_payload,
+                            include_unread=False,
+                        )
+                    except Exception:
+                        still_ok = True
+                    if not still_ok:
+                        break
                 yield ": keepalive\n\n"
                 continue
-            unread_now = await _count_unread_short_lived(request, user_id)
+            last_recheck = time.monotonic()
+            still_ok, unread_now = await _is_notification_stream_authorized(
+                db_dep,
+                user_id,
+                token_payload,
+                include_unread=True,
+            )
+            if not still_ok or unread_now is None:
+                break
             out_frame = {
                 "type": "notification.updated",
                 **payload,

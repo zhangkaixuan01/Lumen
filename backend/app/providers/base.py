@@ -33,6 +33,7 @@ class TextGenerationResult:
     text: str
     reasoning: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+    vendor_request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class MediaGenerationResult:
     vendor_task_id: str | None = None
     extra_media_urls: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    vendor_request_id: str | None = None
 
 
 @dataclass(frozen=True)

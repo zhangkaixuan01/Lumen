@@ -287,6 +287,8 @@ async def _run_native_video_audio_review(
         dur_sec=eff_dur,
         prefer_lite=False,
         timeout_sec=45.0,
+        node=nd,
+        user_id=deps.requester_user_id,
         load_media_cb=lambda: load_node_media(
             nd,
             deps.storage,

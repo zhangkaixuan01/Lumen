@@ -26,7 +26,9 @@ from app.agents.title_generator import (
     is_untitled_canvas_name,
     schedule_auto_title_generation,
 )
+from app.agents.turn_intent import classify_turn_intent
 from app.api.deps import can_manage_canvas, get_editable_canvas
+from app.core.client_ip import get_current_client_ip
 from app.core.database import get_db, get_session_factory
 from app.core.events import CanvasEvent
 from app.core.redis import (
@@ -67,6 +69,7 @@ from app.schemas.execution import (
     RunRevertResponse,
     ThreadCompactResponse,
 )
+from app.services.usage_audit import audit_scope
 
 router = APIRouter(prefix="/canvases", tags=["runs"])
 
@@ -209,6 +212,7 @@ async def start_reception_run(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
     require_user_credentials_for_generation(current_user, requires_agent=True)
+    client_ip = get_current_client_ip()
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
 
@@ -228,8 +232,14 @@ async def start_reception_run(
         db.add(target_thread)
         await db.flush()
 
-    has_prior_thread_msgs = bool(
-        await db.scalar(select(Message.id).where(Message.thread_id == target_thread.id).limit(1))
+    prior_thread_user_msgs = int(
+        await db.scalar(
+            select(func.count(Message.id)).where(
+                Message.thread_id == target_thread.id,
+                Message.sender_role == "user",
+            )
+        )
+        or 0
     )
     prior_canvas_user_msgs = int(
         await db.scalar(
@@ -243,11 +253,27 @@ async def start_reception_run(
     need_thread_title = (
         target_thread.role == "general"
         and (target_thread.title or "").startswith("新对话")
-        and not has_prior_thread_msgs
+        and prior_thread_user_msgs <= 1
+    )
+    title_intent = (
+        classify_turn_intent(
+            payload.message,
+            has_attachments=bool(payload.attachments),
+            has_spatial_annotations=bool(payload.annotations),
+            selected_count=len(payload.selected_node_ids or []),
+        )
+        if (need_canvas_title or need_thread_title)
+        else None
+    )
+    allow_auto_title = bool(
+        title_intent is not None
+        and not title_intent.is_internal_probe
+        and title_intent.label != "chitchat"
     )
     fallback_thread_title = ""
-    if need_thread_title:
-        first_line = payload.message.strip().splitlines()[0].strip()
+    if need_thread_title and allow_auto_title:
+        lines = payload.message.strip().splitlines()
+        first_line = lines[0].strip() if lines else ""
         if first_line:
             target_thread.title = first_line[:22]
             fallback_thread_title = target_thread.title
@@ -359,6 +385,8 @@ async def start_reception_run(
             if payload.client_id:
                 rcfg["client_id"] = payload.client_id
             st["run_config"] = rcfg
+            if client_ip:
+                st["client_ip"] = client_ip
             st["unapproved_spent_cny"] = 0.0
             st["waiting_approval_task_ids"] = []
             st["pending_wake_reason"] = "approval_replaced"
@@ -493,6 +521,8 @@ async def start_reception_run(
         )
         st_wg["queued_steers"] = steers_wg
         st_wg["pending_wake_reason"] = "user_steer"
+        if client_ip:
+            st_wg["client_ip"] = client_ip
         upd_wg = await db.execute(
             update(AgentRun)
             .where(AgentRun.id == active_run.id, AgentRun.status == "waiting_generation")
@@ -570,6 +600,8 @@ async def start_reception_run(
             }
         )
         st["queued_steers"] = steers
+        if client_ip:
+            st["client_ip"] = client_ip
         active_run.state = st
         flag_modified(active_run, "state")
         canvas.updated_at = datetime.now(UTC)
@@ -719,7 +751,8 @@ async def start_reception_run(
                 "viewport_rect": clean_viewport_rect,
                 "annotations": payload.annotations,
                 "attachments": payload.attachments,
-            }
+            },
+            **({"client_ip": client_ip} if client_ip else {}),
         },
     )
     db.add(run)
@@ -727,17 +760,30 @@ async def start_reception_run(
     await db.commit()
     await db.refresh(run)
 
-    if need_canvas_title or need_thread_title:
-        schedule_auto_title_generation(
-            session_factory=get_session_factory(),
+    if (need_canvas_title or need_thread_title) and allow_auto_title:
+        user_creds = (
+            current_user.provider_credentials
+            if isinstance(current_user.provider_credentials, dict)
+            else None
+        )
+        with audit_scope(
+            user_id=current_user.id,
             canvas_id=canvas_id,
             thread_id=target_thread.id,
-            first_message=payload.message,
-            models=registry_for_user(current_user),
-            update_canvas=need_canvas_title,
-            update_thread=need_thread_title,
-            fallback_thread_title=fallback_thread_title,
-        )
+            run_id=run.id,
+            client_ip=client_ip,
+            user_provider_credentials=user_creds,
+        ):
+            schedule_auto_title_generation(
+                session_factory=get_session_factory(),
+                canvas_id=canvas_id,
+                thread_id=target_thread.id,
+                first_message=payload.message,
+                models=registry_for_user(current_user),
+                update_canvas=need_canvas_title,
+                update_thread=need_thread_title,
+                fallback_thread_title=fallback_thread_title,
+            )
 
     await clear_run_cancelled(run.id)
     try:
@@ -1350,13 +1396,25 @@ async def compact_canvas_thread(
 
     models = registry_for_user(current_user)
     user_prefs = dict(current_user.preferences or {})
-    res = await compact_thread_history(
-        db=db,
-        canvas=canvas,
-        thread_id=thread_id,
-        models=models,
-        force=True,
-        model_spec=str(user_prefs.get("agent_model") or "deepseek-flash"),
-        user_cache_key=f"lumen_{current_user.id}_{thread_id}",
+    user_creds = (
+        current_user.provider_credentials
+        if isinstance(current_user.provider_credentials, dict)
+        else None
     )
+    with audit_scope(
+        user_id=current_user.id,
+        canvas_id=canvas_id,
+        thread_id=thread_id,
+        client_ip=get_current_client_ip(),
+        user_provider_credentials=user_creds,
+    ):
+        res = await compact_thread_history(
+            db=db,
+            canvas=canvas,
+            thread_id=thread_id,
+            models=models,
+            force=True,
+            model_spec=str(user_prefs.get("agent_model") or "deepseek-flash"),
+            user_cache_key=f"lumen_{current_user.id}_{thread_id}",
+        )
     return ThreadCompactResponse.model_validate(res)

@@ -164,8 +164,54 @@ async def probe_volcengine_models(
     }
 
 
+def _attach_volcengine_error_meta(
+    translated: RuntimeError,
+    exc: Exception | str,
+) -> RuntimeError:
+    if isinstance(exc, str):
+        return translated
+    resp = getattr(exc, "response", None)
+    req_id = (
+        getattr(exc, "vendor_request_id", None)
+        or getattr(exc, "request_id", None)
+        or getattr(exc, "_request_id", None)
+    )
+    if not req_id and resp is not None:
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            req_id = (
+                headers.get("x-request-id")
+                or headers.get("X-Request-Id")
+                or headers.get("x-tt-logid")
+                or headers.get("X-Tt-Logid")
+            )
+    if isinstance(req_id, (str, int)) and not isinstance(req_id, bool) and str(req_id).strip():
+        translated.vendor_request_id = str(req_id).strip()  # type: ignore[attr-defined]
+    err_code = getattr(exc, "code", None)
+    if err_code is not None and not isinstance(err_code, bool) and str(err_code).strip():
+        translated.code = str(err_code).strip()  # type: ignore[attr-defined]
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None and resp is not None:
+        status_code = getattr(resp, "status_code", None)
+    if status_code is not None and not isinstance(status_code, bool):
+        translated.status_code = status_code  # type: ignore[attr-defined]
+    vtid = getattr(exc, "vendor_task_id", None)
+    if isinstance(vtid, (str, int)) and not isinstance(vtid, bool) and str(vtid).strip():
+        translated.vendor_task_id = str(vtid).strip()  # type: ignore[attr-defined]
+    return translated
+
+
 def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> RuntimeError | None:
     """Translate raw Volcengine Ark HTTP / async task errors into actionable Chinese guidance."""
+    translated = _translate_volcengine_error_inner(exc, model_id=model_id)
+    if translated is not None:
+        return _attach_volcengine_error_meta(translated, exc)
+    return None
+
+
+def _translate_volcengine_error_inner(
+    exc: Exception | str, *, model_id: str = ""
+) -> RuntimeError | None:
     raw = str(exc)
     resp = getattr(exc, "response", None) if not isinstance(exc, str) else None
     if resp is not None:

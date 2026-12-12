@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
+from app.core.config import get_settings
 from app.core.events import CanvasEvent
 from app.core.redis import (
     get_arq_pool,
@@ -16,6 +17,7 @@ from app.core.redis import (
     is_run_lease_held,
     set_run_cancelled,
 )
+from app.models.audit import UsageAuditLog
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
@@ -807,4 +809,62 @@ async def recover_orphaned_work() -> dict[str, int]:
             except Exception:
                 pass
 
-    return {"healed_tasks": healed_tasks, "resumed_runs": resumed_runs}
+        # Sweep stale `running` UsageAuditLog rows left orphaned by worker crashes/OOM kills
+        healed_audits = 0
+        raw_job_timeout = getattr(get_settings(), "arq_job_timeout_seconds", 2100)
+        if (
+            isinstance(raw_job_timeout, (int, float))
+            and not isinstance(raw_job_timeout, bool)
+            and raw_job_timeout > 0
+        ):
+            job_timeout = int(raw_job_timeout)
+        else:
+            job_timeout = 2100
+        audit_orphan_ttl_sec = max(2400, job_timeout + 300)
+        audit_orphan_cutoff = now - timedelta(seconds=audit_orphan_ttl_sec)
+        try:
+            audit_candidates = list(
+                (
+                    await db.scalars(
+                        select(UsageAuditLog)
+                        .where(
+                            UsageAuditLog.status == "running",
+                            func.coalesce(UsageAuditLog.updated_at, UsageAuditLog.started_at)
+                            < audit_orphan_cutoff,
+                        )
+                        .order_by(UsageAuditLog.started_at.asc())
+                        .limit(200)
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            for a_row in audit_candidates:
+                if a_row.node_id and await _check_node_locked_fail_closed(a_row.node_id):
+                    continue
+                if a_row.run_id and await _check_run_lease_fail_closed(a_row.run_id):
+                    continue
+                audit_upd = await db.execute(
+                    update(UsageAuditLog)
+                    .where(
+                        UsageAuditLog.id == a_row.id,
+                        UsageAuditLog.status == "running",
+                    )
+                    .values(
+                        status="failed",
+                        error_code="worker_crash_orphan",
+                        error_message="Worker interrupted before completing audit record",
+                        completed_at=now,
+                    )
+                )
+                if (audit_upd.rowcount or 0) == 1:
+                    healed_audits += 1
+            if healed_audits > 0:
+                await db.commit()
+        except Exception:
+            await db.rollback()
+
+    return {
+        "healed_tasks": healed_tasks,
+        "resumed_runs": resumed_runs,
+        "healed_audits": healed_audits,
+    }

@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     asr,
     assets,
+    audit,
     auth,
     canvas_elements,
     canvases,
@@ -38,3 +39,4 @@ api_router.include_router(events.router)
 api_router.include_router(runs.router)
 api_router.include_router(nodes.router)
 api_router.include_router(asr.router)
+api_router.include_router(audit.router)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -16,6 +18,8 @@ from sqlalchemy.ext.asyncio import (
 
 from app.core.config import get_settings
 from app.models import Base
+
+logger = logging.getLogger(__name__)
 
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
@@ -81,12 +85,60 @@ async def init_db_tables() -> None:
                     "ON teams (invite_code)"
                 )
             )
+            has_is_admin_col = (
+                await conn.execute(
+                    text(
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() "
+                        "AND table_name = 'users' AND column_name = 'is_admin'"
+                    )
+                )
+            ).scalar() is not None
+            await conn.execute(
+                text(
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                    "is_admin BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                    "must_change_password BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+            if not has_is_admin_col:
+                await conn.execute(
+                    text(
+                        "UPDATE users SET is_admin = TRUE "
+                        "WHERE lower(username) = 'admin' "
+                        "AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = TRUE)"
+                    )
+                )
         elif dialect_name == "sqlite":
             pragma_rows = (await conn.execute(text("PRAGMA table_info(canvas_folders)"))).fetchall()
             col_names = {str(row[1]) for row in pragma_rows}
             if pragma_rows and "settings" not in col_names:
                 await conn.execute(
                     text("ALTER TABLE canvas_folders ADD COLUMN settings JSON NOT NULL DEFAULT '{}'")
+                )
+            user_rows = (await conn.execute(text("PRAGMA table_info(users)"))).fetchall()
+            user_cols = {str(row[1]) for row in user_rows}
+            if user_rows and "is_admin" not in user_cols:
+                await conn.execute(
+                    text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0")
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE users SET is_admin = 1 "
+                        "WHERE lower(username) = 'admin' "
+                        "AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)"
+                    )
+                )
+            if user_rows and "must_change_password" not in user_cols:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT 0"
+                    )
                 )
             team_pragma = (await conn.execute(text("PRAGMA table_info(teams)"))).fetchall()
             team_cols = {str(row[1]) for row in team_pragma}
@@ -98,6 +150,76 @@ async def init_db_tables() -> None:
                         "ON teams (invite_code)"
                     )
                 )
+
+
+async def ensure_default_admin_user(
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> bool:
+    """Seed default superadmin `admin` ONLY on a brand-new completely empty `users` table.
+
+    Rules:
+    - If ANY user already exists in `users`: NEVER auto-create `admin/admin` and NEVER
+      auto-re-promote an existing/revoked `admin`. If no superadmin exists, log a warning
+      instructing the operator to run `python -m app.cli admin grant <username>`.
+    - Only when `users` is completely empty: create `admin` with password from
+      `BOOTSTRAP_ADMIN_PASSWORD` (default `admin`), `is_admin=True`, `must_change_password=True`,
+      and a default Team inside an `IntegrityError`-guarded transaction (safe under multi-worker races).
+    Returns True if a new default admin was created.
+    """
+    from app.core.security import hash_password
+    from app.models.team import Team
+    from app.models.user import User
+
+    factory = session_factory or get_session_factory()
+    async with factory() as db:
+        has_any_user = await db.scalar(select(User.id).limit(1))
+        if has_any_user is not None:
+            has_any_admin = await db.scalar(
+                select(User.id).where(User.is_admin.is_(True)).limit(1)
+            )
+            if has_any_admin is None:
+                logger.warning(
+                    "No superadmin user exists; run `python -m app.cli admin grant <username>` to promote one."
+                )
+            return False
+
+        settings = get_settings()
+        initial_pw = (settings.bootstrap_admin_password or "").strip() or "admin"
+        if settings.app_env not in ("development", "dev", "local", "test") and (
+            settings.bootstrap_admin_password == "admin" or initial_pw == "admin"
+        ):
+            logger.warning(
+                "Bootstrapping default superadmin 'admin' with default password 'admin' in %s environment! "
+                "Sign in and change the password immediately or configure BOOTSTRAP_ADMIN_PASSWORD.",
+                settings.app_env,
+            )
+
+        admin_user = User(
+            username="admin",
+            nickname="管理员",
+            password_hash=hash_password(initial_pw),
+            is_admin=True,
+            must_change_password=True,
+        )
+        try:
+            db.add(admin_user)
+            await db.flush()
+            db.add(
+                Team(
+                    owner_id=admin_user.id,
+                    name="管理员的团队",
+                    is_default=True,
+                )
+            )
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            return False
+        logger.warning(
+            "Bootstrapped default superadmin 'admin' (must_change_password=True). "
+            "Sign in and set a strong password immediately."
+        )
+        return True
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:

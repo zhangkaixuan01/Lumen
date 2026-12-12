@@ -104,7 +104,7 @@ export function mergeActiveCharacterCards(
   return result;
 }
 
-type AppView = 'home' | 'auth' | 'workspace' | 'canvas' | 'shared';
+type AppView = 'home' | 'auth' | 'workspace' | 'canvas' | 'shared' | 'audit';
 
 const MODALITY_LABELS: Record<NodeModality, string> = {
   text: '文本',
@@ -150,6 +150,14 @@ function resolveInitialView(): { view: AppView; sharedId: string } {
   }
   if (hash.startsWith('#canvas')) return { view: 'canvas', sharedId: '' };
   if (hash === '#workspace') return { view: 'workspace', sharedId: '' };
+  if (
+    hash === '#/audit' ||
+    hash.startsWith('#/audit?') ||
+    hash === '#audit' ||
+    hash.startsWith('#audit?')
+  ) {
+    return { view: 'audit', sharedId: '' };
+  }
   if (hash === '#login' || hash === '#register') return { view: 'auth', sharedId: '' };
   return { view: 'home', sharedId: '' };
 }
@@ -402,6 +410,7 @@ interface CanvasStoreState {
 
   enterAuth: (mode?: 'login' | 'register') => void;
   enterWorkspace: (opts?: { space?: SpaceType; folder?: { id: string; name: string } | null }) => void;
+  enterAudit: () => void;
   enterSharedCanvas: (canvasId: string) => void;
   goHome: () => void;
   setWorkspaceSpace: (space: SpaceType) => void;
@@ -422,7 +431,11 @@ interface CanvasStoreState {
   loadScopedCanvases: (spaceType: SpaceType, folderId: string | null) => Promise<CanvasSummary[]>;
   openCanvasInWorkspace: (
     canvasId: string,
-    folderContext?: { id: string; name: string } | null,
+    folderContextOrOpts?:
+      | { id: string; name: string }
+      | { redirectOnDenied?: boolean; folderContext?: { id: string; name: string } | null }
+      | null,
+    opts?: { redirectOnDenied?: boolean },
   ) => Promise<void>;
   applyCanvasDeepLinkParams: (rawQuery: string) => void;
   resetCanvasSession: () => void;
@@ -765,6 +778,20 @@ export const useCanvasStore = create<CanvasStoreState>()(
         }
       },
 
+      enterAudit: () => {
+        set((state) => {
+          state.openingCanvasId = null;
+          state.currentView = 'audit';
+        });
+        const curHash = window.location.hash;
+        if (curHash === '#audit' || curHash.startsWith('#audit?')) {
+          const query = curHash.slice('#audit'.length);
+          window.history.replaceState(null, '', `#/audit${query}`);
+        } else if (curHash !== '#/audit' && !curHash.startsWith('#/audit?')) {
+          window.history.pushState(null, '', '#/audit');
+        }
+      },
+
       enterSharedCanvas: (canvasId) => {
         set((state) => {
           state.openingCanvasId = null;
@@ -977,7 +1004,20 @@ export const useCanvasStore = create<CanvasStoreState>()(
         return list;
       },
 
-      openCanvasInWorkspace: async (canvasId, folderContext) => {
+      openCanvasInWorkspace: async (canvasId, folderContextOrOpts, opts) => {
+        const isFolderObj =
+          folderContextOrOpts != null &&
+          'id' in folderContextOrOpts &&
+          'name' in folderContextOrOpts;
+        const folderContext = isFolderObj
+          ? folderContextOrOpts
+          : (folderContextOrOpts?.folderContext ?? null);
+        const redirectOnDenied =
+          opts?.redirectOnDenied ??
+          (!isFolderObj && folderContextOrOpts?.redirectOnDenied !== undefined
+            ? folderContextOrOpts.redirectOnDenied
+            : true);
+
         const qIdx = canvasId.indexOf('?');
         const cleanId = qIdx >= 0 ? canvasId.slice(0, qIdx) : canvasId;
         if (!cleanId) return;
@@ -1024,11 +1064,17 @@ export const useCanvasStore = create<CanvasStoreState>()(
               err instanceof Error && err.message
                 ? err.message
                 : status === 403
-                  ? '无权访问该画布，已返回工作空间'
-                  : '该画布不存在或已被删除，已返回工作空间';
+                  ? redirectOnDenied
+                    ? '无权访问该画布，已返回工作空间'
+                    : '无权访问该画布'
+                  : redirectOnDenied
+                    ? '该画布不存在或已被删除，已返回工作空间'
+                    : '该画布不存在或已被删除';
             useRuntimeStore.getState().setComposerBanner({ kind: 'error', text: errMsg });
             useRuntimeStore.getState().showToast(errMsg, 'warning');
-            get().enterWorkspace();
+            if (redirectOnDenied) {
+              get().enterWorkspace();
+            }
             return;
           }
           throw err;

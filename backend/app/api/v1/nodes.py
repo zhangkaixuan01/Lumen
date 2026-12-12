@@ -18,6 +18,7 @@ from app.agents.character_cards import (
 )
 from app.agents.ops.serializers import sync_video_mode_params
 from app.api.deps import get_accessible_node, get_editable_node
+from app.core.client_ip import get_current_client_ip
 from app.core.database import get_db
 from app.core.redis import get_arq_pool, is_node_locked
 from app.core.security import get_current_user
@@ -48,6 +49,7 @@ from app.schemas.execution import (
     NodeVideoClipRequest,
 )
 from app.services.audio_clip import execute_node_audio_clip
+from app.services.usage_audit import audit_scope, begin_audit
 from app.services.video_breakdown import (
     VideoBreakdownAnalyzeRequest,
     VideoBreakdownAnalyzeResponse,
@@ -722,7 +724,14 @@ async def polish_node_prompt_endpoint(
             enc_u = None
         encoded_caption_targets.append((sn, enc_u))
 
-    async def _run_quick_vlm(enc_u: str | None) -> str:
+    client_ip = get_current_client_ip()
+    user_creds = (
+        current_user.provider_credentials
+        if isinstance(current_user.provider_credentials, dict)
+        else None
+    )
+
+    async def _run_quick_vlm(sn_ref: CanvasNode, enc_u: str | None) -> str:
         if not enc_u:
             return ""
         vlm_req_kwargs: dict[str, Any] = {
@@ -734,18 +743,52 @@ async def polish_node_prompt_endpoint(
         }
         if "image_detail" in TextGenerationRequest.__dataclass_fields__:
             vlm_req_kwargs["image_detail"] = "low"
-        cap_res = await asyncio.wait_for(
-            llm_prov.generate_text(TextGenerationRequest(**vlm_req_kwargs)),
-            timeout=8.0,
+        quick_audit = await begin_audit(
+            category="vlm",
+            provider=getattr(llm_prov, "provider_name", None),
+            model_id=llm_mid,
+            action="polish_quick_vlm",
+            input_summary=f"润色上游参考图速览: {(sn_ref.title or sn_ref.id)[:80]}",
+            input_payload={"source_node_id": sn_ref.id, "image_count": 1},
+            params={"image_detail": "low", **extra_p},
+            user_id=current_user.id,
+            canvas_id=node.canvas_id,
+            node_id=sn_ref.id,
+            client_ip=client_ip,
         )
-        return (cap_res.text or "").strip()[:240]
+        try:
+            with quick_audit.bind():
+                cap_res = await asyncio.wait_for(
+                    llm_prov.generate_text(TextGenerationRequest(**vlm_req_kwargs)),
+                    timeout=8.0,
+                )
+        except BaseException as exc:
+            st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            await quick_audit.finish(status=st, error=exc)
+            raise
+        cap_txt = (cap_res.text or "").strip()[:240]
+        await quick_audit.finish(
+            status="success",
+            usage=getattr(cap_res, "usage", None),
+            vendor_request_id=getattr(cap_res, "vendor_request_id", None),
+            output_summary=cap_txt,
+            output_payload={"text_length": len(cap_txt)},
+        )
+        return cap_txt
 
     uncaptioned_img_notes: list[str] = []
     if encoded_caption_targets:
-        vlm_results = await asyncio.gather(
-            *(_run_quick_vlm(enc_u) for _, enc_u in encoded_caption_targets),
-            return_exceptions=True,
-        )
+        with audit_scope(
+            user_id=current_user.id,
+            canvas_id=node.canvas_id,
+            node_id=node.id,
+            client_ip=client_ip,
+            user_provider_credentials=user_creds,
+        ):
+            vlm_results = await asyncio.gather(
+                *(_run_quick_vlm(sn_ref, enc_u) for sn_ref, enc_u in encoded_caption_targets),
+                return_exceptions=True,
+            )
         for (sn, _), cap_out in zip(encoded_caption_targets, vlm_results, strict=True):
             quick_caption = cap_out if isinstance(cap_out, str) else ""
             if quick_caption:
@@ -1113,24 +1156,61 @@ async def polish_node_prompt_endpoint(
     if is_sa15 or len(clean_prompt) > 2000:
         extra_p["max_tokens"] = max(4096, min(16384, len(clean_prompt) * 2))
 
-    try:
-        res = await llm_prov.generate_text(
-            TextGenerationRequest(
-                model_id=llm_mid,
-                prompt="\n\n".join(prompt_parts),
-                system_prompt=sys_prompt,
-                thinking_enabled=think_flag,
-                params=extra_p,
-            )
+    with audit_scope(
+        user_id=current_user.id,
+        canvas_id=node.canvas_id,
+        node_id=node.id,
+        client_ip=client_ip,
+        user_provider_credentials=user_creds,
+    ):
+        polish_audit = await begin_audit(
+            category="polish",
+            provider=getattr(llm_prov, "provider_name", None),
+            model_id=llm_mid,
+            action=f"polish_{eff_modality}",
+            input_summary=clean_prompt,
+            input_payload={
+                "draft_prompt": clean_prompt,
+                "modality": eff_modality,
+                "target_model": node_model_spec,
+            },
+            params={
+                "modality": eff_modality,
+                "target_model": node_model_spec,
+                "thinking_enabled": think_flag,
+                **extra_p,
+            },
         )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"提示词润色调用失败：{exc}") from exc
+        try:
+            with polish_audit.bind():
+                res = await llm_prov.generate_text(
+                    TextGenerationRequest(
+                        model_id=llm_mid,
+                        prompt="\n\n".join(prompt_parts),
+                        system_prompt=sys_prompt,
+                        thinking_enabled=think_flag,
+                        params=extra_p,
+                    )
+                )
+        except asyncio.CancelledError as exc:
+            await polish_audit.finish(status="cancelled", error=exc)
+            raise
+        except Exception as exc:
+            await polish_audit.finish(status="failed", error=exc)
+            raise HTTPException(status_code=502, detail=f"提示词润色调用失败：{exc}") from exc
 
-    cleaned_text = _clean_polished_output(
-        res.text,
-        clean_prompt,
-        preserve_dialogue_quotes=bool(is_sa15 and not is_sep_audio),
-    )
+        cleaned_text = _clean_polished_output(
+            res.text,
+            clean_prompt,
+            preserve_dialogue_quotes=bool(is_sa15 and not is_sep_audio),
+        )
+        await polish_audit.finish(
+            status="success",
+            usage=getattr(res, "usage", None),
+            vendor_request_id=getattr(res, "vendor_request_id", None),
+            output_summary=cleaned_text,
+            output_payload={"polished_prompt": cleaned_text},
+        )
     return NodePolishPromptResponse(
         polished_prompt=cleaned_text,
         provider=llm_prov.provider_name,
@@ -1161,6 +1241,7 @@ async def execute_node_direct_endpoint(
             detail="该节点正在生成中，请勿重复提交",
         )
 
+    client_ip = get_current_client_ip()
     pool = await get_arq_pool()
     job = await pool.enqueue_job(
         "job_execute_node_direct",
@@ -1169,6 +1250,7 @@ async def execute_node_direct_endpoint(
         eff_model,
         payload.params,
         current_user.id,
+        client_ip=client_ip,
     )
 
     return NodeExecuteResponse(
@@ -1216,13 +1298,25 @@ async def clip_audio_node_endpoint(
         if is_group_node(node):
             raise HTTPException(status_code=400, detail="分组容器不支持音频处理")
 
-    return await execute_node_audio_clip(
-        db=db,
-        node=node,
-        payload=payload,
-        requester_user_id=current_user.id,
-        storage=get_storage_provider(),
+    user_creds = (
+        current_user.provider_credentials
+        if isinstance(current_user.provider_credentials, dict)
+        else None
     )
+    with audit_scope(
+        user_id=current_user.id,
+        canvas_id=node.canvas_id,
+        node_id=node.id,
+        client_ip=get_current_client_ip(),
+        user_provider_credentials=user_creds,
+    ):
+        return await execute_node_audio_clip(
+            db=db,
+            node=node,
+            payload=payload,
+            requester_user_id=current_user.id,
+            storage=get_storage_provider(),
+        )
 
 
 @router.post(
@@ -1238,13 +1332,25 @@ async def analyze_video_breakdown_endpoint(
     node = await get_editable_node(db, node_id, current_user.id)
     if is_group_node(node) or node.node_type != "video":
         raise HTTPException(status_code=400, detail="仅视频节点支持分镜拉片拆解")
-    return await analyze_node_video_breakdown(
-        db=db,
-        node=node,
-        requester_user_id=current_user.id,
-        payload=payload,
-        storage=get_storage_provider(),
+    user_creds = (
+        current_user.provider_credentials
+        if isinstance(current_user.provider_credentials, dict)
+        else None
     )
+    with audit_scope(
+        user_id=current_user.id,
+        canvas_id=node.canvas_id,
+        node_id=node.id,
+        client_ip=get_current_client_ip(),
+        user_provider_credentials=user_creds,
+    ):
+        return await analyze_node_video_breakdown(
+            db=db,
+            node=node,
+            requester_user_id=current_user.id,
+            payload=payload,
+            storage=get_storage_provider(),
+        )
 
 
 @router.post("/{node_id}/video-breakdown/apply")

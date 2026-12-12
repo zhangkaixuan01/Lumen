@@ -8,6 +8,7 @@ Pricing: ¥0.005 per successful non-empty request (failed or empty requests are 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import math
 import time
@@ -26,6 +27,7 @@ from pydantic_ai.messages import (
 )
 
 from app.core.pricing import DEEPSEEK_TOOL_REQUEST_CNY
+from app.services.usage_audit import record_completed_audit
 
 _SEARCH_QPS_LIMIT = 50
 _FETCH_QPS_LIMIT = 15
@@ -148,6 +150,55 @@ def _is_safe_public_fetch_url(url: str) -> bool:
         return "." in host
 
 
+def _extract_response_request_id(resp: Any) -> str | None:
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        rid = headers.get("x-request-id") or headers.get("X-Request-Id")
+        if isinstance(rid, str) and rid.strip():
+            return rid.strip()
+    return None
+
+
+async def _safe_record_web_search_audit(
+    *,
+    model_id: str,
+    action: str,
+    status: str,
+    input_summary: str,
+    input_payload: dict[str, Any],
+    params: dict[str, Any],
+    output_summary: str | None = None,
+    output_payload: dict[str, Any] | None = None,
+    vendor_request_id: str | None = None,
+    media_count: int = 0,
+    latency_ms: int | None = None,
+    started_at: datetime | None = None,
+    error: BaseException | str | None = None,
+    error_code: str | None = None,
+) -> None:
+    try:
+        await record_completed_audit(
+            category="web_search",
+            provider="deepseek",
+            model_id=model_id,
+            action=action,
+            status=status,
+            input_summary=input_summary,
+            input_payload=input_payload,
+            params=params,
+            output_summary=output_summary,
+            output_payload=output_payload,
+            vendor_request_id=vendor_request_id,
+            media_count=media_count,
+            latency_ms=latency_ms,
+            started_at=started_at,
+            error=error,
+            error_code=error_code,
+        )
+    except Exception:
+        pass
+
+
 async def call_deepseek_search_api(
     *,
     api_key: str,
@@ -177,32 +228,69 @@ async def call_deepseek_search_api(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    started_at = datetime.now(UTC)
+    started_mono = time.monotonic()
+    last_request_id: str | None = None
+    last_http_status: int | None = None
     body: Any = None
-    async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-        for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
-            await _acquire_search_rate_slot()
-            try:
-                resp = await client.post(endpoint, headers=headers, json=payload)
-            except (
-                httpx.TimeoutException,
-                httpx.ConnectError,
-                httpx.RemoteProtocolError,
-                httpx.ReadError,
-            ):
-                if attempt < _MAX_TRANSIENT_RETRIES:
-                    await asyncio.sleep(_compute_retry_delay(attempt))
+    try:
+        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+            for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
+                await _acquire_search_rate_slot()
+                try:
+                    resp = await client.post(endpoint, headers=headers, json=payload)
+                except (
+                    httpx.TimeoutException,
+                    httpx.ConnectError,
+                    httpx.RemoteProtocolError,
+                    httpx.ReadError,
+                ):
+                    if attempt < _MAX_TRANSIENT_RETRIES:
+                        await asyncio.sleep(_compute_retry_delay(attempt))
+                        continue
+                    raise
+                last_http_status = resp.status_code
+                req_id = _extract_response_request_id(resp)
+                if req_id:
+                    last_request_id = req_id
+                if resp.status_code == 401:
+                    raise RuntimeError("DeepSeek API Key 无效或已失效")
+                if resp.status_code == 402:
+                    raise RuntimeError("DeepSeek 账号余额不足，无法执行搜索")
+                if resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt < _MAX_TRANSIENT_RETRIES:
+                    await asyncio.sleep(_compute_retry_delay(attempt, resp))
                     continue
-                raise
-            if resp.status_code == 401:
-                raise RuntimeError("DeepSeek API Key 无效或已失效")
-            if resp.status_code == 402:
-                raise RuntimeError("DeepSeek 账号余额不足，无法执行搜索")
-            if resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt < _MAX_TRANSIENT_RETRIES:
-                await asyncio.sleep(_compute_retry_delay(attempt, resp))
-                continue
-            resp.raise_for_status()
-            body = resp.json()
-            break
+                resp.raise_for_status()
+                body = resp.json()
+                break
+    except BaseException as exc:
+        is_cancel = isinstance(exc, asyncio.CancelledError)
+        latency_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        err_code = (
+            None
+            if is_cancel
+            else (
+                f"HTTP_{last_http_status}"
+                if last_http_status is not None and last_http_status >= 400
+                else None
+            )
+        )
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await _safe_record_web_search_audit(
+                model_id="deepseek-search",
+                action="search",
+                status="cancelled" if is_cancel else "failed",
+                input_summary=clean_q,
+                input_payload=payload,
+                params={"count": clean_count, "need_content": bool(need_content)},
+                vendor_request_id=last_request_id,
+                media_count=0,
+                latency_ms=latency_ms,
+                started_at=started_at,
+                error=exc,
+                error_code=err_code,
+            )
+        raise
 
     raw_results = body.get("results") if isinstance(body, dict) else []
     results: list[dict[str, Any]] = []
@@ -233,7 +321,23 @@ async def call_deepseek_search_api(
             if isinstance(raw_content, str) and raw_content.strip():
                 entry["content"] = raw_content.strip()
             results.append(entry)
-    cost = DEEPSEEK_TOOL_REQUEST_CNY if results else 0.0
+    is_billable = bool(last_http_status == 200 and results)
+    cost = DEEPSEEK_TOOL_REQUEST_CNY if is_billable else 0.0
+    latency_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+    await _safe_record_web_search_audit(
+        model_id="deepseek-search",
+        action="search",
+        status="success",
+        input_summary=clean_q,
+        input_payload=payload,
+        params={"count": clean_count, "need_content": bool(need_content)},
+        output_summary=f"命中 {len(results)} 条网页结果" if results else "未命中网页结果",
+        output_payload={"result_count": len(results), "urls": [r["url"] for r in results[:5]]},
+        vendor_request_id=last_request_id,
+        media_count=1 if is_billable else 0,
+        latency_ms=latency_ms,
+        started_at=started_at,
+    )
     return results, cost
 
 
@@ -255,69 +359,136 @@ async def call_deepseek_fetch_api(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    started_at = datetime.now(UTC)
+    started_mono = time.monotonic()
+    last_request_id: str | None = None
+    last_http_status: int | None = None
     body: Any = None
-    async with httpx.AsyncClient(timeout=35.0, trust_env=False) as client:
-        for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
-            await _acquire_fetch_rate_slot()
-            try:
-                resp = await client.post(endpoint, headers=headers, json={"url": clean_url})
-            except (
-                httpx.TimeoutException,
-                httpx.ConnectError,
-                httpx.RemoteProtocolError,
-                httpx.ReadError,
-            ):
-                if attempt < _MAX_TRANSIENT_RETRIES:
-                    await asyncio.sleep(_compute_retry_delay(attempt))
-                    continue
-                raise
-            if resp.status_code == 401:
-                raise RuntimeError("DeepSeek API Key 无效或已失效")
-            if resp.status_code == 402:
-                raise RuntimeError("DeepSeek 账号余额不足，无法抓取网页")
-            if resp.status_code == 403:
-                return (
-                    {
+    early_result: dict[str, str] | None = None
+    try:
+        async with httpx.AsyncClient(timeout=35.0, trust_env=False) as client:
+            for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
+                await _acquire_fetch_rate_slot()
+                try:
+                    resp = await client.post(endpoint, headers=headers, json={"url": clean_url})
+                except (
+                    httpx.TimeoutException,
+                    httpx.ConnectError,
+                    httpx.RemoteProtocolError,
+                    httpx.ReadError,
+                ):
+                    if attempt < _MAX_TRANSIENT_RETRIES:
+                        await asyncio.sleep(_compute_retry_delay(attempt))
+                        continue
+                    raise
+                last_http_status = resp.status_code
+                req_id = _extract_response_request_id(resp)
+                if req_id:
+                    last_request_id = req_id
+                if resp.status_code == 401:
+                    raise RuntimeError("DeepSeek API Key 无效或已失效")
+                if resp.status_code == 402:
+                    raise RuntimeError("DeepSeek 账号余额不足，无法抓取网页")
+                if resp.status_code == 403:
+                    early_result = {
                         "title": "",
                         "url": clean_url,
                         "content": "",
                         "status": "blocked_403",
                         "error": "目标网页受安全策略或访问权限限制（HTTP 403），无法抓取，请勿重复请求该链接。",
-                    },
-                    0.0,
-                )
-            if resp.status_code == 404:
-                return (
-                    {
+                    }
+                    break
+                if resp.status_code == 404:
+                    early_result = {
                         "title": "",
                         "url": clean_url,
                         "content": "",
                         "status": "not_found_404",
                         "error": "目标网页不存在或无可提取正文（HTTP 404），请勿重复请求该链接。",
-                    },
-                    0.0,
-                )
-            if resp.status_code in _RETRYABLE_HTTP_STATUSES:
-                if attempt < _MAX_TRANSIENT_RETRIES:
-                    await asyncio.sleep(_compute_retry_delay(attempt, resp))
-                    continue
-                return (
-                    {
+                    }
+                    break
+                if resp.status_code in _RETRYABLE_HTTP_STATUSES:
+                    if attempt < _MAX_TRANSIENT_RETRIES:
+                        await asyncio.sleep(_compute_retry_delay(attempt, resp))
+                        continue
+                    early_result = {
                         "title": "",
                         "url": clean_url,
                         "content": "",
                         "status": f"http_{resp.status_code}",
                         "error": f"目标网页暂时无法访问（HTTP {resp.status_code}）。",
-                    },
-                    0.0,
-                )
-            resp.raise_for_status()
-            body = resp.json()
-            break
+                    }
+                    break
+                resp.raise_for_status()
+                body = resp.json()
+                break
+    except BaseException as exc:
+        is_cancel = isinstance(exc, asyncio.CancelledError)
+        latency_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        err_code = (
+            None
+            if is_cancel
+            else (
+                f"HTTP_{last_http_status}"
+                if last_http_status is not None and last_http_status >= 400
+                else None
+            )
+        )
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await _safe_record_web_search_audit(
+                model_id="deepseek-fetch",
+                action="fetch",
+                status="cancelled" if is_cancel else "failed",
+                input_summary=clean_url,
+                input_payload={"url": clean_url},
+                params={},
+                vendor_request_id=last_request_id,
+                media_count=0,
+                latency_ms=latency_ms,
+                started_at=started_at,
+                error=exc,
+                error_code=err_code,
+            )
+        raise
+
+    latency_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+    if early_result is not None:
+        await _safe_record_web_search_audit(
+            model_id="deepseek-fetch",
+            action="fetch",
+            status="failed",
+            input_summary=clean_url,
+            input_payload={"url": clean_url},
+            params={},
+            output_summary=early_result.get("error"),
+            output_payload={"url": clean_url, "status": early_result.get("status")},
+            vendor_request_id=last_request_id,
+            media_count=0,
+            latency_ms=latency_ms,
+            started_at=started_at,
+            error=early_result.get("error"),
+            error_code=f"HTTP_{last_http_status}" if last_http_status is not None else None,
+        )
+        return early_result, 0.0
 
     title = str(body.get("title") or "").strip() if isinstance(body, dict) else ""
     content = str(body.get("content") or "").strip() if isinstance(body, dict) else ""
-    cost = DEEPSEEK_TOOL_REQUEST_CNY if content else 0.0
+    is_billable = bool(last_http_status == 200 and content)
+    cost = DEEPSEEK_TOOL_REQUEST_CNY if is_billable else 0.0
+    await _safe_record_web_search_audit(
+        model_id="deepseek-fetch",
+        action="fetch",
+        status="success",
+        input_summary=clean_url,
+        input_payload={"url": clean_url},
+        params={},
+        output_summary=(title or f"抓取正文 {len(content)} 字符") if content else "网页正文为空",
+        output_payload={"title": title, "url": clean_url, "content_length": len(content)},
+        vendor_request_id=last_request_id,
+        media_count=1 if is_billable else 0,
+        latency_ms=latency_ms,
+        started_at=started_at,
+    )
     return {"title": title, "url": clean_url, "content": content}, cost
 
 

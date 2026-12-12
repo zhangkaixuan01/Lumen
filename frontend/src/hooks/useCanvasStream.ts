@@ -192,8 +192,10 @@ function mapRawTaskBoardItem(
 }
 
 export function useCanvasStream(canvasId: string) {
+  const authToken = useAuthStore((s) => s.token);
+
   useEffect(() => {
-    if (!canvasId) return;
+    if (!canvasId || !authToken) return;
 
     const originCanvasId = canvasId;
     let disposed = false;
@@ -1615,5 +1617,5 @@ export function useCanvasStream(canvasId: string) {
       }
       unsubscribe();
     };
-  }, [canvasId]);
+  }, [canvasId, authToken]);
 }

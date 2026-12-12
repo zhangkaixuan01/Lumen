@@ -20,6 +20,26 @@ export function authHeaders(extra?: Record<string, string>): Record<string, stri
 }
 
 export async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
+  if (
+    res.status === 403 &&
+    res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED' &&
+    typeof window !== 'undefined'
+  ) {
+    window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
+  } else if (
+    res.status === 401 &&
+    typeof window !== 'undefined' &&
+    localStorage.getItem(TOKEN_STORAGE_KEY)
+  ) {
+    const reqUrl = res.url || '';
+    if (
+      !reqUrl.includes('/auth/login') &&
+      !reqUrl.includes('/auth/register') &&
+      !reqUrl.includes('/auth/me')
+    ) {
+      window.dispatchEvent(new CustomEvent('lumen:auth-unauthorized'));
+    }
+  }
   try {
     const body = await res.json();
     if (typeof body?.detail === 'string') return body.detail;

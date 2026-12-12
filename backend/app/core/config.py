@@ -11,6 +11,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 
+_INSECURE_JWT_SECRETS: frozenset[str] = frozenset(
+    {
+        "lumen-dev-secret-change-in-production-32bytes",
+        "change-this-secret-in-production-at-least-32-chars",
+    }
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -25,15 +32,19 @@ class Settings(BaseSettings):
         "development"
     )
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    # Comma-separated trusted reverse proxy IPs/CIDRs (in addition to loopback 127.0.0.1, ::1)
+    trusted_proxy_ips: str = ""
 
     # --- Auth (JWT) ---
     jwt_secret_key: str = "lumen-dev-secret-change-in-production-32bytes"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24 * 7
+    bootstrap_admin_password: str = "admin"
 
     # --- Infrastructure ---
     database_url: str = "postgresql+asyncpg://lumen:lumen_dev_password@localhost:5432/lumen"
     redis_url: str = "redis://localhost:6379/0"
+    arq_job_timeout_seconds: int = 2100
 
     # --- Pluggable Object Storage ---
     storage_provider: Literal["local", "tos", "s3", "oss"] = "local"
@@ -102,13 +113,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_jwt_secret_in_non_dev(self) -> Settings:
-        if (
-            self.app_env not in ("development", "dev", "test", "local")
-            and self.jwt_secret_key == "lumen-dev-secret-change-in-production-32bytes"
-        ):
-            raise ValueError(
-                "jwt_secret_key must be changed from the default development secret in non-dev environments"
-            )
+        if self.app_env not in ("development", "dev", "test", "local"):
+            secret = (self.jwt_secret_key or "").strip()
+            if secret in _INSECURE_JWT_SECRETS:
+                raise ValueError(
+                    "jwt_secret_key must be changed from the default/template secret in non-dev environments"
+                )
+            if len(secret) < 32:
+                raise ValueError(
+                    "jwt_secret_key must be at least 32 characters in non-dev environments"
+                )
         return self
 
 

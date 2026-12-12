@@ -7,3 +7,4 @@ export * from './canvasElements';
 export * from './agentRuns';
 export * from './library';
 export * from './collaboration';
+export * from './audit';

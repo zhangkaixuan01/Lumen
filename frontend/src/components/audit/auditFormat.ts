@@ -1,0 +1,689 @@
+import type {
+  AuditLogDetail,
+  AuditLogItem,
+  AuditNamedOption,
+  AuditRankingItem,
+  AuditTrendBucketEntry,
+} from '@/lib/api';
+import { parseUtcMs } from '@/lib/formatTime';
+
+export interface CategoryMeta {
+  label: string;
+  shortLabel: string;
+  colorVar: string;
+  bucket: 'llm' | 'image' | 'video' | 'audio' | 'other';
+}
+
+export const CATEGORY_META: Record<string, CategoryMeta> = {
+  agent_chat: {
+    label: 'Agent 对话',
+    shortLabel: 'Agent',
+    colorVar: 'var(--lm-mod-text)',
+    bucket: 'llm',
+  },
+  text_gen: {
+    label: '文本生成',
+    shortLabel: '文本',
+    colorVar: 'var(--lm-mod-text)',
+    bucket: 'llm',
+  },
+  vlm: {
+    label: '视觉理解',
+    shortLabel: 'VLM',
+    colorVar: 'var(--lm-info)',
+    bucket: 'llm',
+  },
+  polish: {
+    label: '提示词润色',
+    shortLabel: '润色',
+    colorVar: 'var(--lm-mod-text)',
+    bucket: 'llm',
+  },
+  image: {
+    label: '生图',
+    shortLabel: '生图',
+    colorVar: 'var(--lm-mod-image)',
+    bucket: 'image',
+  },
+  video: {
+    label: '生视频',
+    shortLabel: '视频',
+    colorVar: 'var(--lm-mod-video)',
+    bucket: 'video',
+  },
+  audio: {
+    label: '音频生成',
+    shortLabel: '音频',
+    colorVar: 'var(--lm-mod-audio)',
+    bucket: 'audio',
+  },
+  asr: {
+    label: '语音识别',
+    shortLabel: 'ASR',
+    colorVar: 'var(--lm-mod-audio)',
+    bucket: 'audio',
+  },
+  web_search: {
+    label: '联网搜索',
+    shortLabel: '搜索',
+    colorVar: 'var(--lm-warn)',
+    bucket: 'other',
+  },
+};
+
+export const TREND_BUCKETS = [
+  { key: 'llm', label: 'LLM', colorVar: 'var(--lm-mod-text)' },
+  { key: 'image', label: '生图', colorVar: 'var(--lm-mod-image)' },
+  { key: 'video', label: '生视频', colorVar: 'var(--lm-mod-video)' },
+  { key: 'audio', label: '音频', colorVar: 'var(--lm-mod-audio)' },
+  { key: 'other', label: '其他', colorVar: 'var(--lm-fg-faint)' },
+] as const;
+
+export function getCategoryMeta(category: string): CategoryMeta {
+  const key = (category || '').trim().toLowerCase();
+  if (CATEGORY_META[key]) return CATEGORY_META[key];
+  return {
+    label: category || '其他',
+    shortLabel: category || '其他',
+    colorVar: 'var(--lm-fg-faint)',
+    bucket: 'other',
+  };
+}
+
+export function getStatusMeta(status: string): {
+  label: string;
+  tone: 'ok' | 'danger' | 'info' | 'neutral';
+} {
+  const s = (status || '').trim().toLowerCase();
+  if (s === 'success') return { label: '成功', tone: 'ok' };
+  if (s === 'failed') return { label: '失败', tone: 'danger' };
+  if (s === 'running') return { label: '进行中', tone: 'info' };
+  if (s === 'cancelled') return { label: '已取消', tone: 'neutral' };
+  return { label: status || '未知', tone: 'neutral' };
+}
+
+export function getCostBasisMeta(basis: string): {
+  short: string;
+  full: string;
+  tone: 'ok' | 'warn' | 'neutral';
+} {
+  const b = (basis || '').trim().toLowerCase();
+  if (b === 'exact_usage') {
+    return { short: '精', full: '按厂商真实用量精确结算', tone: 'ok' };
+  }
+  if (b === 'estimated') {
+    return { short: '估', full: '参数估算', tone: 'warn' };
+  }
+  if (b === 'unknown') {
+    return { short: '未', full: '外部模型暂无官方费率表', tone: 'neutral' };
+  }
+  return { short: '零', full: '未计费', tone: 'neutral' };
+}
+
+export function getProviderLabel(provider: string): string {
+  const p = (provider || '').trim().toLowerCase();
+  if (p === 'deepseek') return 'DeepSeek';
+  if (p === 'volcengine') return '火山引擎';
+  if (p === 'dashscope' || p === 'bailian') return '阿里云百炼';
+  if (p === 'openai') return 'OpenAI';
+  return provider || '—';
+}
+
+export function formatCostCny(value: number | null | undefined, detailed = false): string {
+  const num = Number(value ?? 0);
+  if (!Number.isFinite(num) || num <= 0) return '¥0.0000';
+  if (num < 0.000001) return '<¥0.000001';
+  if (num < 0.0001) {
+    return detailed ? `¥${num.toFixed(6)}` : `¥${num.toFixed(6)}`;
+  }
+  if (num >= 1000) {
+    return `¥${num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  return `¥${num.toFixed(4)}`;
+}
+
+export function formatCompactNumber(value: number | null | undefined): string {
+  const num = Number(value ?? 0);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  if (num >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2)}B`;
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
+  return Math.round(num).toLocaleString('zh-CN');
+}
+
+export function formatInt(value: number | null | undefined): string {
+  const num = Number(value ?? 0);
+  if (!Number.isFinite(num)) return '0';
+  return Math.round(num).toLocaleString('zh-CN');
+}
+
+export function normalizeRatePercent(
+  rawRate: number | null | undefined,
+  numerator: number,
+  denominator: number,
+): number {
+  const num = Number(rawRate);
+  if (denominator <= 0) {
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    return num > 1 ? Math.min(100, num) : Math.min(100, num * 100);
+  }
+  const expectedRatio = Math.max(0, Math.min(1, numerator / denominator));
+  const expectedPct = expectedRatio * 100;
+  if (!Number.isFinite(num)) return expectedPct;
+  if (num > 1) return Math.min(100, num);
+  if (Math.abs(num - expectedRatio) <= Math.abs(num - expectedPct)) {
+    return Math.min(100, num * 100);
+  }
+  return Math.min(100, Math.max(0, num));
+}
+
+export function formatLatency(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return '—';
+  const v = Math.max(0, Number(ms));
+  if (Math.round(v) < 1000) return `${Math.round(v)}ms`;
+  if (v < 59_950) return `${(v / 1000).toFixed(1)}s`;
+  const totalSecs = Math.round(v / 1000);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+export function formatDurationSec(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec)) || Number(sec) <= 0) {
+    return '0s';
+  }
+  const v = Number(sec);
+  if (v < 59.95) {
+    return Number.isInteger(v) ? `${v}s` : `${v.toFixed(1)}s`;
+  }
+  const totalSecs = Math.round(v);
+  const mins = Math.floor(totalSecs / 60);
+  const rem = totalSecs % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatAuditTimeShort(iso?: string | null): string {
+  const ms = parseUtcMs(iso);
+  if (!ms) return '—';
+  const d = new Date(ms);
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function formatAuditTimeFull(iso?: string | null): string {
+  const ms = parseUtcMs(iso);
+  if (!ms) return '—';
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function normalizeStringOption(
+  item: string | AuditNamedOption,
+): { value: string; label: string } | null {
+  if (typeof item === 'string') {
+    const clean = item.trim();
+    return clean ? { value: clean, label: clean } : null;
+  }
+  const val = String(item.value ?? item.id ?? item.name ?? item.label ?? '').trim();
+  if (!val) return null;
+  const lbl = String(item.label ?? item.name ?? item.title ?? item.value ?? item.id ?? val).trim();
+  return { value: val, label: lbl };
+}
+
+export function getRankingCost(item: AuditRankingItem): number {
+  const v = item.total_cost_cny ?? item.cost_cny ?? 0;
+  return Number.isFinite(Number(v)) ? Number(v) : 0;
+}
+
+export function getRankingCalls(item: AuditRankingItem): number {
+  const v = item.total_calls ?? item.calls ?? 0;
+  return Number.isFinite(Number(v)) ? Number(v) : 0;
+}
+
+export function getRankingLabel(
+  item: AuditRankingItem,
+  kind: 'model' | 'canvas' | 'user',
+): string {
+  if (kind === 'model') {
+    return item.model_id || item.label || item.name || item.key || '未知模型';
+  }
+  if (kind === 'canvas') {
+    return item.canvas_title || item.label || item.name || item.canvas_id || '未关联画布';
+  }
+  return item.nickname || item.username || item.label || item.name || item.user_id || '未知用户';
+}
+
+export function getTrendBucketValue(
+  entry: AuditTrendBucketEntry | undefined,
+  metric: 'cost' | 'calls',
+): number {
+  if (entry === undefined || entry === null) return 0;
+  if (typeof entry === 'number') {
+    return Number.isFinite(entry) ? Math.max(0, entry) : 0;
+  }
+  const raw = metric === 'cost' ? entry.cost_cny : entry.calls;
+  const num = Number(raw ?? 0);
+  return Number.isFinite(num) ? Math.max(0, num) : 0;
+}
+
+export function getLogFolderName(item: AuditLogItem): string | null {
+  return (item.folder_name || item.folder_name_snapshot || '').trim() || null;
+}
+
+export function getLogCanvasTitle(item: AuditLogItem): string | null {
+  return (item.canvas_title || item.canvas_title_snapshot || '').trim() || null;
+}
+
+export function getLogNodeTitle(item: AuditLogItem): string | null {
+  return (item.node_title || item.node_title_snapshot || '').trim() || null;
+}
+
+export function getLogActorName(item: AuditLogItem): string {
+  return (item.nickname || item.username || item.username_snapshot || item.user_id || '').trim() || '—';
+}
+
+export function getRankingFilterId(
+  item: AuditRankingItem,
+  kind: 'model' | 'canvas' | 'user',
+): string | null {
+  if (kind === 'model') {
+    if (item.model_id) return item.model_id;
+    if (item.label) return item.label;
+    if (item.key) {
+      const idx = item.key.indexOf(':');
+      return idx >= 0 ? item.key.slice(idx + 1) : item.key;
+    }
+    return item.id || null;
+  }
+  if (kind === 'canvas') return item.canvas_id || item.key || item.id || null;
+  return item.user_id || item.key || item.id || null;
+}
+
+export function buildUsageSummaryPills(item: AuditLogItem): string[] {
+  const pills: string[] = [];
+  const cat = (item.category || '').toLowerCase();
+  const params = item.params && typeof item.params === 'object' ? item.params : {};
+
+  if (cat === 'video') {
+    const res = params.resolution ?? params.SR;
+    const dur = item.duration_sec ?? params.duration;
+    const resStr = typeof res === 'string' && res.trim() ? res.trim() : '';
+    const durNum = dur !== null && dur !== undefined && String(dur).trim() !== '' ? Number(dur) : NaN;
+    const durStr = Number.isFinite(durNum) && durNum > 0 ? formatDurationSec(durNum) : '';
+    if (resStr && durStr) {
+      pills.push(`${resStr} · ${durStr}`);
+    } else if (resStr) {
+      pills.push(resStr);
+    } else if (durStr) {
+      pills.push(durStr);
+    }
+    if (params.is_draft || params.draft) {
+      pills.push('样片');
+    }
+    if (item.billing_tokens > 0) {
+      pills.push(`${formatCompactNumber(item.billing_tokens)} vid-tok`);
+    }
+    return pills;
+  }
+
+  if (cat === 'image') {
+    const size = params.size ?? params.resolution;
+    const sizeStr = typeof size === 'string' && size.trim() ? size.trim().toUpperCase() : '';
+    const cnt = item.media_count > 0 ? `${item.media_count}张` : '';
+    if (sizeStr && cnt) {
+      pills.push(`${sizeStr} · ${cnt}`);
+    } else if (sizeStr) {
+      pills.push(sizeStr);
+    } else if (cnt) {
+      pills.push(cnt);
+    }
+    if (params.layer_decomposition) {
+      pills.push('分层');
+    }
+    return pills;
+  }
+
+  if (cat === 'audio' || cat === 'asr') {
+    if (item.duration_sec && item.duration_sec > 0) {
+      pills.push(formatDurationSec(item.duration_sec));
+    }
+    const taskType = String(params.audio_task_type || params.purpose || '').trim().toLowerCase();
+    if (taskType) {
+      const map: Record<string, string> = {
+        voice: '人声',
+        tts: '配音',
+        bgm: '配乐',
+        sfx: '音效',
+        dubbing: '翻配',
+        dub: '翻配',
+        translate_dub: '翻配',
+        separate: '分轨',
+        split: '分轨',
+        stems: '分轨',
+      };
+      pills.push(map[taskType] || taskType);
+    }
+    if (item.media_count > 1) {
+      pills.push(`${item.media_count} 轨`);
+    }
+    return pills;
+  }
+
+  if (cat === 'web_search') {
+    const count = Math.max(0, Number(item.media_count ?? 0));
+    pills.push(`${count} 次检索`);
+    return pills;
+  }
+
+  // LLM / agent_chat / text_gen / vlm / polish
+  if (item.input_tokens > 0 || item.output_tokens > 0) {
+    const parts: string[] = [];
+    if (item.input_tokens > 0) {
+      parts.push(`in ${formatCompactNumber(item.input_tokens)}`);
+    }
+    if (item.cache_read_tokens > 0) {
+      parts.push(`命中 ${formatCompactNumber(item.cache_read_tokens)}`);
+    }
+    if (item.output_tokens > 0) {
+      parts.push(`out ${formatCompactNumber(item.output_tokens)}`);
+    }
+    if (parts.length > 0) pills.push(parts.join(' · '));
+  }
+  if (item.reasoning_tokens && item.reasoning_tokens > 0) {
+    pills.push(`思考 ${formatCompactNumber(item.reasoning_tokens)}`);
+  }
+  return pills;
+}
+
+export interface ExtractedMediaRef {
+  kind: 'image' | 'video' | 'audio' | 'link';
+  url: string;
+  label: string;
+}
+
+const URL_RE = /^(https?:\/\/|\/static\/|\/api\/)/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)(\?.*)?$/i;
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v)(\?.*)?$/i;
+const AUDIO_EXT_RE = /\.(mp3|wav|ogg|m4a|flac|aac|opus)(\?.*)?$/i;
+
+function inferMediaKind(url: string, keyHint: string): 'image' | 'video' | 'audio' | 'link' {
+  const hint = keyHint.toLowerCase();
+  if (IMAGE_EXT_RE.test(url)) return 'image';
+  if (VIDEO_EXT_RE.test(url)) return 'video';
+  if (AUDIO_EXT_RE.test(url)) return 'audio';
+  if (hint.includes('image') || hint.includes('frame') || hint.includes('cover') || hint.includes('thumb')) {
+    return 'image';
+  }
+  if (hint.includes('video')) return 'video';
+  if (hint.includes('audio') || hint.includes('voice') || hint.includes('music')) return 'audio';
+  return 'link';
+}
+
+export function extractMediaRefs(
+  payload: Record<string, unknown> | null | undefined,
+  maxItems = 12,
+): ExtractedMediaRef[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const results: ExtractedMediaRef[] = [];
+  const seen = new Set<string>();
+
+  const walk = (val: unknown, keyHint: string, depth: number) => {
+    if (results.length >= maxItems || depth > 4 || val === null || val === undefined) return;
+    if (typeof val === 'string') {
+      const clean = val.trim();
+      if (URL_RE.test(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        results.push({
+          kind: inferMediaKind(clean, keyHint),
+          url: clean,
+          label: keyHint || 'media',
+        });
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (results.length >= maxItems) break;
+        walk(item, keyHint, depth + 1);
+      }
+      return;
+    }
+    if (typeof val === 'object') {
+      const rec = val as Record<string, unknown>;
+      const hasPrimaryUrl = ['url', 'image_url', 'video_url', 'audio_url', 'asset_url'].some(
+        (pk) => typeof rec[pk] === 'string' && URL_RE.test(String(rec[pk]).trim()),
+      );
+      for (const [k, v] of Object.entries(rec)) {
+        if (results.length >= maxItems) break;
+        const lowK = k.toLowerCase();
+        if (
+          hasPrimaryUrl &&
+          (lowK === 'thumbnail_url' || lowK === 'thumb_url' || lowK === 'thumbnail')
+        ) {
+          continue;
+        }
+        walk(v, k, depth + 1);
+      }
+    }
+  };
+
+  walk(payload, '', 0);
+  return results;
+}
+
+export function extractFullPromptText(detail: AuditLogDetail): string {
+  const payload = detail.input_payload;
+  if (payload && typeof payload === 'object') {
+    const directKeys = [
+      'prompt',
+      'user_prompt',
+      'goal',
+      'draft_prompt',
+      'first_message',
+      'text',
+      'query',
+      'input',
+      'content',
+      'instruction',
+    ];
+    for (const k of directKeys) {
+      const v = payload[k];
+      if (typeof v === 'string' && v.trim()) {
+        return v.trim();
+      }
+    }
+    if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+      const parts: string[] = [];
+      for (const msg of payload.messages) {
+        if (msg && typeof msg === 'object') {
+          const rec = msg as Record<string, unknown>;
+          const role = typeof rec.role === 'string' ? rec.role : '';
+          const content =
+            typeof rec.content === 'string'
+              ? rec.content
+              : Array.isArray(rec.content)
+                ? rec.content
+                    .map((c) =>
+                      typeof c === 'string'
+                        ? c
+                        : c && typeof c === 'object' && typeof (c as Record<string, unknown>).text === 'string'
+                          ? String((c as Record<string, unknown>).text)
+                          : '',
+                    )
+                    .filter(Boolean)
+                    .join('\n')
+                : '';
+          if (content.trim()) {
+            parts.push(role ? `[${role}] ${content.trim()}` : content.trim());
+          }
+        }
+      }
+      if (parts.length > 0) return parts.join('\n\n');
+    }
+  }
+  return (detail.input_summary || '').trim();
+}
+
+export interface PricingBreakdownRow {
+  label: string;
+  value: string;
+}
+
+export function buildPricingBreakdownRows(detail: AuditLogDetail): PricingBreakdownRow[] {
+  const rows: PricingBreakdownRow[] = [];
+  const pd = detail.pricing_detail && typeof detail.pricing_detail === 'object' ? detail.pricing_detail : {};
+  const meter = String(pd.meter || '').trim();
+
+  if (meter === 'deepseek_tokens') {
+    const tier = String(pd.model_tier || detail.model_id);
+    const win = pd.window === 'peak' ? '高峰时段 (标准价)' : '低峰时段 (5折)';
+    rows.push({ label: '计费模型 & 时段', value: `${tier} · ${win}` });
+    const uncached = Number(pd.uncached_input_tokens ?? Math.max(0, detail.input_tokens - detail.cache_read_tokens));
+    const cached = Number(pd.cache_read_tokens ?? detail.cache_read_tokens);
+    const out = Number(pd.output_tokens ?? detail.output_tokens);
+    rows.push({
+      label: '未命中输入 Token',
+      value: `${formatInt(uncached)} tok × ¥${pd.cache_miss_rate_per_1m ?? '—'}/M`,
+    });
+    rows.push({
+      label: '缓存命中输入 Token',
+      value: `${formatInt(cached)} tok × ¥${pd.cache_hit_rate_per_1m ?? '—'}/M`,
+    });
+    rows.push({
+      label: '输出 Token',
+      value: `${formatInt(out)} tok × ¥${pd.output_rate_per_1m ?? '—'}/M`,
+    });
+  } else if (meter.endsWith('_tokens') && meter !== 'seedance_completion_tokens') {
+    const uncached = Number(pd.uncached_input_tokens ?? Math.max(0, detail.input_tokens - detail.cache_read_tokens));
+    const cached = Number(pd.cache_read_tokens ?? detail.cache_read_tokens);
+    const out = Number(pd.output_tokens ?? detail.output_tokens);
+    rows.push({
+      label: '未命中输入 Token',
+      value: `${formatInt(uncached)} tok${pd.input_rate_per_1m ? ` × ¥${pd.input_rate_per_1m}/M` : ''}`,
+    });
+    if (cached > 0) {
+      rows.push({
+        label: '缓存命中 Token',
+        value: `${formatInt(cached)} tok${pd.cache_hit_rate_per_1m ? ` × ¥${pd.cache_hit_rate_per_1m}/M` : ''}`,
+      });
+    }
+    rows.push({
+      label: '输出 Token',
+      value: `${formatInt(out)} tok${pd.output_rate_per_1m ? ` × ¥${pd.output_rate_per_1m}/M` : ''}`,
+    });
+  } else if (meter === 'generated_images' || meter === 'media_count') {
+    rows.push({
+      label: '结算方式',
+      value: meter === 'generated_images' ? '按厂商实际生成张数' : '按输出张数估算',
+    });
+    rows.push({
+      label: '档位 & 分辨率',
+      value: `${pd.model_tier || 'standard'} · ${pd.resolution_4k ? '4K' : '标准 (≤2K)'}`,
+    });
+    rows.push({
+      label: '张数 × 单价',
+      value: `${pd.images ?? detail.media_count ?? 1} 张 × ¥${pd.unit_cny_per_image ?? '—'}/张`,
+    });
+  } else if (meter === 'seedance_completion_tokens') {
+    rows.push({
+      label: '计费档位',
+      value: `Seedance ${pd.model_tier || ''} · ${pd.has_video_input ? '含视频参考' : '无视频参考'}`,
+    });
+    rows.push({
+      label: '视频计费 Token',
+      value: `${formatInt(Number(pd.completion_tokens ?? detail.billing_tokens))} tok × ¥${pd.rate_cny_per_1m_tokens ?? '—'}/M`,
+    });
+    if (Number(pd.web_search_calls ?? 0) > 0) {
+      rows.push({ label: '附带联网搜索', value: `${pd.web_search_calls} 次` });
+    }
+  } else if (meter === 'happywan_seconds' || meter === 'happywan_caller_duration') {
+    rows.push({
+      label: '计费档位',
+      value: `HappyWan ${pd.tier === 'prime' ? 'Prime' : 'Standard'} · ${String(pd.resolution || '').toUpperCase()}`,
+    });
+    rows.push({
+      label: '时长 × 单价',
+      value: `${pd.duration_sec ?? detail.duration_sec ?? 0}s × ¥${pd.rate_cny_per_sec ?? '—'}/秒${Number(pd.video_count ?? 1) > 1 ? ` × ${pd.video_count} 条` : ''}`,
+    });
+  } else if (
+    meter === 'audio_duration_ms' ||
+    meter === 'audio_duration_sec' ||
+    meter === 'audio_caller_duration'
+  ) {
+    rows.push({
+      label: '音频时长 × 单价',
+      value: `${formatDurationSec(Number(pd.duration_sec ?? detail.duration_sec))} × ¥${pd.rate_cny_per_min ?? '—'}/分钟`,
+    });
+    if (pd.task_type) {
+      rows.push({ label: '音频模式', value: String(pd.task_type) });
+    }
+  } else if (meter === 'asr_seconds') {
+    rows.push({
+      label: '识别时长 × 单价',
+      value: `${formatDurationSec(Number(pd.duration_sec ?? detail.duration_sec))} × ¥${pd.rate_cny_per_sec ?? '—'}/秒`,
+    });
+  } else if (meter === 'per_request') {
+    rows.push({
+      label: '请求次数 × 单价',
+      value: `${pd.count ?? detail.media_count ?? 0} 次 × ¥${pd.unit_cny ?? '—'}/次`,
+    });
+  } else if (
+    meter === 'text_estimate' ||
+    meter === 'happywan_estimate' ||
+    meter === 'seedance_estimate' ||
+    meter === 'audio_estimate' ||
+    meter.endsWith('_estimate')
+  ) {
+    const estimateLabelMap: Record<string, string> = {
+      text_estimate: '文本模型参数估算（厂商未返回精确 Token 用量）',
+      happywan_estimate: 'HappyWan 视频参数估算（厂商未返回精确时长）',
+      seedance_estimate: 'Seedance 视频参数估算（厂商未返回精确计费 Token）',
+      audio_estimate: '音频生成参数估算（厂商未返回精确时长）',
+    };
+    rows.push({
+      label: '结算方式',
+      value: estimateLabelMap[meter] || '按请求参数估算（厂商未返回精确用量）',
+    });
+    if (detail.duration_sec && detail.duration_sec > 0) {
+      rows.push({ label: '参考时长', value: formatDurationSec(detail.duration_sec) });
+    }
+    if (detail.media_count > 0) {
+      rows.push({ label: '产出数量', value: `${formatInt(detail.media_count)}` });
+    }
+  } else if (meter === 'unknown') {
+    rows.push({
+      label: '结算方式',
+      value: '未匹配到计费规则（费用记为 ¥0.0000）',
+    });
+  } else if (pd.reason) {
+    const reasonLabel = getStatusMeta(String(pd.reason)).label;
+    rows.push({ label: '说明', value: `状态为「${reasonLabel}」，未产生费用` });
+  } else if (Object.keys(pd).length > 0) {
+    const keyLabelMap: Record<string, string> = {
+      meter: '计费维度',
+      model_tier: '模型档位',
+      duration_sec: '计费时长',
+      count: '计费数量',
+    };
+    for (const [k, v] of Object.entries(pd)) {
+      if (v === null || v === undefined || v === '') continue;
+      rows.push({
+        label: keyLabelMap[k] || k,
+        value: typeof v === 'object' ? JSON.stringify(v) : String(v),
+      });
+    }
+  }
+
+  if (detail.reasoning_tokens && detail.reasoning_tokens > 0) {
+    rows.push({ label: '思考链 Reasoning Token', value: `${formatInt(detail.reasoning_tokens)} tok` });
+  }
+  if (detail.input_tokens > 0 && detail.cache_read_tokens > 0) {
+    const pct = ((detail.cache_read_tokens / detail.input_tokens) * 100).toFixed(1);
+    rows.push({ label: '本次缓存命中率', value: `${pct}%` });
+  }
+
+  return rows;
+}

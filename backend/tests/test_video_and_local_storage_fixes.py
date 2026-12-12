@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from pydantic_ai import BinaryContent, ImageUrl
+from pydantic_ai import BinaryContent
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.agents.context import build_canvas_blackboard_and_diff

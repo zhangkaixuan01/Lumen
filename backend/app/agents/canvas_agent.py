@@ -87,6 +87,7 @@ def build_unified_canvas_agent(
     user_cache_key: str | None = None,
     override_model: Any = None,
     max_output_tokens: int | None = None,
+    disable_tools: bool = False,
 ) -> Agent[AgentDeps, str]:
     """Build the unified Canvas Agent with 12 invariant tools (preserving DeepSeek KV prefix cache).
 
@@ -113,6 +114,9 @@ def build_unified_canvas_agent(
             model_settings["extra_body"] = extra_body
     if max_output_tokens and max_output_tokens > 0:
         model_settings["max_tokens"] = int(max_output_tokens)
+    if disable_tools:
+        # Keep Zone-1 tool declarations invariant for KV cache while hard-blocking tool invocation
+        model_settings["tool_choice"] = "none"
 
     agent: Agent[AgentDeps, str] = Agent(
         model=ai_model,

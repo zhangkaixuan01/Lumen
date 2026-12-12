@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -65,14 +66,17 @@ from app.agents.perception import (
 from app.agents.tools.common import reset_loop_breaker
 from app.agents.turn_intent import (
     CHITCHAT_MAX_OUTPUT_TOKENS,
+    INTERNAL_PROBE_MAX_OUTPUT_TOKENS,
     TurnIntent,
     build_turn_intent_hint,
     classify_turn_intent,
     downgrade_agent_model_for_chitchat,
+    is_probe_followup_prompt,
     log_turn_intent,
 )
+from app.core.client_ip import get_current_client_ip
 from app.core.events import CanvasEvent
-from app.core.pricing import calculate_deepseek_cost_cny, estimate_tokens_from_text
+from app.core.pricing import calculate_actual_cost_cny, estimate_tokens_from_text
 from app.core.redis import get_arq_pool
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.canvas import Canvas, CanvasNode
@@ -106,7 +110,116 @@ from app.orchestration.task_executor import _try_wake_run_if_ready
 from app.providers import ModelRegistry
 from app.providers.deepseek.llm import resolve_adaptive_deepseek_effort
 from app.providers.deepseek.search import extract_deepseek_response_telemetry
+from app.services.usage_audit import AuditHandle, audit_scope, begin_audit
 from app.storage import StorageProvider
+
+
+class _AuditedDeltaStreamThrottler(DeltaStreamThrottler):
+    """DeltaStreamThrottler subclass that marks TTFT on the first thinking/text/tool-call delta."""
+
+    def __init__(self, *args: Any, audit_handle: AuditHandle | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._audit_handle = audit_handle
+
+    def end_thinking_phase(self, *, use_now: bool = True) -> None:
+        if use_now and self._audit_handle is not None:
+            self._audit_handle.mark_first_token()
+        super().end_thinking_phase(use_now=use_now)
+
+    async def push_thinking(self, delta: str) -> None:
+        if delta and self._audit_handle is not None:
+            self._audit_handle.mark_first_token()
+        await super().push_thinking(delta)
+
+    async def push_text(self, delta: str) -> None:
+        if delta and self._audit_handle is not None:
+            self._audit_handle.mark_first_token()
+        await super().push_text(delta)
+
+
+async def _was_previous_turn_internal_probe(
+    db: AsyncSession,
+    *,
+    thread_id: str | None,
+    current_run_id: str,
+    current_run_state: dict[str, Any] | None = None,
+) -> bool:
+    if isinstance(current_run_state, dict):
+        cur_ti = current_run_state.get("turn_intent")
+        return isinstance(cur_ti, dict) and (
+            cur_ti.get("label") == "internal_probe" or bool(cur_ti.get("is_internal_probe"))
+        )
+    if not thread_id:
+        return False
+    prev_run = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.thread_id == thread_id, AgentRun.id != current_run_id)
+        .order_by(AgentRun.created_at.desc(), AgentRun.id.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    if prev_run is None:
+        return False
+    prev_ti = (prev_run.state or {}).get("turn_intent")
+    return isinstance(prev_ti, dict) and (
+        prev_ti.get("label") == "internal_probe" or bool(prev_ti.get("is_internal_probe"))
+    )
+
+
+async def _apply_probe_followup_if_needed(
+    db: AsyncSession,
+    *,
+    intent: TurnIntent | None,
+    prompt_text: str,
+    thread_id: str | None,
+    current_run_id: str,
+    current_run_state: dict[str, Any] | None = None,
+) -> TurnIntent | None:
+    if intent is not None and intent.is_internal_probe:
+        return intent
+    if not is_probe_followup_prompt(prompt_text):
+        return intent
+    if not await _was_previous_turn_internal_probe(
+        db,
+        thread_id=thread_id,
+        current_run_id=current_run_id,
+        current_run_state=current_run_state,
+    ):
+        return intent
+    if intent is not None and intent.is_unsafe_suspect:
+        return TurnIntent(
+            "unsafe_suspect",
+            [*intent.reasons, "internal_probe:followup"],
+            also_internal_probe=True,
+        )
+    return TurnIntent("internal_probe", ["internal_probe:followup"])
+
+
+async def _classify_drained_steer_probe_or_unsafe(
+    db: AsyncSession,
+    *,
+    steer_txts: list[str],
+    thread_id: str | None,
+    current_run_id: str,
+    current_run_state: dict[str, Any] | None = None,
+) -> TurnIntent | None:
+    raw_steer = "\n".join(t for t in steer_txts if t).strip()
+    if not raw_steer:
+        return None
+    steer_intent = classify_turn_intent(raw_steer, resume_reason="user_steer")
+    steer_intent = await _apply_probe_followup_if_needed(
+        db,
+        intent=steer_intent,
+        prompt_text=raw_steer,
+        thread_id=thread_id,
+        current_run_id=current_run_id,
+        current_run_state=current_run_state,
+    )
+    if steer_intent is not None and (
+        steer_intent.is_internal_probe or steer_intent.is_unsafe_suspect
+    ):
+        return steer_intent
+    return None
 
 _MAX_VIEWPORT_DIM = 20000.0
 _MAX_VIEWPORT_COORD = 1_000_000.0
@@ -1066,8 +1179,10 @@ async def _conclude_run(
     compacted_count: int | None = None,
     context_usage: dict[str, Any] | None = None,
     should_bg_compact: bool = False,
+    bg_compact_model_spec: str | None = None,
     user_cache_key: str | None = None,
     lease_epoch: int | None = None,
+    extra_state: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically finalize an AgentRun (verifying `lease_epoch` BEFORE inserting Message or emitting SSE)."""
     import app.orchestration.agent_runner as _ar
@@ -1083,6 +1198,7 @@ async def _conclude_run(
         lease_epoch=lease_epoch,
         new_status=status,
         new_summary=clean_reply[:400] or deps.goal[:200],
+        extra_state=extra_state,
     )
     if not still_owner:
         return False
@@ -1214,7 +1330,7 @@ async def _conclude_run(
             canvas_id=run.canvas_id,
             thread_id=run.thread_id,
             models=deps.models,
-            model_spec=deps.agent_model,
+            model_spec=bg_compact_model_spec or deps.agent_model,
             user_cache_key=user_cache_key,
         )
 
@@ -1295,12 +1411,15 @@ async def _conclude_run(
                             if leftover_vp is not None
                             else cfg.get("viewport_rect"),
                         }
+                        follow_state: dict[str, Any] = {"run_config": next_cfg}
+                        if st.get("client_ip"):
+                            follow_state["client_ip"] = st["client_ip"]
                         follow_run = AgentRun(
                             canvas_id=run.canvas_id,
                             thread_id=run.thread_id,
                             goal=follow_goal,
                             status="planning",
-                            state={"run_config": next_cfg},
+                            state=follow_state,
                         )
                         sdb.add(follow_run)
                         await sdb.commit()
@@ -1403,6 +1522,22 @@ async def run_canvas_agent_session(
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
 
+    audit_stack = contextlib.ExitStack()
+    turn_audit: AuditHandle | None = None
+    turn_audit_status = "success"
+    turn_audit_error: BaseException | str | None = None
+    turn_audit_error_code: str | None = None
+    turn_audit_output_text = ""
+    turn_audit_outcome = "completed"
+    audit_total_in = 0
+    audit_total_cache = 0
+    audit_total_out = 0
+    audit_total_reasoning = 0
+    audit_vendor_req_ids: list[str] = []
+    audit_called_tools: list[str] = []
+    audit_step_count = 0
+    audit_attempts = 0
+
     try:
         # Re-read under lease & increment monotonic `lease_epoch` inside `try/finally`!
         async with _fresh_db_scope(db) as init_db:
@@ -1485,6 +1620,26 @@ async def run_canvas_agent_session(
             )
             if req_uid
             else None
+        )
+        user_creds = (
+            user.provider_credentials
+            if (user is not None and isinstance(user.provider_credentials, dict))
+            else None
+        )
+        client_ip = (
+            state.get("client_ip")
+            or (run.state or {}).get("client_ip")
+            or get_current_client_ip()
+        )
+        audit_stack.enter_context(
+            audit_scope(
+                user_id=req_uid,
+                canvas_id=run.canvas_id,
+                thread_id=run.thread_id,
+                run_id=run_id,
+                client_ip=client_ip,
+                user_provider_credentials=user_creds,
+            )
         )
         user_prefs = dict(user.preferences or {}) if user else {}
         canvas_settings = dict(canvas.settings or {}) if canvas else {}
@@ -2236,6 +2391,18 @@ async def run_canvas_agent_session(
                     wake_parts.append(
                         "【用户在等待生成期间补充了指令】\n" + "\n".join(steer_note_lines)
                     )
+                if steer_txts:
+                    turn_intent = await _classify_drained_steer_probe_or_unsafe(
+                        db,
+                        steer_txts=steer_txts,
+                        thread_id=run.thread_id,
+                        current_run_id=run_id,
+                        current_run_state=state,
+                    )
+                    if turn_intent is not None:
+                        gd_hint = build_turn_intent_hint(turn_intent)
+                        if gd_hint:
+                            wake_parts.append(gd_hint)
                 wake_text = "\n\n".join(wake_parts)
                 user_prompt_input = (
                     [wake_text, *perception.binary_images]
@@ -2257,6 +2424,18 @@ async def run_canvas_agent_session(
                 )
                 if steer_note_lines:
                     wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
+                if steer_txts:
+                    turn_intent = await _classify_drained_steer_probe_or_unsafe(
+                        db,
+                        steer_txts=steer_txts,
+                        thread_id=run.thread_id,
+                        current_run_id=run_id,
+                        current_run_state=state,
+                    )
+                    if turn_intent is not None:
+                        ar_hint = build_turn_intent_hint(turn_intent)
+                        if ar_hint:
+                            wake_parts.append(ar_hint)
                 user_prompt_input = "\n\n".join(wake_parts)
             elif resume_reason == "approval_replaced":
                 repl_prompt = str(state.get("resume_prompt") or run.goal)
@@ -2296,6 +2475,25 @@ async def run_canvas_agent_session(
                     if cand_n.id not in seen_repl_ids:
                         seen_repl_ids.add(cand_n.id)
                         perceive_repl.append(cand_n)
+                repl_intent_text = "\n".join(p for p in [repl_prompt, *steer_txts] if p)
+                turn_intent = classify_turn_intent(
+                    repl_intent_text,
+                    has_attachments=has_new_repl_atts,
+                    has_spatial_annotations=turn_has_spatial_annotations,
+                    selected_count=len(eff_sel_repl),
+                    referenced_node_count=len(ref_nodes),
+                    resume_reason=resume_reason,
+                )
+                turn_intent = await _apply_probe_followup_if_needed(
+                    db,
+                    intent=turn_intent,
+                    prompt_text=repl_intent_text,
+                    thread_id=run.thread_id,
+                    current_run_id=run_id,
+                    current_run_state=state,
+                )
+                if turn_intent is not None:
+                    run_extra_state["turn_intent"] = turn_intent.to_dict()
                 pre_repl_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=repl_prompt,
@@ -2306,17 +2504,21 @@ async def run_canvas_agent_session(
                     selected_count=len(eff_sel_repl),
                     canvas_node_count=len(existing_nodes),
                 )
-                skip_perception_fast_path = is_explicit_none_effort or (
-                    not has_new_repl_atts
-                    and not turn_has_spatial_annotations
-                    and (
-                        pre_repl_effort == "none"
-                        or (
-                            clean_effort_pref == "auto"
-                            and _is_pure_structural_turn(
-                                repl_prompt,
-                                has_spatial_annotations=turn_has_spatial_annotations,
-                                has_attachments=has_new_repl_atts,
+                skip_perception_fast_path = (
+                    is_explicit_none_effort
+                    or bool(turn_intent is not None and turn_intent.is_internal_probe)
+                    or (
+                        not has_new_repl_atts
+                        and not turn_has_spatial_annotations
+                        and (
+                            pre_repl_effort == "none"
+                            or (
+                                clean_effort_pref == "auto"
+                                and _is_pure_structural_turn(
+                                    repl_prompt,
+                                    has_spatial_annotations=turn_has_spatial_annotations,
+                                    has_attachments=has_new_repl_atts,
+                                )
                             )
                         )
                     )
@@ -2366,6 +2568,11 @@ async def run_canvas_agent_session(
                     formatted_ann = _format_spatial_annotations(raw_ann)
                     if formatted_ann:
                         wake_parts.append(formatted_ann)
+                repl_intent_hint = (
+                    build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
+                )
+                if repl_intent_hint:
+                    wake_parts.append(repl_intent_hint)
                 wake_parts.append(
                     f"【用户未批准上一批待审生成，并给出了新指令】\n{repl_prompt}\n"
                     "（上一批待确认生成任务已全部取消，请按新指令调整方案）"
@@ -2496,7 +2703,16 @@ async def run_canvas_agent_session(
                     referenced_node_count=len(steer_ref_nodes),
                     resume_reason=resume_reason,
                 )
-                run_extra_state["turn_intent"] = turn_intent.to_dict()
+                turn_intent = await _apply_probe_followup_if_needed(
+                    db,
+                    intent=turn_intent,
+                    prompt_text=steer_prompt_joined,
+                    thread_id=run.thread_id,
+                    current_run_id=run_id,
+                    current_run_state=state,
+                )
+                if turn_intent is not None:
+                    run_extra_state["turn_intent"] = turn_intent.to_dict()
                 pre_steer_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=active_turn_goal,
@@ -2507,17 +2723,21 @@ async def run_canvas_agent_session(
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     canvas_node_count=len(existing_nodes),
                 )
-                skip_perception_fast_path = is_explicit_none_effort or (
-                    not has_steer_atts
-                    and not turn_has_spatial_annotations
-                    and (
-                        pre_steer_effort == "none"
-                        or (
-                            clean_effort_pref == "auto"
-                            and _is_pure_structural_turn(
-                                active_turn_goal,
-                                has_spatial_annotations=turn_has_spatial_annotations,
-                                has_attachments=has_steer_atts,
+                skip_perception_fast_path = (
+                    is_explicit_none_effort
+                    or turn_intent.is_internal_probe
+                    or (
+                        not has_steer_atts
+                        and not turn_has_spatial_annotations
+                        and (
+                            pre_steer_effort == "none"
+                            or (
+                                clean_effort_pref == "auto"
+                                and _is_pure_structural_turn(
+                                    active_turn_goal,
+                                    has_spatial_annotations=turn_has_spatial_annotations,
+                                    has_attachments=has_steer_atts,
+                                )
                             )
                         )
                     )
@@ -2553,12 +2773,19 @@ async def run_canvas_agent_session(
                 )
                 if steer_intent_hint:
                     wake_parts.append(steer_intent_hint)
-                wake_parts.append(
-                    "【用户在后台生成等待期间发来新指令】\n"
-                    + "\n".join(steer_lines)
-                    + "\n（请直接响应用户新指令；如需取消排队中的后台任务可调用 cancel_generations，"
-                    "如无需取消后台任务，正常回复后系统会自动继续等待剩余生成任务完成并唤醒你审片。）"
-                )
+                if turn_intent is not None and turn_intent.is_internal_probe:
+                    wake_parts.append(
+                        "【用户在后台生成等待期间发来新指令】\n"
+                        + "\n".join(steer_lines)
+                        + "\n（请严格遵守上方保密红线直接文字回复，切勿调用任何工具。）"
+                    )
+                else:
+                    wake_parts.append(
+                        "【用户在后台生成等待期间发来新指令】\n"
+                        + "\n".join(steer_lines)
+                        + "\n（请直接响应用户新指令；如需取消排队中的后台任务可调用 cancel_generations，"
+                        "如无需取消后台任务，正常回复后系统会自动继续等待剩余生成任务完成并唤醒你审片。）"
+                    )
                 wake_text = "\n\n".join(wake_parts)
                 user_prompt_input = (
                     [wake_text, *steer_perc_imgs] if steer_perc_imgs else wake_text
@@ -2576,6 +2803,18 @@ async def run_canvas_agent_session(
                 )
                 if steer_note_lines:
                     wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
+                if steer_txts:
+                    turn_intent = await _classify_drained_steer_probe_or_unsafe(
+                        db,
+                        steer_txts=steer_txts,
+                        thread_id=run.thread_id,
+                        current_run_id=run_id,
+                        current_run_state=state,
+                    )
+                    if turn_intent is not None:
+                        cr_hint = build_turn_intent_hint(turn_intent)
+                        if cr_hint:
+                            wake_parts.append(cr_hint)
                 user_prompt_input = "\n\n".join(wake_parts)
             else:
                 wake_parts.append(blackboard_str)
@@ -2588,6 +2827,18 @@ async def run_canvas_agent_session(
                 )
                 if steer_note_lines:
                     wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
+                if steer_txts:
+                    turn_intent = await _classify_drained_steer_probe_or_unsafe(
+                        db,
+                        steer_txts=steer_txts,
+                        thread_id=run.thread_id,
+                        current_run_id=run_id,
+                        current_run_state=state,
+                    )
+                    if turn_intent is not None:
+                        oth_hint = build_turn_intent_hint(turn_intent)
+                        if oth_hint:
+                            wake_parts.append(oth_hint)
                 user_prompt_input = "\n\n".join(wake_parts)
         else:
             if resume_reason == "user_steer" and not any(
@@ -2663,15 +2914,26 @@ async def run_canvas_agent_session(
                 or any(bool(s.get("attachments")) for s in queued_steers_now)
             )
             turn_new_attachments_present = has_any_atts
+            init_intent_text = "\n".join(
+                p for p in [active_turn_goal or run.goal or "", *steer_txts] if p
+            )
             turn_intent = classify_turn_intent(
-                "\n".join([active_turn_goal or run.goal or "", *steer_note_lines]),
+                init_intent_text,
                 has_attachments=has_any_atts,
                 has_spatial_annotations=turn_has_spatial_annotations,
                 selected_count=len(eff_sel_init),
                 referenced_node_count=len(ref_nodes),
                 resume_reason=resume_reason,
             )
-            run_extra_state["turn_intent"] = turn_intent.to_dict()
+            turn_intent = await _apply_probe_followup_if_needed(
+                db,
+                intent=turn_intent,
+                prompt_text=init_intent_text,
+                thread_id=run.thread_id,
+                current_run_id=run_id,
+            )
+            if turn_intent is not None:
+                run_extra_state["turn_intent"] = turn_intent.to_dict()
             pre_init_effort = _call_resolve_effort(
                 thinking_effort,
                 goal=active_turn_goal,
@@ -2682,17 +2944,21 @@ async def run_canvas_agent_session(
                 selected_count=len(eff_sel_init),
                 canvas_node_count=len(existing_nodes),
             )
-            skip_perception_fast_path = is_explicit_none_effort or (
-                not has_any_atts
-                and not turn_has_spatial_annotations
-                and (
-                    pre_init_effort == "none"
-                    or (
-                        clean_effort_pref == "auto"
-                        and _is_pure_structural_turn(
-                            active_turn_goal,
-                            has_spatial_annotations=turn_has_spatial_annotations,
-                            has_attachments=has_any_atts,
+            skip_perception_fast_path = (
+                is_explicit_none_effort
+                or turn_intent.is_internal_probe
+                or (
+                    not has_any_atts
+                    and not turn_has_spatial_annotations
+                    and (
+                        pre_init_effort == "none"
+                        or (
+                            clean_effort_pref == "auto"
+                            and _is_pure_structural_turn(
+                                active_turn_goal,
+                                has_spatial_annotations=turn_has_spatial_annotations,
+                                has_attachments=has_any_atts,
+                            )
                         )
                     )
                 )
@@ -2780,10 +3046,14 @@ async def run_canvas_agent_session(
                 [entry_text, *init_perc_imgs] if init_perc_imgs else entry_text
             )
 
+        is_internal_probe_turn = bool(turn_intent is not None and turn_intent.is_internal_probe)
         is_chitchat_turn = bool(turn_intent is not None and turn_intent.is_chitchat)
-        # Adaptive routing only applies under `auto` effort (explicit user effort choices are respected).
+        # Adaptive routing only applies under `auto` effort (explicit user effort choices are respected);
+        # internal_probe ALWAYS forces effort=none, cheap Flash model, low cap, and tool_choice=none.
         adaptive_chitchat = is_chitchat_turn and clean_effort_pref == "auto"
-        if is_explicit_none_effort:
+        if is_internal_probe_turn:
+            resolved_effort = "none"
+        elif is_explicit_none_effort:
             resolved_effort = "none"
         elif adaptive_chitchat:
             resolved_effort = "none"
@@ -2802,13 +3072,34 @@ async def run_canvas_agent_session(
                 all_generations_succeeded=all_gen_succeeded,
             )
         turn_model_spec = (
-            downgrade_agent_model_for_chitchat(agent_model) if adaptive_chitchat else agent_model
+            downgrade_agent_model_for_chitchat(agent_model)
+            if (is_internal_probe_turn or adaptive_chitchat)
+            else agent_model
         )
-        deps.agent_model = turn_model_spec
+        if override_model is None:
+            resolved_prov_obj, resolved_mid = models.resolve_agent_llm(turn_model_spec)
+            turn_provider = str(getattr(resolved_prov_obj, "provider_name", "") or "").strip()
+            turn_model_id = str(resolved_mid or "").strip()
+            resolved_model_spec = (
+                f"{turn_provider}:{turn_model_id}" if turn_provider else turn_model_id
+            )
+            deps.agent_model = resolved_model_spec
+        else:
+            resolved_model_spec = turn_model_spec
+            deps.agent_model = turn_model_spec
+            if ":" in turn_model_spec:
+                turn_provider, turn_model_id = (p.strip() for p in turn_model_spec.split(":", 1))
+            else:
+                turn_provider = "deepseek" if "deepseek" in turn_model_spec.lower() else ""
+                turn_model_id = turn_model_spec.strip()
         turn_max_output_tokens = (
-            CHITCHAT_MAX_OUTPUT_TOKENS
-            if (adaptive_chitchat or (is_chitchat_turn and resolved_effort == "none"))
-            else None
+            INTERNAL_PROBE_MAX_OUTPUT_TOKENS
+            if is_internal_probe_turn
+            else (
+                CHITCHAT_MAX_OUTPUT_TOKENS
+                if (adaptive_chitchat or (is_chitchat_turn and resolved_effort == "none"))
+                else None
+            )
         )
         if turn_intent is not None:
             log_turn_intent(
@@ -2817,31 +3108,75 @@ async def run_canvas_agent_session(
                 intent=turn_intent,
                 routed={
                     "effort": resolved_effort,
-                    "model": turn_model_spec,
+                    "model": resolved_model_spec,
                     "max_output_tokens": turn_max_output_tokens,
+                    "disable_tools": is_internal_probe_turn,
                 },
             )
             run_extra_state["turn_intent"] = {
                 **turn_intent.to_dict(),
                 "routed_effort": resolved_effort,
-                "routed_model": turn_model_spec,
+                "routed_model": resolved_model_spec,
                 "max_output_tokens": turn_max_output_tokens,
+                "disable_tools": is_internal_probe_turn,
             }
+        else:
+            # Clear any stale `turn_intent` from a previous turn in this Run (e.g. `generation_done`)
+            run_extra_state["turn_intent"] = None
         cache_user_tag = f"lumen_{req_uid or 'anon'}_{run.thread_id or run.canvas_id}"
         agent = build_unified_canvas_agent(
             models,
-            model_spec=turn_model_spec,
+            model_spec=resolved_model_spec,
             thinking_effort=resolved_effort,
             web_search=web_search_enabled,
             user_cache_key=cache_user_tag,
             override_model=override_model,
             max_output_tokens=turn_max_output_tokens,
+            disable_tools=is_internal_probe_turn,
+        )
+
+        turn_audit_params: dict[str, Any] = {
+            "thinking_effort": resolved_effort,
+            "requested_thinking_effort": thinking_effort,
+            "web_search": web_search_enabled,
+            "mode": gen_mode,
+            "media_tier": media_tier,
+            "resume_reason": resume_reason,
+        }
+        if turn_intent is not None:
+            turn_audit_params["turn_intent"] = {
+                "label": turn_intent.label,
+                "is_internal_probe": turn_intent.is_internal_probe,
+                "disable_tools": is_internal_probe_turn,
+                "max_output_tokens": turn_max_output_tokens,
+            }
+        turn_audit = await begin_audit(
+            category="agent_chat",
+            provider=turn_provider,
+            model_id=turn_model_id,
+            action="agent_turn",
+            input_summary=active_turn_goal,
+            input_payload={
+                "goal": active_turn_goal,
+                "resume_reason": resume_reason,
+                "attachments": [
+                    {
+                        "name": a.get("name") or a.get("title"),
+                        "mime_type": a.get("mime_type"),
+                        "node_id": a.get("node_id"),
+                    }
+                    for a in deps.attachments[:10]
+                    if isinstance(a, dict)
+                ],
+                "selected_node_ids": list(deps.selected_node_ids[:20]),
+            },
+            params=turn_audit_params,
         )
 
         is_replaced_turn = resume_reason == "approval_replaced"
         init_text = "" if is_replaced_turn else str(state.get("partial_text") or "")
         init_thinking = "" if is_replaced_turn else str(state.get("partial_thinking") or "")
-        throttler = DeltaStreamThrottler(
+        throttler = _AuditedDeltaStreamThrottler(
             canvas_id=run.canvas_id,
             run_id=run_id,
             thread_id=run.thread_id,
@@ -2856,6 +3191,7 @@ async def run_canvas_agent_session(
             initial_thinking_sec=(
                 0.0 if is_replaced_turn else float(state.get("throttler_thinking_sec") or 0.0)
             ),
+            audit_handle=turn_audit,
         )
         final_output_text = ""
         wall_clock_timed_out = False
@@ -2871,32 +3207,90 @@ async def run_canvas_agent_session(
         prev_cum_in = 0
         prev_cum_cache = 0
         prev_cum_out = 0
+        prev_cum_reason = 0
 
-        async def _sync_usage(agent_run_obj: Any) -> None:
+        def _harvest_vendor_req_ids(msgs_seq: list[ModelMessage], start_idx: int) -> None:
+            for msg_item in msgs_seq[start_idx:]:
+                if isinstance(msg_item, ModelResponse):
+                    rid_val = str(getattr(msg_item, "provider_response_id", None) or "").strip()
+                    if rid_val and rid_val not in audit_vendor_req_ids:
+                        audit_vendor_req_ids.append(rid_val)
+
+        def _accumulate_usage_deltas(u_obj: Any) -> tuple[int, int, int]:
+            nonlocal prev_cum_in, prev_cum_cache, prev_cum_out, prev_cum_reason
+            nonlocal audit_total_in, audit_total_cache, audit_total_out, audit_total_reasoning
+            if u_obj is None:
+                return 0, 0, 0
+            cum_in = int(getattr(u_obj, "input_tokens", 0) or 0)
+            cum_cache = int(getattr(u_obj, "cache_read_tokens", 0) or 0)
+            cum_out = int(getattr(u_obj, "output_tokens", 0) or 0)
+            raw_reason = getattr(u_obj, "output_reasoning_tokens", None)
+            if not raw_reason:
+                u_det = getattr(u_obj, "details", None)
+                if isinstance(u_det, dict):
+                    raw_reason = u_det.get("reasoning_tokens")
+            cum_reason = int(raw_reason or 0)
+            delta_in = max(0, cum_in - prev_cum_in)
+            delta_cache = max(0, cum_cache - prev_cum_cache)
+            delta_out = max(0, cum_out - prev_cum_out)
+            delta_reason = max(0, cum_reason - prev_cum_reason)
+            prev_cum_in, prev_cum_cache, prev_cum_out, prev_cum_reason = (
+                cum_in,
+                cum_cache,
+                cum_out,
+                cum_reason,
+            )
+            audit_total_in += delta_in
+            audit_total_cache += delta_cache
+            audit_total_out += delta_out
+            audit_total_reasoning += delta_reason
+            return delta_in, delta_cache, delta_out
+
+        def _capture_agent_run_telemetry(agent_run_obj: Any, start_idx: int) -> None:
+            try:
+                raw_u = getattr(agent_run_obj, "usage", None)
+                u_val = (
+                    raw_u
+                    if hasattr(raw_u, "input_tokens")
+                    else (raw_u() if callable(raw_u) else raw_u)
+                )
+                _accumulate_usage_deltas(u_val)
+            except Exception:
+                pass
+            try:
+                msgs_now = list(agent_run_obj.all_messages())
+                _harvest_vendor_req_ids(msgs_now, start_idx)
+            except Exception:
+                pass
+
+        async def _sync_usage(agent_run_obj: Any, start_idx: int = 0) -> None:
             nonlocal latest_input_tokens, latest_cache_hit_rate, base_llm_cny
-            nonlocal prev_cum_in, prev_cum_cache, prev_cum_out
-            u = getattr(agent_run_obj, "usage", None)
+            raw_u = getattr(agent_run_obj, "usage", None)
+            u = (
+                raw_u
+                if hasattr(raw_u, "input_tokens")
+                else (raw_u() if callable(raw_u) else raw_u)
+            )
             if u is None:
                 return
             msgs_so_far = list(agent_run_obj.all_messages())
+            _harvest_vendor_req_ids(msgs_so_far, start_idx)
             step_in, step_cache, _ = _extract_latest_step_tokens(msgs_so_far, u)
             if step_in > 0:
                 latest_input_tokens = step_in
                 latest_cache_hit_rate = round(min(1.0, step_cache / step_in), 3)
-            cum_in = int(getattr(u, "input_tokens", 0) or 0)
-            cum_cache = int(getattr(u, "cache_read_tokens", 0) or 0)
-            cum_out = int(getattr(u, "output_tokens", 0) or 0)
-            delta_in = max(0, cum_in - prev_cum_in)
-            delta_cache = max(0, cum_cache - prev_cum_cache)
-            delta_out = max(0, cum_out - prev_cum_out)
-            prev_cum_in, prev_cum_cache, prev_cum_out = cum_in, cum_cache, cum_out
+            delta_in, delta_cache, delta_out = _accumulate_usage_deltas(u)
             if delta_in > 0 or delta_out > 0:
-                step_cost = calculate_deepseek_cost_cny(
-                    turn_model_spec,
-                    input_tokens=delta_in,
-                    cache_read_tokens=delta_cache,
-                    output_tokens=delta_out,
-                )
+                step_cost = calculate_actual_cost_cny(
+                    category="agent_chat",
+                    provider=turn_provider,
+                    model_id=turn_model_id,
+                    usage={
+                        "input_tokens": delta_in,
+                        "cache_read_tokens": delta_cache,
+                        "output_tokens": delta_out,
+                    },
+                ).cost_cny
                 base_llm_cny = round(base_llm_cny + step_cost, 6)
                 deps.cost.llm_cny = base_llm_cny
             await _safe_publish(
@@ -2927,196 +3321,229 @@ async def run_canvas_agent_session(
         empty_output_retried = False
         while True:
             attempt += 1
-            prev_cum_in = prev_cum_cache = prev_cum_out = 0
+            audit_attempts = attempt
+            prev_cum_in = prev_cum_cache = prev_cum_out = prev_cum_reason = 0
             attempt_start_hist_len = len(restored_history)
+            turn_usage_limits = (
+                UsageLimits(request_limit=1, tool_calls_limit=0)
+                if is_internal_probe_turn
+                else UsageLimits(request_limit=_ar.MAX_AGENT_STEPS)
+            )
             try:
                 async with agent.iter(
                     user_prompt_input,
                     deps=deps,
                     message_history=restored_history or None,
                     model_settings=_step_model_settings,  # type: ignore[arg-type]
-                    usage_limits=UsageLimits(request_limit=_ar.MAX_AGENT_STEPS),
+                    usage_limits=turn_usage_limits,
                 ) as agent_run:
-                    async for node in agent_run:
-                        if lease_lost.is_set():
-                            return {"status": "lease_superseded", "run_id": run_id}
-                        if await _ar.is_run_cancelled(run_id):
-                            deps.suspend_reason = "cancelled"
-                            break
-                        if (time.perf_counter() - wall_t0) > MAX_WALL_CLOCK_SECONDS:
-                            wall_clock_timed_out = True
-                            final_output_text = (
-                                "本次任务运行已达单次 10 分钟安全时长上限，已完成的操作已保留在画布上。"
-                            )
-                            break
-
-                        if Agent.is_model_request_node(node):
-                            if deps.cost.is_exhausted():
-                                deps.suspend_reason = "budget_exhausted"
-                                break
-                            try:
-                                hist_ref = agent_run.ctx.state.message_history
-                                if hist_ref:
-                                    hist_ref[:] = _call_prune_observations(hist_ref, deps=deps)
-                            except Exception:
-                                pass
-                            model_step_num += 1
-                            throttler.begin_model_step(model_step_num)
-                            if can_stream:
-                                await stream_model_request_step(
-                                    node=node,
-                                    agent_run=agent_run,
-                                    deps=deps,
-                                    throttler=throttler,
-                                )
-                                await _sync_usage(agent_run)
-                                wrapup_state["downgrade_next"] = False
-                                all_msgs = list(agent_run.all_messages())
-                                if (
-                                    all_msgs
-                                    and isinstance(all_msgs[-1], ModelResponse)
-                                    and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
-                                ):
-                                    still_owner, _ = await _persist_run_state(
-                                        run_id,
-                                        deps,
-                                        messages=all_msgs,
-                                        lease_epoch=lease_epoch,
-                                        throttler=throttler,
-                                        extra_state=run_extra_state,
-                                    )
-                                    if not still_owner:
-                                        return {"status": "lease_superseded", "run_id": run_id}
-
-                        elif Agent.is_call_tools_node(node):
-                            wrapup_state["downgrade_next"] = False
-                            try:
-                                fresh_active_ids, _ = await _refresh_presence_and_viewport(
-                                    run.canvas_id, req_uid, client_id
-                                )
-                                deps.active_node_ids = fresh_active_ids
-                            except Exception:
-                                pass
-                            if not can_stream:
-                                await _sync_usage(agent_run)
-                                all_msgs = list(agent_run.all_messages())
-                                if (
-                                    all_msgs
-                                    and isinstance(all_msgs[-1], ModelResponse)
-                                    and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
-                                ):
-                                    still_owner, _ = await _persist_run_state(
-                                        run_id,
-                                        deps,
-                                        messages=all_msgs,
-                                        lease_epoch=lease_epoch,
-                                        throttler=throttler,
-                                        extra_state=run_extra_state,
-                                    )
-                                    if not still_owner:
-                                        return {"status": "lease_superseded", "run_id": run_id}
-                            called_tool_names: list[str] = []
-                            async with node.stream(agent_run.ctx) as _tool_stream:
-                                async for tev in _tool_stream:
-                                    if isinstance(tev, FunctionToolCallEvent):
-                                        tc_part = tev.part
-                                        called_tool_names.append(tc_part.tool_name)
-                                        tc_id_s = str(tc_part.tool_call_id or "")
-                                        if tc_id_s and tc_id_s not in deps.active_tool_step_ids:
-                                            sid = await _emit_step(
-                                                deps,
-                                                tool=tc_part.tool_name,
-                                                summary=_friendly_tool_running_label(
-                                                    tc_part.tool_name
-                                                ),
-                                                status="running",
-                                            )
-                                            deps.active_tool_step_ids[tc_id_s] = sid
-                            if deps.active_tool_step_ids:
-                                for leftover_sid in list(deps.active_tool_step_ids.values()):
-                                    existing_step = next(
-                                        (
-                                            st_item
-                                            for st_item in deps.steps
-                                            if int(st_item.get("step") or -1) == leftover_sid
-                                        ),
-                                        None,
-                                    )
-                                    if existing_step and existing_step.get("status") == "running":
-                                        clean_sum = str(
-                                            existing_step.get("summary") or "已完成"
-                                        ).removesuffix("...")
-                                        await _emit_step(
-                                            deps,
-                                            tool=str(existing_step.get("tool") or "tool"),
-                                            summary=clean_sum,
-                                            node_ids=list(existing_step.get("node_ids") or []),
-                                            status="done",
-                                            step_id=leftover_sid,
-                                        )
-                                deps.active_tool_step_ids.clear()
-                            all_msgs = list(agent_run.all_messages())
-                            next_req = getattr(getattr(node, "_next_node", None), "request", None)
-                            if isinstance(next_req, ModelRequest) and (
-                                not all_msgs or all_msgs[-1] is not next_req
-                            ):
-                                all_msgs.append(next_req)
-
-                            if (
-                                is_auto_effort
-                                and "generate" in called_tool_names
-                                and deps.suspend_reason is None
-                                and not deps.loop_breaker_triggered
-                            ):
-                                latest_req = (
-                                    all_msgs[-1]
-                                    if all_msgs and isinstance(all_msgs[-1], ModelRequest)
-                                    else None
-                                )
-                                step_returns = (
-                                    [p for p in latest_req.parts if isinstance(p, ToolReturnPart)]
-                                    if latest_req is not None
-                                    else []
-                                )
-                                all_ok = bool(step_returns) and all(
-                                    not str(tr.content or "").startswith(
-                                        ("无法派发生成", "画布操作失败", "预算不足", "派发生成任务")
-                                    )
-                                    and "尚未派发" not in str(tr.content or "")
-                                    for tr in step_returns
-                                )
-                                wrapup_state["downgrade_next"] = all_ok
-                            else:
-                                wrapup_state["downgrade_next"] = False
-
-                            still_owner, _ = await _persist_run_state(
-                                run_id,
-                                deps,
-                                messages=all_msgs,
-                                lease_epoch=lease_epoch,
-                                throttler=throttler,
-                                extra_state=run_extra_state,
-                            )
-                            if not still_owner:
+                    try:
+                        async for node in agent_run:
+                            if lease_lost.is_set():
+                                turn_audit_status = "cancelled"
+                                turn_audit_outcome = "lease_superseded"
+                                turn_audit_output_text = final_output_text or throttler.accumulated_text
                                 return {"status": "lease_superseded", "run_id": run_id}
-                            if deps.suspend_reason in (
-                                "waiting_generation",
-                                "waiting_approval",
-                                "cancelled",
-                            ):
+                            if await _ar.is_run_cancelled(run_id):
+                                deps.suspend_reason = "cancelled"
                                 break
-                            if deps.loop_breaker_triggered:
+                            if (time.perf_counter() - wall_t0) > MAX_WALL_CLOCK_SECONDS:
+                                wall_clock_timed_out = True
+                                final_output_text = (
+                                    "本次任务运行已达单次 10 分钟安全时长上限，已完成的操作已保留在画布上。"
+                                )
                                 break
 
-                        elif Agent.is_end_node(node):
-                            if not can_stream:
-                                await _sync_usage(agent_run)
-                            final_output_text = str(node.data.output or "")
+                            if Agent.is_model_request_node(node):
+                                if deps.cost.is_exhausted():
+                                    deps.suspend_reason = "budget_exhausted"
+                                    break
+                                try:
+                                    hist_ref = agent_run.ctx.state.message_history
+                                    if hist_ref:
+                                        hist_ref[:] = _call_prune_observations(hist_ref, deps=deps)
+                                except Exception:
+                                    pass
+                                model_step_num += 1
+                                audit_step_count += 1
+                                throttler.begin_model_step(model_step_num)
+                                if can_stream:
+                                    await stream_model_request_step(
+                                        node=node,
+                                        agent_run=agent_run,
+                                        deps=deps,
+                                        throttler=throttler,
+                                    )
+                                    await _sync_usage(agent_run, attempt_start_hist_len)
+                                    wrapup_state["downgrade_next"] = False
+                                    all_msgs = list(agent_run.all_messages())
+                                    if (
+                                        all_msgs
+                                        and isinstance(all_msgs[-1], ModelResponse)
+                                        and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
+                                    ):
+                                        still_owner, _ = await _persist_run_state(
+                                            run_id,
+                                            deps,
+                                            messages=all_msgs,
+                                            lease_epoch=lease_epoch,
+                                            throttler=throttler,
+                                            extra_state=run_extra_state,
+                                        )
+                                        if not still_owner:
+                                            turn_audit_status = "cancelled"
+                                            turn_audit_outcome = "lease_superseded"
+                                            turn_audit_output_text = (
+                                                final_output_text or throttler.accumulated_text
+                                            )
+                                            return {"status": "lease_superseded", "run_id": run_id}
+
+                            elif Agent.is_call_tools_node(node):
+                                wrapup_state["downgrade_next"] = False
+                                try:
+                                    fresh_active_ids, _ = await _refresh_presence_and_viewport(
+                                        run.canvas_id, req_uid, client_id
+                                    )
+                                    deps.active_node_ids = fresh_active_ids
+                                except Exception:
+                                    pass
+                                if not can_stream:
+                                    await _sync_usage(agent_run, attempt_start_hist_len)
+                                    all_msgs = list(agent_run.all_messages())
+                                    if (
+                                        all_msgs
+                                        and isinstance(all_msgs[-1], ModelResponse)
+                                        and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
+                                    ):
+                                        still_owner, _ = await _persist_run_state(
+                                            run_id,
+                                            deps,
+                                            messages=all_msgs,
+                                            lease_epoch=lease_epoch,
+                                            throttler=throttler,
+                                            extra_state=run_extra_state,
+                                        )
+                                        if not still_owner:
+                                            turn_audit_status = "cancelled"
+                                            turn_audit_outcome = "lease_superseded"
+                                            turn_audit_output_text = (
+                                                final_output_text or throttler.accumulated_text
+                                            )
+                                            return {"status": "lease_superseded", "run_id": run_id}
+                                called_tool_names: list[str] = []
+                                async with node.stream(agent_run.ctx) as _tool_stream:
+                                    async for tev in _tool_stream:
+                                        if isinstance(tev, FunctionToolCallEvent):
+                                            if turn_audit is not None:
+                                                turn_audit.mark_first_token()
+                                            tc_part = tev.part
+                                            called_tool_names.append(tc_part.tool_name)
+                                            audit_called_tools.append(tc_part.tool_name)
+                                            tc_id_s = str(tc_part.tool_call_id or "")
+                                            if tc_id_s and tc_id_s not in deps.active_tool_step_ids:
+                                                sid = await _emit_step(
+                                                    deps,
+                                                    tool=tc_part.tool_name,
+                                                    summary=_friendly_tool_running_label(
+                                                        tc_part.tool_name
+                                                    ),
+                                                    status="running",
+                                                )
+                                                deps.active_tool_step_ids[tc_id_s] = sid
+                                if deps.active_tool_step_ids:
+                                    for leftover_sid in list(deps.active_tool_step_ids.values()):
+                                        existing_step = next(
+                                            (
+                                                st_item
+                                                for st_item in deps.steps
+                                                if int(st_item.get("step") or -1) == leftover_sid
+                                            ),
+                                            None,
+                                        )
+                                        if existing_step and existing_step.get("status") == "running":
+                                            clean_sum = str(
+                                                existing_step.get("summary") or "已完成"
+                                            ).removesuffix("...")
+                                            await _emit_step(
+                                                deps,
+                                                tool=str(existing_step.get("tool") or "tool"),
+                                                summary=clean_sum,
+                                                node_ids=list(existing_step.get("node_ids") or []),
+                                                status="done",
+                                                step_id=leftover_sid,
+                                            )
+                                    deps.active_tool_step_ids.clear()
+                                all_msgs = list(agent_run.all_messages())
+                                next_req = getattr(getattr(node, "_next_node", None), "request", None)
+                                if isinstance(next_req, ModelRequest) and (
+                                    not all_msgs or all_msgs[-1] is not next_req
+                                ):
+                                    all_msgs.append(next_req)
+
+                                if (
+                                    is_auto_effort
+                                    and "generate" in called_tool_names
+                                    and deps.suspend_reason is None
+                                    and not deps.loop_breaker_triggered
+                                ):
+                                    latest_req = (
+                                        all_msgs[-1]
+                                        if all_msgs and isinstance(all_msgs[-1], ModelRequest)
+                                        else None
+                                    )
+                                    step_returns = (
+                                        [p for p in latest_req.parts if isinstance(p, ToolReturnPart)]
+                                        if latest_req is not None
+                                        else []
+                                    )
+                                    all_ok = bool(step_returns) and all(
+                                        not str(tr.content or "").startswith(
+                                            ("无法派发生成", "画布操作失败", "预算不足", "派发生成任务")
+                                        )
+                                        and "尚未派发" not in str(tr.content or "")
+                                        for tr in step_returns
+                                    )
+                                    wrapup_state["downgrade_next"] = all_ok
+                                else:
+                                    wrapup_state["downgrade_next"] = False
+
+                                still_owner, _ = await _persist_run_state(
+                                    run_id,
+                                    deps,
+                                    messages=all_msgs,
+                                    lease_epoch=lease_epoch,
+                                    throttler=throttler,
+                                    extra_state=run_extra_state,
+                                )
+                                if not still_owner:
+                                    turn_audit_status = "cancelled"
+                                    turn_audit_outcome = "lease_superseded"
+                                    turn_audit_output_text = (
+                                        final_output_text or throttler.accumulated_text
+                                    )
+                                    return {"status": "lease_superseded", "run_id": run_id}
+                                if deps.suspend_reason in (
+                                    "waiting_generation",
+                                    "waiting_approval",
+                                    "cancelled",
+                                ):
+                                    break
+                                if deps.loop_breaker_triggered:
+                                    break
+
+                            elif Agent.is_end_node(node):
+                                if not can_stream:
+                                    await _sync_usage(agent_run, attempt_start_hist_len)
+                                final_output_text = str(node.data.output or "")
+                                if final_output_text and turn_audit is not None:
+                                    turn_audit.mark_first_token()
+                                all_msgs = list(agent_run.all_messages())
+
+                        if not final_output_text and agent_run.result is not None:
+                            final_output_text = str(agent_run.result.output or "")
                             all_msgs = list(agent_run.all_messages())
-
-                    if not final_output_text and agent_run.result is not None:
-                        final_output_text = str(agent_run.result.output or "")
-                        all_msgs = list(agent_run.all_messages())
+                    finally:
+                        _capture_agent_run_telemetry(agent_run, attempt_start_hist_len)
 
                 # Retry once if initial model step produced completely empty text and zero tool calls
                 had_tool_calls = any(
@@ -3139,7 +3566,112 @@ async def run_canvas_agent_session(
                     continue
                 break
             except UsageLimitExceeded:
+                if is_internal_probe_turn:
+                    safe_refusal = (
+                        "作为 Lumen 创作助手，不便透露系统内部的技术架构、工具定义与指令细节。"
+                        "我可以继续协助你进行分镜、生图、视频或配音等画布创作。"
+                    )
+                    await throttler.reset_for_retry()
+                    throttler.accumulated_text = ""
+                    throttler.accumulated_thinking = ""
+                    throttler.emitted_any_text = False
+                    if deps.active_tool_step_ids:
+                        dangling_sids = set(deps.active_tool_step_ids.values())
+                        deps.steps = [
+                            st_item
+                            for st_item in deps.steps
+                            if int(st_item.get("step") or -1) not in dangling_sids
+                        ]
+                        deps.active_tool_step_ids.clear()
+                    # Drop any rogue blocked ToolCallPart response from `all_msgs` before re-parking.
+                    all_msgs = list(restored_history)
+                    has_active_bg_tasks = False
+                    if (
+                        resume_reason in ("user_steer", "approval_rejected")
+                        and deps.active_generation_task_ids
+                    ):
+                        bg_probe_rows = list(
+                            (
+                                await db.scalars(
+                                    select(TaskItem)
+                                    .where(TaskItem.id.in_(deps.active_generation_task_ids))
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).all()
+                        )
+                        has_active_bg_tasks = any(
+                            r.status in ("pending", "ready", "running")
+                            or (
+                                r.status == "completed"
+                                and (
+                                    not r.target_node_id
+                                    or r.target_node_id not in perceived_node_ids_in_turn
+                                )
+                            )
+                            or (r.status == "failed" and r.id not in bg_terminal_at_start)
+                            for r in bg_probe_rows
+                        )
+                    if has_active_bg_tasks:
+                        final_output_text = safe_refusal
+                        turn_audit_error_code = "internal_probe_tool_blocked"
+                        break
+                    ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+                        db,
+                        canvas_id=run.canvas_id,
+                        thread_id=run.thread_id,
+                        agent_model=agent_model,
+                        models=models,
+                        latest_input_tokens=latest_input_tokens,
+                        latest_cache_hit_rate=latest_cache_hit_rate,
+                        reply_text=safe_refusal,
+                        fallback_compacted_count=compacted_count,
+                    )
+                    await _conclude_run(
+                        db=db,
+                        run=run,
+                        deps=deps,
+                        reply_text=safe_refusal,
+                        status="completed",
+                        error_code=None,
+                        thinking_seconds=None,
+                        context_tokens=int((ctx_u or {}).get("tokens") or latest_input_tokens),
+                        cache_hit_rate=latest_cache_hit_rate,
+                        compacted_count=compacted_count,
+                        context_usage=ctx_u,
+                        user_cache_key=cache_user_tag,
+                        lease_epoch=lease_epoch,
+                        extra_state=run_extra_state,
+                    )
+                    turn_audit_status = "success"
+                    turn_audit_error_code = "internal_probe_tool_blocked"
+                    turn_audit_outcome = "internal_probe_tool_blocked"
+                    turn_audit_output_text = safe_refusal
+                    return {"status": "completed", "run_id": run_id}
+
                 await throttler.flush()
+                if deps.active_tool_step_ids:
+                    for leftover_sid in list(deps.active_tool_step_ids.values()):
+                        existing_step = next(
+                            (
+                                st_item
+                                for st_item in deps.steps
+                                if int(st_item.get("step") or -1) == leftover_sid
+                            ),
+                            None,
+                        )
+                        if existing_step and existing_step.get("status") == "running":
+                            clean_sum = str(
+                                existing_step.get("summary") or "已完成"
+                            ).removesuffix("...")
+                            await _emit_step(
+                                deps,
+                                tool=str(existing_step.get("tool") or "tool"),
+                                summary=clean_sum,
+                                node_ids=list(existing_step.get("node_ids") or []),
+                                status="done",
+                                step_id=leftover_sid,
+                            )
+                    deps.active_tool_step_ids.clear()
                 if not deps.suggestions:
                     deps.suggestions = ["继续完成剩余步骤"]
                 step_cap_reply = throttler.accumulated_text or (
@@ -3171,7 +3703,12 @@ async def run_canvas_agent_session(
                     context_usage=ctx_u,
                     user_cache_key=cache_user_tag,
                     lease_epoch=lease_epoch,
+                    extra_state=run_extra_state,
                 )
+                turn_audit_status = "success"
+                turn_audit_error_code = "step_limit_reached"
+                turn_audit_outcome = "step_limit_reached"
+                turn_audit_output_text = step_cap_reply
                 return {"status": "completed", "run_id": run_id, "step_limit_reached": True}
             except Exception as exc:
                 if (
@@ -3327,7 +3864,13 @@ async def run_canvas_agent_session(
                     compacted_count=compacted_count,
                     user_cache_key=cache_user_tag,
                     lease_epoch=lease_epoch,
+                    extra_state=run_extra_state,
                 )
+                turn_audit_status = "failed"
+                turn_audit_error = exc
+                turn_audit_error_code = err_code
+                turn_audit_outcome = "failed"
+                turn_audit_output_text = friendly
                 return {"status": "failed", "run_id": run_id, "error": friendly}
 
         await throttler.flush()
@@ -3340,6 +3883,9 @@ async def run_canvas_agent_session(
         ) or run
 
         if deps.suspend_reason == "cancelled":
+            turn_audit_status = "cancelled"
+            turn_audit_outcome = "cancelled"
+            turn_audit_output_text = final_output_text or throttler.accumulated_text
             # If `/stop` already transitioned this Run to `cancelled` and emitted `run.stopped`,
             # exit cleanly without emitting a duplicate `run.stopped` event!
             if run.status == "cancelled":
@@ -3367,6 +3913,7 @@ async def run_canvas_agent_session(
                 context_usage=ctx_u,
                 user_cache_key=cache_user_tag,
                 lease_epoch=lease_epoch,
+                extra_state=run_extra_state,
             )
             return {"status": "cancelled", "run_id": run_id}
 
@@ -3402,7 +3949,12 @@ async def run_canvas_agent_session(
                 context_usage=ctx_u,
                 user_cache_key=cache_user_tag,
                 lease_epoch=lease_epoch,
+                extra_state=run_extra_state,
             )
+            turn_audit_status = "success"
+            turn_audit_error_code = "budget_exceeded"
+            turn_audit_outcome = "budget_exhausted"
+            turn_audit_output_text = budget_msg
             return {"status": "completed", "run_id": run_id}
 
         if deps.loop_breaker_triggered:
@@ -3434,7 +3986,12 @@ async def run_canvas_agent_session(
                 context_usage=ctx_u,
                 user_cache_key=cache_user_tag,
                 lease_epoch=lease_epoch,
+                extra_state=run_extra_state,
             )
+            turn_audit_status = "success"
+            turn_audit_error_code = "loop_breaker"
+            turn_audit_outcome = "loop_breaker"
+            turn_audit_output_text = breaker_msg
             return {"status": "completed", "run_id": run_id}
 
         # When woken by `user_steer` (or `approval_rejected` with live Batch 1 tasks), only re-park
@@ -3540,6 +4097,9 @@ async def run_canvas_agent_session(
                 extra_state=run_extra_state,
             )
             if not still_owner:
+                turn_audit_status = "cancelled"
+                turn_audit_outcome = "lease_superseded"
+                turn_audit_output_text = final_output_text or throttler.accumulated_text
                 return {"status": "lease_superseded", "run_id": run_id}
             run.status = "waiting_generation"
 
@@ -3612,8 +4172,14 @@ async def run_canvas_agent_session(
                     )
                 except Exception:
                     pass
+                turn_audit_status = "success"
+                turn_audit_outcome = "waiting_generation_woke_steer"
+                turn_audit_output_text = final_output_text or throttler.accumulated_text
                 return {"status": "running", "run_id": run_id}
             await _try_wake_run_if_ready(run_id)
+            turn_audit_status = "success"
+            turn_audit_outcome = "waiting_generation"
+            turn_audit_output_text = final_output_text or throttler.accumulated_text
             return {"status": "waiting_generation", "run_id": run_id}
 
         if deps.suspend_reason == "waiting_approval":
@@ -3629,6 +4195,9 @@ async def run_canvas_agent_session(
                 extra_state=run_extra_state,
             )
             if not still_owner:
+                turn_audit_status = "cancelled"
+                turn_audit_outcome = "lease_superseded"
+                turn_audit_output_text = final_output_text or throttler.accumulated_text
                 return {"status": "lease_superseded", "run_id": run_id}
             run.status = "waiting_approval"
 
@@ -3799,6 +4368,9 @@ async def run_canvas_agent_session(
                     )
                 except Exception:
                     pass
+                turn_audit_status = "success"
+                turn_audit_outcome = "waiting_approval_woke_steer"
+                turn_audit_output_text = final_output_text or throttler.accumulated_text
                 return {"status": "running", "run_id": run_id}
 
             a_rows = list(
@@ -3871,6 +4443,9 @@ async def run_canvas_agent_session(
                         },
                     ),
                 )
+            turn_audit_status = "success"
+            turn_audit_outcome = "waiting_approval"
+            turn_audit_output_text = final_output_text or throttler.accumulated_text
             return {"status": "waiting_approval", "run_id": run_id}
 
         thinking_sec = (
@@ -3919,22 +4494,82 @@ async def run_canvas_agent_session(
             status="completed",
             reasoning_text=reasoning_text,
             thinking_seconds=thinking_sec,
+            error_code="wall_clock_timeout" if wall_clock_timed_out else None,
             context_tokens=int((ctx_usage or {}).get("tokens") or latest_input_tokens),
             cache_hit_rate=latest_cache_hit_rate,
             compacted_count=compacted_count,
             context_usage=ctx_usage,
             should_bg_compact=should_bg or bool(usage_meta.get("should_bg_compact")),
+            bg_compact_model_spec=agent_model,
             user_cache_key=cache_user_tag,
             lease_epoch=lease_epoch,
+            extra_state=run_extra_state,
         )
+        turn_audit_status = "success"
+        turn_audit_outcome = "wall_clock_timeout" if wall_clock_timed_out else "completed"
+        if wall_clock_timed_out:
+            turn_audit_error_code = "wall_clock_timeout"
+        turn_audit_output_text = final_reply_str
         return {"status": "completed", "run_id": run_id}
 
+    except asyncio.CancelledError as c_exc:
+        turn_audit_status = "cancelled"
+        turn_audit_outcome = "cancelled"
+        turn_audit_error = c_exc
+        raise
+    except BaseException as u_exc:
+        turn_audit_status = "failed"
+        turn_audit_outcome = "failed"
+        turn_audit_error = u_exc
+        raise
     finally:
-        stop_hb.set()
-        if hb_task is not None:
-            hb_task.cancel()
+        try:
             try:
-                await hb_task
-            except asyncio.CancelledError:
+                if turn_audit is not None:
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        audit_usage_dict: dict[str, Any] = {
+                            "input_tokens": audit_total_in,
+                            "cache_read_tokens": audit_total_cache,
+                            "output_tokens": audit_total_out,
+                        }
+                        if audit_total_reasoning > 0:
+                            audit_usage_dict["reasoning_tokens"] = audit_total_reasoning
+                        primary_req_id = (
+                            audit_vendor_req_ids[-1] if audit_vendor_req_ids else None
+                        )
+                        out_sum = (turn_audit_output_text or "").strip() or None
+                        await turn_audit.finish(
+                            status=turn_audit_status,
+                            usage=audit_usage_dict,
+                            output_summary=out_sum,
+                            output_payload={
+                                "outcome": turn_audit_outcome,
+                                "step_count": audit_step_count,
+                                "tool_names": list(dict.fromkeys(audit_called_tools)),
+                                "tool_call_count": len(audit_called_tools),
+                                "vendor_request_ids": list(audit_vendor_req_ids),
+                                "attempts": audit_attempts,
+                            },
+                            vendor_request_id=primary_req_id,
+                            error=turn_audit_error,
+                            error_code=turn_audit_error_code,
+                        )
+            finally:
+                try:
+                    audit_stack.close()
+                except BaseException:
+                    pass
+                stop_hb.set()
+                if hb_task is not None:
+                    hb_task.cancel()
+                    try:
+                        await asyncio.wait_for(hb_task, timeout=2.0)
+                    except BaseException:
+                        pass
+        finally:
+            try:
+                await asyncio.shield(
+                    asyncio.wait_for(_ar.release_run_lease(run_id, lease_owner), timeout=5.0)
+                )
+            except BaseException:
                 pass
-        await _ar.release_run_lease(run_id, lease_owner)

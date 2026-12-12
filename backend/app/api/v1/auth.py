@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -13,6 +15,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import (
     create_access_token,
+    get_authenticated_user,
     get_current_user,
     hash_password,
     verify_password,
@@ -21,6 +24,7 @@ from app.models.team import Team
 from app.models.user import User
 from app.schemas.auth import (
     AuthTokenResponse,
+    ChangePasswordRequest,
     LoginRequest,
     RegisterRequest,
     UserPreferencesUpdate,
@@ -72,6 +76,13 @@ async def _try_delete_owned_avatar(old_url: str | None, user_id: str) -> None:
         pass
 
 
+def _serialize_user_read(user: User) -> UserRead:
+    """Serialize UserRead while hiding internal `_`-prefixed preference metadata."""
+    raw_prefs = user.preferences if isinstance(user.preferences, dict) else {}
+    public_prefs = {k: v for k, v in raw_prefs.items() if not str(k).startswith("_")}
+    return UserRead.model_validate(user).model_copy(update={"preferences": public_prefs})
+
+
 @router.post(
     "/register",
     response_model=AuthTokenResponse,
@@ -96,6 +107,7 @@ async def register_user(
         password_hash=hash_password(payload.password),
         email=payload.email,
         phone=payload.phone,
+        is_admin=False,
     )
     db.add(user)
     await db.flush()
@@ -116,10 +128,10 @@ async def register_user(
         ) from exc
     await db.refresh(user)
 
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, password_hash=user.password_hash)
     return AuthTokenResponse(
         access_token=token,
-        user=UserRead.model_validate(user),
+        user=_serialize_user_read(user),
     )
 
 
@@ -141,16 +153,53 @@ async def login_user(
             detail="账号已被禁用",
         )
 
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, password_hash=user.password_hash)
     return AuthTokenResponse(
         access_token=token,
-        user=UserRead.model_validate(user),
+        user=_serialize_user_read(user),
     )
 
 
 @router.get("/me", response_model=UserRead)
-async def get_me(current_user: User = Depends(get_current_user)) -> UserRead:
-    return UserRead.model_validate(current_user)
+async def get_me(current_user: User = Depends(get_authenticated_user)) -> UserRead:
+    return _serialize_user_read(current_user)
+
+
+@router.post("/change-password", response_model=AuthTokenResponse)
+async def change_password(
+    payload: ChangePasswordRequest,
+    current_user: User = Depends(get_authenticated_user),
+    db: AsyncSession = Depends(get_db),
+) -> AuthTokenResponse:
+    user = await _load_user_for_preferences_update(db, current_user)
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="用户不存在或已被禁用",
+        )
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="当前密码不正确",
+        )
+    if payload.new_password == payload.current_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="新密码不能与当前密码相同",
+        )
+    user.password_hash = hash_password(payload.new_password)
+    user.must_change_password = False
+    prefs = dict(user.preferences or {})
+    prefs["_password_changed_at"] = int(datetime.now(UTC).timestamp())
+    user.preferences = prefs
+    flag_modified(user, "preferences")
+    await db.commit()
+    await db.refresh(user)
+    token = create_access_token(user.id, password_hash=user.password_hash)
+    return AuthTokenResponse(
+        access_token=token,
+        user=_serialize_user_read(user),
+    )
 
 
 async def _load_user_for_preferences_update(db: AsyncSession, fallback_user: User) -> User:
@@ -173,6 +222,8 @@ async def update_user_preferences(
     user = await _load_user_for_preferences_update(db, current_user)
     merged = dict(user.preferences or {})
     for k, v in payload.model_dump(exclude_unset=True).items():
+        if str(k).startswith("_"):
+            continue
         if k == "memories" and v is not None:
             v = sanitize_memory_items(v, max_items=MAX_USER_MEMORIES)
         merged[k] = v
@@ -180,7 +231,7 @@ async def update_user_preferences(
     flag_modified(user, "preferences")
     await db.commit()
     await db.refresh(user)
-    return UserRead.model_validate(user)
+    return _serialize_user_read(user)
 
 
 @router.patch("/profile", response_model=UserRead)
@@ -210,7 +261,7 @@ async def update_user_profile(
         flag_modified(user, "preferences")
     await db.commit()
     await db.refresh(user)
-    return UserRead.model_validate(user)
+    return _serialize_user_read(user)
 
 
 @router.post("/avatar", response_model=UserRead)
@@ -245,7 +296,7 @@ async def upload_user_avatar(
 
     if old_url and old_url != stored.public_url:
         await _try_delete_owned_avatar(old_url, user.id)
-    return UserRead.model_validate(user)
+    return _serialize_user_read(user)
 
 
 @router.delete("/avatar", response_model=UserRead)
@@ -261,4 +312,4 @@ async def delete_user_avatar(
 
     if old_url:
         await _try_delete_owned_avatar(old_url, user.id)
-    return UserRead.model_validate(user)
+    return _serialize_user_read(user)

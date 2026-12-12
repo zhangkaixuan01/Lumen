@@ -31,6 +31,7 @@ from app.providers.base import (
     VideoGenerationRequest,
     VideoGenProvider,
 )
+from app.services.usage_audit import notify_current_audit_vendor_ids
 
 BAILIAN_CONSOLE_URL = "https://bailian.console.aliyun.com/"
 DEFAULT_DASHSCOPE_REGION = "cn-beijing"
@@ -253,6 +254,35 @@ def translate_dashscope_error(
     return RuntimeError(f"阿里云百炼 {model_id} 任务失败{detail_suffix}")
 
 
+def _attach_vendor_ids(
+    err: Exception,
+    *,
+    task_id: str | None = None,
+    request_id: str | None = None,
+) -> Exception:
+    try:
+        if task_id:
+            err.vendor_task_id = task_id  # type: ignore[attr-defined]
+        if request_id:
+            err.vendor_request_id = request_id  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    return err
+
+
+def _extract_dashscope_request_id(body: Any, resp: Any = None) -> str | None:
+    if isinstance(body, dict):
+        raw = body.get("request_id")
+        if isinstance(raw, (str, int)) and not isinstance(raw, bool) and str(raw).strip():
+            return str(raw).strip()
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        h = headers.get("x-request-id") or headers.get("X-Request-Id")
+        if isinstance(h, str) and h.strip():
+            return h.strip()
+    return None
+
+
 class DashScopeVideoProvider(VideoGenProvider):
     """Async video generation provider for Alibaba Cloud Bailian HappyWan."""
 
@@ -402,10 +432,19 @@ class DashScopeVideoProvider(VideoGenProvider):
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False
         ) as client:
+            submit_request_id: str | None = None
             if clean_resume_id:
                 task_id = clean_resume_id
                 if on_progress:
                     await on_progress(12, f"正在恢复轮询已有阿里云百炼视频任务 ({task_id})...")
+                try:
+                    await notify_current_audit_vendor_ids(vendor_task_id=task_id)
+                except Exception as audit_exc:
+                    logger.debug(
+                        "Audit vendor ID notification skipped for resumed DashScope video task %s: %s",
+                        task_id,
+                        audit_exc,
+                    )
             else:
                 if on_progress:
                     await on_progress(8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务...")
@@ -421,22 +460,37 @@ class DashScopeVideoProvider(VideoGenProvider):
                 except ValueError:
                     create_body = create_resp.text
 
+                submit_request_id = _extract_dashscope_request_id(create_body, create_resp)
+
                 if create_resp.status_code >= 400:
-                    raise translate_dashscope_error(
+                    err_create = translate_dashscope_error(
                         create_resp.status_code,
                         create_body,
                         model_id=req.model_id,
                         base_url=base_url,
                     )
+                    raise _attach_vendor_ids(err_create, request_id=submit_request_id)
 
                 output_obj = create_body.get("output") if isinstance(create_body, dict) else None
                 task_id = str((output_obj or {}).get("task_id") or "").strip()
                 if not task_id:
-                    raise translate_dashscope_error(
+                    err_no_tid = translate_dashscope_error(
                         create_resp.status_code,
                         create_body,
                         model_id=req.model_id,
                         base_url=base_url,
+                    )
+                    raise _attach_vendor_ids(err_no_tid, request_id=submit_request_id)
+                try:
+                    await notify_current_audit_vendor_ids(
+                        vendor_task_id=task_id,
+                        vendor_request_id=submit_request_id,
+                    )
+                except Exception as audit_exc:
+                    logger.debug(
+                        "Audit vendor ID notification skipped for DashScope video task %s: %s",
+                        task_id,
+                        audit_exc,
                     )
                 if on_task_created is not None:
                     try:
@@ -457,6 +511,7 @@ class DashScopeVideoProvider(VideoGenProvider):
             deadline = time.monotonic() + timeout_seconds
             attempt = 0
             consecutive_poll_errors = 0
+            last_request_id: str | None = submit_request_id
             while time.monotonic() < deadline:
                 attempt += 1
                 await _raise_if_cancelled(cancel_check)
@@ -464,6 +519,7 @@ class DashScopeVideoProvider(VideoGenProvider):
 
                 poll_resp: httpx.Response | None = None
                 poll_body: Any = None
+                poll_request_id: str | None = None
                 while True:
                     await _raise_if_cancelled(cancel_check)
                     try:
@@ -474,6 +530,11 @@ class DashScopeVideoProvider(VideoGenProvider):
                             consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
                             or time.monotonic() >= deadline
                         ):
+                            _attach_vendor_ids(
+                                poll_exc,
+                                task_id=task_id,
+                                request_id=last_request_id or submit_request_id,
+                            )
                             raise
                         backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
                         logger.warning(
@@ -492,17 +553,26 @@ class DashScopeVideoProvider(VideoGenProvider):
                     except ValueError:
                         poll_body = poll_resp.text
 
+                    poll_request_id = _extract_dashscope_request_id(poll_body, poll_resp)
+                    if poll_request_id:
+                        last_request_id = poll_request_id
+
                     if poll_resp.status_code in _TRANSIENT_POLL_HTTP_STATUSES:
                         consecutive_poll_errors += 1
                         if (
                             consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
                             or time.monotonic() >= deadline
                         ):
-                            raise translate_dashscope_error(
+                            err_trans = translate_dashscope_error(
                                 poll_resp.status_code,
                                 poll_body,
                                 model_id=req.model_id,
                                 base_url=base_url,
+                            )
+                            raise _attach_vendor_ids(
+                                err_trans,
+                                task_id=task_id,
+                                request_id=poll_request_id or submit_request_id,
                             )
                         backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
                         logger.warning(
@@ -520,13 +590,16 @@ class DashScopeVideoProvider(VideoGenProvider):
                     break
                 assert poll_resp is not None
 
+                eff_poll_req_id = poll_request_id or submit_request_id
+
                 if poll_resp.status_code >= 400:
-                    raise translate_dashscope_error(
+                    err_http = translate_dashscope_error(
                         poll_resp.status_code,
                         poll_body,
                         model_id=req.model_id,
                         base_url=base_url,
                     )
+                    raise _attach_vendor_ids(err_http, task_id=task_id, request_id=eff_poll_req_id)
 
                 out = poll_body.get("output") if isinstance(poll_body, dict) else {}
                 if not isinstance(out, dict):
@@ -536,8 +609,11 @@ class DashScopeVideoProvider(VideoGenProvider):
                 if status == "SUCCEEDED":
                     video_url = str(out.get("video_url") or "").strip()
                     if not video_url:
-                        raise RuntimeError(
+                        err_no_url = RuntimeError(
                             f"阿里云百炼 {req.model_id} 任务 {task_id} 已成功但未返回 video_url"
+                        )
+                        raise _attach_vendor_ids(
+                            err_no_url, task_id=task_id, request_id=eff_poll_req_id
                         )
                     if on_progress:
                         await on_progress(90, "视频生成完成，正在转存至对象存储...")
@@ -549,11 +625,10 @@ class DashScopeVideoProvider(VideoGenProvider):
                         "task_status": status,
                         "provider": self.provider_name,
                     }
-                    if isinstance(poll_body, dict):
-                        if poll_body.get("request_id"):
-                            raw_meta["request_id"] = poll_body["request_id"]
-                        if isinstance(poll_body.get("usage"), dict):
-                            raw_meta["usage"] = poll_body["usage"]
+                    if eff_poll_req_id:
+                        raw_meta["request_id"] = eff_poll_req_id
+                    if isinstance(poll_body, dict) and isinstance(poll_body.get("usage"), dict):
+                        raw_meta["usage"] = poll_body["usage"]
                     if last_frame_url:
                         raw_meta["last_frame_url"] = last_frame_url
                     if out.get("orig_prompt"):
@@ -567,6 +642,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         media_url=video_url,
                         mime_type="video/mp4",
                         vendor_task_id=task_id,
+                        vendor_request_id=eff_poll_req_id,
                         extra_media_urls=[last_frame_url] if last_frame_url else [],
                         metadata=raw_meta,
                     )
@@ -579,14 +655,19 @@ class DashScopeVideoProvider(VideoGenProvider):
                         base_url=base_url,
                     )
                     err._vendor_task_terminal = True  # type: ignore[attr-defined]
-                    raise err
+                    raise _attach_vendor_ids(err, task_id=task_id, request_id=eff_poll_req_id)
 
                 if on_progress:
                     est_progress = min(85, 12 + attempt * 3)
                     await on_progress(est_progress, f"阿里云百炼 HappyWan 视频生成中 ({status or 'PENDING'})...")
 
-            raise TimeoutError(
+            timeout_err = TimeoutError(
                 f"阿里云百炼 {req.model_id} 任务 {task_id} 超时（>{int(timeout_seconds)}s）"
+            )
+            raise _attach_vendor_ids(
+                timeout_err,
+                task_id=task_id,
+                request_id=last_request_id or submit_request_id,
             )
 
 

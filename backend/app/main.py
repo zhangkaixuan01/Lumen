@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,11 +14,14 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.router import api_router
+from app.core.client_ip import current_client_ip_var, extract_client_ip_from_headers
 from app.core.config import get_settings
-from app.core.database import close_db, init_db_tables
+from app.core.database import close_db, ensure_default_admin_user, init_db_tables
 from app.core.redis import close_redis
 from app.providers import get_model_registry
 from app.storage import get_storage_provider
+
+logger = logging.getLogger(__name__)
 
 _STATIC_STORAGE_CSP = (
     "sandbox; default-src 'none'; img-src 'self' data: blob:; "
@@ -56,11 +60,44 @@ class _StaticStorageSecurityHeadersMiddleware:
         await self.app(scope, receive, _send_with_headers)
 
 
+class _ClientIPContextMiddleware:
+    """Populate `current_client_ip_var` safely on every HTTP/WebSocket request for audit logging."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        peer_host = client[0] if client and len(client) >= 1 else None
+        raw_headers: dict[str, str] = {}
+        for k, v in scope.get("headers") or ():
+            name = k.decode("latin1").lower()
+            val = v.decode("latin1")
+            if name == "x-forwarded-for" and name in raw_headers:
+                raw_headers[name] = f"{raw_headers[name]}, {val}"
+            else:
+                raw_headers[name] = val
+        ip = extract_client_ip_from_headers(peer_host, raw_headers)
+        token = current_client_ip_var.set(ip)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            current_client_ip_var.reset(token)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     if settings.app_env == "development":
         await init_db_tables()
+    if settings.app_env != "test":
+        try:
+            await ensure_default_admin_user()
+        except Exception as exc:
+            logger.warning("ensure_default_admin_user failed: %s", exc, exc_info=True)
     # Warm up pluggable storage & model registries on startup so misconfiguration fails fast
     get_storage_provider()
     get_model_registry()
@@ -83,8 +120,10 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Lumen-Error-Code", "Content-Disposition", "X-Audit-Export-Truncated"],
     )
     app.add_middleware(_StaticStorageSecurityHeadersMiddleware)
+    app.add_middleware(_ClientIPContextMiddleware)
 
     raw_local_root = (settings.storage_local_root or "").strip()
     if settings.storage_provider == "local":

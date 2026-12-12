@@ -18,7 +18,12 @@ from fastapi.security import HTTPAuthorizationCredentials
 from app.api.deps import get_accessible_canvas, has_canvas_access
 from app.core.database import get_db
 from app.core.redis import normalize_stream_cursor, stream_canvas_events
-from app.core.security import bearer_scheme, decode_access_token
+from app.core.security import (
+    bearer_scheme,
+    decode_access_token_payload,
+    is_token_payload_expired,
+    verify_token_password_fingerprint,
+)
 from app.models.canvas import Canvas
 from app.models.user import User
 
@@ -27,13 +32,26 @@ router = APIRouter(prefix="/canvases", tags=["events"])
 _ACCESS_RECHECK_INTERVAL_SEC = 30.0
 
 
-async def _has_live_canvas_access(db_dep: Any, canvas_id: str, user_id: str) -> bool:
+async def _has_live_canvas_access(
+    db_dep: Any,
+    canvas_id: str,
+    user_id: str,
+    token_payload: dict[str, Any] | None = None,
+) -> bool:
     """Short-lived read check verifying `user_id` still has active access to `canvas_id`."""
+    if token_payload is not None and is_token_payload_expired(token_payload):
+        return False
     gen = db_dep()
     try:
         db = await anext(gen)
         user = await db.get(User, user_id)
         if user is None or not user.is_active:
+            return False
+        if bool(getattr(user, "must_change_password", False)):
+            return False
+        if token_payload is not None and not verify_token_password_fingerprint(
+            token_payload, user
+        ):
             return False
         canvas = await db.get(Canvas, canvas_id)
         return await has_canvas_access(db, canvas, user_id)
@@ -72,7 +90,8 @@ async def subscribe_canvas_events(
     raw_token = (credentials.credentials if credentials else None) or token_query
     if not raw_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
-    user_id = decode_access_token(raw_token)
+    token_payload = decode_access_token_payload(raw_token)
+    user_id = str(token_payload["sub"])
 
     db_dep = request.app.dependency_overrides.get(get_db, get_db)
     gen = db_dep()
@@ -81,6 +100,17 @@ async def subscribe_canvas_events(
         user = await db.get(User, user_id)
         if user is None or not user.is_active:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在或已被禁用")
+        if not verify_token_password_fingerprint(token_payload, user):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="密码已变更或登录已失效，请重新登录",
+            )
+        if bool(getattr(user, "must_change_password", False)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="首次登录请先修改默认密码后再继续使用",
+                headers={"X-Lumen-Error-Code": "PASSWORD_CHANGE_REQUIRED"},
+            )
         await get_accessible_canvas(
             db, canvas_id, user.id, not_found_detail="Canvas not found"
         )
@@ -96,7 +126,9 @@ async def subscribe_canvas_events(
             nonlocal last_recheck
             last_recheck = time.monotonic()
             try:
-                still_ok = await _has_live_canvas_access(db_dep, canvas_id, user_id)
+                still_ok = await _has_live_canvas_access(
+                    db_dep, canvas_id, user_id, token_payload=token_payload
+                )
             except Exception:
                 return None
             if not still_ok:
@@ -116,7 +148,10 @@ async def subscribe_canvas_events(
             if ptype == "noop":
                 continue
             if ptype == "heartbeat":
-                if (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC:
+                if (
+                    is_token_payload_expired(token_payload)
+                    or (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC
+                ):
                     revoked_frame = await _recheck_and_maybe_revoke()
                     if revoked_frame is not None:
                         yield revoked_frame
@@ -129,7 +164,10 @@ async def subscribe_canvas_events(
                     yield f"id: {event_id}\nevent: {ptype}\ndata: {data_str}\n\n"
                     break
                 continue
-            if (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC:
+            if (
+                is_token_payload_expired(token_payload)
+                or (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC
+            ):
                 revoked_frame = await _recheck_and_maybe_revoke()
                 if revoked_frame is not None:
                     yield revoked_frame

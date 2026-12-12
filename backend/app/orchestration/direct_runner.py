@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import copy
 import inspect
 import io
@@ -44,6 +45,7 @@ from app.agents.perception import (
     _is_public_http_url,
     load_node_media,
 )
+from app.core.client_ip import get_current_client_ip
 from app.core.events import CanvasEvent
 from app.core.redis import (
     acquire_node_lock,
@@ -73,6 +75,12 @@ from app.providers.volcengine.audio import (
     SEED_AUDIO_1_5_MODEL_ID,
     format_seed_audio_1_5_voice_uri,
     is_seed_audio_1_5_model,
+)
+from app.services.usage_audit import (
+    audit_scope,
+    begin_audit,
+    current_audit_context_var,
+    resume_audit_by_vendor_task,
 )
 from app.storage import StorageProvider
 from app.storage.auth import is_internal_storage_url
@@ -2406,7 +2414,7 @@ def _probe_audio_bytes_duration_sync(audio_bytes: bytes, suffix: str = ".wav") -
     return None
 
 
-async def _resolve_audio_duration_seconds(
+async def _resolve_audio_duration_with_source(
     raw_duration: Any,
     *,
     audio_bytes: bytes | None,
@@ -2418,12 +2426,12 @@ async def _resolve_audio_duration_seconds(
     storage: StorageProvider,
     owner_user_id: str | None,
     fallback_duration: float | None = None,
-) -> float:
+) -> tuple[float, Literal["vendor", "probed", "fallback", "heuristic"]]:
     dur_val = _safe_num(raw_duration, 0.0)
     if dur_val > 3600.0:
-        return round(dur_val / 1000.0, 2)
+        return round(dur_val / 1000.0, 2), "vendor"
     if dur_val > 0.0:
-        return round(dur_val, 2)
+        return round(dur_val, 2), "vendor"
 
     data_bytes = audio_bytes
     if not data_bytes and audio_url:
@@ -2447,10 +2455,38 @@ async def _resolve_audio_duration_seconds(
         )
         probed = await asyncio.to_thread(_probe_audio_bytes_duration_sync, data_bytes, suffix)
         if probed is not None and probed > 0.0:
-            return probed
+            return probed, "probed"
     if fallback_duration is not None and _safe_num(fallback_duration, 0.0) > 0.0:
-        return round(float(fallback_duration), 2)
-    return round(max(1.0, len((prompt or "").strip()) * 0.25), 2)
+        return round(float(fallback_duration), 2), "fallback"
+    return round(max(1.0, len((prompt or "").strip()) * 0.25), 2), "heuristic"
+
+
+async def _resolve_audio_duration_seconds(
+    raw_duration: Any,
+    *,
+    audio_bytes: bytes | None,
+    audio_url: str | None,
+    mime_type: str,
+    prompt: str,
+    db: AsyncSession,
+    node: CanvasNode,
+    storage: StorageProvider,
+    owner_user_id: str | None,
+    fallback_duration: float | None = None,
+) -> float:
+    dur, _ = await _resolve_audio_duration_with_source(
+        raw_duration,
+        audio_bytes=audio_bytes,
+        audio_url=audio_url,
+        mime_type=mime_type,
+        prompt=prompt,
+        db=db,
+        node=node,
+        storage=storage,
+        owner_user_id=owner_user_id,
+        fallback_duration=fallback_duration,
+    )
+    return dur
 
 
 class ExecutionCancelledError(RuntimeError):
@@ -2489,6 +2525,7 @@ async def execute_node_directly(
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     on_provider_task_created: Callable[[str], Awaitable[None]] | None = None,
     resume_provider_task_id: str | None = None,
+    client_ip: str | None = None,
 ) -> dict[str, Any]:
     """Run generation for a single node, preserve version history, mirror media to StorageProvider, and emit SSE."""
     params = dict(params) if isinstance(params, dict) else {}
@@ -2527,6 +2564,8 @@ async def execute_node_directly(
                     return
 
     renew_task = asyncio.create_task(_lock_heartbeat())
+    audit_stack = contextlib.ExitStack()
+    active_audit_handle: Any = None
 
     async def on_progress(pct: int, msg: str) -> None:
         await _safe_publish(
@@ -2633,6 +2672,32 @@ async def execute_node_directly(
 
         canvas = await db.get(Canvas, canvas_id)
         owner_user_id = requester_user_id or (canvas.user_id if canvas else None)
+        eff_client_ip = client_ip
+        if not eff_client_ip:
+            existing_audit_ctx = current_audit_context_var.get()
+            eff_client_ip = (
+                (existing_audit_ctx.client_ip if existing_audit_ctx else None)
+                or get_current_client_ip()
+            )
+        if not eff_client_ip and run_id:
+            try:
+                from app.models.task import AgentRun
+
+                parent_run_ip = await db.get(AgentRun, run_id)
+                if parent_run_ip is not None:
+                    eff_client_ip = (parent_run_ip.state or {}).get("client_ip")
+            except Exception:
+                pass
+        audit_stack.enter_context(
+            audit_scope(
+                user_id=owner_user_id,
+                canvas_id=canvas_id,
+                node_id=node_id,
+                run_id=run_id,
+                task_item_id=task_id,
+                client_ip=eff_client_ip,
+            )
+        )
         folder = (
             await db.get(CanvasFolder, canvas.folder_id)
             if (canvas is not None and canvas.folder_id)
@@ -3259,19 +3324,62 @@ async def execute_node_directly(
                     text_vid_urls = []
                     text_aud_urls = []
 
-                res = await provider.generate_text(
-                    TextGenerationRequest(
-                        model_id=model_id,
-                        prompt=text_prompt_for_llm,
-                        system_prompt=(
-                            str(params["system_prompt"])[:4000] if params.get("system_prompt") else None
-                        ),
-                        image_urls=text_img_urls,
-                        video_urls=text_vid_urls,
-                        audio_urls=text_aud_urls,
-                        thinking_enabled=thinking_enabled,
-                        params=llm_extra_params,
-                    )
+                text_audit = await begin_audit(
+                    category="text_gen",
+                    provider=getattr(provider, "provider_name", None),
+                    model_id=model_id,
+                    action="direct_text_gen",
+                    input_summary=prompt,
+                    input_payload={
+                        "prompt": prompt,
+                        "refs": {
+                            "images": len(text_img_urls),
+                            "videos": len(text_vid_urls),
+                            "audios": len(text_aud_urls),
+                        },
+                    },
+                    params={
+                        "thinking_effort": thinking_effort,
+                        "thinking_enabled": thinking_enabled,
+                        **llm_extra_params,
+                    },
+                )
+                active_audit_handle = text_audit
+                try:
+                    with text_audit.bind():
+                        res = await provider.generate_text(
+                            TextGenerationRequest(
+                                model_id=model_id,
+                                prompt=text_prompt_for_llm,
+                                system_prompt=(
+                                    str(params["system_prompt"])[:4000]
+                                    if params.get("system_prompt")
+                                    else None
+                                ),
+                                image_urls=text_img_urls,
+                                video_urls=text_vid_urls,
+                                audio_urls=text_aud_urls,
+                                thinking_enabled=thinking_enabled,
+                                params=llm_extra_params,
+                            )
+                        )
+                except BaseException as exc:
+                    is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await text_audit.finish(
+                            status="cancelled" if is_cancel else "failed",
+                            error=exc,
+                        )
+                    raise
+                await text_audit.finish(
+                    status="success",
+                    usage=getattr(res, "usage", None),
+                    vendor_request_id=getattr(res, "vendor_request_id", None),
+                    output_summary=res.text,
+                    output_payload={
+                        "text_length": len(res.text or ""),
+                        "has_reasoning": bool(res.reasoning),
+                    },
                 )
                 result_entry = {
                     "text": res.text,
@@ -3682,199 +3790,406 @@ async def execute_node_directly(
                 ):
                     if params.get(allowed_key) is not None:
                         img_extra_params[allowed_key] = params[allowed_key]
-                res = await provider.generate_image(
-                    ImageGenerationRequest(
-                        model_id=model_id,
-                        prompt=effective_prompt,
-                        reference_image_urls=ref_imgs,
-                        mask_image_url=resolved_mask,
-                        size=img_size,
-                        ratio=ratio,
-                        output_format=img_output_format,
-                        background=effective_bg,
-                        watermark=watermark,
-                        layer_decomposition=layer_decomp,
-                        layer_decomposition_options=layer_opts,
-                        params=img_extra_params,
-                    ),
-                    on_progress=on_progress,
+                raw_studio_act = str(
+                    params.get("studio_action") or params.get("action") or ""
+                ).strip().lower()
+                if raw_studio_act in ("inpaint", "outpaint", "relight", "upscale"):
+                    img_action = raw_studio_act
+                elif layer_decomp:
+                    img_action = "layer_decomposition"
+                elif resolved_mask or bbox_postprocess_pct is not None:
+                    img_action = "inpaint"
+                elif transparent_bg or effective_bg == "transparent":
+                    img_action = "transparent_bg"
+                elif ref_imgs:
+                    img_action = "image_edit"
+                else:
+                    img_action = "image_gen"
+                img_audit = await begin_audit(
+                    category="image",
+                    provider=getattr(provider, "provider_name", None),
+                    model_id=model_id,
+                    action=img_action,
+                    input_summary=prompt or ("自动图层拆解" if layer_decomp else ""),
+                    input_payload={
+                        "prompt": effective_prompt,
+                        "refs": ref_imgs,
+                        "has_mask": bool(resolved_mask),
+                    },
+                    params={
+                        "size": img_size,
+                        "ratio": ratio,
+                        "output_format": img_output_format,
+                        "background": effective_bg,
+                        "watermark": watermark,
+                        "layer_decomposition": layer_decomp,
+                        **img_extra_params,
+                    },
                 )
-
-                persist_url: str | None = res.media_url
-                persist_bytes: bytes | None = res.media_bytes
-                persist_mime: str = res.mime_type
-                if (resolved_mask or bbox_postprocess_pct is not None) and inpaint_base_raw_url:
-                    orig_b = await _load_media_bytes_for_processing(
-                        inpaint_base_raw_url,
-                        db=db,
-                        node=node,
-                        storage=storage,
-                        requester_user_id=owner_user_id,
-                    )
-                    gen_b = (
-                        res.media_bytes
-                        if res.media_bytes
-                        else await _load_media_bytes_for_processing(
-                            res.media_url,
-                            db=db,
-                            node=node,
-                            storage=storage,
-                            requester_user_id=owner_user_id,
+                active_audit_handle = img_audit
+                try:
+                    with img_audit.bind():
+                        res = await provider.generate_image(
+                            ImageGenerationRequest(
+                                model_id=model_id,
+                                prompt=effective_prompt,
+                                reference_image_urls=ref_imgs,
+                                mask_image_url=resolved_mask,
+                                size=img_size,
+                                ratio=ratio,
+                                output_format=img_output_format,
+                                background=effective_bg,
+                                watermark=watermark,
+                                layer_decomposition=layer_decomp,
+                                layer_decomposition_options=layer_opts,
+                                params=img_extra_params,
+                            ),
+                            on_progress=on_progress,
                         )
-                    )
-                    mask_b: bytes | None = None
-                    if resolved_mask:
-                        mask_b = await _load_media_bytes_for_processing(
-                            resolved_mask,
-                            db=db,
-                            node=node,
-                            storage=storage,
-                            requester_user_id=owner_user_id,
+                except BaseException as exc:
+                    is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await img_audit.finish(
+                            status="cancelled" if is_cancel else "failed",
+                            error=exc,
                         )
-                    elif bbox_postprocess_pct is not None and gen_b:
-                        gen_dims = await asyncio.to_thread(_probe_image_dimensions_sync, gen_b)
-                        mw_pp, mh_pp = gen_dims if gen_dims is not None else (1024, 1024)
-                        bx0_p, by0_p, bx1_p, by1_p = bbox_postprocess_pct
-                        mask_b = await asyncio.to_thread(
-                            _synthesize_bbox_mask_bytes_sync,
-                            mw_pp,
-                            mh_pp,
-                            bx0_p,
-                            by0_p,
-                            bx1_p,
-                            by1_p,
-                        )
-                    if orig_b and gen_b and mask_b:
-                        comp = await asyncio.to_thread(
-                            _run_pillow_inpaint_composite,
-                            orig_b,
-                            gen_b,
-                            mask_b,
-                            transparent_bg=transparent_bg or effective_bg == "transparent",
-                        )
-                        if comp is not None:
-                            persist_url = None
-                            persist_bytes, persist_mime = comp
+                    raise
 
                 img_meta = dict(res.metadata or {})
-                sorted_layers_meta: list[dict[str, Any]] = []
-                if layer_decomp:
-                    from app.providers.volcengine.image import sort_seedream_layer_items
-
-                    raw_layers_meta = (
-                        img_meta.get("layers")
-                        if isinstance(img_meta.get("layers"), list) and img_meta.get("layers")
-                        else None
-                    )
-                    if raw_layers_meta:
-                        valid_layer_dicts = [
-                            dict(item)
-                            for item in raw_layers_meta
-                            if isinstance(item, dict) and str(item.get("url") or "").strip()
-                        ]
-                        sorted_layers_meta = sort_seedream_layer_items(valid_layer_dicts)
-                        if sorted_layers_meta:
-                            top_layer_url = str(sorted_layers_meta[0].get("url") or "").strip()
-                            if top_layer_url and top_layer_url != (res.media_url or "").strip():
-                                persist_url = top_layer_url
-                                persist_bytes = None
-
-                result_entry = await _persist_media_result(
-                    db,
-                    node,
-                    storage,
-                    persist_url,
-                    persist_bytes,
-                    persist_mime,
-                    owner_user_id=owner_user_id,
-                    prompt=prompt,
+                img_usage = img_meta.get("usage") if isinstance(img_meta.get("usage"), dict) else None
+                img_req_id = (
+                    getattr(res, "vendor_request_id", None)
+                    or img_meta.get("request_id")
+                    or img_meta.get("id")
                 )
-                result_entry["model_id"] = model_id
-                result_entry["ratio"] = ratio
-                result_entry["resolution"] = img_size
-                result_entry["watermark"] = watermark
-                if img_meta.get("seed") is not None:
-                    meta_img_seed = _coerce_seed_int(img_meta["seed"])
-                    result_entry["seed"] = (
-                        meta_img_seed if meta_img_seed is not None else img_meta["seed"]
-                    )
-                elif coerced_img_seed is not None:
-                    result_entry["seed"] = coerced_img_seed
-                img_vtid = (
-                    img_meta.get("vendor_task_id")
+                img_vtid_pre = (
+                    getattr(res, "vendor_task_id", None)
+                    or img_meta.get("vendor_task_id")
                     or img_meta.get("task_id")
                     or img_meta.get("id")
-                    or getattr(res, "vendor_task_id", None)
                 )
-                if img_vtid:
-                    result_entry["vendor_task_id"] = str(img_vtid)
-
-                if layer_decomp:
-                    def _safe_layer_z(raw_z: Any, default_z: int) -> int:
-                        if raw_z is None or isinstance(raw_z, bool):
-                            return default_z
-                        try:
-                            return int(raw_z)
-                        except (TypeError, ValueError):
-                            return default_z
-
-                    if not sorted_layers_meta:
-                        sorted_layers_meta.append(
-                            {"url": result_entry.get("url") or res.media_url, "z_index": 0}
+                sorted_layers_meta: list[dict[str, Any]] = []
+                img_vtid = img_vtid_pre
+                try:
+                    persist_url: str | None = res.media_url
+                    persist_bytes: bytes | None = res.media_bytes
+                    persist_mime: str = res.mime_type
+                    if (resolved_mask or bbox_postprocess_pct is not None) and inpaint_base_raw_url:
+                        orig_b = await _load_media_bytes_for_processing(
+                            inpaint_base_raw_url,
+                            db=db,
+                            node=node,
+                            storage=storage,
+                            requester_user_id=owner_user_id,
                         )
-                        for extra_idx, extra_u in enumerate(res.extra_media_urls, start=1):
-                            if extra_u:
-                                sorted_layers_meta.append({"url": extra_u, "z_index": extra_idx})
-
-                    layers_manifest: list[dict[str, Any]] = []
-                    if sorted_layers_meta:
-                        base_layer = sorted_layers_meta[0]
-                        base_z = _safe_layer_z(base_layer.get("z_index"), 0)
-                        if base_layer.get("z_index") is not None and not isinstance(
-                            base_layer.get("z_index"), bool
-                        ):
-                            result_entry["z_index"] = base_z
-                        if str(base_layer.get("name") or "").strip():
-                            result_entry["layer_name"] = str(base_layer["name"]).strip()
-                        if str(base_layer.get("description") or "").strip():
-                            result_entry["layer_description"] = str(base_layer["description"]).strip()
-                        if base_layer.get("bounding_box") is not None:
-                            result_entry["bounding_box"] = base_layer["bounding_box"]
-                        if base_layer.get("text_recognition") is not None:
-                            result_entry["text_recognition"] = base_layer["text_recognition"]
-                        layers_manifest.append(
-                            {
-                                "z_index": base_z,
-                                "url": result_entry.get("url") or base_layer.get("url"),
-                                "name": str(base_layer.get("name") or "").strip() or None,
-                                "description": str(base_layer.get("description") or "").strip() or None,
-                                "bounding_box": base_layer.get("bounding_box"),
-                                "text_recognition": base_layer.get("text_recognition"),
-                                "size": base_layer.get("size"),
-                            }
+                        gen_b = (
+                            res.media_bytes
+                            if res.media_bytes
+                            else await _load_media_bytes_for_processing(
+                                res.media_url,
+                                db=db,
+                                node=node,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                            )
                         )
+                        mask_b: bytes | None = None
+                        if resolved_mask:
+                            mask_b = await _load_media_bytes_for_processing(
+                                resolved_mask,
+                                db=db,
+                                node=node,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                            )
+                        elif bbox_postprocess_pct is not None and gen_b:
+                            gen_dims = await asyncio.to_thread(_probe_image_dimensions_sync, gen_b)
+                            mw_pp, mh_pp = gen_dims if gen_dims is not None else (1024, 1024)
+                            bx0_p, by0_p, bx1_p, by1_p = bbox_postprocess_pct
+                            mask_b = await asyncio.to_thread(
+                                _synthesize_bbox_mask_bytes_sync,
+                                mw_pp,
+                                mh_pp,
+                                bx0_p,
+                                by0_p,
+                                bx1_p,
+                                by1_p,
+                            )
+                        if orig_b and gen_b and mask_b:
+                            comp = await asyncio.to_thread(
+                                _run_pillow_inpaint_composite,
+                                orig_b,
+                                gen_b,
+                                mask_b,
+                                transparent_bg=transparent_bg or effective_bg == "transparent",
+                            )
+                            if comp is not None:
+                                persist_url = None
+                                persist_bytes, persist_mime = comp
 
-                    layer_mime = (
-                        res.mime_type
-                        if res.mime_type in ("image/png", "image/jpeg")
-                        else "image/png"
+                    if layer_decomp:
+                        from app.providers.volcengine.image import sort_seedream_layer_items
+
+                        raw_layers_meta = (
+                            img_meta.get("layers")
+                            if isinstance(img_meta.get("layers"), list) and img_meta.get("layers")
+                            else None
+                        )
+                        if raw_layers_meta:
+                            valid_layer_dicts = [
+                                dict(item)
+                                for item in raw_layers_meta
+                                if isinstance(item, dict) and str(item.get("url") or "").strip()
+                            ]
+                            sorted_layers_meta = sort_seedream_layer_items(valid_layer_dicts)
+                            if sorted_layers_meta:
+                                top_layer_url = str(sorted_layers_meta[0].get("url") or "").strip()
+                                if top_layer_url and top_layer_url != (res.media_url or "").strip():
+                                    persist_url = top_layer_url
+                                    persist_bytes = None
+
+                    result_entry = await _persist_media_result(
+                        db,
+                        node,
+                        storage,
+                        persist_url,
+                        persist_bytes,
+                        persist_mime,
+                        owner_user_id=owner_user_id,
+                        prompt=prompt,
                     )
-                    layer_ext = ".jpg" if layer_mime == "image/jpeg" else ".png"
+                    result_entry["model_id"] = model_id
+                    result_entry["ratio"] = ratio
+                    result_entry["resolution"] = img_size
+                    result_entry["watermark"] = watermark
+                    if img_meta.get("seed") is not None:
+                        meta_img_seed = _coerce_seed_int(img_meta["seed"])
+                        result_entry["seed"] = (
+                            meta_img_seed if meta_img_seed is not None else img_meta["seed"]
+                        )
+                    elif coerced_img_seed is not None:
+                        result_entry["seed"] = coerced_img_seed
+                    img_vtid = (
+                        img_meta.get("vendor_task_id")
+                        or img_meta.get("task_id")
+                        or img_meta.get("id")
+                        or getattr(res, "vendor_task_id", None)
+                    )
+                    if img_vtid:
+                        result_entry["vendor_task_id"] = str(img_vtid)
 
-                    spawned_layers = sorted_layers_meta[1 : 1 + MAX_SPAWNED_LAYER_NODES]
-                    overflow_layers = sorted_layers_meta[1 + MAX_SPAWNED_LAYER_NODES :]
+                    if layer_decomp:
+                        def _safe_layer_z(raw_z: Any, default_z: int) -> int:
+                            if raw_z is None or isinstance(raw_z, bool):
+                                return default_z
+                            try:
+                                return int(raw_z)
+                            except (TypeError, ValueError):
+                                return default_z
 
-                    for l_idx, layer_item in enumerate(spawned_layers, start=1):
-                        extra_u = str(layer_item.get("url") or "").strip()
-                        l_z_index = _safe_layer_z(layer_item.get("z_index"), l_idx)
-                        l_name = str(layer_item.get("name") or "").strip()
-                        l_desc = str(layer_item.get("description") or "").strip()
-                        l_bbox = layer_item.get("bounding_box")
-                        l_ocr = layer_item.get("text_recognition")
-                        l_size = layer_item.get("size")
-                        persisted_layer_url = extra_u
+                        if not sorted_layers_meta:
+                            sorted_layers_meta.append(
+                                {"url": result_entry.get("url") or res.media_url, "z_index": 0}
+                            )
+                            for extra_idx, extra_u in enumerate(res.extra_media_urls, start=1):
+                                if extra_u:
+                                    sorted_layers_meta.append({"url": extra_u, "z_index": extra_idx})
 
-                        if extra_u:
+                        layers_manifest: list[dict[str, Any]] = []
+                        if sorted_layers_meta:
+                            base_layer = sorted_layers_meta[0]
+                            base_z = _safe_layer_z(base_layer.get("z_index"), 0)
+                            if base_layer.get("z_index") is not None and not isinstance(
+                                base_layer.get("z_index"), bool
+                            ):
+                                result_entry["z_index"] = base_z
+                            if str(base_layer.get("name") or "").strip():
+                                result_entry["layer_name"] = str(base_layer["name"]).strip()
+                            if str(base_layer.get("description") or "").strip():
+                                result_entry["layer_description"] = str(base_layer["description"]).strip()
+                            if base_layer.get("bounding_box") is not None:
+                                result_entry["bounding_box"] = base_layer["bounding_box"]
+                            if base_layer.get("text_recognition") is not None:
+                                result_entry["text_recognition"] = base_layer["text_recognition"]
+                            layers_manifest.append(
+                                {
+                                    "z_index": base_z,
+                                    "url": result_entry.get("url") or base_layer.get("url"),
+                                    "name": str(base_layer.get("name") or "").strip() or None,
+                                    "description": str(base_layer.get("description") or "").strip() or None,
+                                    "bounding_box": base_layer.get("bounding_box"),
+                                    "text_recognition": base_layer.get("text_recognition"),
+                                    "size": base_layer.get("size"),
+                                }
+                            )
+
+                        layer_mime = (
+                            res.mime_type
+                            if res.mime_type in ("image/png", "image/jpeg")
+                            else "image/png"
+                        )
+                        layer_ext = ".jpg" if layer_mime == "image/jpeg" else ".png"
+
+                        spawned_layers = sorted_layers_meta[1 : 1 + MAX_SPAWNED_LAYER_NODES]
+                        overflow_layers = sorted_layers_meta[1 + MAX_SPAWNED_LAYER_NODES :]
+
+                        for l_idx, layer_item in enumerate(spawned_layers, start=1):
+                            extra_u = str(layer_item.get("url") or "").strip()
+                            l_z_index = _safe_layer_z(layer_item.get("z_index"), l_idx)
+                            l_name = str(layer_item.get("name") or "").strip()
+                            l_desc = str(layer_item.get("description") or "").strip()
+                            l_bbox = layer_item.get("bounding_box")
+                            l_ocr = layer_item.get("text_recognition")
+                            l_size = layer_item.get("size")
+                            persisted_layer_url = extra_u
+
+                            if extra_u:
+                                extra_bytes = await _load_media_bytes_for_processing(
+                                    extra_u,
+                                    db=db,
+                                    node=node,
+                                    storage=storage,
+                                    requester_user_id=owner_user_id,
+                                )
+                                extra_dims = await asyncio.to_thread(
+                                    _probe_image_dimensions_sync, extra_bytes
+                                )
+                                l_entry = await _persist_media_result(
+                                    db,
+                                    node,
+                                    storage,
+                                    None if extra_bytes else extra_u,
+                                    extra_bytes,
+                                    layer_mime,
+                                    owner_user_id=owner_user_id,
+                                    prompt=f"{prompt} ({l_name or f'图层 #{l_idx}'})".strip(),
+                                )
+                                l_entry["mime_type"] = layer_mime
+                                l_entry["model_id"] = model_id
+                                l_entry["ratio"] = ratio
+                                l_entry["resolution"] = img_size
+                                l_entry["watermark"] = watermark
+                                l_entry["z_index"] = l_z_index
+                                if l_name:
+                                    l_entry["layer_name"] = l_name
+                                if l_desc:
+                                    l_entry["layer_description"] = l_desc
+                                if l_bbox is not None:
+                                    l_entry["bounding_box"] = l_bbox
+                                if l_ocr is not None:
+                                    l_entry["text_recognition"] = l_ocr
+                                if extra_dims is not None:
+                                    l_entry["width"], l_entry["height"] = extra_dims
+                                extra_layer_entries.append(l_entry)
+                                persisted_layer_url = str(l_entry.get("url") or extra_u)
+
+                            layers_manifest.append(
+                                {
+                                    "z_index": l_z_index,
+                                    "url": persisted_layer_url,
+                                    "name": l_name or None,
+                                    "description": l_desc or None,
+                                    "bounding_box": l_bbox,
+                                    "text_recognition": l_ocr,
+                                    "size": l_size,
+                                }
+                            )
+
+                        if overflow_layers:
+                            # Mirror overflow layers (> MAX_SPAWNED_LAYER_NODES) concurrently via pure
+                            # storage I/O (no DB session touches) so `layers_manifest` URLs never expire
+                            # in 24h while preserving exact layer ordering.
+                            ov_sem = asyncio.Semaphore(6)
+                            ov_canvas_id = node.canvas_id
+                            ov_node_id = node.id
+                            ov_category = f"canvas/{ov_canvas_id}/layers"
+
+                            async def _mirror_overflow_layer(
+                                ov_idx: int, ov_item: dict[str, Any]
+                            ) -> dict[str, Any]:
+                                extra_u = str(ov_item.get("url") or "").strip()
+                                l_z_index = _safe_layer_z(ov_item.get("z_index"), ov_idx)
+                                l_name = str(ov_item.get("name") or "").strip()
+                                l_desc = str(ov_item.get("description") or "").strip()
+                                l_bbox = ov_item.get("bounding_box")
+                                l_ocr = ov_item.get("text_recognition")
+                                l_size = ov_item.get("size")
+                                persisted_layer_url = extra_u
+
+                                if extra_u:
+                                    async with ov_sem:
+                                        try:
+                                            if extra_u.startswith("data:"):
+                                                header, _, b64_payload = extra_u.partition(",")
+                                                if b64_payload:
+                                                    ov_mime = layer_mime
+                                                    if ";" in header and header.startswith("data:"):
+                                                        parsed_m = (
+                                                            header[5:].split(";", 1)[0].strip().lower()
+                                                        )
+                                                        if parsed_m in ("image/png", "image/jpeg"):
+                                                            ov_mime = parsed_m
+                                                    ov_ext = (
+                                                        ".jpg" if ov_mime == "image/jpeg" else ".png"
+                                                    )
+                                                    ov_bytes = base64.b64decode(b64_payload)
+                                                    ov_key = storage.build_object_key(
+                                                        category=ov_category,
+                                                        filename=f"{ov_node_id}_layer_{ov_idx}{ov_ext}",
+                                                        content_type=ov_mime,
+                                                    )
+                                                    ov_stored = await storage.put_bytes(
+                                                        ov_bytes,
+                                                        object_key=ov_key,
+                                                        content_type=ov_mime,
+                                                    )
+                                                    persisted_layer_url = ov_stored.public_url
+                                            elif extra_u.startswith(
+                                                ("http://", "https://")
+                                            ) and not is_internal_storage_url(
+                                                extra_u, storage=storage
+                                            ):
+                                                ov_stored = await storage.mirror_from_url(
+                                                    extra_u,
+                                                    category=ov_category,
+                                                    filename=f"{ov_node_id}_layer_{ov_idx}{layer_ext}",
+                                                    fallback_content_type=layer_mime,
+                                                )
+                                                persisted_layer_url = ov_stored.public_url
+                                        except Exception as ov_exc:
+                                            logger.warning(
+                                                "Failed mirroring overflow layer #%d for node %s: %s",
+                                                ov_idx,
+                                                node_id,
+                                                ov_exc,
+                                            )
+
+                                return {
+                                    "z_index": l_z_index,
+                                    "url": persisted_layer_url,
+                                    "name": l_name or None,
+                                    "description": l_desc or None,
+                                    "bounding_box": l_bbox,
+                                    "text_recognition": l_ocr,
+                                    "size": l_size,
+                                }
+
+                            overflow_manifest_entries = await asyncio.gather(
+                                *(
+                                    _mirror_overflow_layer(ov_idx, ov_item)
+                                    for ov_idx, ov_item in enumerate(
+                                        overflow_layers, start=MAX_SPAWNED_LAYER_NODES + 1
+                                    )
+                                )
+                            )
+                            layers_manifest.extend(overflow_manifest_entries)
+
+                        if layers_manifest:
+                            result_entry["layers_manifest"] = layers_manifest
+                    elif res.extra_media_urls:
+                        for l_idx, extra_u in enumerate(res.extra_media_urls[:8], start=1):
+                            if not extra_u:
+                                continue
                             extra_bytes = await _load_media_bytes_for_processing(
                                 extra_u,
                                 db=db,
@@ -3891,163 +4206,56 @@ async def execute_node_directly(
                                 storage,
                                 None if extra_bytes else extra_u,
                                 extra_bytes,
-                                layer_mime,
+                                res.mime_type,
                                 owner_user_id=owner_user_id,
-                                prompt=f"{prompt} ({l_name or f'图层 #{l_idx}'})".strip(),
+                                prompt=f"{prompt} (分镜 #{l_idx})",
                             )
-                            l_entry["mime_type"] = layer_mime
                             l_entry["model_id"] = model_id
                             l_entry["ratio"] = ratio
                             l_entry["resolution"] = img_size
                             l_entry["watermark"] = watermark
-                            l_entry["z_index"] = l_z_index
-                            if l_name:
-                                l_entry["layer_name"] = l_name
-                            if l_desc:
-                                l_entry["layer_description"] = l_desc
-                            if l_bbox is not None:
-                                l_entry["bounding_box"] = l_bbox
-                            if l_ocr is not None:
-                                l_entry["text_recognition"] = l_ocr
                             if extra_dims is not None:
                                 l_entry["width"], l_entry["height"] = extra_dims
                             extra_layer_entries.append(l_entry)
-                            persisted_layer_url = str(l_entry.get("url") or extra_u)
-
-                        layers_manifest.append(
-                            {
-                                "z_index": l_z_index,
-                                "url": persisted_layer_url,
-                                "name": l_name or None,
-                                "description": l_desc or None,
-                                "bounding_box": l_bbox,
-                                "text_recognition": l_ocr,
-                                "size": l_size,
-                            }
+                    img_media_cnt = (
+                        max(1, len(sorted_layers_meta))
+                        if (layer_decomp and sorted_layers_meta)
+                        else (1 + len(list(getattr(res, "extra_media_urls", None) or [])))
+                    )
+                    await img_audit.finish(
+                        status="success",
+                        usage=img_usage,
+                        vendor_task_id=str(img_vtid) if img_vtid else None,
+                        vendor_request_id=str(img_req_id) if img_req_id else None,
+                        media_count=img_media_cnt,
+                        output_summary=result_entry.get("url") or (prompt or "image")[:120],
+                        output_payload={
+                            "url": result_entry.get("url"),
+                            "thumbnail_url": result_entry.get("thumbnail_url"),
+                            "extra_count": len(extra_layer_entries),
+                        },
+                    )
+                except BaseException as post_exc:
+                    is_cancel = isinstance(
+                        post_exc, (ExecutionCancelledError, asyncio.CancelledError)
+                    )
+                    img_media_cnt_err = (
+                        max(1, len(sorted_layers_meta))
+                        if (layer_decomp and sorted_layers_meta)
+                        else (1 + len(list(getattr(res, "extra_media_urls", None) or [])))
+                    )
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await img_audit.finish(
+                            status="cancelled" if is_cancel else "failed",
+                            usage=img_usage,
+                            vendor_task_id=str(img_vtid or img_vtid_pre)
+                            if (img_vtid or img_vtid_pre)
+                            else None,
+                            vendor_request_id=str(img_req_id) if img_req_id else None,
+                            media_count=img_media_cnt_err,
+                            error=post_exc,
                         )
-
-                    if overflow_layers:
-                        # Mirror overflow layers (> MAX_SPAWNED_LAYER_NODES) concurrently via pure
-                        # storage I/O (no DB session touches) so `layers_manifest` URLs never expire
-                        # in 24h while preserving exact layer ordering.
-                        ov_sem = asyncio.Semaphore(6)
-                        ov_canvas_id = node.canvas_id
-                        ov_node_id = node.id
-                        ov_category = f"canvas/{ov_canvas_id}/layers"
-
-                        async def _mirror_overflow_layer(
-                            ov_idx: int, ov_item: dict[str, Any]
-                        ) -> dict[str, Any]:
-                            extra_u = str(ov_item.get("url") or "").strip()
-                            l_z_index = _safe_layer_z(ov_item.get("z_index"), ov_idx)
-                            l_name = str(ov_item.get("name") or "").strip()
-                            l_desc = str(ov_item.get("description") or "").strip()
-                            l_bbox = ov_item.get("bounding_box")
-                            l_ocr = ov_item.get("text_recognition")
-                            l_size = ov_item.get("size")
-                            persisted_layer_url = extra_u
-
-                            if extra_u:
-                                async with ov_sem:
-                                    try:
-                                        if extra_u.startswith("data:"):
-                                            header, _, b64_payload = extra_u.partition(",")
-                                            if b64_payload:
-                                                ov_mime = layer_mime
-                                                if ";" in header and header.startswith("data:"):
-                                                    parsed_m = (
-                                                        header[5:].split(";", 1)[0].strip().lower()
-                                                    )
-                                                    if parsed_m in ("image/png", "image/jpeg"):
-                                                        ov_mime = parsed_m
-                                                ov_ext = (
-                                                    ".jpg" if ov_mime == "image/jpeg" else ".png"
-                                                )
-                                                ov_bytes = base64.b64decode(b64_payload)
-                                                ov_key = storage.build_object_key(
-                                                    category=ov_category,
-                                                    filename=f"{ov_node_id}_layer_{ov_idx}{ov_ext}",
-                                                    content_type=ov_mime,
-                                                )
-                                                ov_stored = await storage.put_bytes(
-                                                    ov_bytes,
-                                                    object_key=ov_key,
-                                                    content_type=ov_mime,
-                                                )
-                                                persisted_layer_url = ov_stored.public_url
-                                        elif extra_u.startswith(
-                                            ("http://", "https://")
-                                        ) and not is_internal_storage_url(
-                                            extra_u, storage=storage
-                                        ):
-                                            ov_stored = await storage.mirror_from_url(
-                                                extra_u,
-                                                category=ov_category,
-                                                filename=f"{ov_node_id}_layer_{ov_idx}{layer_ext}",
-                                                fallback_content_type=layer_mime,
-                                            )
-                                            persisted_layer_url = ov_stored.public_url
-                                    except Exception as ov_exc:
-                                        logger.warning(
-                                            "Failed mirroring overflow layer #%d for node %s: %s",
-                                            ov_idx,
-                                            node_id,
-                                            ov_exc,
-                                        )
-
-                            return {
-                                "z_index": l_z_index,
-                                "url": persisted_layer_url,
-                                "name": l_name or None,
-                                "description": l_desc or None,
-                                "bounding_box": l_bbox,
-                                "text_recognition": l_ocr,
-                                "size": l_size,
-                            }
-
-                        overflow_manifest_entries = await asyncio.gather(
-                            *(
-                                _mirror_overflow_layer(ov_idx, ov_item)
-                                for ov_idx, ov_item in enumerate(
-                                    overflow_layers, start=MAX_SPAWNED_LAYER_NODES + 1
-                                )
-                            )
-                        )
-                        layers_manifest.extend(overflow_manifest_entries)
-
-                    if layers_manifest:
-                        result_entry["layers_manifest"] = layers_manifest
-                elif res.extra_media_urls:
-                    for l_idx, extra_u in enumerate(res.extra_media_urls[:8], start=1):
-                        if not extra_u:
-                            continue
-                        extra_bytes = await _load_media_bytes_for_processing(
-                            extra_u,
-                            db=db,
-                            node=node,
-                            storage=storage,
-                            requester_user_id=owner_user_id,
-                        )
-                        extra_dims = await asyncio.to_thread(
-                            _probe_image_dimensions_sync, extra_bytes
-                        )
-                        l_entry = await _persist_media_result(
-                            db,
-                            node,
-                            storage,
-                            None if extra_bytes else extra_u,
-                            extra_bytes,
-                            res.mime_type,
-                            owner_user_id=owner_user_id,
-                            prompt=f"{prompt} (分镜 #{l_idx})",
-                        )
-                        l_entry["model_id"] = model_id
-                        l_entry["ratio"] = ratio
-                        l_entry["resolution"] = img_size
-                        l_entry["watermark"] = watermark
-                        if extra_dims is not None:
-                            l_entry["width"], l_entry["height"] = extra_dims
-                        extra_layer_entries.append(l_entry)
+                    raise
                 node.summary = f"图像 v{next_ver}: {(prompt or '自动图层拆解')[:80]}"
 
             elif node.node_type == "video":
@@ -4597,6 +4805,63 @@ async def execute_node_directly(
                 elif enable_web_search:
                     video_extra_params["web_search"] = True
 
+                if draft_task_id_param:
+                    vid_action = "video_draft_upscale"
+                elif eff_is_draft:
+                    vid_action = "video_draft"
+                elif omni_task_type in ("edit", "extend", "reference"):
+                    vid_action = f"video_{omni_task_type}"
+                elif first_frame or last_frame:
+                    vid_action = "video_i2v"
+                else:
+                    vid_action = "video_t2v"
+                vid_audit_kwargs: dict[str, Any] = {
+                    "category": "video",
+                    "provider": getattr(provider, "provider_name", None),
+                    "model_id": model_id,
+                    "action": vid_action,
+                    "input_summary": prompt
+                    or (f"样片升清({eff_resolution})" if draft_task_id_param else ""),
+                    "input_payload": {
+                        "prompt": effective_prompt,
+                        "refs": {
+                            "first_frame": first_frame,
+                            "last_frame": last_frame,
+                            "images": ref_images,
+                            "videos": ref_videos,
+                            "audios": ref_audios,
+                        },
+                        "draft_task_id": draft_task_id_param,
+                    },
+                    "params": {
+                        "ratio": ratio,
+                        "duration": duration_sec,
+                        "resolution": eff_resolution,
+                        "output_format": video_output_format,
+                        "omni_reference_task_type": omni_task_type,
+                        "generate_audio": gen_audio,
+                        "draft": eff_is_draft,
+                        "web_search": enable_web_search,
+                        "watermark": watermark,
+                        "video_input": bool(ref_videos),
+                        **video_extra_params,
+                    },
+                    "parent_vendor_task_id": draft_task_id_param,
+                }
+                if resume_provider_task_id:
+                    vid_audit = await resume_audit_by_vendor_task(
+                        vendor_task_id=resume_provider_task_id,
+                        **vid_audit_kwargs,
+                    )
+                else:
+                    vid_audit = await begin_audit(**vid_audit_kwargs)
+                active_audit_handle = vid_audit
+
+                async def _audited_on_task_created(ptid: str) -> None:
+                    await vid_audit.attach_vendor_ids(vendor_task_id=ptid)
+                    if on_provider_task_created is not None:
+                        await on_provider_task_created(ptid)
+
                 gen_vid_kwargs: dict[str, Any] = {"on_progress": on_progress}
                 try:
                     gv_params = inspect.signature(provider.generate_video).parameters
@@ -4608,146 +4873,236 @@ async def execute_node_directly(
                     if (gv_var_kw or "on_task_created" in gv_params) and (
                         on_provider_task_created is not None
                     ):
-                        gen_vid_kwargs["on_task_created"] = on_provider_task_created
+                        gen_vid_kwargs["on_task_created"] = _audited_on_task_created
                     if (gv_var_kw or "resume_task_id" in gv_params) and resume_provider_task_id:
                         gen_vid_kwargs["resume_task_id"] = resume_provider_task_id
                 except (TypeError, ValueError):
                     pass
 
-                res = await provider.generate_video(
-                    VideoGenerationRequest(**vid_req_kwargs),
-                    **gen_vid_kwargs,
-                )
-                result_entry = await _persist_media_result(
-                    db,
-                    node,
-                    storage,
-                    res.media_url,
-                    res.media_bytes,
-                    res.mime_type,
-                    owner_user_id=owner_user_id,
-                    prompt=prompt,
-                )
-                vid_meta = dict(res.metadata or {})
-                lf_vendor_url = vid_meta.get("last_frame_url")
-                if isinstance(lf_vendor_url, str) and lf_vendor_url:
-                    last_lf_exc: Exception | None = None
-                    for _lf_attempt in range(2):
-                        try:
-                            if lf_vendor_url.startswith("data:"):
-                                import base64 as _b64
-
-                                hdr_f, _, b64_f = lf_vendor_url.partition(",")
-                                f_mime = "image/png"
-                                if ";" in hdr_f and hdr_f.startswith("data:"):
-                                    parsed_fm = hdr_f[5:].split(";", 1)[0].strip()
-                                    if parsed_fm:
-                                        f_mime = parsed_fm
-                                f_key = storage.build_object_key(
-                                    category=f"canvas/{node.canvas_id}/frames",
-                                    content_type=f_mime,
-                                )
-                                stored_frame = await storage.put_bytes(
-                                    _b64.b64decode(b64_f), object_key=f_key, content_type=f_mime
-                                )
-                            else:
-                                stored_frame = await storage.mirror_from_url(
-                                    lf_vendor_url, category=f"canvas/{node.canvas_id}/frames"
-                                )
-                            result_entry["thumbnail_url"] = stored_frame.public_url
-                            result_entry["last_frame_url"] = stored_frame.public_url
-                            last_lf_exc = None
-                            break
-                        except Exception as lf_exc:
-                            last_lf_exc = lf_exc
-                            if _lf_attempt == 0 and not lf_vendor_url.startswith("data:"):
-                                await asyncio.sleep(1.0)
-                    if last_lf_exc is not None:
-                        logger.warning(
-                            "Failed to mirror video last_frame_url for node %s after retry: %s",
-                            node_id,
-                            last_lf_exc,
+                try:
+                    with vid_audit.bind():
+                        res = await provider.generate_video(
+                            VideoGenerationRequest(**vid_req_kwargs),
+                            **gen_vid_kwargs,
                         )
-                if vid_meta.get("seed") is not None:
-                    meta_vid_seed = _coerce_seed_int(vid_meta["seed"])
-                    result_entry["seed"] = (
-                        meta_vid_seed if meta_vid_seed is not None else vid_meta["seed"]
-                    )
-                elif is_happywan_provider and coerced_vid_seed is not None:
-                    result_entry["seed"] = coerced_vid_seed
-                vid_vtid = (
-                    vid_meta.get("vendor_task_id")
+                except BaseException as exc:
+                    is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await vid_audit.finish(
+                            status="cancelled" if is_cancel else "failed",
+                            error=exc,
+                            parent_vendor_task_id=draft_task_id_param,
+                        )
+                    raise
+                vid_meta = dict(res.metadata or {})
+                vid_usage_pre = (
+                    vid_meta.get("usage") if isinstance(vid_meta.get("usage"), dict) else None
+                )
+                vid_req_id = getattr(res, "vendor_request_id", None) or vid_meta.get("request_id")
+                vid_vtid_pre = (
+                    getattr(res, "vendor_task_id", None)
+                    or vid_meta.get("vendor_task_id")
                     or vid_meta.get("task_id")
                     or vid_meta.get("id")
-                    or getattr(res, "vendor_task_id", None)
                 )
-                if vid_vtid:
-                    result_entry["vendor_task_id"] = str(vid_vtid)
-                result_entry["model_id"] = model_id
-                reported_ratio = str(vid_meta.get("ratio") or "").strip()
-                if draft_task_id_param:
-                    result_entry["ratio"] = (
-                        reported_ratio
-                        or str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
-                        or str(prev_output.get("ratio") or "").strip()
-                        or "16:9"
-                    )
-                else:
-                    result_entry["ratio"] = reported_ratio or ratio
-                result_entry["output_format"] = video_output_format
-                if draft_task_id_param:
-                    result_entry["draft_task_id"] = draft_task_id_param
-                usage_obj = vid_meta.get("usage") if isinstance(vid_meta.get("usage"), dict) else {}
-                tool_usage_obj = (
-                    usage_obj.get("tool_usage")
-                    if isinstance(usage_obj.get("tool_usage"), dict)
-                    else {}
-                )
-                raw_ws_calls = vid_meta.get("web_search_calls")
-                if raw_ws_calls is None:
-                    raw_ws_calls = tool_usage_obj.get("web_search")
-                if raw_ws_calls is not None and not isinstance(raw_ws_calls, bool):
-                    try:
-                        ws_calls_int = int(raw_ws_calls)
-                        if ws_calls_int >= 0:
-                            result_entry["web_search_calls"] = ws_calls_int
-                    except (TypeError, ValueError):
-                        pass
-                reported_dur_raw = (
-                    usage_obj.get("video_duration")
-                    or usage_obj.get("duration")
-                    or vid_meta.get("duration")
-                )
-                reported_dur_int = 0
-                if reported_dur_raw is not None and not isinstance(reported_dur_raw, bool):
-                    try:
-                        parsed_rep = int(round(float(reported_dur_raw)))
-                        if parsed_rep > 0:
-                            reported_dur_int = parsed_rep
-                    except (TypeError, ValueError):
-                        reported_dur_int = 0
-                eff_result_dur = duration_sec
-                if reported_dur_int > 0 and (
-                    draft_task_id_param
-                    or eff_result_dur <= 0
-                    or omni_task_type in ("edit", "auto")
+                vid_vtid = vid_vtid_pre
+                vid_dur_for_audit: float | None = None
+                for raw_d_pre in (
+                    vid_meta.get("duration"),
+                    (vid_usage_pre or {}).get("video_duration"),
+                    (vid_usage_pre or {}).get("duration"),
+                    duration_sec if duration_sec > 0 else None,
                 ):
-                    eff_result_dur = reported_dur_int
-                if eff_result_dur <= 0 and draft_task_id_param:
-                    prev_dur_raw = prev_output.get("duration")
-                    if prev_dur_raw is not None and not isinstance(prev_dur_raw, bool):
+                    if raw_d_pre is not None and not isinstance(raw_d_pre, bool):
                         try:
-                            parsed_prev = int(round(float(prev_dur_raw)))
-                            if parsed_prev > 0:
-                                eff_result_dur = parsed_prev
+                            fv_pre = float(raw_d_pre)
+                            if math.isfinite(fv_pre) and fv_pre > 0:
+                                vid_dur_for_audit = fv_pre
+                                break
                         except (TypeError, ValueError):
                             pass
-                if eff_result_dur <= 0:
-                    eff_result_dur = 5
-                result_entry["duration"] = eff_result_dur
-                result_entry["is_draft"] = bool(eff_is_draft)
-                result_entry["resolution"] = eff_resolution
-                result_entry["watermark"] = watermark
+                try:
+                    result_entry = await _persist_media_result(
+                        db,
+                        node,
+                        storage,
+                        res.media_url,
+                        res.media_bytes,
+                        res.mime_type,
+                        owner_user_id=owner_user_id,
+                        prompt=prompt,
+                    )
+                    lf_vendor_url = vid_meta.get("last_frame_url")
+                    if isinstance(lf_vendor_url, str) and lf_vendor_url:
+                        last_lf_exc: Exception | None = None
+                        for _lf_attempt in range(2):
+                            try:
+                                if lf_vendor_url.startswith("data:"):
+                                    import base64 as _b64
+
+                                    hdr_f, _, b64_f = lf_vendor_url.partition(",")
+                                    f_mime = "image/png"
+                                    if ";" in hdr_f and hdr_f.startswith("data:"):
+                                        parsed_fm = hdr_f[5:].split(";", 1)[0].strip()
+                                        if parsed_fm:
+                                            f_mime = parsed_fm
+                                    f_key = storage.build_object_key(
+                                        category=f"canvas/{node.canvas_id}/frames",
+                                        content_type=f_mime,
+                                    )
+                                    stored_frame = await storage.put_bytes(
+                                        _b64.b64decode(b64_f), object_key=f_key, content_type=f_mime
+                                    )
+                                else:
+                                    stored_frame = await storage.mirror_from_url(
+                                        lf_vendor_url, category=f"canvas/{node.canvas_id}/frames"
+                                    )
+                                result_entry["thumbnail_url"] = stored_frame.public_url
+                                result_entry["last_frame_url"] = stored_frame.public_url
+                                last_lf_exc = None
+                                break
+                            except Exception as lf_exc:
+                                last_lf_exc = lf_exc
+                                if _lf_attempt == 0 and not lf_vendor_url.startswith("data:"):
+                                    await asyncio.sleep(1.0)
+                        if last_lf_exc is not None:
+                            logger.warning(
+                                "Failed to mirror video last_frame_url for node %s after retry: %s",
+                                node_id,
+                                last_lf_exc,
+                            )
+                    if vid_meta.get("seed") is not None:
+                        meta_vid_seed = _coerce_seed_int(vid_meta["seed"])
+                        result_entry["seed"] = (
+                            meta_vid_seed if meta_vid_seed is not None else vid_meta["seed"]
+                        )
+                    elif is_happywan_provider and coerced_vid_seed is not None:
+                        result_entry["seed"] = coerced_vid_seed
+                    vid_vtid = (
+                        vid_meta.get("vendor_task_id")
+                        or vid_meta.get("task_id")
+                        or vid_meta.get("id")
+                        or getattr(res, "vendor_task_id", None)
+                    )
+                    if vid_vtid:
+                        result_entry["vendor_task_id"] = str(vid_vtid)
+                    result_entry["model_id"] = model_id
+                    reported_ratio = str(vid_meta.get("ratio") or "").strip()
+                    if draft_task_id_param:
+                        result_entry["ratio"] = (
+                            reported_ratio
+                            or str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
+                            or str(prev_output.get("ratio") or "").strip()
+                            or "16:9"
+                        )
+                    else:
+                        result_entry["ratio"] = reported_ratio or ratio
+                    result_entry["output_format"] = video_output_format
+                    if draft_task_id_param:
+                        result_entry["draft_task_id"] = draft_task_id_param
+                    usage_obj = vid_meta.get("usage") if isinstance(vid_meta.get("usage"), dict) else {}
+                    tool_usage_obj = (
+                        usage_obj.get("tool_usage")
+                        if isinstance(usage_obj.get("tool_usage"), dict)
+                        else {}
+                    )
+                    raw_ws_calls = vid_meta.get("web_search_calls")
+                    if raw_ws_calls is None:
+                        raw_ws_calls = tool_usage_obj.get("web_search")
+                    if raw_ws_calls is not None and not isinstance(raw_ws_calls, bool):
+                        try:
+                            ws_calls_int = int(raw_ws_calls)
+                            if ws_calls_int >= 0:
+                                result_entry["web_search_calls"] = ws_calls_int
+                        except (TypeError, ValueError):
+                            pass
+                    reported_dur_raw = (
+                        usage_obj.get("video_duration")
+                        or usage_obj.get("duration")
+                        or vid_meta.get("duration")
+                    )
+                    reported_dur_int = 0
+                    if reported_dur_raw is not None and not isinstance(reported_dur_raw, bool):
+                        try:
+                            parsed_rep = int(round(float(reported_dur_raw)))
+                            if parsed_rep > 0:
+                                reported_dur_int = parsed_rep
+                        except (TypeError, ValueError):
+                            reported_dur_int = 0
+                    eff_result_dur = duration_sec
+                    if reported_dur_int > 0 and (
+                        draft_task_id_param
+                        or eff_result_dur <= 0
+                        or omni_task_type in ("edit", "auto")
+                    ):
+                        eff_result_dur = reported_dur_int
+                    if eff_result_dur <= 0 and draft_task_id_param:
+                        prev_dur_raw = prev_output.get("duration")
+                        if prev_dur_raw is not None and not isinstance(prev_dur_raw, bool):
+                            try:
+                                parsed_prev = int(round(float(prev_dur_raw)))
+                                if parsed_prev > 0:
+                                    eff_result_dur = parsed_prev
+                            except (TypeError, ValueError):
+                                pass
+                    if eff_result_dur <= 0:
+                        eff_result_dur = 5
+                    result_entry["duration"] = eff_result_dur
+                    result_entry["is_draft"] = bool(eff_is_draft)
+                    result_entry["resolution"] = eff_resolution
+                    result_entry["watermark"] = watermark
+                    for raw_d_cand in (
+                        vid_meta.get("duration"),
+                        usage_obj.get("video_duration"),
+                        usage_obj.get("duration"),
+                        eff_result_dur,
+                    ):
+                        if raw_d_cand is not None and not isinstance(raw_d_cand, bool):
+                            try:
+                                fv = float(raw_d_cand)
+                                if math.isfinite(fv) and fv > 0:
+                                    vid_dur_for_audit = fv
+                                    break
+                            except (TypeError, ValueError):
+                                pass
+                    await vid_audit.finish(
+                        status="success",
+                        usage=usage_obj or None,
+                        vendor_task_id=str(vid_vtid) if vid_vtid else None,
+                        vendor_request_id=str(vid_req_id) if vid_req_id else None,
+                        parent_vendor_task_id=draft_task_id_param,
+                        media_count=1,
+                        duration_sec=vid_dur_for_audit,
+                        output_summary=result_entry.get("url")
+                        or (prompt or f"样片升清({eff_resolution})")[:120],
+                        output_payload={
+                            "url": result_entry.get("url"),
+                            "thumbnail_url": result_entry.get("thumbnail_url"),
+                            "last_frame_url": result_entry.get("last_frame_url"),
+                            "duration": eff_result_dur,
+                            "resolution": eff_resolution,
+                            "ratio": result_entry.get("ratio"),
+                            "is_draft": bool(eff_is_draft),
+                        },
+                    )
+                except BaseException as post_exc:
+                    is_cancel = isinstance(
+                        post_exc, (ExecutionCancelledError, asyncio.CancelledError)
+                    )
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await vid_audit.finish(
+                            status="cancelled" if is_cancel else "failed",
+                            usage=vid_usage_pre,
+                            vendor_task_id=str(vid_vtid or vid_vtid_pre)
+                            if (vid_vtid or vid_vtid_pre)
+                            else None,
+                            vendor_request_id=str(vid_req_id) if vid_req_id else None,
+                            parent_vendor_task_id=draft_task_id_param,
+                            media_count=1,
+                            duration_sec=vid_dur_for_audit,
+                            error=post_exc,
+                        )
+                    raise
                 node.summary = f"视频 v{next_ver}: {(prompt or f'样片升清({eff_resolution})')[:80]}"
 
             elif node.node_type == "audio":
@@ -5271,11 +5626,67 @@ async def execute_node_directly(
                     watermark=watermark,
                     params={"watermark": watermark_cfg},
                 )
-                res = await provider.generate_audio(
-                    audio_req,
-                    on_progress=on_progress,
+                if is_sa15 and audio_task_type == "dubbing":
+                    aud_action = "tts_dub"
+                elif is_sa15 and audio_task_type == "separate":
+                    aud_action = "audio_separate"
+                elif is_voice_purpose:
+                    aud_action = "tts_generate"
+                else:
+                    aud_action = f"audio_{purpose_val or 'generate'}"
+                aud_audit = await begin_audit(
+                    category="audio",
+                    provider=getattr(provider, "provider_name", None),
+                    model_id=model_id,
+                    action=aud_action,
+                    input_summary=prompt or purpose_val,
+                    input_payload={
+                        "prompt": tts_text,
+                        "refs": {
+                            "audios": merged_audio_refs,
+                            "video": ref_video_for_audio if is_sa15 else None,
+                            "image": final_audio_ref_image,
+                        },
+                    },
+                    params={
+                        "audio_task_type": audio_task_type if is_sa15 else None,
+                        "purpose": purpose_val,
+                        "voice_id": voice_id_val,
+                        "audio_format": audio_fmt,
+                        "sample_rate": sample_rate_val,
+                        "enable_subtitle": effective_enable_subtitle,
+                        "include_video": include_video_flag,
+                        "dubbing_config": dubbing_cfg,
+                        "watermark": watermark,
+                    },
                 )
+                active_audit_handle = aud_audit
+                try:
+                    with aud_audit.bind():
+                        res = await provider.generate_audio(
+                            audio_req,
+                            on_progress=on_progress,
+                        )
+                except BaseException as exc:
+                    is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await aud_audit.finish(
+                            status="cancelled" if is_cancel else "failed",
+                            error=exc,
+                        )
+                    raise
                 res_meta = dict(res.metadata or {})
+                aud_usage = res_meta.get("usage") if isinstance(res_meta.get("usage"), dict) else None
+                aud_vtid = (
+                    getattr(res, "vendor_task_id", None)
+                    or res_meta.get("vendor_task_id")
+                    or res_meta.get("id")
+                )
+                aud_req_id = (
+                    getattr(res, "vendor_request_id", None)
+                    or res_meta.get("request_id")
+                    or res_meta.get("log_id")
+                )
                 raw_audio_subtitle = res_meta.get("subtitle")
                 srt_tgt = str(res_meta.get("subtitle_srt") or "").strip()
                 srt_src = str(res_meta.get("subtitle_source_srt") or "").strip()
@@ -5292,175 +5703,252 @@ async def execute_node_directly(
                 elif srt_src:
                     raw_audio_subtitle_srt = f"# 音频源语言字幕 (SRT 时间轴)\n\n{srt_src}\n"
                 vendor_audio_duration = res_meta.get("duration")
-                result_entry = await _persist_media_result(
-                    db,
-                    node,
-                    storage,
-                    res.media_url,
-                    res.media_bytes,
-                    res.mime_type,
-                    owner_user_id=owner_user_id,
-                    prompt=prompt,
-                )
-                if is_voice_purpose:
-                    result_entry["transcript"] = prompt
-                result_entry["purpose"] = purpose_val
-                result_entry["watermark"] = watermark
-                result_entry["model_id"] = res.model_id or model_id
-                if srt_tgt:
-                    result_entry["subtitle_srt"] = srt_tgt
-                if srt_src:
-                    result_entry["subtitle_source_srt"] = srt_src
-                compact_sub = _compact_audio_subtitle_payload(raw_audio_subtitle)
-                if compact_sub:
-                    result_entry["subtitle"] = compact_sub
-                if res_meta.get("track_type"):
-                    result_entry["track_type"] = res_meta["track_type"]
-                if res_meta.get("track_description"):
-                    result_entry["track_description"] = res_meta["track_description"]
-                aud_dur_sec = await _resolve_audio_duration_seconds(
-                    vendor_audio_duration,
-                    audio_bytes=res.media_bytes,
-                    audio_url=result_entry.get("url") or res.media_url,
-                    mime_type=res.mime_type or f"audio/{audio_fmt}",
-                    prompt=prompt,
-                    db=db,
-                    node=node,
-                    storage=storage,
-                    owner_user_id=owner_user_id,
-                )
-                raw_audio_duration = aud_dur_sec
-                result_entry["duration"] = aud_dur_sec
-
-                # Mirror extra separated audio stems (#2..#6) from Seed Audio 1.5
-                stem_purpose_map = {
-                    "speaker": "voice",
-                    "bgm": "music",
-                    "sfx": "sfx",
-                }
-                partial_stem_errors: list[str] = []
-                for stem_idx_raw, stem_item in enumerate(
-                    list(res_meta.get("extra_audios") or [])[:5], start=2
+                aud_media_count = 1 + len(list(getattr(res, "extra_media_urls", None) or []))
+                vendor_dur_for_audit: float | None = None
+                for raw_ad_pre in (
+                    res_meta.get("duration"),
+                    res_meta.get("original_duration"),
                 ):
-                    if not isinstance(stem_item, dict):
-                        continue
-                    s_url = str(stem_item.get("url") or "").strip()
-                    if not s_url:
-                        continue
-                    try:
-                        s_entry = await _persist_media_result(
-                            db,
-                            node,
-                            storage,
-                            s_url,
-                            None,
-                            res.mime_type,
-                            owner_user_id=owner_user_id,
-                            prompt=prompt,
-                        )
-                        s_track_type = str(stem_item.get("type") or "").strip()
-                        s_entry["purpose"] = stem_purpose_map.get(s_track_type.lower(), "voice")
-                        s_entry["audio_task_type"] = "generate"
-                        s_entry["model_id"] = res.model_id or model_id
-                        s_entry["watermark"] = watermark
-                        s_entry["track_type"] = s_track_type
-                        s_entry["track_description"] = str(
-                            stem_item.get("description") or ""
-                        ).strip()
+                    if raw_ad_pre is not None and not isinstance(raw_ad_pre, bool):
+                        try:
+                            afv_pre = float(raw_ad_pre)
+                            if math.isfinite(afv_pre) and afv_pre > 0:
+                                vendor_dur_for_audit = (
+                                    round(afv_pre / 1000.0, 2)
+                                    if afv_pre > 3600.0
+                                    else round(afv_pre, 2)
+                                )
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                aud_dur_for_audit: float | None = vendor_dur_for_audit
+                eff_aud_usage: dict[str, Any] | None = aud_usage
+                if (
+                    not eff_aud_usage
+                    and vendor_dur_for_audit is not None
+                    and vendor_dur_for_audit > 0
+                ):
+                    eff_aud_usage = {"duration": vendor_dur_for_audit}
+                try:
+                    result_entry = await _persist_media_result(
+                        db,
+                        node,
+                        storage,
+                        res.media_url,
+                        res.media_bytes,
+                        res.mime_type,
+                        owner_user_id=owner_user_id,
+                        prompt=prompt,
+                    )
+                    if is_voice_purpose:
+                        result_entry["transcript"] = prompt
+                    result_entry["purpose"] = purpose_val
+                    result_entry["watermark"] = watermark
+                    result_entry["model_id"] = res.model_id or model_id
+                    if srt_tgt:
+                        result_entry["subtitle_srt"] = srt_tgt
+                    if srt_src:
+                        result_entry["subtitle_source_srt"] = srt_src
+                    compact_sub = _compact_audio_subtitle_payload(raw_audio_subtitle)
+                    if compact_sub:
+                        result_entry["subtitle"] = compact_sub
+                    if res_meta.get("track_type"):
+                        result_entry["track_type"] = res_meta["track_type"]
+                    if res_meta.get("track_description"):
+                        result_entry["track_description"] = res_meta["track_description"]
+                    aud_dur_sec, aud_dur_source = await _resolve_audio_duration_with_source(
+                        vendor_audio_duration,
+                        audio_bytes=res.media_bytes,
+                        audio_url=result_entry.get("url") or res.media_url,
+                        mime_type=res.mime_type or f"audio/{audio_fmt}",
+                        prompt=prompt,
+                        db=db,
+                        node=node,
+                        storage=storage,
+                        owner_user_id=owner_user_id,
+                    )
+                    raw_audio_duration = aud_dur_sec
+                    result_entry["duration"] = aud_dur_sec
+                    if (
+                        aud_dur_for_audit is None
+                        and aud_dur_source in ("vendor", "probed")
+                        and aud_dur_sec is not None
+                        and not isinstance(aud_dur_sec, bool)
+                    ):
+                        try:
+                            afv_res = float(aud_dur_sec)
+                            if math.isfinite(afv_res) and afv_res > 0:
+                                aud_dur_for_audit = (
+                                    round(afv_res / 1000.0, 2)
+                                    if afv_res > 3600.0
+                                    else round(afv_res, 2)
+                                )
+                        except (TypeError, ValueError):
+                            pass
 
-                        stem_dur = aud_dur_sec
-                        s_persisted_url = str(s_entry.get("url") or "").strip()
-                        if s_persisted_url and (
-                            s_persisted_url.startswith("data:")
-                            or _is_local_storage_backed(s_entry, s_persisted_url, storage)
-                        ):
-                            stem_bytes = await _load_media_bytes_for_processing(
-                                s_persisted_url,
-                                db=db,
-                                node=node,
-                                storage=storage,
-                                requester_user_id=owner_user_id,
+                    # Mirror extra separated audio stems (#2..#6) from Seed Audio 1.5
+                    stem_purpose_map = {
+                        "speaker": "voice",
+                        "bgm": "music",
+                        "sfx": "sfx",
+                    }
+                    partial_stem_errors: list[str] = []
+                    for stem_idx_raw, stem_item in enumerate(
+                        list(res_meta.get("extra_audios") or [])[:5], start=2
+                    ):
+                        if not isinstance(stem_item, dict):
+                            continue
+                        s_url = str(stem_item.get("url") or "").strip()
+                        if not s_url:
+                            continue
+                        try:
+                            s_entry = await _persist_media_result(
+                                db,
+                                node,
+                                storage,
+                                s_url,
+                                None,
+                                res.mime_type,
+                                owner_user_id=owner_user_id,
+                                prompt=prompt,
                             )
-                            if stem_bytes:
-                                stem_dur = await _resolve_audio_duration_seconds(
-                                    None,
-                                    audio_bytes=stem_bytes,
-                                    audio_url=None,
-                                    mime_type=str(
-                                        s_entry.get("mime_type")
-                                        or res.mime_type
-                                        or f"audio/{audio_fmt}"
-                                    ),
-                                    prompt="",
+                            s_track_type = str(stem_item.get("type") or "").strip()
+                            s_entry["purpose"] = stem_purpose_map.get(s_track_type.lower(), "voice")
+                            s_entry["audio_task_type"] = "generate"
+                            s_entry["model_id"] = res.model_id or model_id
+                            s_entry["watermark"] = watermark
+                            s_entry["track_type"] = s_track_type
+                            s_entry["track_description"] = str(
+                                stem_item.get("description") or ""
+                            ).strip()
+
+                            stem_dur = aud_dur_sec
+                            s_persisted_url = str(s_entry.get("url") or "").strip()
+                            if s_persisted_url and (
+                                s_persisted_url.startswith("data:")
+                                or _is_local_storage_backed(s_entry, s_persisted_url, storage)
+                            ):
+                                stem_bytes = await _load_media_bytes_for_processing(
+                                    s_persisted_url,
                                     db=db,
                                     node=node,
                                     storage=storage,
-                                    owner_user_id=owner_user_id,
-                                    fallback_duration=aud_dur_sec,
+                                    requester_user_id=owner_user_id,
                                 )
-                        s_entry["duration"] = stem_dur
-                        extra_audio_stem_entries.append(s_entry)
-                    except Exception as stem_exc:
-                        logger.warning(
-                            "Failed to mirror Seed Audio 1.5 extra stem #%d for node %s: %s",
-                            stem_idx_raw,
-                            node_id,
-                            stem_exc,
-                        )
-                        partial_stem_errors.append(f"分轨 #{stem_idx_raw} 转存失败: {stem_exc}")
-                if partial_stem_errors:
-                    result_entry["partial_stem_errors"] = partial_stem_errors
-
-                # Mirror dubbed / re-voiced output video from Seed Audio 1.5 (dubbing / TV2A / TAV2A)
-                out_dub_vid_url = str(res_meta.get("video_url") or "").strip()
-                if out_dub_vid_url:
-                    try:
-                        clean_vid_path = out_dub_vid_url.split("?", 1)[0].strip().lower()
-                        dub_vid_mime = (
-                            "video/quicktime" if clean_vid_path.endswith(".mov") else "video/mp4"
-                        )
-                        dub_vid_prompt = (
-                            prompt
-                            or f"翻配视频 ({(dubbing_cfg or {}).get('target_language', '')})"
-                        )
-                        persist_sig_params = inspect.signature(_persist_media_result).parameters
-                        has_var_kw = any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in persist_sig_params.values()
-                        )
-                        persist_vid_kwargs: dict[str, Any] = {}
-                        if has_var_kw or "media_type_override" in persist_sig_params:
-                            persist_vid_kwargs["media_type_override"] = "video"
-                        if has_var_kw or "max_mirror_bytes" in persist_sig_params:
-                            persist_vid_kwargs["max_mirror_bytes"] = 512 * 1024 * 1024
-                        dubbed_video_entry = await _persist_media_result(
-                            db,
-                            node,
-                            storage,
-                            out_dub_vid_url,
-                            None,
-                            dub_vid_mime,
-                            owner_user_id=owner_user_id,
-                            prompt=dub_vid_prompt,
-                            **persist_vid_kwargs,
-                        )
-                        dubbed_video_entry["model_id"] = res.model_id or model_id
-                        dubbed_video_entry["duration"] = aud_dur_sec
-                        dubbed_video_entry["watermark"] = watermark
-                        if audio_task_type == "dubbing" and dubbing_cfg:
-                            dubbed_video_title_suffix = (
-                                f"翻配视频 ({dubbing_cfg.get('target_language', 'en')})"
+                                if stem_bytes:
+                                    stem_dur = await _resolve_audio_duration_seconds(
+                                        None,
+                                        audio_bytes=stem_bytes,
+                                        audio_url=None,
+                                        mime_type=str(
+                                            s_entry.get("mime_type")
+                                            or res.mime_type
+                                            or f"audio/{audio_fmt}"
+                                        ),
+                                        prompt="",
+                                        db=db,
+                                        node=node,
+                                        storage=storage,
+                                        owner_user_id=owner_user_id,
+                                        fallback_duration=aud_dur_sec,
+                                    )
+                            s_entry["duration"] = stem_dur
+                            extra_audio_stem_entries.append(s_entry)
+                        except Exception as stem_exc:
+                            logger.warning(
+                                "Failed to mirror Seed Audio 1.5 extra stem #%d for node %s: %s",
+                                stem_idx_raw,
+                                node_id,
+                                stem_exc,
                             )
-                        else:
-                            dubbed_video_title_suffix = "配音视频"
-                    except Exception as vid_exc:
-                        logger.warning(
-                            "Failed to mirror Seed Audio 1.5 dubbed video for node %s: %s",
-                            node_id,
-                            vid_exc,
+                            partial_stem_errors.append(f"分轨 #{stem_idx_raw} 转存失败: {stem_exc}")
+                    if partial_stem_errors:
+                        result_entry["partial_stem_errors"] = partial_stem_errors
+
+                    # Mirror dubbed / re-voiced output video from Seed Audio 1.5 (dubbing / TV2A / TAV2A)
+                    out_dub_vid_url = str(res_meta.get("video_url") or "").strip()
+                    if out_dub_vid_url:
+                        try:
+                            clean_vid_path = out_dub_vid_url.split("?", 1)[0].strip().lower()
+                            dub_vid_mime = (
+                                "video/quicktime" if clean_vid_path.endswith(".mov") else "video/mp4"
+                            )
+                            dub_vid_prompt = (
+                                prompt
+                                or f"翻配视频 ({(dubbing_cfg or {}).get('target_language', '')})"
+                            )
+                            persist_sig_params = inspect.signature(_persist_media_result).parameters
+                            has_var_kw = any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in persist_sig_params.values()
+                            )
+                            persist_vid_kwargs: dict[str, Any] = {}
+                            if has_var_kw or "media_type_override" in persist_sig_params:
+                                persist_vid_kwargs["media_type_override"] = "video"
+                            if has_var_kw or "max_mirror_bytes" in persist_sig_params:
+                                persist_vid_kwargs["max_mirror_bytes"] = 512 * 1024 * 1024
+                            dubbed_video_entry = await _persist_media_result(
+                                db,
+                                node,
+                                storage,
+                                out_dub_vid_url,
+                                None,
+                                dub_vid_mime,
+                                owner_user_id=owner_user_id,
+                                prompt=dub_vid_prompt,
+                                **persist_vid_kwargs,
+                            )
+                            dubbed_video_entry["model_id"] = res.model_id or model_id
+                            dubbed_video_entry["duration"] = aud_dur_sec
+                            dubbed_video_entry["watermark"] = watermark
+                            if audio_task_type == "dubbing" and dubbing_cfg:
+                                dubbed_video_title_suffix = (
+                                    f"翻配视频 ({dubbing_cfg.get('target_language', 'en')})"
+                                )
+                            else:
+                                dubbed_video_title_suffix = "配音视频"
+                        except Exception as vid_exc:
+                            logger.warning(
+                                "Failed to mirror Seed Audio 1.5 dubbed video for node %s: %s",
+                                node_id,
+                                vid_exc,
+                            )
+                            dubbed_video_entry = None
+                            result_entry["dubbed_video_error"] = f"翻配/配音视频转存失败: {vid_exc}"
+                    await aud_audit.finish(
+                        status="success",
+                        usage=eff_aud_usage,
+                        vendor_task_id=str(aud_vtid) if aud_vtid else None,
+                        vendor_request_id=str(aud_req_id) if aud_req_id else None,
+                        media_count=aud_media_count,
+                        duration_sec=aud_dur_for_audit,
+                        output_summary=result_entry.get("url") or (prompt or purpose_val)[:120],
+                        output_payload={
+                            "url": result_entry.get("url"),
+                            "duration": aud_dur_sec,
+                            "extra_stems": len(extra_audio_stem_entries),
+                            "dubbed_video_url": (
+                                dubbed_video_entry.get("url")
+                                if dubbed_video_entry is not None
+                                else None
+                            ),
+                        },
+                    )
+                except BaseException as post_exc:
+                    is_cancel = isinstance(
+                        post_exc, (ExecutionCancelledError, asyncio.CancelledError)
+                    )
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await aud_audit.finish(
+                            status="cancelled" if is_cancel else "failed",
+                            usage=eff_aud_usage,
+                            vendor_task_id=str(aud_vtid) if aud_vtid else None,
+                            vendor_request_id=str(aud_req_id) if aud_req_id else None,
+                            media_count=aud_media_count,
+                            duration_sec=aud_dur_for_audit,
+                            error=post_exc,
                         )
-                        dubbed_video_entry = None
-                        result_entry["dubbed_video_error"] = f"翻配/配音视频转存失败: {vid_exc}"
+                    raise
                 node.summary = f"音频 v{next_ver}: {(prompt or purpose_val)[:80]}"
             else:
                 raise ValueError(f"Unsupported node_type: {node.node_type}")
@@ -6235,7 +6723,10 @@ async def execute_node_directly(
 
         return merged_output
 
-    except (NodeLockBusyError, NodeLockLostError):
+    except (NodeLockBusyError, NodeLockLostError) as lock_exc:
+        if active_audit_handle is not None:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await active_audit_handle.finish(status="failed", error=lock_exc)
         try:
             await db.rollback()
         except Exception:
@@ -6276,9 +6767,15 @@ async def execute_node_directly(
                     },
                 ),
             )
+        if active_audit_handle is not None:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await active_audit_handle.finish(status="cancelled", error=exc)
         raise
 
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as c_exc:
+        if active_audit_handle is not None:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await active_audit_handle.finish(status="cancelled", error=c_exc)
         try:
             await db.rollback()
             fresh_node = await db.get(CanvasNode, node_id)
@@ -6301,6 +6798,9 @@ async def execute_node_directly(
         raise
 
     except Exception as exc:
+        if active_audit_handle is not None:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await active_audit_handle.finish(status="failed", error=exc)
         try:
             await db.rollback()
             fresh_node = await db.get(CanvasNode, node_id)
@@ -6323,6 +6823,8 @@ async def execute_node_directly(
         )
         raise
     finally:
+        with contextlib.suppress(Exception):
+            audit_stack.close()
         stop_renew.set()
         renew_task.cancel()
         try:

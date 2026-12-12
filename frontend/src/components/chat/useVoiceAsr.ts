@@ -398,7 +398,31 @@ export function useVoiceAsr({
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      if (ev.code === 4401 || ev.code === 4403) {
+        if (speechRecRef.current) {
+          const rec = speechRecRef.current;
+          speechRecRef.current = null;
+          rec.onresult = null;
+          rec.onend = null;
+          rec.onerror = null;
+          try {
+            rec.stop();
+          } catch {
+            // ignore
+          }
+        }
+        hardCleanupStreaming();
+        setDictating(false);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent(
+              ev.code === 4401 ? 'lumen:auth-unauthorized' : 'lumen:password-change-required',
+            ),
+          );
+        }
+        return;
+      }
       if (wsRef.current === ws) {
         const wasGracefulClosing = closingGracefullyRef.current;
         hardCleanupStreaming();

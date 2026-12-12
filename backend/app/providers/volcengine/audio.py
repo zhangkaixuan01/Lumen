@@ -316,6 +316,49 @@ def decode_sauc_response(raw: bytes) -> dict[str, Any]:
     return result
 
 
+def _extract_http_request_id(resp: Any, body: Any = None) -> str | None:
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        for hdr in ("x-request-id", "X-Request-Id", "X-Tt-Logid", "x-tt-logid"):
+            val = headers.get(hdr)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if isinstance(body, dict):
+        for key in ("request_id", "log_id", "reqid", "id"):
+            raw_id = body.get(key)
+            if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) and str(raw_id).strip():
+                return str(raw_id).strip()
+    return None
+
+
+def _attach_audio_err_meta(
+    exc: Exception,
+    *,
+    request_id: str | None = None,
+    status_code: int | None = None,
+    code: Any = None,
+) -> Exception:
+    if request_id:
+        try:
+            if not getattr(exc, "vendor_request_id", None):
+                exc.vendor_request_id = request_id  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if status_code is not None:
+        try:
+            if getattr(exc, "status_code", None) is None:
+                exc.status_code = status_code  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if code is not None and not isinstance(code, bool) and str(code).strip():
+        try:
+            if not getattr(exc, "code", None):
+                exc.code = str(code).strip()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return exc
+
+
 class VolcengineAudioProvider(AudioProvider):
     provider_name = "volcengine"
 
@@ -700,8 +743,11 @@ class VolcengineAudioProvider(AudioProvider):
             except ValueError:
                 body = resp.text
 
+            req_id = _extract_http_request_id(resp, body)
+
             if resp.status_code >= 400 or (isinstance(body, dict) and body.get("error")):
                 err_obj = body.get("error") if isinstance(body, dict) else None
+                err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
                 raw_err_msg = (
                     f"{err_obj.get('code', '')}: {err_obj.get('message', '')}".strip(": ")
                     if isinstance(err_obj, dict)
@@ -712,13 +758,27 @@ class VolcengineAudioProvider(AudioProvider):
                     model_id=payload["model"],
                 )
                 if translated is not None:
-                    raise translated
-                raise RuntimeError(
-                    f"火山方舟 Seed Audio 1.5 调用失败（HTTP {resp.status_code}）：{raw_err_msg}"
+                    raise _attach_audio_err_meta(
+                        translated,
+                        request_id=req_id,
+                        status_code=resp.status_code,
+                        code=err_code,
+                    )
+                raise _attach_audio_err_meta(
+                    RuntimeError(
+                        f"火山方舟 Seed Audio 1.5 调用失败（HTTP {resp.status_code}）：{raw_err_msg}"
+                    ),
+                    request_id=req_id,
+                    status_code=resp.status_code,
+                    code=err_code,
                 )
 
             if not isinstance(body, dict):
-                raise RuntimeError("火山方舟 Seed Audio 1.5 返回了无法解析的响应格式")
+                raise _attach_audio_err_meta(
+                    RuntimeError("火山方舟 Seed Audio 1.5 返回了无法解析的响应格式"),
+                    request_id=req_id,
+                    status_code=resp.status_code,
+                )
 
             content_out = body.get("content") if isinstance(body.get("content"), dict) else {}
             audios_raw = content_out.get("audios") if isinstance(content_out.get("audios"), list) else []
@@ -726,7 +786,11 @@ class VolcengineAudioProvider(AudioProvider):
                 a for a in audios_raw if isinstance(a, dict) and str(a.get("url") or "").strip()
             ]
             if not audios:
-                raise RuntimeError("火山方舟 Seed Audio 1.5 生成成功但未返回音频地址")
+                raise _attach_audio_err_meta(
+                    RuntimeError("火山方舟 Seed Audio 1.5 生成成功但未返回音频地址"),
+                    request_id=req_id,
+                    status_code=resp.status_code,
+                )
 
             if on_progress:
                 await on_progress(82, "音频生成完成，正在拉取字幕并转存至对象存储...")
@@ -884,7 +948,7 @@ class VolcengineAudioProvider(AudioProvider):
         out_fmt = str(body.get("output_format") or payload["output_format"]).strip().lower()
 
         meta: dict[str, Any] = {
-            "request_id": body.get("id"),
+            "request_id": req_id or body.get("id"),
             "duration": duration_sec,
             "original_duration": orig_duration_sec,
             "usage": usage_obj,
@@ -919,6 +983,7 @@ class VolcengineAudioProvider(AudioProvider):
             vendor_task_id=str(body.get("id") or "") or None,
             extra_media_urls=[a["url"] for a in extra_audios],
             metadata=meta,
+            vendor_request_id=req_id,
         )
 
     async def generate_audio(
@@ -941,11 +1006,14 @@ class VolcengineAudioProvider(AudioProvider):
 
         async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
             resp = await client.post(AUDIO_CREATE_URL, headers=headers, json=payload)
+            tts_req_id = _extract_http_request_id(resp)
             if resp.status_code >= 400:
                 err_detail = ""
                 try:
                     err_json = resp.json()
                     if isinstance(err_json, dict):
+                        if not tts_req_id:
+                            tts_req_id = _extract_http_request_id(resp, err_json)
                         err_detail = str(
                             err_json.get("message")
                             or err_json.get("error")
@@ -955,21 +1023,43 @@ class VolcengineAudioProvider(AudioProvider):
                 except ValueError:
                     err_detail = resp.text[:300].strip()
                 if err_detail:
-                    raise RuntimeError(
-                        f"Volcengine audio generation HTTP {resp.status_code}: {err_detail}"
+                    raise _attach_audio_err_meta(
+                        RuntimeError(
+                            f"Volcengine audio generation HTTP {resp.status_code}: {err_detail}"
+                        ),
+                        request_id=tts_req_id,
+                        status_code=resp.status_code,
                     )
-                resp.raise_for_status()
+                try:
+                    resp.raise_for_status()
+                except Exception as status_exc:
+                    _attach_audio_err_meta(
+                        status_exc, request_id=tts_req_id, status_code=resp.status_code
+                    )
+                    raise
             body = resp.json()
 
+        tts_req_id = tts_req_id or _extract_http_request_id(resp, body)
         code = body.get("code")
         if code not in (None, 0):
-            raise RuntimeError(f"Volcengine audio generation failed (code={code}): {body.get('message')}")
+            raise _attach_audio_err_meta(
+                RuntimeError(
+                    f"Volcengine audio generation failed (code={code}): {body.get('message')}"
+                ),
+                request_id=tts_req_id,
+                status_code=resp.status_code,
+                code=code,
+            )
 
         audio_b64 = body.get("audio") or body.get("data")
         audio_bytes = base64.b64decode(audio_b64) if audio_b64 else None
         audio_url = None if audio_bytes else body.get("url")
         if not audio_bytes and not audio_url:
-            raise RuntimeError("Volcengine audio generation succeeded without audio bytes or URL.")
+            raise _attach_audio_err_meta(
+                RuntimeError("Volcengine audio generation succeeded without audio bytes or URL."),
+                request_id=tts_req_id,
+                status_code=resp.status_code,
+            )
 
         if on_progress:
             await on_progress(85, "音频生成完成，正在转存至对象存储...")
@@ -985,8 +1075,10 @@ class VolcengineAudioProvider(AudioProvider):
                 "duration": body.get("duration"),
                 "original_duration": body.get("original_duration"),
                 "subtitle": body.get("subtitle"),
-                "log_id": resp.headers.get("X-Tt-Logid"),
+                "log_id": resp.headers.get("X-Tt-Logid") or tts_req_id,
+                "request_id": tts_req_id,
             },
+            vendor_request_id=tts_req_id,
         )
 
     async def stream_transcribe(
@@ -1057,6 +1149,8 @@ class VolcengineAudioProvider(AudioProvider):
             open_timeout=10,
             close_timeout=5,
         ) as ws:
+            ws_resp = getattr(ws, "response", None)
+            ws_log_id = _extract_http_request_id(ws_resp) if ws_resp is not None else None
             seq = 1
             await ws.send(encode_sauc_full_request(seq, init_payload))
             seq += 1
@@ -1066,7 +1160,11 @@ class VolcengineAudioProvider(AudioProvider):
             if isinstance(ack_raw, bytes):
                 ack = decode_sauc_response(ack_raw)
                 if ack["code"] != 0:
-                    raise RuntimeError(f"Volcengine ASR handshake failed: {ack}")
+                    raise _attach_audio_err_meta(
+                        RuntimeError(f"Volcengine ASR handshake failed: {ack}"),
+                        request_id=ws_log_id,
+                        code=ack["code"],
+                    )
 
             async def _sender() -> None:
                 nonlocal seq
@@ -1088,7 +1186,11 @@ class VolcengineAudioProvider(AudioProvider):
                         continue
                     parsed = decode_sauc_response(raw_msg)
                     if parsed["code"] != 0:
-                        raise RuntimeError(f"Volcengine ASR error: {parsed}")
+                        raise _attach_audio_err_meta(
+                            RuntimeError(f"Volcengine ASR error: {parsed}"),
+                            request_id=ws_log_id,
+                            code=parsed["code"],
+                        )
                     msg_body = parsed.get("payload_msg") or {}
                     raw_res = msg_body.get("result") if isinstance(msg_body, dict) else None
                     if isinstance(raw_res, list):
@@ -1102,7 +1204,15 @@ class VolcengineAudioProvider(AudioProvider):
                     text = str(res.get("text") or "")
                     utterances = res.get("utterances") if isinstance(res.get("utterances"), list) else []
                     additions = res.get("additions")
-                    log_id = additions.get("log_id") if isinstance(additions, dict) else None
+                    raw_add_log_id = additions.get("log_id") if isinstance(additions, dict) else None
+                    clean_add_log_id = (
+                        str(raw_add_log_id).strip()
+                        if isinstance(raw_add_log_id, (str, int))
+                        and not isinstance(raw_add_log_id, bool)
+                        and str(raw_add_log_id).strip()
+                        else None
+                    )
+                    log_id = clean_add_log_id or ws_log_id
                     if text or parsed["is_last_package"]:
                         yield ASRTranscriptChunk(
                             text=text,

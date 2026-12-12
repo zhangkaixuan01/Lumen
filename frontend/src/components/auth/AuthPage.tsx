@@ -1,14 +1,13 @@
 import { type FormEvent, useId, useState } from 'react';
 import { ArrowLeft, Check, Eye, EyeOff, Sparkles } from 'lucide-react';
+import { continueAfterAuth } from '@/components/auth/postAuthRedirect';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { Button, Input, SegmentedControl } from '@/components/ui';
-import { fetchProviderSettingsApi, loginUser, registerUser } from '@/lib/api';
-import { continuePromptIntoCanvas } from '@/lib/continueToCanvas';
+import { loginUser, registerUser } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 const ALPHANUMERIC_RE = /^[A-Za-z0-9]+$/;
 
@@ -17,14 +16,9 @@ export function AuthPage() {
   const setAuthMode = useAuthStore((s) => s.setAuthMode);
   const pendingIntent = useAuthStore((s) => s.pendingIntent);
   const setPendingIntent = useAuthStore((s) => s.setPendingIntent);
-  const consumePendingIntent = useAuthStore((s) => s.consumePendingIntent);
   const setSession = useAuthStore((s) => s.setSession);
 
   const enterAuth = useCanvasStore((s) => s.enterAuth);
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
-  const enterSharedCanvas = useCanvasStore((s) => s.enterSharedCanvas);
-  const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
-  const createAndOpenCanvas = useCanvasStore((s) => s.createAndOpenCanvas);
   const goHome = useCanvasStore((s) => s.goHome);
 
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
@@ -98,87 +92,19 @@ export function AuthPage() {
 
     setSession(authRes.access_token, authRes.user);
 
-    // Seamlessly resume user's pending operation across all 5 post-auth branches
-    try {
-      const intent = consumePendingIntent();
-      if (intent?.type === 'submit_prompt') {
-        const runPromptContinuation = async () => {
-          await continuePromptIntoCanvas({
-            prompt: intent.prompt,
-            attachedName: intent.attachedName,
-            uploadedFiles: intent.uploadedFiles,
-            modelId: intent.modelId,
-            modelLabel: intent.modelLabel,
-            thinkingEffort: intent.thinkingEffort,
-            webSearch: intent.webSearch,
-          });
-        };
-        let deepseekEnabled = true;
-        try {
-          const prov = await fetchProviderSettingsApi();
-          deepseekEnabled = Boolean(prov.deepseek_enabled);
-          useRuntimeStore.getState().setProviderStatus({
-            loaded: true,
-            deepseekEnabled,
-            arkEnabled: Boolean(prov.ark_enabled),
-            speechEnabled: Boolean(prov.speech_enabled),
-            dashscopeEnabled: Boolean(prov.dashscope_enabled),
-          });
-        } catch {
-          deepseekEnabled = true;
-        }
+    // If initial password change is required, preserve pendingIntent and defer protected APIs
+    // until ForceChangePasswordModal completes.
+    if (authRes.user.must_change_password) {
+      setSubmitting(false);
+      return;
+    }
 
-        if (!deepseekEnabled) {
-          useRuntimeStore.getState().setPendingByokAction(async () => {
-            try {
-              await runPromptContinuation();
-            } catch (err) {
-              useRuntimeStore
-                .getState()
-                .showToast(
-                  err instanceof Error ? err.message : t.workspace.toastCreateFailed,
-                  'warning',
-                );
-            }
-          });
-          goHome();
-          useRuntimeStore.getState().openSettingsModal(true, 'providers');
-        } else {
-          await runPromptContinuation();
-        }
-      } else if (intent?.type === 'open_share') {
-        enterSharedCanvas(intent.canvasId);
-      } else if (intent?.type === 'enter_workspace') {
-        enterWorkspace();
-      } else if (intent?.type === 'enter_canvas') {
-        if (intent.canvasId) {
-          try {
-            await openCanvasInWorkspace(intent.canvasId);
-          } catch {
-            await createAndOpenCanvas({
-              title: t.workspace.untitledCanvas,
-              spaceType: 'personal',
-              folderId: null,
-            });
-          }
-        } else {
-          await createAndOpenCanvas({
-            title: t.workspace.untitledCanvas,
-            spaceType: 'personal',
-            folderId: null,
-          });
-        }
-      } else {
-        goHome();
-      }
-    } catch (err) {
-      useRuntimeStore
-        .getState()
-        .showToast(
-          err instanceof Error ? err.message : t.workspace.toastCreateFailed,
-          'warning',
-        );
-      goHome();
+    // Seamlessly resume user's pending operation across all post-auth branches
+    try {
+      await continueAfterAuth({
+        untitledCanvasTitle: t.workspace.untitledCanvas,
+        createFailedToast: t.workspace.toastCreateFailed,
+      });
     } finally {
       setSubmitting(false);
     }
@@ -384,7 +310,7 @@ export function AuthPage() {
                     id={passwordId}
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={authMode === 'register' ? 6 : 1}
                     autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}

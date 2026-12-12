@@ -44,6 +44,7 @@ from app.orchestration.direct_runner import (
     NodeLockLostError,
     execute_node_directly,
 )
+from app.services.usage_audit import audit_scope
 from app.storage import get_storage_provider
 
 logger = logging.getLogger(__name__)
@@ -101,17 +102,25 @@ async def job_run_reception(
             return {"status": run.status, "run_id": run_id}
         run_cfg = dict((run.state or {}).get("run_config") or {})
         req_uid = user_id or run_cfg.get("requester_user_id")
+        run_client_ip = (run.state or {}).get("client_ip")
         models = await resolve_user_registry(db, req_uid)
         try:
-            res = await run_canvas_agent_session(
-                db=db,
-                run=run,
-                models=models,
-                storage=get_storage_provider(),
-                requester_user_id=req_uid,
-                resume_reason=resume_reason,
-                allow_sandbox=False,
-            )
+            with audit_scope(
+                user_id=req_uid,
+                canvas_id=run.canvas_id,
+                thread_id=run.thread_id,
+                run_id=run_id,
+                client_ip=run_client_ip,
+            ):
+                res = await run_canvas_agent_session(
+                    db=db,
+                    run=run,
+                    models=models,
+                    storage=get_storage_provider(),
+                    requester_user_id=req_uid,
+                    resume_reason=resume_reason,
+                    allow_sandbox=False,
+                )
             # If a wake-up job briefly collided with a releasing lease, retry gently up to 4 times
             if res.get("status") == "lease_busy" and busy_retry < 4:
                 try:
@@ -310,7 +319,44 @@ async def job_run_reception(
 
 
 async def job_execute_generation_task(ctx: dict[str, Any], task_id: str) -> dict[str, Any]:
-    return await execute_generation_task(task_id=task_id)
+    task_uid: str | None = None
+    task_cid: str | None = None
+    task_nid: str | None = None
+    task_rid: str | None = None
+    task_tid: str | None = None
+    task_ip: str | None = None
+    try:
+        factory = get_session_factory()
+        async with factory() as db:
+            t_row = await db.get(TaskItem, task_id)
+            if t_row is not None:
+                task_cid = t_row.canvas_id
+                task_nid = t_row.target_node_id
+                task_rid = t_row.run_id
+                pl = dict(t_row.result_payload or {})
+                task_uid = pl.get("requester_user_id")
+                task_tid = pl.get("thread_id")
+                if t_row.run_id:
+                    parent_run = await db.get(AgentRun, t_row.run_id)
+                    if parent_run is not None:
+                        st = dict(parent_run.state or {})
+                        task_ip = st.get("client_ip")
+                        if not task_tid:
+                            task_tid = parent_run.thread_id
+                        if not task_uid:
+                            task_uid = (st.get("run_config") or {}).get("requester_user_id")
+    except Exception:
+        pass
+    with audit_scope(
+        user_id=task_uid,
+        canvas_id=task_cid,
+        node_id=task_nid,
+        thread_id=task_tid,
+        run_id=task_rid,
+        task_item_id=task_id,
+        client_ip=task_ip,
+    ):
+        return await execute_generation_task(task_id=task_id)
 
 
 async def job_execute_node_direct(
@@ -320,6 +366,7 @@ async def job_execute_node_direct(
     model_spec: str | None = None,
     params: dict[str, Any] | None = None,
     user_id: str | None = None,
+    client_ip: str | None = None,
 ) -> dict[str, Any]:
     """Manual fast-path execution ('自己写提示词') — executes prompt verbatim without Agent rewrite."""
     factory = get_session_factory()
@@ -329,19 +376,26 @@ async def job_execute_node_direct(
             return {"status": "not_found", "node_id": node_id}
         try:
             models = await resolve_user_registry(db, user_id)
-            output = await execute_node_directly(
-                db=db,
-                node=node,
-                prompt=prompt,
-                models=models,
-                storage=get_storage_provider(),
-                model_spec=model_spec,
-                params=params,
-                execution_mode="manual",
-                requester_user_id=user_id,
-                allow_sandbox=False,
-                inject_upstream_text=True,
-            )
+            with audit_scope(
+                user_id=user_id,
+                canvas_id=node.canvas_id,
+                node_id=node_id,
+                client_ip=client_ip,
+            ):
+                output = await execute_node_directly(
+                    db=db,
+                    node=node,
+                    prompt=prompt,
+                    models=models,
+                    storage=get_storage_provider(),
+                    model_spec=model_spec,
+                    params=params,
+                    execution_mode="manual",
+                    requester_user_id=user_id,
+                    allow_sandbox=False,
+                    inject_upstream_text=True,
+                    client_ip=client_ip,
+                )
             return {"status": "done", "node_id": node_id, "output": output}
         except (NodeLockBusyError, NodeLockLostError) as lock_exc:
             logger.info(
@@ -399,7 +453,7 @@ class WorkerSettings:
     on_shutdown = on_worker_shutdown
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     max_jobs = 30
-    job_timeout = 2100
+    job_timeout = int(getattr(get_settings(), "arq_job_timeout_seconds", 2100) or 2100)
     poll_delay = 0.05
     keep_result = 0
     health_check_key = "lumen:arq:health"

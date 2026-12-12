@@ -3,14 +3,15 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 
 /**
- * Synchronizes URL hash routes (`#share/<id>`, `#canvas/<id>`, `#workspace`, `#login`, `#register`, `#`),
+ * Synchronizes URL hash routes (`#share/<id>`, `#canvas/<id>`, `#workspace`, `#/audit`, `#login`, `#register`, `#`),
  * hydrates authenticated `#canvas/<id>` deep links, and enforces the protected-view auth guard.
  */
-export function useHashRouter(isAuthenticated: boolean) {
+export function useHashRouter(isAuthenticated: boolean, mustChangePassword = false) {
   const currentView = useCanvasStore((s) => s.currentView);
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const enterAuth = useCanvasStore((s) => s.enterAuth);
   const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
+  const enterAudit = useCanvasStore((s) => s.enterAudit);
   const enterSharedCanvas = useCanvasStore((s) => s.enterSharedCanvas);
   const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
   const applyCanvasDeepLinkParams = useCanvasStore((s) => s.applyCanvasDeepLinkParams);
@@ -21,7 +22,7 @@ export function useHashRouter(isAuthenticated: boolean) {
 
   // Hydrate direct deep link `#canvas/<id>?node=<nid>&thread=<tid>` once authenticated
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || mustChangePassword) return;
     const hash = window.location.hash;
     if (hash.startsWith('#canvas/')) {
       const rawTarget = hash.slice('#canvas/'.length);
@@ -36,11 +37,22 @@ export function useHashRouter(isAuthenticated: boolean) {
         applyCanvasDeepLinkParams(rawQuery);
       }
     }
-  }, [isAuthenticated, activeCanvasId, openCanvasInWorkspace, applyCanvasDeepLinkParams]);
+  }, [
+    isAuthenticated,
+    mustChangePassword,
+    activeCanvasId,
+    openCanvasInWorkspace,
+    applyCanvasDeepLinkParams,
+  ]);
 
   // Listen to hash changes (including browser Back/Forward across hash routes)
   useEffect(() => {
     const syncFromHash = () => {
+      const authState = useAuthStore.getState();
+      if (mustChangePassword || Boolean(authState.token && authState.user?.must_change_password)) {
+        // Preserve URL hash while mandatory password change gate is active
+        return;
+      }
       const hash = window.location.hash;
       if (hash.startsWith('#share/')) {
         const sid = hash.slice('#share/'.length).split('?')[0];
@@ -71,6 +83,13 @@ export function useHashRouter(isAuthenticated: boolean) {
         }
       } else if (hash === '#workspace') {
         enterWorkspace();
+      } else if (
+        hash === '#/audit' ||
+        hash.startsWith('#/audit?') ||
+        hash === '#audit' ||
+        hash.startsWith('#audit?')
+      ) {
+        enterAudit();
       } else if (hash === '#login') {
         setAuthMode('login');
         enterAuth('login');
@@ -87,8 +106,10 @@ export function useHashRouter(isAuthenticated: boolean) {
       window.removeEventListener('hashchange', syncFromHash);
     };
   }, [
+    mustChangePassword,
     enterAuth,
     enterWorkspace,
+    enterAudit,
     enterSharedCanvas,
     openCanvasInWorkspace,
     applyCanvasDeepLinkParams,
@@ -99,9 +120,14 @@ export function useHashRouter(isAuthenticated: boolean) {
 
   // Route guard for protected views ('shared' is intentionally public read-only)
   useEffect(() => {
-    if ((currentView === 'canvas' || currentView === 'workspace') && !isAuthenticated) {
+    if (
+      (currentView === 'canvas' || currentView === 'workspace' || currentView === 'audit') &&
+      !isAuthenticated
+    ) {
       if (currentView === 'workspace') {
         setPendingIntent({ type: 'enter_workspace' });
+      } else if (currentView === 'audit') {
+        setPendingIntent({ type: 'enter_audit' });
       } else {
         const hash = window.location.hash;
         const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';

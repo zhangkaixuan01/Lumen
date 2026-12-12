@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import logging
 import math
@@ -38,6 +39,7 @@ from app.api.deps import has_canvas_access
 from app.core.pricing import deepseek_image_tokens, deepseek_request_image_dimensions
 from app.models.canvas import Canvas, CanvasNode
 from app.providers import ModelRegistry, TextGenerationRequest
+from app.services.usage_audit import begin_audit
 from app.storage import StorageProvider
 from app.storage.auth import (
     extract_storage_object_key,
@@ -1009,6 +1011,64 @@ def _transcode_video_for_ark_sync(
     return out_mp4
 
 
+async def _audited_vlm_generate_text(
+    provider: Any,
+    req: TextGenerationRequest,
+    *,
+    action: str,
+    node: CanvasNode | None = None,
+    canvas_id: str | None = None,
+    user_id: str | None = None,
+    timeout_sec: float | None = None,
+) -> Any:
+    eff_nid = getattr(node, "id", None) if node is not None else None
+    eff_cid = canvas_id or (getattr(node, "canvas_id", None) if node is not None else None)
+    audit = await begin_audit(
+        category="vlm",
+        provider=getattr(provider, "provider_name", None),
+        model_id=req.model_id,
+        action=action,
+        input_summary=req.prompt,
+        input_payload={
+            "prompt": req.prompt,
+            "image_count": len(req.image_urls or ()),
+            "video_count": len(req.video_urls or ()),
+            "audio_count": len(req.audio_urls or ()),
+            "file_count": len(req.file_ids or ()),
+        },
+        params={
+            "thinking_enabled": req.thinking_enabled,
+            "video_fps": req.video_fps,
+            "image_detail": req.image_detail,
+            **dict(req.params or {}),
+        },
+        user_id=user_id,
+        canvas_id=eff_cid,
+        node_id=eff_nid,
+    )
+    try:
+        with audit.bind():
+            coro = provider.generate_text(req)
+            res = (
+                await asyncio.wait_for(coro, timeout=timeout_sec)
+                if timeout_sec is not None
+                else await coro
+            )
+    except BaseException as exc:
+        st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await audit.finish(status=st, error=exc)
+        raise
+    await audit.finish(
+        status="success",
+        usage=getattr(res, "usage", None),
+        vendor_request_id=getattr(res, "vendor_request_id", None),
+        output_summary=getattr(res, "text", None),
+        output_payload={"text_length": len(getattr(res, "text", "") or "")},
+    )
+    return res
+
+
 async def _run_ark_video_stream_understanding(
     *,
     models: ModelRegistry,
@@ -1021,6 +1081,8 @@ async def _run_ark_video_stream_understanding(
     prefer_lite: bool = True,
     load_media_cb: Any = None,
     timeout_sec: float = ARK_MULTIMODAL_TIMEOUT_SEC,
+    node: CanvasNode | None = None,
+    user_id: str | None = None,
 ) -> str:
     """Native Volcengine Ark video+audio stream understanding with 50MB/format/Files-API guards."""
     if not models.settings.volcengine_ark_api_key:
@@ -1132,18 +1194,20 @@ async def _run_ark_video_stream_understanding(
         if not (video_urls or file_ids):
             return ""
 
-        res = await asyncio.wait_for(
-            vlm_provider.generate_text(
-                _build_text_gen_request(
-                    model_id=vlm_id,
-                    prompt=prompt,
-                    video_urls=video_urls,
-                    file_ids=file_ids,
-                    video_fps=ark_fps if video_urls else None,
-                    thinking_enabled=False,
-                )
+        res = await _audited_vlm_generate_text(
+            vlm_provider,
+            _build_text_gen_request(
+                model_id=vlm_id,
+                prompt=prompt,
+                video_urls=video_urls,
+                file_ids=file_ids,
+                video_fps=ark_fps if video_urls else None,
+                thinking_enabled=False,
             ),
-            timeout=timeout_sec,
+            action="vlm_video_understand",
+            node=node,
+            user_id=user_id,
+            timeout_sec=timeout_sec,
         )
         return (res.text or "").strip()
     except TimeoutError:
@@ -1268,13 +1332,18 @@ async def answer_visual_question_with_vlm(
     if ds_all_imgs and has_ds_key and not any_heic:
         try:
             flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-            res = await flash_llm.generate_text(
+            res = await _audited_vlm_generate_text(
+                flash_llm,
                 TextGenerationRequest(
                     model_id=flash_id,
                     prompt=qa_prompt,
                     image_urls=ds_all_imgs,
                     params={"reasoning_effort": "low"},
-                )
+                ),
+                action="vlm_visual_qa",
+                node=node,
+                canvas_id=eff_canvas_id,
+                user_id=requester_user_id,
             )
             if res.text.strip():
                 return res.text.strip()
@@ -1285,7 +1354,8 @@ async def answer_visual_question_with_vlm(
         try:
             vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
             use_xhigh = _question_needs_xhigh_detail(clean_q, len(ark_all_imgs))
-            res = await vlm_provider.generate_text(
+            res = await _audited_vlm_generate_text(
+                vlm_provider,
                 _build_text_gen_request(
                     model_id=vlm_id,
                     prompt=qa_prompt,
@@ -1294,7 +1364,11 @@ async def answer_visual_question_with_vlm(
                     video_fps=1.0,
                     thinking_enabled=False,
                     image_detail="xhigh" if use_xhigh else None,
-                )
+                ),
+                action="vlm_visual_qa",
+                node=node,
+                canvas_id=eff_canvas_id,
+                user_id=requester_user_id,
             )
             if res.text.strip():
                 return res.text.strip()
@@ -1505,14 +1579,18 @@ async def _perceive_single_node(
                             else IMAGE_PERCEPTION_PROMPT
                         )
                         use_xhigh = bypass_cache and _question_needs_xhigh_detail(clean_question, 1)
-                        res = await vlm_provider.generate_text(
+                        res = await _audited_vlm_generate_text(
+                            vlm_provider,
                             _build_text_gen_request(
                                 model_id=vlm_id,
                                 prompt=heic_prompt,
                                 image_urls=[media.to_data_uri()],
                                 thinking_enabled=False,
                                 image_detail="xhigh" if use_xhigh else None,
-                            )
+                            ),
+                            action="vlm_image_caption",
+                            node=node,
+                            user_id=requester_user_id,
                         )
                         if res.text.strip():
                             cap_h = res.text.strip()
@@ -1544,13 +1622,17 @@ async def _perceive_single_node(
         ):
             try:
                 vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
-                res = await vlm_provider.generate_text(
+                res = await _audited_vlm_generate_text(
+                    vlm_provider,
                     _build_text_gen_request(
                         model_id=vlm_id,
                         prompt=IMAGE_PERCEPTION_PROMPT,
                         image_urls=[media.to_data_uri()],
                         thinking_enabled=False,
-                    )
+                    ),
+                    action="vlm_image_caption",
+                    node=node,
+                    user_id=requester_user_id,
                 )
                 if res.text.strip():
                     if can_persist_caption:
@@ -1568,13 +1650,17 @@ async def _perceive_single_node(
             if models.settings.deepseek_api_key:
                 try:
                     flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-                    res = await flash_llm.generate_text(
+                    res = await _audited_vlm_generate_text(
+                        flash_llm,
                         TextGenerationRequest(
                             model_id=flash_id,
                             prompt=IMAGE_PERCEPTION_PROMPT,
                             image_urls=[media.to_data_uri()],
                             params={"reasoning_effort": "low"},
-                        )
+                        ),
+                        action="vlm_image_caption",
+                        node=node,
+                        user_id=requester_user_id,
                     )
                     if res.text.strip():
                         if can_persist_caption:
@@ -1703,6 +1789,8 @@ async def _perceive_single_node(
                             prompt=ark_av_prompt,
                             dur_sec=eff_dur_f,
                             prefer_lite=True,
+                            node=node,
+                            user_id=requester_user_id,
                         ),
                     )
                 else:
@@ -1768,6 +1856,8 @@ async def _perceive_single_node(
                         else None
                     ),
                     prefer_lite=True,
+                    node=node,
+                    user_id=requester_user_id,
                     load_media_cb=lambda: load_node_media(
                         node,
                         storage,
@@ -1828,6 +1918,8 @@ async def _perceive_single_node(
                     else None
                 ),
                 prefer_lite=False,
+                node=node,
+                user_id=requester_user_id,
                 load_media_cb=lambda: load_node_media(
                     node,
                     storage,
@@ -1902,13 +1994,17 @@ async def _perceive_single_node(
                                 flash_llm, flash_id = models.resolve_agent_llm(
                                     "deepseek:deepseek-flash"
                                 )
-                                res = await flash_llm.generate_text(
+                                res = await _audited_vlm_generate_text(
+                                    flash_llm,
                                     TextGenerationRequest(
                                         model_id=flash_id,
                                         prompt=VIDEO_CONTACT_SHEET_PROMPT,
                                         image_urls=[sheet_media.to_data_uri()],
                                         params={"reasoning_effort": "low"},
-                                    )
+                                    ),
+                                    action="vlm_video_caption",
+                                    node=node,
+                                    user_id=requester_user_id,
                                 )
                                 if res.text.strip():
                                     cap_txt = f"（视频三帧胶片解析）{res.text.strip()}"
@@ -1962,13 +2058,17 @@ async def _perceive_single_node(
                         )
                     try:
                         flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-                        res = await flash_llm.generate_text(
+                        res = await _audited_vlm_generate_text(
+                            flash_llm,
                             TextGenerationRequest(
                                 model_id=flash_id,
                                 prompt=IMAGE_PERCEPTION_PROMPT,
                                 image_urls=[thumb_media.to_data_uri()],
                                 params={"reasoning_effort": "low"},
-                            )
+                            ),
+                            action="vlm_video_caption",
+                            node=node,
+                            user_id=requester_user_id,
                         )
                         if res.text.strip():
                             cap_txt = f"（视频封面帧解析）{res.text.strip()}"
@@ -2202,17 +2302,19 @@ async def _perceive_single_node(
                                 if bypass_cache
                                 else AUDIO_PERCEPTION_PROMPT
                             )
-                            res = await asyncio.wait_for(
-                                aud_llm.generate_text(
-                                    TextGenerationRequest(
-                                        model_id=aud_id,
-                                        prompt=aud_prompt,
-                                        audio_urls=audio_urls,
-                                        file_ids=file_ids,
-                                        thinking_enabled=False,
-                                    )
+                            res = await _audited_vlm_generate_text(
+                                aud_llm,
+                                TextGenerationRequest(
+                                    model_id=aud_id,
+                                    prompt=aud_prompt,
+                                    audio_urls=audio_urls,
+                                    file_ids=file_ids,
+                                    thinking_enabled=False,
                                 ),
-                                timeout=ARK_MULTIMODAL_TIMEOUT_SEC,
+                                action="vlm_audio_understand",
+                                node=node,
+                                user_id=requester_user_id,
+                                timeout_sec=ARK_MULTIMODAL_TIMEOUT_SEC,
                             )
                             if res.text.strip():
                                 ac_txt = res.text.strip()

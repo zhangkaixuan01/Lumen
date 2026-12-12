@@ -1,6 +1,7 @@
 """Export all ORM models for Alembic autogenerate discovery."""
 
 from app.models.asset import Asset
+from app.models.audit import UsageAuditLog
 from app.models.base import Base
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.collaboration import (
@@ -30,6 +31,7 @@ __all__ = [
     "Team",
     "TeamMember",
     "Thread",
+    "UsageAuditLog",
     "User",
     "UserNotification",
     "WorkflowTemplate",

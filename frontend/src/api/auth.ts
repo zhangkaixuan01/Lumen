@@ -9,6 +9,8 @@ export interface AuthUser {
   phone?: string | null;
   avatar_url?: string | null;
   preferences?: UserPreferencesData;
+  is_admin?: boolean;
+  must_change_password?: boolean;
 }
 
 export interface AuthResponse {
@@ -124,5 +126,20 @@ export async function deleteUserAvatarApi(): Promise<AuthUser> {
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '恢复默认头像失败'));
+  return res.json();
+}
+
+export async function changePasswordApi(payload: {
+  current_password: string;
+  new_password: string;
+}): Promise<AuthResponse> {
+  const res = await fetch(`${API_BASE}/auth/change-password`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '修改密码失败，请检查当前密码'));
+  }
   return res.json();
 }

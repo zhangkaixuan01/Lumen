@@ -5,8 +5,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import math
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -60,19 +63,30 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: str) -> str:
+def compute_password_fingerprint(password_hash: str) -> str:
+    settings = get_settings()
+    return hmac.new(
+        settings.jwt_secret_key.encode("utf-8"),
+        (password_hash or "").encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def create_access_token(user_id: str, *, password_hash: str | None = None) -> str:
     settings = get_settings()
     now = datetime.now(UTC)
     expire = now + timedelta(minutes=settings.access_token_expire_minutes)
-    payload = {
+    payload: dict[str, Any] = {
         "sub": user_id,
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
+    if password_hash is not None:
+        payload["pfp"] = compute_password_fingerprint(password_hash)
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
-def decode_access_token(token: str) -> str:
+def decode_access_token_payload(token: str) -> dict[str, Any]:
     settings = get_settings()
     try:
         payload = jwt.decode(
@@ -80,10 +94,12 @@ def decode_access_token(token: str) -> str:
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
         )
+        if not isinstance(payload, dict):
+            raise jwt.InvalidTokenError("Invalid token payload")
         sub = payload.get("sub")
         if not isinstance(sub, str) or not sub.strip():
             raise jwt.InvalidTokenError("Missing subject")
-        return sub
+        return payload
     except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -91,21 +107,82 @@ def decode_access_token(token: str) -> str:
         ) from exc
 
 
-async def get_current_user(
+def decode_access_token(token: str) -> str:
+    payload = decode_access_token_payload(token)
+    return str(payload["sub"])
+
+
+def is_token_payload_expired(payload: dict[str, Any]) -> bool:
+    exp = payload.get("exp")
+    if exp is None:
+        return False
+    if isinstance(exp, bool):
+        return True
+    try:
+        exp_ts = float(exp)
+    except (TypeError, ValueError):
+        return True
+    if not math.isfinite(exp_ts):
+        return True
+    return time.time() >= exp_ts
+
+
+def verify_token_password_fingerprint(payload: dict[str, Any], user: User) -> bool:
+    if "pfp" in payload:
+        token_pfp = payload.get("pfp")
+        if not isinstance(token_pfp, str) or not token_pfp:
+            return False
+        expected = compute_password_fingerprint(getattr(user, "password_hash", "") or "")
+        return hmac.compare_digest(token_pfp, expected)
+    prefs = user.preferences if isinstance(user.preferences, dict) else {}
+    if prefs.get("_password_changed_at"):
+        return False
+    return True
+
+
+async def get_authenticated_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> User:
+    """Authenticate Bearer JWT without enforcing `must_change_password` (only for `/auth/me` and `/auth/change-password`)."""
     raw_token = credentials.credentials if credentials else None
     if not raw_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="请先登录",
         )
-    user_id = decode_access_token(raw_token)
+    payload = decode_access_token_payload(raw_token)
+    user_id = str(payload["sub"])
     user = await db.get(User, user_id)
     if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="用户不存在或已被禁用",
         )
+    if not verify_token_password_fingerprint(payload, user):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="密码已变更或登录已失效，请重新登录",
+        )
     return user
+
+
+async def get_current_user(
+    user: User = Depends(get_authenticated_user),
+) -> User:
+    if bool(getattr(user, "must_change_password", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="首次登录请先修改默认密码后再继续使用",
+            headers={"X-Lumen-Error-Code": "PASSWORD_CHANGE_REQUIRED"},
+        )
+    return user
+
+
+async def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    if not bool(getattr(current_user, "is_admin", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅超级管理员可执行此操作",
+        )
+    return current_user

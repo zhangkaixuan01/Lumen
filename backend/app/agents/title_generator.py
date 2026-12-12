@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 
 from app.core.events import CanvasEvent
+from app.models.audit import UsageAuditLog
 from app.models.canvas import Canvas
 from app.models.thread import Thread
 from app.providers import ModelRegistry, TextGenerationRequest
+from app.services.usage_audit import audit_scope, begin_audit
 
 logger = logging.getLogger(__name__)
 
@@ -118,16 +121,40 @@ async def generate_short_session_title(
         + json.dumps([snippet], ensure_ascii=False)
     )
     llm_provider, model_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-    res = await llm_provider.generate_text(
-        TextGenerationRequest(
-            model_id=model_id,
-            prompt=framed_prompt,
-            system_prompt=_TITLE_SYSTEM_PROMPT,
-            thinking_enabled=False,
-            params={"reasoning_effort": "none", "max_tokens": 256},
-        )
+    title_audit = await begin_audit(
+        category="text_gen",
+        provider=getattr(llm_provider, "provider_name", None),
+        model_id=model_id,
+        action="title_gen",
+        input_summary=snippet,
+        input_payload={"first_message": snippet},
+        params={"reasoning_effort": "none", "max_tokens": 256},
     )
-    return clean_generated_title(res.text)
+    try:
+        with title_audit.bind():
+            res = await llm_provider.generate_text(
+                TextGenerationRequest(
+                    model_id=model_id,
+                    prompt=framed_prompt,
+                    system_prompt=_TITLE_SYSTEM_PROMPT,
+                    thinking_enabled=False,
+                    params={"reasoning_effort": "none", "max_tokens": 256},
+                )
+            )
+    except BaseException as exc:
+        st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await title_audit.finish(status=st, error=exc)
+        raise
+    cleaned_title = clean_generated_title(res.text)
+    await title_audit.finish(
+        status="success",
+        usage=getattr(res, "usage", None),
+        vendor_request_id=getattr(res, "vendor_request_id", None),
+        output_summary=cleaned_title or res.text,
+        output_payload={"title": cleaned_title},
+    )
+    return cleaned_title
 
 
 async def run_auto_title_task(
@@ -147,7 +174,8 @@ async def run_auto_title_task(
     if not bool(models.settings.deepseek_api_key):
         return
     try:
-        generated = await generate_short_session_title(first_message, models)
+        with audit_scope(canvas_id=canvas_id, thread_id=thread_id):
+            generated = await generate_short_session_title(first_message, models)
         if not generated:
             return
 
@@ -169,9 +197,12 @@ async def run_auto_title_task(
             )
 
             did_change = False
+            did_rename_canvas = False
+            old_canvas_title = fresh_canvas.title
             if update_canvas and is_untitled_canvas_name(fresh_canvas.title):
                 fresh_canvas.title = generated
                 did_change = True
+                did_rename_canvas = True
 
             if update_thread and fresh_thread is not None and fresh_thread.role == "general":
                 cur_t = (fresh_thread.title or "").strip()
@@ -181,6 +212,23 @@ async def run_auto_title_task(
 
             if not did_change:
                 return
+
+            if did_rename_canvas:
+                # Backfill first-turn audit snapshots captured before auto-naming finished
+                backfill_conds: list[Any] = [
+                    UsageAuditLog.canvas_title_snapshot.is_(None),
+                    UsageAuditLog.canvas_title_snapshot.in_(tuple(UNTITLED_CANVAS_NAMES)),
+                ]
+                if old_canvas_title is not None:
+                    backfill_conds.append(UsageAuditLog.canvas_title_snapshot == old_canvas_title)
+                await db.execute(
+                    update(UsageAuditLog)
+                    .where(
+                        UsageAuditLog.canvas_id == canvas_id,
+                        or_(*backfill_conds),
+                    )
+                    .values(canvas_title_snapshot=generated[:200])
+                )
 
             await db.commit()
             updated_canvas_title = fresh_canvas.title

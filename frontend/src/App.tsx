@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { fetchProviderSettingsApi } from '@/api';
+import { ForceChangePasswordModal } from '@/components/auth/ForceChangePasswordModal';
 import { RequestEditPermissionModal } from '@/components/common/RequestEditPermissionModal';
 import { HomeLanding } from '@/components/home/HomeLanding';
 import { GlobalToast } from '@/components/ui/GlobalToast';
@@ -28,6 +29,9 @@ const SettingsModal = lazy(() =>
 const WorkspacePage = lazy(() =>
   import('@/components/workspace/WorkspacePage').then((m) => ({ default: m.WorkspacePage })),
 );
+const AuditPage = lazy(() =>
+  import('@/components/audit/AuditPage').then((m) => ({ default: m.AuditPage })),
+);
 
 function DeferredSettingsModal() {
   const settingsModalOpen = useRuntimeStore((s) => s.settingsModalOpen);
@@ -55,25 +59,43 @@ export function App() {
 
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
+  const completingPostAuth = useAuthStore((s) => s.completingPostAuth);
   const hydrateSession = useAuthStore((s) => s.hydrateSession);
 
   const isAuthenticated = Boolean(token && user);
+  const mustChangePassword = Boolean(isAuthenticated && user?.must_change_password);
 
   useEffect(() => {
     void hydrateSession();
   }, [hydrateSession]);
 
+  // Listen for global 403 PASSWORD_CHANGE_REQUIRED / WS 4403 and 401 / WS 4401 security triggers
+  useEffect(() => {
+    const onPasswordChangeRequired = () => {
+      useAuthStore.getState().markPasswordChangeRequired();
+    };
+    const onAuthUnauthorized = () => {
+      void useAuthStore.getState().hydrateSession();
+    };
+    window.addEventListener('lumen:password-change-required', onPasswordChangeRequired);
+    window.addEventListener('lumen:auth-unauthorized', onAuthUnauthorized);
+    return () => {
+      window.removeEventListener('lumen:password-change-required', onPasswordChangeRequired);
+      window.removeEventListener('lumen:auth-unauthorized', onAuthUnauthorized);
+    };
+  }, []);
+
   // Real-time Notification SSE Stream (active whenever user is logged in, cleaned up on logout)
   useEffect(() => {
-    if (!isAuthenticated || !user?.id) {
+    if (!isAuthenticated || !user?.id || mustChangePassword) {
       return;
     }
     return useNotificationStore.getState().startNotificationStream(user.id);
-  }, [isAuthenticated, user?.id]);
+  }, [isAuthenticated, user?.id, mustChangePassword]);
 
   // Hydrate BYOK provider status & saved default thinking effort once authenticated
   useEffect(() => {
-    if (!isAuthenticated) {
+    if (!isAuthenticated || mustChangePassword) {
       useRuntimeStore.getState().setProviderStatus({
         loaded: false,
         deepseekEnabled: true,
@@ -111,9 +133,18 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated, user?.id, user?.preferences?.agent_thinking_effort]);
+  }, [isAuthenticated, mustChangePassword, user?.id, user?.preferences?.agent_thinking_effort]);
 
-  useHashRouter(isAuthenticated);
+  useHashRouter(isAuthenticated, mustChangePassword);
+
+  if (isAuthenticated && (mustChangePassword || completingPostAuth)) {
+    return (
+      <>
+        <ForceChangePasswordModal />
+        <GlobalToast />
+      </>
+    );
+  }
 
   if (currentView === 'shared') {
     return (
@@ -157,6 +188,19 @@ export function App() {
       <>
         <Suspense fallback={null}>
           <WorkspacePage />
+        </Suspense>
+        <DeferredSettingsModal />
+        <RequestEditPermissionModal />
+        <GlobalToast />
+      </>
+    );
+  }
+
+  if (currentView === 'audit') {
+    return (
+      <>
+        <Suspense fallback={null}>
+          <AuditPage />
         </Suspense>
         <DeferredSettingsModal />
         <RequestEditPermissionModal />

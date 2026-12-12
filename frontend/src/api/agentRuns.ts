@@ -15,6 +15,7 @@ import {
   type MediaQualityTier,
   usePreferencesStore,
 } from '@/store/usePreferencesStore';
+import { useAuthStore } from '@/store/useAuthStore';
 import {
   API_BASE,
   authHeaders,
@@ -466,6 +467,7 @@ export function subscribeCanvasEvents(
   let currentSource: EventSource | null = null;
   let retryTimer: number | null = null;
   let retryAttempt = 0;
+  let connectGen = 0;
   let hasOpenedOnce = false;
   let sawError = false;
   let lastSeenEventId: string | null =
@@ -478,17 +480,32 @@ export function subscribeCanvasEvents(
     }
   };
 
+  const scheduleReconnect = (gen: number) => {
+    if (closedByCaller || gen !== connectGen || typeof window === 'undefined') return;
+    if (useAuthStore.getState().user?.must_change_password) return;
+    if (!localStorage.getItem(TOKEN_STORAGE_KEY)) return;
+    const delayMs = Math.min(15_000, 1500 * 2 ** Math.min(retryAttempt, 4));
+    retryAttempt += 1;
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, delayMs);
+  };
+
   const connect = () => {
     if (closedByCaller) return;
+    if (useAuthStore.getState().user?.must_change_password) return;
+    const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    if (!token) return;
+    const gen = ++connectGen;
     clearRetryTimer();
     if (currentSource) {
       currentSource.close();
       currentSource = null;
     }
 
-    const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
     const qs = new URLSearchParams();
-    if (token) qs.set('token', token);
+    qs.set('token', token);
     if (lastSeenEventId && lastSeenEventId !== '$') {
       qs.set('last_event_id', lastSeenEventId);
     }
@@ -510,18 +527,50 @@ export function subscribeCanvasEvents(
       sawError = true;
       const readyState = source.readyState;
       lifecycle?.onError?.({ readyState });
-      // Browser EventSource stops auto-reconnecting when readyState transitions to CLOSED (e.g. HTTP 502/503 on restart)
+      // Browser EventSource stops auto-reconnecting when readyState transitions to CLOSED (e.g. HTTP 502/503 on restart, or 401/403)
       if (readyState === EventSource.CLOSED && typeof window !== 'undefined') {
         source.close();
         if (currentSource === source) {
           currentSource = null;
         }
-        const delayMs = Math.min(15_000, 1500 * 2 ** Math.min(retryAttempt, 4));
-        retryAttempt += 1;
-        retryTimer = window.setTimeout(() => {
-          retryTimer = null;
-          connect();
-        }, delayMs);
+        if (useAuthStore.getState().user?.must_change_password) {
+          return;
+        }
+        if (!localStorage.getItem(TOKEN_STORAGE_KEY)) {
+          return;
+        }
+        // Probe /auth/me to distinguish 401 / 403 PASSWORD_CHANGE_REQUIRED from transient network/5xx errors
+        void fetch(`${API_BASE}/auth/me`, { headers: authHeaders() })
+          .then(async (res) => {
+            if (closedByCaller || gen !== connectGen) return;
+            if (res.status === 401) {
+              void useAuthStore.getState().hydrateSession();
+              return;
+            }
+            if (
+              res.status === 403 &&
+              res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED'
+            ) {
+              window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
+              return;
+            }
+            if (res.ok) {
+              try {
+                const me = (await res.json()) as { must_change_password?: boolean };
+                if (me?.must_change_password) {
+                  window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
+                  return;
+                }
+              } catch {
+                // ignore JSON parse errors
+              }
+            }
+            scheduleReconnect(gen);
+          })
+          .catch(() => {
+            // Network outage or backend restarting — keep exponential backoff reconnect
+            scheduleReconnect(gen);
+          });
       }
     };
 

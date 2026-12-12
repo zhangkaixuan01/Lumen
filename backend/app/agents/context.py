@@ -15,6 +15,7 @@ Layout (strictly static -> append-only -> dynamic tail):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -48,6 +49,7 @@ from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.task import AgentRun
 from app.models.thread import Message
 from app.providers import ModelRegistry
+from app.services.usage_audit import audit_scope, begin_audit
 
 logger = logging.getLogger(__name__)
 
@@ -766,6 +768,13 @@ async def _llm_compact_messages(
 
         eff_models = models or ModelRegistry(get_settings())
         target_spec = model_spec or "deepseek:deepseek-flash"
+        try:
+            resolved_prov_obj, comp_mid = eff_models.resolve_agent_llm(target_spec)
+            comp_prov = str(getattr(resolved_prov_obj, "provider_name", None) or "deepseek")
+        except Exception:
+            comp_prov, comp_mid = (
+                target_spec.split(":", 1) if ":" in target_spec else ("deepseek", target_spec)
+            )
         summarizer = build_unified_canvas_agent(
             eff_models,
             model_spec=target_spec,
@@ -790,18 +799,79 @@ async def _llm_compact_messages(
             storage=None,  # type: ignore[arg-type]
             allow_sandbox=True,
         )
-        res = await summarizer.run(
-            COMPACTION_INSTRUCTION,
-            deps=dummy_deps,
-            message_history=comp_history or None,
-            model_settings=comp_settings,  # type: ignore[arg-type]
-            usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
+        audit_h = await begin_audit(
+            category="text_gen",
+            provider=comp_prov,
+            model_id=comp_mid,
+            action="thread_compact",
+            input_summary=f"压缩会话上下文 ({len(msgs)} 条消息)",
+            input_payload={"message_count": len(msgs), "has_prev_summary": bool(prev_summary)},
+            params={"max_tokens": 8192, "thinking_effort": "none"},
         )
-        for nm in res.new_messages():
-            if isinstance(nm, ModelResponse) and nm.finish_reason == "length":
-                return _deterministic_compact(prev_summary, msgs)
-        extracted = _extract_compacted_summary_text(str(res.output or ""))
-        if not extracted:
+        audit_status = "failed"
+        audit_error: BaseException | None = None
+        comp_usage: dict[str, Any] | None = None
+        comp_req_id: str | None = None
+        out_summary: str | None = None
+        out_payload: dict[str, Any] | None = None
+        hit_length = False
+        extracted = ""
+        try:
+            res = await summarizer.run(
+                COMPACTION_INSTRUCTION,
+                deps=dummy_deps,
+                message_history=comp_history or None,
+                model_settings=comp_settings,  # type: ignore[arg-type]
+                usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
+            )
+            raw_comp_usage = getattr(res, "usage", None)
+            comp_usage_obj = (
+                raw_comp_usage
+                if hasattr(raw_comp_usage, "input_tokens")
+                else (raw_comp_usage() if callable(raw_comp_usage) else raw_comp_usage)
+            )
+            raw_comp_reason = getattr(comp_usage_obj, "output_reasoning_tokens", None)
+            if not raw_comp_reason:
+                comp_u_det = getattr(comp_usage_obj, "details", None)
+                if isinstance(comp_u_det, dict):
+                    raw_comp_reason = comp_u_det.get("reasoning_tokens")
+            comp_reason_tok = int(raw_comp_reason or 0)
+            comp_usage = {
+                "input_tokens": int(getattr(comp_usage_obj, "input_tokens", 0) or 0),
+                "cache_read_tokens": int(getattr(comp_usage_obj, "cache_read_tokens", 0) or 0),
+                "output_tokens": int(getattr(comp_usage_obj, "output_tokens", 0) or 0),
+            }
+            if comp_reason_tok > 0:
+                comp_usage["reasoning_tokens"] = comp_reason_tok
+            for nm in res.new_messages():
+                if isinstance(nm, ModelResponse):
+                    if getattr(nm, "provider_response_id", None):
+                        comp_req_id = str(nm.provider_response_id)
+                    if nm.finish_reason == "length":
+                        hit_length = True
+            extracted = (
+                "" if hit_length else _extract_compacted_summary_text(str(res.output or ""))
+            ) or ""
+            audit_status = "success"
+            out_summary = extracted[:500] if extracted else "fallback_deterministic"
+            out_payload = {"truncated_by_length": hit_length, "summary_chars": len(extracted)}
+        except BaseException as run_exc:
+            audit_status = (
+                "cancelled" if isinstance(run_exc, asyncio.CancelledError) else "failed"
+            )
+            audit_error = run_exc
+            raise
+        finally:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await audit_h.finish(
+                    status=audit_status,
+                    usage=comp_usage,
+                    vendor_request_id=comp_req_id,
+                    output_summary=out_summary,
+                    output_payload=out_payload,
+                    error=audit_error,
+                )
+        if hit_length or not extracted:
             return _deterministic_compact(prev_summary, msgs)
         return extracted[:6000]
     except Exception as exc:
@@ -1039,16 +1109,17 @@ async def compact_thread_history(
             "message_id": None,
         }
 
-    new_summary = await _llm_compact_messages(
-        prev_summary,
-        to_compact,
-        models,
-        model_spec=model_spec,
-        user_cache_key=user_cache_key,
-        override_model=override_model,
-        node_titles=node_titles,
-        group_ids=group_ids,
-    )
+    with audit_scope(canvas_id=canvas.id if canvas is not None else None, thread_id=thread_id):
+        new_summary = await _llm_compact_messages(
+            prev_summary,
+            to_compact,
+            models,
+            model_spec=model_spec,
+            user_cache_key=user_cache_key,
+            override_model=override_model,
+            node_titles=node_titles,
+            group_ids=group_ids,
+        )
     last_compacted = to_compact[-1]
     new_covered_id = last_compacted.id
     new_covered_ts = _to_utc_ts(last_compacted.created_at)
@@ -1403,15 +1474,16 @@ async def run_background_precompact(
             )
             if not to_compact:
                 return
-            draft_summary = await _llm_compact_messages(
-                prev_summary,
-                to_compact,
-                models,
-                model_spec=model_spec,
-                user_cache_key=user_cache_key,
-                node_titles=bg_titles,
-                group_ids=bg_grps,
-            )
+            with audit_scope(canvas_id=canvas_id, thread_id=thread_id):
+                draft_summary = await _llm_compact_messages(
+                    prev_summary,
+                    to_compact,
+                    models,
+                    model_spec=model_spec,
+                    user_cache_key=user_cache_key,
+                    node_titles=bg_titles,
+                    group_ids=bg_grps,
+                )
             last_compacted = to_compact[-1]
             draft_ts = _to_utc_ts(last_compacted.created_at)
             if float(draft_ts or 0.0) <= float(covered_ts or 0.0):

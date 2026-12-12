@@ -23,6 +23,7 @@ from app.providers.volcengine.client import (
     build_volcengine_ark_client,
     translate_volcengine_error,
 )
+from app.services.usage_audit import notify_current_audit_vendor_ids
 
 logger = logging.getLogger(__name__)
 _MAX_CONSECUTIVE_POLL_ERRORS = 10
@@ -193,6 +194,65 @@ def _format_task_error(err_obj: Any, status: str) -> str:
     if e_code or e_msg:
         return f"{e_code}: {e_msg}".strip(": ")
     return str(err_obj)
+
+
+def _extract_request_id(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    raw = (
+        obj.get("request_id")
+        if isinstance(obj, dict)
+        else (
+            getattr(obj, "vendor_request_id", None)
+            or getattr(obj, "request_id", None)
+            or getattr(obj, "_request_id", None)
+        )
+    )
+    if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+        clean = str(raw).strip()
+        if clean:
+            return clean
+    headers = getattr(obj, "headers", None)
+    if headers is None:
+        http_resp = getattr(obj, "response", None)
+        headers = getattr(http_resp, "headers", None) if http_resp is not None else None
+    if headers is not None and hasattr(headers, "get"):
+        h = (
+            headers.get("x-request-id")
+            or headers.get("X-Request-Id")
+            or headers.get("x-tt-logid")
+            or headers.get("X-Tt-Logid")
+        )
+        if isinstance(h, str) and h.strip():
+            return h.strip()
+    return None
+
+
+def _attach_video_err_ids(
+    exc: Exception,
+    *,
+    task_id: str | None = None,
+    request_id: str | None = None,
+    code: Any = None,
+) -> Exception:
+    if task_id:
+        try:
+            exc.vendor_task_id = task_id  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if request_id:
+        try:
+            if not getattr(exc, "vendor_request_id", None):
+                exc.vendor_request_id = request_id  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if code is not None and not isinstance(code, bool) and str(code).strip():
+        try:
+            if not getattr(exc, "code", None):
+                exc.code = str(code).strip()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return exc
 
 
 class VolcengineVideoProvider(VideoGenProvider):
@@ -438,10 +498,22 @@ class VolcengineVideoProvider(VideoGenProvider):
         wire_model_id = _resolve_ark_video_model_id(req.model_id)
         create_kwargs = self.build_create_kwargs(req)
         clean_resume_id = (resume_task_id or "").strip()
+        created_req_id: str | None = None
         if clean_resume_id:
             task_id = clean_resume_id
             if on_progress:
                 await on_progress(12, f"正在恢复轮询已有火山方舟视频任务 ({task_id})...")
+            try:
+                await notify_current_audit_vendor_ids(
+                    vendor_task_id=task_id,
+                    parent_vendor_task_id=req.draft_task_id,
+                )
+            except Exception as audit_exc:
+                logger.debug(
+                    "Audit vendor ID notification skipped for resumed Volcengine video task %s: %s",
+                    task_id,
+                    audit_exc,
+                )
         else:
             if on_progress:
                 await on_progress(8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
@@ -453,6 +525,19 @@ class VolcengineVideoProvider(VideoGenProvider):
                     raise friendly from exc
                 raise
             task_id = str(created.id)
+            created_req_id = _extract_request_id(created)
+            try:
+                await notify_current_audit_vendor_ids(
+                    vendor_task_id=task_id,
+                    vendor_request_id=created_req_id,
+                    parent_vendor_task_id=req.draft_task_id,
+                )
+            except Exception as audit_exc:
+                logger.debug(
+                    "Audit vendor ID notification skipped for Volcengine video task %s: %s",
+                    task_id,
+                    audit_exc,
+                )
             if on_task_created is not None:
                 try:
                     await on_task_created(task_id)
@@ -466,6 +551,7 @@ class VolcengineVideoProvider(VideoGenProvider):
         deadline = time.monotonic() + timeout_seconds
         attempt = 0
         consecutive_poll_errors = 0
+        last_req_id: str | None = created_req_id
         while time.monotonic() < deadline:
             attempt += 1
             await _raise_if_cancelled(cancel_check)
@@ -475,16 +561,22 @@ class VolcengineVideoProvider(VideoGenProvider):
                 await _raise_if_cancelled(cancel_check)
                 try:
                     task = await self._ark.content_generation.tasks.get(task_id=task_id)
+                    poll_req_id = _extract_request_id(task)
+                    if poll_req_id:
+                        last_req_id = poll_req_id
                     consecutive_poll_errors = 0
                     break
                 except Exception as poll_exc:
+                    err_rid = _extract_request_id(poll_exc) or last_req_id
                     if _is_non_retryable_poll_error(poll_exc):
+                        _attach_video_err_ids(poll_exc, task_id=task_id, request_id=err_rid)
                         raise
                     consecutive_poll_errors += 1
                     if (
                         consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
                         or time.monotonic() >= deadline
                     ):
+                        _attach_video_err_ids(poll_exc, task_id=task_id, request_id=err_rid)
                         raise
                     backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
                     logger.warning(
@@ -497,12 +589,15 @@ class VolcengineVideoProvider(VideoGenProvider):
                     )
                     await _sleep_with_cancel(backoff, cancel_check)
             status = str(getattr(task, "status", ""))
+            eff_req_id = _extract_request_id(task) or last_req_id
 
             if status == "succeeded":
                 task_content = getattr(task, "content", None)
                 video_url = getattr(task_content, "video_url", None) if task_content else None
                 if not video_url:
-                    raise RuntimeError("Volcengine video task succeeded without video_url")
+                    err_no_url = RuntimeError("Volcengine video task succeeded without video_url")
+                    _attach_video_err_ids(err_no_url, task_id=task_id, request_id=eff_req_id)
+                    raise err_no_url
                 if on_progress:
                     await on_progress(90, "视频生成完成，正在转存至对象存储...")
                 last_frame_url = (
@@ -570,6 +665,8 @@ class VolcengineVideoProvider(VideoGenProvider):
 
                 if last_frame_url:
                     raw_meta["last_frame_url"] = last_frame_url
+                if eff_req_id and not raw_meta.get("request_id"):
+                    raw_meta["request_id"] = eff_req_id
                 return MediaGenerationResult(
                     provider=self.provider_name,
                     model_id=req.model_id,
@@ -578,18 +675,35 @@ class VolcengineVideoProvider(VideoGenProvider):
                     vendor_task_id=task_id,
                     extra_media_urls=[last_frame_url] if last_frame_url else [],
                     metadata=raw_meta,
+                    vendor_request_id=eff_req_id,
                 )
 
             if status.lower() in ("failed", "cancelled", "canceled", "expired"):
-                err_str = _format_task_error(getattr(task, "error", None), status)
+                task_err_obj = getattr(task, "error", None)
+                task_err_code = (
+                    task_err_obj.get("code")
+                    if isinstance(task_err_obj, dict)
+                    else getattr(task_err_obj, "code", None)
+                )
+                err_str = _format_task_error(task_err_obj, status)
                 raw_err = f"Volcengine video task {task_id} ended with {err_str}"
                 friendly = translate_volcengine_error(RuntimeError(raw_err), model_id=wire_model_id)
                 err: Exception = friendly if friendly is not None else RuntimeError(raw_err)
                 err._vendor_task_terminal = True  # type: ignore[attr-defined]
+                _attach_video_err_ids(
+                    err,
+                    task_id=task_id,
+                    request_id=eff_req_id,
+                    code=task_err_code,
+                )
                 raise err
 
             if on_progress:
                 est_progress = min(85, 12 + attempt * 3)
                 await on_progress(est_progress, f"视频生成中 ({status})...")
 
-        raise TimeoutError(f"Volcengine video task {task_id} timed out after {timeout_seconds}s.")
+        timeout_err = TimeoutError(
+            f"Volcengine video task {task_id} timed out after {timeout_seconds}s."
+        )
+        _attach_video_err_ids(timeout_err, task_id=task_id, request_id=last_req_id)
+        raise timeout_err

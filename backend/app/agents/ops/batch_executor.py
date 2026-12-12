@@ -94,6 +94,7 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.library import WorkflowTemplate
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
+from app.services.usage_audit import audit_scope
 from app.storage.auth import (
     extract_storage_object_key,
     is_internal_storage_url,
@@ -3172,25 +3173,26 @@ async def _stage_a_and_b_prepare_media(
                                 sensitivity=job["sensitivity"],
                                 adaptation_hint=job["adaptation_hint"],
                             )
-                            return await run_video_breakdown_pipeline_lockfree(
-                                canvas_id=deps.canvas_id,
-                                raw_url=str(tspec_vb["url"] or ""),
-                                vout=vout_vb,
-                                fallback_ratio=fb_ratio_vb,
-                                src_video_path=src_path_vb,
-                                src_mime_type=_infer_video_mime_type(
-                                    tspec_vb.get("mime_type"),
-                                    str(tspec_vb.get("url") or ""),
-                                    src_path_vb,
-                                ),
-                                src_video_bytes=None,
-                                payload=vb_req,
-                                models=deps.models,
-                                store=deps.storage,
-                                work_dir=tmp_dir,
-                                uploaded_keys_out=op_uploaded_keys,
-                                total_budget_sec=STAGE_B_OP_TIMEOUT_SEC - 6.0,
-                            )
+                            with audit_scope(node_id=tspec_vb.get("id")):
+                                return await run_video_breakdown_pipeline_lockfree(
+                                    canvas_id=deps.canvas_id,
+                                    raw_url=str(tspec_vb["url"] or ""),
+                                    vout=vout_vb,
+                                    fallback_ratio=fb_ratio_vb,
+                                    src_video_path=src_path_vb,
+                                    src_mime_type=_infer_video_mime_type(
+                                        tspec_vb.get("mime_type"),
+                                        str(tspec_vb.get("url") or ""),
+                                        src_path_vb,
+                                    ),
+                                    src_video_bytes=None,
+                                    payload=vb_req,
+                                    models=deps.models,
+                                    store=deps.storage,
+                                    work_dir=tmp_dir,
+                                    uploaded_keys_out=op_uploaded_keys,
+                                    total_budget_sec=STAGE_B_OP_TIMEOUT_SEC - 6.0,
+                                )
 
                         vb_res = await asyncio.wait_for(
                             _do_video_breakdown(),

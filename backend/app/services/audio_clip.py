@@ -53,6 +53,7 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.usage_audit import audit_scope, begin_audit
 from app.storage import StorageProvider, get_storage_provider
 
 logger = logging.getLogger(__name__)
@@ -605,19 +606,48 @@ async def _transcribe_via_volcengine_if_configured(
         if not audio_urls and not file_ids:
             return ""
 
-        res = await aud_llm.generate_text(
-            TextGenerationRequest(
-                model_id=aud_id,
-                prompt=(
-                    "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
-                    "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
-                ),
-                audio_urls=audio_urls,
-                file_ids=file_ids,
-                thinking_enabled=False,
-            )
+        sub_audit = await begin_audit(
+            category="vlm",
+            provider=getattr(aud_llm, "provider_name", None),
+            model_id=aud_id,
+            action="subtitle_extract",
+            input_summary="音频台词转写",
+            input_payload={
+                "mode": "transcribe",
+                "audio_url_count": len(audio_urls),
+                "file_count": len(file_ids),
+                "duration_sec": dur_sec,
+            },
+            params={"thinking_enabled": False, "mode": "transcribe"},
+            user_id=requester_user_id,
         )
+        try:
+            with sub_audit.bind():
+                res = await aud_llm.generate_text(
+                    TextGenerationRequest(
+                        model_id=aud_id,
+                        prompt=(
+                            "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
+                            "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
+                        ),
+                        audio_urls=audio_urls,
+                        file_ids=file_ids,
+                        thinking_enabled=False,
+                    )
+                )
+        except BaseException as exc:
+            st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            await sub_audit.finish(status=st, error=exc)
+            raise
         cleaned = (res.text or "").strip()
+        await sub_audit.finish(
+            status="success",
+            usage=getattr(res, "usage", None),
+            vendor_request_id=getattr(res, "vendor_request_id", None),
+            duration_sec=dur_sec,
+            output_summary=cleaned or None,
+            output_payload={"text_length": len(cleaned)},
+        )
         if _is_non_speech_reply(cleaned):
             return ""
         return cleaned
@@ -683,16 +713,46 @@ async def _run_ark_tier2_subtitle_extraction(
                 "请仅输出空字符串，不要输出任何解释或旁注。"
             )
 
-        res = await aud_llm.generate_text(
-            TextGenerationRequest(
-                model_id=aud_id,
-                prompt=prompt,
-                audio_urls=audio_urls,
-                file_ids=file_ids,
-                thinking_enabled=False,
-            )
+        tier2_mode = "align" if clean_known else "diarized_asr"
+        tier2_audit = await begin_audit(
+            category="vlm",
+            provider=getattr(aud_llm, "provider_name", None),
+            model_id=aud_id,
+            action="subtitle_extract",
+            input_summary=f"音频字幕提取 ({'时间轴对齐' if clean_known else '说话人转写'})",
+            input_payload={
+                "mode": tier2_mode,
+                "has_known_dialogue": bool(clean_known),
+                "audio_url_count": len(audio_urls),
+                "file_count": len(file_ids),
+                "duration_sec": dur_sec if dur_sec > 0 else None,
+            },
+            params={"thinking_enabled": False, "mode": tier2_mode, "is_sa15": is_sa15},
         )
+        try:
+            with tier2_audit.bind():
+                res = await aud_llm.generate_text(
+                    TextGenerationRequest(
+                        model_id=aud_id,
+                        prompt=prompt,
+                        audio_urls=audio_urls,
+                        file_ids=file_ids,
+                        thinking_enabled=False,
+                    )
+                )
+        except BaseException as exc:
+            st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            await tier2_audit.finish(status=st, error=exc)
+            raise
         raw_out = (res.text or "").strip()
+        await tier2_audit.finish(
+            status="success",
+            usage=getattr(res, "usage", None),
+            vendor_request_id=getattr(res, "vendor_request_id", None),
+            duration_sec=dur_sec if dur_sec > 0 else None,
+            output_summary=raw_out or None,
+            output_payload={"text_length": len(raw_out), "mode": tier2_mode},
+        )
         if _is_non_speech_reply(raw_out):
             return "", ""
 
@@ -737,18 +797,19 @@ async def _extract_timed_srt_via_ark_if_configured(
     except Exception as exc:
         logger.warning("Failed to resolve user registry for Tier 2 Ark subtitle extraction: %s", exc)
         return "", ""
-    return await _run_ark_tier2_subtitle_extraction(
-        models=models,
-        audio_url=audio_url,
-        aout=aout,
-        media=media,
-        storage=storage,
-        known_dialogue=known_dialogue,
-        local_fallback_path=local_fallback_path,
-        dur_sec=dur_sec,
-        work_dir=work_dir,
-        is_sa15=is_sa15,
-    )
+    with audit_scope(user_id=requester_user_id):
+        return await _run_ark_tier2_subtitle_extraction(
+            models=models,
+            audio_url=audio_url,
+            aout=aout,
+            media=media,
+            storage=storage,
+            known_dialogue=known_dialogue,
+            local_fallback_path=local_fallback_path,
+            dur_sec=dur_sec,
+            work_dir=work_dir,
+            is_sa15=is_sa15,
+        )
 
 
 async def extract_subtitles_via_ark_waterfall(
@@ -880,18 +941,25 @@ async def extract_subtitles_via_ark_waterfall(
                 size=f_size,
                 local_path=local_fallback_path,
             )
-        ark_srt, ark_plain = await _run_ark_tier2_subtitle_extraction(
-            models=models,
-            audio_url=audio_url,
-            aout=aout,
-            media=eff_media,
-            storage=storage,
-            known_dialogue=known_dialogue,
-            local_fallback_path=local_fallback_path,
-            dur_sec=eff_probed_dur,
-            work_dir=work_dir,
-            is_sa15=is_sa15_node,
+        wf_node_id = (
+            node.get("id") if isinstance(node, dict) else getattr(node, "id", None)
         )
+        wf_canvas_id = (
+            node.get("canvas_id") if isinstance(node, dict) else getattr(node, "canvas_id", None)
+        )
+        with audit_scope(canvas_id=wf_canvas_id, node_id=wf_node_id):
+            ark_srt, ark_plain = await _run_ark_tier2_subtitle_extraction(
+                models=models,
+                audio_url=audio_url,
+                aout=aout,
+                media=eff_media,
+                storage=storage,
+                known_dialogue=known_dialogue,
+                local_fallback_path=local_fallback_path,
+                dur_sec=eff_probed_dur,
+                work_dir=work_dir,
+                is_sa15=is_sa15_node,
+            )
         if ark_srt:
             srt_md = ark_srt
             dialogue_text = ark_plain or clean_known_summary
@@ -1021,17 +1089,22 @@ async def execute_node_audio_clip(
                                 reg_exc,
                             )
                             user_models = None
-                    srt_md, dialogue_text = await extract_subtitles_via_ark_waterfall(
-                        models=user_models,
-                        storage=store,
-                        node=node,
-                        audio_url=audio_url,
-                        dialogue_hint=payload.dialogue_hint or "",
-                        probed_duration=eff_probed_dur,
-                        local_fallback_path=src_path,
-                        media=media,
-                        work_dir=tmpdir,
-                    )
+                    with audit_scope(
+                        user_id=requester_user_id,
+                        canvas_id=canvas_id,
+                        node_id=node.id,
+                    ):
+                        srt_md, dialogue_text = await extract_subtitles_via_ark_waterfall(
+                            models=user_models,
+                            storage=store,
+                            node=node,
+                            audio_url=audio_url,
+                            dialogue_hint=payload.dialogue_hint or "",
+                            probed_duration=eff_probed_dur,
+                            local_fallback_path=src_path,
+                            media=media,
+                            work_dir=tmpdir,
+                        )
                     if not srt_md:
                         raise HTTPException(
                             status_code=400,

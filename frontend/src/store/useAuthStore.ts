@@ -11,6 +11,7 @@ const USER_STORAGE_KEY = 'lumen_auth_user';
 export type PendingIntent =
   | { type: 'enter_canvas'; canvasId?: string }
   | { type: 'enter_workspace' }
+  | { type: 'enter_audit' }
   | { type: 'open_share'; canvasId: string }
   | {
       type: 'submit_prompt';
@@ -58,14 +59,20 @@ interface AuthStoreState {
   user: AuthUser | null;
   authMode: 'login' | 'register';
   pendingIntent: PendingIntent | null;
+  completingPostAuth: boolean;
 
   setAuthMode: (mode: 'login' | 'register') => void;
   setPendingIntent: (intent: PendingIntent | null) => void;
   consumePendingIntent: () => PendingIntent | null;
+  setCompletingPostAuth: (v: boolean) => void;
   setSession: (token: string, user: AuthUser) => void;
+  markPasswordChangeRequired: () => void;
   logout: () => void;
   hydrateSession: () => Promise<void>;
 }
+
+let inflightHydratePromise: Promise<void> | null = null;
+let inflightHydrateToken: string | null = null;
 
 const rawToken = readInitialToken();
 const initialUser = rawToken ? readInitialUser() : null;
@@ -83,6 +90,7 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
   authMode:
     typeof window !== 'undefined' && window.location.hash === '#register' ? 'register' : 'login',
   pendingIntent: null,
+  completingPostAuth: false,
 
   setAuthMode: (mode) => set({ authMode: mode }),
 
@@ -94,6 +102,8 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
     return current;
   },
 
+  setCompletingPostAuth: (v) => set({ completingPostAuth: v }),
+
   setSession: (token, user) => {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
     localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
@@ -101,6 +111,18 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
       usePreferencesStore.getState().hydrateUserMediaTier(user.preferences.media_tier);
     }
     set({ token, user });
+  },
+
+  markPasswordChangeRequired: () => {
+    const current = get().user;
+    if (!current || current.must_change_password) return;
+    const updated: AuthUser = { ...current, must_change_password: true };
+    try {
+      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(updated));
+    } catch {
+      // ignore storage errors
+    }
+    set({ user: updated });
   },
 
   logout: () => {
@@ -111,80 +133,112 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
     useNotificationStore.getState().resetNotifications();
     useRuntimeStore.getState().resetRuntimeSession();
     useCanvasStore.getState().resetCanvasSession();
-    set({ token: null, user: null, pendingIntent: null });
+    set({ token: null, user: null, pendingIntent: null, completingPostAuth: false });
   },
 
   hydrateSession: async () => {
     const token = get().token;
     if (!token) return;
-    try {
-      const freshUser = await fetchCurrentUser();
-      if (get().token !== token) return;
-      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(freshUser));
-      if (freshUser?.preferences?.media_tier) {
-        usePreferencesStore.getState().hydrateUserMediaTier(freshUser.preferences.media_tier);
-      }
-      set({ user: freshUser });
-    } catch (err) {
-      if (get().token !== token) return;
-      const status =
-        err && typeof err === 'object' && 'status' in err
-          ? (err as { status?: unknown }).status
-          : undefined;
-      // Preserve cached session on transient 5xx or offline/network errors; only log out on HTTP 401
-      if (status !== 401) {
-        return;
-      }
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
-      localStorage.removeItem(USER_STORAGE_KEY);
-      usePreferencesStore.getState().resetAgentComposerDefaults();
-      useTeamStore.getState().resetTeams();
-      useNotificationStore.getState().resetNotifications();
-      useRuntimeStore.getState().resetRuntimeSession();
-      useCanvasStore.getState().resetCanvasSession();
+    if (inflightHydratePromise && inflightHydrateToken === token) {
+      return inflightHydratePromise;
+    }
 
-      const hash = typeof window !== 'undefined' ? window.location.hash : '';
-      if (hash.startsWith('#share/')) {
-        const sid = hash.slice('#share/'.length).split('?')[0];
-        set({ token: null, user: null, pendingIntent: null });
-        if (sid) {
-          useCanvasStore.getState().enterSharedCanvas(sid);
+    const run = (async () => {
+      try {
+        const freshUser = await fetchCurrentUser();
+        if (get().token !== token) return;
+        localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(freshUser));
+        if (freshUser?.preferences?.media_tier) {
+          usePreferencesStore.getState().hydrateUserMediaTier(freshUser.preferences.media_tier);
+        }
+        set({ user: freshUser });
+      } catch (err) {
+        if (get().token !== token) return;
+        const status =
+          err && typeof err === 'object' && 'status' in err
+            ? (err as { status?: unknown }).status
+            : undefined;
+        // Preserve cached session on transient 5xx or offline/network errors; only log out on HTTP 401
+        if (status !== 401) {
+          return;
+        }
+        localStorage.removeItem(TOKEN_STORAGE_KEY);
+        localStorage.removeItem(USER_STORAGE_KEY);
+        usePreferencesStore.getState().resetAgentComposerDefaults();
+        useTeamStore.getState().resetTeams();
+        useNotificationStore.getState().resetNotifications();
+        useRuntimeStore.getState().resetRuntimeSession();
+        useCanvasStore.getState().resetCanvasSession();
+
+        const hash = typeof window !== 'undefined' ? window.location.hash : '';
+        if (hash.startsWith('#share/')) {
+          const sid = hash.slice('#share/'.length).split('?')[0];
+          set({ token: null, user: null, pendingIntent: null, completingPostAuth: false });
+          if (sid) {
+            useCanvasStore.getState().enterSharedCanvas(sid);
+          } else {
+            useCanvasStore.getState().goHome();
+          }
+        } else if (hash.startsWith('#canvas')) {
+          const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';
+          set({
+            token: null,
+            user: null,
+            completingPostAuth: false,
+            authMode: 'login',
+            pendingIntent: {
+              type: 'enter_canvas',
+              ...(rawTarget ? { canvasId: rawTarget } : {}),
+            },
+          });
+          useCanvasStore.getState().enterAuth('login');
+        } else if (hash === '#workspace') {
+          set({
+            token: null,
+            user: null,
+            completingPostAuth: false,
+            authMode: 'login',
+            pendingIntent: { type: 'enter_workspace' },
+          });
+          useCanvasStore.getState().enterAuth('login');
+        } else if (
+          hash === '#/audit' ||
+          hash.startsWith('#/audit?') ||
+          hash === '#audit' ||
+          hash.startsWith('#audit?')
+        ) {
+          set({
+            token: null,
+            user: null,
+            completingPostAuth: false,
+            authMode: 'login',
+            pendingIntent: { type: 'enter_audit' },
+          });
+          useCanvasStore.getState().enterAuth('login');
+        } else if (hash === '#login' || hash === '#register') {
+          const mode = hash === '#register' ? 'register' : 'login';
+          set({
+            token: null,
+            user: null,
+            completingPostAuth: false,
+            authMode: mode,
+            pendingIntent: get().pendingIntent,
+          });
+          useCanvasStore.getState().enterAuth(mode);
         } else {
+          set({ token: null, user: null, pendingIntent: null, completingPostAuth: false });
           useCanvasStore.getState().goHome();
         }
-      } else if (hash.startsWith('#canvas')) {
-        const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';
-        set({
-          token: null,
-          user: null,
-          authMode: 'login',
-          pendingIntent: {
-            type: 'enter_canvas',
-            ...(rawTarget ? { canvasId: rawTarget } : {}),
-          },
-        });
-        useCanvasStore.getState().enterAuth('login');
-      } else if (hash === '#workspace') {
-        set({
-          token: null,
-          user: null,
-          authMode: 'login',
-          pendingIntent: { type: 'enter_workspace' },
-        });
-        useCanvasStore.getState().enterAuth('login');
-      } else if (hash === '#login' || hash === '#register') {
-        const mode = hash === '#register' ? 'register' : 'login';
-        set({
-          token: null,
-          user: null,
-          authMode: mode,
-          pendingIntent: get().pendingIntent,
-        });
-        useCanvasStore.getState().enterAuth(mode);
-      } else {
-        set({ token: null, user: null, pendingIntent: null });
-        useCanvasStore.getState().goHome();
       }
-    }
+    })().finally(() => {
+      if (inflightHydratePromise === run) {
+        inflightHydratePromise = null;
+        inflightHydrateToken = null;
+      }
+    });
+
+    inflightHydratePromise = run;
+    inflightHydrateToken = token;
+    return run;
   },
 }));

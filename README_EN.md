@@ -160,7 +160,9 @@ flowchart TB
 
 ## Security & Cost Guardrails
 
-- **Strict Per-User Key Isolation (BYOK)**: Each user configures personal DeepSeek and Volcengine API keys under **Settings → Model Providers**. Credentials are encrypted at rest via Fernet symmetric encryption and isolated strictly per requester across both personal and team canvases.
+- **Strict Per-User Key Isolation (BYOK)**: Each user configures personal DeepSeek, Volcengine, and Alibaba Bailian API keys under **Settings → Model Providers**. Credentials are encrypted at rest via Fernet symmetric encryption and isolated strictly per requester across both personal and team canvases.
+- **Full-Stack Usage Audit & 3-Scope Cost Center (`#/audit`)**: Captures every LLM turn, thread compaction, VLM perception, image, video, audio, ASR, and web search invocation with **post-completion exact billing** from vendor `usage` meters, third-party `vendor_task_id` / `vendor_request_id` reconciliation, and CSV export. Strictly isolated at the API layer across **Personal**, **Team Owner** (team space only, member client IPs masked), and **Global Superadmin** (all users & client IP forensics).
+- **Default Superadmin Bootstrap & Mandatory First-Login Password Change**: Only on a completely empty database (`users` table empty) does Lumen automatically bootstrap superadmin `admin` with default password `admin` (overrideable via `BOOTSTRAP_ADMIN_PASSWORD` in `.env`) and `must_change_password=True`. All business APIs enforce a `403 PASSWORD_CHANGE_REQUIRED` hard gate until the user sets a new ≥ 6 non-whitespace character password; non-empty databases never auto-recreate or re-promote `admin`. Changing a password immediately invalidates older JWTs, and all users can update passwords anytime in **Settings → Profile**.
 - **Transparent Budgets & Human-in-the-Loop Approvals**: Live context-window meter, KV-cache hit ratio, and per-run cost estimation. In **Smart Approval** mode, high-cost batch generations and destructive edits pause automatically for explicit user confirmation before execution.
 - **Atomic Per-Turn Changeset Rollback**: Every Agent turn records a full graph transaction snapshot, allowing one-click non-destructive rollback with manual-edit conflict detection.
 
@@ -205,7 +207,17 @@ npm install
 npm run dev
 ```
 
-Visit `http://localhost:5173`, register an account, and configure your API keys via the top-right avatar menu (**Settings → Model Providers**) to begin creating (supports Light/Dark themes and `简体中文` / `繁體中文` / `English`).
+Visit `http://localhost:5173` to sign in with the bootstrapped superadmin or register a new account:
+
+- **Default Superadmin (fresh empty DB only)**: username `admin`, initial password `admin` (or `BOOTSTRAP_ADMIN_PASSWORD` from `.env`). On first sign-in, a mandatory password-change gate requires setting a new password (≥ 6 non-whitespace characters) before unlocking the workspace and Global Audit Center (top-right avatar menu → **Usage & Audit**).
+- **Manage Superadmins via CLI**:
+  ```bash
+  cd backend
+  uv run python -m app.cli admin list               # List current superadmins
+  uv run python -m app.cli admin grant <username>   # Grant superadmin role
+  uv run python -m app.cli admin revoke <username>  # Revoke superadmin role (requires --force for the last active superadmin)
+  ```
+- After signing in, open **Settings → Model Providers** via the top-right avatar menu to add your API keys and start creating (supports Light/Dark themes, self-service password change, and `简体中文` / `繁體中文` / `English`).
 
 <details>
 <summary><b>⚙️ Key Environment Variables (.env)</b></summary>
@@ -213,12 +225,15 @@ Visit `http://localhost:5173`, register an account, and configure your API keys 
 | Variable | Default / Example | Description |
 | :--- | :--- | :--- |
 | `JWT_SECRET_KEY` | `change-this-secret-...` | Replace with a random secret ≥ 32 chars in production (also derives the BYOK Fernet encryption key) |
+| `BOOTSTRAP_ADMIN_PASSWORD` | `admin` | Initial password for auto-bootstrapped `admin` ONLY on completely empty DBs (forced change on first login; non-empty DBs never auto-recreate or re-promote) |
+| `TRUSTED_PROXY_IPS` | *(Optional; comma-separated IP/CIDR)* | Additional trusted reverse-proxy IPs/CIDRs besides loopback (`127.0.0.1,::1`), e.g. `10.0.0.0/8`, for safe client IP extraction |
 | `DATABASE_URL` | `postgresql+asyncpg://...` | Async PostgreSQL 16 connection string |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis 7 URL for Streams event bus, distributed leases, and ARQ job queue |
-| `STORAGE_PROVIDER` | `local` | Object storage backend: `local` \| `tos` (Volcengine) \| `oss` (Alibaba Cloud) \| `s3` (AWS / R2 / MinIO) |
-| `DEEPSEEK_API_KEY` | *(Optional; UI BYOK preferred)* | Server fallback DeepSeek key; personal BYOK keys configured in Settings take precedence |
-| `VOLCENGINE_ARK_API_KEY` | *(Optional; UI BYOK preferred)* | Server fallback Volcengine Ark key for Seedream image & Seedance video models |
-| `VOLCENGINE_SPEECH_API_KEY` | *(Optional; UI BYOK preferred)* | Server fallback Speech key for Seed Audio TTS/BGM and SAUC 2.0 streaming ASR |
+| `STORAGE_PROVIDER` | `local` | Object storage backend: `local` \| `tos` (Volcengine, supports >5MB presigned direct PUT) \| `oss` (Alibaba Cloud) \| `s3` (AWS / R2 / MinIO) |
+| `DEEPSEEK_API_KEY` | *(Optional; CLI / health / tests only)* | Used only by server CLI scripts, health checks, and automated tests; **UI user runs strictly require personal BYOK keys configured under Settings → Model Providers** |
+| `VOLCENGINE_ARK_API_KEY` | *(Optional; CLI / health / tests only)* | Used only by CLI/health/tests; UI users configure personal Volcengine Ark BYOK keys in Settings (Seedream / Seedance / Seed Audio 1.5) |
+| `VOLCENGINE_SPEECH_API_KEY` | *(Optional; CLI / health / tests only)* | Used only by CLI/health/tests; UI users configure personal Speech BYOK keys in Settings (Seed Audio 1.0 / SAUC 2.0) |
+| `DASHSCOPE_API_KEY` | *(Optional; CLI / health / tests only)* | Used only by CLI/health/tests; UI users configure personal Alibaba Bailian BYOK keys & workspace endpoint in Settings (HappyWan) |
 
 </details>
 
@@ -251,11 +266,12 @@ Lumen/
 │   │   ├── common/          # Top navigation, brand logo & lazy wheel-zoom lightbox (MediaLightboxModal)
 │   │   ├── home/            # Silk-aurora landing page & multimodal prompt composer
 │   │   ├── workspace/       # Personal/Team dual-space folders, batch selection & canvas gallery
+│   │   ├── audit/           # 3-scope Usage & Audit Center (#/audit), trend chart, logs table & detail drawer
 │   │   ├── layout/          # Resizable 3-pane workspace shell (Left Nav + Canvas + Right Agent Panel)
 │   │   ├── chat/            # Right-docked Agent Panel, approval cards, task board & voice ASR hook
 │   │   ├── canvas/          # Infinite canvas, region markup, 4-modality nodes (nodes/shared) & studios
 │   │   ├── overlays/        # Asset library, character cards, review comments, search, share & shortcuts
-│   │   └── settings/        # Profile & avatar cropper, preferences, 3-tier memory, budget guardrails & BYOK credentials
+│   │   └── settings/        # Profile, password change, avatar cropper, preferences, 3-tier memory & BYOK credentials
 │   └── store/               # Undoable graph topology store & high-frequency runtime stream store
 └── backend/
     ├── alembic/             # Database schema migrations

@@ -244,6 +244,50 @@ def _format_ark_error(err: Any) -> str:
     return str(err)
 
 
+def _extract_ark_error_code(err: Any) -> str | None:
+    raw_code = err.get("code") if isinstance(err, dict) else getattr(err, "code", None)
+    if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool):
+        clean = str(raw_code).strip()
+        if clean:
+            return clean
+    return None
+
+
+def _extract_ark_response_request_id(
+    response: Any,
+    raw_meta: dict[str, Any] | None = None,
+) -> str | None:
+    raw_req_id: Any = None
+    if isinstance(raw_meta, dict):
+        raw_req_id = raw_meta.get("request_id") or raw_meta.get("id")
+    if not raw_req_id:
+        raw_req_id = (
+            response.get("request_id") or response.get("id")
+            if isinstance(response, dict)
+            else (
+                getattr(response, "request_id", None)
+                or getattr(response, "id", None)
+                or getattr(response, "_request_id", None)
+            )
+        )
+    if not raw_req_id:
+        resp_headers = getattr(response, "headers", None)
+        if resp_headers is None:
+            http_resp = getattr(response, "response", None)
+            resp_headers = getattr(http_resp, "headers", None) if http_resp is not None else None
+        if resp_headers is not None and hasattr(resp_headers, "get"):
+            for hdr in ("x-request-id", "X-Request-Id", "x-tt-logid", "X-Tt-Logid"):
+                cand = resp_headers.get(hdr)
+                if cand:
+                    raw_req_id = cand
+                    break
+    if isinstance(raw_req_id, (str, int)) and not isinstance(raw_req_id, bool):
+        clean = str(raw_req_id).strip()
+        if clean:
+            return clean
+    return None
+
+
 def _parse_layer_z_index(raw_z: Any) -> int | None:
     if raw_z is None or isinstance(raw_z, bool):
         return None
@@ -491,6 +535,7 @@ class VolcengineImageProvider(ImageGenProvider):
 
         if primary_url is None:
             err_details: list[str] = []
+            err_code: str | None = None
             resp_err = (
                 response.get("error")
                 if isinstance(response, dict)
@@ -498,18 +543,30 @@ class VolcengineImageProvider(ImageGenProvider):
             )
             if resp_err:
                 err_details.append(_format_ark_error(resp_err))
+                err_code = err_code or _extract_ark_error_code(resp_err)
             for item in items:
                 item_err = (
                     item.get("error") if isinstance(item, dict) else getattr(item, "error", None)
                 )
                 if item_err:
                     err_details.append(_format_ark_error(item_err))
+                    err_code = err_code or _extract_ark_error_code(item_err)
             if err_details:
                 raw_err = f"Volcengine image generation failed: {'; '.join(err_details)}"
                 friendly = translate_volcengine_error(RuntimeError(raw_err), model_id=req.model_id)
-                if friendly is not None:
-                    raise friendly
-                raise RuntimeError(raw_err)
+                err: Exception = friendly if friendly is not None else RuntimeError(raw_err)
+                err_req_id = _extract_ark_response_request_id(response)
+                if err_req_id:
+                    try:
+                        err.vendor_request_id = err_req_id  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                if err_code:
+                    try:
+                        err.code = err_code  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                raise err
 
         if on_progress:
             await on_progress(85, "图片生成完成，正在转存至对象存储...")
@@ -521,6 +578,9 @@ class VolcengineImageProvider(ImageGenProvider):
             raw_meta = dict(response)
         else:
             raw_meta = {}
+        clean_req_id: str | None = _extract_ark_response_request_id(response, raw_meta)
+        if clean_req_id:
+            raw_meta["request_id"] = clean_req_id
         if sorted_layers:
             raw_meta["layers"] = sorted_layers
 
@@ -531,4 +591,5 @@ class VolcengineImageProvider(ImageGenProvider):
             mime_type=mime,
             extra_media_urls=extra_urls,
             metadata=raw_meta,
+            vendor_request_id=clean_req_id,
         )

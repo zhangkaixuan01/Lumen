@@ -37,6 +37,24 @@ DEEPSEEK_CNY_PER_MILLION: dict[str, dict[str, tuple[float, float]]] = {
 }
 
 DEEPSEEK_TOOL_REQUEST_CNY = 0.005
+VOLCENGINE_WEB_SEARCH_CNY_PER_CALL = 0.03
+
+_WXH_DIM_RE = re.compile(r"(\d+)\s*[xX*×]\s*(\d+)")
+_SEEDREAM_2K_MAX_PIXELS = 4_624_220
+
+
+def _is_4k_image_size(size_raw: Any) -> bool:
+    """Detect 4K image output from tier label or WxH pixel dimensions (> 4,624,220 px)."""
+    size_str = str(size_raw or "").strip().upper()
+    if not size_str:
+        return False
+    if "4K" in size_str:
+        return True
+    m = _WXH_DIM_RE.search(size_str)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        return (w * h) > _SEEDREAM_2K_MAX_PIXELS
+    return "3840" in size_str or "4096" in size_str
 
 GENERATION_ESTIMATE_CNY: dict[str, float] = {
     "text": 0.02,
@@ -146,7 +164,7 @@ def estimate_generation_cost_cny(
         size = str(p.get("size") or p.get("resolution") or "2K").upper()
         if "flash" in mspec:
             unit = 0.16
-        elif "4K" in size:
+        elif _is_4k_image_size(size):
             unit = GENERATION_ESTIMATE_CNY["image:4k"]
         elif "1K" in size:
             unit = 0.18
@@ -154,9 +172,10 @@ def estimate_generation_cost_cny(
             unit = GENERATION_ESTIMATE_CNY["image"]
         seq_opt = p.get("sequential_image_generation_options") or p.get("sequential_count")
         mult = 1
-        if isinstance(seq_opt, dict) and seq_opt.get("max_images"):
-            mult = max(1, min(10, int(seq_opt["max_images"])))
-        elif isinstance(seq_opt, int):
+        if isinstance(seq_opt, dict) and seq_opt.get("max_images") is not None:
+            parsed_seq = _safe_int(seq_opt.get("max_images"), 1)
+            mult = max(1, min(10, parsed_seq or 1))
+        elif isinstance(seq_opt, int) and not isinstance(seq_opt, bool):
             mult = max(1, min(10, seq_opt))
         if _coerce_bool(p.get("layer_decomposition")):
             is_sr50 = (
@@ -288,7 +307,7 @@ def estimate_generation_cost_cny(
                 base *= 2.0
             elif res_str == "1080p":
                 base *= 1.25
-        if "generate_audio" in p and not _coerce_bool(p.get("generate_audio")):
+        if p.get("generate_audio") is not None and not _coerce_bool(p.get("generate_audio")):
             base *= 0.85
         if is_audio_drive:
             base *= 1.15
@@ -296,7 +315,10 @@ def estimate_generation_cost_cny(
     if mod == "audio":
         from app.providers.volcengine.audio import is_seed_audio_1_5_model
 
-        is_sa15 = is_seed_audio_1_5_model(model_spec)
+        sa_spec = model_spec
+        if mspec.startswith(("ark:", "doubao:")):
+            sa_spec = f"volcengine:{mspec.split(':', 1)[1]}"
+        is_sa15 = is_seed_audio_1_5_model(sa_spec)
         base_unit = 0.12 if is_sa15 else GENERATION_ESTIMATE_CNY["audio"]
         purpose_a = str(p.get("audio_task_type") or p.get("purpose") or "").strip().lower()
         has_dubbing_cfg = isinstance(p.get("dubbing_config"), dict) and bool(p.get("dubbing_config"))
@@ -489,3 +511,556 @@ def deepseek_image_tokens(width: int, height: int) -> int:
             return result.num_tokens
         result = nxt
     return result.num_tokens
+
+
+# --- Post-Completion Exact Settlement Rates (CNY) ---
+VOLCENGINE_LLM_CNY_PER_MILLION: dict[str, dict[str, float]] = {
+    "pro": {"input": 3.20, "cache_hit": 0.64, "output": 16.00},
+    "lite": {"input": 0.60, "cache_hit": 0.12, "output": 3.60},
+    "mini": {"input": 0.20, "cache_hit": 0.04, "output": 2.00},
+}
+
+SEEDANCE_CNY_PER_MILLION_TOKENS: dict[str, dict[str, float]] = {
+    "2.5": {"no_video": 70.0, "with_video": 42.0},
+    "2.5-flash": {"no_video": 37.0, "with_video": 22.0},
+    "2.0": {"no_video": 46.0, "with_video": 28.0},
+    "2.0-flash": {"no_video": 28.0, "with_video": 18.0},
+    "1.5": {"no_video": 16.0, "with_video": 16.0, "no_audio": 8.0},
+    "1.5-flash": {"no_video": 10.0, "with_video": 10.0, "no_audio": 5.0},
+}
+
+SEEDREAM_CNY_PER_IMAGE: dict[str, tuple[float, float]] = {
+    # (standard <=2K rate, 4K rate)
+    "5.5": (0.28, 0.35),
+    "5.0-pro": (0.30, 0.38),
+    "5.0-lite": (0.22, 0.30),
+    "flash": (0.12, 0.18),
+    "default": (0.25, 0.35),
+}
+
+HAPPYWAN_CNY_PER_SECOND: dict[str, dict[str, float]] = {
+    "standard": {"480p": 0.30, "720p": 0.60, "1080p": 1.20},
+    "prime": {"480p": 0.45, "720p": 0.90, "1080p": 1.80},
+}
+
+SEED_AUDIO_CNY_PER_MINUTE: dict[str, float] = {
+    "seed_audio_1_5": 1.00,
+    "seed_audio_1_5_dubbing": 1.50,
+    "seed_audio_1_0": 0.16,  # Aligns with estimate_generation_cost_cny (¥0.08 / 30s)
+    "deepseek_tts": 0.16,    # Aligns with estimate_generation_cost_cny (¥0.08 / 30s)
+    "default": 0.16,
+    "dubbing": 1.50,
+}
+
+ASR_CNY_PER_SECOND = 1.80 / 3600.0  # ¥1.80 / hour
+
+
+@dataclass(frozen=True)
+class ActualCostBreakdown:
+    cost_cny: float
+    cost_basis: str  # exact_usage | estimated | zero | unknown
+    pricing_detail: dict[str, Any]
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    billing_tokens: int = 0
+    media_count: int = 0
+    duration_sec: float | None = None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return max(0, int(float(val)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+        return fv if math.isfinite(fv) and fv >= 0.0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _safe_positive_float(val: Any) -> float | None:
+    fv = _safe_float(val)
+    return fv if (fv is not None and fv > 0.0) else None
+
+
+def _extract_llm_token_counts(usage: dict[str, Any]) -> tuple[int, int, int, int]:
+    in_tok = _safe_int(
+        usage.get("input_tokens")
+        if usage.get("input_tokens") is not None
+        else usage.get("prompt_tokens")
+    )
+    out_tok = _safe_int(
+        usage.get("output_tokens")
+        if usage.get("output_tokens") is not None
+        else usage.get("completion_tokens")
+    )
+    prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    if not isinstance(prompt_details, dict):
+        prompt_details = {}
+    cache_tok = _safe_int(
+        usage.get("cache_read_tokens")
+        if usage.get("cache_read_tokens") is not None
+        else (
+            usage.get("prompt_cache_hit_tokens")
+            if usage.get("prompt_cache_hit_tokens") is not None
+            else prompt_details.get("cached_tokens")
+        )
+    )
+    comp_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+    if not isinstance(comp_details, dict):
+        comp_details = {}
+    reason_tok = _safe_int(
+        usage.get("reasoning_tokens")
+        if usage.get("reasoning_tokens") is not None
+        else comp_details.get("reasoning_tokens")
+    )
+    return in_tok, min(cache_tok, in_tok), out_tok, reason_tok
+
+
+def calculate_actual_cost_cny(
+    *,
+    category: str,
+    provider: str,
+    model_id: str,
+    usage: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+    status: str = "success",
+    media_count: int = 0,
+    duration_sec: float | None = None,
+    now: datetime | None = None,
+) -> ActualCostBreakdown:
+    """Settle post-completion cost in CNY using exact vendor `usage` meters when available."""
+    u = dict(usage) if isinstance(usage, dict) else {}
+    p = dict(params) if isinstance(params, dict) else {}
+    cat = (category or "").strip().lower()
+    prov = (provider or "").strip().lower()
+    mid = (model_id or "").strip().lower()
+    prov_norm = "volcengine" if prov in ("ark", "doubao") else prov
+    if ":" in mid:
+        mid_prov, mid_bare = mid.split(":", 1)
+        model_spec = (
+            f"volcengine:{mid_bare}" if mid_prov.strip() in ("ark", "doubao") else mid
+        )
+    else:
+        model_spec = f"{prov_norm}:{mid}" if prov_norm else mid
+    safe_caller_dur = _safe_positive_float(duration_sec)
+    safe_media_count = _safe_int(media_count, 0)
+
+    # 1. LLM / Agent / VLM / Polish — bill any consumed tokens even on partial/cancelled runs
+    if cat in ("agent_chat", "text_gen", "vlm", "polish"):
+        in_tok, cache_tok, out_tok, reason_tok = _extract_llm_token_counts(u)
+        is_deepseek_llm = prov == "deepseek" or "deepseek" in mid
+        is_volc_llm = prov in ("volcengine", "ark", "doubao") or any(
+            k in mid for k in ("doubao", "seed-2", "seed-1")
+        )
+        if in_tok > 0 or out_tok > 0:
+            if is_deepseek_llm:
+                peak = is_deepseek_peak_utc(now)
+                key = normalize_deepseek_model_name(model_spec)
+                rates = DEEPSEEK_CNY_PER_MILLION[key]
+                idx = 1 if peak else 0
+                uncached = max(0, in_tok - cache_tok)
+                cost = calculate_deepseek_cost_cny(
+                    model_spec,
+                    input_tokens=in_tok,
+                    cache_read_tokens=cache_tok,
+                    output_tokens=out_tok,
+                    now=now,
+                )
+                return ActualCostBreakdown(
+                    cost_cny=cost,
+                    cost_basis="exact_usage",
+                    pricing_detail={
+                        "meter": "deepseek_tokens",
+                        "model_tier": key,
+                        "window": "peak" if peak else "off_peak",
+                        "cache_hit_rate_per_1m": rates["cache_hit"][idx],
+                        "cache_miss_rate_per_1m": rates["cache_miss"][idx],
+                        "output_rate_per_1m": rates["output"][idx],
+                        "uncached_input_tokens": uncached,
+                        "cache_read_tokens": cache_tok,
+                        "output_tokens": out_tok,
+                    },
+                    input_tokens=in_tok,
+                    cache_read_tokens=cache_tok,
+                    output_tokens=out_tok,
+                    reasoning_tokens=reason_tok,
+                )
+
+            uncached = max(0, in_tok - cache_tok)
+            if not is_volc_llm:
+                # External / OpenAI-compatible LLMs have no exact official CNY tariff table;
+                # preserve token counts without fabricating Volcengine Doubao charges.
+                return ActualCostBreakdown(
+                    cost_cny=0.0,
+                    cost_basis="unknown",
+                    pricing_detail={
+                        "meter": f"{prov or 'external'}_tokens",
+                        "note": "no_exact_pricing_table",
+                        "uncached_input_tokens": uncached,
+                        "cache_read_tokens": cache_tok,
+                        "output_tokens": out_tok,
+                    },
+                    input_tokens=in_tok,
+                    cache_read_tokens=cache_tok,
+                    output_tokens=out_tok,
+                    reasoning_tokens=reason_tok,
+                )
+
+            tier = (
+                "mini"
+                if any(k in mid for k in ("mini", "flash"))
+                else ("lite" if "lite" in mid else "pro")
+            )
+            rates_v = VOLCENGINE_LLM_CNY_PER_MILLION[tier]
+            cost = round(
+                (cache_tok / 1_000_000.0) * rates_v["cache_hit"]
+                + (uncached / 1_000_000.0) * rates_v["input"]
+                + (out_tok / 1_000_000.0) * rates_v["output"],
+                6,
+            )
+            return ActualCostBreakdown(
+                cost_cny=cost,
+                cost_basis="exact_usage",
+                pricing_detail={
+                    "meter": f"{prov or 'volcengine'}_tokens",
+                    "model_tier": tier,
+                    "input_rate_per_1m": rates_v["input"],
+                    "cache_hit_rate_per_1m": rates_v["cache_hit"],
+                    "output_rate_per_1m": rates_v["output"],
+                    "uncached_input_tokens": uncached,
+                    "cache_read_tokens": cache_tok,
+                    "output_tokens": out_tok,
+                },
+                input_tokens=in_tok,
+                cache_read_tokens=cache_tok,
+                output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
+            )
+        if status != "success":
+            return ActualCostBreakdown(cost_cny=0.0, cost_basis="zero", pricing_detail={"reason": status})
+        if not is_deepseek_llm and not is_volc_llm:
+            return ActualCostBreakdown(
+                cost_cny=0.0,
+                cost_basis="unknown",
+                pricing_detail={
+                    "meter": f"{prov or 'external'}_tokens",
+                    "note": "no_exact_pricing_table",
+                },
+            )
+        est, _ = estimate_generation_cost_cny("text", model_spec, p)
+        return ActualCostBreakdown(
+            cost_cny=round(est, 6),
+            cost_basis="estimated",
+            pricing_detail={"meter": "text_estimate"},
+        )
+
+    # Non-LLM failed/cancelled calls incur zero cost UNLESS vendor explicitly returned billed usage
+    # (e.g. Seedance/Seedream/HappyWan/Seed Audio succeeded upstream and only local/TOS persistence failed).
+    has_explicit_vendor_usage = any(
+        _safe_int(u.get(k), 0) > 0
+        for k in ("completion_tokens", "total_tokens", "generated_images", "search_calls", "count")
+    ) or any(
+        (_safe_float(u.get(k)) or 0.0) > 0.0
+        for k in ("duration", "video_duration", "duration_ms", "final_duration_ms", "duration_sec")
+    )
+    if status != "success" and not has_explicit_vendor_usage:
+        return ActualCostBreakdown(cost_cny=0.0, cost_basis="zero", pricing_detail={"reason": status})
+
+    # 2. Web Search / Fetch
+    if cat == "web_search":
+        vendor_ws_cnt = _safe_int(u.get("search_calls") or u.get("count"), 0)
+        if status != "success" and vendor_ws_cnt <= 0:
+            return ActualCostBreakdown(
+                cost_cny=0.0,
+                cost_basis="zero",
+                pricing_detail={"reason": status},
+                media_count=0,
+            )
+        cnt = vendor_ws_cnt if status != "success" else max(0, safe_media_count or vendor_ws_cnt)
+        unit_cny = (
+            VOLCENGINE_WEB_SEARCH_CNY_PER_CALL
+            if prov in ("volcengine", "ark")
+            else DEEPSEEK_TOOL_REQUEST_CNY
+        )
+        cost = round(cnt * unit_cny, 6)
+        return ActualCostBreakdown(
+            cost_cny=cost,
+            cost_basis="exact_usage" if cnt > 0 else "zero",
+            pricing_detail={"meter": "per_request", "unit_cny": unit_cny, "count": cnt},
+            media_count=cnt,
+        )
+
+    # 3. Image Generation (Seedream)
+    if cat == "image":
+        gen_imgs = _safe_int(u.get("generated_images"), 0)
+        out_tok = _safe_int(u.get("output_tokens") or u.get("total_tokens"), 0)
+        if status != "success" and gen_imgs == 0:
+            return ActualCostBreakdown(
+                cost_cny=0.0,
+                cost_basis="zero",
+                pricing_detail={"reason": status, "generated_images": 0},
+                billing_tokens=out_tok,
+                media_count=0,
+            )
+        eff_count = gen_imgs if gen_imgs > 0 else max(1, safe_media_count)
+        is_4k = _is_4k_image_size(p.get("size") or p.get("resolution") or "2K")
+        if "flash" in mid:
+            tier = "flash"
+        elif "5-5" in mid or "5.5" in mid:
+            tier = "5.5"
+        elif "5-0-pro" in mid or "5.0-pro" in mid:
+            tier = "5.0-pro"
+        elif "5-0" in mid or "5.0" in mid:
+            tier = "5.0-lite"
+        else:
+            tier = "default"
+        unit = SEEDREAM_CNY_PER_IMAGE[tier][1 if is_4k else 0]
+        cost = round(eff_count * unit, 6)
+        return ActualCostBreakdown(
+            cost_cny=cost,
+            cost_basis="exact_usage" if gen_imgs > 0 else "estimated",
+            pricing_detail={
+                "meter": "generated_images" if gen_imgs > 0 else "media_count",
+                "model_tier": tier,
+                "resolution_4k": is_4k,
+                "unit_cny_per_image": unit,
+                "images": eff_count,
+            },
+            billing_tokens=out_tok,
+            media_count=eff_count,
+        )
+
+    # 4. Video Generation (Volcengine Seedance / DashScope HappyWan)
+    if cat == "video":
+        is_happywan = (
+            prov in ("dashscope", "bailian")
+            or "happywan" in mid
+            or "happy-wan" in mid
+        )
+        if is_happywan:
+            vendor_dur = _safe_positive_float(u.get("duration")) or _safe_positive_float(
+                u.get("video_duration")
+            )
+            if status != "success" and vendor_dur is None:
+                return ActualCostBreakdown(
+                    cost_cny=0.0,
+                    cost_basis="zero",
+                    pricing_detail={"reason": status},
+                )
+            eff_dur = vendor_dur if vendor_dur is not None else safe_caller_dur
+            v_cnt = max(1, _safe_int(u.get("video_count"), 1))
+            vendor_sr = str(u.get("SR") or u.get("resolution") or "").strip().lower()
+            if vendor_sr:
+                res_raw = vendor_sr
+            elif _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft")):
+                res_raw = "480p"
+            else:
+                res_raw = str(p.get("resolution") or "720p").strip().lower()
+            res_bucket = (
+                "480p"
+                if "480" in res_raw
+                else ("1080p" if ("1080" in res_raw or "4k" in res_raw) else "720p")
+            )
+            tier = "prime" if "prime" in mid else "standard"
+            rate = HAPPYWAN_CNY_PER_SECOND[tier][res_bucket]
+            if eff_dur and eff_dur > 0:
+                cost = round(eff_dur * rate * v_cnt, 6)
+                is_exact = vendor_dur is not None
+                return ActualCostBreakdown(
+                    cost_cny=cost,
+                    cost_basis="exact_usage" if is_exact else "estimated",
+                    pricing_detail={
+                        "meter": "happywan_seconds" if is_exact else "happywan_caller_duration",
+                        "tier": tier,
+                        "resolution": res_bucket,
+                        "rate_cny_per_sec": rate,
+                        "duration_sec": eff_dur,
+                        "video_count": v_cnt,
+                    },
+                    media_count=v_cnt,
+                    duration_sec=eff_dur,
+                )
+            est, _ = estimate_generation_cost_cny("video", model_spec, p)
+            return ActualCostBreakdown(
+                cost_cny=round(est, 6),
+                cost_basis="estimated",
+                pricing_detail={"meter": "happywan_estimate"},
+                media_count=1,
+                duration_sec=safe_caller_dur,
+            )
+
+        # Volcengine Seedance — officially metered by `usage.completion_tokens`
+        comp_tok = _safe_int(u.get("completion_tokens") or u.get("total_tokens"), 0)
+        if status != "success" and comp_tok <= 0:
+            return ActualCostBreakdown(
+                cost_cny=0.0,
+                cost_basis="zero",
+                pricing_detail={"reason": status},
+            )
+        tool_u = u.get("tool_usage") if isinstance(u.get("tool_usage"), dict) else {}
+        ws_calls = _safe_int(tool_u.get("web_search") or u.get("web_search_calls"), 0)
+        eff_dur = _safe_positive_float(u.get("duration")) or safe_caller_dur
+        has_video_in = bool(
+            p.get("reference_videos")
+            or p.get("reference_video_urls")
+            or _coerce_bool(p.get("video_input"))
+            or str(p.get("omni_reference_task_type") or "").lower() in ("edit", "extend")
+        )
+        is_15 = any(k in mid for k in ("seedance-1-5", "seedance-1.5", "seedance1.5", "seedance1-5"))
+        is_20 = any(k in mid for k in ("seedance-2-0", "seedance-2.0", "seedance2.0", "seedance2-0"))
+        is_fast = any(k in mid for k in ("flash", "fast", "mini", "lite"))
+        if is_15:
+            tier_key = "1.5-flash" if is_fast else "1.5"
+        elif is_20:
+            tier_key = "2.0-flash" if is_fast else "2.0"
+        else:
+            tier_key = "2.5-flash" if is_fast else "2.5"
+        tier_rates = SEEDANCE_CNY_PER_MILLION_TOKENS[tier_key]
+        if is_15 and p.get("generate_audio") is not None and not _coerce_bool(p.get("generate_audio")):
+            rate_per_1m = tier_rates["no_audio"]
+        else:
+            rate_per_1m = tier_rates["with_video" if has_video_in else "no_video"]
+        if comp_tok > 0:
+            tok_cost = (comp_tok / 1_000_000.0) * rate_per_1m
+            ws_cost = ws_calls * VOLCENGINE_WEB_SEARCH_CNY_PER_CALL
+            cost = round(tok_cost + ws_cost, 6)
+            return ActualCostBreakdown(
+                cost_cny=cost,
+                cost_basis="exact_usage",
+                pricing_detail={
+                    "meter": "seedance_completion_tokens",
+                    "model_tier": tier_key,
+                    "has_video_input": has_video_in,
+                    "rate_cny_per_1m_tokens": rate_per_1m,
+                    "completion_tokens": comp_tok,
+                    "web_search_calls": ws_calls,
+                    "web_search_unit_cny": VOLCENGINE_WEB_SEARCH_CNY_PER_CALL,
+                    "web_search_cost_cny": round(ws_cost, 6),
+                },
+                billing_tokens=comp_tok,
+                media_count=max(1, safe_media_count),
+                duration_sec=eff_dur,
+            )
+        est, _ = estimate_generation_cost_cny("video", model_spec, p)
+        return ActualCostBreakdown(
+            cost_cny=round(est, 6),
+            cost_basis="estimated",
+            pricing_detail={"meter": "seedance_estimate"},
+            media_count=max(1, safe_media_count),
+            duration_sec=eff_dur,
+        )
+
+    # 5. Audio Generation (Seed Audio 1.5 / Seed Audio 1.0 / DeepSeek TTS)
+    if cat == "audio":
+        from app.providers.volcengine.audio import is_seed_audio_1_5_model
+
+        is_sa15 = is_seed_audio_1_5_model(model_spec)
+        vendor_dur_ms = _safe_positive_float(u.get("final_duration_ms")) or _safe_positive_float(
+            u.get("duration_ms")
+        )
+        vendor_dur_sec = _safe_positive_float(u.get("duration_sec")) or _safe_positive_float(
+            u.get("duration")
+        )
+        has_vendor_dur = vendor_dur_ms is not None or vendor_dur_sec is not None
+        if status != "success" and not has_vendor_dur:
+            return ActualCostBreakdown(
+                cost_cny=0.0,
+                cost_basis="zero",
+                pricing_detail={"reason": status},
+            )
+        if vendor_dur_ms is not None:
+            eff_dur: float | None = round(vendor_dur_ms / 1000.0, 3)
+            meter_name = "audio_duration_ms"
+        elif vendor_dur_sec is not None:
+            eff_dur = round(vendor_dur_sec, 3)
+            meter_name = "audio_duration_sec"
+        else:
+            eff_dur = safe_caller_dur
+            meter_name = "audio_caller_duration"
+
+        if eff_dur and eff_dur > 0:
+            task_type = str(p.get("audio_task_type") or p.get("purpose") or "").strip().lower()
+            has_dubbing_cfg = isinstance(p.get("dubbing_config"), dict) and bool(p.get("dubbing_config"))
+            is_dub = is_sa15 and (
+                task_type in ("dubbing", "dub", "translate_dub")
+                or (not task_type and has_dubbing_cfg)
+            )
+            if is_sa15:
+                audio_tier = "seed_audio_1_5"
+                per_min = SEED_AUDIO_CNY_PER_MINUTE[
+                    "seed_audio_1_5_dubbing" if is_dub else "seed_audio_1_5"
+                ]
+            elif prov == "deepseek" or "deepseek" in mid:
+                audio_tier = "deepseek_tts"
+                per_min = SEED_AUDIO_CNY_PER_MINUTE["deepseek_tts"]
+            else:
+                audio_tier = "seed_audio_1_0"
+                per_min = SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_0"]
+            cost = round((eff_dur / 60.0) * per_min, 6)
+            return ActualCostBreakdown(
+                cost_cny=cost,
+                cost_basis="exact_usage" if has_vendor_dur else "estimated",
+                pricing_detail={
+                    "meter": meter_name,
+                    "model_tier": audio_tier,
+                    "rate_cny_per_min": per_min,
+                    "duration_sec": eff_dur,
+                    "task_type": task_type or ("dubbing" if is_dub else "generate"),
+                },
+                media_count=max(1, safe_media_count),
+                duration_sec=eff_dur,
+            )
+        est, _ = estimate_generation_cost_cny("audio", model_spec, p)
+        return ActualCostBreakdown(
+            cost_cny=round(est, 6),
+            cost_basis="estimated",
+            pricing_detail={"meter": "audio_estimate"},
+            media_count=max(1, safe_media_count),
+            duration_sec=eff_dur,
+        )
+
+    # 6. ASR (Speech Recognition)
+    if cat == "asr":
+        vendor_dur = _safe_positive_float(u.get("duration_sec"))
+        if vendor_dur is None:
+            ms_v = _safe_positive_float(u.get("duration_ms"))
+            if ms_v is not None:
+                vendor_dur = round(ms_v / 1000.0, 3)
+        if vendor_dur is None:
+            vendor_dur = _safe_positive_float(u.get("duration"))
+        if status != "success" and vendor_dur is None:
+            return ActualCostBreakdown(
+                cost_cny=0.0,
+                cost_basis="zero",
+                pricing_detail={"reason": status},
+            )
+        eff_dur_asr = vendor_dur if vendor_dur is not None else (safe_caller_dur or 0.0)
+        cost = round(eff_dur_asr * ASR_CNY_PER_SECOND, 6)
+        basis = (
+            "exact_usage"
+            if (vendor_dur is not None and eff_dur_asr > 0)
+            else ("estimated" if eff_dur_asr > 0 else "zero")
+        )
+        return ActualCostBreakdown(
+            cost_cny=cost,
+            cost_basis=basis,
+            pricing_detail={
+                "meter": "asr_seconds",
+                "rate_cny_per_sec": round(ASR_CNY_PER_SECOND, 6),
+                "duration_sec": eff_dur_asr,
+            },
+            duration_sec=eff_dur_asr if eff_dur_asr > 0 else None,
+        )
+
+    return ActualCostBreakdown(cost_cny=0.0, cost_basis="zero", pricing_detail={"meter": "unknown"})
