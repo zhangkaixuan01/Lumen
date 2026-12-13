@@ -82,11 +82,17 @@ export function parseIsoTimestamp(iso?: string | null): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+const HM_TIME_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 export function formatHm(iso: string): string {
   try {
     const d = parseIsoTimestamp(iso);
     if (!d) return '';
-    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+    return HM_TIME_FORMATTER.format(d);
   } catch {
     return '';
   }

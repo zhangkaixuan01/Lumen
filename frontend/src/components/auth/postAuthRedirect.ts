@@ -1,7 +1,6 @@
 import { fetchProviderSettingsApi } from '@/lib/api';
-import { continuePromptIntoCanvas } from '@/lib/continueToCanvas';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 export interface ContinueAfterAuthOptions {
@@ -32,12 +31,13 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
     openCanvasInWorkspace,
     createAndOpenCanvas,
     goHome,
-  } = useCanvasStore.getState();
+  } = useNavigationStore.getState();
 
   try {
     const intent = consumePendingIntent();
     if (intent?.type === 'submit_prompt') {
       const runPromptContinuation = async () => {
+        const { continuePromptIntoCanvas } = await import('@/lib/continueToCanvas');
         await continuePromptIntoCanvas({
           prompt: intent.prompt,
           attachedName: intent.attachedName,
@@ -121,7 +121,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
         });
       }
     } else {
-      const curView = useCanvasStore.getState().currentView;
+      const curView = useNavigationStore.getState().currentView;
       const curHash = typeof window !== 'undefined' ? window.location.hash : '';
       if (
         !opts.fallbackIfAuthOnly ||

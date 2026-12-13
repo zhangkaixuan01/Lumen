@@ -41,6 +41,7 @@ import { ClientActionButtons } from '@/components/chat/TaskProgressPanel';
 import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
 import { type SettingsSection, useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
@@ -72,8 +73,8 @@ export interface ChatMessageCardProps {
   reactionPickerOpen: boolean;
   moreMenuOpen: boolean;
   isRunBusy: boolean;
-  activeRunId: string | null;
-  revertingRunId: string | null;
+  isThisRunActive: boolean;
+  isReverting: boolean;
   downloadingActionKey: string | null;
   onToggleSummary: (msgId: string) => void;
   onFocusNode: (nodeId: string) => void;
@@ -109,8 +110,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   reactionPickerOpen,
   moreMenuOpen,
   isRunBusy,
-  activeRunId,
-  revertingRunId,
+  isThisRunActive,
+  isReverting,
   downloadingActionKey,
   onToggleSummary,
   onFocusNode,
@@ -127,6 +128,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   onClientAction,
 }: ChatMessageCardProps) {
   const [compactionOpen, setCompactionOpen] = useState(false);
+  const summaryPresence = usePresence(summaryOpen, 190);
 
   useEffect(() => {
     const rawAnns = m.rawAnnotations;
@@ -204,6 +206,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               <AssistantReplyBody
                 text={cleanedSummary}
                 nodesByTitle={nodesByTitle}
+                nodesById={nodesById}
                 onFocusNode={onFocusNode}
                 {...(m.entityLinks ? { entityLinks: m.entityLinks } : {})}
                 compact
@@ -509,7 +512,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   );
   const hasFactualSummaryBar = stepCount > 0 || hasChangeset || hasCost;
   const canRevert = Boolean(hasChangeset && m.runId);
-  const isRevertingThis = Boolean(m.runId && revertingRunId === m.runId);
+  const isRevertingThis = isReverting;
 
   const factualSegments: string[] = [];
   if (stepCount > 0) factualSegments.push(`已完成 ${stepCount} 步`);
@@ -598,10 +601,10 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               ) : !readOnly ? (
                 <button
                   type="button"
-                  disabled={isRevertingThis || isRunBusy || Boolean(m.runId && activeRunId === m.runId)}
+                  disabled={isRevertingThis || isRunBusy || isThisRunActive}
                   onClick={() => onRevertRun(m.runId!)}
                   title={
-                    isRunBusy || Boolean(m.runId && activeRunId === m.runId)
+                    isRunBusy || isThisRunActive
                       ? '运行中无法撤销，请先停止'
                       : '撤销本次任务的所有更改（含画布、素材库、角色卡与模板）'
                   }
@@ -617,109 +620,113 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               ) : null)}
           </div>
 
-          <div
-            inert={!summaryOpen || undefined}
-            aria-hidden={!summaryOpen}
-            className={`grid transition-[grid-template-rows,opacity,margin] duration-180 ease-out ${
-              summaryOpen ? 'mt-2 grid-rows-[1fr] opacity-100' : 'mt-0 grid-rows-[0fr] opacity-0'
-            }`}
-          >
-            <div className="overflow-hidden">
-              <div className="space-y-2.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
-                {m.steps && m.steps.length > 0 && (
-                  <div className="space-y-1.5">
-                    {m.steps.map((st, sIdx) => {
-                      const uniqueStepNodeIds = Array.from(
-                        new Set((st.nodeIds ?? []).filter(Boolean)),
-                      );
-                      return (
-                        <div
-                          key={`${m.id}_st_${st.step}_${sIdx}`}
-                          className="flex flex-col gap-1 text-[12px]"
-                        >
-                          <div className="flex min-w-0 items-start gap-2">
-                            {st.status === 'error' ? (
-                              <AlertCircle
-                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
-                                strokeWidth={1.75}
-                              />
-                            ) : (
-                              <Check
-                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
-                                strokeWidth={2}
-                              />
-                            )}
-                            <span className="min-w-0 leading-relaxed text-fg-muted">
-                              {st.summary}
-                            </span>
-                          </div>
-                          {uniqueStepNodeIds.length > 0 && (
-                            <div className="flex flex-wrap items-center gap-1 pl-5.5">
-                              {uniqueStepNodeIds.slice(0, 6).map((nid) => {
-                                const nd = nodesById.get(nid);
-                                const chipTitle = nd?.data.title?.trim() || '定位节点';
-                                const dotColor =
-                                  nd?.type === 'mediaNode'
-                                    ? MODALITY_DOT_COLORS[nd.data.modality]
-                                    : undefined;
-                                return (
-                                  <button
-                                    key={`${m.id}_st_${st.step}_${nid}`}
-                                    type="button"
-                                    title={`定位到：${chipTitle}`}
-                                    onClick={() => onFocusNode(nid)}
-                                    className="inline-flex max-w-[144px] items-center gap-1 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
-                                  >
-                                    {dotColor && (
-                                      <span
-                                        className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                        style={{ backgroundColor: dotColor }}
-                                      />
-                                    )}
-                                    <span className="truncate">{chipTitle}</span>
-                                  </button>
-                                );
-                              })}
-                              {uniqueStepNodeIds.length > 6 && (
-                                <span className="px-1 text-[11px] text-fg-faint tabular-nums">
-                                  +{uniqueStepNodeIds.length - 6}
-                                </span>
+          {summaryPresence.mounted && (
+            <div
+              inert={!summaryPresence.active || undefined}
+              aria-hidden={!summaryPresence.active}
+              className={`grid transition-[grid-template-rows,opacity,margin] duration-180 ease-out ${
+                summaryPresence.active
+                  ? 'mt-2 grid-rows-[1fr] opacity-100'
+                  : 'mt-0 grid-rows-[0fr] opacity-0'
+              }`}
+            >
+              <div className="overflow-hidden">
+                <div className="space-y-2.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
+                  {m.steps && m.steps.length > 0 && (
+                    <div className="space-y-1.5">
+                      {m.steps.map((st, sIdx) => {
+                        const uniqueStepNodeIds = Array.from(
+                          new Set((st.nodeIds ?? []).filter(Boolean)),
+                        );
+                        return (
+                          <div
+                            key={`${m.id}_st_${st.step}_${sIdx}`}
+                            className="flex flex-col gap-1 text-[12px]"
+                          >
+                            <div className="flex min-w-0 items-start gap-2">
+                              {st.status === 'error' ? (
+                                <AlertCircle
+                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
+                                  strokeWidth={1.75}
+                                />
+                              ) : (
+                                <Check
+                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
+                                  strokeWidth={2}
+                                />
                               )}
+                              <span className="min-w-0 leading-relaxed text-fg-muted">
+                                {st.summary}
+                              </span>
                             </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                            {uniqueStepNodeIds.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1 pl-5.5">
+                                {uniqueStepNodeIds.slice(0, 6).map((nid) => {
+                                  const nd = nodesById.get(nid);
+                                  const chipTitle = nd?.data.title?.trim() || '定位节点';
+                                  const dotColor =
+                                    nd?.type === 'mediaNode'
+                                      ? MODALITY_DOT_COLORS[nd.data.modality]
+                                      : undefined;
+                                  return (
+                                    <button
+                                      key={`${m.id}_st_${st.step}_${nid}`}
+                                      type="button"
+                                      title={`定位到：${chipTitle}`}
+                                      onClick={() => onFocusNode(nid)}
+                                      className="inline-flex max-w-[144px] items-center gap-1 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                                    >
+                                      {dotColor && (
+                                        <span
+                                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                          style={{ backgroundColor: dotColor }}
+                                        />
+                                      )}
+                                      <span className="truncate">{chipTitle}</span>
+                                    </button>
+                                  );
+                                })}
+                                {uniqueStepNodeIds.length > 6 && (
+                                  <span className="px-1 text-[11px] text-fg-faint tabular-nums">
+                                    +{uniqueStepNodeIds.length - 6}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
-                {m.reasoning && (
-                  <div className="max-h-52 overflow-y-auto border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed whitespace-pre-wrap text-fg-muted">
-                    {m.reasoning}
-                  </div>
-                )}
+                  {m.reasoning && (
+                    <div className="max-h-52 overflow-y-auto border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed whitespace-pre-wrap text-fg-muted">
+                      {m.reasoning}
+                    </div>
+                  )}
 
-                {!m.reasoning && (!m.steps || m.steps.length === 0) && (
-                  <div className="border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed text-fg-muted">
-                    已结合当前画布上下文、选中节点与项目偏好完成分析。
-                  </div>
-                )}
+                  {!m.reasoning && (!m.steps || m.steps.length === 0) && (
+                    <div className="border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed text-fg-muted">
+                      已结合当前画布上下文、选中节点与项目偏好完成分析。
+                    </div>
+                  )}
 
-                {hasCost && m.costBreakdown && (
-                  <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2 font-mono text-[11px] text-fg-faint tabular-nums">
-                    <span>模型 ¥{formatCostCny(m.costBreakdown.llm)}</span>
-                    <span>·</span>
-                    <span>生成 ¥{formatCostCny(m.costBreakdown.generation)}</span>
-                    <span>·</span>
-                    <span>工具 ¥{formatCostCny(m.costBreakdown.tools)}</span>
-                    {m.hasUnpriced && (
-                      <span className="font-sans text-warn">（部分费用未计入）</span>
-                    )}
-                  </div>
-                )}
+                  {hasCost && m.costBreakdown && (
+                    <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2 font-mono text-[11px] text-fg-faint tabular-nums">
+                      <span>模型 ¥{formatCostCny(m.costBreakdown.llm)}</span>
+                      <span>·</span>
+                      <span>生成 ¥{formatCostCny(m.costBreakdown.generation)}</span>
+                      <span>·</span>
+                      <span>工具 ¥{formatCostCny(m.costBreakdown.tools)}</span>
+                      {m.hasUnpriced && (
+                        <span className="font-sans text-warn">（部分费用未计入）</span>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -727,6 +734,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         <AssistantReplyBody
           text={m.content}
           nodesByTitle={nodesByTitle}
+          nodesById={nodesById}
           onFocusNode={onFocusNode}
           {...(m.entityLinks ? { entityLinks: m.entityLinks } : {})}
         />

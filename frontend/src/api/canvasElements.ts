@@ -1,11 +1,14 @@
 import type {
   ApiEdgeRecord,
   ApiNodeRecord,
+  CanvasSummary,
   ExecutionMode,
   NodeModality,
   NodeStatus,
+  NodeVersionItem,
   ThreadItem,
 } from '@/types/canvas';
+import type { RuntimeSnapshotResponse } from './agentRuns';
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
 
 export async function createCanvasNodeApi(
@@ -70,6 +73,150 @@ export async function deleteCanvasNodeApi(
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除节点失败'));
+}
+
+export interface BatchNodeUpdateItem {
+  id: string;
+  title?: string;
+  status?: NodeStatus;
+  execution_mode?: ExecutionMode;
+  position_x?: number;
+  position_y?: number;
+  width?: number;
+  height?: number;
+  config?: Record<string, unknown>;
+  output?: Record<string, unknown>;
+  summary?: string;
+}
+
+export interface BatchNodeUpdateResponse {
+  updated: ApiNodeRecord[];
+}
+
+export async function batchUpdateCanvasNodesApi(
+  canvasId: string,
+  nodes: BatchNodeUpdateItem[],
+): Promise<BatchNodeUpdateResponse> {
+  if (!canvasId || nodes.length === 0) {
+    return { updated: [] };
+  }
+  const MAX_BATCH = 500;
+  const allUpdated: ApiNodeRecord[] = [];
+  for (let i = 0; i < nodes.length; i += MAX_BATCH) {
+    const chunk = nodes.slice(i, i + MAX_BATCH);
+    const res = await fetch(
+      `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/nodes/batch`,
+      {
+        method: 'PATCH',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ nodes: chunk }),
+      },
+    );
+    if (!res.ok) throw new Error(await parseErrorMessage(res, '批量更新节点失败'));
+    const data = (await res.json()) as BatchNodeUpdateResponse;
+    if (Array.isArray(data.updated)) {
+      allUpdated.push(...data.updated);
+    }
+  }
+  return { updated: allUpdated };
+}
+
+export interface BatchNodeDeleteResponse {
+  deleted_ids: string[];
+  skipped_locked_ids: string[];
+}
+
+export async function batchDeleteCanvasNodesApi(
+  canvasId: string,
+  nodeIds: string[],
+  force = false,
+): Promise<BatchNodeDeleteResponse> {
+  const uniqueIds = Array.from(new Set(nodeIds.map((id) => id.trim()).filter(Boolean)));
+  if (!canvasId || uniqueIds.length === 0) {
+    return { deleted_ids: [], skipped_locked_ids: [] };
+  }
+  const MAX_BATCH = 500;
+  const deletedIds: string[] = [];
+  const skippedLockedIds: string[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_BATCH) {
+    const chunk = uniqueIds.slice(i, i + MAX_BATCH);
+    const res = await fetch(
+      `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/nodes/batch-delete`,
+      {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ node_ids: chunk, force }),
+      },
+    );
+    if (!res.ok) throw new Error(await parseErrorMessage(res, '批量删除节点失败'));
+    const data = (await res.json()) as BatchNodeDeleteResponse;
+    if (Array.isArray(data.deleted_ids)) {
+      deletedIds.push(...data.deleted_ids);
+    }
+    if (Array.isArray(data.skipped_locked_ids)) {
+      skippedLockedIds.push(...data.skipped_locked_ids);
+    }
+  }
+  return { deleted_ids: deletedIds, skipped_locked_ids: skippedLockedIds };
+}
+
+export interface NodeVersionsResponse {
+  node_id: string;
+  versions: NodeVersionItem[];
+  active_version_id?: string | null;
+  active_version?: number | null;
+  total: number;
+}
+
+export async function fetchNodeVersionsApi(
+  canvasId: string,
+  nodeId: string,
+): Promise<NodeVersionsResponse> {
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/nodes/${encodeURIComponent(nodeId)}/versions`,
+    {
+      headers: authHeaders(),
+    },
+  );
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载节点历史版本失败'));
+  return res.json();
+}
+
+export interface FetchCanvasBootstrapOptions {
+  messagesLimit?: number;
+  includeVersions?: boolean;
+}
+
+export async function fetchCanvasBootstrapWithOptions(
+  canvasId: string,
+  opts?: FetchCanvasBootstrapOptions,
+): Promise<{ canvas: CanvasSummary; runtime: RuntimeSnapshotResponse | null }> {
+  const qs = new URLSearchParams();
+  if (
+    typeof opts?.messagesLimit === 'number' &&
+    Number.isFinite(opts.messagesLimit) &&
+    opts.messagesLimit > 0
+  ) {
+    qs.set('messages_limit', String(Math.round(opts.messagesLimit)));
+  }
+  if (typeof opts?.includeVersions === 'boolean') {
+    qs.set('include_versions', opts.includeVersions ? 'true' : 'false');
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/bootstrap${suffix}`,
+    {
+      headers: authHeaders(),
+    },
+  );
+  if (!res.ok) {
+    const err = new Error(await parseErrorMessage(res, '加载画布详情失败')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
 }
 
 function sanitizeEdgeMetaForApi(

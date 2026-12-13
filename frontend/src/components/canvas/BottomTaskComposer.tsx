@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  type MutableRefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertCircle,
   ArrowUp,
@@ -51,6 +59,7 @@ import {
   FloatingAgentReplyCard,
   FloatingRunProgressPill,
 } from '@/components/chat/TaskProgressPanel';
+import { usePromptHistory } from '@/components/chat/usePromptHistory';
 import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
 import {
   type AtMentionCandidate,
@@ -90,6 +99,7 @@ import {
   mergeActiveCharacterCards,
   useCanvasStore,
 } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
   markRunTerminated,
@@ -341,10 +351,227 @@ function RefThumbCard({
   );
 }
 
-export const BottomTaskComposer = memo(function BottomTaskComposer({
+interface RetryPromptPayload {
+  text: string;
+  selectedNodeIds?: string[];
+  pointAnchor?: { x: number; y: number } | null;
+  characterIds?: string[];
+  rawAnnotations?: Record<string, unknown>[];
+  attachments?: MessageAttachmentItem[];
+}
+
+/**
+ * Isolated Viewport Suggestion Pill rendered inside the lightweight `BottomTaskComposer` outer shell.
+ * Subscribes only to `viewportSuggestion` and `canvasToolMode`.
+ */
+const ViewportSuggestionPill = memo(function ViewportSuggestionPill() {
+  const viewportSuggestion = useRuntimeStore((s) => s.viewportSuggestion);
+  const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
+  const setViewportSuggestion = useRuntimeStore((s) => s.setViewportSuggestion);
+  const pulseFlashingNodes = useRuntimeStore((s) => s.pulseFlashingNodes);
+  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+
+  if (!viewportSuggestion || canvasToolMode === 'annotate') return null;
+
+  return (
+    <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 py-1.5 pr-2 pl-3 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
+      <Compass className="h-3.5 w-3.5 shrink-0 text-accent" />
+      <span className="max-w-[240px] truncate font-medium">
+        {viewportSuggestion.label || `Agent 更新了 ${viewportSuggestion.nodeIds.length} 个对象`}
+      </span>
+      <Button
+        size="sm"
+        variant="primary"
+        onClick={() => {
+          const ids = viewportSuggestion.nodeIds;
+          const doHighlight = viewportSuggestion.highlight !== false;
+          setViewportSuggestion(null);
+          if (doHighlight) pulseFlashingNodes(ids);
+          requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now() });
+        }}
+        className="!h-6 !px-2.5 !text-[11px]"
+      >
+        跳转查看
+      </Button>
+      <IconButton
+        size="xs"
+        title="忽略"
+        aria-label="忽略跳转提示"
+        onClick={() => setViewportSuggestion(null)}
+      >
+        <X className="h-3.5 w-3.5" />
+      </IconButton>
+    </div>
+  );
+});
+
+/**
+ * Standalone Error / Completion / Delivered Banner that remains active even when `receptionOpen === true`.
+ * Subscribes only to `composerBanner`, `hasFloatingAgentCard`, `canEditActiveCanvas`, and `lastSubmittedPrompt`.
+ */
+const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
+  receptionOpen,
+  lastFailedText,
+  onFocusNode,
+  onRetryPrompt,
+}: {
+  receptionOpen: boolean;
+  lastFailedText: string | null;
+  onFocusNode: (nodeId: string) => void;
+  onRetryPrompt: (info: RetryPromptPayload) => void;
+}) {
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const composerBanner = useRuntimeStore((s) => s.composerBanner);
+  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
+  const hasFloatingAgentCard = useRuntimeStore((s) => Boolean(s.floatingAgentCard));
+  const lastSubmittedPrompt = useRuntimeStore((s) => s.lastSubmittedPrompt);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+
+  const canRetryLastPrompt = Boolean(
+    canEditActiveCanvas && (lastFailedText || lastSubmittedPrompt),
+  );
+
+  const errorBannerMeta = useMemo(() => {
+    if (composerBanner?.kind !== 'error') return null;
+    const code = (composerBanner.errorCode ?? '').toLowerCase();
+    const msg = composerBanner.text || '';
+    const isBudget = code === 'budget_exceeded' || msg.includes('预算');
+    const isKey =
+      !isBudget &&
+      (code === 'missing_api_key' ||
+        code === 'invalid_api_key' ||
+        code === '401' ||
+        code === 'deepseek_401' ||
+        code === 'missing_ark_key' ||
+        code === 'missing_speech_key' ||
+        msg.includes('API Key') ||
+        msg.includes('模型服务配置') ||
+        msg.includes('火山') ||
+        msg.includes('DeepSeek'));
+    const retryInfo: RetryPromptPayload | null = !canRetryLastPrompt
+      ? null
+      : lastSubmittedPrompt ??
+        (lastFailedText
+          ? { text: lastFailedText, selectedNodeIds: undefined, pointAnchor: undefined }
+          : null);
+    return { isBudget, isKey, retryInfo };
+  }, [canRetryLastPrompt, composerBanner, lastFailedText, lastSubmittedPrompt]);
+
+  const showStandaloneBanner = Boolean(
+    composerBanner &&
+      (composerBanner.kind === 'error' ||
+        (composerBanner.kind === 'completed' && (receptionOpen || !hasFloatingAgentCard)) ||
+        (receptionOpen &&
+          (composerBanner.kind === 'delivered' || composerBanner.kind === 'waiting_generation'))),
+  );
+
+  if (!showStandaloneBanner || !composerBanner) return null;
+
+  return (
+    <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(600px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 flex-wrap items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
+      {composerBanner.kind === 'delivered' && (
+        <>
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
+          <span className="truncate">{composerBanner.agentText}</span>
+        </>
+      )}
+
+      {composerBanner.kind === 'waiting_generation' && (
+        <>
+          <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-accent" />
+          <span className="truncate font-medium">
+            等待生成完成后继续审片
+            {composerBanner.titles.length > 0
+              ? `（${composerBanner.titles.length} 项进行中）`
+              : ''}
+          </span>
+        </>
+      )}
+
+      {composerBanner.kind === 'completed' && (
+        <>
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
+          <button
+            type="button"
+            onClick={() => {
+              if (composerBanner.nodeId) onFocusNode(composerBanner.nodeId);
+            }}
+            className="font-medium text-ok hover:underline cursor-pointer"
+          >
+            已完成 {composerBanner.count} 项 · 点击定位 →
+          </button>
+        </>
+      )}
+
+      {composerBanner.kind === 'error' && (
+        <>
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
+          <span className="max-w-[300px] truncate text-danger">
+            {composerBanner.text}
+          </span>
+          {canEditActiveCanvas && errorBannerMeta?.isKey && (
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => openSettingsModal(true, 'providers')}
+              className="!h-6 !px-2.5 !text-[11px]"
+            >
+              去配置 API Key
+            </Button>
+          )}
+          {canEditActiveCanvas && errorBannerMeta?.isBudget && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => openSettingsModal(true, 'preferences')}
+              className="!h-6 !px-2.5 !text-[11px]"
+            >
+              调整预算
+            </Button>
+          )}
+          {canRetryLastPrompt && errorBannerMeta?.retryInfo && (
+            <button
+              type="button"
+              onClick={() => onRetryPrompt(errorBannerMeta.retryInfo!)}
+              className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:text-accent cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>重发</span>
+            </button>
+          )}
+        </>
+      )}
+
+      <IconButton
+        size="xs"
+        aria-label="关闭提示横幅"
+        onClick={() => setComposerBanner(null)}
+      >
+        <X className="h-3 w-3" />
+      </IconButton>
+    </div>
+  );
+});
+
+interface ActiveBottomTaskComposerProps extends BottomTaskComposerProps {
+  composerRootRef: MutableRefObject<HTMLDivElement | null>;
+  pendingLaunchByThreadRef: MutableRefObject<Map<string, string>>;
+  cancelledLaunchIdsRef: MutableRefObject<Set<string>>;
+  uploadedAttachmentsByNodeIdRef: MutableRefObject<Map<string, MessageAttachmentItem>>;
+  lastFailedText: string | null;
+  setLastFailedText: (next: string | null) => void;
+}
+
+const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   onFocusNode,
   getViewportCenter,
-}: BottomTaskComposerProps) {
+  composerRootRef,
+  pendingLaunchByThreadRef,
+  cancelledLaunchIdsRef,
+  uploadedAttachmentsByNodeIdRef,
+  lastFailedText,
+  setLastFailedText,
+}: ActiveBottomTaskComposerProps) {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
   const activeFolderName = useCanvasStore((s) => s.activeFolderName);
@@ -355,30 +582,36 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const activeCanvasTitle = useCanvasStore(
     (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.title || '当前画布',
   );
-  const receptionOpen = useCanvasStore((s) => s.receptionOpen);
   const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
   const threads = useCanvasStore((s) => s.threads);
   const updateThreadTitle = useCanvasStore((s) => s.updateThreadTitle);
   const addNode = useCanvasStore((s) => s.addNode);
   const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
 
-  // Primitive signature ignores node x/y so 60-120Hz dragging causes zero re-renders
-  const nodeCatalogSig = useCanvasStore((s) => {
-    let sig = '';
-    for (const n of s.nodes) {
-      if (n.hidden) continue;
-      if (n.type === 'mediaNode') {
-        const thumb = n.data.output?.thumbnail_url || '';
-        const url = n.data.output?.url || '';
-        const txt = String(n.data.output?.text || n.data.prompt || '');
-        sig += `M:${n.id}:${n.selected ? 1 : 0}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${txt.length}:${txt.slice(0, 120)}|`;
-      } else if (n.type === 'groupNode') {
-        const members = (n.data.memberNodeIds ?? []).join(',');
-        sig += `G:${n.id}:${n.selected ? 1 : 0}:${n.data.title}:${n.data.color ?? 'slate'}:${members}|`;
+  // Gated on graphMetaVersion so 60–120Hz node dragging causes 0 loops & 0 re-renders
+  const catalogCacheRef = useRef<{ ver: number; sig: string }>({ ver: -1, sig: '' });
+  const nodeCatalogSig = useCanvasStore(
+    useCallback((s) => {
+      if (catalogCacheRef.current.ver === s.graphMetaVersion) {
+        return catalogCacheRef.current.sig;
       }
-    }
-    return sig;
-  });
+      let sig = '';
+      for (const n of s.nodes) {
+        if (n.hidden) continue;
+        if (n.type === 'mediaNode') {
+          const thumb = n.data.output?.thumbnail_url || '';
+          const url = n.data.output?.url || '';
+          const txt = String(n.data.output?.text || n.data.prompt || '');
+          sig += `M:${n.id}:${n.selected ? 1 : 0}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${txt.length}:${txt.slice(0, 120)}|`;
+        } else if (n.type === 'groupNode') {
+          const members = (n.data.memberNodeIds ?? []).join(',');
+          sig += `G:${n.id}:${n.selected ? 1 : 0}:${n.data.title}:${n.data.color ?? 'slate'}:${members}|`;
+        }
+      }
+      catalogCacheRef.current = { ver: s.graphMetaVersion, sig };
+      return sig;
+    }, []),
+  );
 
   const agentModel = usePreferencesStore((s) => s.agentModel);
   const setAgentModel = usePreferencesStore((s) => s.setAgentModel);
@@ -401,11 +634,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const setFloatingAgentCard = useRuntimeStore((s) => s.setFloatingAgentCard);
   const waitingApprovalMinimized = useRuntimeStore((s) => s.waitingApprovalMinimized);
   const setWaitingApprovalMinimized = useRuntimeStore((s) => s.setWaitingApprovalMinimized);
-  const lastSubmittedPrompt = useRuntimeStore((s) => s.lastSubmittedPrompt);
   const setLastSubmittedPrompt = useRuntimeStore((s) => s.setLastSubmittedPrompt);
   const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
 
-  const streamingByThread = useRuntimeStore((s) => s.streamingByThread);
   const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
   const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
   const removePendingConfirmation = useRuntimeStore((s) => s.removePendingConfirmation);
@@ -444,10 +675,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const pointAnchor = useRuntimeStore((s) => s.pointAnchor);
   const setPointAnchor = useRuntimeStore((s) => s.setPointAnchor);
-  const viewportSuggestion = useRuntimeStore((s) => s.viewportSuggestion);
-  const setViewportSuggestion = useRuntimeStore((s) => s.setViewportSuggestion);
-  const pulseFlashingNodes = useRuntimeStore((s) => s.pulseFlashingNodes);
-  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
 
   const composerExpandTick = useRuntimeStore((s) => s.composerExpandTick);
 
@@ -461,7 +688,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const [mediaTierPopoverOpen, setMediaTierPopoverOpen] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [dragOverComposer, setDragOverComposer] = useState(false);
-  const [lastFailedText, setLastFailedText] = useState<string | null>(null);
   const [dismissedLiveKeys, setDismissedLiveKeys] = useState<Record<string, boolean>>({});
   const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
@@ -472,19 +698,15 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const composerRootRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
   const mediaTierMenuRef = useRef<HTMLDivElement | null>(null);
   const mentionLinkedNodesRef = useRef<Map<string, string>>(new Map());
   const mentionedCharacterIdsRef = useRef<Map<string, string>>(new Map());
-  const uploadedAttachmentsByNodeIdRef = useRef<Map<string, MessageAttachmentItem>>(new Map());
 
   useEffect(() => {
-    uploadedAttachmentsByNodeIdRef.current.clear();
     mentionLinkedNodesRef.current.clear();
     mentionedCharacterIdsRef.current.clear();
-    setLastFailedText(null);
     setDismissedLiveKeys({});
   }, [activeCanvasId]);
 
@@ -504,18 +726,43 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     unsupportedMessage: '当前浏览器不支持本地听写，请使用 Chrome / Edge 或直接输入文字',
   });
 
-  // Auto-adjust textarea height (single row 24px by default, grows smoothly up to 120px)
+  // Length/newline-gated textarea auto-resize (single row 24px by default, grows up to 120px)
+  const prevDraftLenRef = useRef(0);
+  const prevDraftNewlinesRef = useRef(0);
+  const wasExpandedRef = useRef(expanded);
+
   useEffect(() => {
+    if (!expanded) {
+      wasExpandedRef.current = false;
+      return;
+    }
     const el = inputRef.current;
-    if (!el || !expanded) return;
+    if (!el) return;
+    const len = composerDraft.length;
+    let newlines = 0;
+    for (let i = 0; i < len; i += 1) {
+      if (composerDraft.charCodeAt(i) === 10) newlines += 1;
+    }
+    const justExpanded = !wasExpandedRef.current;
+    wasExpandedRef.current = true;
+    const shrank = len < prevDraftLenRef.current;
+    const newlinesChanged = newlines !== prevDraftNewlinesRef.current;
+    prevDraftLenRef.current = len;
+    prevDraftNewlinesRef.current = newlines;
+
     const prevScroll = el.scrollTop;
-    el.style.height = '24px';
-    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    if (justExpanded || shrank || newlinesChanged) {
+      el.style.height = '24px';
+    }
+    const targetH = Math.min(el.scrollHeight, 120);
+    if (el.style.height !== `${targetH}px`) {
+      el.style.height = `${targetH}px`;
+    }
     el.scrollTop = prevScroll;
   }, [composerDraft, expanded]);
 
   useEscapeLayer(
-    Boolean(modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen) && !receptionOpen,
+    Boolean(modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen),
     () => {
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
@@ -526,15 +773,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   );
 
   useEffect(() => {
-    if (receptionOpen) {
-      stopDictation();
-      setExpanded(false);
-      setAtMatch(null);
-      setModelPopoverOpen(false);
-      setThinkingPopoverOpen(false);
-      setMediaTierPopoverOpen(false);
-      return;
-    }
     if (expanded) {
       requestAnimationFrame(() => {
         const el = inputRef.current;
@@ -545,10 +783,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         }
       });
     }
-  }, [expanded, receptionOpen, stopDictation]);
+  }, [expanded]);
 
   useEscapeLayer(
-    expanded && !receptionOpen && canvasToolMode !== 'annotate',
+    expanded && canvasToolMode !== 'annotate',
     () => {
       if (useRuntimeStore.getState().refPickSession) return false;
       stopDictation();
@@ -560,25 +798,40 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   );
 
   // Outside click handling for inline menus and expanded command bar
+  const hasOutsideClickWatcher = Boolean(
+    expanded || atMatch || modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen,
+  );
+  const outsideStateRef = useRef({
+    modelPopoverOpen,
+    thinkingPopoverOpen,
+    mediaTierPopoverOpen,
+    dictating,
+  });
+  outsideStateRef.current = {
+    modelPopoverOpen,
+    thinkingPopoverOpen,
+    mediaTierPopoverOpen,
+    dictating,
+  };
+
   useEffect(() => {
-    if (!expanded && !atMatch && !modelPopoverOpen && !thinkingPopoverOpen && !mediaTierPopoverOpen) {
-      return;
-    }
+    if (!hasOutsideClickWatcher) return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (modelPopoverOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
+      const st = outsideStateRef.current;
+      if (st.modelPopoverOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
         setModelPopoverOpen(false);
       }
       if (
-        thinkingPopoverOpen &&
+        st.thinkingPopoverOpen &&
         thinkingMenuRef.current &&
         !thinkingMenuRef.current.contains(target)
       ) {
         setThinkingPopoverOpen(false);
       }
       if (
-        mediaTierPopoverOpen &&
+        st.mediaTierPopoverOpen &&
         mediaTierMenuRef.current &&
         !mediaTierMenuRef.current.contains(target)
       ) {
@@ -589,7 +842,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         setModelPopoverOpen(false);
         setThinkingPopoverOpen(false);
         setMediaTierPopoverOpen(false);
-        if (!dictating && !useRuntimeStore.getState().refPickSession) {
+        if (!st.dictating && !useRuntimeStore.getState().refPickSession) {
           setExpanded(false);
         }
       }
@@ -598,7 +851,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     return () => {
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [expanded, atMatch, modelPopoverOpen, thinkingPopoverOpen, mediaTierPopoverOpen, dictating]);
+  }, [composerRootRef, hasOutsideClickWatcher]);
 
   const { nodesById, nodesByTitle, allMentionableNodes, selectedCanvasIds, refItems } = useMemo(() => {
     void nodeCatalogSig;
@@ -685,7 +938,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const consumePendingComposerInsert = useRuntimeStore((s) => s.consumePendingComposerInsert);
 
   useEffect(() => {
-    if (!pendingComposerInsertText || receptionOpen || !canEditActiveCanvas) return;
+    if (!pendingComposerInsertText || !canEditActiveCanvas) return;
     const snippet = consumePendingComposerInsert();
     if (!snippet) return;
     setExpanded(true);
@@ -701,13 +954,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         el.setSelectionRange(len, len);
       }
     });
-  }, [
-    canEditActiveCanvas,
-    consumePendingComposerInsert,
-    pendingComposerInsertText,
-    receptionOpen,
-    setText,
-  ]);
+  }, [canEditActiveCanvas, consumePendingComposerInsert, pendingComposerInsertText, setText]);
 
   const mentionCandidates = useMemo(() => {
     if (!atMatch) return [];
@@ -716,10 +963,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     });
   }, [allMentionableNodes, atMatch, mergedCharacterCards]);
 
-  // React to '/' hotkey expand (only when Right Agent Panel is closed)
+  // React to '/' hotkey expand (only when tick increments after mount, never on drawer close remount)
+  const lastHandledExpandTickRef = useRef(composerExpandTick);
   useEffect(() => {
+    if (composerExpandTick <= lastHandledExpandTickRef.current) return;
+    lastHandledExpandTickRef.current = composerExpandTick;
     if (!useCanvasStore.getState().canEditActiveCanvas) return;
-    if (composerExpandTick > 0 && !useCanvasStore.getState().receptionOpen) {
+    if (!useCanvasStore.getState().receptionOpen) {
       setExpanded(true);
       requestAnimationFrame(() => inputRef.current?.focus());
     }
@@ -749,17 +999,24 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     [activeThreadId, threads],
   );
 
+  // Subscribe only to active streaming thread keys (primitive string — 0 re-renders on token deltas)
+  const streamingThreadIdsKey = useChatStreamStore((s) =>
+    Object.keys(s.streamingByThread).sort().join(','),
+  );
+
   // Resolve whichever thread actually owns the active stream / active run; when idle, respect activeThreadId!
   const effectiveRunThreadId = useMemo(() => {
+    const streamingIds = streamingThreadIdsKey ? streamingThreadIdsKey.split(',') : [];
+    const hasStream = (tid: string) => streamingIds.includes(tid);
     if (
       validActiveThreadId &&
-      (activeRunsByThread[validActiveThreadId] || streamingByThread[validActiveThreadId])
+      (activeRunsByThread[validActiveThreadId] || hasStream(validActiveThreadId))
     ) {
       return validActiveThreadId;
     }
     if (
       receptionThread &&
-      (activeRunsByThread[receptionThread.id] || streamingByThread[receptionThread.id])
+      (activeRunsByThread[receptionThread.id] || hasStream(receptionThread.id))
     ) {
       return receptionThread.id;
     }
@@ -767,14 +1024,60 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     if (activeEntries.length > 0) {
       return activeEntries[activeEntries.length - 1][0];
     }
-    const streamEntries = Object.entries(streamingByThread);
-    if (streamEntries.length > 0) {
-      return streamEntries[streamEntries.length - 1][0];
+    if (streamingIds.length > 0) {
+      return streamingIds[streamingIds.length - 1];
     }
     return validActiveThreadId || receptionThread?.id || '';
-  }, [activeRunsByThread, receptionThread, streamingByThread, validActiveThreadId]);
+  }, [activeRunsByThread, receptionThread, streamingThreadIdsKey, validActiveThreadId]);
 
-  const activeStream = effectiveRunThreadId ? streamingByThread[effectiveRunThreadId] : undefined;
+  const effectiveRunThreadIdRef = useRef(effectiveRunThreadId);
+  effectiveRunThreadIdRef.current = effectiveRunThreadId;
+
+  const getCurrentThreadMessages = useCallback(() => {
+    const tid = effectiveRunThreadIdRef.current;
+    return tid ? (useRuntimeStore.getState().messagesByThread[tid] ?? []) : [];
+  }, []);
+  const applyPromptHistoryValue = useCallback(
+    (nextText: string) => {
+      setText(nextText);
+      setAtMatch(null);
+      setSlashDismissedForDraft(nextText || null);
+    },
+    [setText],
+  );
+  const getComposerTextarea = useCallback(() => inputRef.current, []);
+  const { handleHistoryKeyDown: handlePromptHistoryKeyDown, resetHistory: resetPromptHistory } =
+    usePromptHistory({
+      getMessages: getCurrentThreadMessages,
+      scopeKey: `${activeCanvasId}:${effectiveRunThreadId}`,
+      value: composerDraft,
+      onApplyValue: applyPromptHistoryValue,
+      getTextarea: getComposerTextarea,
+    });
+
+  const hasComposerClearable =
+    composerDraft.length > 0 || composerRefNodeIds.length > 0 || Boolean(pointAnchor);
+
+  const handleClearComposer = useCallback(() => {
+    stopDictation({ discardPending: true });
+    resetPromptHistory();
+    setText('');
+    clearComposerRefNodes();
+    setPointAnchor(null);
+    setAtMatch(null);
+    setSlashDismissedForDraft(null);
+    mentionLinkedNodesRef.current.clear();
+    mentionedCharacterIdsRef.current.clear();
+    uploadedAttachmentsByNodeIdRef.current.clear();
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  }, [clearComposerRefNodes, resetPromptHistory, setPointAnchor, setText, stopDictation]);
+
+  // Subscribe strictly to the single effective thread's stream state (never the whole map)
+  const activeStream = useChatStreamStore((s) =>
+    effectiveRunThreadId ? s.streamingByThread[effectiveRunThreadId] : undefined,
+  );
   const receptionRunInfo = effectiveRunThreadId
     ? activeRunsByThread[effectiveRunThreadId]
     : undefined;
@@ -854,7 +1157,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
   // Bi-directional sync: if user deletes `@Title` from draft text, remove auto-linked ref chip
   useEffect(() => {
-    if (receptionOpen) return;
     const curLinkedIds = useRuntimeStore.getState().composerMentionLinkedNodeIds;
     if (curLinkedIds.length > 0) {
       const idsByTitle = new Map<string, string[]>();
@@ -892,7 +1194,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     composerDraft,
     composerMentionLinkedNodeIds,
     nodesById,
-    receptionOpen,
     removeComposerMentionLinkedNode,
     removeComposerRefNode,
   ]);
@@ -997,9 +1298,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     slashDismissedForDraft !== null && slashDismissedForDraft === composerDraft;
 
   const slashQuery = useMemo(() => {
-    if (receptionOpen || !canEditActiveCanvas || atMatch || isSlashDismissed) return null;
+    if (!canEditActiveCanvas || atMatch || isSlashDismissed) return null;
     return detectSlashCommandQuery(composerDraft);
-  }, [atMatch, canEditActiveCanvas, composerDraft, isSlashDismissed, receptionOpen]);
+  }, [atMatch, canEditActiveCanvas, composerDraft, isSlashDismissed]);
 
   const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
 
@@ -1040,8 +1341,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     [setCanvasToolMode, showToast],
   );
 
-  const pendingLaunchByThreadRef = useRef<Map<string, string>>(new Map());
-  const cancelledLaunchIdsRef = useRef<Set<string>>(new Set());
   const submitTaskToReceptionRef = useRef<
     (
       rawMessage: string,
@@ -1104,7 +1403,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       clearThreadStreaming(stopTid);
       rt.clearQueuedSteers(stopTid);
       if (targetRid) {
-        for (const [tid, st] of Object.entries(useRuntimeStore.getState().streamingByThread)) {
+        for (const [tid, st] of Object.entries(useChatStreamStore.getState().streamingByThread)) {
           if (st.runId === targetRid) {
             clearThreadStreaming(tid);
           }
@@ -1180,7 +1479,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     const targetRunState = targetThreadId ? rtBeforeSend.activeRunsByThread[targetThreadId] : undefined;
     const targetHasLiveRun = Boolean(
       targetThreadId &&
-        (rtBeforeSend.streamingByThread[targetThreadId] ||
+        (useChatStreamStore.getState().streamingByThread[targetThreadId] ||
           (targetRunState?.status &&
             targetRunState.status !== 'completed' &&
             targetRunState.status !== 'failed' &&
@@ -1236,6 +1535,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       clearExcludedSelectedIds();
     }
 
+    resetPromptHistory();
     setText('');
     setAtMatch(null);
     setPointAnchor(null);
@@ -1543,7 +1843,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       rt.clearQueuedSteers();
     }
     if (targetRid) {
-      for (const [tid, st] of Object.entries(useRuntimeStore.getState().streamingByThread)) {
+      for (const [tid, st] of Object.entries(useChatStreamStore.getState().streamingByThread)) {
         if (st.runId === targetRid) {
           clearThreadStreaming(tid);
         }
@@ -1825,50 +2125,18 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     [setMediaQualityTier],
   );
 
-  const canRetryLastPrompt = Boolean(
-    canEditActiveCanvas && (lastFailedText || lastSubmittedPrompt),
-  );
-
-  const errorBannerMeta = useMemo(() => {
-    if (composerBanner?.kind !== 'error') return null;
-    const code = (composerBanner.errorCode ?? '').toLowerCase();
-    const msg = composerBanner.text || '';
-    const isBudget = code === 'budget_exceeded' || msg.includes('预算');
-    const isKey =
-      !isBudget &&
-      (code === 'missing_api_key' ||
-        code === 'invalid_api_key' ||
-        code === '401' ||
-        code === 'deepseek_401' ||
-        code === 'missing_ark_key' ||
-        code === 'missing_speech_key' ||
-        msg.includes('API Key') ||
-        msg.includes('模型服务配置') ||
-        msg.includes('火山') ||
-        msg.includes('DeepSeek'));
-    const retryInfo = !canRetryLastPrompt
-      ? null
-      : lastSubmittedPrompt ??
-        (lastFailedText
-          ? { text: lastFailedText, selectedNodeIds: undefined, pointAnchor: undefined }
-          : null);
-    return { isBudget, isKey, retryInfo };
-  }, [canRetryLastPrompt, composerBanner, lastFailedText, lastSubmittedPrompt]);
-
-  const showStandaloneBanner = Boolean(
-    composerBanner &&
-      (composerBanner.kind === 'error' ||
-        (composerBanner.kind === 'completed' && (receptionOpen || !floatingAgentCard)) ||
-        (receptionOpen &&
-          (composerBanner.kind === 'delivered' || composerBanner.kind === 'waiting_generation'))),
-  );
+  const handleRetryFromBanner = useCallback((info: RetryPromptPayload) => {
+    void submitTaskToReceptionRef.current(info.text, {
+      explicitNodeIds: info.selectedNodeIds,
+      explicitAnchor: info.pointAnchor,
+      explicitCharacterIds: info.characterIds,
+      explicitAnnotations: info.rawAnnotations,
+      explicitAttachments: info.attachments,
+    });
+  }, []);
 
   return (
-    <div
-      ref={composerRootRef}
-      style={{ zIndex: LAYERS.CANVAS_FLOATING }}
-      className="pointer-events-none absolute inset-x-0 bottom-5 @max-[1180px]/stage:bottom-14 flex max-h-[calc(100dvh-68px)] @max-[1180px]/stage:max-h-[calc(100dvh-104px)] flex-col items-center justify-end gap-2 px-4"
-    >
+    <>
       <input
         ref={fileUploadInputRef}
         type="file"
@@ -1883,40 +2151,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           e.target.value = '';
         }}
       />
-      {/* 0. Non-intrusive Viewport Suggestion Pill (stacked cleanly above floating cards & composer) */}
-      {viewportSuggestion && canvasToolMode !== 'annotate' && (
-        <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 py-1.5 pr-2 pl-3 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
-          <Compass className="h-3.5 w-3.5 shrink-0 text-accent" />
-          <span className="max-w-[240px] truncate font-medium">
-            {viewportSuggestion.label || `Agent 更新了 ${viewportSuggestion.nodeIds.length} 个对象`}
-          </span>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => {
-              const ids = viewportSuggestion.nodeIds;
-              const doHighlight = viewportSuggestion.highlight !== false;
-              setViewportSuggestion(null);
-              if (doHighlight) pulseFlashingNodes(ids);
-              requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now() });
-            }}
-            className="!h-6 !px-2.5 !text-[11px]"
-          >
-            跳转查看
-          </Button>
-          <IconButton
-            size="xs"
-            title="忽略"
-            aria-label="忽略跳转提示"
-            onClick={() => setViewportSuggestion(null)}
-          >
-            <X className="h-3.5 w-3.5" />
-          </IconButton>
-        </div>
-      )}
 
       {/* 1. Floating Agent Cards & Progress Stack (when Right Agent Panel is closed) */}
-      {!receptionOpen && canvasToolMode !== 'annotate' && (
+      {canvasToolMode !== 'annotate' && (
         <div
           data-bottom-composer-stack="true"
           className="flex min-h-0 w-[min(580px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col items-center gap-2"
@@ -2046,7 +2283,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       )}
 
       {/* 2a. Memory Saved / Undo Banner */}
-      {!receptionOpen && memorySavedBanner && (
+      {memorySavedBanner && (
         <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(600px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 items-center gap-2.5 rounded-[10px] border border-accent/30 bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
           <Brain className="h-3.5 w-3.5 shrink-0 text-accent" />
           <span className="max-w-[340px] truncate">
@@ -2077,103 +2314,16 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         </div>
       )}
 
-      {/* 2b. Standalone Error / Completion / Delivered Banner (remains active when receptionOpen === true) */}
-      {showStandaloneBanner && composerBanner && (
-        <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(600px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 flex-wrap items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
-          {composerBanner.kind === 'delivered' && (
-            <>
-              <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <span className="truncate">{composerBanner.agentText}</span>
-            </>
-          )}
-
-          {composerBanner.kind === 'waiting_generation' && (
-            <>
-              <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-accent" />
-              <span className="truncate font-medium">
-                等待生成完成后继续审片
-                {composerBanner.titles.length > 0
-                  ? `（${composerBanner.titles.length} 项进行中）`
-                  : ''}
-              </span>
-            </>
-          )}
-
-          {composerBanner.kind === 'completed' && (
-            <>
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
-              <button
-                type="button"
-                onClick={() => {
-                  if (composerBanner.nodeId) onFocusNode(composerBanner.nodeId);
-                }}
-                className="font-medium text-ok hover:underline cursor-pointer"
-              >
-                已完成 {composerBanner.count} 项 · 点击定位 →
-              </button>
-            </>
-          )}
-
-          {composerBanner.kind === 'error' && (
-            <>
-              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
-              <span className="max-w-[300px] truncate text-danger">
-                {composerBanner.text}
-              </span>
-              {canEditActiveCanvas && errorBannerMeta?.isKey && (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => openSettingsModal(true, 'providers')}
-                  className="!h-6 !px-2.5 !text-[11px]"
-                >
-                  去配置 API Key
-                </Button>
-              )}
-              {canEditActiveCanvas && errorBannerMeta?.isBudget && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => openSettingsModal(true, 'preferences')}
-                  className="!h-6 !px-2.5 !text-[11px]"
-                >
-                  调整预算
-                </Button>
-              )}
-              {canRetryLastPrompt && errorBannerMeta?.retryInfo && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void submitTaskToReception(errorBannerMeta.retryInfo!.text, {
-                      explicitNodeIds: errorBannerMeta.retryInfo!.selectedNodeIds,
-                      explicitAnchor: errorBannerMeta.retryInfo!.pointAnchor,
-                      explicitCharacterIds: errorBannerMeta.retryInfo!.characterIds,
-                      explicitAnnotations: errorBannerMeta.retryInfo!.rawAnnotations,
-                      explicitAttachments: errorBannerMeta.retryInfo!.attachments,
-                    })
-                  }
-                  className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:text-accent cursor-pointer"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>重发</span>
-                </button>
-              )}
-            </>
-          )}
-
-          <IconButton
-            size="xs"
-            aria-label="关闭提示横幅"
-            onClick={() => setComposerBanner(null)}
-          >
-            <X className="h-3 w-3" />
-          </IconButton>
-        </div>
-      )}
+      {/* 2b. Standalone Error / Completion / Delivered Banner */}
+      <StandaloneComposerBanner
+        receptionOpen={false}
+        lastFailedText={lastFailedText}
+        onFocusNode={onFocusNode}
+        onRetryPrompt={handleRetryFromBanner}
+      />
 
       {/* 3. Sleek Lumen Bottom Command Bar (when Right Agent Panel is closed) */}
-      {!receptionOpen &&
-        canvasToolMode !== 'annotate' &&
+      {canvasToolMode !== 'annotate' &&
         (!canEditActiveCanvas ? (
           <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(660px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 flex-wrap items-center justify-center gap-2.5 rounded-[12px] border border-warn/30 bg-elevated/95 px-3.5 py-2 text-[12px] text-fg-muted shadow-lm-md backdrop-blur-md">
             <Lock className="h-3.5 w-3.5 shrink-0 text-warn" />
@@ -2338,8 +2488,30 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                   />
                 ) : null}
 
+                {hasComposerClearable && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute top-2.5 right-2.5 z-10"
+                  >
+                    <Tooltip label="清空输入">
+                      <button
+                        type="button"
+                        onClick={handleClearComposer}
+                        aria-label="清空输入"
+                        className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" strokeWidth={2} />
+                      </button>
+                    </Tooltip>
+                  </div>
+                )}
+
                 {(hasRefs || uploadingCount > 0) && (
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    className={`flex flex-wrap items-center gap-2 ${
+                      hasComposerClearable ? 'pr-7' : ''
+                    }`}
+                  >
                     {refItems.map((item) => (
                       <RefThumbCard
                         key={item.id}
@@ -2379,6 +2551,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                   onPaste={handlePasteMedia}
                   onChange={(e) => {
                     const v = e.target.value;
+                    resetPromptHistory();
                     setText(v);
                     setSlashDismissedForDraft(null);
                     setSlashActiveIdx(0);
@@ -2476,6 +2649,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                       }
                     }
 
+                    if (handlePromptHistoryKeyDown(e)) return;
+
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       void submitTaskToReception(composerDraft);
@@ -2483,7 +2658,9 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
                   }}
                   rows={1}
                   placeholder="输入 / 调用导演指令，@ 关联画布节点，或粘贴/拖入参考媒体…"
-                  className="max-h-[120px] min-h-[24px] w-full resize-none bg-transparent py-0 text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none"
+                  className={`max-h-[120px] min-h-[24px] w-full resize-none bg-transparent py-0 text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none ${
+                    hasComposerClearable ? 'pr-7' : ''
+                  }`}
                 />
 
                 <div
@@ -2768,6 +2945,242 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             )}
           </div>
         ))}
+    </>
+  );
+});
+
+/**
+ * Lightweight outer shell (`FE-A-P0-2`).
+ * When `receptionOpen === true`, ONLY mounts `ViewportSuggestionPill` + `StandaloneComposerBanner`
+ * and holds in-flight `pendingLaunchByThreadRef` — with ZERO subscription to `streamingByThread`,
+ * `composerDraft`, or `nodes`.
+ */
+export const BottomTaskComposer = memo(function BottomTaskComposer({
+  onFocusNode,
+  getViewportCenter,
+}: BottomTaskComposerProps) {
+  const receptionOpen = useCanvasStore((s) => s.receptionOpen);
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
+  const pendingLaunchByThreadRef = useRef<Map<string, string>>(new Map());
+  const cancelledLaunchIdsRef = useRef<Set<string>>(new Set());
+  const uploadedAttachmentsByNodeIdRef = useRef<Map<string, MessageAttachmentItem>>(new Map());
+  const [lastFailedText, setLastFailedText] = useState<string | null>(null);
+
+  useEffect(() => {
+    uploadedAttachmentsByNodeIdRef.current.clear();
+    setLastFailedText(null);
+  }, [activeCanvasId]);
+
+  const handleOpenDrawerRetryPrompt = useCallback(
+    async (info: RetryPromptPayload, bypassByok = false): Promise<void> => {
+      const cvs = useCanvasStore.getState();
+      const rt = useRuntimeStore.getState();
+      if (!cvs.canEditActiveCanvas) {
+        rt.showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      const clean = (info.text || '').trim();
+      const originCanvasId = cvs.activeCanvasId;
+      if (!clean || !originCanvasId) return;
+
+      const curProvider = rt.providerStatus;
+      if (!bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
+        rt.setPendingByokAction(() => handleOpenDrawerRetryPrompt(info, true));
+        rt.showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
+        rt.openSettingsModal(true, 'providers');
+        return;
+      }
+
+      const receptionThread =
+        cvs.threads.find((th) => th.role === 'reception_desk') ?? cvs.threads[0];
+      const validActiveTid =
+        cvs.activeThreadId && cvs.threads.some((th) => th.id === cvs.activeThreadId)
+          ? cvs.activeThreadId
+          : '';
+      const targetThreadId = validActiveTid || receptionThread?.id || '';
+      const targetRunState = targetThreadId ? rt.activeRunsByThread[targetThreadId] : undefined;
+      const targetHasLiveRun = Boolean(
+        targetThreadId &&
+          (useChatStreamStore.getState().streamingByThread[targetThreadId] ||
+            (targetRunState?.status &&
+              targetRunState.status !== 'completed' &&
+              targetRunState.status !== 'failed' &&
+              targetRunState.status !== 'cancelled' &&
+              targetRunState.status !== 'stopped')),
+      );
+
+      const selIds = info.selectedNodeIds ?? [];
+      const anchor = info.pointAnchor ?? null;
+      const wireAttachments = info.attachments ? info.attachments.map((att) => ({ ...att })) : [];
+      const rawAnnotations =
+        info.rawAnnotations && info.rawAnnotations.length > 0 ? info.rawAnnotations : undefined;
+      const referencedCharacterIds = info.characterIds ?? [];
+
+      const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const launchKey = targetThreadId || '__default__';
+      pendingLaunchByThreadRef.current.set(launchKey, launchId);
+      rt.clearPendingLaunchCancelled(launchKey);
+
+      const tempMsgId = `msg_u_${Date.now()}`;
+      if (targetThreadId) {
+        rt.clearThreadSuggestions(targetThreadId);
+        rt.appendThreadMessage(targetThreadId, {
+          id: tempMsgId,
+          role: 'user',
+          content: clean,
+          isOptimistic: true,
+          selectedNodeIds: selIds,
+          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
+          pointAnchor: anchor ?? undefined,
+          characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+          ...(rawAnnotations
+            ? { rawAnnotations, annotationCount: rawAnnotations.length }
+            : {}),
+          createdAt: new Date().toISOString(),
+        });
+        if (!targetHasLiveRun) {
+          rt.startThreadStreaming(targetThreadId, 'pending');
+        }
+      }
+
+      placeAgentCursorForSend({
+        pointAnchor: anchor,
+        nodeIds: selIds,
+        fallbackPos: getViewportCenter(),
+      });
+      setLastFailedText(null);
+      rt.setComposerBanner({
+        kind: 'delivered',
+        agentText: 'Agent 已收到你的指令，正在规划处理…',
+      });
+
+      try {
+        await flushPendingNodeMutations();
+        const rtPreFlight = useRuntimeStore.getState();
+        if (
+          useCanvasStore.getState().activeCanvasId !== originCanvasId ||
+          cancelledLaunchIdsRef.current.has(launchId) ||
+          rtPreFlight.isPendingLaunchCancelled(launchKey, launchId)
+        ) {
+          return;
+        }
+        const res = await triggerReceptionRun(originCanvasId, clean, {
+          threadId: targetThreadId || undefined,
+          selectedNodeIds: selIds,
+          ...(wireAttachments.length > 0
+            ? { attachments: wireAttachments as unknown as Record<string, unknown>[] }
+            : {}),
+          pointAnchor: anchor,
+          viewportRect: resolveViewportFlowRect(),
+          ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+          ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
+        });
+        const resolvedTid = res.thread_id || targetThreadId;
+        const rtNow = useRuntimeStore.getState();
+        const launchCancelled =
+          cancelledLaunchIdsRef.current.has(launchId) ||
+          rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
+          Boolean(
+            resolvedTid &&
+              resolvedTid !== launchKey &&
+              rtNow.isPendingLaunchCancelled(resolvedTid, launchId),
+          );
+        const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
+        if (launchCancelled) {
+          if (res.run_id) {
+            markRunTerminated(res.run_id);
+            void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
+          }
+          if (!canvasChanged && res.message_id && resolvedTid) {
+            rtNow.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+          }
+          return;
+        }
+        if (canvasChanged) return;
+        rtNow.dismissFloatingAgentCard();
+        if (res.thread_title && res.thread_id) {
+          useCanvasStore.getState().updateThreadTitle(res.thread_id, res.thread_title);
+        }
+        if (res.message_id && resolvedTid) {
+          rtNow.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+        }
+        if (res.status === 'queued') {
+          rtNow.showToast('已排队，将在下一步处理你的插话', 'info');
+          rtNow.setComposerBanner({
+            kind: 'delivered',
+            agentText: '已排队，将在下一步处理你的插话',
+          });
+        } else {
+          if (resolvedTid && res.run_id) {
+            rtNow.startThreadStreaming(resolvedTid, res.run_id);
+          }
+          rtNow.setActiveRun(res.run_id, res.status, resolvedTid || undefined);
+        }
+      } catch (err) {
+        if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+        const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
+        const rtErr = useRuntimeStore.getState();
+        if (targetThreadId && !targetHasLiveRun) {
+          rtErr.clearThreadStreaming(targetThreadId);
+        }
+        setLastFailedText(clean);
+        rtErr.setComposerBanner({ kind: 'error', text: errMsg });
+        if (targetThreadId) {
+          rtErr.appendThreadMessage(targetThreadId, {
+            id: `msg_u_err_${Date.now()}`,
+            role: 'assistant',
+            isError: true,
+            content: errMsg,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      } finally {
+        cancelledLaunchIdsRef.current.delete(launchId);
+        if (pendingLaunchByThreadRef.current.get(launchKey) === launchId) {
+          pendingLaunchByThreadRef.current.delete(launchKey);
+        }
+      }
+    },
+    [getViewportCenter],
+  );
+
+  const handleBannerRetryWhenOpen = useCallback(
+    (info: RetryPromptPayload) => {
+      void handleOpenDrawerRetryPrompt(info);
+    },
+    [handleOpenDrawerRetryPrompt],
+  );
+
+  return (
+    <div
+      ref={composerRootRef}
+      style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+      className="pointer-events-none absolute inset-x-0 bottom-5 @max-[1180px]/stage:bottom-14 flex max-h-[calc(100dvh-68px)] @max-[1180px]/stage:max-h-[calc(100dvh-104px)] flex-col items-center justify-end gap-2 px-4"
+    >
+      {/* 0. Non-intrusive Viewport Suggestion Pill */}
+      <ViewportSuggestionPill />
+
+      {receptionOpen ? (
+        <StandaloneComposerBanner
+          receptionOpen
+          lastFailedText={lastFailedText}
+          onFocusNode={onFocusNode}
+          onRetryPrompt={handleBannerRetryWhenOpen}
+        />
+      ) : (
+        <ActiveBottomTaskComposer
+          onFocusNode={onFocusNode}
+          getViewportCenter={getViewportCenter}
+          composerRootRef={composerRootRef}
+          pendingLaunchByThreadRef={pendingLaunchByThreadRef}
+          cancelledLaunchIdsRef={cancelledLaunchIdsRef}
+          uploadedAttachmentsByNodeIdRef={uploadedAttachmentsByNodeIdRef}
+          lastFailedText={lastFailedText}
+          setLastFailedText={setLastFailedText}
+        />
+      )}
     </div>
   );
 });

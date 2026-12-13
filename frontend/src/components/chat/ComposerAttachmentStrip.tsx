@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Layers, Loader2, MapPin, RotateCcw, X } from 'lucide-react';
 import { MODALITY_DOT_COLORS, MODALITY_ICONS } from '@/components/chat/chatHelpers';
 import type { LumenNode, NodeModality } from '@/types/canvas';
@@ -32,9 +33,10 @@ export interface ComposerAttachmentStripProps {
   onRetryFile: (fileId: string) => void;
   onRemoveFile: (fileId: string) => void;
   onClearPointAnchor?: () => void;
+  className?: string;
 }
 
-export function ComposerAttachmentStrip({
+export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
   effectiveRefIds,
   selectedCanvasIds,
   composerRefNodeIds,
@@ -46,13 +48,14 @@ export function ComposerAttachmentStrip({
   onRetryFile,
   onRemoveFile,
   onClearPointAnchor,
+  className,
 }: ComposerAttachmentStripProps) {
   if (effectiveRefIds.length === 0 && attachedFiles.length === 0 && !pointAnchor) {
     return null;
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
+    <div className={`flex flex-wrap items-center gap-1.5 pb-0.5 ${className ?? ''}`}>
       {/* Point-and-Mark Coordinate Anchor Chip */}
       {pointAnchor && (
         <div
@@ -243,4 +246,4 @@ export function ComposerAttachmentStrip({
       })}
     </div>
   );
-}
+});

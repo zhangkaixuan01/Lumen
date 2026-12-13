@@ -81,6 +81,7 @@ import {
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, PinColor, TextCardColor } from '@/types/canvas';
 
@@ -218,11 +219,26 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   const [localPrompt, setLocalPrompt] = useState(data.prompt ?? '');
   const [polishing, setPolishing] = useState(false);
   const [prePolishPrompt, setPrePolishPrompt] = useState<string | null>(null);
+  const promptDirtyRef = useRef(false);
+  const localPromptRef = useRef(data.prompt ?? '');
+  const latestServerPromptRef = useRef(data.prompt ?? '');
+  localPromptRef.current = localPrompt;
+  latestServerPromptRef.current = data.prompt ?? '';
+
+  const setUserPrompt = (next: string) => {
+    promptDirtyRef.current = true;
+    localPromptRef.current = next;
+    setLocalPrompt(next);
+  };
 
   useEffect(() => {
     return () => {
       if (useRuntimeStore.getState().localEditingNodeId === id) {
         useRuntimeStore.getState().setLocalEditingNodeId(null);
+      }
+      if (promptDirtyRef.current && localPromptRef.current !== latestServerPromptRef.current) {
+        promptDirtyRef.current = false;
+        void useCanvasStore.getState().updateNodeData(id, { prompt: localPromptRef.current });
       }
     };
   }, [id]);
@@ -261,14 +277,14 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   } = useNodeMention({
     nodeId: id,
     localPrompt,
-    setLocalPrompt,
+    setLocalPrompt: setUserPrompt,
     promptInputRef,
     allowedModalities: ALLOWED_TEXT_REF_MODALITIES,
   });
 
   const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
-    getCurrentPrompt: () => localPrompt,
-    onTranscript: setLocalPrompt,
+    getCurrentPrompt: () => localPromptRef.current,
+    onTranscript: setUserPrompt,
     focusElement: () => promptInputRef.current?.focus(),
   });
 
@@ -280,7 +296,10 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
-      setLocalPrompt(data.prompt ?? '');
+      const serverPrompt = data.prompt ?? '';
+      promptDirtyRef.current = false;
+      localPromptRef.current = serverPrompt;
+      setLocalPrompt(serverPrompt);
     }
   }, [data.prompt]);
 
@@ -365,6 +384,10 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   const surface = CARD_SURFACE_STYLES[cardColor] || CARD_SURFACE_STYLES.default;
   const pinColors = resolveNodePinColors(data);
   const versions = data.output?.versions ?? [];
+  const rawOutputMeta = data.output as Record<string, unknown> | undefined;
+  const versionsCount =
+    typeof rawOutputMeta?.versions_count === 'number' ? rawOutputMeta.versions_count : undefined;
+  const versionsTrimmed = Boolean(rawOutputMeta?.versions_trimmed);
   const activeVersion = data.output?.active_version ?? versions.length;
   const hasContent = Boolean(data.output?.text?.trim());
 
@@ -492,6 +515,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       message: t.canvas.directGenerating,
     });
     try {
+      promptDirtyRef.current = false;
       await updateNodeData(id, {
         executionMode: 'manual',
         prompt: promptToRun,
@@ -529,7 +553,19 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     }
     try {
       const rawText = await file.text();
-      const nextVer = versions.length + 1;
+      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
+      const curOutput =
+        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
+      const curVersions = curOutput?.versions ?? versions;
+      const prevCount = curOutput?.versions_count ?? 0;
+      const maxVer = Math.max(
+        curOutput?.versions_max_version ?? 0,
+        prevCount,
+        curOutput?.active_version ?? 0,
+        ...curVersions.map((v) => v.version ?? 0),
+        curVersions.length,
+      );
+      const nextVer = maxVer + 1;
       const newVerItem = {
         version: nextVer,
         prompt: `本地导入: ${file.name}`,
@@ -542,10 +578,13 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
             ? data.title
             : file.name.replace(/\.[^.]+$/, '').slice(0, 32) || file.name.slice(0, 32),
         output: {
-          ...data.output,
+          ...curOutput,
           text: rawText,
           active_version: nextVer,
-          versions: [...versions, newVerItem],
+          active_version_id: null,
+          versions: [...curVersions, newVerItem],
+          versions_count: Math.max(prevCount, curVersions.length) + 1,
+          versions_max_version: nextVer,
         },
       });
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
@@ -590,7 +629,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         threadRun.status !== 'stopped',
     );
     const hasLiveRunOnThread =
-      Boolean(targetTid && runtime.streamingByThread[targetTid]?.runId) || isThreadRunLive;
+      Boolean(targetTid && useChatStreamStore.getState().streamingByThread[targetTid]?.runId) ||
+      isThreadRunLive;
 
     if (targetTid) {
       runtime.appendThreadMessage(targetTid, {
@@ -700,7 +740,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     showToast('已提取脚本正文创建配音节点，选择音色点击生成即可合成语音与字幕', 'success');
   };
 
-  const ctxMenuPortal = (
+  const ctxMenuPortal = ctxMenuPos ? (
     <NodeContextMenuPortal
       nodeId={id}
       ctxMenuRef={ctxMenuRef}
@@ -734,7 +774,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         ) : undefined
       }
     />
-  );
+  ) : null;
 
   // Low-zoom LOD card
   if (
@@ -783,15 +823,16 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       }}
       className="group relative flex flex-col"
     >
-      {/* Top Action Bar */}
-      <NodeToolbar
-        isVisible={toolbarPresence.mounted && !dragging}
-        position={Position.Top}
-        align="center"
-        offset={34}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan"
-      >
+      {/* Top Action Bar (conditionally mounted with explicit isVisible) */}
+      {toolbarPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Top}
+          align="center"
+          offset={34}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -921,6 +962,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           />
         </div>
       </NodeToolbar>
+      )}
 
       {/* External Header Row Above Card */}
       <NodeHeaderBar
@@ -940,6 +982,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         progress={progress}
         status={status}
         versions={versions}
+        versionsCount={versionsCount}
+        versionsTrimmed={versionsTrimmed}
         activeVersion={activeVersion}
         versionMenuOpen={versionMenuOpen}
         setVersionMenuOpen={setVersionMenuOpen}
@@ -1146,15 +1190,16 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         </div>
       </div>
 
-      {/* Bottom Parameter Console */}
-      <NodeToolbar
-        isVisible={bottomComposerPresence.mounted && !dragging}
-        position={Position.Bottom}
-        align="center"
-        offset={14}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan nowheel"
-      >
+      {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
+      {bottomComposerPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Bottom}
+          align="center"
+          offset={14}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan nowheel"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1197,6 +1242,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                   if (useRuntimeStore.getState().localEditingNodeId === id) {
                     setLocalEditingNodeId(null);
                   }
+                  promptDirtyRef.current = false;
                   if (localPrompt !== (data.prompt ?? '')) {
                     void updateNodeData(id, { prompt: localPrompt });
                   }
@@ -1368,6 +1414,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                     if (res.polished_prompt?.trim()) {
                       const polished = res.polished_prompt.trim();
                       setPrePolishPrompt(raw);
+                      promptDirtyRef.current = false;
+                      localPromptRef.current = polished;
                       setLocalPrompt(polished);
                       void updateNodeData(id, { prompt: polished });
                       showToast('已扩写润色提示词，可点击「撤回」恢复原文', 'success');
@@ -1384,6 +1432,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
               canUndoPolish={prePolishPrompt !== null && localPrompt !== prePolishPrompt}
               onUndoPolish={() => {
                 if (prePolishPrompt === null) return;
+                promptDirtyRef.current = false;
+                localPromptRef.current = prePolishPrompt;
                 setLocalPrompt(prePolishPrompt);
                 void updateNodeData(id, { prompt: prePolishPrompt });
                 setPrePolishPrompt(null);
@@ -1393,6 +1443,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           </div>
         </div>
       </NodeToolbar>
+      )}
 
       {ctxMenuPortal}
     </div>

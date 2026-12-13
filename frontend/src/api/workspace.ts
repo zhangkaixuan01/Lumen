@@ -148,10 +148,28 @@ export interface CanvasBootstrapResponse {
   runtime: RuntimeSnapshotResponse | null;
 }
 
-export async function fetchCanvasBootstrap(canvasId: string): Promise<CanvasBootstrapResponse> {
-  const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/bootstrap`, {
-    headers: authHeaders(),
-  });
+export async function fetchCanvasBootstrap(
+  canvasId: string,
+  opts?: { messagesLimit?: number; includeVersions?: boolean },
+): Promise<CanvasBootstrapResponse> {
+  const qs = new URLSearchParams();
+  if (
+    typeof opts?.messagesLimit === 'number' &&
+    Number.isFinite(opts.messagesLimit) &&
+    opts.messagesLimit > 0
+  ) {
+    qs.set('messages_limit', String(Math.round(opts.messagesLimit)));
+  }
+  if (typeof opts?.includeVersions === 'boolean') {
+    qs.set('include_versions', opts.includeVersions ? 'true' : 'false');
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/bootstrap${suffix}`,
+    {
+      headers: authHeaders(),
+    },
+  );
   if (!res.ok) {
     const err = new Error(await parseErrorMessage(res, '加载画布详情失败')) as Error & {
       status?: number;
@@ -190,15 +208,21 @@ export async function reportCanvasPresenceApi(
     editing_node_id?: string | null;
     editing_node_title?: string | null;
   },
-): Promise<void> {
-  await fetch(`${API_BASE}/canvases/${canvasId}/presence`, {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      ...payload,
-      client_id: payload.client_id ?? getClientId(),
-    }),
-  }).catch(() => {});
+): Promise<{ ok?: boolean; collaborators?: CollaboratorPresence[] }> {
+  try {
+    const res = await fetch(`${API_BASE}/canvases/${canvasId}/presence`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        ...payload,
+        client_id: payload.client_id ?? getClientId(),
+      }),
+    });
+    if (!res.ok) return {};
+    return (await res.json()) as { ok?: boolean; collaborators?: CollaboratorPresence[] };
+  } catch {
+    return {};
+  }
 }
 
 export async function fetchCanvasPresenceApi(canvasId: string): Promise<CollaboratorPresence[]> {

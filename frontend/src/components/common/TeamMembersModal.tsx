@@ -27,8 +27,9 @@ import {
   resetTeamInviteCodeApi,
 } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 import type { TeamItem, TeamMemberItem } from '@/types/canvas';
@@ -53,7 +54,7 @@ export function TeamMembersModal({
   const activeTeamId = useTeamStore((s) => s.activeTeamId);
   const loadTeams = useTeamStore((s) => s.loadTeams);
   const setActiveTeamId = useTeamStore((s) => s.setActiveTeamId);
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
+  const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
 
   const resolvedTeam =
     (explicitTeam ? (teams.find((t) => t.id === explicitTeam.id) ?? explicitTeam) : null) ??
@@ -183,15 +184,16 @@ export function TeamMembersModal({
       await removeTeamMemberApi(targetTeamId, member.user_id);
       await loadTeams().catch(() => {});
       if (isSelfLeave) {
-        const cs = useCanvasStore.getState();
-        cs.setWorkspaceFolder(null);
-        const activeCanvas = cs.canvases.find((c) => c.id === cs.activeCanvasId);
+        const nav = useNavigationStore.getState();
+        nav.setWorkspaceFolder(null);
+        const cs = getCanvasStoreState();
+        const activeCanvas = cs?.canvases.find((c) => c.id === cs.activeCanvasId);
         if (
-          cs.currentView === 'canvas' &&
-          cs.activeSpaceType === 'team' &&
+          nav.currentView === 'canvas' &&
+          cs?.activeSpaceType === 'team' &&
           (!activeCanvas?.team_id || activeCanvas.team_id === targetTeamId)
         ) {
-          cs.enterWorkspace({ space: 'team', folder: null });
+          nav.enterWorkspace({ space: 'team', folder: null });
         }
         onChanged?.();
         useRuntimeStore.getState().showToast(`已退出团队「${resolvedTeam.name}」`, 'info');

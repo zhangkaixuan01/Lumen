@@ -51,7 +51,14 @@ from app.agents.tools.common import (
 )
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
-from app.core.redis import get_arq_pool
+from app.core.redis import (
+    get_arq_pool,
+    is_nodes_locked_batch,
+    set_task_cancelled,
+)
+from app.core.redis import (
+    is_node_locked as _default_is_node_locked,
+)
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -708,20 +715,54 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             )
 
         pref_ids = deps.selected_node_ids or None
-        for raw in all_input_items[:MAX_GENERATE_BATCH_ITEMS]:
-            if not isinstance(raw, dict):
-                continue
+        batch_raw_items = [
+            raw for raw in all_input_items[:MAX_GENERATE_BATCH_ITEMS] if isinstance(raw, dict)
+        ]
+        item_resolved_nids: list[tuple[dict[str, Any], str, str | None]] = []
+        unique_target_nids: list[str] = []
+        seen_uq_nids: set[str] = set()
+        for raw in batch_raw_items:
             tok = str(raw.get("target") or "").strip()
             nid = deps.aliases.resolve(tok, preferred_ids=pref_ids)
-            nd = (
-                await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == nid, CanvasNode.canvas_id == deps.canvas_id)
-                    .execution_options(populate_existing=True)
-                )
-                if nid
-                else None
+            item_resolved_nids.append((raw, tok, nid))
+            if nid and nid not in seen_uq_nids:
+                seen_uq_nids.add(nid)
+                unique_target_nids.append(nid)
+
+        nodes_by_id: dict[str, CanvasNode] = {}
+        if unique_target_nids:
+            fetched_targets = list(
+                (
+                    await db.scalars(
+                        select(CanvasNode)
+                        .where(
+                            CanvasNode.canvas_id == deps.canvas_id,
+                            CanvasNode.id.in_(unique_target_nids),
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
             )
+            nodes_by_id = {n.id: n for n in fetched_targets}
+
+        lock_cand_ids = [
+            nid
+            for nid in unique_target_nids
+            if nid in nodes_by_id
+            and not is_group_node(nodes_by_id[nid])
+            and nodes_by_id[nid].status not in ("generating", "queued")
+        ]
+        locked_node_ids: set[str] = set()
+        if lock_cand_ids:
+            if getattr(_ca, "is_node_locked", None) is _default_is_node_locked:
+                locked_node_ids = await is_nodes_locked_batch(lock_cand_ids)
+            else:
+                for l_nid in lock_cand_ids:
+                    if await _ca.is_node_locked(l_nid):
+                        locked_node_ids.add(l_nid)
+
+        for raw, tok, nid in item_resolved_nids:
+            nd = nodes_by_id.get(nid) if nid else None
             if nd is None or is_group_node(nd):
                 hint_str = _fuzzy_missing_target_hint(deps, tok)
                 errors.append(f"目标 {tok} 不存在{hint_str}")
@@ -735,7 +776,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             if nd.id in deps.active_node_ids:
                 errors.append(f"节点「{nd.title}」正由用户编辑中，暂不可生成")
                 continue
-            if nd.status in ("generating", "queued") or await _ca.is_node_locked(nd.id):
+            if nd.status in ("generating", "queued") or nd.id in locked_node_ids:
                 errors.append(f"节点「{nd.title}」已在生成队列中")
                 continue
             if deps.node_retry_counts.get(nd.id, 0) >= MAX_NODE_AUTO_RETRIES:
@@ -797,6 +838,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 if dep_nid_u:
                     all_upstream_ids.add(dep_nid_u)
         upstream_node_types: dict[str, str] = {}
+        upstream_nodes_by_id: dict[str, CanvasNode] = dict(nodes_by_id)
         if all_upstream_ids:
             up_rows = list(
                 (
@@ -810,6 +852,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             )
             for ur in up_rows:
                 upstream_node_types[ur.id] = ur.node_type
+                upstream_nodes_by_id[ur.id] = ur
 
         batch_mod_counts: dict[str, int] = {}
         for _, nd in resolved_items:
@@ -1172,7 +1215,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     and dep_nid not in existing_active_by_node
                     and dep_nid not in completed_nodes_in_run
                 ):
-                    dep_nd = await db.get(CanvasNode, dep_nid)
+                    dep_nd = upstream_nodes_by_id.get(dep_nid) or await db.get(CanvasNode, dep_nid)
                     if dep_nd is None or dep_nd.status != "done":
                         return (
                             f"无法派发生成：节点「{nd.title}」依赖的前置节点 `{dep_tok}` "
@@ -1376,13 +1419,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         new_gen_changesets: list[dict[str, Any]] = []
 
         try:
-            existing_edges_all = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id)
-                    )
-                ).all()
-            )
+            existing_edges_all = list(cvs_edges_all)
             edge_pairs: set[tuple[str, str]] = {
                 (e.source_node_id, e.target_node_id) for e in existing_edges_all
             }
@@ -1472,7 +1509,6 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     result_payload=task_payload,
                 )
                 db.add(task)
-                await db.flush()
                 node_to_task[nd.id] = task
                 created_tasks.append(task)
                 gen_cs_entry: dict[str, Any] = {
@@ -1520,7 +1556,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     elif dep_nid in existing_active_by_node:
                         dep_ids.append(existing_active_by_node[dep_nid])
                     if (dep_nid, nd.id) not in edge_pairs:
-                        dep_node_obj = await db.get(CanvasNode, dep_nid)
+                        dep_node_obj = upstream_nodes_by_id.get(dep_nid) or await db.get(
+                            CanvasNode, dep_nid
+                        )
                         if (
                             dep_node_obj is not None
                             and dep_node_obj.canvas_id == deps.canvas_id
@@ -1572,7 +1610,6 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     edge_meta=auto_edge_meta,
                                 )
                                 db.add(auto_ed)
-                                await db.flush()
                                 edge_pairs.add((dep_nid, nd.id))
                                 existing_edges_all.append(auto_ed)
                                 auto_created_edges.append(auto_ed)
@@ -2041,6 +2078,27 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
             if cs.get("kind") == "generate" and cs.get("task_id"):
                 before_gen_by_task[str(cs["task_id"])] = cs
 
+        target_nids_to_cancel = list(
+            {
+                r.target_node_id
+                for r in all_run_rows
+                if r.id in cancel_set and r.status in ("pending", "ready") and r.target_node_id
+            }
+        )
+        cancel_nodes_by_id: dict[str, CanvasNode] = {}
+        if target_nids_to_cancel:
+            cancel_nodes_by_id = {
+                n.id: n
+                for n in (
+                    await db.scalars(
+                        select(CanvasNode).where(
+                            CanvasNode.canvas_id == deps.canvas_id,
+                            CanvasNode.id.in_(target_nids_to_cancel),
+                        )
+                    )
+                ).all()
+            }
+
         for r in all_run_rows:
             if r.id not in cancel_set:
                 continue
@@ -2048,6 +2106,10 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                 r.status = "cancelled"
                 cancelled_n += 1
                 cancelled_tids.add(r.id)
+                try:
+                    await set_task_cancelled(r.id)
+                except Exception:
+                    pass
                 pl = dict(r.result_payload or {})
                 for ceid in list(pl.get("created_edge_ids") or []):
                     if str(ceid or "").strip():
@@ -2061,7 +2123,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                     r.result_payload = pl
                     flag_modified(r, "result_payload")
                 if r.target_node_id:
-                    nd = await db.get(CanvasNode, r.target_node_id)
+                    nd = cancel_nodes_by_id.get(r.target_node_id)
                     if (
                         nd
                         and nd.canvas_id == deps.canvas_id
@@ -2115,9 +2177,18 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                         auto_edge_ids_to_rollback.add(ceid)
 
         removed_auto_edge_ids: list[str] = []
-        for ceid in list(auto_edge_ids_to_rollback):
-            ed = await db.get(CanvasEdge, ceid)
-            if ed is not None and ed.canvas_id == deps.canvas_id:
+        if auto_edge_ids_to_rollback:
+            rollback_edges = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge).where(
+                            CanvasEdge.canvas_id == deps.canvas_id,
+                            CanvasEdge.id.in_(list(auto_edge_ids_to_rollback)),
+                        )
+                    )
+                ).all()
+            )
+            for ed in rollback_edges:
                 await db.delete(ed)
                 removed_auto_edge_ids.append(ed.id)
 

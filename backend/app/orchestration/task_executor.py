@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+import time
 import uuid
 from typing import Any
 
 import httpx
 from arq import Retry
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -18,7 +19,12 @@ from app.agents.deps import RunCostTracker
 from app.agents.ops.serializers import resolve_seed_audio_1_5_task
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
-from app.core.redis import get_arq_pool, get_redis
+from app.core.redis import (
+    get_arq_pool,
+    get_redis,
+    is_task_cancelled,
+    set_task_cancelled,
+)
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
@@ -41,6 +47,14 @@ from app.storage import StorageProvider, get_storage_provider
 _NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|402|403|404|412|413|422)\b")
 _TRANSIENT_STATUS_RE = re.compile(r"\b(?:408|429|500|502|503|504)\b")
 MAX_TRANSIENT_GENERATION_RETRIES = 2
+_DB_CANCEL_FALLBACK_INTERVAL_SEC = 12.0
+
+
+async def _safe_set_task_cancelled(task_id: str) -> None:
+    try:
+        await set_task_cancelled(task_id)
+    except Exception:
+        pass
 
 
 def _is_transient_generation_error(exc: Exception) -> bool:
@@ -463,6 +477,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
     await db.commit()
 
     for ct in cancelled_downstream:
+        await _safe_set_task_cancelled(ct.id)
         await _safe_publish(
             canvas_id,
             CanvasEvent(
@@ -523,6 +538,7 @@ async def execute_generation_task(
                 failed_or_cancelled_ids={task.id},
                 reason_prefix="前置目标节点已删除",
             )
+            await _safe_set_task_cancelled(task.id)
             await _try_wake_run_if_ready(run_id)
             return {"status": "cancelled", "task_id": task_id}
 
@@ -552,6 +568,7 @@ async def execute_generation_task(
                 extra_node_updates=pre_cancel_upds or None,
                 prune_cancelled_changeset=True,
             )
+            await _safe_set_task_cancelled(task.id)
             return {"status": "cancelled", "task_id": task_id}
 
         await db.refresh(node)
@@ -583,6 +600,7 @@ async def execute_generation_task(
                 extra_node_updates=lock_node_upds or None,
                 prune_cancelled_changeset=True,
             )
+            await _safe_set_task_cancelled(task.id)
             await _safe_publish(
                 task.canvas_id,
                 CanvasEvent(
@@ -611,23 +629,35 @@ async def execute_generation_task(
                     text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
                     {"lock_key": f"lumen:conc:{conc_scope}:{task.assigned_agent}"},
                 )
-            running_same = list(
-                (
+                req_uid_expr = TaskItem.result_payload.op("->>")("requester_user_id")
+                user_running = int(
+                    (
+                        await db.scalar(
+                            select(func.count(TaskItem.id)).where(
+                                TaskItem.status == "running",
+                                TaskItem.assigned_agent == task.assigned_agent,
+                                req_uid_expr == str(req_uid)
+                                if req_uid is not None
+                                else req_uid_expr.is_(None),
+                            )
+                        )
+                    )
+                    or 0
+                )
+            else:
+                running_payloads = (
                     await db.scalars(
-                        select(TaskItem)
-                        .where(
+                        select(TaskItem.result_payload).where(
                             TaskItem.status == "running",
                             TaskItem.assigned_agent == task.assigned_agent,
                         )
-                        .execution_options(populate_existing=True)
                     )
                 ).all()
-            )
-            user_running = sum(
-                1
-                for r in running_same
-                if (r.result_payload or {}).get("requester_user_id") == req_uid
-            )
+                user_running = sum(
+                    1
+                    for pl_r in running_payloads
+                    if (pl_r or {}).get("requester_user_id") == req_uid
+                )
             if user_running >= limit:
                 raise Retry(defer=4)
 
@@ -680,6 +710,7 @@ async def execute_generation_task(
                     extra_node_updates=post_lock_upds or None,
                     prune_cancelled_changeset=True,
                 )
+                await _safe_set_task_cancelled(task.id)
                 await _safe_publish(
                     task.canvas_id,
                     CanvasEvent(
@@ -825,9 +856,26 @@ async def execute_generation_task(
                 flag_modified(task, "result_payload")
                 await db.commit()
 
+            last_db_cancel_check = time.monotonic()
+
             async def _task_cancel_check() -> bool:
-                if await _ar.is_run_cancelled(run_id):
-                    return True
+                nonlocal last_db_cancel_check
+                # `direct_runner._is_execution_cancelled()` already checks `is_run_cancelled(run_id)`.
+                # Check Redis `is_task_cancelled` on every 1s tick, NEVER failing open on Redis error
+                # (immediate DB fallback), plus a throttled 12s monotonic DB safety-net check.
+                redis_failed = False
+                try:
+                    if await is_task_cancelled(task_id, raise_on_error=True):
+                        return True
+                except Exception:
+                    redis_failed = True
+                now_mono = time.monotonic()
+                if (
+                    not redis_failed
+                    and (now_mono - last_db_cancel_check) < _DB_CANCEL_FALLBACK_INTERVAL_SEC
+                ):
+                    return False
+                last_db_cancel_check = now_mono
                 try:
                     async with _fresh_db_scope(db) as cdb:
                         cur_status = await cdb.scalar(
@@ -906,6 +954,7 @@ async def execute_generation_task(
                 task.status = "cancelled"
                 task.progress = 0
                 task.error_message = task.error_message or "任务已手动停止"
+                await _safe_set_task_cancelled(task.id)
                 post_cancel_upds: list[tuple[str, str, int]] = []
                 node_post = await db.scalar(
                     select(CanvasNode)
@@ -1195,6 +1244,7 @@ async def execute_generation_task(
                 extra_node_updates=cancel_node_upds or None,
                 prune_cancelled_changeset=True,
             )
+            await _safe_set_task_cancelled(task.id)
             await _safe_publish(
                 task.canvas_id,
                 CanvasEvent(

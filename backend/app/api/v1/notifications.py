@@ -32,7 +32,33 @@ from app.models.user import User
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
-_AUTH_RECHECK_INTERVAL_SEC = 30.0
+_AUTH_RECHECK_INTERVAL_SEC = 120.0
+_REVOCATION_CLOCK_SKEW_SEC = 5.0
+
+
+async def _is_user_revocation_flagged(user_id: str, since_ts: float) -> bool:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "is_user_revocation_flagged", None)
+        if fn is not None:
+            return bool(await fn(user_id, since_ts))
+    except Exception:
+        pass
+    return False
+
+
+async def _get_user_revocation_ts(user_id: str) -> float | None:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "get_user_revocation_ts", None)
+        if fn is not None:
+            val = await fn(user_id)
+            return float(val) if val is not None else None
+    except Exception:
+        pass
+    return None
 
 
 async def _count_unread(db: AsyncSession, user_id: str) -> int:
@@ -90,6 +116,7 @@ async def subscribe_notification_stream(
     token_payload = decode_access_token_payload(raw_token)
     user_id = str(token_payload["sub"])
 
+    connected_at = time.time()
     db_dep = request.app.dependency_overrides.get(get_db, get_db)
     gen = db_dep()
     try:
@@ -116,6 +143,7 @@ async def subscribe_notification_stream(
 
     async def event_generator() -> AsyncIterator[str]:
         last_recheck = time.monotonic()
+        last_rev_check_ts = connected_at
         sync_frame = {"type": "notification.sync", "unread_count": initial_unread}
         yield f"data: {json.dumps(sync_frame, ensure_ascii=False)}\n\n"
 
@@ -125,9 +153,13 @@ async def subscribe_notification_stream(
             if payload.get("type") == "keepalive":
                 if (
                     is_token_payload_expired(token_payload)
+                    or await _is_user_revocation_flagged(user_id, last_rev_check_ts)
                     or (time.monotonic() - last_recheck) >= _AUTH_RECHECK_INTERVAL_SEC
                 ):
-                    last_recheck = time.monotonic()
+                    now_mono = time.monotonic()
+                    check_started_at = time.time()
+                    seen_rev_ts = await _get_user_revocation_ts(user_id)
+                    checked_ok = False
                     try:
                         still_ok, _ = await _is_notification_stream_authorized(
                             db_dep,
@@ -135,13 +167,55 @@ async def subscribe_notification_stream(
                             token_payload,
                             include_unread=False,
                         )
+                        checked_ok = True
                     except Exception:
                         still_ok = True
                     if not still_ok:
                         break
+                    if checked_ok:
+                        last_recheck = now_mono
+                        next_since = (
+                            max(check_started_at, seen_rev_ts + _REVOCATION_CLOCK_SKEW_SEC + 1e-4)
+                            if seen_rev_ts is not None
+                            else check_started_at
+                        )
+                        last_rev_check_ts = max(last_rev_check_ts, next_since)
                 yield ": keepalive\n\n"
                 continue
-            last_recheck = time.monotonic()
+            if payload.get("type") == "auth.revoked":
+                now_mono = time.monotonic()
+                check_started_at = time.time()
+                seen_rev_ts = await _get_user_revocation_ts(user_id)
+                if seen_rev_ts is None:
+                    raw_ev_ts = payload.get("ts")
+                    if isinstance(raw_ev_ts, (int, float)) and not isinstance(raw_ev_ts, bool):
+                        seen_rev_ts = float(raw_ev_ts)
+                checked_ok = False
+                try:
+                    still_ok, _ = await _is_notification_stream_authorized(
+                        db_dep,
+                        user_id,
+                        token_payload,
+                        include_unread=False,
+                    )
+                    checked_ok = True
+                except Exception:
+                    still_ok = True
+                if not still_ok:
+                    break
+                if checked_ok:
+                    last_recheck = now_mono
+                    next_since = (
+                        max(check_started_at, seen_rev_ts + _REVOCATION_CLOCK_SKEW_SEC + 1e-4)
+                        if seen_rev_ts is not None
+                        else check_started_at
+                    )
+                    last_rev_check_ts = max(last_rev_check_ts, next_since)
+                continue
+            now_mono = time.monotonic()
+            check_started_at = time.time()
+            seen_rev_ts = await _get_user_revocation_ts(user_id)
+            checked_ok = False
             try:
                 still_ok, unread_now = await _is_notification_stream_authorized(
                     db_dep,
@@ -149,10 +223,19 @@ async def subscribe_notification_stream(
                     token_payload,
                     include_unread=True,
                 )
+                checked_ok = True
             except Exception:
                 still_ok, unread_now = True, None
             if not still_ok:
                 break
+            if checked_ok:
+                last_recheck = now_mono
+                next_since = (
+                    max(check_started_at, seen_rev_ts + _REVOCATION_CLOCK_SKEW_SEC + 1e-4)
+                    if seen_rev_ts is not None
+                    else check_started_at
+                )
+                last_rev_check_ts = max(last_rev_check_ts, next_since)
             out_frame: dict[str, Any] = {
                 "type": "notification.updated",
                 **payload,

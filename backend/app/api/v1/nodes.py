@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
@@ -19,7 +20,7 @@ from app.agents.character_cards import (
 from app.agents.ops.serializers import sync_video_mode_params
 from app.api.deps import get_accessible_node, get_editable_node
 from app.core.client_ip import get_current_client_ip
-from app.core.database import get_db
+from app.core.database import get_db, release_readonly_tx
 from app.core.redis import get_arq_pool, is_node_locked
 from app.core.security import get_current_user
 from app.core.user_credentials import (
@@ -61,6 +62,19 @@ from app.services.video_clip import execute_node_video_clip
 from app.storage import get_storage_provider
 
 router = APIRouter(prefix="/nodes", tags=["node-execution"])
+
+_HEAVY_FFMPEG_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_heavy_ffmpeg_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _HEAVY_FFMPEG_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        _HEAVY_FFMPEG_SEMAPHORES[loop] = sem
+    return sem
 
 
 _VISUAL_TO_AUDIO_SIGNAL_RE = re.compile(
@@ -706,6 +720,14 @@ async def polish_node_prompt_endpoint(
             continue
         uncaptioned_img_nodes.append(sn)
 
+    # Hoist Canvas/CanvasFolder reads BEFORE releasing the read-only DB transaction for VLM/LLM I/O
+    canvas = await db.get(Canvas, node.canvas_id)
+    folder = (
+        await db.get(CanvasFolder, canvas.folder_id)
+        if (canvas is not None and canvas.folder_id)
+        else None
+    )
+
     # Encode URLs sequentially first (SQLAlchemy AsyncSession is not concurrency-safe), then run VLM concurrently!
     encoded_caption_targets: list[tuple[CanvasNode, str | None]] = []
     for sn in uncaptioned_img_nodes[:4]:
@@ -723,6 +745,9 @@ async def polish_node_prompt_endpoint(
         except Exception:
             enc_u = None
         encoded_caption_targets.append((sn, enc_u))
+
+    # Release idle read-only transaction before concurrent VLM & main LLM network calls (BE-P0-1)
+    await release_readonly_tx(db)
 
     client_ip = get_current_client_ip()
     user_creds = (
@@ -755,6 +780,7 @@ async def polish_node_prompt_endpoint(
             canvas_id=node.canvas_id,
             node_id=sn_ref.id,
             client_ip=client_ip,
+            preloaded_node=sn_ref,
         )
         try:
             with quick_audit.bind():
@@ -784,6 +810,9 @@ async def polish_node_prompt_endpoint(
             node_id=node.id,
             client_ip=client_ip,
             user_provider_credentials=user_creds,
+            preloaded_user=current_user,
+            preloaded_canvas=canvas,
+            preloaded_folder=folder,
         ):
             vlm_results = await asyncio.gather(
                 *(_run_quick_vlm(sn_ref, enc_u) for sn_ref, enc_u in encoded_caption_targets),
@@ -814,12 +843,6 @@ async def polish_node_prompt_endpoint(
             [p for p in (upstream_text, *uncaptioned_img_notes) if p and p.strip()]
         )
 
-    canvas = await db.get(Canvas, node.canvas_id)
-    folder = (
-        await db.get(CanvasFolder, canvas.folder_id)
-        if (canvas is not None and canvas.folder_id)
-        else None
-    )
     all_cards = merge_character_cards(
         list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
         list((canvas.settings or {}).get("character_cards") or []) if canvas is not None else [],
@@ -1156,12 +1179,18 @@ async def polish_node_prompt_endpoint(
     if is_sa15 or len(clean_prompt) > 2000:
         extra_p["max_tokens"] = max(4096, min(16384, len(clean_prompt) * 2))
 
+    await release_readonly_tx(db)
+
     with audit_scope(
         user_id=current_user.id,
         canvas_id=node.canvas_id,
         node_id=node.id,
         client_ip=client_ip,
         user_provider_credentials=user_creds,
+        preloaded_user=current_user,
+        preloaded_canvas=canvas,
+        preloaded_folder=folder,
+        preloaded_node=node,
     ):
         polish_audit = await begin_audit(
             category="polish",
@@ -1275,13 +1304,15 @@ async def clip_video_node_endpoint(
         if is_group_node(node):
             raise HTTPException(status_code=400, detail="分组容器不支持视频剪辑")
 
-    return await execute_node_video_clip(
-        db=db,
-        node=node,
-        payload=payload,
-        requester_user_id=current_user.id,
-        storage=get_storage_provider(),
-    )
+    await release_readonly_tx(db)
+    async with _get_heavy_ffmpeg_semaphore():
+        return await execute_node_video_clip(
+            db=db,
+            node=node,
+            payload=payload,
+            requester_user_id=current_user.id,
+            storage=get_storage_provider(),
+        )
 
 
 @router.post("/{node_id}/audio-clip")
@@ -1303,20 +1334,22 @@ async def clip_audio_node_endpoint(
         if isinstance(current_user.provider_credentials, dict)
         else None
     )
-    with audit_scope(
-        user_id=current_user.id,
-        canvas_id=node.canvas_id,
-        node_id=node.id,
-        client_ip=get_current_client_ip(),
-        user_provider_credentials=user_creds,
-    ):
-        return await execute_node_audio_clip(
-            db=db,
-            node=node,
-            payload=payload,
-            requester_user_id=current_user.id,
-            storage=get_storage_provider(),
-        )
+    await release_readonly_tx(db)
+    async with _get_heavy_ffmpeg_semaphore():
+        with audit_scope(
+            user_id=current_user.id,
+            canvas_id=node.canvas_id,
+            node_id=node.id,
+            client_ip=get_current_client_ip(),
+            user_provider_credentials=user_creds,
+        ):
+            return await execute_node_audio_clip(
+                db=db,
+                node=node,
+                payload=payload,
+                requester_user_id=current_user.id,
+                storage=get_storage_provider(),
+            )
 
 
 @router.post(
@@ -1337,20 +1370,22 @@ async def analyze_video_breakdown_endpoint(
         if isinstance(current_user.provider_credentials, dict)
         else None
     )
-    with audit_scope(
-        user_id=current_user.id,
-        canvas_id=node.canvas_id,
-        node_id=node.id,
-        client_ip=get_current_client_ip(),
-        user_provider_credentials=user_creds,
-    ):
-        return await analyze_node_video_breakdown(
-            db=db,
-            node=node,
-            requester_user_id=current_user.id,
-            payload=payload,
-            storage=get_storage_provider(),
-        )
+    await release_readonly_tx(db)
+    async with _get_heavy_ffmpeg_semaphore():
+        with audit_scope(
+            user_id=current_user.id,
+            canvas_id=node.canvas_id,
+            node_id=node.id,
+            client_ip=get_current_client_ip(),
+            user_provider_credentials=user_creds,
+        ):
+            return await analyze_node_video_breakdown(
+                db=db,
+                node=node,
+                requester_user_id=current_user.id,
+                payload=payload,
+                storage=get_storage_provider(),
+            )
 
 
 @router.post("/{node_id}/video-breakdown/apply")
@@ -1363,6 +1398,16 @@ async def apply_video_breakdown_endpoint(
     node = await get_editable_node(db, node_id, current_user.id)
     if is_group_node(node) or node.node_type != "video":
         raise HTTPException(status_code=400, detail="仅视频节点支持铺入分镜拉片")
+    if payload.extract_shot_clips:
+        await release_readonly_tx(db)
+        async with _get_heavy_ffmpeg_semaphore():
+            return await apply_video_breakdown_to_canvas(
+                db=db,
+                node=node,
+                requester_user_id=current_user.id,
+                payload=payload,
+                storage=get_storage_provider(),
+            )
     return await apply_video_breakdown_to_canvas(
         db=db,
         node=node,

@@ -4,6 +4,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -94,11 +95,14 @@ import { MAX_AUDIO_REFS_FOR_AUDIO_CLONE } from '@/lib/connectionValidator';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
+import type { LumenEdge, LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
 
 export type { AudioFormat, AudioPurpose };
+
+const EMPTY_AUDIO_INCOMING_EDGES: LumenEdge[] = [];
 
 const AUDIO_CARD_WIDTH = 336;
 const AUDIO_CARD_HEIGHT = 196;
@@ -250,7 +254,8 @@ function probeLocalAudioDuration(file: File, timeoutMs = 4000): Promise<number |
       el.ondurationchange = null;
       el.onerror = null;
       try {
-        el.src = '';
+        el.removeAttribute('src');
+        el.load();
       } catch {
         // ignore cleanup error
       }
@@ -269,6 +274,248 @@ function probeLocalAudioDuration(file: File, timeoutMs = 4000): Promise<number |
     el.src = objectUrl;
   });
 }
+
+const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
+  nodeId,
+  audioUrl,
+  metaDuration,
+  isBusy,
+  progress,
+}: {
+  nodeId: string;
+  audioUrl: string;
+  metaDuration: number;
+  isBusy: boolean;
+  progress: number;
+}) {
+  const isPlaying = useAudioPlaybackStore(
+    (s) => s.activeNodeId === nodeId && s.activeUrl === audioUrl && s.isPlaying,
+  );
+  const currentTime = useAudioPlaybackStore((s) =>
+    s.activeNodeId === nodeId && s.activeUrl === audioUrl ? s.currentTime : 0,
+  );
+  const storeDuration = useAudioPlaybackStore((s) =>
+    s.activeNodeId === nodeId && s.activeUrl === audioUrl ? s.duration : 0,
+  );
+  const isMuted = useAudioPlaybackStore((s) => s.muted);
+  const playbackRate = useAudioPlaybackStore((s) => s.playbackRate);
+
+  const waveformRef = useRef<HTMLDivElement | null>(null);
+  const isScrubbingRef = useRef(false);
+
+  const effectiveDuration = storeDuration > 0 ? storeDuration : metaDuration;
+  const playbackRatio =
+    effectiveDuration > 0 ? Math.min(1, Math.max(0, currentTime / effectiveDuration)) : 0;
+
+  const handleTogglePlay = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (!audioUrl) return;
+    useAudioPlaybackStore.getState().toggle(nodeId, audioUrl, metaDuration);
+  };
+
+  const seekWaveformAtClientX = (clientX: number) => {
+    const box = waveformRef.current?.getBoundingClientRect();
+    if (!box || box.width <= 0) return;
+    const st = useAudioPlaybackStore.getState();
+    const isSame = st.activeNodeId === nodeId && st.activeUrl === audioUrl;
+    const effDur = isSame && st.duration > 0 ? st.duration : metaDuration;
+    if (effDur <= 0) return;
+    const r = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
+    const nextTime = r * effDur;
+    if (!isSame) {
+      st.play(nodeId, audioUrl, metaDuration);
+    }
+    useAudioPlaybackStore.getState().seek(nodeId, nextTime);
+  };
+
+  const handleWaveformPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    waveformRef.current?.focus({ preventScroll: true });
+    isScrubbingRef.current = true;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic pointer events
+    }
+    seekWaveformAtClientX(e.clientX);
+  };
+
+  const handleWaveformPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isScrubbingRef.current) return;
+    e.stopPropagation();
+    seekWaveformAtClientX(e.clientX);
+  };
+
+  const handleWaveformPointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isScrubbingRef.current) return;
+    isScrubbingRef.current = false;
+    e.stopPropagation();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleMute = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const st = useAudioPlaybackStore.getState();
+    st.setMuted(!st.muted);
+  };
+
+  const handleCyclePlaybackRate = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const st = useAudioPlaybackStore.getState();
+    const curRate = st.playbackRate;
+    const nextRate: 1 | 1.5 | 2 = curRate === 1 ? 1.5 : curRate === 1.5 ? 2 : 1;
+    st.setPlaybackRate(nextRate);
+  };
+
+  return (
+    <>
+      {/* Custom Play/Pause + Interactive 24-Bar Waveform */}
+      <div className="nodrag flex items-center gap-3 py-1">
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={handleTogglePlay}
+          title={isPlaying ? '暂停' : '播放'}
+          aria-label={isPlaying ? '暂停' : '播放'}
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--lm-mod-audio) 16%, transparent)',
+            color: 'var(--lm-mod-audio)',
+          }}
+          className="nodrag flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-opacity hover:opacity-85 cursor-pointer"
+        >
+          {isPlaying ? (
+            <Pause className="h-4 w-4" strokeWidth={2} />
+          ) : (
+            <Play className="h-4 w-4" strokeWidth={2} />
+          )}
+        </button>
+
+        <div
+          ref={waveformRef}
+          role="slider"
+          tabIndex={0}
+          aria-label="音频进度条"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(effectiveDuration || 0)}
+          aria-valuenow={Math.round(currentTime)}
+          onPointerDown={handleWaveformPointerDown}
+          onPointerMove={handleWaveformPointerMove}
+          onPointerUp={handleWaveformPointerEnd}
+          onPointerCancel={handleWaveformPointerEnd}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (!audioUrl) return;
+            const st = useAudioPlaybackStore.getState();
+            if (e.key === ' ' || e.code === 'Space') {
+              e.preventDefault();
+              e.stopPropagation();
+              st.toggle(nodeId, audioUrl, metaDuration);
+              return;
+            }
+            const isSame = st.activeNodeId === nodeId && st.activeUrl === audioUrl;
+            const effDur = isSame && st.duration > 0 ? st.duration : metaDuration;
+            if (effDur <= 0) return;
+            const baseTime = isSame ? st.currentTime : 0;
+            if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
+              useAudioPlaybackStore.getState().seek(nodeId, Math.min(effDur, baseTime + 2));
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
+              useAudioPlaybackStore.getState().seek(nodeId, Math.max(0, baseTime - 2));
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
+              useAudioPlaybackStore.getState().seek(nodeId, 0);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
+              useAudioPlaybackStore.getState().seek(nodeId, effDur);
+            }
+          }}
+          className="nodrag nopan flex h-9 flex-1 touch-none items-center justify-between gap-[3px] px-0.5 cursor-pointer select-none"
+        >
+          {WAVEFORM_BAR_HEIGHTS.map((hPct, idx) => {
+            const isPlayed =
+              playbackRatio > 0 && idx / WAVEFORM_BAR_HEIGHTS.length <= playbackRatio;
+            return (
+              <span
+                key={idx}
+                style={{
+                  height: `${hPct}%`,
+                  backgroundColor: isPlayed ? 'var(--lm-mod-audio)' : 'var(--lm-fg-faint)',
+                }}
+                className={`w-[3px] rounded-full transition-colors duration-100 ${
+                  isPlayed ? '' : 'opacity-65 dark:opacity-60'
+                }`}
+              />
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Bottom Metadata & Controls Row */}
+      <div className="nodrag flex items-center justify-between gap-2 border-t border-line pt-2">
+        <span className="tabular-nums text-[11px] text-fg-muted select-none">
+          {formatAudioTime(currentTime)} / {formatAudioTime(effectiveDuration)}
+        </span>
+
+        <div className="flex items-center gap-1">
+          {isBusy ? (
+            <span className="tabular-nums text-[11px] font-medium text-accent">
+              生成中 {Math.max(8, progress)}%
+            </span>
+          ) : (
+            <>
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={handleToggleMute}
+                title={isMuted ? '取消静音' : '静音'}
+                aria-label={isMuted ? '取消静音' : '静音'}
+                className={`nodrag flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors cursor-pointer ${
+                  isMuted ? 'bg-control text-fg' : 'text-fg-muted hover:bg-control hover:text-fg'
+                }`}
+              >
+                {isMuted ? (
+                  <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={handleCyclePlaybackRate}
+                title="切换倍速播放"
+                className={`nodrag inline-flex h-6 min-w-[34px] items-center justify-center rounded-[6px] border px-1.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                  playbackRate !== 1
+                    ? 'border-accent/35 bg-accent-soft text-accent'
+                    : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                }`}
+              >
+                {playbackRate}x
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </>
+  );
+});
 
 function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
   const isLowDetail = useStore(isLowDetailSelector);
@@ -300,22 +547,30 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
   const { t } = useI18n();
 
-  // Custom player state
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState<number>(() => Number(data.output?.duration ?? 0) || 0);
-  const [isMuted, setIsMuted] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState<1 | 1.5 | 2>(1);
-
   // Composer state
   const [localPrompt, setLocalPrompt] = useState(data.prompt ?? '');
   const [polishing, setPolishing] = useState(false);
   const [prePolishPrompt, setPrePolishPrompt] = useState<string | null>(null);
+  const promptDirtyRef = useRef(false);
+  const localPromptRef = useRef(data.prompt ?? '');
+  const latestServerPromptRef = useRef(data.prompt ?? '');
+  localPromptRef.current = localPrompt;
+  latestServerPromptRef.current = data.prompt ?? '';
+
+  const setUserPrompt = (next: string) => {
+    promptDirtyRef.current = true;
+    localPromptRef.current = next;
+    setLocalPrompt(next);
+  };
 
   useEffect(() => {
     return () => {
       if (useRuntimeStore.getState().localEditingNodeId === id) {
         useRuntimeStore.getState().setLocalEditingNodeId(null);
+      }
+      if (promptDirtyRef.current && localPromptRef.current !== latestServerPromptRef.current) {
+        promptDirtyRef.current = false;
+        void useCanvasStore.getState().updateNodeData(id, { prompt: localPromptRef.current });
       }
     };
   }, [id]);
@@ -368,10 +623,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const waveformRef = useRef<HTMLDivElement | null>(null);
-  const probingDurationRef = useRef(false);
-  const isScrubbingRef = useRef(false);
   const preservedDubbingCfgRef = useRef<Record<string, unknown> | null>(
     data.params?.dubbing_config &&
       typeof data.params.dubbing_config === 'object' &&
@@ -408,39 +659,31 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   } = useNodeMention({
     nodeId: id,
     localPrompt,
-    setLocalPrompt,
+    setLocalPrompt: setUserPrompt,
     promptInputRef,
     allowedModalities: allowedAudioRefModalities,
   });
 
   const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
-    getCurrentPrompt: () => localPrompt,
-    onTranscript: setLocalPrompt,
+    getCurrentPrompt: () => localPromptRef.current,
+    onTranscript: setUserPrompt,
     focusElement: () => promptInputRef.current?.focus(),
   });
 
-  // Reset player state ONLY when audioUrl changes
+  // Stop hoisted playback for this node whenever its audioUrl diverges from the active track
   useEffect(() => {
-    probingDurationRef.current = false;
-    isScrubbingRef.current = false;
-    setIsPlaying(false);
-    setCurrentTime(0);
-    setPlaybackRate(1);
-    setDuration(Number(data.output?.duration ?? 0) || 0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [audioUrl]);
-
-  // Fill duration from metadata output only when not yet measured
-  useEffect(() => {
-    const metaDur = Number(data.output?.duration ?? 0) || 0;
-    if (metaDur > 0) {
-      setDuration((prev) => (prev <= 0 ? metaDur : prev));
+    const st = useAudioPlaybackStore.getState();
+    if (st.activeNodeId === id && st.activeUrl !== audioUrl) {
+      st.stopIfNode(id);
     }
-  }, [data.output?.duration]);
+  }, [audioUrl, id]);
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
-      setLocalPrompt(data.prompt ?? '');
+      const serverPrompt = data.prompt ?? '';
+      promptDirtyRef.current = false;
+      localPromptRef.current = serverPrompt;
+      setLocalPrompt(serverPrompt);
     }
   }, [data.prompt]);
 
@@ -567,6 +810,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const pinColors = resolveNodePinColors(data);
   const versions = data.output?.versions ?? [];
+  const rawOutputMeta = data.output as Record<string, unknown> | undefined;
+  const versionsCount =
+    typeof rawOutputMeta?.versions_count === 'number' ? rawOutputMeta.versions_count : undefined;
+  const versionsTrimmed = Boolean(rawOutputMeta?.versions_trimmed);
   const activeVersion = data.output?.active_version ?? versions.length;
   const activeVerItem =
     versions.find((v) => v.version === activeVersion) ?? versions[versions.length - 1];
@@ -644,34 +891,59 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const stemTypeLabel = activeTrackType ? AUDIO_STEM_TYPE_LABELS[activeTrackType] ?? activeTrackType : '';
   const stemBadgeText = activeTrackDesc || stemTypeLabel;
 
-  // Live incoming media presence selector (remains accurate even when node is unselected)
-  const incomingMediaFlags = useCanvasStore((s) => {
+  // O(1) incoming media presence gated on incomingEdgesByTarget + graphMetaVersion (0 drag-frame scans!)
+  const incomingEdges = useCanvasStore(
+    (s) => s.incomingEdgesByTarget[id] ?? EMPTY_AUDIO_INCOMING_EDGES,
+  );
+  const graphMetaVersion = useCanvasStore((s) =>
+    (s.incomingEdgesByTarget[id]?.length ?? 0) > 0 ? s.graphMetaVersion : -1,
+  );
+  const {
+    hasUpstreamImageRef,
+    hasUpstreamVideoRef,
+    hasUpstreamAudioRef,
+    upstreamAudioMaxDurationSec,
+  } = useMemo(() => {
+    void graphMetaVersion;
+    if (incomingEdges.length === 0) {
+      return {
+        hasUpstreamImageRef: false,
+        hasUpstreamVideoRef: false,
+        hasUpstreamAudioRef: false,
+        upstreamAudioMaxDurationSec: 0,
+      };
+    }
+    const neededIds = new Set(incomingEdges.map((e) => e.source));
+    const nodes = useCanvasStore.getState().nodes;
     let hasImg = false;
     let hasVid = false;
     let hasAud = false;
-    const edges = s.edges;
-    const nodes = s.nodes;
-    for (let i = 0; i < edges.length; i += 1) {
-      const e = edges[i];
-      if (e.target !== id) continue;
-      for (let j = 0; j < nodes.length; j += 1) {
-        const n = nodes[j];
-        if (n.id === e.source) {
-          if (n.type === 'mediaNode') {
-            if (n.data.modality === 'image') hasImg = true;
-            else if (n.data.modality === 'video') hasVid = true;
-            else if (n.data.modality === 'audio') hasAud = true;
+    let maxDur = 0;
+    let matched = 0;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if (!neededIds.has(n.id)) continue;
+      matched += 1;
+      if (n.type === 'mediaNode') {
+        if (n.data.modality === 'image') hasImg = true;
+        else if (n.data.modality === 'video') hasVid = true;
+        else if (n.data.modality === 'audio') {
+          hasAud = true;
+          if (isSeparateMode) {
+            const d = Number(n.data.output?.duration ?? n.data.params?.duration ?? 0);
+            if (Number.isFinite(d) && d > maxDur) maxDur = d;
           }
-          break;
         }
       }
-      if (hasImg && hasVid && hasAud) break;
+      if (matched >= neededIds.size) break;
     }
-    return (hasImg ? 4 : 0) + (hasVid ? 2 : 0) + (hasAud ? 1 : 0);
-  });
-  const hasUpstreamImageRef = (incomingMediaFlags & 4) !== 0;
-  const hasUpstreamVideoRef = (incomingMediaFlags & 2) !== 0;
-  const hasUpstreamAudioRef = (incomingMediaFlags & 1) !== 0;
+    return {
+      hasUpstreamImageRef: hasImg,
+      hasUpstreamVideoRef: hasVid,
+      hasUpstreamAudioRef: hasAud,
+      upstreamAudioMaxDurationSec: isSeparateMode ? maxDur : 0,
+    };
+  }, [incomingEdges, graphMetaVersion, isSeparateMode]);
   const isSpeedLockedByVideo = isAudio15 && hasUpstreamVideoRef && includeVideo;
   const isVoiceLockedByImage = isAudio15 && hasUpstreamImageRef && !isSeparateMode && !isDubbingMode;
 
@@ -680,28 +952,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setVoiceMenuOpen(false);
     }
   }, [isVoiceLockedByImage, voiceMenuOpen]);
-
-  const upstreamAudioMaxDurationSec = useCanvasStore((s) => {
-    if (!isSeparateMode) return 0;
-    let maxDur = 0;
-    const edges = s.edges;
-    const nodes = s.nodes;
-    for (let i = 0; i < edges.length; i += 1) {
-      const e = edges[i];
-      if (e.target !== id) continue;
-      for (let j = 0; j < nodes.length; j += 1) {
-        const n = nodes[j];
-        if (n.id === e.source) {
-          if (n.type === 'mediaNode' && n.data.modality === 'audio') {
-            const d = Number(n.data.output?.duration ?? n.data.params?.duration ?? 0);
-            if (Number.isFinite(d) && d > maxDur) maxDur = d;
-          }
-          break;
-        }
-      }
-    }
-    return maxDur;
-  });
 
   const isDefaultTuning =
     (isSpeedLockedByVideo || speedRatio === 1.0) &&
@@ -1005,93 +1255,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     updateNodeData(id, { pinColors: next });
   };
 
-  const handleTogglePlay = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    const el = audioElRef.current;
-    if (!el || !audioUrl) return;
-    if (el.paused) {
-      el.muted = isMuted;
-      el.playbackRate = playbackRate;
-      void el.play().catch(() => {
-        setIsPlaying(false);
-      });
-    } else {
-      el.pause();
-    }
-  };
-
-  const seekWaveformAtClientX = (clientX: number) => {
-    const box = waveformRef.current?.getBoundingClientRect();
-    const el = audioElRef.current;
-    if (!box || box.width <= 0 || !el) return;
-    const r = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
-    const seekableEnd =
-      el.seekable && el.seekable.length > 0 ? el.seekable.end(el.seekable.length - 1) : 0;
-    const effDuration =
-      Number.isFinite(el.duration) && el.duration > 0
-        ? el.duration
-        : Number.isFinite(seekableEnd) && seekableEnd > 0
-          ? seekableEnd
-          : duration > 0
-            ? duration
-            : 0;
-    if (effDuration > 0) {
-      const nextTime = r * effDuration;
-      el.currentTime = nextTime;
-      setCurrentTime(nextTime);
-    }
-  };
-
-  const handleWaveformPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-    e.preventDefault();
-    waveformRef.current?.focus({ preventScroll: true });
-    isScrubbingRef.current = true;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore synthetic pointer events
-    }
-    seekWaveformAtClientX(e.clientX);
-  };
-
-  const handleWaveformPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isScrubbingRef.current) return;
-    e.stopPropagation();
-    seekWaveformAtClientX(e.clientX);
-  };
-
-  const handleWaveformPointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isScrubbingRef.current) return;
-    isScrubbingRef.current = false;
-    e.stopPropagation();
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleToggleMute = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    const nextMuted = !isMuted;
-    setIsMuted(nextMuted);
-    if (audioElRef.current) {
-      audioElRef.current.muted = nextMuted;
-    }
-  };
-
-  const handleCyclePlaybackRate = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    const nextRate: 1 | 1.5 | 2 = playbackRate === 1 ? 1.5 : playbackRate === 1.5 ? 2 : 1;
-    setPlaybackRate(nextRate);
-    if (audioElRef.current) {
-      audioElRef.current.playbackRate = nextRate;
-    }
-  };
-
   const handleUploadAudioFile = async (file: File | undefined) => {
     if (!file || !canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
     const check = validateMediaUploadFile(file);
@@ -1110,7 +1273,19 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         probeLocalAudioDuration(file),
       ]);
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const nextVer = versions.length + 1;
+      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
+      const curOutput =
+        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
+      const curVersions = curOutput?.versions ?? versions;
+      const prevCount = curOutput?.versions_count ?? 0;
+      const maxVer = Math.max(
+        curOutput?.versions_max_version ?? 0,
+        prevCount,
+        curOutput?.active_version ?? 0,
+        ...curVersions.map((v) => v.version ?? 0),
+        curVersions.length,
+      );
+      const nextVer = maxVer + 1;
       const newVerItem = {
         version: nextVer,
         prompt: `本地上传: ${file.name}`,
@@ -1120,12 +1295,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ...(probedDuration !== undefined ? { duration: probedDuration } : {}),
       };
       const nextOutput: Record<string, unknown> = {
-        ...(data.output ?? {}),
+        ...(curOutput ?? {}),
         asset_id: uploaded.id,
         url: uploaded.url,
         mime_type: file.type || 'audio/mpeg',
         active_version: nextVer,
-        versions: [...versions, newVerItem],
+        active_version_id: null,
+        versions: [...curVersions, newVerItem],
+        versions_count: Math.max(prevCount, curVersions.length) + 1,
+        versions_max_version: nextVer,
       };
       if (probedDuration !== undefined) {
         nextOutput.duration = probedDuration;
@@ -1143,9 +1321,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         },
         output: nextOutput as LumenMediaNode['data']['output'],
       });
-      if (probedDuration !== undefined) {
-        setDuration(probedDuration);
-      }
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
@@ -1241,6 +1416,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       message: t.canvas.directGenerating,
     });
     try {
+      promptDirtyRef.current = false;
       await updateNodeData(id, {
         executionMode: 'manual',
         prompt: promptToRun,
@@ -1259,7 +1435,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
   };
 
-  const ctxMenuPortal = (
+  const ctxMenuPortal = ctxMenuPos ? (
     <NodeContextMenuPortal
       nodeId={id}
       ctxMenuRef={ctxMenuRef}
@@ -1300,7 +1476,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ) : undefined
       }
     />
-  );
+  ) : null;
 
   const shouldRenderLowDetail =
     isLowDetail &&
@@ -1309,13 +1485,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !leftBranchOpen &&
     !rightBranchOpen;
 
-  useEffect(() => {
-    if (shouldRenderLowDetail) {
-      setIsPlaying(false);
-    }
-  }, [shouldRenderLowDetail]);
-
-  // Low-zoom LOD card
+  // Low-zoom LOD card (hoisted audio playback continues uninterrupted!)
   if (shouldRenderLowDetail) {
     return (
       <div
@@ -1348,7 +1518,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     );
   }
 
-  const playbackRatio = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
+  const metaDuration = Number(data.output?.duration ?? 0) || 0;
   const displayAudioFormatLabel = resolveAudioFormatExt(
     audioUrl,
     data.output?.mime_type,
@@ -1375,15 +1545,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         }}
       />
 
-      {/* Top Action Bar (only mounted when audio content exists) */}
-      <NodeToolbar
-        isVisible={toolbarPresence.mounted && !dragging}
-        position={Position.Top}
-        align="center"
-        offset={34}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan"
-      >
+      {/* Top Action Bar (conditionally mounted with explicit isVisible) */}
+      {toolbarPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Top}
+          align="center"
+          offset={34}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1449,6 +1620,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           />
         </div>
       </NodeToolbar>
+      )}
 
       {/* External Header Row Above Card */}
       <NodeHeaderBar
@@ -1468,6 +1640,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         progress={progress}
         status={status}
         versions={versions}
+        versionsCount={versionsCount}
+        versionsTrimmed={versionsTrimmed}
         activeVersion={activeVersion}
         versionMenuOpen={versionMenuOpen}
         setVersionMenuOpen={setVersionMenuOpen}
@@ -1595,72 +1769,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
           {hasAudio ? (
             <div className="flex h-full w-full flex-col justify-between p-3.5">
-              <audio
-                ref={audioElRef}
-                src={audioUrl}
-                preload="metadata"
-                onLoadedMetadata={(e) => {
-                  const el = e.currentTarget;
-                  el.muted = isMuted;
-                  el.playbackRate = playbackRate;
-                  if (Number.isFinite(el.duration) && el.duration > 0) {
-                    setDuration(el.duration);
-                  } else if (el.duration === Infinity) {
-                    if (el.seekable && el.seekable.length > 0) {
-                      const end = el.seekable.end(el.seekable.length - 1);
-                      if (Number.isFinite(end) && end > 0) setDuration(end);
-                    }
-                    if (!probingDurationRef.current) {
-                      probingDurationRef.current = true;
-                      el.currentTime = 1e101;
-                    }
-                  }
-                }}
-                onDurationChange={(e) => {
-                  const el = e.currentTarget;
-                  if (Number.isFinite(el.duration) && el.duration > 0) {
-                    setDuration(el.duration);
-                    if (probingDurationRef.current) {
-                      probingDurationRef.current = false;
-                      el.currentTime = 0;
-                      setCurrentTime(0);
-                    }
-                  } else if (el.seekable && el.seekable.length > 0) {
-                    const end = el.seekable.end(el.seekable.length - 1);
-                    if (Number.isFinite(end) && end > 0) {
-                      setDuration(end);
-                    }
-                  }
-                }}
-                onTimeUpdate={(e) => {
-                  const el = e.currentTarget;
-                  if (probingDurationRef.current) {
-                    probingDurationRef.current = false;
-                    if (Number.isFinite(el.duration) && el.duration > 0) {
-                      setDuration(el.duration);
-                    } else if (el.seekable && el.seekable.length > 0) {
-                      const end = el.seekable.end(el.seekable.length - 1);
-                      if (Number.isFinite(end) && end > 0) setDuration(end);
-                    }
-                    el.currentTime = 0;
-                    setCurrentTime(0);
-                    return;
-                  }
-                  const ct = el.currentTime || 0;
-                  setCurrentTime(ct);
-                  if (Number.isFinite(ct) && ct > 0) {
-                    setDuration((d) => Math.max(d, ct));
-                  }
-                }}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                onEnded={() => {
-                  setIsPlaying(false);
-                  setCurrentTime(0);
-                }}
-                className="hidden"
-              />
-
               {/* Top Header & Subtitle Transcript Preview */}
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center justify-between gap-2">
@@ -1682,155 +1790,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 )}
               </div>
 
-              {/* Custom Play/Pause + Interactive 24-Bar Waveform */}
-              <div className="nodrag flex items-center gap-3 py-1">
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={handleTogglePlay}
-                  title={isPlaying ? '暂停' : '播放'}
-                  aria-label={isPlaying ? '暂停' : '播放'}
-                  style={{
-                    backgroundColor: 'color-mix(in srgb, var(--lm-mod-audio) 16%, transparent)',
-                    color: 'var(--lm-mod-audio)',
-                  }}
-                  className="nodrag flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-opacity hover:opacity-85 cursor-pointer"
-                >
-                  {isPlaying ? (
-                    <Pause className="h-4 w-4" strokeWidth={2} />
-                  ) : (
-                    <Play className="h-4 w-4" strokeWidth={2} />
-                  )}
-                </button>
-
-                <div
-                  ref={waveformRef}
-                  role="slider"
-                  tabIndex={0}
-                  aria-label="音频进度条"
-                  aria-valuemin={0}
-                  aria-valuemax={Math.round(duration || 0)}
-                  aria-valuenow={Math.round(currentTime)}
-                  onPointerDown={handleWaveformPointerDown}
-                  onPointerMove={handleWaveformPointerMove}
-                  onPointerUp={handleWaveformPointerEnd}
-                  onPointerCancel={handleWaveformPointerEnd}
-                  onClick={(e) => e.stopPropagation()}
-                  onKeyDown={(e) => {
-                    const el = audioElRef.current;
-                    if (!el) return;
-                    if (e.key === ' ' || e.code === 'Space') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (!audioUrl) return;
-                      if (el.paused) {
-                        el.muted = isMuted;
-                        el.playbackRate = playbackRate;
-                        void el.play().catch(() => setIsPlaying(false));
-                      } else {
-                        el.pause();
-                      }
-                      return;
-                    }
-                    const effDur =
-                      Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
-                    if (effDur <= 0) return;
-                    if (e.key === 'ArrowRight') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const next = Math.min(effDur, el.currentTime + 2);
-                      el.currentTime = next;
-                      setCurrentTime(next);
-                    } else if (e.key === 'ArrowLeft') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const next = Math.max(0, el.currentTime - 2);
-                      el.currentTime = next;
-                      setCurrentTime(next);
-                    } else if (e.key === 'Home') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      el.currentTime = 0;
-                      setCurrentTime(0);
-                    } else if (e.key === 'End') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      el.currentTime = effDur;
-                      setCurrentTime(effDur);
-                    }
-                  }}
-                  className="nodrag nopan flex h-9 flex-1 touch-none items-center justify-between gap-[3px] px-0.5 cursor-pointer select-none"
-                >
-                  {WAVEFORM_BAR_HEIGHTS.map((hPct, idx) => {
-                    const isPlayed =
-                      playbackRatio > 0 && idx / WAVEFORM_BAR_HEIGHTS.length <= playbackRatio;
-                    return (
-                      <span
-                        key={idx}
-                        style={{
-                          height: `${hPct}%`,
-                          backgroundColor: isPlayed
-                            ? 'var(--lm-mod-audio)'
-                            : 'var(--lm-fg-faint)',
-                        }}
-                        className={`w-[3px] rounded-full transition-colors duration-100 ${
-                          isPlayed ? '' : 'opacity-65 dark:opacity-60'
-                        }`}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Bottom Metadata & Controls Row */}
-              <div className="nodrag flex items-center justify-between gap-2 border-t border-line pt-2">
-                <span className="tabular-nums text-[11px] text-fg-muted select-none">
-                  {formatAudioTime(currentTime)} / {formatAudioTime(duration)}
-                </span>
-
-                <div className="flex items-center gap-1">
-                  {isBusy ? (
-                    <span className="tabular-nums text-[11px] font-medium text-accent">
-                      生成中 {Math.max(8, progress)}%
-                    </span>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={handleToggleMute}
-                        title={isMuted ? '取消静音' : '静音'}
-                        aria-label={isMuted ? '取消静音' : '静音'}
-                        className={`nodrag flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors cursor-pointer ${
-                          isMuted
-                            ? 'bg-control text-fg'
-                            : 'text-fg-muted hover:bg-control hover:text-fg'
-                        }`}
-                      >
-                        {isMuted ? (
-                          <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        ) : (
-                          <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={handleCyclePlaybackRate}
-                        title="切换倍速播放"
-                        className={`nodrag inline-flex h-6 min-w-[34px] items-center justify-center rounded-[6px] border px-1.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
-                          playbackRate !== 1
-                            ? 'border-accent/35 bg-accent-soft text-accent'
-                            : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
-                        }`}
-                      >
-                        {playbackRate}x
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
+              <AudioPlaybackScrubber
+                nodeId={id}
+                audioUrl={audioUrl}
+                metaDuration={metaDuration}
+                isBusy={isBusy}
+                progress={progress}
+              />
             </div>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
@@ -1862,7 +1828,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           )}
 
           {status === 'failed' && !isBusy && (
-            <div className="nodrag absolute inset-x-2.5 bottom-2.5 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/25 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm backdrop-blur-xs">
+            <div className="nodrag absolute inset-x-2.5 bottom-2.5 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/25 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm">
               <span className="truncate">{runtime?.message || data.output?.error || '生成失败'}</span>
               {canMutateNode && (
                 <button
@@ -1882,15 +1848,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         </div>
       </div>
 
-      {/* Bottom Parameter Console */}
-      <NodeToolbar
-        isVisible={bottomComposerPresence.mounted && !dragging}
-        position={Position.Bottom}
-        align="center"
-        offset={14}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan nowheel"
-      >
+      {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
+      {bottomComposerPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Bottom}
+          align="center"
+          offset={14}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan nowheel"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1950,6 +1917,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   if (useRuntimeStore.getState().localEditingNodeId === id) {
                     setLocalEditingNodeId(null);
                   }
+                  promptDirtyRef.current = false;
                   if (localPrompt !== (data.prompt ?? '')) {
                     void updateNodeData(id, { prompt: localPrompt });
                   }
@@ -2663,6 +2631,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       if (res.polished_prompt?.trim()) {
                         const polished = res.polished_prompt.trim();
                         setPrePolishPrompt(raw);
+                        promptDirtyRef.current = false;
+                        localPromptRef.current = polished;
                         setLocalPrompt(polished);
                         void updateNodeData(id, { prompt: polished });
                         showToast('已扩写润色音频提示词，可点击「撤回」恢复原文', 'success');
@@ -2679,6 +2649,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 canUndoPolish={prePolishPrompt !== null && localPrompt !== prePolishPrompt}
                 onUndoPolish={() => {
                   if (prePolishPrompt === null) return;
+                  promptDirtyRef.current = false;
+                  localPromptRef.current = prePolishPrompt;
                   setLocalPrompt(prePolishPrompt);
                   void updateNodeData(id, { prompt: prePolishPrompt });
                   setPrePolishPrompt(null);
@@ -2689,6 +2661,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           </div>
         </div>
       </NodeToolbar>
+      )}
 
       {ctxMenuPortal}
     </div>

@@ -23,8 +23,9 @@ import { Avatar, Button, Dialog, IconButton, Input, SegmentedControl } from '@/c
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LOCALE_OPTIONS, useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { type LocaleCode, type ThemeMode, usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
@@ -36,10 +37,10 @@ export interface UserAccountPopoverProps {
 }
 
 export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps) {
-  const goHome = useCanvasStore((s) => s.goHome);
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
-  const enterAudit = useCanvasStore((s) => s.enterAudit);
-  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
+  const goHome = useNavigationStore((s) => s.goHome);
+  const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
+  const enterAudit = useNavigationStore((s) => s.enterAudit);
+  const enterAdminEvals = useNavigationStore((s) => s.enterAdminEvals);
 
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
@@ -616,17 +617,18 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
             try {
               const prevActiveTeamId = useTeamStore.getState().activeTeamId;
               await deleteTeam(target.id);
-              const cs = useCanvasStore.getState();
-              if (cs.workspaceSpace === 'team' && prevActiveTeamId === target.id) {
-                cs.setWorkspaceFolder(null);
+              const nav = useNavigationStore.getState();
+              if (nav.workspaceSpace === 'team' && prevActiveTeamId === target.id) {
+                nav.setWorkspaceFolder(null);
               }
-              const activeCanvas = cs.canvases.find((c) => c.id === cs.activeCanvasId);
+              const cs = getCanvasStoreState();
+              const activeCanvas = cs?.canvases.find((c) => c.id === cs.activeCanvasId);
               if (
-                cs.currentView === 'canvas' &&
-                cs.activeSpaceType === 'team' &&
+                nav.currentView === 'canvas' &&
+                cs?.activeSpaceType === 'team' &&
                 (!activeCanvas?.team_id || activeCanvas.team_id === target.id)
               ) {
-                cs.enterWorkspace({ space: 'team', folder: null });
+                nav.enterWorkspace({ space: 'team', folder: null });
               }
               if (typeof window !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('lumen:permissions-updated'));

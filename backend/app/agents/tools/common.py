@@ -133,16 +133,28 @@ def format_spatial_annotation_loc(ann: dict[str, Any]) -> str:
 
 
 async def _drain_steers_suffix(deps: AgentDeps) -> str:
-    """Atomically drain live mid-run user steer messages (FOR UPDATE session on PG; caller session on SQLite)."""
+    """Atomically drain live mid-run user steer messages (lock-free fast path on PG; FOR UPDATE only when non-empty)."""
     import app.agents.canvas_agent as _ca
 
     if not deps.run_id:
         return ""
     try:
         is_pg = (
-            deps.db.bind is not None and getattr(deps.db.bind.dialect, "name", "") == "postgresql"
+            deps.db is not None
+            and deps.db.bind is not None
+            and getattr(deps.db.bind.dialect, "name", "") == "postgresql"
         )
         if is_pg:
+            # Lock-free 2-byte JSONB field check avoids redundant `AgentRun FOR UPDATE` + full JSONB read
+            # on the 99.9% of tool calls that have no pending mid-run steers.
+            try:
+                queued_probe = await deps.db.scalar(
+                    select(AgentRun.state["queued_steers"]).where(AgentRun.id == deps.run_id)
+                )
+                if not queued_probe:
+                    return ""
+            except Exception:
+                pass
             factory = _ca.get_session_factory()
             async with factory() as sdb:
                 stmt = (
@@ -163,6 +175,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                 flag_modified(run, "state")
                 await sdb.commit()
         else:
+            if deps.db is None:
+                return ""
             run = await deps.db.scalar(
                 select(AgentRun)
                 .where(AgentRun.id == deps.run_id)

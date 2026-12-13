@@ -13,7 +13,7 @@ from app.agents.deps import RunCostTracker
 from app.agents.ops.serializers import normalize_node_model_spec, serialize_node_for_sse
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
-from app.core.redis import get_arq_pool
+from app.core.redis import get_arq_pool, set_task_cancelled
 from app.core.user_credentials import require_user_credentials_for_generation
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
@@ -443,6 +443,10 @@ async def approve_run_pending_generations(
             )
 
         for pt in to_cancel:
+            try:
+                await set_task_cancelled(pt.id)
+            except Exception:
+                pass
             await _safe_publish(
                 locked_run.canvas_id,
                 CanvasEvent(
@@ -563,6 +567,10 @@ async def approve_run_pending_generations(
             ),
         )
     for pt in to_cancel:
+        try:
+            await set_task_cancelled(pt.id)
+        except Exception:
+            pass
         await _safe_publish(
             locked_run.canvas_id,
             CanvasEvent(
@@ -717,6 +725,15 @@ async def reject_run_pending_generations(
         ).all()
     )
     scoped_tasks = select_approval_scoped_tasks(pending_tasks)
+    scoped_target_nids = list(
+        dict.fromkeys(str(pt.target_node_id) for pt in scoped_tasks if pt.target_node_id)
+    )
+    scoped_nodes_by_id: dict[str, CanvasNode] = {}
+    if scoped_target_nids:
+        sn_rows = (
+            await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(scoped_target_nids)))
+        ).all()
+        scoped_nodes_by_id = {n.id: n for n in sn_rows}
     rejected_ids: list[str] = []
     reset_nodes: list[CanvasNode] = []
     cancelled_node_ids: set[str] = set()
@@ -725,7 +742,7 @@ async def reject_run_pending_generations(
         rejected_ids.append(pt.id)
         if pt.target_node_id:
             cancelled_node_ids.add(pt.target_node_id)
-            nd = await db.get(CanvasNode, pt.target_node_id)
+            nd = scoped_nodes_by_id.get(str(pt.target_node_id))
             if nd is not None and nd.status in ("needs_review", "queued"):
                 nd.status = (
                     "done"
@@ -826,6 +843,10 @@ async def reject_run_pending_generations(
             ),
         )
     for pt in scoped_tasks:
+        try:
+            await set_task_cancelled(pt.id)
+        except Exception:
+            pass
         await _safe_publish(
             locked_run.canvas_id,
             CanvasEvent(

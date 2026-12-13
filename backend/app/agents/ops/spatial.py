@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from collections import defaultdict, deque
 from collections.abc import Callable
 from typing import Any
+
+from sqlalchemy import inspect as sa_inspect
 
 from app.agents.aliases import is_group_node
 from app.agents.ops.serializers import _safe_float
@@ -99,7 +102,12 @@ def get_node_dimensions(n: CanvasNode) -> tuple[float, float]:
     if raw_w > 0 and raw_h > 0:
         return raw_w, raw_h
     cfg = dict(n.config or {})
-    out = dict(n.output or {})
+    insp = sa_inspect(n, raiseerr=False)
+    out = (
+        {}
+        if (insp is not None and "output" in insp.unloaded)
+        else dict(getattr(n, "output", None) or {})
+    )
     params = cfg.get("params") if isinstance(cfg.get("params"), dict) else None
     est_w, est_h = _estimate_node_dimensions(
         n.node_type or "text",
@@ -115,6 +123,38 @@ def _node_box(n: CanvasNode) -> tuple[float, float, float, float]:
     return float(n.position_x), float(n.position_y), w, h
 
 
+def _build_obstacle_boxes(
+    others: list[CanvasNode],
+    ignore_ids: set[str] | None = None,
+    target_group_id: str | None = None,
+) -> list[tuple[float, float, float, float]]:
+    ign = ignore_ids or set()
+    boxes: list[tuple[float, float, float, float]] = []
+    for nd in others:
+        if nd.id in ign:
+            continue
+        if target_group_id and nd.id == target_group_id and is_group_node(nd):
+            continue
+        boxes.append(_node_box(nd))
+    return boxes
+
+
+def _boxes_overlap_tuples(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    boxes: list[tuple[float, float, float, float]],
+    pad: float = 24.0,
+) -> bool:
+    xw_pad = x + w + pad
+    yh_pad = y + h + pad
+    for ox, oy, ow, oh in boxes:
+        if not (xw_pad <= ox or ox + ow + pad <= x or yh_pad <= oy or oy + oh + pad <= y):
+            return True
+    return False
+
+
 def _boxes_overlap(
     x: float,
     y: float,
@@ -124,33 +164,9 @@ def _boxes_overlap(
     ignore_ids: set[str] | None = None,
     target_group_id: str | None = None,
 ) -> bool:
-    ign = ignore_ids or set()
-    pad = 24.0
-    for nd in others:
-        if nd.id in ign:
-            continue
-        if is_group_node(nd):
-            # Allow placing inside `target_group_id`, but avoid unrelated groups!
-            if target_group_id and nd.id == target_group_id:
-                continue
-            ox, oy, ow, oh = _node_box(nd)
-            if not (
-                x + w + pad <= ox
-                or ox + ow + pad <= x
-                or y + h + pad <= oy
-                or oy + oh + pad <= y
-            ):
-                return True
-            continue
-        ox, oy, ow, oh = _node_box(nd)
-        if not (
-            x + w + pad <= ox
-            or ox + ow + pad <= x
-            or y + h + pad <= oy
-            or oy + oh + pad <= y
-        ):
-            return True
-    return False
+    return _boxes_overlap_tuples(
+        x, y, w, h, _build_obstacle_boxes(others, ignore_ids, target_group_id), pad=24.0
+    )
 
 
 def _find_non_overlapping_pos(
@@ -163,9 +179,15 @@ def _find_non_overlapping_pos(
     ignore_ids: set[str] | None = None,
     target_group_id: str | None = None,
     prefer_axis: str = "column",
+    precomputed_boxes: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[float, float]:
+    obs_boxes = (
+        precomputed_boxes
+        if precomputed_boxes is not None
+        else _build_obstacle_boxes(nodes, ignore_ids, target_group_id)
+    )
     x, y = round(desired_x, 1), round(desired_y, 1)
-    if not _boxes_overlap(x, y, w, h, nodes, ignore_ids, target_group_id):
+    if not _boxes_overlap_tuples(x, y, w, h, obs_boxes):
         return x, y
     step_x = w + GAP_X
     step_y = h + GAP_Y
@@ -173,12 +195,12 @@ def _find_non_overlapping_pos(
     if prefer_axis == "column":
         for row_k in range(1, 7):
             cy = y + row_k * step_y
-            if not _boxes_overlap(x, cy, w, h, nodes, ignore_ids, target_group_id):
+            if not _boxes_overlap_tuples(x, cy, w, h, obs_boxes):
                 return round(x, 1), round(cy, 1)
     elif prefer_axis == "row":
         for col_k in range(1, 7):
             cx = x + col_k * step_x
-            if not _boxes_overlap(cx, y, w, h, nodes, ignore_ids, target_group_id):
+            if not _boxes_overlap_tuples(cx, y, w, h, obs_boxes):
                 return round(cx, 1), round(y, 1)
 
     for radius in range(1, 16):
@@ -190,7 +212,7 @@ def _find_non_overlapping_pos(
             (x - radius * step_x, y),
         ]
         for cx, cy in candidates:
-            if not _boxes_overlap(cx, cy, w, h, nodes, ignore_ids, target_group_id):
+            if not _boxes_overlap_tuples(cx, cy, w, h, obs_boxes):
                 return round(cx, 1), round(cy, 1)
     return round(x + step_x, 1), round(y + step_y, 1)
 
@@ -321,13 +343,14 @@ def _find_pos_inside_viewport(
         # Zoomed tightly: test viewport center directly
         candidates.append((center_x, center_y))
 
+    obs_boxes = _build_obstacle_boxes(nodes)
     seen: set[tuple[float, float]] = set()
     for cand_x, cand_y in candidates[:MAX_VIEWPORT_CANDIDATES]:
         rx_r, ry_r = round(cand_x, 1), round(cand_y, 1)
         if (rx_r, ry_r) in seen:
             continue
         seen.add((rx_r, ry_r))
-        if not _boxes_overlap(rx_r, ry_r, w, h, nodes):
+        if not _boxes_overlap_tuples(rx_r, ry_r, w, h, obs_boxes):
             return rx_r, ry_r
     return None
 
@@ -839,6 +862,9 @@ def _recompute_group_bounds(
                 best_choice = (ddx, ddy)
         return best_choice if best_choice is not None else (dx0, dy0)
 
+    unit_boxes: dict[str, tuple[float, float, float, float]] = {
+        uid: _node_box(u_node) for uid, (u_node, _) in macro_units.items()
+    }
     queue: deque[tuple[str, float, float, float, float]] = deque(
         [(group.id, exp_r, exp_b, exp_l, exp_t)]
     )
@@ -846,13 +872,12 @@ def _recompute_group_bounds(
     while queue and steps < 96:
         steps += 1
         src_id, sr, sb, sl, st = queue.popleft()
-        src_node = group if src_id == group.id else macro_units[src_id][0]
-        sx, sy, sw, sh = _node_box(src_node)
+        sx, sy, sw, sh = group_final_box if src_id == group.id else unit_boxes[src_id]
 
         for obs_id, (obs_node, obs_members) in macro_units.items():
             if obs_id == src_id:
                 continue
-            ox, oy, ow, oh = _node_box(obs_node)
+            ox, oy, ow, oh = unit_boxes[obs_id]
             if not _rects_overlap(sx, sy, sw, sh, ox, oy, ow, oh, pad=0.0):
                 continue
             dx, dy = _safe_push_delta(
@@ -872,6 +897,7 @@ def _recompute_group_bounds(
             if abs(dx) < 0.1 and abs(dy) < 0.1:
                 continue
             _mark_and_translate(obs_node, dx, dy)
+            unit_boxes[obs_id] = (float(obs_node.position_x), float(obs_node.position_y), ow, oh)
             for om in obs_members:
                 _mark_and_translate(om, dx, dy)
             queue.append(
@@ -937,28 +963,30 @@ def _topological_sort_subset(
                 adj[u].append(v)
                 indeg[v] += 1
 
-    ready = [n for n in subset if indeg[n.id] == 0]
-    ready.sort(key=lambda n: (round(float(n.position_y) / 80.0), float(n.position_x), n.id))
+    def _sort_key(n: CanvasNode) -> tuple[int, float, str]:
+        return (round(float(n.position_y) / 80.0), float(n.position_x), n.id)
+
+    ready_heap: list[tuple[int, float, str]] = [
+        _sort_key(n) for n in subset if indeg[n.id] == 0
+    ]
+    heapq.heapify(ready_heap)
     ordered: list[CanvasNode] = []
     visited: set[str] = set()
-    while ready:
-        cur = ready.pop(0)
-        if cur.id in visited:
+    while ready_heap:
+        _, _, cur_id = heapq.heappop(ready_heap)
+        if cur_id in visited:
             continue
-        visited.add(cur.id)
+        cur = by_id[cur_id]
+        visited.add(cur_id)
         ordered.append(cur)
-        newly_ready = False
-        for nxt_id in adj[cur.id]:
+        for nxt_id in adj[cur_id]:
             indeg[nxt_id] -= 1
             if indeg[nxt_id] == 0 and nxt_id not in visited:
-                ready.append(by_id[nxt_id])
-                newly_ready = True
-        if newly_ready:
-            ready.sort(key=lambda n: (round(float(n.position_y) / 80.0), float(n.position_x), n.id))
+                heapq.heappush(ready_heap, _sort_key(by_id[nxt_id]))
 
     if len(ordered) < len(subset):
         rem = [n for n in subset if n.id not in visited]
-        rem.sort(key=lambda n: (round(float(n.position_y) / 80.0), float(n.position_x), n.id))
+        rem.sort(key=_sort_key)
         ordered.extend(rem)
     return ordered
 
@@ -1009,6 +1037,7 @@ def _layout_flow_dag(
         for c_idx, c_list in cols.items()
     }
     max_col_h = max(col_heights.values(), default=0.0)
+    obs_boxes = _build_obstacle_boxes(layout_obstacles, target_group_id=layout_grp_id)
     cur_x = origin_x
     for col_idx in sorted(cols.keys()):
         col_nodes = cols[col_idx]
@@ -1033,11 +1062,13 @@ def _layout_flow_dag(
                 h=nh,
                 target_group_id=layout_grp_id,
                 prefer_axis="column",
+                precomputed_boxes=obs_boxes,
             )
             nd.position_x = px
             nd.position_y = py
             cur_y = py + nh + GAP_Y
             layout_obstacles.append(nd)
+            obs_boxes.append((px, py, nw, nh))
         cur_x += col_w + GAP_X + 20.0
 
 

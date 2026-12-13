@@ -1,4 +1,26 @@
+import type { WheelEvent as ReactWheelEvent } from 'react';
 import type { LumenNode } from '@/types/canvas';
+
+/**
+ * Normalize Shift+Wheel across Windows/Linux and macOS so horizontal panning works consistently:
+ * - On Windows/Linux, browsers often turn Shift+vertical wheel into `deltaX !== 0, deltaY === 0`,
+ *   whereas @xyflow/system expects `deltaY` when `shiftKey` is held on non-Mac.
+ * - On macOS, @xyflow/system uses `deltaX` directly; if an external mouse emitted `deltaY !== 0, deltaX === 0`, swap it.
+ */
+export function normalizeCanvasShiftWheel(e: ReactWheelEvent<HTMLElement>): void {
+  if (!e.shiftKey || e.ctrlKey || e.metaKey) return;
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+  try {
+    if (!isMac && e.deltaY === 0 && e.deltaX !== 0) {
+      Object.defineProperty(e.nativeEvent, 'deltaY', { value: e.deltaX, configurable: true });
+    } else if (isMac && e.deltaX === 0 && e.deltaY !== 0) {
+      Object.defineProperty(e.nativeEvent, 'deltaX', { value: e.deltaY, configurable: true });
+      Object.defineProperty(e.nativeEvent, 'deltaY', { value: 0, configurable: true });
+    }
+  } catch {
+    // ignore read-only synthetic events
+  }
+}
 
 /**
  * Resolve current React Flow viewport center in flow coordinates even outside ReactFlowProvider.

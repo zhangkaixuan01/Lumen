@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, Integer, String, Text
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, desc
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
@@ -12,13 +12,16 @@ from app.models.base import Base, JSONType, TimestampMixin, generate_id
 
 class AgentRun(TimestampMixin, Base):
     __tablename__ = "agent_runs"
-    __table_args__ = (Index("ix_agent_runs_canvas_created", "canvas_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_agent_runs_canvas_created", "canvas_id", "created_at"),
+        Index("ix_agent_runs_thread_status_created", "thread_id", "status", desc("created_at")),
+    )
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("run")
     )
     canvas_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
+        String(64), ForeignKey("canvases.id", ondelete="CASCADE"), nullable=False
     )
     thread_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("threads.id", ondelete="SET NULL"), index=True, nullable=True
@@ -31,7 +34,7 @@ class AgentRun(TimestampMixin, Base):
     )
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     # planning | running | waiting_generation | waiting_approval | completed | failed | cancelled
-    status: Mapped[str] = mapped_column(String(32), default="planning", index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="planning", nullable=False)
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     state: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
@@ -42,12 +45,13 @@ class AgentRun(TimestampMixin, Base):
 
 class TaskItem(TimestampMixin, Base):
     __tablename__ = "task_items"
+    __table_args__ = (Index("ix_task_items_run_created", "run_id", "created_at"),)
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("tsk")
     )
     run_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True, nullable=False
+        String(64), ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False
     )
     canvas_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
@@ -62,7 +66,7 @@ class TaskItem(TimestampMixin, Base):
     depends_on: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
 
     # pending | ready | running | completed | failed | cancelled
-    status: Mapped[str] = mapped_column(String(32), default="pending", index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)

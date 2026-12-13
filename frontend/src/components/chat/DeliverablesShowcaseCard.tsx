@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -14,6 +14,8 @@ import {
 import { downloadBatchZipApi } from '@/api';
 import { MODALITY_DOT_COLORS } from '@/components/chat/chatHelpers';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
@@ -36,7 +38,7 @@ export interface DeliverablesShowcaseCardProps {
   onPreviewNode: (nodeId: string) => void;
 }
 
-export function DeliverablesShowcaseCard({
+export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
   action,
   nodesById,
   onFocusNode,
@@ -45,24 +47,75 @@ export function DeliverablesShowcaseCard({
   const [downloading, setDownloading] = useState(false);
   const [expandedAll, setExpandedAll] = useState(false);
 
-  const deliverableNodes: LumenMediaNode[] = [];
-  const seen = new Set<string>();
-  const collectNode = (nid: string) => {
-    if (!nid || seen.has(nid)) return;
-    seen.add(nid);
-    const nd = nodesById.get(nid);
-    if (!nd) return;
-    if (nd.type === 'mediaNode') {
-      deliverableNodes.push(nd);
-    } else if (nd.type === 'groupNode') {
-      for (const memberId of nd.data.memberNodeIds ?? []) {
-        collectNode(memberId);
+  const deliverableNodes = useMemo(() => {
+    const list: LumenMediaNode[] = [];
+    const seen = new Set<string>();
+    const collectNode = (nid: string) => {
+      if (!nid || seen.has(nid)) return;
+      seen.add(nid);
+      const nd = nodesById.get(nid);
+      if (!nd) return;
+      if (nd.type === 'mediaNode') {
+        list.push(nd);
+      } else if (nd.type === 'groupNode') {
+        for (const memberId of nd.data.memberNodeIds ?? []) {
+          collectNode(memberId);
+        }
+      }
+    };
+    for (const nid of action.nodeIds ?? []) {
+      collectNode(nid);
+    }
+    return list;
+  }, [action.nodeIds, nodesById]);
+
+  const targetNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const nd of deliverableNodes) ids.add(nd.id);
+    return ids;
+  }, [deliverableNodes]);
+
+  const lastSigCacheRef = useRef<{
+    ver: number;
+    ids: Set<string>;
+    sig: string;
+  }>({ ver: -1, ids: targetNodeIds, sig: '' });
+
+  const liveTextSig = useCanvasStore(
+    useCallback(
+      (s) => {
+        if (targetNodeIds.size === 0) return '';
+        const cache = lastSigCacheRef.current;
+        if (cache.ver === s.graphMetaVersion && cache.ids === targetNodeIds) {
+          return cache.sig;
+        }
+        let sig = '';
+        for (const n of s.nodes) {
+          if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
+            sig += `${n.id}:${n.data.output?.text ?? ''}\0${n.data.prompt ?? ''}|`;
+          }
+        }
+        lastSigCacheRef.current = { ver: s.graphMetaVersion, ids: targetNodeIds, sig };
+        return sig;
+      },
+      [targetNodeIds],
+    ),
+  );
+
+  const liveTextById = useMemo(() => {
+    void liveTextSig;
+    const map = new Map<string, { text: string; prompt: string }>();
+    if (targetNodeIds.size === 0) return map;
+    for (const n of useCanvasStore.getState().nodes) {
+      if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
+        map.set(n.id, {
+          text: String(n.data.output?.text ?? ''),
+          prompt: String(n.data.prompt ?? ''),
+        });
       }
     }
-  };
-  for (const nid of action.nodeIds ?? []) {
-    collectNode(nid);
-  }
+    return map;
+  }, [liveTextSig, targetNodeIds]);
 
   if (deliverableNodes.length === 0) return null;
 
@@ -160,7 +213,10 @@ export function DeliverablesShowcaseCard({
             modality === 'video' ? mediaUrl || rawThumb : rawThumb || mediaUrl;
           const videoPoster =
             modality === 'video' && rawThumb && rawThumb !== mediaUrl ? rawThumb : undefined;
-          const textExcerpt = (nd.data.output?.text || nd.data.prompt || '').trim();
+          const liveInfo = liveTextById.get(nd.id);
+          const textExcerpt = (
+            liveInfo ? liveInfo.text || liveInfo.prompt : nd.data.output?.text || nd.data.prompt || ''
+          ).trim();
 
           return (
             <div
@@ -200,6 +256,7 @@ export function DeliverablesShowcaseCard({
                         controls
                         preload="metadata"
                         src={mediaUrl}
+                        onPlay={() => useAudioPlaybackStore.getState().stop()}
                         className="h-7 w-full max-w-[220px]"
                       />
                     ) : (
@@ -280,4 +337,4 @@ export function DeliverablesShowcaseCard({
       )}
     </div>
   );
-}
+});

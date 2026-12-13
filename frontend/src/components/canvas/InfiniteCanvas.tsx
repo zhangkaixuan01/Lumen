@@ -6,9 +6,9 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
-  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -30,6 +30,7 @@ import {
   SelectionMode,
   useReactFlow,
   useStore,
+  useStoreApi,
 } from '@xyflow/react';
 import {
   AlertCircle,
@@ -88,17 +89,26 @@ import { layoutGraphWithElk } from '@/lib/elkLayout';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { normalizeCanvasShiftWheel } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  markCanvasInteraction,
   markRunTerminated,
   placeAgentCursorForSend,
   useRuntimeStore,
   type WireDragNodeEligibility,
   type WireDragSession,
 } from '@/store/useRuntimeStore';
-import type { CanvasCommentItem, LumenEdge, LumenNode } from '@/types/canvas';
+import type {
+  CanvasCommentItem,
+  LumenEdge,
+  LumenNode,
+} from '@/types/canvas';
+
+export { normalizeCanvasShiftWheel };
 
 const CircleToAgentOverlay = lazy(() =>
   import('@/components/canvas/CircleToAgentOverlay').then((m) => ({
@@ -106,37 +116,37 @@ const CircleToAgentOverlay = lazy(() =>
   })),
 );
 const AssetLibraryDrawer = lazy(() =>
-  import('@/components/overlays').then((m) => ({
+  import('@/components/overlays/AssetLibraryDrawer').then((m) => ({
     default: m.AssetLibraryDrawer,
   })),
 );
 const ShareCanvasModal = lazy(() =>
-  import('@/components/overlays').then((m) => ({
+  import('@/components/overlays/ShareCanvasModal').then((m) => ({
     default: m.ShareCanvasModal,
   })),
 );
 const NodeSearchModal = lazy(() =>
-  import('@/components/overlays').then((m) => ({
+  import('@/components/overlays/NodeSearchModal').then((m) => ({
     default: m.NodeSearchModal,
   })),
 );
 const ShortcutsModal = lazy(() =>
-  import('@/components/overlays').then((m) => ({
+  import('@/components/overlays/ShortcutsModal').then((m) => ({
     default: m.ShortcutsModal,
   })),
 );
 const CharacterCardsModal = lazy(() =>
-  import('@/components/overlays').then((m) => ({
+  import('@/components/overlays/CharacterCardsModal').then((m) => ({
     default: m.CharacterCardsModal,
   })),
 );
 const SaveTemplateModal = lazy(() =>
-  import('@/components/overlays').then((m) => ({
+  import('@/components/overlays/SaveTemplateModal').then((m) => ({
     default: m.SaveTemplateModal,
   })),
 );
 const CanvasCommentsModal = lazy(() =>
-  import('@/components/overlays').then((m) => ({
+  import('@/components/overlays/CanvasCommentsModal').then((m) => ({
     default: m.CanvasCommentsModal,
   })),
 );
@@ -290,27 +300,6 @@ const NODE_TYPES = {
 const EDGE_TYPES = {
   scissorEdge: ScissorEdge,
 };
-
-/**
- * Ensures Shift + Wheel always pans horizontally across all browsers/OS/mouse drivers:
- * - On Windows/Linux, @xyflow/system swaps `deltaX = event.deltaY; deltaY = 0` when `shiftKey` is held.
- *   If the browser/driver already converted Shift+Wheel into `deltaX !== 0, deltaY === 0`, preserve it in `deltaY`.
- * - On macOS, @xyflow/system uses `deltaX` directly; if an external mouse emitted `deltaY !== 0, deltaX === 0`, swap it.
- */
-export function normalizeCanvasShiftWheel(e: ReactWheelEvent<HTMLElement>) {
-  if (!e.shiftKey || e.ctrlKey || e.metaKey) return;
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform);
-  try {
-    if (!isMac && e.deltaY === 0 && e.deltaX !== 0) {
-      Object.defineProperty(e.nativeEvent, 'deltaY', { value: e.deltaX, configurable: true });
-    } else if (isMac && e.deltaX === 0 && e.deltaY !== 0) {
-      Object.defineProperty(e.nativeEvent, 'deltaX', { value: e.deltaY, configurable: true });
-      Object.defineProperty(e.nativeEvent, 'deltaY', { value: 0, configurable: true });
-    }
-  } catch {
-    // ignore read-only synthetic events
-  }
-}
 
 function getPointerClientCoords(
   event: globalThis.MouseEvent | TouchEvent | MouseEvent,
@@ -561,16 +550,196 @@ function isLightCursorFill(hexColor?: string | null): boolean {
 export const ZoomVarSync = memo(function ZoomVarSync({
   stageRef,
 }: {
-  stageRef: { readonly current: HTMLElement | null };
+  stageRef?: { readonly current: HTMLElement | null };
 }) {
-  const zoom = useStore((s) => s.transform[2]);
+  const rfStore = useStoreApi();
   useEffect(() => {
-    const el = stageRef.current;
-    if (el && zoom > 0) {
-      el.style.setProperty('--lumen-inv-zoom', String(1 / Math.max(0.15, zoom)));
-    }
-  }, [zoom, stageRef]);
+    let nodesEl: HTMLElement | null = null;
+    let lastZoom = -1;
+    const applyZoom = (zoom: number) => {
+      if (!(zoom > 0) || Math.abs(zoom - lastZoom) < 0.001) return;
+      if (!nodesEl || !nodesEl.isConnected) {
+        const root = stageRef?.current ?? rfStore.getState().domNode;
+        nodesEl =
+          (root?.querySelector('.react-flow__nodes') as HTMLElement | null) ??
+          (document.querySelector('.react-flow__nodes') as HTMLElement | null);
+      }
+      if (!nodesEl) return;
+      lastZoom = zoom;
+      nodesEl.style.setProperty('--lumen-inv-zoom', String(1 / Math.max(0.15, zoom)));
+    };
+    applyZoom(rfStore.getState().transform[2] || DEFAULT_CANVAS_ZOOM);
+    return rfStore.subscribe((state) => {
+      applyZoom(state.transform[2]);
+    });
+  }, [rfStore, stageRef]);
   return null;
+});
+
+/**
+ * Isolated Collaborator Presence Overlay (`XS-P1-7`):
+ * Subscribes to `collaborators`, `followingUserId`, and `spotlightInvite` so team presence
+ * heartbeats / SSE updates never re-render the heavy `CanvasInner` orchestrator.
+ */
+const CollaboratorPresenceOverlay = memo(function CollaboratorPresenceOverlay() {
+  const collaborators = useRuntimeStore((s) => s.collaborators);
+  const followingUserId = useRuntimeStore((s) => s.followingUserId);
+  const setFollowingUserId = useRuntimeStore((s) => s.setFollowingUserId);
+  const spotlightInvite = useRuntimeStore((s) => s.spotlightInvite);
+  const setSpotlightInvite = useRuntimeStore((s) => s.setSpotlightInvite);
+  const { setViewport } = useReactFlow();
+
+  const followedSeenOnlineRef = useRef<string | null>(null);
+  const followedLastNameRef = useRef<string>('');
+  const prevFollowingUserIdRef = useRef<string | null>(null);
+  const absentTimerRef = useRef<number | null>(null);
+  const absentTargetRef = useRef<string | null>(null);
+
+  if (prevFollowingUserIdRef.current !== followingUserId) {
+    prevFollowingUserIdRef.current = followingUserId;
+    followedSeenOnlineRef.current = null;
+    followedLastNameRef.current = '';
+  }
+
+  const clearFollowAbsentTimer = useCallback(() => {
+    if (absentTimerRef.current !== null) {
+      window.clearTimeout(absentTimerRef.current);
+      absentTimerRef.current = null;
+    }
+    absentTargetRef.current = null;
+  }, []);
+
+  useEffect(() => clearFollowAbsentTimer, [clearFollowAbsentTimer]);
+
+  useEffect(() => {
+    followedSeenOnlineRef.current = null;
+    followedLastNameRef.current = '';
+    clearFollowAbsentTimer();
+  }, [followingUserId, clearFollowAbsentTimer]);
+
+  useEffect(() => {
+    if (!followingUserId) {
+      followedSeenOnlineRef.current = null;
+      followedLastNameRef.current = '';
+      clearFollowAbsentTimer();
+      return;
+    }
+    const target = collaborators.find((c) => c.user_id === followingUserId);
+    if (target) {
+      clearFollowAbsentTimer();
+      followedSeenOnlineRef.current = followingUserId;
+      followedLastNameRef.current = target.nickname || target.username || '';
+      void setViewport({ x: target.x, y: target.y, zoom: target.zoom }, { duration: 300 });
+      return;
+    }
+    if (followedSeenOnlineRef.current === followingUserId) {
+      clearFollowAbsentTimer();
+      const leftName = followedLastNameRef.current;
+      followedSeenOnlineRef.current = null;
+      followedLastNameRef.current = '';
+      setFollowingUserId(null);
+      useRuntimeStore
+        .getState()
+        .showToast(
+          leftName
+            ? `${leftName} 已离开当前画布，已停止跟随`
+            : '被跟随的协作者已离开画布，已停止跟随',
+          'info',
+        );
+      return;
+    }
+    if (absentTimerRef.current !== null && absentTargetRef.current === followingUserId) {
+      return;
+    }
+    clearFollowAbsentTimer();
+    const absentTargetId = followingUserId;
+    absentTargetRef.current = absentTargetId;
+    absentTimerRef.current = window.setTimeout(() => {
+      absentTimerRef.current = null;
+      absentTargetRef.current = null;
+      if (useRuntimeStore.getState().followingUserId === absentTargetId) {
+        setFollowingUserId(null);
+        useRuntimeStore.getState().showToast('未检测到该协作者在线，已停止跟随', 'info');
+      }
+    }, 5000);
+  }, [collaborators, followingUserId, setFollowingUserId, setViewport, clearFollowAbsentTimer]);
+
+  if (!followingUserId && !spotlightInvite) return null;
+
+  const followedMember = followingUserId
+    ? collaborators.find((c) => c.user_id === followingUserId)
+    : undefined;
+
+  return (
+    <>
+      {followingUserId && (
+        <div
+          style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+          className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md"
+        >
+          <span
+            style={{
+              backgroundImage: getAvatarGradient(
+                String(followedMember?.user_id ?? followingUserId),
+              ),
+            }}
+            className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+          >
+            <Eye className="h-2.5 w-2.5" />
+          </span>
+          <span>
+            {followedMember
+              ? `正在跟随 ${followedMember.nickname || followedMember.username} 的视角`
+              : followedSeenOnlineRef.current === followingUserId && followedLastNameRef.current
+                ? `正在等待 ${followedLastNameRef.current} 的视角同步…`
+                : '正在等待协作者视角同步…'}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setFollowingUserId(null)}
+            className="!h-6 !px-2 !text-[11px]"
+          >
+            停止
+          </Button>
+        </div>
+      )}
+
+      {spotlightInvite && !followingUserId && (
+        <div
+          style={{ zIndex: LAYERS.CANVAS_FLOATING }}
+          className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md"
+        >
+          <Avatar
+            src={spotlightInvite.avatar_url}
+            name={spotlightInvite.nickname || spotlightInvite.username}
+            seed={String(spotlightInvite.user_id)}
+            size={20}
+          />
+          <Radio className="h-3.5 w-3.5 text-accent" />
+          <span>{spotlightInvite.nickname || spotlightInvite.username} 邀请你同步查看当前区域</span>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => {
+              setFollowingUserId(spotlightInvite.user_id);
+              setSpotlightInvite(null);
+            }}
+            className="!h-6 !px-2.5 !text-[11px]"
+          >
+            跟随
+          </Button>
+          <IconButton
+            size="xs"
+            aria-label="关闭邀请"
+            onClick={() => setSpotlightInvite(null)}
+          >
+            <X className="h-3.5 w-3.5" />
+          </IconButton>
+        </div>
+      )}
+    </>
+  );
 });
 
 function parseGhostPoint(raw: unknown): { x: number; y: number } | null {
@@ -794,7 +963,7 @@ function computePureCanvasBottomClearancePx(stageEl: HTMLElement | null): number
     rt.composerBanner?.kind === 'waiting_approval' ||
     Object.values(rt.activeRunsByThread).some((r) => r.status === 'waiting_approval');
   const hasLivePill =
-    Object.keys(rt.streamingByThread).length > 0 ||
+    Object.keys(useChatStreamStore.getState().streamingByThread).length > 0 ||
     Object.values(rt.activeRunsByThread).some(
       (r) =>
         r.status === 'running' ||
@@ -937,7 +1106,6 @@ const FlowStage = memo(function FlowStage({
   const canvasInteractiveLocked = useRuntimeStore((s) => s.canvasInteractiveLocked);
   const spacePanning = useRuntimeStore((s) => s.spacePanning);
   const isRefPicking = useRuntimeStore((s) => Boolean(s.refPickSession));
-  const markCanvasInteraction = useRuntimeStore((s) => s.markCanvasInteraction);
   const effectiveSelectionOnDrag =
     selectionOnDrag && !canvasInteractiveLocked && isInteractive && !isRefPicking;
   const minimapPresence = usePresence(minimapVisible, 180);
@@ -1033,7 +1201,7 @@ const FlowStage = memo(function FlowStage({
         selectionOnDrag={!spacePanning && effectiveSelectionOnDrag}
         selectionMode={SelectionMode.Partial}
         colorMode={resolvedTheme}
-        onlyRenderVisibleElements={nodes.length > 80}
+        onlyRenderVisibleElements={nodes.length > 55}
         defaultViewport={{ x: 0, y: 0, zoom: DEFAULT_CANVAS_ZOOM }}
         fitView
         fitViewOptions={DEFAULT_FIT_VIEW_OPTIONS}
@@ -1083,26 +1251,29 @@ const FlowStage = memo(function FlowStage({
 
 function CanvasInner() {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const clipboardCount = useCanvasStore((s) => s.clipboardNodes.length);
   const canvasSettings = useCanvasStore((s) => s.canvasSettings);
   const setServerComments = useCanvasStore((s) => s.setServerComments);
-  const persistNodePosition = useCanvasStore((s) => s.persistNodePosition);
+  const batchPersistNodeGeometry = useCanvasStore((s) => s.batchPersistNodeGeometry);
   const addNode = useCanvasStore((s) => s.addNode);
   const pasteClipboardNodes = useCanvasStore((s) => s.pasteClipboardNodes);
   const setGraph = useCanvasStore((s) => s.setGraph);
   const isCanvasEmpty = useCanvasStore((s) => s.nodes.length === 0);
+  const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
   const nodesSelectionActive = useStore((s) => s.nodesSelectionActive);
-  const hasMultiSelect = useCanvasStore((s) => {
+  const hasMultiSelect = useMemo(() => {
+    void graphMetaVersion;
     let count = 0;
-    for (const n of s.nodes) {
+    for (const n of useCanvasStore.getState().nodes) {
       if (n.selected && !n.hidden && n.type === 'mediaNode') {
         count += 1;
         if (count >= 2) return true;
       }
     }
     return count === 1 && nodesSelectionActive;
-  });
+  }, [graphMetaVersion, nodesSelectionActive]);
   const [isDragging, setIsDragging] = useState(false);
 
   const minimapVisible = useRuntimeStore((s) => s.minimapVisible);
@@ -1112,12 +1283,7 @@ function CanvasInner() {
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
   const triggerCanvasUpload = useRuntimeStore((s) => s.triggerCanvasUpload);
-  const collaborators = useRuntimeStore((s) => s.collaborators);
   const setCollaborators = useRuntimeStore((s) => s.setCollaborators);
-  const followingUserId = useRuntimeStore((s) => s.followingUserId);
-  const setFollowingUserId = useRuntimeStore((s) => s.setFollowingUserId);
-  const spotlightInvite = useRuntimeStore((s) => s.spotlightInvite);
-  const setSpotlightInvite = useRuntimeStore((s) => s.setSpotlightInvite);
   const localEditingNodeId = useRuntimeStore((s) => s.localEditingNodeId);
   const imageStudioNodeId = useRuntimeStore((s) => s.imageStudioNodeId);
   const videoStudioNodeId = useRuntimeStore((s) => s.videoStudioNodeId);
@@ -1130,7 +1296,6 @@ function CanvasInner() {
   const viewportSuggestion = useRuntimeStore((s) => s.viewportSuggestion);
   const setViewportSuggestion = useRuntimeStore((s) => s.setViewportSuggestion);
   const pulseFlashingNodes = useRuntimeStore((s) => s.pulseFlashingNodes);
-  const markCanvasInteraction = useRuntimeStore((s) => s.markCanvasInteraction);
   const onConnectEdge = useCanvasStore((s) => s.onConnect);
   const removeEdgeById = useCanvasStore((s) => s.removeEdge);
   const draggingNodeIdsRef = useRef<string[]>([]);
@@ -1489,43 +1654,103 @@ function CanvasInner() {
     [getViewport],
   );
 
-  // Debounced immediate heartbeat (150ms) whenever localEditingNodeId or active studio changes
+  const sendTeamPresenceHeartbeat = useCallback(
+    (
+      canvasId: string,
+      extra?: { spotlight?: boolean; activeNodeIdsOverride?: string[] },
+    ) => {
+      if (!canvasId || useCanvasStore.getState().activeSpaceType !== 'team') return;
+      if (typeof document !== 'undefined' && document.hidden && !extra?.spotlight) return;
+      void reportCanvasPresenceApi(canvasId, buildPresencePayload(extra))
+        .then((res) => {
+          if (
+            res &&
+            Array.isArray(res.collaborators) &&
+            useCanvasStore.getState().activeCanvasId === canvasId
+          ) {
+            setCollaborators(res.collaborators, useAuthStore.getState().user?.id ?? null);
+          }
+        })
+        .catch(() => {});
+    },
+    [buildPresencePayload, setCollaborators],
+  );
+
+  // Debounced immediate heartbeat (150ms) when localEditingNodeId or active studio changes (skips mount duplicate)
+  const prevEditingHeartbeatRef = useRef<{ canvasId: string; editingId: string | null }>({
+    canvasId: activeCanvasId,
+    editingId: effectiveEditingNodeId,
+  });
   useEffect(() => {
-    if (!activeCanvasId) return;
+    const prev = prevEditingHeartbeatRef.current;
+    if (prev.canvasId !== activeCanvasId) {
+      prevEditingHeartbeatRef.current = {
+        canvasId: activeCanvasId,
+        editingId: effectiveEditingNodeId,
+      };
+      return;
+    }
+    if (prev.editingId === effectiveEditingNodeId) return;
+    prevEditingHeartbeatRef.current = {
+      canvasId: activeCanvasId,
+      editingId: effectiveEditingNodeId,
+    };
+    if (!activeCanvasId || activeSpaceType !== 'team') return;
     const timer = window.setTimeout(() => {
-      void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload());
+      sendTeamPresenceHeartbeat(activeCanvasId);
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [activeCanvasId, effectiveEditingNodeId, buildPresencePayload]);
+  }, [activeCanvasId, activeSpaceType, effectiveEditingNodeId, sendTeamPresenceHeartbeat]);
 
   const handleNodeEditorFocusChange = useCallback(() => {
-    if (!activeCanvasId) return;
+    if (!activeCanvasId || useCanvasStore.getState().activeSpaceType !== 'team') return;
     window.requestAnimationFrame(() => {
-      void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload());
+      sendTeamPresenceHeartbeat(activeCanvasId);
     });
-  }, [activeCanvasId, buildPresencePayload]);
+  }, [activeCanvasId, sendTeamPresenceHeartbeat]);
 
-  // Team Collaborator Presence Heartbeat & Viewport Soft-Lock Sync
+  // Team Collaborator Presence Heartbeat & Viewport Soft-Lock Sync (`XS-P1-7`):
+  // - Disabled on personal canvases & paused when document.hidden
+  // - 1x initial GET /presence on mount (and on tab resume), NO 8s GET polling
   useEffect(() => {
-    if (!activeCanvasId) return;
+    if (!activeCanvasId || activeSpaceType !== 'team') {
+      if (useRuntimeStore.getState().collaborators.length > 0) {
+        setCollaborators([], useAuthStore.getState().user?.id ?? null);
+      }
+      return;
+    }
     let cancelled = false;
-    const syncPresence = () => {
-      void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload());
+    const fetchInitialPresence = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void fetchCanvasPresenceApi(activeCanvasId)
         .then((list) => {
-          if (!cancelled) {
-            setCollaborators(list);
+          if (!cancelled && useCanvasStore.getState().activeCanvasId === activeCanvasId) {
+            setCollaborators(list, useAuthStore.getState().user?.id ?? null);
           }
         })
         .catch(() => {});
     };
-    syncPresence();
-    const timer = window.setInterval(syncPresence, 8000);
+    if (typeof document === 'undefined' || !document.hidden) {
+      sendTeamPresenceHeartbeat(activeCanvasId);
+      fetchInitialPresence();
+    }
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      sendTeamPresenceHeartbeat(activeCanvasId);
+    }, 8000);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        sendTeamPresenceHeartbeat(activeCanvasId);
+        fetchInitialPresence();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [activeCanvasId, buildPresencePayload, setCollaborators]);
+  }, [activeCanvasId, activeSpaceType, sendTeamPresenceHeartbeat, setCollaborators]);
 
   // Smoothly execute programmatic viewport focus requests (from agent.viewport auto-jump or panel chips)
   useEffect(() => {
@@ -1575,88 +1800,14 @@ function CanvasInner() {
     return () => window.clearTimeout(timer);
   }, [viewportSuggestion, setViewportSuggestion]);
 
-  // Follow Collaborator Viewport when active (auto-clear if collaborator leaves or stays absent >5s)
-  const followedSeenOnlineRef = useRef<string | null>(null);
-  const followedLastNameRef = useRef<string>('');
-  const prevFollowingUserIdRef = useRef<string | null>(null);
-  const absentTimerRef = useRef<number | null>(null);
-  const absentTargetRef = useRef<string | null>(null);
-
-  if (prevFollowingUserIdRef.current !== followingUserId) {
-    prevFollowingUserIdRef.current = followingUserId;
-    followedSeenOnlineRef.current = null;
-    followedLastNameRef.current = '';
-  }
-
-  const clearFollowAbsentTimer = useCallback(() => {
-    if (absentTimerRef.current !== null) {
-      window.clearTimeout(absentTimerRef.current);
-      absentTimerRef.current = null;
-    }
-    absentTargetRef.current = null;
-  }, []);
-
-  useEffect(() => clearFollowAbsentTimer, [clearFollowAbsentTimer]);
-
-  useEffect(() => {
-    followedSeenOnlineRef.current = null;
-    followedLastNameRef.current = '';
-    clearFollowAbsentTimer();
-  }, [followingUserId, clearFollowAbsentTimer]);
-
-  useEffect(() => {
-    if (!followingUserId) {
-      followedSeenOnlineRef.current = null;
-      followedLastNameRef.current = '';
-      clearFollowAbsentTimer();
-      return;
-    }
-    const target = collaborators.find((c) => c.user_id === followingUserId);
-    if (target) {
-      clearFollowAbsentTimer();
-      followedSeenOnlineRef.current = followingUserId;
-      followedLastNameRef.current = target.nickname || target.username || '';
-      void setViewport({ x: target.x, y: target.y, zoom: target.zoom }, { duration: 300 });
-      return;
-    }
-    if (followedSeenOnlineRef.current === followingUserId) {
-      clearFollowAbsentTimer();
-      const leftName = followedLastNameRef.current;
-      followedSeenOnlineRef.current = null;
-      followedLastNameRef.current = '';
-      setFollowingUserId(null);
-      useRuntimeStore
-        .getState()
-        .showToast(
-          leftName ? `${leftName} 已离开当前画布，已停止跟随` : '被跟随的协作者已离开画布，已停止跟随',
-          'info',
-        );
-      return;
-    }
-    if (absentTimerRef.current !== null && absentTargetRef.current === followingUserId) {
-      return;
-    }
-    clearFollowAbsentTimer();
-    const absentTargetId = followingUserId;
-    absentTargetRef.current = absentTargetId;
-    absentTimerRef.current = window.setTimeout(() => {
-      absentTimerRef.current = null;
-      absentTargetRef.current = null;
-      if (useRuntimeStore.getState().followingUserId === absentTargetId) {
-        setFollowingUserId(null);
-        useRuntimeStore.getState().showToast('未检测到该协作者在线，已停止跟随', 'info');
-      }
-    }, 5000);
-  }, [collaborators, followingUserId, setFollowingUserId, setViewport, clearFollowAbsentTimer]);
-
   const handleSpotlightMe = useCallback(() => {
     if (!activeCanvasId) return;
-    void reportCanvasPresenceApi(activeCanvasId, buildPresencePayload({ spotlight: true }));
+    sendTeamPresenceHeartbeat(activeCanvasId, { spotlight: true });
     setComposerBanner({
       kind: 'delivered',
       agentText: '已向在线团队成员发送「聚焦我」视角邀请',
     });
-  }, [activeCanvasId, buildPresencePayload, setComposerBanner]);
+  }, [activeCanvasId, sendTeamPresenceHeartbeat, setComposerBanner]);
 
   useCanvasHotkeys({
     getViewportCenter,
@@ -1933,13 +2084,10 @@ function CanvasInner() {
       );
       draggingNodeIdsRef.current = ids;
       if (activeCanvasId) {
-        void reportCanvasPresenceApi(
-          activeCanvasId,
-          buildPresencePayload({ activeNodeIdsOverride: ids }),
-        );
+        sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: ids });
       }
     },
-    [activeCanvasId, buildPresencePayload, markCanvasInteraction],
+    [activeCanvasId, sendTeamPresenceHeartbeat],
   );
 
   const handleNodeDragStop: OnNodeDrag<LumenNode> = useCallback(
@@ -1948,50 +2096,51 @@ function CanvasInner() {
       setIsDragging(false);
       draggingNodeIdsRef.current = [];
       if (activeCanvasId) {
-        void reportCanvasPresenceApi(
-          activeCanvasId,
-          buildPresencePayload({ activeNodeIdsOverride: [] }),
-        );
+        sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: [] });
       }
       const curNodes = useCanvasStore.getState().nodes;
       const effectiveDragged = curNodes.find((n) => n.id === draggedNode.id) ?? draggedNode;
+      const geometryUpdates: Array<{ id: string; position_x: number; position_y: number }> = [];
+      const persisted = new Set<string>();
+
+      const queuePosition = (nd: LumenNode) => {
+        if (persisted.has(nd.id)) return;
+        persisted.add(nd.id);
+        geometryUpdates.push({
+          id: nd.id,
+          position_x: nd.position.x,
+          position_y: nd.position.y,
+        });
+      };
 
       if (draggedNode.type === 'groupNode') {
-        persistNodePosition(
-          effectiveDragged.id,
-          effectiveDragged.position.x,
-          effectiveDragged.position.y,
-        );
-        const memberIds = draggedNode.data.memberNodeIds ?? [];
-        for (const mid of memberIds) {
+        queuePosition(effectiveDragged);
+        for (const mid of draggedNode.data.memberNodeIds ?? []) {
           const mn = curNodes.find((n) => n.id === mid);
-          if (mn) persistNodePosition(mn.id, mn.position.x, mn.position.y);
+          if (mn) queuePosition(mn);
+        }
+        if (geometryUpdates.length > 0) {
+          batchPersistNodeGeometry(geometryUpdates);
         }
         return;
       }
 
       const list = draggedNodes.length > 0 ? draggedNodes : [draggedNode];
-      const persisted = new Set<string>();
       for (const dn of list) {
         const latest = curNodes.find((n) => n.id === dn.id) ?? dn;
-        if (!persisted.has(latest.id)) {
-          persisted.add(latest.id);
-          persistNodePosition(latest.id, latest.position.x, latest.position.y);
-        }
+        queuePosition(latest);
         if (latest.type === 'groupNode') {
           for (const mid of latest.data.memberNodeIds ?? []) {
-            if (!persisted.has(mid)) {
-              const mn = curNodes.find((n) => n.id === mid);
-              if (mn) {
-                persisted.add(mn.id);
-                persistNodePosition(mn.id, mn.position.x, mn.position.y);
-              }
-            }
+            const mn = curNodes.find((n) => n.id === mid);
+            if (mn) queuePosition(mn);
           }
         }
       }
+      if (geometryUpdates.length > 0) {
+        batchPersistNodeGeometry(geometryUpdates);
+      }
     },
-    [activeCanvasId, buildPresencePayload, markCanvasInteraction, persistNodePosition],
+    [activeCanvasId, sendTeamPresenceHeartbeat, batchPersistNodeGeometry],
   );
 
   const handleSelectionDragStart: SelectionDragHandler<LumenNode> = useCallback(
@@ -2001,13 +2150,10 @@ function CanvasInner() {
       const ids = (draggedNodes ?? []).map((n) => n.id);
       draggingNodeIdsRef.current = ids;
       if (activeCanvasId) {
-        void reportCanvasPresenceApi(
-          activeCanvasId,
-          buildPresencePayload({ activeNodeIdsOverride: ids }),
-        );
+        sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: ids });
       }
     },
-    [activeCanvasId, buildPresencePayload, markCanvasInteraction],
+    [activeCanvasId, sendTeamPresenceHeartbeat],
   );
 
   const handleSelectionDragStop: SelectionDragHandler<LumenNode> = useCallback(
@@ -2016,33 +2162,35 @@ function CanvasInner() {
       setIsDragging(false);
       draggingNodeIdsRef.current = [];
       if (activeCanvasId) {
-        void reportCanvasPresenceApi(
-          activeCanvasId,
-          buildPresencePayload({ activeNodeIdsOverride: [] }),
-        );
+        sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: [] });
       }
       const curNodes = useCanvasStore.getState().nodes;
+      const geometryUpdates: Array<{ id: string; position_x: number; position_y: number }> = [];
       const persisted = new Set<string>();
+      const queuePosition = (nd: LumenNode) => {
+        if (persisted.has(nd.id)) return;
+        persisted.add(nd.id);
+        geometryUpdates.push({
+          id: nd.id,
+          position_x: nd.position.x,
+          position_y: nd.position.y,
+        });
+      };
       for (const dn of draggedNodes) {
         const latest = curNodes.find((n) => n.id === dn.id) ?? dn;
-        if (!persisted.has(latest.id)) {
-          persisted.add(latest.id);
-          persistNodePosition(latest.id, latest.position.x, latest.position.y);
-        }
+        queuePosition(latest);
         if (latest.type === 'groupNode') {
           for (const mid of latest.data.memberNodeIds ?? []) {
-            if (!persisted.has(mid)) {
-              const mn = curNodes.find((n) => n.id === mid);
-              if (mn) {
-                persisted.add(mn.id);
-                persistNodePosition(mn.id, mn.position.x, mn.position.y);
-              }
-            }
+            const mn = curNodes.find((n) => n.id === mid);
+            if (mn) queuePosition(mn);
           }
         }
       }
+      if (geometryUpdates.length > 0) {
+        batchPersistNodeGeometry(geometryUpdates);
+      }
     },
-    [activeCanvasId, buildPresencePayload, markCanvasInteraction, persistNodePosition],
+    [activeCanvasId, sendTeamPresenceHeartbeat, batchPersistNodeGeometry],
   );
 
   const handleSelectionContextMenu = useCallback((e: MouseEvent) => {
@@ -2340,12 +2488,15 @@ function CanvasInner() {
     return Math.max(minTop, Math.min(rawY, maxTop));
   };
 
+  const onAutoLayout = useCallback(() => {
+    void handleAutoLayout();
+  }, [handleAutoLayout]);
+
   const providerStatus = useRuntimeStore((s) => s.providerStatus);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const snapToGrid = Boolean(canvasSettings.snap_to_grid);
   const savedComments = canvasSettings.comments ?? [];
   const activeComment = savedComments.find((c) => c.id === activeCommentId) ?? null;
-  const followedMember = collaborators.find((c) => c.user_id === followingUserId);
 
   return (
     <main
@@ -2375,71 +2526,8 @@ function CanvasInner() {
       {/* Multi-Select Floating Toolbar */}
       <MultiSelectToolbar isDragging={isDragging} />
 
-      {/* Team Viewport Following / Spotlight Banners */}
-      {followingUserId && (
-        <div
-          style={{ zIndex: LAYERS.CANVAS_FLOATING }}
-          className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md"
-        >
-          <span
-            style={{
-              backgroundImage: getAvatarGradient(String(followedMember?.user_id ?? followingUserId)),
-            }}
-            className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold text-white"
-          >
-            <Eye className="h-2.5 w-2.5" />
-          </span>
-          <span>
-            {followedMember
-              ? `正在跟随 ${followedMember.nickname || followedMember.username} 的视角`
-              : followedSeenOnlineRef.current === followingUserId && followedLastNameRef.current
-                ? `正在等待 ${followedLastNameRef.current} 的视角同步…`
-                : '正在等待协作者视角同步…'}
-          </span>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => setFollowingUserId(null)}
-            className="!h-6 !px-2 !text-[11px]"
-          >
-            停止
-          </Button>
-        </div>
-      )}
-
-      {spotlightInvite && !followingUserId && (
-        <div
-          style={{ zIndex: LAYERS.CANVAS_FLOATING }}
-          className="lumen-anim-popover pointer-events-auto absolute top-14 right-4 flex items-center gap-2 rounded-[8px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md"
-        >
-          <Avatar
-            src={spotlightInvite.avatar_url}
-            name={spotlightInvite.nickname || spotlightInvite.username}
-            seed={String(spotlightInvite.user_id)}
-            size={20}
-          />
-          <Radio className="h-3.5 w-3.5 text-accent" />
-          <span>{spotlightInvite.nickname || spotlightInvite.username} 邀请你同步查看当前区域</span>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => {
-              setFollowingUserId(spotlightInvite.user_id);
-              setSpotlightInvite(null);
-            }}
-            className="!h-6 !px-2.5 !text-[11px]"
-          >
-            跟随
-          </Button>
-          <IconButton
-            size="xs"
-            aria-label="关闭邀请"
-            onClick={() => setSpotlightInvite(null)}
-          >
-            <X className="h-3.5 w-3.5" />
-          </IconButton>
-        </div>
-      )}
+      {/* Team Viewport Following / Spotlight Banners (isolated presence subscriber) */}
+      <CollaboratorPresenceOverlay />
 
       {/* Comment Tool Mode Indicator */}
       {canEditActiveCanvas && canvasToolMode === 'comment' && (
@@ -3037,7 +3125,7 @@ function CanvasInner() {
       </div>
 
       {/* Bottom-Right View Status Bar + On-Demand Deferred Modals & Studios */}
-      <CanvasBottomRightControls onAutoLayout={() => void handleAutoLayout()} />
+      <CanvasBottomRightControls onAutoLayout={onAutoLayout} />
       <DeferredCanvasModals
         getViewportCenter={getViewportCenter}
         onFocusNode={focusNodeSmooth}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -31,6 +32,7 @@ __all__ = [
     "json_text_field",
     "list_user_asset_folder_names",
     "normalize_template_tags",
+    "preload_asset_canvases",
     "resolve_asset_team_id",
     "resolve_team_id_for_asset_write",
     "soft_delete_asset_in_place",
@@ -194,6 +196,30 @@ def _normalize_asset_folders_pref_map(raw: Any) -> dict[str, list[str]]:
                 cleaned.append(s)
         out[ks] = cleaned
     return out
+
+
+async def preload_asset_canvases(
+    db: AsyncSession,
+    assets: Sequence[Asset],
+    canvas_cache: dict[str, Canvas | None],
+) -> dict[str, Canvas | None]:
+    """Batch-preload distinct referenced `Canvas` rows into `canvas_cache` in 1 query (no N+1)."""
+    missing_cids = list(
+        {
+            str(a.canvas_id)
+            for a in assets
+            if a.canvas_id and str(a.canvas_id) not in canvas_cache
+        }
+    )
+    if not missing_cids:
+        return canvas_cache
+    for idx in range(0, len(missing_cids), 500):
+        chunk = missing_cids[idx : idx + 500]
+        rows = (await db.scalars(select(Canvas).where(Canvas.id.in_(chunk)))).all()
+        found = {c.id: c for c in rows}
+        for cid in chunk:
+            canvas_cache[cid] = found.get(cid)
+    return canvas_cache
 
 
 async def is_asset_owner(
@@ -529,6 +555,7 @@ async def delete_user_asset_folder(
         if not batch_rows:
             break
         last_asset_id = batch_rows[-1].id
+        await preload_asset_canvases(db, batch_rows, canvas_cache)
         for r in batch_rows:
             meta = dict(r.meta or {})
             if meta.get("deleted_from_library"):

@@ -21,7 +21,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.canvas_ops import serialize_edge_for_sse, serialize_node_for_sse
 from app.agents.ops.spatial import _estimate_node_dimensions
-from app.agents.perception import load_node_media
+from app.agents.perception import (
+    _extract_storage_object_key,
+    _is_local_object_key_authorized,
+    load_node_media,
+)
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
@@ -44,6 +49,7 @@ from app.storage.auth import (
     extract_storage_object_key,
     is_internal_storage_url,
     is_storage_object_key_authorized,
+    normalize_storage_object_key,
 )
 from app.storage.base import cleanup_orphan_storage_keys
 
@@ -1001,6 +1007,36 @@ async def export_storyboard_rough_cut(
             )
         bgm_authorized_internal = True
 
+    # Pre-authorize all clip/audio/bgm storage object keys BEFORE releasing DB tx (BE-P0-1)
+    preauth_keys: set[str] = set()
+    checked_keys: dict[str, bool] = {}
+    for media_nd in (
+        *video_nodes,
+        *([audio_node] if audio_node is not None else []),
+        *([bgm_node] if bgm_node is not None else []),
+    ):
+        m_out = dict(media_nd.output or {})
+        m_url = str(m_out.get("url") or "").strip()
+        if not m_url or m_url.startswith("data:"):
+            continue
+        obj_key = _extract_storage_object_key(m_out, m_url, store)
+        norm_key = normalize_storage_object_key(obj_key) if obj_key else None
+        if not norm_key:
+            continue
+        if norm_key not in checked_keys:
+            checked_keys[norm_key] = await _is_local_object_key_authorized(
+                norm_key,
+                node=media_nd,
+                db=db,
+                requester_user_id=requester_user_id,
+            )
+        if checked_keys[norm_key]:
+            preauth_keys.add(norm_key)
+
+    # Release idle read-only transaction BEFORE downloading up to 24 clips / FFmpeg / upload!
+    if commit:
+        await release_readonly_tx(db)
+
     cancel_token = SubprocessCancelToken()
     ctx_tok = activate_subprocess_cancel_token(cancel_token)
     try:
@@ -1014,8 +1050,9 @@ async def export_storyboard_rough_cut(
                         vnode,
                         store,
                         max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                        db=db,
+                        db=None,
                         requester_user_id=requester_user_id,
+                        preauthorized_keys=preauth_keys,
                     )
                     if media is None or (media.local_path is None and not media.data):
                         raise HTTPException(
@@ -1040,8 +1077,9 @@ async def export_storyboard_rough_cut(
                         audio_node,
                         store,
                         max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                        db=db,
+                        db=None,
                         requester_user_id=requester_user_id,
+                        preauthorized_keys=preauth_keys,
                     )
                     if amedia is None or (amedia.local_path is None and not amedia.data):
                         raise HTTPException(
@@ -1063,8 +1101,9 @@ async def export_storyboard_rough_cut(
                         bgm_node,
                         store,
                         max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                        db=db,
+                        db=None,
                         requester_user_id=requester_user_id,
+                        preauthorized_keys=preauth_keys,
                     )
                     if bmedia is None or (bmedia.local_path is None and not bmedia.data):
                         raise HTTPException(
@@ -1079,15 +1118,6 @@ async def export_storyboard_rough_cut(
                         tmp_bgm = tmpdir / f"src_bgm{b_ext}"
                         await asyncio.to_thread(tmp_bgm.write_bytes, bmedia.data)
                         bgm_path = tmp_bgm
-
-                # Release idle read-only transaction BEFORE BGM download / FFmpeg / upload
-                # (use commit instead of rollback so expire_on_commit=False preserves caller ORM state)
-                if (
-                    commit
-                    and db.in_transaction()
-                    and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
-                ):
-                    await db.commit()
 
                 if bgm_path is None and bgm_url_clean:
                     try:

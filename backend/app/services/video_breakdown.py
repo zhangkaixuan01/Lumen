@@ -49,12 +49,15 @@ from app.agents.ops.serializers import (
 )
 from app.agents.ops.spatial import _find_non_overlapping_pos
 from app.agents.perception import (
+    _extract_storage_object_key,
+    _is_local_object_key_authorized,
     _is_local_storage_backed,
     _is_safe_download_url,
     load_node_media,
 )
 from app.api.deps import has_canvas_access
 from app.api.v1.teams import get_user_accessible_team_ids
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.user_credentials import resolve_user_registry
 from app.models.asset import Asset
@@ -1672,20 +1675,28 @@ async def apply_video_breakdown_to_canvas(
             vout = dict(node.output or {})
             raw_url = str(vout.get("url") or "").strip()
             if raw_url and not is_svg_video_output(vout):
+                preauth_keys: set[str] = set()
+                if not raw_url.startswith("data:"):
+                    obj_key = _extract_storage_object_key({}, raw_url, store)
+                    norm_key = normalize_storage_object_key(obj_key) if obj_key else None
+                    if norm_key and await _is_local_object_key_authorized(
+                        norm_key,
+                        node=node,
+                        db=db,
+                        requester_user_id=requester_user_id,
+                    ):
+                        preauth_keys.add(norm_key)
+                if commit:
+                    await release_readonly_tx(db)
                 loaded = await load_node_media(
                     node,
                     store,
                     target_url=raw_url,
                     max_inline_bytes=VIDEO_CLIP_MAX_BYTES,
-                    db=db,
+                    db=None,
                     requester_user_id=requester_user_id,
+                    preauthorized_keys=preauth_keys,
                 )
-                if (
-                    commit
-                    and db.in_transaction()
-                    and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
-                ):
-                    await db.commit()
                 if loaded is not None and (loaded.data or loaded.local_path):
                     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
                     clip_cancel_token = SubprocessCancelToken()

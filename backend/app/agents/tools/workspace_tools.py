@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 from typing import Any, Literal
 
@@ -33,12 +34,14 @@ from app.services.library_ops import (
     get_user_team_ids,
     is_asset_owner,
     list_user_asset_folder_names,
+    preload_asset_canvases,
     resolve_asset_team_id,
 )
 from app.storage.auth import (
     extract_storage_object_key,
     is_internal_storage_url,
     is_storage_object_key_authorized,
+    normalize_storage_object_key,
 )
 from app.storage.base import StorageProvider, is_safe_remote_http_url
 
@@ -108,6 +111,32 @@ def _sqlite_json_text_match_clause(column: Any, text: str) -> Any:
     return cast(column, String).contains(text)
 
 
+def _has_resource_access_fast(
+    obj: Canvas | CanvasFolder | None,
+    req_uid: str,
+    accessible_team_ids: set[str],
+) -> bool:
+    """O(1) equivalent of `has_canvas_access`/`has_folder_access` using preloaded `accessible_team_ids`."""
+    if obj is None or not req_uid:
+        return False
+    if obj.space_type == "team":
+        if obj.team_id:
+            return obj.team_id in accessible_team_ids
+        return obj.user_id == req_uid
+    return obj.user_id == req_uid
+
+
+def _has_syntactically_matching_media_caption(out: dict[str, Any]) -> bool:
+    """Pure in-memory pre-check that `media_caption` is non-empty and matches `url`."""
+    if not str(out.get("media_caption") or "").strip():
+        return False
+    cur_url = str(out.get("url") or "").strip()
+    cap_url = str(out.get("media_caption_url") or "").strip()
+    if cap_url and cur_url and cap_url != cur_url:
+        return False
+    return True
+
+
 async def _is_media_caption_trusted(
     out: dict[str, Any],
     *,
@@ -115,8 +144,14 @@ async def _is_media_caption_trusted(
     storage: StorageProvider | None,
     requester_user_id: str | None,
     canvas_id: str | None,
+    trust_cache: dict[tuple[str, ...], bool] | None = None,
+    authorized_canvas_ids: set[str] | None = None,
 ) -> bool:
-    """Validate `media_caption` matches active `url` and its URL passes storage/SSRF authorization."""
+    """Validate `media_caption` matches active `url` and its URL passes storage/SSRF authorization.
+
+    Uses optional `trust_cache` keyed by `(prefix, target_id)` and exact URL/key so repeated checks
+    within a single workspace search avoid N+1 DB/DNS round-trips.
+    """
     if not str(out.get("media_caption") or "").strip():
         return False
     cur_url = str(out.get("url") or "").strip()
@@ -135,15 +170,55 @@ async def _is_media_caption_trusted(
         obj_key = extract_storage_object_key(check_url, storage=storage)
         if not obj_key:
             return False
-        return await is_storage_object_key_authorized(
-            obj_key,
+        norm_key = normalize_storage_object_key(obj_key)
+        if not norm_key:
+            return False
+        parts = norm_key.split("/")
+        prefix = parts[0].lower() if parts else ""
+        target_id = parts[1] if len(parts) >= 2 else ""
+
+        if prefix in ("users", "avatars") and len(parts) >= 3 and requester_user_id and target_id == requester_user_id:
+            return True
+        if prefix == "canvas" and target_id:
+            if requester_user_id is None and canvas_id and target_id == canvas_id:
+                return True
+            if authorized_canvas_ids is not None and target_id in authorized_canvas_ids:
+                return True
+            if trust_cache is not None and ("prefix", prefix, target_id) in trust_cache:
+                if trust_cache[("prefix", prefix, target_id)]:
+                    return True
+
+        exact_ck = ("key", norm_key, canvas_id or "")
+        if trust_cache is not None and exact_ck in trust_cache:
+            return trust_cache[exact_ck]
+
+        ok = await is_storage_object_key_authorized(
+            norm_key,
             db=db,
             requester_user_id=requester_user_id,
             canvas_id=canvas_id,
             allow_unauthenticated_same_canvas=(requester_user_id is None),
         )
+        if trust_cache is not None:
+            trust_cache[exact_ck] = ok
+            # Cache positive `canvas/<target_id>` prefix authorization when the canvas itself is accessible
+            # (never cache negative prefix, since individual keys may still be shared via Team Library).
+            if ok and prefix == "canvas" and target_id and authorized_canvas_ids is not None:
+                if requester_user_id:
+                    from app.api.deps import has_canvas_access
+
+                    t_cvs = await db.get(Canvas, target_id)
+                    if await has_canvas_access(db, t_cvs, requester_user_id):
+                        trust_cache[("prefix", prefix, target_id)] = True
+        return ok
     if check_url.startswith(("http://", "https://")):
-        return await is_safe_remote_http_url(check_url)
+        url_ck = ("http", check_url)
+        if trust_cache is not None and url_ck in trust_cache:
+            return trust_cache[url_ck]
+        ok_http = await is_safe_remote_http_url(check_url)
+        if trust_cache is not None:
+            trust_cache[url_ck] = ok_http
+        return ok_http
     return False
 
 
@@ -154,6 +229,7 @@ async def _is_project_asset_visible(
     req_uid: str,
     authorized_canvas_ids: set[str],
     accessible_team_ids: set[str],
+    canvas_cache: dict[str, Canvas | None] | None = None,
 ) -> bool:
     """Strict multi-tenant visibility check before surfacing an `asset_id` in `scope='project'`."""
     meta = dict(ast.meta or {})
@@ -167,11 +243,16 @@ async def _is_project_asset_visible(
     if meta.get("space_type") == "team" and bool(meta.get("saved")):
         ast_team_id = str(meta.get("team_id") or "").strip() or None
         if not ast_team_id and ast.canvas_id:
-            ast_cvs = await db.scalar(
-                select(Canvas)
-                .where(Canvas.id == ast.canvas_id)
-                .execution_options(populate_existing=True)
-            )
+            if canvas_cache is not None and ast.canvas_id in canvas_cache:
+                ast_cvs = canvas_cache[ast.canvas_id]
+            else:
+                ast_cvs = await db.scalar(
+                    select(Canvas)
+                    .where(Canvas.id == ast.canvas_id)
+                    .execution_options(populate_existing=True)
+                )
+                if canvas_cache is not None:
+                    canvas_cache[ast.canvas_id] = ast_cvs
             if ast_cvs is not None and ast_cvs.space_type == "team" and ast_cvs.team_id:
                 ast_team_id = ast_cvs.team_id
         if ast_team_id and ast_team_id in accessible_team_ids:
@@ -229,8 +310,6 @@ async def search_workspace(
         q = (query or "").strip().lower()
 
         if scope == "project":
-            from app.api.deps import has_canvas_access
-
             canvas = await db.scalar(
                 select(Canvas)
                 .where(Canvas.id == deps.canvas_id)
@@ -240,6 +319,7 @@ async def search_workspace(
                 return _with_reminder("未找到当前画布。")
 
             req_uid = str(deps.requester_user_id or "").strip()
+            accessible_tids_proj = await get_user_team_ids(db, req_uid) if req_uid else set()
             candidate_canvases: list[Canvas] = []
             seen_cand_ids: set[str] = {deps.canvas_id}
 
@@ -328,10 +408,11 @@ async def search_workspace(
                     ).all()
                 )
 
-            authorized_siblings: list[Canvas] = []
-            for cand_canvas in candidate_canvases:
-                if req_uid and await has_canvas_access(db, cand_canvas, req_uid):
-                    authorized_siblings.append(cand_canvas)
+            authorized_siblings: list[Canvas] = [
+                cand_canvas
+                for cand_canvas in candidate_canvases
+                if _has_resource_access_fast(cand_canvas, req_uid, accessible_tids_proj)
+            ]
 
             if not authorized_siblings:
                 await emit_step(
@@ -345,6 +426,12 @@ async def search_workspace(
             sibling_by_id = {c.id: c for c in authorized_siblings}
             sibling_order = {c.id: idx for idx, c in enumerate(authorized_siblings)}
             sibling_ids = list(sibling_by_id.keys())
+            authorized_canvas_ids_proj: set[str] = set(sibling_ids)
+            if canvas is not None and _has_resource_access_fast(
+                canvas, req_uid, accessible_tids_proj
+            ):
+                authorized_canvas_ids_proj.add(deps.canvas_id)
+            trust_cache_proj: dict[tuple[str, ...], bool] = {}
 
             sib_nodes = list(
                 (
@@ -358,7 +445,9 @@ async def search_workspace(
                 ).all()
             )
 
-            scored_proj: list[tuple[int, CanvasNode]] = []
+            # Pure in-memory pre-ranking (0 DB/DNS trust checks across 500 nodes);
+            # verify `_is_media_caption_trusted` ONLY on ranked Top-K candidates and cache once!
+            pre_ranked_proj: list[tuple[int, int, int, int, CanvasNode]] = []
             for nd in sib_nodes:
                 if is_group_node(nd) and node_type != "group":
                     continue
@@ -377,48 +466,102 @@ async def search_workspace(
                 if sib_cvs is None:
                     continue
                 out = dict(nd.output or {})
-                rel_score = 1
+                base_score = 1
+                with_cap_score = 1
                 if q:
+                    base_blob = " ".join(
+                        [
+                            sib_cvs.title or "",
+                            nd.title or "",
+                            nd.summary or "",
+                            str(out.get("text") or "")[:500],
+                            str(cfg.get("prompt") or "")[:300],
+                        ]
+                    )
+                    base_score = score_search_relevance(q, base_blob, title_text=nd.title or "")
+                    with_cap_score = base_score
+                    if _has_syntactically_matching_media_caption(out):
+                        cap_blob = f"{base_blob} {str(out.get('media_caption') or '')[:400]}"
+                        with_cap_score = score_search_relevance(
+                            q, cap_blob, title_text=nd.title or ""
+                        )
+                    if max(base_score, with_cap_score) <= 0:
+                        continue
+                same_fld_rank = (
+                    0
+                    if (canvas.folder_id and sib_cvs.folder_id == canvas.folder_id)
+                    else 1
+                )
+                pre_ranked_proj.append(
+                    (
+                        same_fld_rank,
+                        -max(base_score, with_cap_score),
+                        sibling_order.get(nd.canvas_id, 999),
+                        base_score,
+                        nd,
+                    )
+                )
+
+            pre_ranked_proj.sort(key=lambda item: (item[0], item[1], item[2]))
+
+            # Verify caption trust ONLY for Top-K candidates that could still enter the requested page,
+            # maintaining a bounded min-heap over exact goodness tuples `(-same_fld_rank, eff_score, -sib_ord)`
+            # (strict inverse of final sort key `(same_fld_rank, -eff_score, sib_ord)`).
+            target_verified_needed = safe_off + 20
+            trusted_cap_by_nid: dict[str, str] = {}
+            verified_scored_proj: list[tuple[int, int, int, CanvasNode]] = []
+            top_k_heap: list[tuple[int, int, int]] = []
+            exact_tail_count = 0
+            has_unverified_tail = False
+            for idx_p, (same_fld_rank, neg_best, sib_ord, base_score, nd) in enumerate(
+                pre_ranked_proj
+            ):
+                best_score = -neg_best
+                cand_upper = (-same_fld_rank, best_score, -sib_ord)
+                if len(top_k_heap) >= target_verified_needed and top_k_heap[0] >= cand_upper:
+                    for _, _, _, rem_base_score, _ in pre_ranked_proj[idx_p:]:
+                        if rem_base_score > 0:
+                            exact_tail_count += 1
+                        else:
+                            has_unverified_tail = True
+                    break
+                if q and best_score > base_score:
+                    out = dict(nd.output or {})
                     cap_ok = await _is_media_caption_trusted(
                         out,
                         db=db,
                         storage=deps.storage,
                         requester_user_id=deps.requester_user_id,
                         canvas_id=nd.canvas_id,
+                        trust_cache=trust_cache_proj,
+                        authorized_canvas_ids=authorized_canvas_ids_proj,
                     )
-                    blob = " ".join(
-                        [
-                            sib_cvs.title or "",
-                            nd.title or "",
-                            nd.summary or "",
-                            str(out.get("text") or "")[:500],
-                            str(out.get("media_caption") or "")[:400] if cap_ok else "",
-                            str(cfg.get("prompt") or "")[:300],
-                        ]
+                    trusted_cap_by_nid[nd.id] = (
+                        str(out.get("media_caption") or "").strip() if cap_ok else ""
                     )
-                    rel_score = score_search_relevance(q, blob, title_text=nd.title or "")
-                    if rel_score <= 0:
+                    eff_score = best_score if cap_ok else base_score
+                    if eff_score <= 0:
                         continue
-                scored_proj.append((rel_score, nd))
+                else:
+                    eff_score = base_score
+                verified_scored_proj.append((same_fld_rank, -eff_score, sib_ord, nd))
+                goodness = (-same_fld_rank, eff_score, -sib_ord)
+                if len(top_k_heap) < target_verified_needed:
+                    heapq.heappush(top_k_heap, goodness)
+                elif goodness > top_k_heap[0]:
+                    heapq.heapreplace(top_k_heap, goodness)
 
-            scored_proj.sort(
-                key=lambda item: (
-                    0
-                    if (
-                        canvas.folder_id
-                        and sibling_by_id[item[1].canvas_id].folder_id == canvas.folder_id
-                    )
-                    else 1,
-                    -item[0],
-                    sibling_order.get(item[1].canvas_id, 999),
-                )
+            verified_scored_proj.sort(key=lambda item: (item[0], item[1], item[2]))
+            proj_hits = [item[3] for item in verified_scored_proj]
+            total_proj_hits = len(proj_hits) + exact_tail_count
+            total_proj_hits_display = (
+                f"{total_proj_hits}+" if has_unverified_tail else str(total_proj_hits)
             )
-            proj_hits = [item[1] for item in scored_proj]
 
             await emit_step(
                 deps,
                 tool="search_workspace",
-                summary=f"跨画布项目检索「{query or node_type or '全部'}」命中 {len(proj_hits)} 项",
+                summary=f"跨画布项目检索「{query or node_type or '全部'}」命中 {total_proj_hits_display} 项",
                 tool_call_id=tc_id,
             )
             if not proj_hits:
@@ -427,30 +570,54 @@ async def search_workspace(
             top_hits = proj_hits[safe_off : safe_off + 20]
             if not top_hits:
                 return _with_reminder(
-                    f"跨画布项目检索共命中 {len(proj_hits)} 项（offset={safe_off} 已超出末尾）。"
+                    f"跨画布项目检索共命中 {total_proj_hits_display} 项（offset={safe_off} 已超出末尾）。"
                 )
-            accessible_tids_proj = await get_user_team_ids(db, req_uid)
-            authorized_canvas_ids_proj = {deps.canvas_id, *sibling_ids}
+
             sibling_assets = list(
                 (
                     await db.scalars(
                         select(Asset)
                         .where(Asset.canvas_id.in_(sibling_ids))
                         .order_by(Asset.created_at.desc())
+                        .limit(200)
                         .execution_options(populate_existing=True)
                     )
                 ).all()
             )
+            explicit_aids_needed: list[str] = []
+            for h in top_hits:
+                if h.node_type in ("image", "video", "audio"):
+                    eaid = str((h.output or {}).get("asset_id") or "").strip()
+                    if eaid and eaid not in explicit_aids_needed:
+                        explicit_aids_needed.append(eaid)
+            loaded_asset_ids = {a.id for a in sibling_assets}
+            missing_explicit_aids = [aid for aid in explicit_aids_needed if aid not in loaded_asset_ids]
+            extra_explicit_assets: list[Asset] = []
+            if missing_explicit_aids:
+                extra_explicit_assets = list(
+                    (
+                        await db.scalars(
+                            select(Asset)
+                            .where(Asset.id.in_(missing_explicit_aids))
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+            all_proj_assets = [*sibling_assets, *extra_explicit_assets]
+            asset_canvas_cache: dict[str, Canvas | None] = {deps.canvas_id: canvas, **sibling_by_id}
+            await preload_asset_canvases(db, all_proj_assets, asset_canvas_cache)
+
             asset_by_id: dict[str, Asset] = {}
             asset_by_obj_key: dict[str, Asset] = {}
             asset_by_url: dict[str, Asset] = {}
-            for ast in sibling_assets:
+            for ast in all_proj_assets:
                 if not await _is_project_asset_visible(
                     ast,
                     db=db,
                     req_uid=req_uid,
                     authorized_canvas_ids=authorized_canvas_ids_proj,
                     accessible_team_ids=accessible_tids_proj,
+                    canvas_cache=asset_canvas_cache,
                 ):
                     continue
                 asset_by_id[ast.id] = ast
@@ -468,17 +635,25 @@ async def search_workspace(
                 safe_nd_title = _escape_memory_guidance_tags((h.title or h.node_type)[:80])
                 out = dict(h.output or {})
                 cfg = dict(h.config or {})
-                trusted_cap = (
-                    str(out.get("media_caption") or "").strip()
-                    if await _is_media_caption_trusted(
-                        out,
-                        db=db,
-                        storage=deps.storage,
-                        requester_user_id=deps.requester_user_id,
-                        canvas_id=h.canvas_id,
+                if h.id in trusted_cap_by_nid:
+                    trusted_cap = trusted_cap_by_nid[h.id]
+                elif _has_syntactically_matching_media_caption(out):
+                    trusted_cap = (
+                        str(out.get("media_caption") or "").strip()
+                        if await _is_media_caption_trusted(
+                            out,
+                            db=db,
+                            storage=deps.storage,
+                            requester_user_id=deps.requester_user_id,
+                            canvas_id=h.canvas_id,
+                            trust_cache=trust_cache_proj,
+                            authorized_canvas_ids=authorized_canvas_ids_proj,
+                        )
+                        else ""
                     )
-                    else ""
-                )
+                    trusted_cap_by_nid[h.id] = trusted_cap
+                else:
+                    trusted_cap = ""
                 raw_excerpt = (
                     trusted_cap
                     or str(out.get("text") or "").strip()
@@ -493,20 +668,8 @@ async def search_workspace(
                 if h.node_type in ("image", "video", "audio"):
                     resolved_ast: Asset | None = None
                     explicit_aid = str(out.get("asset_id") or "").strip()
-                    if explicit_aid:
-                        cand_ast = asset_by_id.get(explicit_aid) or await db.scalar(
-                            select(Asset)
-                            .where(Asset.id == explicit_aid)
-                            .execution_options(populate_existing=True)
-                        )
-                        if cand_ast is not None and await _is_project_asset_visible(
-                            cand_ast,
-                            db=db,
-                            req_uid=req_uid,
-                            authorized_canvas_ids=authorized_canvas_ids_proj,
-                            accessible_team_ids=accessible_tids_proj,
-                        ):
-                            resolved_ast = cand_ast
+                    if explicit_aid and explicit_aid in asset_by_id:
+                        resolved_ast = asset_by_id[explicit_aid]
                     if resolved_ast is None:
                         okey = str(out.get("object_key") or "").strip()
                         purl = str(out.get("url") or "").strip()
@@ -527,7 +690,7 @@ async def search_workspace(
 
             end_proj = safe_off + len(top_hits)
             body = (
-                f"跨画布项目检索共命中 {len(proj_hits)} 项（当前展示 {safe_off}..{end_proj}）：\n"
+                f"跨画布项目检索共命中 {total_proj_hits_display} 项（当前展示 {safe_off}..{end_proj}）：\n"
                 "<external_content type='project_workspace' untrusted='true'>\n"
                 + "\n".join(lines)
                 + "\n</external_content>"
@@ -546,7 +709,9 @@ async def search_workspace(
             )
             for nd in all_nodes:
                 deps.aliases.register_node(nd)
-            scored_nodes: list[tuple[int, int, CanvasNode]] = []
+            trust_cache_nodes: dict[tuple[str, ...], bool] = {}
+            auth_cids_nodes: set[str] = set()
+            pre_ranked_nodes: list[tuple[int, int, int, CanvasNode]] = []
             vp = deps.viewport_rect
             for idx_n, nd in enumerate(all_nodes):
                 if node_type:
@@ -569,8 +734,49 @@ async def search_workspace(
                     nx2, ny2 = nx1 + float(nd.width or 280), ny1 + float(nd.height or 260)
                     if not (nx2 >= vx1 and nx1 <= vx2 and ny2 >= vy1 and ny1 <= vy2):
                         continue
-                rel_score = 1
+                base_score = 1
+                with_cap_score = 1
                 if q:
+                    out = dict(nd.output or {})
+                    base_blob = " ".join(
+                        [
+                            nd.title or "",
+                            nd.summary or "",
+                            str(out.get("text") or "")[:300],
+                            str(cfg.get("prompt") or "")[:300],
+                        ]
+                    )
+                    base_score = score_search_relevance(q, base_blob, title_text=nd.title or "")
+                    with_cap_score = base_score
+                    if _has_syntactically_matching_media_caption(out):
+                        cap_blob = f"{base_blob} {str(out.get('media_caption') or '')[:300]}"
+                        with_cap_score = score_search_relevance(
+                            q, cap_blob, title_text=nd.title or ""
+                        )
+                    if max(base_score, with_cap_score) <= 0:
+                        continue
+                pre_ranked_nodes.append((max(base_score, with_cap_score), base_score, idx_n, nd))
+            if q:
+                pre_ranked_nodes.sort(key=lambda item: (-item[0], item[2]))
+
+            # Verify media_caption trust ONLY on ranked Top-K candidates that could still enter the page,
+            # maintaining a bounded min-heap over exact goodness tuples `(eff_score, -idx_n)`
+            # (strict inverse of final sort key `(-eff_score, idx_n)`).
+            target_nodes_needed = safe_off + 25
+            verified_nodes: list[tuple[int, int, CanvasNode]] = []
+            top_k_nodes_heap: list[tuple[int, int]] = []
+            exact_nodes_tail = 0
+            has_unverified_nodes_tail = False
+            for idx_c, (best_score, base_score, idx_n, nd) in enumerate(pre_ranked_nodes):
+                cand_upper = (best_score, -idx_n)
+                if len(top_k_nodes_heap) >= target_nodes_needed and top_k_nodes_heap[0] >= cand_upper:
+                    for _, rem_base_score, _, _ in pre_ranked_nodes[idx_c:]:
+                        if rem_base_score > 0:
+                            exact_nodes_tail += 1
+                        else:
+                            has_unverified_nodes_tail = True
+                    break
+                if q and best_score > base_score:
                     out = dict(nd.output or {})
                     cap_ok = await _is_media_caption_trusted(
                         out,
@@ -578,27 +784,31 @@ async def search_workspace(
                         storage=deps.storage,
                         requester_user_id=deps.requester_user_id,
                         canvas_id=deps.canvas_id,
+                        trust_cache=trust_cache_nodes,
+                        authorized_canvas_ids=auth_cids_nodes,
                     )
-                    blob = " ".join(
-                        [
-                            nd.title or "",
-                            nd.summary or "",
-                            str(out.get("text") or "")[:300],
-                            str(out.get("media_caption") or "")[:300] if cap_ok else "",
-                            str(cfg.get("prompt") or "")[:300],
-                        ]
-                    )
-                    rel_score = score_search_relevance(q, blob, title_text=nd.title or "")
-                    if rel_score <= 0:
+                    eff_score = best_score if cap_ok else base_score
+                    if eff_score <= 0:
                         continue
-                scored_nodes.append((rel_score, idx_n, nd))
+                else:
+                    eff_score = base_score
+                verified_nodes.append((eff_score, idx_n, nd))
+                goodness = (eff_score, -idx_n)
+                if len(top_k_nodes_heap) < target_nodes_needed:
+                    heapq.heappush(top_k_nodes_heap, goodness)
+                elif goodness > top_k_nodes_heap[0]:
+                    heapq.heapreplace(top_k_nodes_heap, goodness)
             if q:
-                scored_nodes.sort(key=lambda item: (-item[0], item[1]))
-            hits = [item[2] for item in scored_nodes]
+                verified_nodes.sort(key=lambda item: (-item[0], item[1]))
+            hits = [item[2] for item in verified_nodes]
+            total_node_hits = len(hits) + exact_nodes_tail
+            total_node_hits_display = (
+                f"{total_node_hits}+" if has_unverified_nodes_tail else str(total_node_hits)
+            )
             await emit_step(
                 deps,
                 tool="search_workspace",
-                summary=f"在画布检索「{query or norm_pin or node_type or '全部'}」命中 {len(hits)} 项",
+                summary=f"在画布检索「{query or norm_pin or node_type or '全部'}」命中 {total_node_hits_display} 项",
                 node_ids=[h.id for h in hits[safe_off : safe_off + 5]],
                 tool_call_id=tc_id,
             )
@@ -607,7 +817,7 @@ async def search_workspace(
             page_nodes = hits[safe_off : safe_off + 25]
             if not page_nodes:
                 return _with_reminder(
-                    f"画布检索共命中 {len(hits)} 项（offset={safe_off} 已超出末尾）。"
+                    f"画布检索共命中 {total_node_hits_display} 项（offset={safe_off} 已超出末尾）。"
                 )
             lines = []
             for h in page_nodes:
@@ -628,13 +838,11 @@ async def search_workspace(
                 )
             end_nodes = safe_off + len(page_nodes)
             return _with_reminder(
-                f"画布检索共命中 {len(hits)} 项（当前展示 {safe_off}..{end_nodes}）：\n"
+                f"画布检索共命中 {total_node_hits_display} 项（当前展示 {safe_off}..{end_nodes}）：\n"
                 + "\n".join(lines)
             )
 
         if scope == "characters":
-            from app.api.deps import has_canvas_access, has_folder_access
-
             q_chr = "" if q in _GENERIC_CHARACTER_QUERIES else q
             cur_canvas = await db.scalar(
                 select(Canvas)
@@ -761,7 +969,7 @@ async def search_workspace(
                 )
                 for fld in cand_folders:
                     if fld.id not in seen_fids and (
-                        await has_folder_access(db, fld, req_uid)
+                        _has_resource_access_fast(fld, req_uid, accessible_tids_chr)
                         or (
                             fld.id in granted_folder_ids
                             and (
@@ -790,7 +998,7 @@ async def search_workspace(
                 )
                 for cvs in cand_canvases:
                     if cvs.id not in seen_cids and (
-                        await has_canvas_access(db, cvs, req_uid)
+                        _has_resource_access_fast(cvs, req_uid, accessible_tids_chr)
                         or (
                             (
                                 cvs.id in granted_canvas_ids
@@ -1227,6 +1435,7 @@ async def search_workspace(
             canvas_cache: dict[str, Canvas | None] = {}
             if canvas is not None:
                 canvas_cache[canvas.id] = canvas
+            await preload_asset_canvases(db, all_assets, canvas_cache)
             scored_assets: list[tuple[int, int, int, Asset, bool, bool, str | None]] = []
             for idx_a, a in enumerate(all_assets):
                 meta = dict(a.meta or {})
@@ -1242,7 +1451,14 @@ async def search_workspace(
                 elif norm_folder and item_folder != norm_folder:
                     continue
                 can_del = (
-                    await is_asset_owner(db, a, meta, req_uid, canvas_cache=canvas_cache)
+                    await is_asset_owner(
+                        db,
+                        a,
+                        meta,
+                        req_uid,
+                        canvas_cache=canvas_cache,
+                        accessible_team_ids=accessible_tids,
+                    )
                     if req_uid
                     else False
                 )

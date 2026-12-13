@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bookmark,
@@ -293,7 +293,7 @@ function selectApprovalNodesSignature(state: ReturnType<typeof useCanvasStore.ge
   return sig;
 }
 
-export function InlineWaitingApprovalBanner({
+export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBanner({
   runId,
   approvingRunId,
   rejectingRunId,
@@ -1105,7 +1105,7 @@ export function InlineWaitingApprovalBanner({
       </div>
     </div>
   );
-}
+});
 
 export function formatConfirmResolvedToast(
   kind: AgentConfirmKind | string | undefined,
@@ -1311,7 +1311,7 @@ function ConfirmTargetChips({
   );
 }
 
-export function DrawerDeleteConfirmationCards({
+export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmationCards({
   confirmations,
   confirmingRequestId,
   onFocusNode,
@@ -1432,9 +1432,9 @@ export function DrawerDeleteConfirmationCards({
       })}
     </div>
   );
-}
+});
 
-export function FloatingDeleteConfirmationCards({
+export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfirmationCards({
   confirmations,
   confirmingRequestId,
   onFocusNode,
@@ -1533,9 +1533,9 @@ export function FloatingDeleteConfirmationCards({
       })}
     </>
   );
-}
+});
 
-export function FloatingWaitingApprovalCard({
+export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApprovalCard({
   approvalRunId,
   approvalTitles,
   minimized,
@@ -2086,4 +2086,4 @@ export function FloatingWaitingApprovalCard({
       </div>
     </div>
   );
-}
+});

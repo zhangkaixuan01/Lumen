@@ -6,7 +6,7 @@ import { Button, Input, SegmentedControl } from '@/components/ui';
 import { loginUser, registerUser } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 
 const ALPHANUMERIC_RE = /^[A-Za-z0-9]+$/;
@@ -18,8 +18,8 @@ export function AuthPage() {
   const setPendingIntent = useAuthStore((s) => s.setPendingIntent);
   const setSession = useAuthStore((s) => s.setSession);
 
-  const enterAuth = useCanvasStore((s) => s.enterAuth);
-  const goHome = useCanvasStore((s) => s.goHome);
+  const enterAuth = useNavigationStore((s) => s.enterAuth);
+  const goHome = useNavigationStore((s) => s.goHome);
 
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
   const { t } = useI18n();

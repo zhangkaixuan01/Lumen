@@ -29,7 +29,12 @@ from app.agents.title_generator import (
     schedule_auto_title_generation,
 )
 from app.agents.turn_intent import classify_turn_intent
-from app.api.deps import can_manage_canvas, cancel_agent_run_in_tx, get_editable_canvas
+from app.api.deps import (
+    can_manage_canvas,
+    cancel_agent_run_in_tx,
+    flush_pending_user_revocations,
+    get_editable_canvas,
+)
 from app.core.client_ip import get_current_client_ip
 from app.core.database import get_db, get_session_factory
 from app.core.events import CanvasEvent
@@ -101,6 +106,233 @@ async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
         await publish_canvas_event(canvas_id, event)
     except Exception:
         pass
+
+
+async def _safe_set_task_cancelled(task_id: str) -> None:
+    if not task_id:
+        return
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "set_task_cancelled", None)
+        if fn is not None:
+            await fn(task_id)
+    except Exception:
+        pass
+
+
+async def _snapshot_turn_node_refs(
+    db: AsyncSession,
+    *,
+    canvas_id: str,
+    selected_node_ids: list[str] | None,
+    annotations: list[dict[str, Any]] | None,
+    is_pg: bool,
+) -> tuple[dict[str, str], list[str], list[dict[str, Any]]]:
+    """Snapshot node titles and group IDs for `selected_node_ids ∪ annotations` (Zone-3 KV stability)."""
+    clean_annotations: list[dict[str, Any]] = []
+    ref_ids: list[str] = []
+    seen_ids: set[str] = set()
+
+    def _add_ref(raw_id: Any) -> None:
+        s = str(raw_id or "").strip()
+        if s and s not in seen_ids:
+            seen_ids.add(s)
+            ref_ids.append(s)
+
+    for sid in list(selected_node_ids or []):
+        _add_ref(sid)
+
+    for raw_ann in list(annotations or []):
+        if isinstance(raw_ann, dict):
+            ann_copy = dict(raw_ann)
+            clean_annotations.append(ann_copy)
+            _add_ref(ann_copy.get("target_node_id") or ann_copy.get("node_id"))
+            raw_tids = ann_copy.get("target_node_ids")
+            if isinstance(raw_tids, list):
+                for tid in raw_tids:
+                    _add_ref(tid)
+        else:
+            clean_annotations.append(raw_ann)  # type: ignore[arg-type]
+
+    selected_node_titles: dict[str, str] = {}
+    selected_group_ids: list[str] = []
+    if not ref_ids:
+        return selected_node_titles, selected_group_ids, clean_annotations
+
+    is_grp_col = (
+        CanvasNode.config.op("->>")("is_group").label("is_grp")
+        if is_pg
+        else func.json_extract(CanvasNode.config, "$.is_group").label("is_grp")
+    )
+    rows = (
+        await db.execute(
+            select(
+                CanvasNode.id,
+                CanvasNode.title,
+                CanvasNode.node_type,
+                is_grp_col,
+            ).where(
+                CanvasNode.canvas_id == canvas_id,
+                CanvasNode.id.in_(ref_ids),
+            )
+        )
+    ).all()
+
+    group_set: set[str] = set()
+    for nid, title, ntype, is_grp_raw in rows:
+        nid_s = str(nid)
+        is_grp = (str(ntype or "") == "group") or (
+            is_grp_raw.strip().lower() == "true"
+            if isinstance(is_grp_raw, str)
+            else bool(is_grp_raw)
+        )
+        if is_grp:
+            group_set.add(nid_s)
+        resolved_title = (str(title or "") or ("新建组" if is_grp else str(ntype or ""))).strip()
+        if resolved_title:
+            selected_node_titles[nid_s] = resolved_title
+
+    selected_group_ids = [rid for rid in ref_ids if rid in group_set]
+
+    for ann in clean_annotations:
+        if not isinstance(ann, dict):
+            continue
+        anid = str(ann.get("target_node_id") or ann.get("node_id") or "").strip()
+        if anid and not str(ann.get("target_node_title") or "").strip():
+            snap_t = selected_node_titles.get(anid)
+            if snap_t:
+                ann["target_node_title"] = snap_t
+
+    return selected_node_titles, selected_group_ids, clean_annotations
+
+
+def _run_last_activity_utc_from_parts(
+    hb_raw: str | None,
+    updated_at: datetime | None,
+    created_at: datetime | None,
+) -> datetime | None:
+    candidates: list[datetime] = []
+    hb_s = str(hb_raw or "").strip()
+    if hb_s:
+        try:
+            hb_dt = datetime.fromisoformat(hb_s.replace("Z", "+00:00"))
+            candidates.append(
+                hb_dt.replace(tzinfo=UTC) if hb_dt.tzinfo is None else hb_dt.astimezone(UTC)
+            )
+        except ValueError:
+            pass
+    upd = updated_at or created_at
+    if upd is not None:
+        candidates.append(upd.replace(tzinfo=UTC) if upd.tzinfo is None else upd.astimezone(UTC))
+    return max(candidates) if candidates else None
+
+
+async def _count_user_live_active_runs(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    canvas_id: str,
+    is_pg: bool,
+) -> int:
+    """Count live active runs for `user_id` using lightweight column projection BEFORE row locks."""
+    owned_team_ids_subq = select(Team.id).where(Team.owner_id == user_id)
+    member_team_ids_subq = select(TeamMember.team_id).where(TeamMember.user_id == user_id)
+    perm_canvas_ids_subq = select(EditPermissionGrant.resource_id).where(
+        EditPermissionGrant.grantee_user_id == user_id,
+        EditPermissionGrant.resource_type == "canvas",
+    )
+    perm_folder_ids_subq = select(EditPermissionGrant.resource_id).where(
+        EditPermissionGrant.grantee_user_id == user_id,
+        EditPermissionGrant.resource_type == "folder",
+    )
+    accessible_canvas_ids_subq = select(Canvas.id).where(
+        or_(
+            Canvas.user_id == user_id,
+            Canvas.team_id.in_(owned_team_ids_subq),
+            Canvas.team_id.in_(member_team_ids_subq),
+            Canvas.id.in_(perm_canvas_ids_subq),
+            Canvas.folder_id.in_(perm_folder_ids_subq),
+        )
+    )
+    req_uid_expr = (
+        AgentRun.state.op("->")("run_config").op("->>")("requester_user_id")
+        if is_pg
+        else func.json_extract(AgentRun.state, "$.run_config.requester_user_id")
+    )
+    hb_expr = (
+        AgentRun.state.op("->>")("heartbeat_at")
+        if is_pg
+        else func.json_extract(AgentRun.state, "$.heartbeat_at")
+    )
+    candidate_rows = (
+        await db.execute(
+            select(
+                AgentRun.id,
+                AgentRun.status,
+                AgentRun.updated_at,
+                AgentRun.created_at,
+                hb_expr.label("hb_at"),
+            )
+            .where(
+                AgentRun.status.in_(("planning", "running", "waiting_generation")),
+                req_uid_expr == user_id,
+                or_(
+                    AgentRun.canvas_id == canvas_id,
+                    AgentRun.canvas_id.in_(accessible_canvas_ids_subq),
+                ),
+            )
+            .order_by(AgentRun.created_at.desc())
+            .limit(32)
+        )
+    ).all()
+
+    now_utc = datetime.now(UTC)
+    dead_cutoff = now_utc - timedelta(seconds=180)
+    my_active_count = 0
+    for rid, rstatus, r_upd, r_cre, r_hb in candidate_rows:
+        last_ts = _run_last_activity_utc_from_parts(r_hb, r_upd, r_cre)
+        if (last_ts is None or last_ts < dead_cutoff) and not await _check_run_lease_fail_closed(
+            str(rid)
+        ):
+            if rstatus in ("planning", "running"):
+                continue
+            if rstatus == "waiting_generation":
+                r_tasks = list(
+                    (
+                        await db.scalars(
+                            select(TaskItem).where(
+                                TaskItem.run_id == rid,
+                                TaskItem.status.in_(("pending", "ready", "running")),
+                            )
+                        )
+                    ).all()
+                )
+                has_live_task = False
+                for rt in r_tasks:
+                    rt_ts = rt.updated_at or rt.created_at
+                    if rt_ts is not None:
+                        rt_utc = (
+                            rt_ts.replace(tzinfo=UTC)
+                            if rt_ts.tzinfo is None
+                            else rt_ts.astimezone(UTC)
+                        )
+                        if rt_utc >= dead_cutoff:
+                            has_live_task = True
+                            break
+                    if (
+                        rt.status == "running"
+                        and rt.target_node_id
+                        and await _check_node_locked_fail_closed(rt.target_node_id)
+                    ):
+                        has_live_task = True
+                        break
+                if not has_live_task:
+                    continue
+        my_active_count += 1
+        if my_active_count >= MAX_ACTIVE_RUNS_PER_USER:
+            break
+    return my_active_count
 
 
 def _require_run_requester(run: AgentRun, user: User) -> None:
@@ -363,6 +595,31 @@ async def start_reception_run(
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
 
+    # Validate attachments (may perform DNS checks), snapshot node titles/groups for Zone-3 KV
+    # stability, and run the lightweight per-user active-run count BEFORE taking any FOR UPDATE locks!
+    clean_viewport_rect = _validate_request_viewport_rect(getattr(payload, "viewport_rect", None))
+    clean_attachments = await _validate_request_attachments(
+        db, canvas, current_user, payload.attachments
+    )
+    clean_character_ids = [
+        str(cid).strip()[:64]
+        for cid in list(getattr(payload, "character_ids", None) or [])
+        if str(cid or "").strip()
+    ][:30]
+    selected_node_titles, selected_group_ids, clean_annotations = await _snapshot_turn_node_refs(
+        db,
+        canvas_id=canvas_id,
+        selected_node_ids=payload.selected_node_ids,
+        annotations=payload.annotations,
+        is_pg=is_pg,
+    )
+    precomputed_active_count = await _count_user_live_active_runs(
+        db,
+        user_id=current_user.id,
+        canvas_id=canvas_id,
+        is_pg=is_pg,
+    )
+
     target_thread: Thread | None = None
     if payload.thread_id:
         t_stmt = select(Thread).where(Thread.id == payload.thread_id, Thread.canvas_id == canvas_id)
@@ -379,34 +636,35 @@ async def start_reception_run(
         db.add(target_thread)
         await db.flush()
 
-    prior_thread_user_msgs = int(
-        await db.scalar(
-            select(func.count(Message.id)).where(
-                Message.thread_id == target_thread.id,
-                Message.sender_role == "user",
+    need_canvas_title = False
+    if is_untitled_canvas_name(canvas.title):
+        prior_canvas_user_msgs = int(
+            await db.scalar(
+                select(func.count(Message.id))
+                .join(Thread, Message.thread_id == Thread.id)
+                .where(Thread.canvas_id == canvas_id, Message.sender_role == "user")
             )
+            or 0
         )
-        or 0
-    )
-    prior_canvas_user_msgs = int(
-        await db.scalar(
-            select(func.count(Message.id))
-            .join(Thread, Message.thread_id == Thread.id)
-            .where(Thread.canvas_id == canvas_id, Message.sender_role == "user")
+        need_canvas_title = prior_canvas_user_msgs <= 1
+
+    need_thread_title = False
+    if target_thread.role == "general" and (target_thread.title or "").startswith("新对话"):
+        prior_thread_user_msgs = int(
+            await db.scalar(
+                select(func.count(Message.id)).where(
+                    Message.thread_id == target_thread.id,
+                    Message.sender_role == "user",
+                )
+            )
+            or 0
         )
-        or 0
-    )
-    need_canvas_title = is_untitled_canvas_name(canvas.title) and prior_canvas_user_msgs <= 1
-    need_thread_title = (
-        target_thread.role == "general"
-        and (target_thread.title or "").startswith("新对话")
-        and prior_thread_user_msgs <= 1
-    )
+        need_thread_title = prior_thread_user_msgs <= 1
     title_intent = (
         classify_turn_intent(
             payload.message,
             has_attachments=bool(payload.attachments),
-            has_spatial_annotations=bool(payload.annotations),
+            has_spatial_annotations=bool(clean_annotations),
             selected_count=len(payload.selected_node_ids or []),
         )
         if (need_canvas_title or need_thread_title)
@@ -447,16 +705,6 @@ async def start_reception_run(
                 detail="当前对话有其他协作者的任务正在执行中，请等待其完成或新建独立对话标签页。",
             )
 
-    clean_viewport_rect = _validate_request_viewport_rect(getattr(payload, "viewport_rect", None))
-    clean_attachments = await _validate_request_attachments(
-        db, canvas, current_user, payload.attachments
-    )
-    clean_character_ids = [
-        str(cid).strip()[:64]
-        for cid in list(getattr(payload, "character_ids", None) or [])
-        if str(cid or "").strip()
-    ][:30]
-
     user_msg = Message(
         thread_id=target_thread.id,
         sender_role="user",
@@ -464,6 +712,8 @@ async def start_reception_run(
         attachments=clean_attachments,
         metadata_json={
             "selected_node_ids": payload.selected_node_ids,
+            "selected_node_titles": selected_node_titles,
+            "selected_group_ids": selected_group_ids,
             "character_ids": clean_character_ids,
             "model": payload.model,
             "thinking_effort": payload.thinking_effort,
@@ -472,7 +722,7 @@ async def start_reception_run(
             "media_tier": payload.media_tier,
             "point_anchor": payload.point_anchor,
             "viewport_rect": clean_viewport_rect,
-            "annotations": payload.annotations,
+            "annotations": clean_annotations,
             "client_id": payload.client_id,
         },
     )
@@ -531,7 +781,7 @@ async def start_reception_run(
             rcfg["point_anchor"] = payload.point_anchor
             if clean_viewport_rect is not None:
                 rcfg["viewport_rect"] = clean_viewport_rect
-            rcfg["annotations"] = payload.annotations
+            rcfg["annotations"] = clean_annotations
             if payload.client_id:
                 rcfg["client_id"] = payload.client_id
             st["run_config"] = rcfg
@@ -582,6 +832,9 @@ async def start_reception_run(
             flag_modified(active_run, "state")
             await db.commit()
 
+            for pt in cancelled_tasks_sse:
+                await _safe_set_task_cancelled(pt.id)
+
             if removed_auto_edge_ids:
                 await _safe_publish(
                     canvas_id,
@@ -626,9 +879,18 @@ async def start_reception_run(
                     "job_run_reception", active_run.id, current_user.id, "approval_replaced"
                 )
             except Exception as exc:
+                from app.orchestration.lease import (
+                    cleanup_run_messages_checkpoints,
+                    pop_run_messages_checkpoint_meta,
+                )
+
+                cp_targets = pop_run_messages_checkpoint_meta(st)
+                active_run.state = st
+                flag_modified(active_run, "state")
                 active_run.status = "failed"
                 active_run.summary = f"后台队列连接失败: {exc}"
                 await db.commit()
+                await cleanup_run_messages_checkpoints(active_run.id, cp_targets)
                 raise HTTPException(status_code=503, detail=f"后台任务队列不可用: {exc}") from exc
             return ReceptionRunResponse(
                 run_id=active_run.id,
@@ -661,11 +923,13 @@ async def start_reception_run(
                 "user_id": current_user.id,
                 "content": payload.message,
                 "selected_node_ids": list(payload.selected_node_ids or []),
+                "selected_node_titles": selected_node_titles,
+                "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
-                "annotations": list(payload.annotations or []),
+                "annotations": list(clean_annotations),
                 "created_at": datetime.now(UTC).isoformat(),
             }
         )
@@ -741,11 +1005,13 @@ async def start_reception_run(
                 "user_id": current_user.id,
                 "content": payload.message,
                 "selected_node_ids": list(payload.selected_node_ids or []),
+                "selected_node_titles": selected_node_titles,
+                "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
-                "annotations": list(payload.annotations or []),
+                "annotations": list(clean_annotations),
                 "created_at": datetime.now(UTC).isoformat(),
             }
         )
@@ -781,88 +1047,8 @@ async def start_reception_run(
             status="queued",
         )
 
-    # Enforce per-user active Run concurrency cap (<= 3), avoiding full-table scans via indexed canvas/status filters
-    owned_team_ids_subq = select(Team.id).where(Team.owner_id == current_user.id)
-    member_team_ids_subq = select(TeamMember.team_id).where(TeamMember.user_id == current_user.id)
-    perm_canvas_ids_subq = select(EditPermissionGrant.resource_id).where(
-        EditPermissionGrant.grantee_user_id == current_user.id,
-        EditPermissionGrant.resource_type == "canvas",
-    )
-    perm_folder_ids_subq = select(EditPermissionGrant.resource_id).where(
-        EditPermissionGrant.grantee_user_id == current_user.id,
-        EditPermissionGrant.resource_type == "folder",
-    )
-    accessible_canvas_ids_subq = select(Canvas.id).where(
-        or_(
-            Canvas.user_id == current_user.id,
-            Canvas.team_id.in_(owned_team_ids_subq),
-            Canvas.team_id.in_(member_team_ids_subq),
-            Canvas.id.in_(perm_canvas_ids_subq),
-            Canvas.folder_id.in_(perm_folder_ids_subq),
-        )
-    )
-    user_active_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.status.in_(("planning", "running", "waiting_generation")),
-                    or_(
-                        AgentRun.canvas_id == canvas_id,
-                        AgentRun.canvas_id.in_(accessible_canvas_ids_subq),
-                    ),
-                )
-                .order_by(AgentRun.created_at.desc())
-                .limit(200)
-            )
-        ).all()
-    )
-    now_utc = datetime.now(UTC)
-    dead_cutoff = now_utc - timedelta(seconds=180)
-    my_active_count = 0
-    for r in user_active_runs:
-        if ((r.state or {}).get("run_config") or {}).get("requester_user_id") != current_user.id:
-            continue
-        last_ts = _run_last_activity_utc(r)
-        if (last_ts is None or last_ts < dead_cutoff) and not await _check_run_lease_fail_closed(r.id):
-            if r.status in ("planning", "running"):
-                continue
-            if r.status == "waiting_generation":
-                r_tasks = list(
-                    (
-                        await db.scalars(
-                            select(TaskItem).where(
-                                TaskItem.run_id == r.id,
-                                TaskItem.status.in_(("pending", "ready", "running")),
-                            )
-                        )
-                    ).all()
-                )
-                has_live_task = False
-                for rt in r_tasks:
-                    rt_ts = rt.updated_at or rt.created_at
-                    if rt_ts is not None:
-                        rt_utc = (
-                            rt_ts.replace(tzinfo=UTC)
-                            if rt_ts.tzinfo is None
-                            else rt_ts.astimezone(UTC)
-                        )
-                        if rt_utc >= dead_cutoff:
-                            has_live_task = True
-                            break
-                    if (
-                        rt.status == "running"
-                        and rt.target_node_id
-                        and await _check_node_locked_fail_closed(rt.target_node_id)
-                    ):
-                        has_live_task = True
-                        break
-                if not has_live_task:
-                    continue
-        my_active_count += 1
-        if my_active_count >= MAX_ACTIVE_RUNS_PER_USER:
-            break
-    if my_active_count >= MAX_ACTIVE_RUNS_PER_USER:
+    # Enforce per-user active Run concurrency cap (<= 3) computed before acquiring row locks
+    if precomputed_active_count >= MAX_ACTIVE_RUNS_PER_USER:
         raise HTTPException(
             status_code=429,
             detail=f"你当前已有 {MAX_ACTIVE_RUNS_PER_USER} 个任务正在执行，请等待其中一个完成或先停止后再发起新任务。",
@@ -899,7 +1085,7 @@ async def start_reception_run(
                 "character_ids": clean_character_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
-                "annotations": payload.annotations,
+                "annotations": clean_annotations,
                 "attachments": clean_attachments,
             },
             **({"client_ip": client_ip} if client_ip else {}),
@@ -996,6 +1182,7 @@ async def stop_reception_run(
         task_error_message="任务已手动停止",
     )
     await db.commit()
+    await flush_pending_user_revocations(db)
 
     for ev in cancel_events:
         await _safe_publish(ev.canvas_id, ev)

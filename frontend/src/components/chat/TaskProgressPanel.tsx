@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react';
+import { memo, useMemo, type ReactNode } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -28,10 +28,10 @@ import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCa
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
 import { DeliverablesShowcaseCard } from '@/components/chat/DeliverablesShowcaseCard';
 import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
+import type { StreamingThreadState } from '@/store/useChatStreamStore';
 import {
   type QueuedSteerItem,
   type SettingsSection,
-  type StreamingThreadState,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
 import type {
@@ -43,7 +43,7 @@ import type {
   TaskBoardItem,
 } from '@/types/canvas';
 
-export function ClientActionButtons({
+export const ClientActionButtons = memo(function ClientActionButtons({
   actions,
   keyPrefix,
   downloadingActionKey,
@@ -110,7 +110,7 @@ export function ClientActionButtons({
       })}
     </div>
   );
-}
+});
 
 export function LiveStreamProgressCard({
   threadRunStatus,
@@ -359,6 +359,7 @@ export function LiveStreamProgressCard({
         <AssistantReplyBody
           text={activeStream.text}
           nodesByTitle={nodesByTitle}
+          nodesById={fallbackNodesById}
           onFocusNode={onFocusNode}
           streamingCursor
         />
@@ -488,7 +489,7 @@ export function LiveStreamProgressCard({
   );
 }
 
-export function TaskBoardPanel({
+export const TaskBoardPanel = memo(function TaskBoardPanel({
   title,
   tasks,
   isRunBusy,
@@ -618,9 +619,9 @@ export function TaskBoardPanel({
       )}
     </div>
   );
-}
+});
 
-export function FloatingRunProgressPill({
+export const FloatingRunProgressPill = memo(function FloatingRunProgressPill({
   stepCount,
   liveProgressText,
   stoppingRun,
@@ -690,9 +691,9 @@ export function FloatingRunProgressPill({
       </div>
     </div>
   );
-}
+});
 
-export function FloatingAgentReplyCard({
+export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
   card,
   revertingRunId,
   downloadingActionKey,
@@ -900,6 +901,7 @@ export function FloatingAgentReplyCard({
           <AssistantReplyBody
             text={card.content}
             nodesByTitle={nodesByTitle}
+            nodesById={nodesById}
             onFocusNode={onFocusNode}
             {...(resolvedEntityLinks ? { entityLinks: resolvedEntityLinks } : {})}
             compact
@@ -974,4 +976,4 @@ export function FloatingAgentReplyCard({
       )}
     </div>
   );
-}
+});

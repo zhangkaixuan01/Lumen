@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeResizer, NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
   Check,
@@ -15,10 +15,19 @@ import { Button } from '@/components/ui';
 import { isSeedAudio15Model } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { createTemplateApi, executeNodeDirect } from '@/lib/api';
+import {
+  abortGroupWave,
+  finishGroupWave,
+  isGroupWaveRunning,
+  makeGroupWaveKey,
+  startGroupWave,
+  useGroupWaveStore,
+} from '@/lib/groupWaveManager';
 import { LAYERS } from '@/lib/layers';
+import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
 import { serializeTemplateGraphData } from '@/lib/templateSerializer';
 import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
+import { type NodeRuntimeInfo, useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 import type { LumenGroupNode, LumenMediaNode } from '@/types/canvas';
 
@@ -274,9 +283,14 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   const arrangeGroupNodes = useCanvasStore((s) => s.arrangeGroupNodes);
   const updateGroupData = useCanvasStore((s) => s.updateGroupData);
   const persistGroupBounds = useCanvasStore((s) => s.persistGroupBounds);
-  const hasOtherSelected = useCanvasStore((s) =>
-    selected ? s.nodes.some((n) => n.id !== id && Boolean(n.selected) && !n.hidden) : false,
-  );
+  const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
+  const hasOtherSelected = useMemo(() => {
+    void graphMetaVersion;
+    if (!selected) return false;
+    return useCanvasStore
+      .getState()
+      .nodes.some((n) => n.id !== id && Boolean(n.selected) && !n.hidden);
+  }, [selected, id, graphMetaVersion]);
   const userSelectionActive = useStore((s) => s.userSelectionActive);
   const nodesSelectionActive = useStore((s) => s.nodesSelectionActive);
 
@@ -287,31 +301,26 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const openStoryboardPlayer = useRuntimeStore((s) => s.openStoryboardPlayer);
 
-  // Primitive CSV of playable video node IDs inside this group — zero re-renders on node drag!
-  const groupVideoIdsCsv = useCanvasStore((s) => {
+  // Lifted wave running state — survives viewport virtualization unmount/remount!
+  const waveKey = makeGroupWaveKey(activeCanvasId, id);
+  const runningGroup = useGroupWaveStore((s) => Boolean(s.runningGroupIds[waveKey]));
+
+  // Derive playable video IDs inside this group via graphMetaVersion — 0 drag-frame scans!
+  const groupVideoIdsCsv = useMemo(() => {
+    void graphMetaVersion;
     const memberIds = data.memberNodeIds;
     if (!memberIds || memberIds.length < 2) return '';
-    let csv = '';
-    let count = 0;
-    const nodes = s.nodes;
+    const memberSet = new Set(memberIds);
+    const ids: string[] = [];
+    const nodes = useCanvasStore.getState().nodes;
     for (let i = 0; i < nodes.length; i += 1) {
       const n = nodes[i];
-      if (
-        n.type === 'mediaNode' &&
-        !n.hidden &&
-        n.data.modality === 'video' &&
-        memberIds.includes(n.id)
-      ) {
-        const url = n.data.output?.url || '';
-        const mime = n.data.output?.mime_type || '';
-        if (url && (mime.startsWith('video/') || /\.(mp4|mov|webm)(\?|$)/i.test(url))) {
-          csv = count === 0 ? n.id : `${csv},${n.id}`;
-          count += 1;
-        }
+      if (memberSet.has(n.id) && isPlayableCanvasVideoNode(n)) {
+        ids.push(n.id);
       }
     }
-    return count >= 2 ? csv : '';
-  });
+    return ids.length >= 2 ? ids.join(',') : '';
+  }, [graphMetaVersion, data.memberNodeIds]);
 
   const [hovered, setHovered] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -320,20 +329,29 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   const [tplName, setTplName] = useState('');
   const [tplDesc, setTplDesc] = useState('');
   const [savingTpl, setSavingTpl] = useState(false);
-  const [runningGroup, setRunningGroup] = useState(false);
   const [confirmDeleteGroupOpen, setConfirmDeleteGroupOpen] = useState(false);
 
   const groupBoxRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
-  const waveAbortRef = useRef<AbortController | null>(null);
   const cancellingRef = useRef(false);
+  const editingRef = useRef(false);
+  const titleValRef = useRef(data.title || '新建组');
+  const latestServerTitleRef = useRef(data.title || '新建组');
+
+  editingRef.current = editing;
+  titleValRef.current = titleVal;
+  latestServerTitleRef.current = data.title || '新建组';
 
   useEffect(() => {
     return () => {
-      waveAbortRef.current?.abort();
-      waveAbortRef.current = null;
+      if (editingRef.current && !cancellingRef.current) {
+        const next = titleValRef.current.trim() || '新建组';
+        if (next !== latestServerTitleRef.current) {
+          useCanvasStore.getState().updateGroupData(id, { title: next });
+        }
+      }
     };
-  }, [activeCanvasId]);
+  }, [id]);
 
   useEffect(() => {
     if (!editing) {
@@ -342,9 +360,14 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   }, [data.title, editing]);
 
   // Keep `hovered` true while pointer is anywhere inside the group bounds (including over sibling inner nodes)
-  // or crossing the 24px gap up into the floating toolbar pill
+  // or crossing the 24px gap up into the floating toolbar pill.
+  // Cache rects on enter and throttle re-measurement to ~100ms instead of 2x getBoundingClientRect() per pixel.
   useEffect(() => {
     if (!hovered) return;
+    let cachedBoxRect: DOMRect | null = groupBoxRef.current?.getBoundingClientRect() ?? null;
+    let cachedTbRect: DOMRect | null = toolbarRef.current?.getBoundingClientRect() ?? null;
+    let lastMeasuredAt = performance.now();
+
     const onMove = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (toolbarRef.current && target && toolbarRef.current.contains(target)) {
@@ -355,8 +378,14 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         setHovered(false);
         return;
       }
-      const rect = box.getBoundingClientRect();
-      const tbRect = toolbarRef.current?.getBoundingClientRect();
+      const now = performance.now();
+      if (!cachedBoxRect || (!cachedTbRect && toolbarRef.current) || now - lastMeasuredAt >= 100) {
+        cachedBoxRect = box.getBoundingClientRect();
+        cachedTbRect = toolbarRef.current?.getBoundingClientRect() ?? null;
+        lastMeasuredAt = now;
+      }
+      const rect = cachedBoxRect;
+      const tbRect = cachedTbRect;
       const minLeft = tbRect ? Math.min(rect.left, tbRect.left) : rect.left;
       const maxRight = tbRect ? Math.max(rect.right, tbRect.right) : rect.right;
       const minTop = tbRect ? Math.min(rect.top - 80, tbRect.top - 12) : rect.top - 80;
@@ -404,6 +433,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
   const cancelTitleEdit = () => {
     cancellingRef.current = true;
+    editingRef.current = false;
     setTitleVal(data.title || '新建组');
     setEditing(false);
   };
@@ -417,8 +447,10 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   );
 
   const commitTitle = () => {
+    editingRef.current = false;
     setEditing(false);
-    const next = titleVal.trim() || '新建组';
+    const next = titleValRef.current.trim() || '新建组';
+    titleValRef.current = next;
     setTitleVal(next);
     if (next !== (data.title || '新建组')) {
       updateGroupData(id, { title: next });
@@ -426,8 +458,8 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   };
 
   const handleConfirmRunGroup = async () => {
-    if (runningGroup) return;
-    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId || null;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId || '';
+    if (isGroupWaveRunning(originCanvasId, id)) return;
     const waves = collectGroupTopologicalWaves(id);
     const totalExecCount = waves.reduce((acc, w) => acc + w.length, 0);
     setActivePopover(null);
@@ -449,11 +481,8 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
       }
     }
 
-    waveAbortRef.current?.abort();
-    const abortCtrl = new AbortController();
-    waveAbortRef.current = abortCtrl;
+    const abortCtrl = startGroupWave(originCanvasId, id);
 
-    setRunningGroup(true);
     setComposerBanner({
       kind: 'delivered',
       agentText: `已启动「${titleVal}」拓扑分层执行（共 ${waves.length} 层 / ${totalExecCount} 个节点，同层并行）`,
@@ -482,6 +511,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         );
 
         const runnableNodes: LumenMediaNode[] = [];
+        const runtimeBatch: Record<string, Partial<NodeRuntimeInfo>> = {};
         for (const nd of wave) {
           const fresh = latestNodesById.get(nd.id);
           if (!fresh || fresh.data.locked) {
@@ -493,21 +523,24 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           if (parents.some((pid) => failedOrSkippedIds.has(pid))) {
             failedOrSkippedIds.add(fresh.id);
             skippedCount += 1;
-            setNodeRuntime(fresh.id, {
+            runtimeBatch[fresh.id] = {
               status: 'idle',
               progress: 0,
               lockedByAgent: false,
               message: '前置节点未完成，已跳过',
-            });
+            };
             continue;
           }
           runnableNodes.push(fresh);
-          setNodeRuntime(fresh.id, {
+          runtimeBatch[fresh.id] = {
             status: 'queued',
             progress: 10,
             lockedByAgent: true,
             message: waves.length > 1 ? `第 ${wi + 1}/${waves.length} 层并行生成中...` : '生成中...',
-          });
+          };
+        }
+        if (Object.keys(runtimeBatch).length > 0) {
+          useRuntimeStore.getState().setNodeRuntimesBatch(runtimeBatch);
         }
 
         if (runnableNodes.length === 0) continue;
@@ -546,7 +579,10 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
               dispatchFailedIds.add(nd.id);
               failedOrSkippedIds.add(nd.id);
               failedCount += 1;
-              if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+              if (
+                abortCtrl.signal.aborted ||
+                (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
+              ) {
                 return;
               }
               setNodeRuntime(nd.id, {
@@ -629,7 +665,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         });
       }
     } finally {
-      setRunningGroup(false);
+      finishGroupWave(originCanvasId, id, abortCtrl);
     }
   };
 
@@ -730,14 +766,15 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
   return (
     <>
-      {/* Top-Center Floating Group Toolbar */}
-      <NodeToolbar
-        isVisible={showToolbar}
-        position={Position.Top}
-        offset={32}
-        style={{ zIndex: 1020 }}
-        className="nodrag nopan nowheel"
-      >
+      {/* Top-Center Floating Group Toolbar (conditionally mounted with explicit isVisible) */}
+      {showToolbar && (
+        <NodeToolbar
+          isVisible
+          position={Position.Top}
+          offset={32}
+          style={{ zIndex: 1020 }}
+          className="nodrag nopan nowheel"
+        >
         <div
           ref={toolbarRef}
           onPointerEnter={() => setHovered(true)}
@@ -884,14 +921,18 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
             <div className="mx-0.5 h-4 w-px bg-line" />
 
-            {/* 3. 整组执行 */}
+            {/* 3. 整组执行 / 停止 */}
             <button
               type="button"
               onClick={() => {
-                if (runningGroup) return;
+                if (runningGroup) {
+                  abortGroupWave(activeCanvasId, id);
+                  useRuntimeStore.getState().showToast('已停止整组执行', 'info');
+                  return;
+                }
                 setActivePopover((p) => (p === 'run' ? null : 'run'));
               }}
-              aria-label="整组执行"
+              aria-label={runningGroup ? '停止整组执行' : '整组执行'}
               className="group/grun relative flex h-7 w-7 items-center justify-center rounded-[7px] text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
             >
               {runningGroup ? (
@@ -900,7 +941,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
                 <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
               )}
               <span className={tooltipCls('group-hover/grun:opacity-100')}>
-                {runningGroup ? '整组执行中...' : '整组执行'}
+                {runningGroup ? '整组执行中（点击停止）' : '整组执行'}
               </span>
             </button>
 
@@ -961,6 +1002,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           </div>
         </div>
       </NodeToolbar>
+      )}
 
       {/* Main Group Container */}
       <div
@@ -1016,7 +1058,11 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
               type="text"
               autoFocus
               value={titleVal}
-              onChange={(e) => setTitleVal(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                titleValRef.current = v;
+                setTitleVal(v);
+              }}
               onBlur={() => {
                 if (cancellingRef.current) {
                   cancellingRef.current = false;
@@ -1045,7 +1091,10 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
                 e.stopPropagation();
                 if (!canEditActiveCanvas) return;
                 cancellingRef.current = false;
-                setTitleVal(data.title || '新建组');
+                const initial = data.title || '新建组';
+                titleValRef.current = initial;
+                editingRef.current = true;
+                setTitleVal(initial);
                 setEditing(true);
               }}
               title={canEditActiveCanvas ? '双击重命名分组' : undefined}

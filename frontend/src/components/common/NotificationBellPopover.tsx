@@ -16,7 +16,7 @@ import { formatRelativeTime } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
@@ -224,7 +224,7 @@ export function NotificationBellPopover({
         useTeamStore.getState().setActiveTeamId(teamId);
         void useTeamStore.getState().loadTeams().catch(() => {});
       }
-      await useCanvasStore
+      await useNavigationStore
         .getState()
         .openCanvasInWorkspace(
           canvasId,
@@ -240,7 +240,7 @@ export function NotificationBellPopover({
         useTeamStore.getState().setActiveTeamId(teamId);
         void useTeamStore.getState().loadTeams().catch(() => {});
       }
-      useCanvasStore.getState().enterWorkspace({
+      useNavigationStore.getState().enterWorkspace({
         space: p.space_type === 'personal' && !teamId ? 'personal' : 'team',
         folder: { id: folderId, name: folderName },
       });
@@ -252,7 +252,7 @@ export function NotificationBellPopover({
       if (teamId) {
         useTeamStore.getState().setActiveTeamId(teamId);
       }
-      useCanvasStore.getState().enterWorkspace({ space: 'team', folder: null });
+      useNavigationStore.getState().enterWorkspace({ space: 'team', folder: null });
       void useTeamStore.getState().loadTeams().catch(() => {});
     }
   };

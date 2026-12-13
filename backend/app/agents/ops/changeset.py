@@ -1009,7 +1009,7 @@ async def revert_run_changeset(
     cancelled_task_notifications: list[tuple[str, str | None]] = []
     lingering_node_ids: set[str] = set()
     if lingering_tasks:
-        from app.core.redis import get_redis, node_lock_key, set_run_cancelled
+        from app.core.redis import get_redis, node_lock_key, set_run_cancelled, set_task_cancelled
 
         try:
             await set_run_cancelled(locked_run.id)
@@ -1021,6 +1021,10 @@ async def revert_run_changeset(
             lt.status = "cancelled"
             lt.progress = 0
             lt.error_message = "任务已随撤销取消"
+            try:
+                await set_task_cancelled(lt.id)
+            except Exception:
+                pass
             cancelled_task_notifications.append((lt.id, lt.target_node_id))
             if lt.target_node_id:
                 lingering_node_ids.add(lt.target_node_id)

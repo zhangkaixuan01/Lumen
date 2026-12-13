@@ -130,7 +130,7 @@ const SKIP_PILL_RECURSION_TAGS = new Set([
 
 interface AssistantReplyMdContextValue {
   compact: boolean;
-  nodePatternSource: string | null;
+  compiledNodeRegex: RegExp | null;
   bracketOffsetsByTitle: Map<string, number[]>;
   linksByTitle: Map<string, EntityLinkItem[]>;
   liveNodesById: Map<string, LumenNode>;
@@ -145,7 +145,7 @@ const NOOP_FOCUS = () => {};
 
 const AssistantReplyMdContext = createContext<AssistantReplyMdContextValue>({
   compact: false,
-  nodePatternSource: null,
+  compiledNodeRegex: null,
   bracketOffsetsByTitle: EMPTY_OFFSETS_MAP,
   linksByTitle: EMPTY_LINKS_MAP,
   liveNodesById: EMPTY_NODES_MAP,
@@ -179,17 +179,18 @@ function renderStringWithPillsPure(
   localOccByTitle: Map<string, number>,
 ): ReactNode {
   const {
-    nodePatternSource,
+    compiledNodeRegex,
     bracketOffsetsByTitle,
     linksByTitle,
     liveNodesById,
     nodesByTitle,
     onFocusNode,
   } = ctx;
-  if (!nodePatternSource || !rawStr || (!rawStr.includes('@') && !rawStr.includes('['))) {
+  if (!compiledNodeRegex || !rawStr || (!rawStr.includes('@') && !rawStr.includes('['))) {
     return rawStr;
   }
-  const re = new RegExp(nodePatternSource, 'g');
+  const re = compiledNodeRegex;
+  re.lastIndex = 0;
   let m = re.exec(rawStr);
   if (!m) return rawStr;
 
@@ -271,7 +272,7 @@ function injectPillsPure(
   startOffset: number | undefined,
   localOccByTitle: Map<string, number>,
 ): ReactNode {
-  if (!ctx.nodePatternSource) return children;
+  if (!ctx.compiledNodeRegex) return children;
   return Children.map(children, (child, idx) => {
     if (typeof child === 'string') {
       return renderStringWithPillsPure(
@@ -508,6 +509,118 @@ const ASSISTANT_MD_COMPONENTS: Components = {
   td: AssistantTd,
 };
 
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})\s*$/;
+const INDENTED_OR_LIST_CONTINUATION_RE = /^(?:\s{2,}|\t|\d+[.)]|[-*+]\s)/;
+const REF_LINK_DEF_RE = /^ {0,3}\[[^\]]+\]:/;
+
+/**
+ * Splits streaming Markdown into finalized top-level blocks and a live tail block (`FE-A-P0-1`).
+ * Only splits at top-level blank lines (`\n\n`) outside fenced code blocks (` ``` ` / `~~~`),
+ * GFM pipe tables, blockquotes, reference link definitions, and indented/list continuations.
+ */
+export function splitStreamingMarkdownBlocks(md: string): {
+  stableBlocks: string[];
+  tailBlock: string;
+} {
+  if (!md) return { stableBlocks: [], tailBlock: '' };
+  const normalized = md.includes('\r') ? md.replace(/\r\n/g, '\n') : md;
+  if (!normalized.includes('\n\n')) {
+    return { stableBlocks: [], tailBlock: normalized };
+  }
+
+  const lines = normalized.split('\n');
+  const len = lines.length;
+  const stableBlocks: string[] = [];
+
+  let blockStart = 0;
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  let prevNonEmptyLine = '';
+
+  let i = 0;
+  while (i < len) {
+    const line = lines[i];
+
+    if (fenceChar !== null) {
+      const closeMatch = FENCE_CLOSE_RE.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      if (line.trim().length > 0) prevNonEmptyLine = line;
+      i += 1;
+      continue;
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(line);
+    if (openMatch) {
+      const marker = openMatch[1];
+      const info = openMatch[2] ?? '';
+      if (marker[0] !== '`' || !info.includes('`')) {
+        fenceChar = marker[0] as '`' | '~';
+        fenceLen = marker.length;
+        prevNonEmptyLine = line;
+        i += 1;
+        continue;
+      }
+    }
+
+    if (line.trim().length === 0) {
+      const blankStart = i;
+      while (i < len && lines[i].trim().length === 0) {
+        i += 1;
+      }
+      // Keep trailing blank lines attached to the tail block until the next block begins
+      if (i >= len) {
+        break;
+      }
+      const nextLine = lines[i];
+      const hasPrevContent = blankStart > blockStart;
+      const isIndentedOrList = INDENTED_OR_LIST_CONTINUATION_RE.test(nextLine);
+      const isPipeTableContinuation =
+        /^\s*\|/.test(nextLine) ||
+        (prevNonEmptyLine.includes('|') && nextLine.includes('|'));
+      const isBlockquoteContinuation =
+        /^\s*>/.test(prevNonEmptyLine) && /^\s*>/.test(nextLine);
+      const isRefLinkDef = REF_LINK_DEF_RE.test(nextLine);
+
+      if (
+        hasPrevContent &&
+        !isIndentedOrList &&
+        !isPipeTableContinuation &&
+        !isBlockquoteContinuation &&
+        !isRefLinkDef
+      ) {
+        const blockText = lines.slice(blockStart, blankStart).join('\n');
+        if (blockText.trim().length > 0) {
+          stableBlocks.push(blockText);
+        }
+        blockStart = i;
+      }
+      continue;
+    }
+
+    prevNonEmptyLine = line;
+    i += 1;
+  }
+
+  const tailBlock = lines.slice(blockStart).join('\n');
+  return { stableBlocks, tailBlock };
+}
+
+const StableMarkdownBlock = memo(function StableMarkdownBlock({
+  content,
+}: {
+  content: string;
+}) {
+  return (
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={ASSISTANT_MD_COMPONENTS}>
+      {content}
+    </ReactMarkdown>
+  );
+});
+
 /**
  * Rich GFM Markdown + Clickable `@NodeTitle` / `[NodeTitle]` pill renderer shared by
  * Right Agent Panel (`MainChatDrawer`) and `BottomTaskComposer` Floating Agent Reply Card.
@@ -517,6 +630,7 @@ const ASSISTANT_MD_COMPONENTS: Components = {
 export const AssistantReplyBody = memo(function AssistantReplyBody({
   text,
   nodesByTitle,
+  nodesById,
   onFocusNode,
   entityLinks,
   streamingCursor = false,
@@ -524,63 +638,68 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
 }: {
   text: string;
   nodesByTitle: Map<string, LumenNode>;
+  nodesById?: Map<string, LumenNode>;
   onFocusNode: (nodeId: string) => void;
   entityLinks?: EntityLinkItem[];
   streamingCursor?: boolean;
   compact?: boolean;
 }) {
-  // Lightweight signature for linked node IDs (ignores x/y so dragging causes 0 re-renders)
-  const linkedNodeSig = useCanvasStore((s) => {
-    if (!entityLinks || entityLinks.length === 0) return '';
-    const targetIds = new Set(entityLinks.map((l) => l.node_id).filter(Boolean));
-    if (targetIds.size === 0) return '';
-    let sig = '';
-    for (const n of s.nodes) {
-      if (!targetIds.has(n.id) || n.hidden) continue;
-      if (n.type === 'groupNode') {
-        sig += `G:${n.id}:${n.data.title}:${n.data.color ?? 'slate'}|`;
-      } else if (n.type === 'mediaNode') {
-        const thumb = n.data.output?.thumbnail_url || n.data.output?.url || '';
-        sig += `M:${n.id}:${n.data.modality}:${n.data.title}:${thumb}|`;
-      }
-    }
-    return sig;
-  });
+  const hasExternalNodesById = nodesById !== undefined;
+  const fallbackGraphMetaVersion = useCanvasStore((s) =>
+    hasExternalNodesById || !entityLinks || entityLinks.length === 0 ? 0 : s.graphMetaVersion,
+  );
 
   const liveNodesById = useMemo(() => {
-    void linkedNodeSig;
-    const byId = new Map<string, LumenNode>();
-    if (!entityLinks || entityLinks.length === 0) return byId;
+    if (nodesById !== undefined) return nodesById;
+    void fallbackGraphMetaVersion;
+    if (!entityLinks || entityLinks.length === 0) return EMPTY_NODES_MAP;
     const targetIds = new Set(entityLinks.map((l) => l.node_id).filter(Boolean));
+    if (targetIds.size === 0) return EMPTY_NODES_MAP;
+    const byId = new Map<string, LumenNode>();
     for (const n of useCanvasStore.getState().nodes) {
       if (!n.hidden && targetIds.has(n.id) && (n.type === 'mediaNode' || n.type === 'groupNode')) {
         byId.set(n.id, n);
       }
     }
     return byId;
-  }, [entityLinks, linkedNodeSig]);
+  }, [entityLinks, fallbackGraphMetaVersion, nodesById]);
 
   const linksByTitle = useMemo(() => {
-    const map = new Map<string, EntityLinkItem[]>();
     if (!entityLinks || entityLinks.length === 0) {
-      return map;
+      return EMPTY_LINKS_MAP;
     }
+    const map = new Map<string, EntityLinkItem[]>();
     for (const link of entityLinks) {
       const t = (link.title || '').trim();
       if (!t || !link.node_id) continue;
-      const list = map.get(t) ?? [];
-      list.push(link);
-      map.set(t, list);
+      const list = map.get(t);
+      if (list) list.push(link);
+      else map.set(t, [link]);
     }
-    return map;
+    return map.size > 0 ? map : EMPTY_LINKS_MAP;
   }, [entityLinks]);
 
-  const processedMarkdown = useMemo(() => {
-    const cleaned = cleanLeakedAliases(text || '');
-    return preprocessStreamingMarkdown(cleaned, streamingCursor);
-  }, [text, streamingCursor]);
+  const cleanedText = useMemo(() => cleanLeakedAliases(text || ''), [text]);
 
-  const { nodePatternSource, bracketOffsetsByTitle } = useMemo(() => {
+  const { stableBlocks, tailBlock, processedMarkdown } = useMemo(() => {
+    if (streamingCursor && linksByTitle.size === 0) {
+      const { stableBlocks: blocks, tailBlock: rawTail } =
+        splitStreamingMarkdownBlocks(cleanedText);
+      const processedTail = preprocessStreamingMarkdown(rawTail, true);
+      return {
+        stableBlocks: blocks,
+        tailBlock: processedTail,
+        processedMarkdown: '',
+      };
+    }
+    return {
+      stableBlocks: null as string[] | null,
+      tailBlock: '',
+      processedMarkdown: preprocessStreamingMarkdown(cleanedText, streamingCursor),
+    };
+  }, [cleanedText, linksByTitle.size, streamingCursor]);
+
+  const { nodePatternSource, compiledNodeRegex } = useMemo(() => {
     const titleSet = new Set<string>();
     for (const k of nodesByTitle.keys()) {
       if (k) titleSet.add(k);
@@ -589,37 +708,56 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
       if (k) titleSet.add(k);
     }
     if (titleSet.size === 0) {
-      return { nodePatternSource: null as string | null, bracketOffsetsByTitle: EMPTY_OFFSETS_MAP };
+      return {
+        nodePatternSource: null as string | null,
+        compiledNodeRegex: null as RegExp | null,
+      };
     }
     const titles = Array.from(titleSet)
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
     if (titles.length === 0) {
-      return { nodePatternSource: null as string | null, bracketOffsetsByTitle: EMPTY_OFFSETS_MAP };
+      return {
+        nodePatternSource: null as string | null,
+        compiledNodeRegex: null as RegExp | null,
+      };
     }
     const escaped = titles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     const source = `(?:@(${escaped})|\\[(${escaped})\\](?!\\())`;
-    const offsets = new Map<string, number[]>();
-    if (processedMarkdown && processedMarkdown.includes('[')) {
-      const scanRe = new RegExp(source, 'g');
-      let m = scanRe.exec(processedMarkdown);
-      while (m !== null) {
-        if (m[2]) {
-          const title = m[2];
-          const list = offsets.get(title);
-          if (list) list.push(m.index);
-          else offsets.set(title, [m.index]);
-        }
-        m = scanRe.exec(processedMarkdown);
-      }
+    return {
+      nodePatternSource: source,
+      compiledNodeRegex: new RegExp(source, 'g'),
+    };
+  }, [linksByTitle, nodesByTitle]);
+
+  const bracketOffsetsByTitle = useMemo(() => {
+    if (
+      linksByTitle.size === 0 ||
+      !nodePatternSource ||
+      !processedMarkdown ||
+      !processedMarkdown.includes('[')
+    ) {
+      return EMPTY_OFFSETS_MAP;
     }
-    return { nodePatternSource: source, bracketOffsetsByTitle: offsets };
-  }, [linksByTitle, nodesByTitle, processedMarkdown]);
+    const offsets = new Map<string, number[]>();
+    const scanRe = new RegExp(nodePatternSource, 'g');
+    let m = scanRe.exec(processedMarkdown);
+    while (m !== null) {
+      if (m[2]) {
+        const title = m[2];
+        const list = offsets.get(title);
+        if (list) list.push(m.index);
+        else offsets.set(title, [m.index]);
+      }
+      m = scanRe.exec(processedMarkdown);
+    }
+    return offsets.size > 0 ? offsets : EMPTY_OFFSETS_MAP;
+  }, [linksByTitle.size, nodePatternSource, processedMarkdown]);
 
   const mdContextValue = useMemo<AssistantReplyMdContextValue>(
     () => ({
       compact,
-      nodePatternSource,
+      compiledNodeRegex,
       bracketOffsetsByTitle,
       linksByTitle,
       liveNodesById,
@@ -628,7 +766,7 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
     }),
     [
       compact,
-      nodePatternSource,
+      compiledNodeRegex,
       bracketOffsetsByTitle,
       linksByTitle,
       liveNodesById,
@@ -644,9 +782,22 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
       }`}
     >
       <AssistantReplyMdContext.Provider value={mdContextValue}>
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={ASSISTANT_MD_COMPONENTS}>
-          {processedMarkdown}
-        </ReactMarkdown>
+        {stableBlocks !== null ? (
+          <>
+            {stableBlocks.map((block, idx) => (
+              <StableMarkdownBlock key={idx} content={block} />
+            ))}
+            {tailBlock && (
+              <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={ASSISTANT_MD_COMPONENTS}>
+                {tailBlock}
+              </ReactMarkdown>
+            )}
+          </>
+        ) : (
+          <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={ASSISTANT_MD_COMPONENTS}>
+            {processedMarkdown}
+          </ReactMarkdown>
+        )}
       </AssistantReplyMdContext.Provider>
       {streamingCursor && (
         <span className="ml-0.5 inline-block h-[14px] w-[2px] animate-pulse rounded-[1px] bg-accent align-middle" />

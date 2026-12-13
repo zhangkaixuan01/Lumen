@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  type MutableRefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
   ArrowUp,
@@ -31,6 +41,7 @@ import {
   deleteQueuedSteerApi,
   downloadBatchZipApi,
   fetchCanvasRuntimeSnapshot,
+  fetchThreadMessagesApi,
   rejectRunGenerationsApi,
   revertReceptionRunApi,
   stopReceptionRunApi,
@@ -63,6 +74,7 @@ import {
   undoSavedMemory,
 } from '@/components/chat/CanvasMemoryPopover';
 import { ContextMeter } from '@/components/chat/ContextMeter';
+import { usePromptHistory } from '@/components/chat/usePromptHistory';
 import {
   ClientActionButtons,
   LiveStreamProgressCard,
@@ -114,10 +126,12 @@ import {
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
   markRunTerminated,
   parseChangesetSummary,
+  parseServerThreadMessage,
   placeAgentCursorForSend,
   type QueuedSteerItem,
   resolveThreadIdForRun,
@@ -133,9 +147,14 @@ import {
   type LumenNode,
   type MessageAttachmentItem,
   type NodeModality,
+  type ReceptionMessage,
 } from '@/types/canvas';
 
 const EMPTY_REACTIONS: string[] = [];
+const EMPTY_MESSAGES: ReceptionMessage[] = [];
+const EMPTY_STR_ARR: string[] = [];
+const EMPTY_STR_SET = new Set<string>();
+const VIRTUALIZE_THRESHOLD = 45;
 
 function getNodeLatestTimestamp(node: LumenNode): number {
   if (node.type !== 'mediaNode') return 0;
@@ -336,79 +355,213 @@ function isDefaultReceptionTitle(title?: string | null): boolean {
   );
 }
 
-export function MainChatDrawer({
-  willCollapse = false,
-}: {
-  willCollapse?: boolean;
-}) {
-  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
-  const activeFolderId = useCanvasStore((s) => s.activeFolderId);
-  const activeFolderName = useCanvasStore((s) => s.activeFolderName);
-  const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
-  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
-  const activeCanvasOwnerName = useCanvasStore((s) => s.activeCanvasOwnerName);
-  const activeCanvasPendingRequestId = useCanvasStore((s) => s.activeCanvasPendingRequestId);
-  const activeCanvasTitle = useCanvasStore(
-    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.title || '当前画布',
+interface DrawerComposerBridge {
+  getAttachedFiles: () => AttachedComposerFile[];
+  getComposerCharacterIds: () => string[];
+  getEffectiveRefIds: () => string[];
+  getAwaitingSendUploads: () => boolean;
+  setAwaitingSendUploads: (v: boolean) => void;
+  startSingleFileUpload: (itemId: string, file: File) => Promise<UploadedAssetPayload | null>;
+  consumeUploadedFiles: (sentIds: Set<string>) => void;
+  resetAfterComposerSend: () => void;
+  stopDictation: (opts?: { discardPending?: boolean }) => void;
+  focusTextarea: () => void;
+}
+
+interface LiveStreamSectionProps {
+  receptionOpen: boolean;
+  currentThreadId: string;
+  isRunBusy: boolean;
+  threadRunStatus: string | null;
+  threadRunId: string | null;
+  showTaskBoardInCurrent: boolean;
+  approvingRunId: string | null;
+  rejectingRunId: string | null;
+  onApproveRun: (runId: string, opts?: SelectiveApproveOptions) => void;
+  onRejectRun: (runId: string) => void;
+  nodesById: Map<string, LumenNode>;
+  nodesByTitle: Map<string, LumenNode>;
+  onFocusNode: (nodeId: string) => void;
+  onPreviewNode: (nodeId: string) => void;
+  onSendPrompt: (
+    text: string,
+    explicitNodeIds?: string[],
+    opts?: SendPromptOptions,
+  ) => Promise<boolean | void> | boolean | void;
+  onOpenSettings: (section: SettingsSection) => void;
+  visibleQueuedSteers: QueuedSteerItem[];
+  busySteerId: string | null;
+  onRecallSteer: (steer: QueuedSteerItem) => void;
+  onRemoveSteer: (steer: QueuedSteerItem) => void;
+  downloadingActionKey: string | null;
+  onClientAction: (act: AgentClientAction, key: string) => void;
+  readOnly: boolean;
+  onStreamContentChange: () => void;
+}
+
+/**
+ * Isolated leaf subscriber for `useChatStreamStore` (`FE-A-P0-1`, `FE-A-P0-2`).
+ * - When `!receptionOpen`, returns `null` with zero store subscription to streaming deltas
+ *   and zero `scrollHeight` reads.
+ * - When `receptionOpen`, 6–20Hz token deltas re-render ONLY this leaf component, never
+ *   the 3,800-line `MainChatDrawer` or its message list.
+ */
+const LiveStreamSection = memo(function LiveStreamSection({
+  receptionOpen,
+  currentThreadId,
+  isRunBusy,
+  threadRunStatus,
+  threadRunId,
+  showTaskBoardInCurrent,
+  approvingRunId,
+  rejectingRunId,
+  onApproveRun,
+  onRejectRun,
+  nodesById,
+  nodesByTitle,
+  onFocusNode,
+  onPreviewNode,
+  onSendPrompt,
+  onOpenSettings,
+  visibleQueuedSteers,
+  busySteerId,
+  onRecallSteer,
+  onRemoveSteer,
+  downloadingActionKey,
+  onClientAction,
+  readOnly,
+  onStreamContentChange,
+}: LiveStreamSectionProps) {
+  const activeStream = useChatStreamStore((s) =>
+    receptionOpen && currentThreadId ? s.streamingByThread[currentThreadId] : undefined,
   );
-  const receptionOpen = useCanvasStore((s) => s.receptionOpen);
-  const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
-  const activeThreadId = useCanvasStore((s) => s.activeThreadId);
-  const setActiveThreadId = useCanvasStore((s) => s.setActiveThreadId);
-  const createNewThreadInActiveCanvas = useCanvasStore((s) => s.createNewThreadInActiveCanvas);
-  const renameThreadInActiveCanvas = useCanvasStore((s) => s.renameThreadInActiveCanvas);
-  const deleteThreadInActiveCanvas = useCanvasStore((s) => s.deleteThreadInActiveCanvas);
-  const updateThreadTitle = useCanvasStore((s) => s.updateThreadTitle);
-  const threads = useCanvasStore((s) => s.threads);
-  const addNode = useCanvasStore((s) => s.addNode);
+  const effectiveRunId = threadRunId ?? activeStream?.runId ?? null;
+  const activeRunCost = useRuntimeStore((s) =>
+    receptionOpen && effectiveRunId ? s.runCostByRunId[effectiveRunId] : undefined,
+  );
+  const [liveThinkingOpen, setLiveThinkingOpen] = useState(true);
+
+  const toggleLiveThinking = useCallback(() => {
+    setLiveThinkingOpen((v) => !v);
+  }, []);
+
+  const renderLiveClientActions = useCallback(
+    () => (
+      <ClientActionButtons
+        actions={activeStream?.clientActions ?? []}
+        keyPrefix="live"
+        downloadingActionKey={downloadingActionKey}
+        onClientAction={onClientAction}
+        readOnly={readOnly}
+      />
+    ),
+    [activeStream?.clientActions, downloadingActionKey, onClientAction, readOnly],
+  );
+
+  useEffect(() => {
+    if (!receptionOpen || !activeStream) return;
+    onStreamContentChange();
+  }, [
+    receptionOpen,
+    activeStream?.text,
+    activeStream?.thinking,
+    activeStream?.steps.length,
+    activeStream?.clientActions?.length,
+    activeStream?.suggestions?.length,
+    onStreamContentChange,
+  ]);
+
+  if (!receptionOpen || (!activeStream && !isRunBusy)) {
+    return null;
+  }
+
+  const liveCostWarn = Boolean(
+    activeRunCost &&
+      activeRunCost.budgetCny &&
+      activeRunCost.budgetCny > 0 &&
+      activeRunCost.spentCny / activeRunCost.budgetCny >= 0.8,
+  );
+
+  return (
+    <LiveStreamProgressCard
+      threadRunStatus={threadRunStatus ?? (activeStream ? 'running' : null)}
+      threadRunId={effectiveRunId}
+      activeStream={activeStream}
+      activeRunCost={activeRunCost}
+      liveCostWarn={liveCostWarn}
+      liveThinkingOpen={liveThinkingOpen}
+      onToggleLiveThinking={toggleLiveThinking}
+      showTaskBoardInCurrent={showTaskBoardInCurrent}
+      approvingRunId={approvingRunId}
+      rejectingRunId={rejectingRunId}
+      onApproveRun={onApproveRun}
+      onRejectRun={onRejectRun}
+      nodesById={nodesById}
+      nodesByTitle={nodesByTitle}
+      onFocusNode={onFocusNode}
+      onPreviewNode={onPreviewNode}
+      onSendPrompt={onSendPrompt}
+      onOpenSettings={onOpenSettings}
+      visibleQueuedSteers={visibleQueuedSteers}
+      busySteerId={busySteerId}
+      onRecallSteer={onRecallSteer}
+      onRemoveSteer={onRemoveSteer}
+      readOnly={readOnly}
+      renderLiveClientActions={renderLiveClientActions}
+    />
+  );
+});
+
+interface DrawerComposerProps {
+  activeCanvasId: string;
+  activeFolderId: string | null;
+  activeFolderName: string | null;
+  activeFolderCanEdit: boolean;
+  canEditActiveCanvas: boolean;
+  activeCanvasOwnerName: string;
+  activeCanvasPendingRequestId: string | null;
+  activeCanvasTitle: string;
+  receptionOpen: boolean;
+  currentThreadId: string;
+  currentThreadTitle: string;
+  isRunBusy: boolean;
+  nodesById: Map<string, LumenNode>;
+  allMentionableNodes: LumenNode[];
+  onFocusNode: (nodeId: string) => void;
+  onSendFromComposer: (rawText: string) => Promise<boolean>;
+  onStopActiveRun: () => void;
+  composerBridgeRef: MutableRefObject<DrawerComposerBridge | null>;
+}
+
+/**
+ * Isolated leaf composer owning `composerDraft`, attachments, `@`/`/` menus, `usePromptHistory`,
+ * and voice dictation (`FE-A-P0-2`).
+ * Stays mounted inside `MainChatDrawer` to preserve `attachedFiles` preview URLs and
+ * `uploadPromisesRef`, while gating Zustand draft/selection selectors on `receptionOpen`
+ * so typing in `BottomTaskComposer` causes zero hidden-drawer renders or textarea reflows.
+ */
+const DrawerComposer = memo(function DrawerComposer({
+  activeCanvasId,
+  activeFolderId,
+  activeFolderName,
+  activeFolderCanEdit,
+  canEditActiveCanvas,
+  activeCanvasOwnerName,
+  activeCanvasPendingRequestId,
+  activeCanvasTitle,
+  receptionOpen,
+  currentThreadId,
+  currentThreadTitle,
+  isRunBusy,
+  nodesById,
+  allMentionableNodes,
+  onFocusNode,
+  onSendFromComposer,
+  onStopActiveRun,
+  composerBridgeRef,
+}: DrawerComposerProps) {
   const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
 
-  // Separate selected node IDs from node content catalog so canvas clicks never re-render ChatMessageCards
-  const selectedIdsSig = useCanvasStore((s) => {
-    let sig = '';
-    for (const n of s.nodes) {
-      if (!n.hidden && n.selected && (n.type === 'mediaNode' || n.type === 'groupNode')) {
-        sig += `${n.id},`;
-      }
-    }
-    return sig;
-  });
-
-  const nodeContentSig = useCanvasStore((s) => {
-    let sig = '';
-    for (const n of s.nodes) {
-      if (n.hidden) continue;
-      if (n.type === 'mediaNode') {
-        const thumb = n.data.output?.thumbnail_url || '';
-        const url = n.data.output?.url || '';
-        const txt = String(n.data.output?.text || n.data.prompt || '');
-        const versions = n.data.output?.versions;
-        const lastVerTs =
-          versions && versions.length > 0
-            ? (versions[versions.length - 1]?.created_at ?? '')
-            : '';
-        sig += `M:${n.id}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${lastVerTs}:${txt.length}:${txt.slice(0, 120)}|`;
-      } else if (n.type === 'groupNode') {
-        const members = (n.data.memberNodeIds ?? []).join(',');
-        sig += `G:${n.id}:${n.data.title}:${n.data.color ?? 'slate'}:${members}|`;
-      }
-    }
-    return sig;
-  });
-
-  const hasDuplicateNodeTitles = useCanvasStore((s) => {
-    const seen = new Set<string>();
-    for (const n of s.nodes) {
-      if (n.hidden || (n.type !== 'mediaNode' && n.type !== 'groupNode')) continue;
-      const t = n.data.title;
-      if (!t) continue;
-      if (seen.has(t)) return true;
-      seen.add(t);
-    }
-    return false;
-  });
-
-  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
   const agentModel = usePreferencesStore((s) => s.agentModel);
   const setAgentModel = usePreferencesStore((s) => s.setAgentModel);
   const agentThinkingEffort = usePreferencesStore((s) => s.agentThinkingEffort);
@@ -417,36 +570,20 @@ export function MainChatDrawer({
   const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
   const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
   const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
-  const isDark = resolvedTheme === 'dark';
 
-  const messagesByThread = useRuntimeStore((s) => s.messagesByThread);
-  const streamingByThread = useRuntimeStore((s) => s.streamingByThread);
-  const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
-  const runCostByRunId = useRuntimeStore((s) => s.runCostByRunId);
-  const queuedSteers = useRuntimeStore((s) => s.queuedSteers);
-  const threadContextUsage = useRuntimeStore((s) => s.threadContextUsage);
-  const receptionWidth = useRuntimeStore((s) => s.receptionWidth);
-  const taskBoard = useRuntimeStore((s) => s.taskBoard);
-  const activeRunsByThread = useRuntimeStore((s) => s.activeRunsByThread);
-  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
-  const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
-  const reconcileUserMessageId = useRuntimeStore((s) => s.reconcileUserMessageId);
-  const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
-  const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
-  const clearThreadSuggestions = useRuntimeStore((s) => s.clearThreadSuggestions);
-  const markRunMessagesReverted = useRuntimeStore((s) => s.markRunMessagesReverted);
-  const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
-  const removeQueuedSteer = useRuntimeStore((s) => s.removeQueuedSteer);
-  const setThreadContextUsage = useRuntimeStore((s) => s.setThreadContextUsage);
-  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
-  const showToast = useRuntimeStore((s) => s.showToast);
-  const memorySavedBanner = useRuntimeStore((s) => s.memorySavedBanner);
-  const setMemorySavedBanner = useRuntimeStore((s) => s.setMemorySavedBanner);
-  const composerDraft = useRuntimeStore((s) => s.composerDraft);
+  const isCompactComposer = useRuntimeStore((s) => s.receptionWidth < 380);
+  const isNarrowWebSearch = useRuntimeStore((s) => s.receptionWidth < 420);
+  const input = useRuntimeStore((s) => (receptionOpen ? s.composerDraft : ''));
   const setComposerDraft = useRuntimeStore((s) => s.setComposerDraft);
-  const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
-  const composerMentionLinkedNodeIds = useRuntimeStore((s) => s.composerMentionLinkedNodeIds);
-  const excludedSelectedIds = useRuntimeStore((s) => s.excludedSelectedIds);
+  const composerRefNodeIds = useRuntimeStore((s) =>
+    receptionOpen ? s.composerRefNodeIds : EMPTY_STR_ARR,
+  );
+  const composerMentionLinkedNodeIds = useRuntimeStore((s) =>
+    receptionOpen ? s.composerMentionLinkedNodeIds : EMPTY_STR_ARR,
+  );
+  const excludedSelectedIds = useRuntimeStore((s) =>
+    receptionOpen ? s.excludedSelectedIds : EMPTY_STR_ARR,
+  );
   const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
   const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
   const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
@@ -456,21 +593,65 @@ export function MainChatDrawer({
   const includeSelectedNodeId = useRuntimeStore((s) => s.includeSelectedNodeId);
   const clearExcludedSelectedIds = useRuntimeStore((s) => s.clearExcludedSelectedIds);
   const pruneExcludedSelectedIds = useRuntimeStore((s) => s.pruneExcludedSelectedIds);
-  const pointAnchor = useRuntimeStore((s) => s.pointAnchor);
+  const pointAnchor = useRuntimeStore((s) => (receptionOpen ? s.pointAnchor : null));
   const setPointAnchor = useRuntimeStore((s) => s.setPointAnchor);
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
-  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
-  const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
-  const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
-  const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
-  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
-  const composerExpandTick = useRuntimeStore((s) => s.composerExpandTick);
-  const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
+  const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
+  const showToast = useRuntimeStore((s) => s.showToast);
+  const memorySavedBanner = useRuntimeStore((s) => (receptionOpen ? s.memorySavedBanner : null));
+  const setMemorySavedBanner = useRuntimeStore((s) => s.setMemorySavedBanner);
+  const pendingComposerInsertText = useRuntimeStore((s) =>
+    receptionOpen ? s.pendingComposerInsertText : null,
+  );
+  const consumePendingComposerInsert = useRuntimeStore((s) => s.consumePendingComposerInsert);
+  const composerExpandTick = useRuntimeStore((s) => (receptionOpen ? s.composerExpandTick : 0));
+  const canvasToolMode = useRuntimeStore((s) => (receptionOpen ? s.canvasToolMode : 'select'));
   const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
 
-  const { t } = useI18n();
+  const selCacheRef = useRef<{ ver: number; sig: string }>({ ver: -1, sig: '' });
+  const selectedIdsSig = useCanvasStore(
+    useCallback(
+      (s) => {
+        if (!receptionOpen) return '';
+        if (selCacheRef.current.ver === s.graphMetaVersion) {
+          return selCacheRef.current.sig;
+        }
+        let sig = '';
+        for (const n of s.nodes) {
+          if (!n.hidden && n.selected && (n.type === 'mediaNode' || n.type === 'groupNode')) {
+            sig += `${n.id},`;
+          }
+        }
+        selCacheRef.current = { ver: s.graphMetaVersion, sig };
+        return sig;
+      },
+      [receptionOpen],
+    ),
+  );
 
-  const input = composerDraft;
+  const selectedCanvasIds = useMemo(
+    () => (selectedIdsSig ? selectedIdsSig.slice(0, -1).split(',') : EMPTY_STR_ARR),
+    [selectedIdsSig],
+  );
+
+  useEffect(() => {
+    if (!receptionOpen) return;
+    pruneExcludedSelectedIds(selectedCanvasIds);
+  }, [pruneExcludedSelectedIds, receptionOpen, selectedCanvasIds]);
+
+  const effectiveComposerRefIds = useMemo(() => {
+    const excludedSet = new Set(excludedSelectedIds);
+    const activeSelected = selectedCanvasIds.filter((id) => !excludedSet.has(id));
+    return Array.from(new Set([...composerRefNodeIds, ...activeSelected]));
+  }, [composerRefNodeIds, excludedSelectedIds, selectedCanvasIds]);
+
+  const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
+  const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
+  const mergedCharacterCards = useMemo(
+    () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
+    [folderCharacterCards, canvasCharacterCards],
+  );
+
   const setInput = useCallback(
     (next: string | ((prev: string) => string)) => {
       const resolved =
@@ -480,33 +661,10 @@ export function MainChatDrawer({
     [setComposerDraft],
   );
 
-  const [threadMenuOpen, setThreadMenuOpen] = useState(false);
-  const [headerRenaming, setHeaderRenaming] = useState(false);
-  const [headerRenameText, setHeaderRenameText] = useState('');
-  const [menuRenamingThreadId, setMenuRenamingThreadId] = useState<string | null>(null);
-  const [menuRenameText, setMenuRenameText] = useState('');
-  const [deleteThreadTarget, setDeleteThreadTarget] = useState<{
-    id: string;
-    title: string;
-  } | null>(null);
-  const [deletingThread, setDeletingThread] = useState(false);
-
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [agentModelMenuOpen, setAgentModelMenuOpen] = useState(false);
   const [agentThinkingMenuOpen, setAgentThinkingMenuOpen] = useState(false);
   const [mediaTierMenuOpen, setMediaTierMenuOpen] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
-  const [liveThinkingOpen, setLiveThinkingOpen] = useState(true);
-  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
-  const [reactionsByMsg, setReactionsByMsg] = useState<Record<string, string[]>>({});
-  const [moreMenuMsgId, setMoreMenuMsgId] = useState<string | null>(null);
-  const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
-  const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
-  const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
-  const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
-  const [compactingThread, setCompactingThread] = useState(false);
-  const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
   const [atMatch, setAtMatch] = useState<AtMentionMatch | null>(null);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
   const [slashDismissedForInput, setSlashDismissedForInput] = useState<string | null>(null);
@@ -514,30 +672,10 @@ export function MainChatDrawer({
   const [composerCharacterIds, setComposerCharacterIds] = useState<string[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<AttachedComposerFile[]>([]);
   const [awaitingSendUploads, setAwaitingSendUploads] = useState(false);
-  const [busySteerId, setBusySteerId] = useState<string | null>(null);
   const [dragOverInput, setDragOverInput] = useState(false);
 
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const autoFollowRef = useRef(true);
-  const isProgrammaticScrollRef = useRef(false);
-  const smoothScrollingToBottomRef = useRef(false);
-  const smoothScrollResetTimerRef = useRef<number | null>(null);
-  const lastScrollTopRef = useRef(0);
-  const lastMaxScrollTopRef = useRef(0);
-  const pendingAutoScrollRafRef = useRef<number | null>(null);
-  const activeTurnRafRef = useRef<number | null>(null);
-  const touchStartYRef = useRef<number | null>(null);
-  const jumpHighlightTimerRef = useRef<number | null>(null);
-  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
-  const [activeTurnMsgId, setActiveTurnMsgId] = useState<string | null>(null);
-  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
-  const threadMenuRef = useRef<HTMLDivElement | null>(null);
-  const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
-  const headerRenameDoneRef = useRef(false);
-  const menuRenameInputRef = useRef<HTMLInputElement | null>(null);
-  const headerClickTimerRef = useRef<number | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const agentModelMenuRef = useRef<HTMLDivElement | null>(null);
   const agentThinkingMenuRef = useRef<HTMLDivElement | null>(null);
@@ -548,6 +686,23 @@ export function MainChatDrawer({
   const uploadPromisesRef = useRef<Map<string, Promise<UploadedAssetPayload | null>>>(new Map());
   const mentionedNodeIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
+  const currentThreadIdRef = useRef(currentThreadId);
+  currentThreadIdRef.current = currentThreadId;
+  const composerCharacterIdsRef = useRef(composerCharacterIds);
+  composerCharacterIdsRef.current = composerCharacterIds;
+  const effectiveComposerRefIdsRef = useRef(effectiveComposerRefIds);
+  effectiveComposerRefIdsRef.current = effectiveComposerRefIds;
+  const awaitingSendUploadsRef = useRef(awaitingSendUploads);
+  awaitingSendUploadsRef.current = awaitingSendUploads;
+
+  const mentionSourcesRef = useRef({
+    nodes: allMentionableNodes,
+    characterCards: mergedCharacterCards,
+  });
+  mentionSourcesRef.current = {
+    nodes: allMentionableNodes,
+    characterCards: mergedCharacterCards,
+  };
 
   const { dictating, toggleDictation, stopDictation } = useVoiceAsr({
     onTranscript: setInput,
@@ -555,46 +710,39 @@ export function MainChatDrawer({
     unsupportedMessage: '当前浏览器不支持语音输入，请使用 Chrome / Edge 或直接输入文字',
   });
 
-  useEscapeLayer(
-    receptionOpen && Boolean(menuRenamingThreadId),
-    () => {
-      setMenuRenamingThreadId(null);
-      setMenuRenameText('');
+  const getCurrentThreadMessages = useCallback(() => {
+    const tid = currentThreadIdRef.current;
+    return tid ? (useRuntimeStore.getState().messagesByThread[tid] ?? []) : [];
+  }, []);
+  const applyPromptHistoryValue = useCallback(
+    (nextText: string) => {
+      setInput(nextText);
+      setAtMatch(null);
+      setSlashDismissedForInput(nextText || null);
     },
-    LAYERS.INLINE_POPOVER + 2,
+    [setInput],
+  );
+  const getDrawerTextarea = useCallback(() => textareaRef.current, []);
+  const { handleHistoryKeyDown: handlePromptHistoryKeyDown, resetHistory: resetPromptHistory } =
+    usePromptHistory({
+      getMessages: getCurrentThreadMessages,
+      scopeKey: `${activeCanvasId}:${currentThreadId}`,
+      value: input,
+      onApplyValue: applyPromptHistoryValue,
+      getTextarea: getDrawerTextarea,
+    });
+
+  const anyComposerMenuOpen = Boolean(
+    plusMenuOpen || agentModelMenuOpen || agentThinkingMenuOpen || mediaTierMenuOpen,
   );
 
   useEscapeLayer(
-    receptionOpen && headerRenaming,
+    receptionOpen && anyComposerMenuOpen,
     () => {
-      headerRenameDoneRef.current = true;
-      setHeaderRenaming(false);
-      setHeaderRenameText('');
-      return true;
-    },
-    LAYERS.INLINE_POPOVER + 1,
-  );
-
-  const anyInlineMenuOpen = Boolean(
-    threadMenuOpen ||
-      plusMenuOpen ||
-      agentModelMenuOpen ||
-      agentThinkingMenuOpen ||
-      mediaTierMenuOpen ||
-      reactionPickerMsgId ||
-      moreMenuMsgId,
-  );
-
-  useEscapeLayer(
-    receptionOpen && anyInlineMenuOpen,
-    () => {
-      setThreadMenuOpen(false);
       setPlusMenuOpen(false);
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
       setMediaTierMenuOpen(false);
-      setReactionPickerMsgId(null);
-      setMoreMenuMsgId(null);
     },
     LAYERS.INLINE_POPOVER,
   );
@@ -602,26 +750,20 @@ export function MainChatDrawer({
   useEffect(() => {
     if (!receptionOpen) {
       stopDictation();
-      headerRenameDoneRef.current = true;
-      setThreadMenuOpen(false);
+      resetPromptHistory();
       setPlusMenuOpen(false);
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
       setMediaTierMenuOpen(false);
-      setReactionPickerMsgId(null);
-      setMoreMenuMsgId(null);
-      setHeaderRenaming(false);
-      setMenuRenamingThreadId(null);
       setAtMatch(null);
     }
-  }, [receptionOpen, stopDictation]);
+  }, [receptionOpen, resetPromptHistory, stopDictation]);
 
   useEffect(() => {
     unmountedRef.current = false;
     const promisesMap = uploadPromisesRef.current;
     return () => {
       unmountedRef.current = true;
-      if (headerClickTimerRef.current) window.clearTimeout(headerClickTimerRef.current);
       for (const item of attachedFilesRef.current) {
         if (item.previewUrl) {
           URL.revokeObjectURL(item.previewUrl);
@@ -631,47 +773,47 @@ export function MainChatDrawer({
     };
   }, []);
 
-  useEffect(() => {
-    if (headerRenaming && headerRenameInputRef.current) {
-      const el = headerRenameInputRef.current;
-      el.focus({ preventScroll: true });
-      el.select();
-    }
-  }, [headerRenaming]);
+  // Guard textarea height reflow: skip when hidden, and only reset height='40px' when shrinking,
+  // opening the panel, or newline count changed.
+  const prevInputLenRef = useRef(0);
+  const prevNewlineCountRef = useRef(0);
+  const wasReceptionOpenRef = useRef(receptionOpen);
 
   useEffect(() => {
-    if (menuRenamingThreadId && menuRenameInputRef.current) {
-      const el = menuRenameInputRef.current;
-      el.focus({ preventScroll: true });
-      el.select();
+    if (!receptionOpen) {
+      wasReceptionOpenRef.current = false;
+      return;
     }
-  }, [menuRenamingThreadId]);
-
-  useEffect(() => {
-    if (!threadMenuOpen) {
-      setMenuRenamingThreadId(null);
-      setMenuRenameText('');
-    }
-  }, [threadMenuOpen]);
-
-  // Auto-resize input textarea smoothly while preserving scroll offset
-  useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    const prevScroll = el.scrollTop;
-    el.style.height = '40px';
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
-    el.scrollTop = prevScroll;
-  }, [input]);
+    const len = input.length;
+    let newlines = 0;
+    for (let i = 0; i < len; i += 1) {
+      if (input.charCodeAt(i) === 10) newlines += 1;
+    }
+    const justOpened = !wasReceptionOpenRef.current;
+    wasReceptionOpenRef.current = true;
+    const shrank = len < prevInputLenRef.current;
+    const newlinesChanged = newlines !== prevNewlineCountRef.current;
+    prevInputLenRef.current = len;
+    prevNewlineCountRef.current = newlines;
 
-  // Close popovers on outside click
+    const prevScroll = el.scrollTop;
+    if (justOpened || shrank || newlinesChanged) {
+      el.style.height = '40px';
+    }
+    const targetH = Math.min(el.scrollHeight, 140);
+    if (el.style.height !== `${targetH}px`) {
+      el.style.height = `${targetH}px`;
+    }
+    el.scrollTop = prevScroll;
+  }, [input, receptionOpen]);
+
+  // Close composer menus on outside click
   useEffect(() => {
-    if (!anyInlineMenuOpen) return;
+    if (!anyComposerMenuOpen) return;
     const onDown = (e: PointerEvent) => {
       const tgt = e.target as Node | null;
-      if (threadMenuOpen && threadMenuRef.current && tgt && !threadMenuRef.current.contains(tgt)) {
-        setThreadMenuOpen(false);
-      }
       if (plusMenuOpen && plusMenuRef.current && tgt && !plusMenuRef.current.contains(tgt)) {
         setPlusMenuOpen(false);
       }
@@ -699,98 +841,20 @@ export function MainChatDrawer({
       ) {
         setMediaTierMenuOpen(false);
       }
-      if (reactionPickerMsgId && !(tgt instanceof Element && tgt.closest('[data-msg-react]'))) {
-        setReactionPickerMsgId(null);
-      }
-      if (moreMenuMsgId && !(tgt instanceof Element && tgt.closest('[data-msg-more]'))) {
-        setMoreMenuMsgId(null);
-      }
     };
     window.addEventListener('pointerdown', onDown, true);
     return () => window.removeEventListener('pointerdown', onDown, true);
   }, [
-    anyInlineMenuOpen,
-    threadMenuOpen,
+    anyComposerMenuOpen,
     plusMenuOpen,
     agentModelMenuOpen,
     agentThinkingMenuOpen,
     mediaTierMenuOpen,
-    reactionPickerMsgId,
-    moreMenuMsgId,
   ]);
-
-  const selectedCanvasIds = useMemo(
-    () => (selectedIdsSig ? selectedIdsSig.slice(0, -1).split(',') : []),
-    [selectedIdsSig],
-  );
-
-  const dupTitleSelectedSig = hasDuplicateNodeTitles ? selectedIdsSig : '';
-
-  const { nodesById, nodesByTitle, allMentionableNodes } = useMemo(() => {
-    void nodeContentSig;
-    const selectedSet = new Set(
-      dupTitleSelectedSig ? dupTitleSelectedSig.slice(0, -1).split(',') : [],
-    );
-    const byId = new Map<string, LumenNode>();
-    const byTitle = new Map<string, LumenNode>();
-    const titleIdxMap = new Map<string, number>();
-    const mentionable: LumenNode[] = [];
-    const curNodes = useCanvasStore.getState().nodes;
-    for (let idx = 0; idx < curNodes.length; idx += 1) {
-      const n = curNodes[idx];
-      if (n.hidden) continue;
-      if (n.type === 'mediaNode' || n.type === 'groupNode') {
-        byId.set(n.id, n);
-        const title = n.data.title;
-        if (title) {
-          const existing = byTitle.get(title);
-          const existIdx = titleIdxMap.get(title) ?? -1;
-          if (
-            !existing ||
-            shouldPreferNodeForTitle(n, idx, existing, existIdx, selectedSet)
-          ) {
-            byTitle.set(title, n);
-            titleIdxMap.set(title, idx);
-          }
-        }
-        mentionable.push(n);
-      }
-    }
-    return {
-      nodesById: byId,
-      nodesByTitle: byTitle,
-      allMentionableNodes: mentionable,
-    };
-  }, [dupTitleSelectedSig, nodeContentSig]);
-
-  // Prune excludedSelectedIds when nodes are deselected on canvas so re-selecting brings them back
-  useEffect(() => {
-    pruneExcludedSelectedIds(selectedCanvasIds);
-  }, [pruneExcludedSelectedIds, selectedCanvasIds]);
-
-  const effectiveComposerRefIds = useMemo(() => {
-    const excludedSet = new Set(excludedSelectedIds);
-    const activeSelected = selectedCanvasIds.filter((id) => !excludedSet.has(id));
-    return Array.from(new Set([...composerRefNodeIds, ...activeSelected]));
-  }, [composerRefNodeIds, excludedSelectedIds, selectedCanvasIds]);
-
-  const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
-  const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
-  const mergedCharacterCards = useMemo(
-    () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
-    [folderCharacterCards, canvasCharacterCards],
-  );
-  const mentionSourcesRef = useRef({
-    nodes: allMentionableNodes,
-    characterCards: mergedCharacterCards,
-  });
-  mentionSourcesRef.current = {
-    nodes: allMentionableNodes,
-    characterCards: mergedCharacterCards,
-  };
 
   // Prune composer-picked character IDs whenever the draft drops their @name / @alias mentions
   useEffect(() => {
+    if (!receptionOpen) return;
     setComposerCharacterIds((prev) => {
       if (prev.length === 0) return prev;
       if (!input.trim()) return [];
@@ -798,15 +862,12 @@ export function MainChatDrawer({
       const next = prev.filter((cid) => hasCharacterAtMentionInText(input, cardById.get(cid)));
       return next.length === prev.length ? prev : next;
     });
-  }, [input, mergedCharacterCards]);
+  }, [input, mergedCharacterCards, receptionOpen]);
 
   // Clear picked character IDs when switching canvases
   useEffect(() => {
     setComposerCharacterIds([]);
   }, [activeCanvasId]);
-  const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
-  const pendingComposerInsertText = useRuntimeStore((s) => s.pendingComposerInsertText);
-  const consumePendingComposerInsert = useRuntimeStore((s) => s.consumePendingComposerInsert);
 
   useEffect(() => {
     if (!pendingComposerInsertText || !receptionOpen || !canEditActiveCanvas) return;
@@ -896,21 +957,25 @@ export function MainChatDrawer({
 
   const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
 
-  // Dismiss @mention / /slash menu when clicking outside composerBoxRef
+  // Dismiss @mention / /slash menu on outside click — track open boolean only so typing never rebinds listener
+  const isMentionOrSlashOpen = receptionOpen && (Boolean(atMatch) || slashCandidates.length > 0);
+  const hasSlashMenuRef = useRef(false);
+  hasSlashMenuRef.current = slashCandidates.length > 0;
+
   useEffect(() => {
-    if (!receptionOpen || (!atMatch && slashCandidates.length === 0)) return;
+    if (!isMentionOrSlashOpen) return;
     const onDown = (e: PointerEvent) => {
       const tgt = e.target as Node | null;
       if (composerBoxRef.current && tgt && !composerBoxRef.current.contains(tgt)) {
         setAtMatch(null);
-        if (slashCandidates.length > 0) {
-          setSlashDismissedForInput(input);
+        if (hasSlashMenuRef.current) {
+          setSlashDismissedForInput(useRuntimeStore.getState().composerDraft);
         }
       }
     };
     window.addEventListener('pointerdown', onDown, true);
     return () => window.removeEventListener('pointerdown', onDown, true);
-  }, [receptionOpen, atMatch, slashCandidates.length, input]);
+  }, [isMentionOrSlashOpen]);
 
   const handleSelectSlashCommand = (item: SlashCommandItem) => {
     setSlashDismissedForInput(null);
@@ -975,32 +1040,1370 @@ export function MainChatDrawer({
     removeComposerRefNode,
   ]);
 
-  const handleRemoveDrawerRefChip = (rid: string) => {
-    mentionedNodeIdsRef.current.delete(rid);
-    removeComposerMentionLinkedNode(rid);
-    const nd = nodesById.get(rid);
-    const nodeTitle = nd?.data.title?.trim();
-    if (nodeTitle) {
-      setInput((prev) => stripSingleMentionTokenFromText(prev, nodeTitle));
+  const handleRemoveDrawerRefChip = useCallback(
+    (rid: string) => {
+      mentionedNodeIdsRef.current.delete(rid);
+      removeComposerMentionLinkedNode(rid);
+      const nd = nodesById.get(rid);
+      const nodeTitle = nd?.data.title?.trim();
+      if (nodeTitle) {
+        setInput((prev) => stripSingleMentionTokenFromText(prev, nodeTitle));
+      }
+      if (useRuntimeStore.getState().composerRefNodeIds.includes(rid)) {
+        removeComposerRefNode(rid);
+      }
+      if (selectedCanvasIds.includes(rid)) {
+        excludeSelectedNodeId(rid);
+      }
+    },
+    [
+      excludeSelectedNodeId,
+      nodesById,
+      removeComposerMentionLinkedNode,
+      removeComposerRefNode,
+      selectedCanvasIds,
+      setInput,
+    ],
+  );
+
+  const hasComposerClearable =
+    input.length > 0 ||
+    attachedFiles.length > 0 ||
+    composerRefNodeIds.length > 0 ||
+    Boolean(pointAnchor);
+
+  const handleClearComposer = useCallback(() => {
+    stopDictation({ discardPending: true });
+    resetPromptHistory();
+    setInput('');
+    uploadPromisesRef.current.clear();
+    if (attachedFilesRef.current.length > 0) {
+      for (const item of attachedFilesRef.current) {
+        if (item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      attachedFilesRef.current = [];
+      setAttachedFiles([]);
     }
-    if (composerRefNodeIds.includes(rid)) {
-      removeComposerRefNode(rid);
+    clearComposerRefNodes();
+    setComposerCharacterIds([]);
+    mentionedNodeIdsRef.current.clear();
+    setPointAnchor(null);
+    setAtMatch(null);
+    setSlashDismissedForInput(null);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [clearComposerRefNodes, resetPromptHistory, setInput, setPointAnchor, stopDictation]);
+
+  const startSingleFileUpload = useCallback(
+    (itemId: string, file: File): Promise<UploadedAssetPayload | null> => {
+      const existing = uploadPromisesRef.current.get(itemId);
+      if (existing) return existing;
+
+      setAttachedFiles((prev) =>
+        prev.map((f) =>
+          f.id === itemId ? { ...f, status: 'uploading', error: undefined } : f,
+        ),
+      );
+
+      const originCanvasId = useCanvasStore.getState().activeCanvasId;
+      const p = uploadAssetApi(file, resolveActiveCanvasUploadSpace())
+        .then((uploaded): UploadedAssetPayload => {
+          if (
+            !unmountedRef.current &&
+            useCanvasStore.getState().activeCanvasId === originCanvasId
+          ) {
+            setAttachedFiles((prev) =>
+              prev.map((f) =>
+                f.id === itemId
+                  ? {
+                      ...f,
+                      status: 'done',
+                      uploadedAsset: uploaded,
+                      error: undefined,
+                    }
+                  : f,
+              ),
+            );
+          }
+          return uploaded;
+        })
+        .catch((err): null => {
+          const errMsg = err instanceof Error ? err.message : '上传素材失败';
+          if (
+            !unmountedRef.current &&
+            useCanvasStore.getState().activeCanvasId === originCanvasId
+          ) {
+            setAttachedFiles((prev) =>
+              prev.map((f) =>
+                f.id === itemId ? { ...f, status: 'error', error: errMsg } : f,
+              ),
+            );
+          }
+          return null;
+        })
+        .finally(() => {
+          uploadPromisesRef.current.delete(itemId);
+        });
+
+      uploadPromisesRef.current.set(itemId, p);
+      return p;
+    },
+    [],
+  );
+
+  const prevCanvasIdRef = useRef(activeCanvasId);
+  useEffect(() => {
+    if (prevCanvasIdRef.current === activeCanvasId) return;
+    const hadPrevCanvas = Boolean(prevCanvasIdRef.current);
+    prevCanvasIdRef.current = activeCanvasId;
+
+    if (!hadPrevCanvas && activeCanvasId) {
+      for (const item of attachedFilesRef.current) {
+        if (
+          item.status === 'uploading' &&
+          !item.uploadedAsset &&
+          !uploadPromisesRef.current.has(item.id)
+        ) {
+          void startSingleFileUpload(item.id, item.file);
+        }
+      }
+      return;
     }
-    if (selectedCanvasIds.includes(rid)) {
-      excludeSelectedNodeId(rid);
+
+    uploadPromisesRef.current.clear();
+    if (attachedFilesRef.current.length > 0) {
+      for (const item of attachedFilesRef.current) {
+        if (item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      attachedFilesRef.current = [];
+      setAttachedFiles([]);
+    }
+  }, [activeCanvasId, startSingleFileUpload]);
+
+  useEffect(() => {
+    if (!canEditActiveCanvas) {
+      stopDictation({ discardPending: true });
+      setPlusMenuOpen(false);
+      setAgentModelMenuOpen(false);
+      setAgentThinkingMenuOpen(false);
+      setAtMatch(null);
+      uploadPromisesRef.current.clear();
+      if (attachedFilesRef.current.length > 0) {
+        for (const item of attachedFilesRef.current) {
+          if (item.previewUrl) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+        attachedFilesRef.current = [];
+        setAttachedFiles([]);
+      }
+    }
+  }, [canEditActiveCanvas, stopDictation]);
+
+  useEffect(() => {
+    if (!canEditActiveCanvas) return;
+    if (receptionOpen && (composerExpandTick > 0 || currentThreadId)) {
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          setAtMatch(
+            detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current),
+          );
+        }
+        const activeEl = document.activeElement;
+        if (
+          activeEl instanceof HTMLInputElement ||
+          (activeEl instanceof HTMLTextAreaElement && activeEl !== el)
+        ) {
+          return;
+        }
+        el?.focus();
+      });
+    }
+  }, [canEditActiveCanvas, receptionOpen, composerExpandTick, currentThreadId]);
+
+  const handleAddFiles = (files: File[]) => {
+    if (!useCanvasStore.getState().canEditActiveCanvas) {
+      showToast('当前画布为只读浏览模式', 'warning');
+      return;
+    }
+    if (files.length === 0) return;
+    setPlusMenuOpen(false);
+    const newItems: AttachedComposerFile[] = [];
+    for (const file of files) {
+      const check = validateMediaUploadFile(file);
+      if (!check.ok) {
+        useRuntimeStore
+          .getState()
+          .setComposerBanner({ kind: 'error', text: check.error || '文件校验未通过' });
+        continue;
+      }
+      const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const previewUrl = URL.createObjectURL(file);
+      newItems.push({
+        id,
+        file,
+        modality: check.modality,
+        previewUrl,
+        status: 'uploading',
+      });
+    }
+    if (newItems.length === 0) return;
+
+    attachedFilesRef.current = [...attachedFilesRef.current, ...newItems];
+    setAttachedFiles((prev) => [...prev, ...newItems]);
+    if (activeCanvasId) {
+      for (const item of newItems) {
+        void startSingleFileUpload(item.id, item.file);
+      }
     }
   };
 
+  const handleRetryAttachedFile = useCallback(
+    (fileId: string) => {
+      if (!useCanvasStore.getState().canEditActiveCanvas) {
+        showToast('当前画布为只读浏览模式', 'warning');
+        return;
+      }
+      const target = attachedFilesRef.current.find((f) => f.id === fileId);
+      if (!target || !activeCanvasId) return;
+      void startSingleFileUpload(target.id, target.file);
+    },
+    [activeCanvasId, showToast, startSingleFileUpload],
+  );
+
+  const handleRemoveAttachedFile = useCallback((fileId: string) => {
+    uploadPromisesRef.current.delete(fileId);
+    const target = attachedFilesRef.current.find((f) => f.id === fileId);
+    if (target?.previewUrl) {
+      URL.revokeObjectURL(target.previewUrl);
+    }
+    attachedFilesRef.current = attachedFilesRef.current.filter((f) => f.id !== fileId);
+    setAttachedFiles((prev) => prev.filter((f) => f.id !== fileId));
+  }, []);
+
+  const handleClearPointAnchor = useCallback(() => {
+    setPointAnchor(null);
+  }, [setPointAnchor]);
+
+  composerBridgeRef.current = {
+    getAttachedFiles: () => attachedFilesRef.current,
+    getComposerCharacterIds: () => composerCharacterIdsRef.current,
+    getEffectiveRefIds: () => effectiveComposerRefIdsRef.current,
+    getAwaitingSendUploads: () => awaitingSendUploadsRef.current,
+    setAwaitingSendUploads,
+    startSingleFileUpload,
+    consumeUploadedFiles: (sentIds) => {
+      for (const f of attachedFilesRef.current) {
+        if (sentIds.has(f.id) && f.previewUrl) {
+          URL.revokeObjectURL(f.previewUrl);
+        }
+      }
+      attachedFilesRef.current = attachedFilesRef.current.filter((f) => !sentIds.has(f.id));
+      setAttachedFiles((prev) => prev.filter((f) => !sentIds.has(f.id)));
+    },
+    resetAfterComposerSend: () => {
+      resetPromptHistory();
+      setInput('');
+      setAtMatch(null);
+      setPointAnchor(null);
+      clearExcludedSelectedIds();
+      setComposerCharacterIds([]);
+      mentionedNodeIdsRef.current.clear();
+      clearComposerRefNodes();
+    },
+    stopDictation,
+    focusTextarea: () => {
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+    },
+  };
+
+  const activeAgentModelOpt =
+    AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
+  const activeThinkingOpt =
+    AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+  const activeMediaTierOpt =
+    MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
+    MEDIA_QUALITY_TIER_OPTIONS[0];
+
+  const handleSelectDrawerMediaTier = useCallback(
+    (tier: MediaQualityTier) => {
+      setMediaQualityTier(tier);
+      setMediaTierMenuOpen(false);
+      const curToken = useAuthStore.getState().token;
+      if (curToken) {
+        updateUserPreferencesApi({ media_tier: tier })
+          .then((updated) => {
+            if (useAuthStore.getState().token === curToken) {
+              useAuthStore.getState().setSession(curToken, updated);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [setMediaQualityTier],
+  );
+
+  const canSendComposer =
+    !awaitingSendUploads &&
+    (Boolean(input.trim()) || attachedFiles.some((f) => f.status !== 'error'));
+
+  return (
+    <div className="shrink-0 px-3 pt-1.5 pb-3">
+      <input
+        ref={fileUploadRef}
+        type="file"
+        multiple
+        accept="image/*,video/*,audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length > 0) {
+            handleAddFiles(picked);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {receptionOpen && memorySavedBanner && (
+        <div className="lumen-anim-pill-float mb-2 flex items-center justify-between gap-2 rounded-[8px] border border-accent/25 bg-accent-soft px-3 py-1.5 text-[12px] text-fg">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Brain className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+            <span className="shrink-0 font-medium text-accent">
+              {getMemoryScopeBannerLabel(memorySavedBanner.scope)}：
+            </span>
+            <span className="truncate text-fg">{memorySavedBanner.memory.text}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {(memorySavedBanner.scope === 'user' ||
+              (canEditActiveCanvas &&
+                (memorySavedBanner.scope !== 'project' || activeFolderCanEdit))) && (
+              <button
+                type="button"
+                onClick={() => void undoSavedMemory(memorySavedBanner)}
+                className="font-medium text-fg hover:underline cursor-pointer"
+              >
+                撤销
+              </button>
+            )}
+            <button
+              type="button"
+              title="关闭"
+              onClick={() => setMemorySavedBanner(null)}
+              className="text-fg-muted hover:text-fg cursor-pointer"
+            >
+              <X className="h-3 w-3" strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!canEditActiveCanvas ? (
+        <div className="flex flex-col gap-2.5 rounded-[12px] border border-warn/30 bg-panel px-3.5 py-3 text-[12px] text-fg shadow-lm-sm">
+          <div className="flex items-start gap-2">
+            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />
+            <p className="leading-relaxed text-fg-muted">
+              当前为只读浏览模式，可查看完整会话记录与画布节点详情。
+            </p>
+          </div>
+          <div className="flex items-center justify-end">
+            {activeCanvasPendingRequestId ? (
+              <span className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/12 px-2.5 py-1 text-[11px] font-medium text-warn">
+                等待作者审批中…
+              </span>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  if (!activeCanvasId) return;
+                  openRequestEditModal({
+                    resourceType: 'canvas',
+                    resourceId: activeCanvasId,
+                    resourceTitle: activeCanvasTitle,
+                    folderId: activeFolderId,
+                    folderName: activeFolderName,
+                    ownerName: activeCanvasOwnerName,
+                  });
+                }}
+              >
+                申请编辑权限
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div
+          ref={composerBoxRef}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOverInput(true);
+          }}
+          onDragLeave={() => setDragOverInput(false)}
+          onDrop={(e) => {
+            setDragOverInput(false);
+            const dropped = Array.from(e.dataTransfer?.files ?? []).filter(
+              (f) =>
+                f.type.startsWith('image/') ||
+                f.type.startsWith('video/') ||
+                f.type.startsWith('audio/'),
+            );
+            if (dropped.length > 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              handleAddFiles(dropped);
+            }
+          }}
+          className={`relative flex flex-col gap-2 rounded-[20px] border bg-panel px-3.5 pt-3 pb-2.5 shadow-lm-sm transition-[border-color,box-shadow] duration-150 focus-within:border-accent/55 focus-within:ring-3 focus-within:ring-accent-ring ${
+            dragOverInput
+              ? 'border-accent bg-accent-soft/40 ring-3 ring-accent-ring'
+              : 'border-line-strong/85'
+          }`}
+        >
+          {receptionOpen && atMatch && mentionCandidates.length > 0 ? (
+            <AtMentionMenu
+              candidates={mentionCandidates}
+              query={atMatch.query}
+              activeIndex={atActiveIdx}
+              onSelect={handleSelectMentionNode}
+              onHoverIndex={setAtActiveIdx}
+              onDismiss={() => setAtMatch(null)}
+              className="absolute bottom-full left-0 mb-2 max-w-full"
+            />
+          ) : receptionOpen && slashCandidates.length > 0 ? (
+            <SlashCommandMenu
+              commands={slashCandidates}
+              activeIndex={slashActiveIdx}
+              onSelect={handleSelectSlashCommand}
+              onHoverIndex={setSlashActiveIdx}
+              onDismiss={() => setSlashDismissedForInput(input)}
+              className="absolute bottom-full left-0 mb-2 max-w-full"
+            />
+          ) : null}
+
+          {hasComposerClearable && (
+            <div className="absolute top-2.5 right-2.5 z-10">
+              <Tooltip label="清空输入">
+                <button
+                  type="button"
+                  disabled={awaitingSendUploads}
+                  onClick={handleClearComposer}
+                  aria-label="清空输入"
+                  className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={2} />
+                </button>
+              </Tooltip>
+            </div>
+          )}
+
+          <ComposerAttachmentStrip
+            effectiveRefIds={effectiveComposerRefIds}
+            selectedCanvasIds={selectedCanvasIds}
+            composerRefNodeIds={composerRefNodeIds}
+            nodesById={nodesById}
+            attachedFiles={attachedFiles}
+            pointAnchor={pointAnchor}
+            onFocusNode={onFocusNode}
+            onRemoveRefChip={handleRemoveDrawerRefChip}
+            onRetryFile={handleRetryAttachedFile}
+            onRemoveFile={handleRemoveAttachedFile}
+            onClearPointAnchor={handleClearPointAnchor}
+            className={hasComposerClearable ? 'pr-7' : undefined}
+          />
+
+          <textarea
+            ref={textareaRef}
+            data-reception-input="true"
+            value={input}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items ?? []);
+              const mediaFiles: File[] = [];
+              for (const it of items) {
+                if (
+                  it.kind === 'file' &&
+                  (it.type.startsWith('image/') ||
+                    it.type.startsWith('video/') ||
+                    it.type.startsWith('audio/'))
+                ) {
+                  const f = it.getAsFile();
+                  if (f) mediaFiles.push(f);
+                }
+              }
+              if (mediaFiles.length > 0) {
+                e.preventDefault();
+                handleAddFiles(mediaFiles);
+              }
+            }}
+            onChange={(e) => {
+              const v = e.target.value;
+              resetPromptHistory();
+              setInput(v);
+              setSlashDismissedForInput(null);
+              setSlashActiveIdx(0);
+              setAtMatch(
+                detectAtMentionAtCursor(v, e.target.selectionStart, {
+                  nodes: allMentionableNodes,
+                  characterCards: mergedCharacterCards,
+                }),
+              );
+              setAtActiveIdx(0);
+            }}
+            onKeyUp={(e) => {
+              if (
+                e.key === 'ArrowLeft' ||
+                e.key === 'ArrowRight' ||
+                e.key === 'Home' ||
+                e.key === 'End'
+              ) {
+                setAtMatch(
+                  detectAtMentionAtCursor(
+                    e.currentTarget.value,
+                    e.currentTarget.selectionStart,
+                    {
+                      nodes: allMentionableNodes,
+                      characterCards: mergedCharacterCards,
+                    },
+                  ),
+                );
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+              if (atMatch && mentionCandidates.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAtActiveIdx((i) => (i + 1) % mentionCandidates.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAtActiveIdx(
+                    (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
+                  );
+                  return;
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const chosen =
+                    mentionCandidates[
+                      Math.min(Math.max(0, atActiveIdx), mentionCandidates.length - 1)
+                    ];
+                  if (chosen) handleSelectMentionNode(chosen);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAtMatch(null);
+                  return;
+                }
+              }
+
+              if (!atMatch && slashCandidates.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSlashActiveIdx((i) => (i + 1) % slashCandidates.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSlashActiveIdx(
+                    (i) => (i - 1 + slashCandidates.length) % slashCandidates.length,
+                  );
+                  return;
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const chosen =
+                    slashCandidates[
+                      Math.min(Math.max(0, slashActiveIdx), slashCandidates.length - 1)
+                    ];
+                  if (chosen) handleSelectSlashCommand(chosen);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSlashDismissedForInput(input);
+                  return;
+                }
+              }
+
+              if (e.defaultPrevented) return;
+              if (handlePromptHistoryKeyDown(e)) return;
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void onSendFromComposer(input);
+              }
+            }}
+            rows={2}
+            placeholder={
+              isRunBusy
+                ? '运行中，可输入插话补充指令...'
+                : '继续描述，输入 / 调用技能，@ 引用节点'
+            }
+            className={`min-h-[40px] max-h-[140px] w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
+              hasComposerClearable ? 'pr-7' : ''
+            }`}
+          />
+
+          <div className="flex items-center justify-between gap-1.5 pt-0.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1">
+              {/* '+' Reference & Character Menu */}
+              <div ref={plusMenuRef} className="relative shrink-0">
+                {plusMenuOpen && (
+                  <div
+                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-52 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        startRefPickSession({
+                          targetNodeId: '__reception__',
+                          targetTitle: currentThreadTitle || '当前会话',
+                          allowedModalities: ['text', 'image', 'video', 'audio'],
+                          initialSelectedIds: composerRefNodeIds,
+                          onConfirmIds: (ids) => setComposerRefNodes(ids),
+                        });
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                    >
+                      <SquareDashedMousePointer
+                        className="h-4 w-4 shrink-0 text-fg-muted"
+                        strokeWidth={1.75}
+                      />
+                      <span>在画布选择参考节点</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileUploadRef.current?.click()}
+                      className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                    >
+                      <Upload className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                      <span>上传本地图片/音视频</span>
+                    </button>
+                    <div className="my-1 border-t border-line" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        openCharacterModal(true);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2.5">
+                        <UserRound
+                          className="h-4 w-4 shrink-0 text-fg-muted"
+                          strokeWidth={1.75}
+                        />
+                        <span>角色资产卡 (@角色)</span>
+                      </span>
+                      {mergedCharacterCards.length > 0 && (
+                        <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono text-[11px] leading-none text-fg-muted tabular-nums">
+                          {mergedCharacterCards.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlusMenuOpen((v) => !v);
+                    setAgentModelMenuOpen(false);
+                    setAgentThinkingMenuOpen(false);
+                  }}
+                  title="添加参考或管理角色卡"
+                  className={`flex h-[26px] w-[26px] items-center justify-center rounded-full border transition-colors cursor-pointer ${
+                    plusMenuOpen
+                      ? 'border-line-strong bg-control text-fg'
+                      : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                  }`}
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+
+              {/* Agent Base Model Chip */}
+              <div ref={agentModelMenuRef} className="relative min-w-0">
+                {agentModelMenuOpen && (
+                  <div
+                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-56 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                  >
+                    {AGENT_MODEL_OPTIONS.map((opt) => {
+                      const isSelected = opt.id === agentModel;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setAgentModel(opt.id);
+                            setAgentModelMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                            isSelected ? 'bg-control' : 'hover:bg-hover'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div
+                              className={`truncate text-[12px] text-fg ${
+                                isSelected ? 'font-semibold' : 'font-medium'
+                              }`}
+                            >
+                              {opt.label}
+                            </div>
+                            <div className="mt-0.5 truncate text-[11px] text-fg-faint">
+                              {opt.desc}
+                            </div>
+                          </div>
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAgentModelMenuOpen((v) => !v);
+                    setAgentThinkingMenuOpen(false);
+                    setMediaTierMenuOpen(false);
+                    setPlusMenuOpen(false);
+                  }}
+                  title={`Agent 底座模型：${activeAgentModelOpt.label}`}
+                  className="inline-flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
+                >
+                  <span className="truncate">
+                    {isCompactComposer ? activeAgentModelOpt.shortLabel : activeAgentModelOpt.label}
+                  </span>
+                  <ChevronDown
+                    className={`h-3 w-3 shrink-0 opacity-70 transition-transform ${
+                      agentModelMenuOpen ? 'rotate-180' : ''
+                    }`}
+                    strokeWidth={1.75}
+                  />
+                </button>
+              </div>
+
+              {/* Official DeepSeek Thinking Intensity Chip */}
+              <div ref={agentThinkingMenuRef} className="relative shrink-0">
+                {agentThinkingMenuOpen && (
+                  <div
+                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-40 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                  >
+                    {AGENT_THINKING_OPTIONS.map((opt) => {
+                      const isSelected = opt.id === agentThinkingEffort;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setAgentThinkingEffort(opt.id);
+                            setAgentThinkingMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-control font-semibold text-fg'
+                              : 'text-fg-muted hover:bg-hover hover:text-fg'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            {opt.id === 'auto' ? (
+                              <Sparkles className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
+                            ) : opt.id === 'none' ? (
+                              <TimerOff
+                                className="h-3.5 w-3.5 text-fg-faint"
+                                strokeWidth={1.75}
+                              />
+                            ) : (
+                              <Timer className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
+                            )}
+                            <span>{opt.label}</span>
+                          </span>
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAgentThinkingMenuOpen((v) => !v);
+                    setAgentModelMenuOpen(false);
+                    setMediaTierMenuOpen(false);
+                    setPlusMenuOpen(false);
+                  }}
+                  title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
+                  className={`inline-flex h-[26px] items-center rounded-full border border-line bg-control/75 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer ${
+                    isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
+                  }`}
+                >
+                  {activeThinkingOpt.id === 'auto' ? (
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+                  ) : (
+                    <AgentSignalBars bars={activeThinkingOpt.bars} />
+                  )}
+                  {!isCompactComposer && <span>思考 · {activeThinkingOpt.shortLabel}</span>}
+                </button>
+              </div>
+
+              {/* Media Generation Quality Tier Chip */}
+              <div ref={mediaTierMenuRef} className="relative shrink-0">
+                {mediaTierMenuOpen && (
+                  <div
+                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                  >
+                    {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                      const isSelected = opt.id === mediaQualityTier;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleSelectDrawerMediaTier(opt.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                            isSelected ? 'bg-control' : 'hover:bg-hover'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div
+                              className={`flex items-center gap-1.5 truncate text-[12px] text-fg ${
+                                isSelected ? 'font-semibold' : 'font-medium'
+                              }`}
+                            >
+                              {opt.id === 'economy' ? (
+                                <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
+                              ) : (
+                                <Sparkles
+                                  className={`h-3.5 w-3.5 shrink-0 ${opt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
+                                  strokeWidth={1.75}
+                                />
+                              )}
+                              <span>{opt.label}</span>
+                            </div>
+                            <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
+                              {opt.desc}
+                            </div>
+                          </div>
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMediaTierMenuOpen((v) => !v);
+                    setAgentThinkingMenuOpen(false);
+                    setAgentModelMenuOpen(false);
+                    setPlusMenuOpen(false);
+                  }}
+                  title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
+                  className={`inline-flex h-[26px] items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
+                    isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
+                  } ${
+                    activeMediaTierOpt.id === 'economy'
+                      ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
+                      : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                  }`}
+                >
+                  {activeMediaTierOpt.id === 'economy' ? (
+                    <Zap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  ) : (
+                    <Sparkles
+                      className={`h-3.5 w-3.5 shrink-0 ${activeMediaTierOpt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
+                      strokeWidth={1.75}
+                    />
+                  )}
+                  {!isCompactComposer && <span>出片 · {activeMediaTierOpt.shortLabel}</span>}
+                </button>
+              </div>
+
+              {/* Smart Web Search Toggle Chip */}
+              <button
+                type="button"
+                aria-pressed={agentWebSearch}
+                onClick={() => setAgentWebSearch(!agentWebSearch)}
+                title="开启后支持实时联网搜索与网页抓取（¥0.005/次）"
+                className={`inline-flex h-[26px] shrink-0 items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
+                  isNarrowWebSearch ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
+                } ${
+                  agentWebSearch
+                    ? 'border-accent/35 bg-accent-soft text-accent'
+                    : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                }`}
+              >
+                <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                {!isNarrowWebSearch && <span>联网</span>}
+              </button>
+            </div>
+
+            {/* Bottom-Right Circle-to-Agent, Mic & Send / Stop */}
+            <div className="flex shrink-0 items-center gap-0.5">
+              <Tooltip label="圈画给 Agent" shortcut="A">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlusMenuOpen(false);
+                    setAgentModelMenuOpen(false);
+                    setAgentThinkingMenuOpen(false);
+                    setAtMatch(null);
+                    setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
+                  }}
+                  aria-label="圈画给 Agent"
+                  className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                    canvasToolMode === 'annotate'
+                      ? 'bg-accent-soft text-accent'
+                      : 'text-fg-muted hover:bg-control hover:text-fg'
+                  }`}
+                >
+                  <SquareDashedMousePointer className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+
+              <Tooltip label="语音输入">
+                <button
+                  type="button"
+                  onClick={toggleDictation}
+                  aria-label="语音输入"
+                  className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                    dictating
+                      ? 'bg-danger text-white animate-pulse'
+                      : 'text-fg-muted hover:bg-control hover:text-fg'
+                  }`}
+                >
+                  <Mic className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+
+              {isRunBusy && (
+                <Tooltip label="停止本次回复">
+                  <button
+                    type="button"
+                    onClick={onStopActiveRun}
+                    aria-label="停止本次回复"
+                    className="flex h-8 w-8 items-center justify-center rounded-full border border-line-strong bg-control text-fg transition-colors hover:bg-hover cursor-pointer"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </button>
+                </Tooltip>
+              )}
+
+              {(!isRunBusy || canSendComposer) && (
+                <button
+                  type="button"
+                  onClick={() => void onSendFromComposer(input)}
+                  disabled={!canSendComposer}
+                  title={isRunBusy ? '发送插话（将在下一步处理）' : '发送 (Enter)'}
+                  aria-label="发送"
+                  className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                >
+                  {awaitingSendUploads ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+export function MainChatDrawer({
+  willCollapse = false,
+}: {
+  willCollapse?: boolean;
+}) {
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const activeFolderId = useCanvasStore((s) => s.activeFolderId);
+  const activeFolderName = useCanvasStore((s) => s.activeFolderName);
+  const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const activeCanvasOwnerName = useCanvasStore((s) => s.activeCanvasOwnerName);
+  const activeCanvasPendingRequestId = useCanvasStore((s) => s.activeCanvasPendingRequestId);
+  const activeCanvasTitle = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.title || '当前画布',
+  );
+  const receptionOpen = useCanvasStore((s) => s.receptionOpen);
+  const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
+  const activeThreadId = useCanvasStore((s) => s.activeThreadId);
+  const setActiveThreadId = useCanvasStore((s) => s.setActiveThreadId);
+  const createNewThreadInActiveCanvas = useCanvasStore((s) => s.createNewThreadInActiveCanvas);
+  const renameThreadInActiveCanvas = useCanvasStore((s) => s.renameThreadInActiveCanvas);
+  const deleteThreadInActiveCanvas = useCanvasStore((s) => s.deleteThreadInActiveCanvas);
+  const updateThreadTitle = useCanvasStore((s) => s.updateThreadTitle);
+  const threads = useCanvasStore((s) => s.threads);
+  const addNode = useCanvasStore((s) => s.addNode);
+
+  // Split nodePillSig (id/modality/title/thumb/url/color/lastVerTs ONLY — NO prompt/output.text)
+  // gated on graphMetaVersion so 60–120Hz drags NEVER run this loop.
+  const pillCacheRef = useRef<{ ver: number; key: string }>({ ver: -1, key: '' });
+  const nodePillAndDupKey = useCanvasStore(
+    useCallback((s) => {
+      if (pillCacheRef.current.ver === s.graphMetaVersion) {
+        return pillCacheRef.current.key;
+      }
+      let sig = '';
+      const seenTitles = new Set<string>();
+      let hasDup = false;
+      for (const n of s.nodes) {
+        if (n.hidden) continue;
+        if (n.type === 'mediaNode') {
+          const title = n.data.title;
+          if (title) {
+            if (seenTitles.has(title)) hasDup = true;
+            else seenTitles.add(title);
+          }
+          const thumb = n.data.output?.thumbnail_url || '';
+          const url = n.data.output?.url || '';
+          const versions = n.data.output?.versions;
+          const lastVerTs =
+            versions && versions.length > 0
+              ? (versions[versions.length - 1]?.created_at ?? '')
+              : '';
+          sig += `M:${n.id}:${n.data.modality}:${title}:${thumb}:${url}:${lastVerTs}|`;
+        } else if (n.type === 'groupNode') {
+          const title = n.data.title;
+          if (title) {
+            if (seenTitles.has(title)) hasDup = true;
+            else seenTitles.add(title);
+          }
+          const members = (n.data.memberNodeIds ?? []).join(',');
+          sig += `G:${n.id}:${title}:${n.data.color ?? 'slate'}:${members}|`;
+        }
+      }
+      const key = `${hasDup ? '1' : '0'}\0${sig}`;
+      pillCacheRef.current = { ver: s.graphMetaVersion, key };
+      return key;
+    }, []),
+  );
+  const hasDuplicateNodeTitles = nodePillAndDupKey.startsWith('1\0');
+  const nodePillSig = nodePillAndDupKey.slice(2);
+
+  const dupSelCacheRef = useRef<{ ver: number; sig: string }>({ ver: -1, sig: '' });
+  const dupTitleSelectedSig = useCanvasStore(
+    useCallback(
+      (s) => {
+        if (!hasDuplicateNodeTitles) return '';
+        if (dupSelCacheRef.current.ver === s.graphMetaVersion) {
+          return dupSelCacheRef.current.sig;
+        }
+        let sig = '';
+        for (const n of s.nodes) {
+          if (!n.hidden && n.selected && (n.type === 'mediaNode' || n.type === 'groupNode')) {
+            sig += `${n.id},`;
+          }
+        }
+        dupSelCacheRef.current = { ver: s.graphMetaVersion, sig };
+        return sig;
+      },
+      [hasDuplicateNodeTitles],
+    ),
+  );
+
+  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
+  const isDark = resolvedTheme === 'dark';
+
   const receptionThread = threads.find((th) => th.role === 'reception_desk') ?? threads[0];
   const currentThread = threads.find((th) => th.id === activeThreadId) ?? receptionThread;
-  const messages = currentThread ? (messagesByThread[currentThread.id] ?? []) : [];
+  const currentThreadId = currentThread?.id ?? '';
+  const currentThreadIdRef = useRef(currentThreadId);
+  currentThreadIdRef.current = currentThreadId;
+  const receptionOpenRef = useRef(receptionOpen);
+  receptionOpenRef.current = receptionOpen;
+
+  const messages = useRuntimeStore((s) =>
+    currentThreadId ? (s.messagesByThread[currentThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
+  );
+  const hasMoreOlderMessages = useRuntimeStore((s) =>
+    currentThreadId ? Boolean(s.messagesHasMoreByThread[currentThreadId]) : false,
+  );
+  const loadingOlderMessages = useRuntimeStore((s) =>
+    currentThreadId ? Boolean(s.loadingOlderMessagesByThread[currentThreadId]) : false,
+  );
+  const prependOlderThreadMessages = useRuntimeStore((s) => s.prependOlderThreadMessages);
+  const setLoadingOlderMessages = useRuntimeStore((s) => s.setLoadingOlderMessages);
+  const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
+  const queuedSteers = useRuntimeStore((s) => s.queuedSteers);
+  const currentContextUsage = useRuntimeStore((s) =>
+    currentThreadId ? s.threadContextUsage[currentThreadId] : undefined,
+  );
+  const isCompactHeaderMeter = useRuntimeStore((s) => s.receptionWidth < 390);
+  const taskBoard = useRuntimeStore((s) => s.taskBoard);
+  const activeRunsByThread = useRuntimeStore((s) => s.activeRunsByThread);
+  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
+  const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
+  const reconcileUserMessageId = useRuntimeStore((s) => s.reconcileUserMessageId);
+  const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
+  const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
+  const clearThreadSuggestions = useRuntimeStore((s) => s.clearThreadSuggestions);
+  const markRunMessagesReverted = useRuntimeStore((s) => s.markRunMessagesReverted);
+  const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
+  const removeQueuedSteer = useRuntimeStore((s) => s.removeQueuedSteer);
+  const setThreadContextUsage = useRuntimeStore((s) => s.setThreadContextUsage);
+  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+  const showToast = useRuntimeStore((s) => s.showToast);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
+  const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
+  const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
+  const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
+  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
+
+  const { t } = useI18n();
+
+  const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [headerRenaming, setHeaderRenaming] = useState(false);
+  const [headerRenameText, setHeaderRenameText] = useState('');
+  const [menuRenamingThreadId, setMenuRenamingThreadId] = useState<string | null>(null);
+  const [menuRenameText, setMenuRenameText] = useState('');
+  const [deleteThreadTarget, setDeleteThreadTarget] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+  const [deletingThread, setDeletingThread] = useState(false);
+
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
+  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
+  const [reactionsByMsg, setReactionsByMsg] = useState<Record<string, string[]>>({});
+  const [moreMenuMsgId, setMoreMenuMsgId] = useState<string | null>(null);
+  const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
+  const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
+  const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
+  const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
+  const [compactingThread, setCompactingThread] = useState(false);
+  const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
+  const [busySteerId, setBusySteerId] = useState<string | null>(null);
+
+  const composerBridgeRef = useRef<DrawerComposerBridge | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const autoFollowRef = useRef(true);
+  const isProgrammaticScrollRef = useRef(false);
+  const programmaticScrollTokenRef = useRef(0);
+  const pendingPrependAnchorRef = useRef<{
+    tid: string;
+    anchorIdx: number;
+    willBeVirtualized: boolean;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+  const smoothScrollingToBottomRef = useRef(false);
+  const smoothScrollResetTimerRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const lastMaxScrollTopRef = useRef(0);
+  const pendingAutoScrollRafRef = useRef<number | null>(null);
+  const activeTurnRafRef = useRef<number | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const jumpHighlightTimerRef = useRef<number | null>(null);
+  const jumpScrollEndCleanupRef = useRef<(() => void) | null>(null);
+  const showScrollToBottomRef = useRef(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const updateShowScrollToBottom = useCallback((next: boolean) => {
+    if (showScrollToBottomRef.current === next) return;
+    showScrollToBottomRef.current = next;
+    setShowScrollToBottom(next);
+  }, []);
+  const [activeTurnMsgId, setActiveTurnMsgId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const threadMenuRef = useRef<HTMLDivElement | null>(null);
+  const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
+  const headerRenameDoneRef = useRef(false);
+  const menuRenameInputRef = useRef<HTMLInputElement | null>(null);
+  const headerClickTimerRef = useRef<number | null>(null);
+
+  // Primitive stream indicators ONLY (zero re-renders on token deltas!)
+  const activeStreamMeta = useChatStreamStore((s) => {
+    if (!receptionOpen || !currentThreadId) return '';
+    const st = s.streamingByThread[currentThreadId];
+    if (!st) return '';
+    return `1:${st.runId ?? ''}`;
+  });
+  const hasActiveStreamForThread = activeStreamMeta.length > 0;
+  const activeStreamRunId = hasActiveStreamForThread ? activeStreamMeta.slice(2) || null : null;
+
+  const streamingThreadIdsKey = useChatStreamStore((s) => {
+    if (!receptionOpen || !threadMenuOpen) return '';
+    return Object.keys(s.streamingByThread).sort().join(',');
+  });
+  const streamingThreadIdsSet = useMemo(
+    () => (streamingThreadIdsKey ? new Set(streamingThreadIdsKey.split(',')) : EMPTY_STR_SET),
+    [streamingThreadIdsKey],
+  );
+
+  useEscapeLayer(
+    receptionOpen && Boolean(menuRenamingThreadId),
+    () => {
+      setMenuRenamingThreadId(null);
+      setMenuRenameText('');
+    },
+    LAYERS.INLINE_POPOVER + 2,
+  );
+
+  useEscapeLayer(
+    receptionOpen && headerRenaming,
+    () => {
+      headerRenameDoneRef.current = true;
+      setHeaderRenaming(false);
+      setHeaderRenameText('');
+      return true;
+    },
+    LAYERS.INLINE_POPOVER + 1,
+  );
+
+  const anyInlineMenuOpen = Boolean(threadMenuOpen || reactionPickerMsgId || moreMenuMsgId);
+
+  useEscapeLayer(
+    receptionOpen && anyInlineMenuOpen,
+    () => {
+      setThreadMenuOpen(false);
+      setReactionPickerMsgId(null);
+      setMoreMenuMsgId(null);
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEffect(() => {
+    if (!receptionOpen) {
+      headerRenameDoneRef.current = true;
+      setThreadMenuOpen(false);
+      setReactionPickerMsgId(null);
+      setMoreMenuMsgId(null);
+      setHeaderRenaming(false);
+      setMenuRenamingThreadId(null);
+    }
+  }, [receptionOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (headerClickTimerRef.current) window.clearTimeout(headerClickTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (headerRenaming && headerRenameInputRef.current) {
+      const el = headerRenameInputRef.current;
+      el.focus({ preventScroll: true });
+      el.select();
+    }
+  }, [headerRenaming]);
+
+  useEffect(() => {
+    if (menuRenamingThreadId && menuRenameInputRef.current) {
+      const el = menuRenameInputRef.current;
+      el.focus({ preventScroll: true });
+      el.select();
+    }
+  }, [menuRenamingThreadId]);
+
+  useEffect(() => {
+    if (!threadMenuOpen) {
+      setMenuRenamingThreadId(null);
+      setMenuRenameText('');
+    }
+  }, [threadMenuOpen]);
+
+  // Close drawer header / message popovers on outside click
+  useEffect(() => {
+    if (!anyInlineMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target as Node | null;
+      if (threadMenuOpen && threadMenuRef.current && tgt && !threadMenuRef.current.contains(tgt)) {
+        setThreadMenuOpen(false);
+      }
+      if (reactionPickerMsgId && !(tgt instanceof Element && tgt.closest('[data-msg-react]'))) {
+        setReactionPickerMsgId(null);
+      }
+      if (moreMenuMsgId && !(tgt instanceof Element && tgt.closest('[data-msg-more]'))) {
+        setMoreMenuMsgId(null);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [anyInlineMenuOpen, threadMenuOpen, reactionPickerMsgId, moreMenuMsgId]);
+
+  const { nodesById, nodesByTitle, allMentionableNodes } = useMemo(() => {
+    void nodePillSig;
+    const selectedSet = new Set(
+      dupTitleSelectedSig ? dupTitleSelectedSig.slice(0, -1).split(',') : [],
+    );
+    const byId = new Map<string, LumenNode>();
+    const byTitle = new Map<string, LumenNode>();
+    const titleIdxMap = new Map<string, number>();
+    const mentionable: LumenNode[] = [];
+    const curNodes = useCanvasStore.getState().nodes;
+    for (let idx = 0; idx < curNodes.length; idx += 1) {
+      const n = curNodes[idx];
+      if (n.hidden) continue;
+      if (n.type === 'mediaNode' || n.type === 'groupNode') {
+        byId.set(n.id, n);
+        const title = n.data.title;
+        if (title) {
+          const existing = byTitle.get(title);
+          const existIdx = titleIdxMap.get(title) ?? -1;
+          if (
+            !existing ||
+            shouldPreferNodeForTitle(n, idx, existing, existIdx, selectedSet)
+          ) {
+            byTitle.set(title, n);
+            titleIdxMap.set(title, idx);
+          }
+        }
+        mentionable.push(n);
+      }
+    }
+    return {
+      nodesById: byId,
+      nodesByTitle: byTitle,
+      allMentionableNodes: mentionable,
+    };
+  }, [dupTitleSelectedSig, nodePillSig]);
+
   const hasUserTurns = useMemo(() => messages.some((m) => m.role === 'user'), [messages]);
-  const activeStream = currentThread ? streamingByThread[currentThread.id] : undefined;
-  const currentContextUsage = currentThread ? threadContextUsage[currentThread.id] : undefined;
 
   const currentThreadRun = currentThread ? activeRunsByThread[currentThread.id] : undefined;
-  const threadRunId = currentThreadRun?.runId ?? activeStream?.runId ?? null;
-  const threadRunStatus = currentThreadRun?.status ?? (activeStream ? 'running' : null);
+  const threadRunId = currentThreadRun?.runId ?? activeStreamRunId ?? null;
+  const threadRunStatus = currentThreadRun?.status ?? (hasActiveStreamForThread ? 'running' : null);
 
   const isRunBusy =
     Boolean(threadRunId) &&
@@ -1008,8 +2411,7 @@ export function MainChatDrawer({
       threadRunStatus === 'planning' ||
       threadRunStatus === 'waiting_generation' ||
       threadRunStatus === 'waiting_approval');
-  const isLiveRunBusy = Boolean(activeStream || isRunBusy);
-  const activeRunCost = threadRunId ? runCostByRunId[threadRunId] : undefined;
+  const isLiveRunBusy = Boolean(hasActiveStreamForThread || isRunBusy);
 
   const visibleTaskBoard = useMemo(() => {
     if (!currentThread) return [];
@@ -1057,6 +2459,37 @@ export function MainChatDrawer({
     });
   }, [currentThread, latestThreadRunId, pendingConfirmations, receptionThread?.id]);
 
+  // Dynamic virtualization for long threads (> 45 messages) using @tanstack/react-virtual
+  const isVirtualized = messages.length > VIRTUALIZE_THRESHOLD;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const isVirtualizedRef = useRef(isVirtualized);
+  isVirtualizedRef.current = isVirtualized;
+
+  const getVirtualItemKey = useCallback(
+    (index: number) => messages[index]?.id ?? index,
+    [messages],
+  );
+
+  const rowVirtualizer = useVirtualizer({
+    count: isVirtualized ? messages.length : 0,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 180,
+    overscan: 6,
+    gap: 20,
+    getItemKey: getVirtualItemKey,
+    enabled: isVirtualized && receptionOpen,
+  });
+
+  rowVirtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    if (autoFollowRef.current) return false;
+    const scrollOffset = instance.scrollOffset ?? 0;
+    if (!instance.itemSizeCache.has(item.key)) {
+      return item.start < scrollOffset;
+    }
+    return item.end <= scrollOffset && instance.scrollDirection !== 'backward';
+  };
+
   // Streaming-safe smart auto-scroll:
   // Any upward user scroll (even a single wheel notch, touch drag, scrollbar drag, or jump)
   // immediately disengages auto-follow so streaming deltas never yank the user back down.
@@ -1075,29 +2508,61 @@ export function MainChatDrawer({
     }
   }, []);
 
+  const beginProgrammaticScroll = useCallback((): number => {
+    programmaticScrollTokenRef.current += 1;
+    isProgrammaticScrollRef.current = true;
+    return programmaticScrollTokenRef.current;
+  }, []);
+
+  const endProgrammaticScroll = useCallback((token: number) => {
+    if (programmaticScrollTokenRef.current === token) {
+      isProgrammaticScrollRef.current = false;
+    }
+  }, []);
+
+  const clearJumpScrollEndListener = useCallback(() => {
+    if (jumpScrollEndCleanupRef.current) {
+      jumpScrollEndCleanupRef.current();
+      jumpScrollEndCleanupRef.current = null;
+    }
+  }, []);
+
   const disengageAutoFollow = useCallback(() => {
     cancelPendingAutoScroll();
     clearSmoothScrollGuard();
+    clearJumpScrollEndListener();
+    programmaticScrollTokenRef.current += 1;
     autoFollowRef.current = false;
     isProgrammaticScrollRef.current = false;
-  }, [cancelPendingAutoScroll, clearSmoothScrollGuard]);
+    rowVirtualizer.cancelScroll();
+  }, [
+    cancelPendingAutoScroll,
+    clearJumpScrollEndListener,
+    clearSmoothScrollGuard,
+    rowVirtualizer,
+  ]);
 
   const syncActiveTurnFromScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const userNodes = el.querySelectorAll<HTMLElement>('[data-chat-user-msg-id]');
-    if (userNodes.length === 0) {
-      setActiveTurnMsgId((prev) => (prev === null ? prev : null));
-      return;
-    }
+    const curMsgs = messagesRef.current;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom <= 24) {
-      const lastId = userNodes[userNodes.length - 1]?.dataset.chatUserMsgId ?? null;
-      setActiveTurnMsgId((prev) => (prev === lastId ? prev : lastId));
+      let lastUserId: string | null = null;
+      for (let i = curMsgs.length - 1; i >= 0; i -= 1) {
+        if (curMsgs[i]?.role === 'user') {
+          lastUserId = curMsgs[i].id;
+          break;
+        }
+      }
+      setActiveTurnMsgId((prev) => (prev === lastUserId ? prev : lastUserId));
       return;
     }
+
+    const userNodes = el.querySelectorAll<HTMLElement>('[data-chat-user-msg-id]');
     const containerTop = el.getBoundingClientRect().top;
-    let activeId = userNodes[0]?.dataset.chatUserMsgId ?? null;
+    let activeId: string | null = null;
+
     for (let i = 0; i < userNodes.length; i += 1) {
       const node = userNodes[i];
       const relTop = node.getBoundingClientRect().top - containerTop;
@@ -1107,19 +2572,40 @@ export function MainChatDrawer({
         break;
       }
     }
+
+    if (activeId === null) {
+      if (isVirtualizedRef.current) {
+        const virtualItems = rowVirtualizer.getVirtualItems();
+        const firstIdx = virtualItems[0]?.index ?? 0;
+        for (let i = Math.min(firstIdx, curMsgs.length - 1); i >= 0; i -= 1) {
+          if (curMsgs[i]?.role === 'user') {
+            activeId = curMsgs[i].id;
+            break;
+          }
+        }
+      }
+      if (activeId === null) {
+        activeId = userNodes[0]?.dataset.chatUserMsgId ?? null;
+      }
+    }
+
     setActiveTurnMsgId((prev) => (prev === activeId ? prev : activeId));
-  }, []);
+  }, [rowVirtualizer]);
 
   const scrollFeedToBottom = useCallback(
     (behavior: 'auto' | 'smooth' = 'auto') => {
       const el = scrollContainerRef.current;
       cancelPendingAutoScroll();
+      clearSmoothScrollGuard();
+      clearJumpScrollEndListener();
+      programmaticScrollTokenRef.current += 1;
+      isProgrammaticScrollRef.current = false;
+      rowVirtualizer.cancelScroll();
       autoFollowRef.current = true;
-      setShowScrollToBottom(false);
+      updateShowScrollToBottom(false);
       if (!el) return;
 
       if (behavior === 'smooth') {
-        clearSmoothScrollGuard();
         smoothScrollingToBottomRef.current = true;
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
         // Safety fallback so rapid streaming resumes sticking once smooth animation settles
@@ -1129,12 +2615,13 @@ export function MainChatDrawer({
             smoothScrollingToBottomRef.current = false;
             const cur = scrollContainerRef.current;
             if (cur && autoFollowRef.current) {
-              isProgrammaticScrollRef.current = true;
+              const token = beginProgrammaticScroll();
               cur.scrollTop = cur.scrollHeight;
               lastScrollTopRef.current = cur.scrollTop;
               lastMaxScrollTopRef.current = Math.max(0, cur.scrollHeight - cur.clientHeight);
+              syncActiveTurnFromScroll();
               window.requestAnimationFrame(() => {
-                isProgrammaticScrollRef.current = false;
+                endProgrammaticScroll(token);
               });
             }
           }
@@ -1142,25 +2629,57 @@ export function MainChatDrawer({
         return;
       }
 
-      clearSmoothScrollGuard();
       pendingAutoScrollRafRef.current = window.requestAnimationFrame(() => {
         pendingAutoScrollRafRef.current = null;
         const cur = scrollContainerRef.current;
         if (!cur || !autoFollowRef.current) return;
-        isProgrammaticScrollRef.current = true;
+        const token = beginProgrammaticScroll();
         cur.scrollTop = cur.scrollHeight;
         lastScrollTopRef.current = cur.scrollTop;
         lastMaxScrollTopRef.current = Math.max(0, cur.scrollHeight - cur.clientHeight);
+        syncActiveTurnFromScroll();
         window.requestAnimationFrame(() => {
-          isProgrammaticScrollRef.current = false;
+          endProgrammaticScroll(token);
         });
       });
     },
-    [cancelPendingAutoScroll, clearSmoothScrollGuard],
+    [
+      beginProgrammaticScroll,
+      cancelPendingAutoScroll,
+      clearJumpScrollEndListener,
+      clearSmoothScrollGuard,
+      endProgrammaticScroll,
+      rowVirtualizer,
+      syncActiveTurnFromScroll,
+      updateShowScrollToBottom,
+    ],
   );
+
+  const handleAutoFollowContentGrowth = useCallback(() => {
+    if (!receptionOpenRef.current) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (!autoFollowRef.current) {
+      // Skip synchronous scrollHeight/scrollTop/clientHeight layout reads once button is visible
+      if (showScrollToBottomRef.current) return;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (el.scrollHeight - el.clientHeight > 60 && distanceFromBottom > 96) {
+        updateShowScrollToBottom(true);
+      }
+      return;
+    }
+    if (smoothScrollingToBottomRef.current) return;
+    scrollFeedToBottom('auto');
+  }, [scrollFeedToBottom, updateShowScrollToBottom]);
 
   const handleFeedWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
+      const shouldInterruptJump =
+        !autoFollowRef.current && isProgrammaticScrollRef.current && e.deltaY !== 0;
+      if (shouldInterruptJump) {
+        disengageAutoFollow();
+        return;
+      }
       if (e.deltaY < 0) {
         const el = scrollContainerRef.current;
         if (el && el.scrollHeight > el.clientHeight + 2) {
@@ -1179,7 +2698,14 @@ export function MainChatDrawer({
     (e: React.TouchEvent<HTMLDivElement>) => {
       const startY = touchStartYRef.current;
       const curY = e.touches[0]?.clientY;
-      if (startY !== null && curY !== undefined && curY > startY + 3) {
+      if (startY === null || curY === undefined) return;
+      const shouldInterruptJump =
+        !autoFollowRef.current && isProgrammaticScrollRef.current && Math.abs(curY - startY) > 3;
+      if (shouldInterruptJump) {
+        disengageAutoFollow();
+        return;
+      }
+      if (curY > startY + 3) {
         const el = scrollContainerRef.current;
         if (el && el.scrollHeight > el.clientHeight + 2) {
           disengageAutoFollow();
@@ -1213,7 +2739,7 @@ export function MainChatDrawer({
       if (distanceFromBottom <= 16) {
         clearSmoothScrollGuard();
         autoFollowRef.current = true;
-        setShowScrollToBottom(false);
+        updateShowScrollToBottom(false);
       }
     } else if (!isProgrammaticScrollRef.current) {
       if (el.scrollTop < lastScrollTopRef.current - 2) {
@@ -1234,37 +2760,101 @@ export function MainChatDrawer({
 
     const shouldShowBtn =
       isScrollable && distanceFromBottom > 96 && !smoothScrollingToBottomRef.current;
-    setShowScrollToBottom((prev) => (prev === shouldShowBtn ? prev : shouldShowBtn));
+    updateShowScrollToBottom(shouldShowBtn);
 
-    if (activeTurnRafRef.current === null) {
+    // Skip O(N) DOM active-turn scan during programmatic auto-scroll
+    if (!isProgrammaticScrollRef.current && activeTurnRafRef.current === null) {
       activeTurnRafRef.current = window.requestAnimationFrame(() => {
         activeTurnRafRef.current = null;
         syncActiveTurnFromScroll();
       });
     }
-  }, [clearSmoothScrollGuard, disengageAutoFollow, syncActiveTurnFromScroll]);
+  }, [
+    clearSmoothScrollGuard,
+    disengageAutoFollow,
+    syncActiveTurnFromScroll,
+    updateShowScrollToBottom,
+  ]);
 
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
       const el = scrollContainerRef.current;
       if (!el || !messageId) return;
       disengageAutoFollow();
-      const userNodes = el.querySelectorAll<HTMLElement>('[data-chat-user-msg-id]');
-      let targetEl: HTMLElement | null = null;
-      for (let i = 0; i < userNodes.length; i += 1) {
-        if (userNodes[i]?.dataset.chatUserMsgId === messageId) {
-          targetEl = userNodes[i];
-          break;
+
+      if (isVirtualizedRef.current) {
+        const targetIdx = messagesRef.current.findIndex((msg) => msg.id === messageId);
+        if (targetIdx < 0) return;
+        const token = beginProgrammaticScroll();
+        rowVirtualizer.scrollToIndex(targetIdx, {
+          align: 'start',
+          behavior: 'smooth',
+          onSettled: () => {
+            const after = scrollContainerRef.current;
+            if (after && programmaticScrollTokenRef.current === token) {
+              lastScrollTopRef.current = after.scrollTop;
+              lastMaxScrollTopRef.current = Math.max(0, after.scrollHeight - after.clientHeight);
+            }
+            window.requestAnimationFrame(() => {
+              endProgrammaticScroll(token);
+            });
+          },
+        });
+      } else {
+        const userNodes = el.querySelectorAll<HTMLElement>('[data-chat-user-msg-id]');
+        let targetEl: HTMLElement | null = null;
+        for (let i = 0; i < userNodes.length; i += 1) {
+          if (userNodes[i]?.dataset.chatUserMsgId === messageId) {
+            targetEl = userNodes[i];
+            break;
+          }
+        }
+        if (!targetEl) return;
+
+        const targetTop =
+          targetEl.getBoundingClientRect().top -
+          el.getBoundingClientRect().top +
+          el.scrollTop -
+          16;
+        const clampedTarget = Math.max(
+          0,
+          Math.min(targetTop, Math.max(0, el.scrollHeight - el.clientHeight)),
+        );
+        if (Math.abs(clampedTarget - el.scrollTop) >= 1) {
+          const token = beginProgrammaticScroll();
+          let settled = false;
+          const finishJump = () => {
+            if (settled) return;
+            settled = true;
+            clearJumpScrollEndListener();
+            const after = scrollContainerRef.current;
+            if (after && programmaticScrollTokenRef.current === token) {
+              lastScrollTopRef.current = after.scrollTop;
+              lastMaxScrollTopRef.current = Math.max(0, after.scrollHeight - after.clientHeight);
+            }
+            window.requestAnimationFrame(() => {
+              endProgrammaticScroll(token);
+            });
+          };
+          const hasScrollEnd = 'onscrollend' in window;
+          const onScrollEnd = () => {
+            finishJump();
+          };
+          const fallbackTimer = window.setTimeout(() => {
+            finishJump();
+          }, 600);
+          if (hasScrollEnd) {
+            el.addEventListener('scrollend', onScrollEnd, { once: true });
+          }
+          jumpScrollEndCleanupRef.current = () => {
+            window.clearTimeout(fallbackTimer);
+            if (hasScrollEnd) {
+              el.removeEventListener('scrollend', onScrollEnd);
+            }
+          };
+          el.scrollTo({ top: clampedTarget, behavior: 'smooth' });
         }
       }
-      if (!targetEl) return;
-
-      const targetTop =
-        targetEl.getBoundingClientRect().top -
-        el.getBoundingClientRect().top +
-        el.scrollTop -
-        16;
-      el.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
       setActiveTurnMsgId(messageId);
 
       setHighlightedMsgId(null);
@@ -1279,14 +2869,151 @@ export function MainChatDrawer({
         setHighlightedMsgId(null);
       }, 1300);
     },
-    [disengageAutoFollow],
+    [
+      beginProgrammaticScroll,
+      clearJumpScrollEndListener,
+      disengageAutoFollow,
+      endProgrammaticScroll,
+      rowVirtualizer,
+    ],
   );
+
+  // Cursor-paginated older messages loader (BE-P0-9) preserving scroll offset
+  const handleLoadOlderMessages = useCallback(async () => {
+    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    const tid = currentThreadIdRef.current;
+    if (!originCanvasId || !tid) return;
+    const rt = useRuntimeStore.getState();
+    if (rt.loadingOlderMessagesByThread[tid] || !rt.messagesHasMoreByThread[tid]) return;
+    const beforeId =
+      rt.messagesOldestIdByThread[tid] ?? rt.messagesByThread[tid]?.[0]?.id ?? null;
+
+    setLoadingOlderMessages(tid, true);
+    try {
+      const page = await fetchThreadMessagesApi(originCanvasId, tid, beforeId, 50);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const curRt = useRuntimeStore.getState();
+      const hasLiveRunForThread = Boolean(
+        curRt.activeRunsByThread[tid] || useChatStreamStore.getState().streamingByThread[tid],
+      );
+      const parsed = (page.messages ?? []).map((row) =>
+        parseServerThreadMessage(row, { hasLiveRunForThread }),
+      );
+
+      const prevThreadMsgs = curRt.messagesByThread[tid] ?? [];
+      const anchorMsgId = prevThreadMsgs[0]?.id ?? null;
+      const prevLen = prevThreadMsgs.length;
+      const isViewingTargetThread =
+        currentThreadIdRef.current === tid && receptionOpenRef.current;
+      const el = isViewingTargetThread ? scrollContainerRef.current : null;
+      const prevScrollHeight = el ? el.scrollHeight : 0;
+      const prevScrollTop = el ? el.scrollTop : 0;
+      if (isViewingTargetThread) {
+        disengageAutoFollow();
+      }
+
+      prependOlderThreadMessages(
+        tid,
+        parsed,
+        Boolean(page.has_more),
+        page.oldest_id ?? null,
+      );
+
+      if (currentThreadIdRef.current === tid && receptionOpenRef.current) {
+        const nextThreadMsgs = useRuntimeStore.getState().messagesByThread[tid] ?? [];
+        const addedCount = nextThreadMsgs.length - prevLen;
+        const anchorIdx =
+          anchorMsgId !== null
+            ? nextThreadMsgs.findIndex((m) => m.id === anchorMsgId)
+            : addedCount;
+        const willBeVirtualized = nextThreadMsgs.length > VIRTUALIZE_THRESHOLD;
+
+        if (el && addedCount > 0) {
+          pendingPrependAnchorRef.current = {
+            tid,
+            anchorIdx,
+            willBeVirtualized,
+            prevScrollHeight,
+            prevScrollTop,
+          };
+        } else {
+          pendingPrependAnchorRef.current = null;
+        }
+      }
+    } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      showToast(err instanceof Error ? err.message : '加载更早历史消息失败', 'warning');
+    } finally {
+      setLoadingOlderMessages(tid, false);
+    }
+  }, [
+    activeCanvasId,
+    disengageAutoFollow,
+    prependOlderThreadMessages,
+    setLoadingOlderMessages,
+    showToast,
+  ]);
+
+  // Synchronously restore prepend scroll anchor pre-paint (after useVirtualizer syncs options)
+  useLayoutEffect(() => {
+    const pending = pendingPrependAnchorRef.current;
+    if (!pending) return;
+    pendingPrependAnchorRef.current = null;
+
+    const cur = scrollContainerRef.current;
+    if (!receptionOpen || currentThreadId !== pending.tid || !cur) return;
+
+    if (isVirtualized) {
+      if (pending.anchorIdx <= 0) return;
+      const token = beginProgrammaticScroll();
+      rowVirtualizer.scrollToIndex(pending.anchorIdx, {
+        align: 'start',
+        behavior: 'auto',
+        onSettled: () => {
+          const after = scrollContainerRef.current;
+          if (
+            after &&
+            currentThreadIdRef.current === pending.tid &&
+            programmaticScrollTokenRef.current === token
+          ) {
+            lastScrollTopRef.current = after.scrollTop;
+            lastMaxScrollTopRef.current = Math.max(0, after.scrollHeight - after.clientHeight);
+            syncActiveTurnFromScroll();
+          }
+          window.requestAnimationFrame(() => {
+            endProgrammaticScroll(token);
+          });
+        },
+      });
+    } else {
+      const delta = cur.scrollHeight - pending.prevScrollHeight;
+      if (delta > 0) {
+        const token = beginProgrammaticScroll();
+        cur.scrollTop = pending.prevScrollTop + delta;
+        lastScrollTopRef.current = cur.scrollTop;
+        lastMaxScrollTopRef.current = Math.max(0, cur.scrollHeight - cur.clientHeight);
+        window.requestAnimationFrame(() => {
+          endProgrammaticScroll(token);
+        });
+      }
+    }
+  }, [
+    beginProgrammaticScroll,
+    currentThreadId,
+    endProgrammaticScroll,
+    isVirtualized,
+    messages,
+    receptionOpen,
+    rowVirtualizer,
+    syncActiveTurnFromScroll,
+  ]);
 
   // Cleanup scroll timers/rAFs on unmount
   useEffect(() => {
     return () => {
       cancelPendingAutoScroll();
       clearSmoothScrollGuard();
+      clearJumpScrollEndListener();
       if (activeTurnRafRef.current !== null) {
         window.cancelAnimationFrame(activeTurnRafRef.current);
       }
@@ -1294,94 +3021,73 @@ export function MainChatDrawer({
         window.clearTimeout(jumpHighlightTimerRef.current);
       }
     };
-  }, [cancelPendingAutoScroll, clearSmoothScrollGuard]);
+  }, [cancelPendingAutoScroll, clearJumpScrollEndListener, clearSmoothScrollGuard]);
 
   // Reset scroll follow when switching canvas/thread or re-opening the panel
   useEffect(() => {
-    if (!receptionOpen) return;
-    scrollFeedToBottom('auto');
-    window.requestAnimationFrame(() => syncActiveTurnFromScroll());
-  }, [activeCanvasId, currentThread?.id, receptionOpen, scrollFeedToBottom, syncActiveTurnFromScroll]);
-
-  // Auto-follow live output ONLY while autoFollowRef is explicitly engaged
-  useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    if (!autoFollowRef.current) {
-      // Streaming grew content below the user's current position: reveal scroll-to-bottom button
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (el.scrollHeight - el.clientHeight > 60 && distanceFromBottom > 96) {
-        setShowScrollToBottom((prev) => (prev ? prev : true));
-      }
+    rowVirtualizer.cancelScroll();
+    if (!receptionOpen) {
+      cancelPendingAutoScroll();
+      clearSmoothScrollGuard();
+      clearJumpScrollEndListener();
+      programmaticScrollTokenRef.current += 1;
+      isProgrammaticScrollRef.current = false;
       return;
     }
-    if (smoothScrollingToBottomRef.current) return;
     scrollFeedToBottom('auto');
   }, [
-    messages.length,
-    isRunBusy,
-    threadRunStatus,
-    activeStream?.text,
-    activeStream?.thinking,
-    activeStream?.steps.length,
-    activeStream?.clientActions?.length,
-    activeStream?.suggestions?.length,
-    visibleConfirmations.length,
-    visibleQueuedSteers.length,
+    activeCanvasId,
+    cancelPendingAutoScroll,
+    clearJumpScrollEndListener,
+    clearSmoothScrollGuard,
+    currentThread?.id,
+    receptionOpen,
+    rowVirtualizer,
     scrollFeedToBottom,
   ]);
 
-  // Keep active timeline indicator in sync when messages list updates
+  // Auto-follow non-stream feed updates ONLY while drawer is open and autoFollowRef is engaged
   useEffect(() => {
+    if (!receptionOpen) return;
+    handleAutoFollowContentGrowth();
+  }, [
+    receptionOpen,
+    messages.length,
+    isRunBusy,
+    threadRunStatus,
+    visibleConfirmations.length,
+    visibleQueuedSteers.length,
+    handleAutoFollowContentGrowth,
+  ]);
+
+  const virtualTotalSize = isVirtualized ? rowVirtualizer.getTotalSize() : 0;
+  useEffect(() => {
+    if (
+      !receptionOpen ||
+      !isVirtualized ||
+      !autoFollowRef.current ||
+      smoothScrollingToBottomRef.current
+    ) {
+      return;
+    }
+    scrollFeedToBottom('auto');
+  }, [isVirtualized, receptionOpen, scrollFeedToBottom, virtualTotalSize]);
+
+  // Keep active timeline indicator in sync when messages list updates while open
+  useEffect(() => {
+    if (!receptionOpen || pendingAutoScrollRafRef.current !== null) return;
     syncActiveTurnFromScroll();
-  }, [messages.length, syncActiveTurnFromScroll]);
+  }, [messages.length, receptionOpen, syncActiveTurnFromScroll]);
 
   useEffect(() => {
     if (!canEditActiveCanvas) {
-      stopDictation({ discardPending: true });
       headerRenameDoneRef.current = true;
       setHeaderRenaming(false);
       setMenuRenamingThreadId(null);
       setDeleteThreadTarget(null);
-      setPlusMenuOpen(false);
-      setAgentModelMenuOpen(false);
-      setAgentThinkingMenuOpen(false);
       setMoreMenuMsgId(null);
-      setAtMatch(null);
-      uploadPromisesRef.current.clear();
-      if (attachedFilesRef.current.length > 0) {
-        for (const item of attachedFilesRef.current) {
-          if (item.previewUrl) {
-            URL.revokeObjectURL(item.previewUrl);
-          }
-        }
-        attachedFilesRef.current = [];
-        setAttachedFiles([]);
-      }
     }
-  }, [canEditActiveCanvas, stopDictation]);
-
-  useEffect(() => {
-    if (!canEditActiveCanvas) return;
-    if (receptionOpen && (composerExpandTick > 0 || activeThreadId)) {
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) {
-          setAtMatch(
-            detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current),
-          );
-        }
-        const activeEl = document.activeElement;
-        if (
-          activeEl instanceof HTMLInputElement ||
-          (activeEl instanceof HTMLTextAreaElement && activeEl !== el)
-        ) {
-          return;
-        }
-        el?.focus();
-      });
-    }
-  }, [canEditActiveCanvas, receptionOpen, composerExpandTick, activeThreadId]);
+  }, [canEditActiveCanvas]);
 
   const currentThreadDisplayTitle =
     currentThread?.role === 'reception_desk' && isDefaultReceptionTitle(currentThread.title)
@@ -1813,17 +3519,11 @@ export function MainChatDrawer({
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       removeQueuedSteer(steer.id, { threadId: targetTid, content: steer.content });
       if (restoreToInput) {
-        setInput((prev) =>
-          prev.trim() ? `${prev.trim()}\n${steer.content}` : steer.content,
-        );
-        requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el) {
-            el.focus();
-            const len = el.value.length;
-            el.setSelectionRange(len, len);
-          }
-        });
+        const prevDraft = useRuntimeStore.getState().composerDraft;
+        useRuntimeStore
+          .getState()
+          .setComposerDraft(prevDraft.trim() ? `${prevDraft.trim()}\n${steer.content}` : steer.content);
+        composerBridgeRef.current?.focusTextarea();
       }
     } catch (err) {
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
@@ -1887,154 +3587,6 @@ export function MainChatDrawer({
     }
   };
 
-  const startSingleFileUpload = useCallback(
-    (itemId: string, file: File): Promise<UploadedAssetPayload | null> => {
-      const existing = uploadPromisesRef.current.get(itemId);
-      if (existing) return existing;
-
-      setAttachedFiles((prev) =>
-        prev.map((f) =>
-          f.id === itemId ? { ...f, status: 'uploading', error: undefined } : f,
-        ),
-      );
-
-      const originCanvasId = useCanvasStore.getState().activeCanvasId;
-      const p = uploadAssetApi(file, resolveActiveCanvasUploadSpace())
-        .then((uploaded): UploadedAssetPayload => {
-          if (
-            !unmountedRef.current &&
-            useCanvasStore.getState().activeCanvasId === originCanvasId
-          ) {
-            setAttachedFiles((prev) =>
-              prev.map((f) =>
-                f.id === itemId
-                  ? {
-                      ...f,
-                      status: 'done',
-                      uploadedAsset: uploaded,
-                      error: undefined,
-                    }
-                  : f,
-              ),
-            );
-          }
-          return uploaded;
-        })
-        .catch((err): null => {
-          const errMsg = err instanceof Error ? err.message : '上传素材失败';
-          if (
-            !unmountedRef.current &&
-            useCanvasStore.getState().activeCanvasId === originCanvasId
-          ) {
-            setAttachedFiles((prev) =>
-              prev.map((f) =>
-                f.id === itemId ? { ...f, status: 'error', error: errMsg } : f,
-              ),
-            );
-          }
-          return null;
-        })
-        .finally(() => {
-          uploadPromisesRef.current.delete(itemId);
-        });
-
-      uploadPromisesRef.current.set(itemId, p);
-      return p;
-    },
-    [],
-  );
-
-  const prevCanvasIdRef = useRef(activeCanvasId);
-
-  // Revoke preview URLs and clear pending attachments whenever activeCanvasId switches;
-  // if initial mount transitions from '' -> canvasId, kick off any queued uploads.
-  useEffect(() => {
-    if (prevCanvasIdRef.current === activeCanvasId) return;
-    const hadPrevCanvas = Boolean(prevCanvasIdRef.current);
-    prevCanvasIdRef.current = activeCanvasId;
-
-    if (!hadPrevCanvas && activeCanvasId) {
-      for (const item of attachedFilesRef.current) {
-        if (
-          item.status === 'uploading' &&
-          !item.uploadedAsset &&
-          !uploadPromisesRef.current.has(item.id)
-        ) {
-          void startSingleFileUpload(item.id, item.file);
-        }
-      }
-      return;
-    }
-
-    uploadPromisesRef.current.clear();
-    if (attachedFilesRef.current.length > 0) {
-      for (const item of attachedFilesRef.current) {
-        if (item.previewUrl) {
-          URL.revokeObjectURL(item.previewUrl);
-        }
-      }
-      attachedFilesRef.current = [];
-      setAttachedFiles([]);
-    }
-  }, [activeCanvasId, startSingleFileUpload]);
-
-  const handleAddFiles = (files: File[]) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
-      showToast('当前画布为只读浏览模式', 'warning');
-      return;
-    }
-    if (files.length === 0) return;
-    setPlusMenuOpen(false);
-    const newItems: AttachedComposerFile[] = [];
-    for (const file of files) {
-      const check = validateMediaUploadFile(file);
-      if (!check.ok) {
-        useRuntimeStore
-          .getState()
-          .setComposerBanner({ kind: 'error', text: check.error || '文件校验未通过' });
-        continue;
-      }
-      const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const previewUrl = URL.createObjectURL(file);
-      newItems.push({
-        id,
-        file,
-        modality: check.modality,
-        previewUrl,
-        status: 'uploading',
-      });
-    }
-    if (newItems.length === 0) return;
-
-    setAttachedFiles((prev) => [...prev, ...newItems]);
-    if (activeCanvasId) {
-      for (const item of newItems) {
-        void startSingleFileUpload(item.id, item.file);
-      }
-    }
-  };
-
-  const handleRetryAttachedFile = (fileId: string) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
-      showToast('当前画布为只读浏览模式', 'warning');
-      return;
-    }
-    const target = attachedFilesRef.current.find((f) => f.id === fileId);
-    if (!target || !activeCanvasId) return;
-    void startSingleFileUpload(target.id, target.file);
-  };
-
-  const handleRemoveAttachedFile = (fileId: string) => {
-    uploadPromisesRef.current.delete(fileId);
-    setAttachedFiles((prev) => {
-      const target = prev.find((f) => f.id === fileId);
-      if (target?.previewUrl) {
-        URL.revokeObjectURL(target.previewUrl);
-      }
-      return prev.filter((f) => f.id !== fileId);
-    });
-  };
-
   const pendingLaunchByThreadRef = useRef<Map<string, string>>(new Map());
   const cancelledLaunchIdsRef = useRef<Set<string>>(new Set());
   const sendPromptRef = useRef<
@@ -2058,10 +3610,11 @@ export function MainChatDrawer({
       showToast('当前画布为只读浏览模式', 'warning');
       return false;
     }
-    if (awaitingSendUploads) return false;
-    stopDictation({ discardPending: true });
+    const bridge = composerBridgeRef.current;
+    if (bridge?.getAwaitingSendUploads()) return false;
+    bridge?.stopDictation({ discardPending: true });
 
-    const pendingComposerFiles = fromComposer ? [...attachedFilesRef.current] : [];
+    const pendingComposerFiles = fromComposer && bridge ? [...bridge.getAttachedFiles()] : [];
     if (pendingComposerFiles.some((f) => f.status === 'error')) {
       showToast('有附件上传失败，请点击缩略图重试或移除后再发送', 'warning');
       return false;
@@ -2077,7 +3630,25 @@ export function MainChatDrawer({
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     if (!text || !originCanvasId) return false;
 
-    const baseNodeIds = explicitNodeIds ?? effectiveComposerRefIds;
+    const baseNodeIds =
+      explicitNodeIds ??
+      bridge?.getEffectiveRefIds() ??
+      (() => {
+        const rt = useRuntimeStore.getState();
+        const excludedSet = new Set(rt.excludedSelectedIds);
+        const sel: string[] = [];
+        for (const n of useCanvasStore.getState().nodes) {
+          if (
+            !n.hidden &&
+            n.selected &&
+            (n.type === 'mediaNode' || n.type === 'groupNode') &&
+            !excludedSet.has(n.id)
+          ) {
+            sel.push(n.id);
+          }
+        }
+        return Array.from(new Set([...rt.composerRefNodeIds, ...sel]));
+      })();
     const submittedAnchor =
       retryOpts?.pointAnchor !== undefined
         ? retryOpts.pointAnchor
@@ -2088,10 +3659,15 @@ export function MainChatDrawer({
       retryOpts?.rawAnnotations && retryOpts.rawAnnotations.length > 0
         ? retryOpts.rawAnnotations
         : undefined;
+    const cvsForChars = useCanvasStore.getState();
+    const latestCharacterCards = mergeActiveCharacterCards(
+      cvsForChars.folderCharacterCards,
+      cvsForChars.canvasCharacterCards,
+    );
     const resolvedCharacterIds = resolvePromptCharacterIds(
       text,
-      mergedCharacterCards,
-      fromComposer ? composerCharacterIds : [],
+      latestCharacterCards,
+      fromComposer && bridge ? bridge.getComposerCharacterIds() : [],
       retryOpts?.characterIds,
     );
 
@@ -2115,10 +3691,10 @@ export function MainChatDrawer({
       asset: UploadedAssetPayload;
     }[] = [];
 
-    if (pendingComposerFiles.length > 0) {
+    if (pendingComposerFiles.length > 0 && bridge) {
       const needsWait = pendingComposerFiles.some((f) => !f.uploadedAsset);
       if (needsWait) {
-        setAwaitingSendUploads(true);
+        bridge.setAwaitingSendUploads(true);
       }
       try {
         const results = await Promise.all(
@@ -2126,14 +3702,14 @@ export function MainChatDrawer({
             if (item.uploadedAsset) {
               return { item, asset: item.uploadedAsset };
             }
-            const uploaded = await startSingleFileUpload(item.id, item.file);
+            const uploaded = await bridge.startSingleFileUpload(item.id, item.file);
             return uploaded ? { item, asset: uploaded } : null;
           }),
         );
         if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
           return false;
         }
-        const currentAttachedIds = new Set(attachedFilesRef.current.map((f) => f.id));
+        const currentAttachedIds = new Set(bridge.getAttachedFiles().map((f) => f.id));
         const survivingResults = results.filter((_, idx) =>
           currentAttachedIds.has(pendingComposerFiles[idx].id),
         );
@@ -2156,7 +3732,7 @@ export function MainChatDrawer({
         }
       } finally {
         if (needsWait) {
-          setAwaitingSendUploads(false);
+          bridge.setAwaitingSendUploads(false);
         }
       }
     }
@@ -2233,26 +3809,13 @@ export function MainChatDrawer({
       });
 
       const sentIds = new Set(resolvedAssets.map((r) => r.item.id));
-      setAttachedFiles((prev) => {
-        for (const f of prev) {
-          if (sentIds.has(f.id) && f.previewUrl) {
-            URL.revokeObjectURL(f.previewUrl);
-          }
-        }
-        return prev.filter((f) => !sentIds.has(f.id));
-      });
+      bridge?.consumeUploadedFiles(sentIds);
     }
 
     const boundNodeIds = Array.from(new Set([...baseNodeIds, ...uploadedNodeIds]));
 
     if (fromComposer) {
-      setInput('');
-      setAtMatch(null);
-      setPointAnchor(null);
-      clearExcludedSelectedIds();
-      setComposerCharacterIds([]);
-      mentionedNodeIdsRef.current.clear();
-      clearComposerRefNodes();
+      bridge?.resetAfterComposerSend();
     }
     scrollFeedToBottom('auto');
 
@@ -2465,44 +4028,126 @@ export function MainChatDrawer({
     void handleClientActionRef.current(act, key);
   }, []);
 
-  const showLiveStreamCard = isLiveRunBusy;
-  const liveCostWarn = Boolean(
-    activeRunCost &&
-      activeRunCost.budgetCny &&
-      activeRunCost.budgetCny > 0 &&
-      activeRunCost.spentCny / activeRunCost.budgetCny >= 0.8,
+  const handleApproveRunRef = useRef(handleApproveRun);
+  handleApproveRunRef.current = handleApproveRun;
+  const handleRejectRunRef = useRef(handleRejectRun);
+  handleRejectRunRef.current = handleRejectRun;
+  const handleConfirmRequestRef = useRef(handleConfirmRequest);
+  handleConfirmRequestRef.current = handleConfirmRequest;
+  const handleCompactThreadRef = useRef(handleCompactThread);
+  handleCompactThreadRef.current = handleCompactThread;
+  const handleStopActiveRunRef = useRef(handleStopActiveRun);
+  handleStopActiveRunRef.current = handleStopActiveRun;
+  const handleRecallSteerRef = useRef(handleRecallSteer);
+  handleRecallSteerRef.current = handleRecallSteer;
+  const handleRemoveSteerRef = useRef(handleRemoveSteer);
+  handleRemoveSteerRef.current = handleRemoveSteer;
+
+  const stableApproveRun = useCallback((rid: string, opts?: SelectiveApproveOptions) => {
+    void handleApproveRunRef.current(rid, opts);
+  }, []);
+  const stableRejectRun = useCallback((rid: string) => {
+    void handleRejectRunRef.current(rid);
+  }, []);
+  const stableConfirmRequest = useCallback((runId: string, requestId: string, approve: boolean) => {
+    void handleConfirmRequestRef.current(runId, requestId, approve);
+  }, []);
+  const stableCompactThread = useCallback(() => {
+    void handleCompactThreadRef.current();
+  }, []);
+  const stableStopActiveRun = useCallback(() => {
+    void handleStopActiveRunRef.current();
+  }, []);
+  const stableRecallSteer = useCallback((steer: QueuedSteerItem) => {
+    handleRecallSteerRef.current(steer);
+  }, []);
+  const stableRemoveSteer = useCallback((steer: QueuedSteerItem) => {
+    handleRemoveSteerRef.current(steer);
+  }, []);
+  const stableSendFromComposer = useCallback(
+    (rawText: string) => sendPromptRef.current(rawText, undefined, false, true),
+    [],
   );
-
-  const isCompactComposer = receptionWidth < 380;
-  const activeAgentModelOpt =
-    AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
-  const activeThinkingOpt =
-    AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
-  const activeMediaTierOpt =
-    MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
-    MEDIA_QUALITY_TIER_OPTIONS[0];
-
-  const handleSelectDrawerMediaTier = useCallback(
-    (tier: MediaQualityTier) => {
-      setMediaQualityTier(tier);
-      setMediaTierMenuOpen(false);
-      const curToken = useAuthStore.getState().token;
-      if (curToken) {
-        updateUserPreferencesApi({ media_tier: tier })
-          .then((updated) => {
-            if (useAuthStore.getState().token === curToken) {
-              useAuthStore.getState().setSession(curToken, updated);
-            }
-          })
-          .catch(() => {});
+  const stableInspectLibrary = useCallback(
+    (tab: 'assets' | 'templates' | 'characters') => {
+      if (tab === 'characters') {
+        openCharacterModal(true);
+      } else {
+        openLibraryDrawer(true, tab);
       }
     },
-    [setMediaQualityTier],
+    [openCharacterModal, openLibraryDrawer],
+  );
+  const stableSelectTask = useCallback(
+    (task: { targetNodeId?: string; threadId?: string }) => {
+      if (task.targetNodeId) handleFocusCanvasNode(task.targetNodeId);
+      if (task.threadId) setActiveThreadId(task.threadId);
+    },
+    [handleFocusCanvasNode, setActiveThreadId],
   );
 
-  const canSendComposer =
-    !awaitingSendUploads &&
-    (Boolean(input.trim()) || attachedFiles.some((f) => f.status !== 'error'));
+  const showLiveStreamCard = isLiveRunBusy;
+
+  const renderMessageCardItem = (m: ReceptionMessage, idx: number) => {
+    let nextUserMessage: ReceptionMessage | null = null;
+    for (let j = idx + 1; j < messages.length; j += 1) {
+      const cand = messages[j];
+      if (cand.role === 'system_compacted' || cand.role === 'system_stopped') {
+        continue;
+      }
+      if (cand.role === 'user') {
+        nextUserMessage = cand;
+      }
+      break;
+    }
+    const isLast = idx === messages.length - 1;
+    const hasBusyAction =
+      m.role === 'assistant' &&
+      (Boolean(m.changesetSummary && m.changesetSummary.total > 0 && m.runId && !m.reverted) ||
+        Boolean(
+          m.clientActions?.some(
+            (a) => a.action === 'ask_specs' || a.action === 'compare_candidates',
+          ),
+        ) ||
+        (!m.isError &&
+          (m.errorCode === 'step_limit_reached' || m.errorCode === 'loop_breaker')));
+
+    return (
+      <ChatMessageCard
+        key={m.id}
+        message={m}
+        prevMessage={idx > 0 ? messages[idx - 1] : null}
+        nextMessage={nextUserMessage}
+        isLastMessage={isLast}
+        showLiveStreamCard={isLast ? showLiveStreamCard : false}
+        readOnly={!canEditActiveCanvas}
+        nodesById={nodesById}
+        nodesByTitle={nodesByTitle}
+        copiedId={copiedId === m.id ? copiedId : null}
+        summaryOpen={Boolean(openThinkingIds[m.id])}
+        reactions={reactionsByMsg[m.id] ?? EMPTY_REACTIONS}
+        reactionPickerOpen={reactionPickerMsgId === m.id}
+        moreMenuOpen={moreMenuMsgId === m.id}
+        isRunBusy={hasBusyAction ? isRunBusy : false}
+        isThisRunActive={Boolean(m.runId && threadRunId === m.runId)}
+        isReverting={Boolean(m.runId && revertingRunId === m.runId)}
+        downloadingActionKey={m.clientActions?.length ? downloadingActionKey : null}
+        onToggleSummary={handleToggleSummary}
+        onFocusNode={handleFocusCanvasNode}
+        onPreviewNode={handlePreviewCanvasNode}
+        onCopyText={handleCopyText}
+        onToggleReaction={handleToggleReaction}
+        onToggleReactionPicker={handleToggleReactionPicker}
+        onToggleMoreMenu={handleToggleMoreMenu}
+        onCloseMoreMenu={handleCloseMoreMenu}
+        onSaveAsTextNode={handleSaveAsTextNode}
+        onSendPrompt={handleCardSendPrompt}
+        onRevertRun={handleCardRevertRun}
+        onOpenSettings={handleOpenSettings}
+        onClientAction={handleCardClientAction}
+      />
+    );
+  };
 
   return (
     <aside
@@ -2514,21 +4159,6 @@ export function MainChatDrawer({
       {isLiveRunBusy && (
         <div className="lumen-run-sweep pointer-events-none absolute inset-x-0 top-0 z-20 h-[2px]" />
       )}
-
-      <input
-        ref={fileUploadRef}
-        type="file"
-        multiple
-        accept="image/*,video/*,audio/*"
-        className="hidden"
-        onChange={(e) => {
-          const picked = Array.from(e.target.files ?? []);
-          if (picked.length > 0) {
-            handleAddFiles(picked);
-          }
-          e.target.value = '';
-        }}
-      />
 
       {/* Top Header: Session Switcher + Running Dot | ContextMeter + Memory + New Session + Collapse */}
       <header className="flex h-[48px] shrink-0 items-center justify-between gap-1.5 border-b border-line px-3">
@@ -2621,9 +4251,8 @@ export function MainChatDrawer({
                       const active = th.id === currentThread?.id;
                       const isRenamingRow = menuRenamingThreadId === th.id;
                       const thRun = activeRunsByThread[th.id];
-                      const thStream = streamingByThread[th.id];
                       const isThreadSpinning =
-                        Boolean(thStream) ||
+                        streamingThreadIdsSet.has(th.id) ||
                         thRun?.status === 'running' ||
                         thRun?.status === 'planning' ||
                         thRun?.status === 'waiting_generation';
@@ -2817,8 +4446,8 @@ export function MainChatDrawer({
               usage={currentContextUsage}
               isRunBusy={isRunBusy}
               compacting={compactingThread}
-              compact={receptionWidth < 390}
-              onCompact={() => void handleCompactThread()}
+              compact={isCompactHeaderMeter}
+              onCompact={stableCompactThread}
             />
           )}
 
@@ -2883,121 +4512,118 @@ export function MainChatDrawer({
             </div>
           ) : (
             <div className="space-y-5">
-              {messages.map((m, idx) => {
-                let nextUserMessage: (typeof messages)[number] | null = null;
-                for (let j = idx + 1; j < messages.length; j += 1) {
-                  const cand = messages[j];
-                  if (cand.role === 'system_compacted' || cand.role === 'system_stopped') {
-                    continue;
-                  }
-                  if (cand.role === 'user') {
-                    nextUserMessage = cand;
-                  }
-                  break;
-                }
-                const isLast = idx === messages.length - 1;
-                const card = (
-                  <ChatMessageCard
-                    key={m.id}
-                    message={m}
-                    prevMessage={idx > 0 ? messages[idx - 1] : null}
-                    nextMessage={nextUserMessage}
-                    isLastMessage={isLast}
-                    showLiveStreamCard={isLast ? showLiveStreamCard : false}
-                    readOnly={!canEditActiveCanvas}
-                    nodesById={nodesById}
-                    nodesByTitle={nodesByTitle}
-                    copiedId={copiedId === m.id ? copiedId : null}
-                    summaryOpen={Boolean(openThinkingIds[m.id])}
-                    reactions={reactionsByMsg[m.id] ?? EMPTY_REACTIONS}
-                    reactionPickerOpen={reactionPickerMsgId === m.id}
-                    moreMenuOpen={moreMenuMsgId === m.id}
-                    isRunBusy={isRunBusy}
-                    activeRunId={threadRunId}
-                    revertingRunId={revertingRunId}
-                    downloadingActionKey={m.clientActions?.length ? downloadingActionKey : null}
-                    onToggleSummary={handleToggleSummary}
-                    onFocusNode={handleFocusCanvasNode}
-                    onPreviewNode={handlePreviewCanvasNode}
-                    onCopyText={handleCopyText}
-                    onToggleReaction={handleToggleReaction}
-                    onToggleReactionPicker={handleToggleReactionPicker}
-                    onToggleMoreMenu={handleToggleMoreMenu}
-                    onCloseMoreMenu={handleCloseMoreMenu}
-                    onSaveAsTextNode={handleSaveAsTextNode}
-                    onSendPrompt={handleCardSendPrompt}
-                    onRevertRun={handleCardRevertRun}
-                    onOpenSettings={handleOpenSettings}
-                    onClientAction={handleCardClientAction}
-                  />
-                );
-                if (m.role !== 'user') return card;
-                return (
-                  <div
-                    key={m.id}
-                    data-chat-user-msg-id={m.id}
-                    className={
-                      highlightedMsgId === m.id ? 'lumen-chat-jump-highlight' : undefined
-                    }
+              {hasMoreOlderMessages && messages.length > 0 && (
+                <div className="flex justify-center pb-1">
+                  <button
+                    type="button"
+                    disabled={loadingOlderMessages}
+                    onClick={() => void handleLoadOlderMessages()}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-control/85 px-3 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
                   >
-                    {card}
-                  </div>
-                );
-              })}
-
-              {showLiveStreamCard && (
-                <LiveStreamProgressCard
-                  threadRunStatus={threadRunStatus}
-                  threadRunId={threadRunId}
-                  activeStream={activeStream}
-                  activeRunCost={activeRunCost}
-                  liveCostWarn={liveCostWarn}
-                  liveThinkingOpen={liveThinkingOpen}
-                  onToggleLiveThinking={() => setLiveThinkingOpen((v) => !v)}
-                  showTaskBoardInCurrent={showTaskBoardInCurrent}
-                  approvingRunId={approvingRunId}
-                  rejectingRunId={rejectingRunId}
-                  onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
-                  onRejectRun={(rid) => void handleRejectRun(rid)}
-                  nodesById={nodesById}
-                  nodesByTitle={nodesByTitle}
-                  onFocusNode={handleFocusCanvasNode}
-                  onPreviewNode={handlePreviewCanvasNode}
-                  onSendPrompt={handleCardSendPrompt}
-                  onOpenSettings={handleOpenSettings}
-                  visibleQueuedSteers={visibleQueuedSteers}
-                  busySteerId={busySteerId}
-                  onRecallSteer={handleRecallSteer}
-                  onRemoveSteer={handleRemoveSteer}
-                  readOnly={!canEditActiveCanvas}
-                  renderLiveClientActions={() => (
-                    <ClientActionButtons
-                      actions={activeStream?.clientActions ?? []}
-                      keyPrefix="live"
-                      downloadingActionKey={downloadingActionKey}
-                      onClientAction={(act, key) => void handleClientAction(act, key)}
-                      readOnly={!canEditActiveCanvas}
-                    />
-                  )}
-                />
+                    {loadingOlderMessages ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                        <span>正在加载更早的对话...</span>
+                      </>
+                    ) : (
+                      <span>加载更早的对话</span>
+                    )}
+                  </button>
+                </div>
               )}
+
+              {isVirtualized ? (
+                <div
+                  style={{
+                    height: `${rowVirtualizer.getTotalSize()}px`,
+                    width: '100%',
+                    position: 'relative',
+                  }}
+                >
+                  {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                    const idx = virtualRow.index;
+                    const m = messages[idx];
+                    if (!m) return null;
+                    const hasElevatedPopover =
+                      reactionPickerMsgId === m.id || moreMenuMsgId === m.id;
+                    return (
+                      <div
+                        key={virtualRow.key}
+                        data-index={idx}
+                        ref={rowVirtualizer.measureElement}
+                        data-chat-user-msg-id={m.role === 'user' ? m.id : undefined}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          transform: `translateY(${virtualRow.start}px)`,
+                          zIndex: hasElevatedPopover ? LAYERS.INLINE_POPOVER : undefined,
+                        }}
+                        className={
+                          m.role === 'user' && highlightedMsgId === m.id
+                            ? 'lumen-chat-jump-highlight'
+                            : undefined
+                        }
+                      >
+                        {renderMessageCardItem(m, idx)}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                messages.map((m, idx) => {
+                  const card = renderMessageCardItem(m, idx);
+                  if (m.role !== 'user') return card;
+                  return (
+                    <div
+                      key={m.id}
+                      data-chat-user-msg-id={m.id}
+                      className={
+                        highlightedMsgId === m.id ? 'lumen-chat-jump-highlight' : undefined
+                      }
+                    >
+                      {card}
+                    </div>
+                  );
+                })
+              )}
+
+              <LiveStreamSection
+                receptionOpen={receptionOpen}
+                currentThreadId={currentThreadId}
+                isRunBusy={isRunBusy}
+                threadRunStatus={threadRunStatus}
+                threadRunId={threadRunId}
+                showTaskBoardInCurrent={showTaskBoardInCurrent}
+                approvingRunId={approvingRunId}
+                rejectingRunId={rejectingRunId}
+                onApproveRun={stableApproveRun}
+                onRejectRun={stableRejectRun}
+                nodesById={nodesById}
+                nodesByTitle={nodesByTitle}
+                onFocusNode={handleFocusCanvasNode}
+                onPreviewNode={handlePreviewCanvasNode}
+                onSendPrompt={handleCardSendPrompt}
+                onOpenSettings={handleOpenSettings}
+                visibleQueuedSteers={visibleQueuedSteers}
+                busySteerId={busySteerId}
+                onRecallSteer={stableRecallSteer}
+                onRemoveSteer={stableRemoveSteer}
+                downloadingActionKey={downloadingActionKey}
+                onClientAction={handleCardClientAction}
+                readOnly={!canEditActiveCanvas}
+                onStreamContentChange={handleAutoFollowContentGrowth}
+              />
 
               <DrawerDeleteConfirmationCards
                 confirmations={visibleConfirmations}
                 confirmingRequestId={confirmingRequestId}
                 readOnly={!canEditActiveCanvas}
                 folderCanEdit={activeFolderCanEdit}
-                onInspectLibrary={(tab) => {
-                  if (tab === 'characters') {
-                    openCharacterModal(true);
-                  } else {
-                    openLibraryDrawer(true, tab);
-                  }
-                }}
+                onInspectLibrary={stableInspectLibrary}
                 onFocusNode={handleFocusCanvasNode}
-                onConfirmRequest={(runId, requestId, approve) =>
-                  void handleConfirmRequest(runId, requestId, approve)
-                }
+                onConfirmRequest={stableConfirmRequest}
               />
 
               {showTaskBoardInCurrent && (
@@ -3010,13 +4636,10 @@ export function MainChatDrawer({
                   approvingRunId={approvingRunId}
                   rejectingRunId={rejectingRunId}
                   readOnly={!canEditActiveCanvas}
-                  onStopRun={() => void handleStopActiveRun()}
-                  onSelectTask={(task) => {
-                    if (task.targetNodeId) handleFocusCanvasNode(task.targetNodeId);
-                    if (task.threadId) setActiveThreadId(task.threadId);
-                  }}
-                  onApproveRun={(rid, opts) => void handleApproveRun(rid, opts)}
-                  onRejectRun={(rid) => void handleRejectRun(rid)}
+                  onStopRun={stableStopActiveRun}
+                  onSelectTask={stableSelectTask}
+                  onApproveRun={stableApproveRun}
+                  onRejectRun={stableRejectRun}
                 />
               )}
             </div>
@@ -3057,656 +4680,27 @@ export function MainChatDrawer({
         )}
       </div>
 
-      {/* Bottom Composer Card (or Read-Only Bar) */}
-      <div className="shrink-0 px-3 pt-1.5 pb-3">
-        {receptionOpen && memorySavedBanner && (
-          <div className="lumen-anim-pill-float mb-2 flex items-center justify-between gap-2 rounded-[8px] border border-accent/25 bg-accent-soft px-3 py-1.5 text-[12px] text-fg">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <Brain className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
-              <span className="shrink-0 font-medium text-accent">
-                {getMemoryScopeBannerLabel(memorySavedBanner.scope)}：
-              </span>
-              <span className="truncate text-fg">{memorySavedBanner.memory.text}</span>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              {(memorySavedBanner.scope === 'user' ||
-                (canEditActiveCanvas &&
-                  (memorySavedBanner.scope !== 'project' || activeFolderCanEdit))) && (
-                <button
-                  type="button"
-                  onClick={() => void undoSavedMemory(memorySavedBanner)}
-                  className="font-medium text-fg hover:underline cursor-pointer"
-                >
-                  撤销
-                </button>
-              )}
-              <button
-                type="button"
-                title="关闭"
-                onClick={() => setMemorySavedBanner(null)}
-                className="text-fg-muted hover:text-fg cursor-pointer"
-              >
-                <X className="h-3 w-3" strokeWidth={1.75} />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {!canEditActiveCanvas ? (
-          <div className="flex flex-col gap-2.5 rounded-[12px] border border-warn/30 bg-panel px-3.5 py-3 text-[12px] text-fg shadow-lm-sm">
-            <div className="flex items-start gap-2">
-              <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />
-              <p className="leading-relaxed text-fg-muted">
-                当前为只读浏览模式，可查看完整会话记录与画布节点详情。
-              </p>
-            </div>
-            <div className="flex items-center justify-end">
-              {activeCanvasPendingRequestId ? (
-                <span className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/12 px-2.5 py-1 text-[11px] font-medium text-warn">
-                  等待作者审批中…
-                </span>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => {
-                    if (!activeCanvasId) return;
-                    openRequestEditModal({
-                      resourceType: 'canvas',
-                      resourceId: activeCanvasId,
-                      resourceTitle: activeCanvasTitle,
-                      folderId: activeFolderId,
-                      folderName: activeFolderName,
-                      ownerName: activeCanvasOwnerName,
-                    });
-                  }}
-                >
-                  申请编辑权限
-                </Button>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div
-            ref={composerBoxRef}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOverInput(true);
-            }}
-            onDragLeave={() => setDragOverInput(false)}
-            onDrop={(e) => {
-              setDragOverInput(false);
-              const dropped = Array.from(e.dataTransfer?.files ?? []).filter(
-                (f) =>
-                  f.type.startsWith('image/') ||
-                  f.type.startsWith('video/') ||
-                  f.type.startsWith('audio/'),
-              );
-              if (dropped.length > 0) {
-                e.preventDefault();
-                e.stopPropagation();
-                handleAddFiles(dropped);
-              }
-            }}
-            className={`relative flex flex-col gap-2 rounded-[20px] border bg-panel px-3.5 pt-3 pb-2.5 shadow-lm-sm transition-[border-color,box-shadow] duration-150 focus-within:border-accent/55 focus-within:ring-3 focus-within:ring-accent-ring ${
-              dragOverInput
-                ? 'border-accent bg-accent-soft/40 ring-3 ring-accent-ring'
-                : 'border-line-strong/85'
-            }`}
-          >
-            {receptionOpen && atMatch && mentionCandidates.length > 0 ? (
-              <AtMentionMenu
-                candidates={mentionCandidates}
-                query={atMatch.query}
-                activeIndex={atActiveIdx}
-                onSelect={handleSelectMentionNode}
-                onHoverIndex={setAtActiveIdx}
-                onDismiss={() => setAtMatch(null)}
-                className="absolute bottom-full left-0 mb-2 max-w-full"
-              />
-            ) : receptionOpen && slashCandidates.length > 0 ? (
-              <SlashCommandMenu
-                commands={slashCandidates}
-                activeIndex={slashActiveIdx}
-                onSelect={handleSelectSlashCommand}
-                onHoverIndex={setSlashActiveIdx}
-                onDismiss={() => setSlashDismissedForInput(input)}
-                className="absolute bottom-full left-0 mb-2 max-w-full"
-              />
-            ) : null}
-
-            <ComposerAttachmentStrip
-              effectiveRefIds={effectiveComposerRefIds}
-              selectedCanvasIds={selectedCanvasIds}
-              composerRefNodeIds={composerRefNodeIds}
-              nodesById={nodesById}
-              attachedFiles={attachedFiles}
-              pointAnchor={pointAnchor}
-              onFocusNode={handleFocusCanvasNode}
-              onRemoveRefChip={handleRemoveDrawerRefChip}
-              onRetryFile={handleRetryAttachedFile}
-              onRemoveFile={handleRemoveAttachedFile}
-              onClearPointAnchor={() => setPointAnchor(null)}
-            />
-
-            <textarea
-              ref={textareaRef}
-              data-reception-input="true"
-              value={input}
-              onPaste={(e) => {
-                const items = Array.from(e.clipboardData?.items ?? []);
-                const mediaFiles: File[] = [];
-                for (const it of items) {
-                  if (
-                    it.kind === 'file' &&
-                    (it.type.startsWith('image/') ||
-                      it.type.startsWith('video/') ||
-                      it.type.startsWith('audio/'))
-                  ) {
-                    const f = it.getAsFile();
-                    if (f) mediaFiles.push(f);
-                  }
-                }
-                if (mediaFiles.length > 0) {
-                  e.preventDefault();
-                  handleAddFiles(mediaFiles);
-                }
-              }}
-              onChange={(e) => {
-                const v = e.target.value;
-                setInput(v);
-                setSlashDismissedForInput(null);
-                setSlashActiveIdx(0);
-                setAtMatch(
-                  detectAtMentionAtCursor(v, e.target.selectionStart, {
-                    nodes: allMentionableNodes,
-                    characterCards: mergedCharacterCards,
-                  }),
-                );
-                setAtActiveIdx(0);
-              }}
-              onKeyUp={(e) => {
-                if (
-                  e.key === 'ArrowLeft' ||
-                  e.key === 'ArrowRight' ||
-                  e.key === 'Home' ||
-                  e.key === 'End'
-                ) {
-                  setAtMatch(
-                    detectAtMentionAtCursor(
-                      e.currentTarget.value,
-                      e.currentTarget.selectionStart,
-                      {
-                        nodes: allMentionableNodes,
-                        characterCards: mergedCharacterCards,
-                      },
-                    ),
-                  );
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
-
-                if (atMatch && mentionCandidates.length > 0) {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setAtActiveIdx((i) => (i + 1) % mentionCandidates.length);
-                    return;
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setAtActiveIdx(
-                      (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
-                    );
-                    return;
-                  }
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const chosen =
-                      mentionCandidates[
-                        Math.min(Math.max(0, atActiveIdx), mentionCandidates.length - 1)
-                      ];
-                    if (chosen) handleSelectMentionNode(chosen);
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setAtMatch(null);
-                    return;
-                  }
-                }
-
-                if (!atMatch && slashCandidates.length > 0) {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setSlashActiveIdx((i) => (i + 1) % slashCandidates.length);
-                    return;
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setSlashActiveIdx(
-                      (i) => (i - 1 + slashCandidates.length) % slashCandidates.length,
-                    );
-                    return;
-                  }
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const chosen =
-                      slashCandidates[
-                        Math.min(Math.max(0, slashActiveIdx), slashCandidates.length - 1)
-                      ];
-                    if (chosen) handleSelectSlashCommand(chosen);
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setSlashDismissedForInput(input);
-                    return;
-                  }
-                }
-
-                if (e.defaultPrevented) return;
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void sendPrompt(input, undefined, false, true);
-                }
-              }}
-              rows={2}
-              placeholder={
-                isRunBusy
-                  ? '运行中，可输入插话补充指令...'
-                  : '继续描述，输入 / 调用技能，@ 引用节点'
-              }
-              className="min-h-[40px] max-h-[140px] w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
-            />
-
-            <div className="flex items-center justify-between gap-1.5 pt-0.5">
-              <div className="flex min-w-0 flex-1 items-center gap-1">
-                {/* '+' Reference & Character Menu */}
-                <div ref={plusMenuRef} className="relative shrink-0">
-                  {plusMenuOpen && (
-                    <div
-                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-52 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPlusMenuOpen(false);
-                          startRefPickSession({
-                            targetNodeId: '__reception__',
-                            targetTitle: currentThread?.title || '当前会话',
-                            allowedModalities: ['text', 'image', 'video', 'audio'],
-                            initialSelectedIds: composerRefNodeIds,
-                            onConfirmIds: (ids) => setComposerRefNodes(ids),
-                          });
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
-                      >
-                        <SquareDashedMousePointer
-                          className="h-4 w-4 shrink-0 text-fg-muted"
-                          strokeWidth={1.75}
-                        />
-                        <span>在画布选择参考节点</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => fileUploadRef.current?.click()}
-                        className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
-                      >
-                        <Upload className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                        <span>上传本地图片/音视频</span>
-                      </button>
-                      <div className="my-1 border-t border-line" />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPlusMenuOpen(false);
-                          openCharacterModal(true);
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
-                      >
-                        <span className="inline-flex items-center gap-2.5">
-                          <UserRound
-                            className="h-4 w-4 shrink-0 text-fg-muted"
-                            strokeWidth={1.75}
-                          />
-                          <span>角色资产卡 (@角色)</span>
-                        </span>
-                        {mergedCharacterCards.length > 0 && (
-                          <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono text-[11px] leading-none text-fg-muted tabular-nums">
-                            {mergedCharacterCards.length}
-                          </span>
-                        )}
-                      </button>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlusMenuOpen((v) => !v);
-                      setAgentModelMenuOpen(false);
-                      setAgentThinkingMenuOpen(false);
-                    }}
-                    title="添加参考或管理角色卡"
-                    className={`flex h-[26px] w-[26px] items-center justify-center rounded-full border transition-colors cursor-pointer ${
-                      plusMenuOpen
-                        ? 'border-line-strong bg-control text-fg'
-                        : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
-                    }`}
-                  >
-                    <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  </button>
-                </div>
-
-                {/* Agent Base Model Chip */}
-                <div ref={agentModelMenuRef} className="relative min-w-0">
-                  {agentModelMenuOpen && (
-                    <div
-                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-56 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
-                    >
-                      {AGENT_MODEL_OPTIONS.map((opt) => {
-                        const isSelected = opt.id === agentModel;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => {
-                              setAgentModel(opt.id);
-                              setAgentModelMenuOpen(false);
-                            }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                              isSelected ? 'bg-control' : 'hover:bg-hover'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div
-                                className={`truncate text-[12px] text-fg ${
-                                  isSelected ? 'font-semibold' : 'font-medium'
-                                }`}
-                              >
-                                {opt.label}
-                              </div>
-                              <div className="mt-0.5 truncate text-[11px] text-fg-faint">
-                                {opt.desc}
-                              </div>
-                            </div>
-                            {isSelected && (
-                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAgentModelMenuOpen((v) => !v);
-                      setAgentThinkingMenuOpen(false);
-                      setMediaTierMenuOpen(false);
-                      setPlusMenuOpen(false);
-                    }}
-                    title={`Agent 底座模型：${activeAgentModelOpt.label}`}
-                    className="inline-flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
-                  >
-                    <span className="truncate">
-                      {isCompactComposer ? activeAgentModelOpt.shortLabel : activeAgentModelOpt.label}
-                    </span>
-                    <ChevronDown
-                      className={`h-3 w-3 shrink-0 opacity-70 transition-transform ${
-                        agentModelMenuOpen ? 'rotate-180' : ''
-                      }`}
-                      strokeWidth={1.75}
-                    />
-                  </button>
-                </div>
-
-                {/* Official DeepSeek Thinking Intensity Chip */}
-                <div ref={agentThinkingMenuRef} className="relative shrink-0">
-                  {agentThinkingMenuOpen && (
-                    <div
-                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-40 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
-                    >
-                      {AGENT_THINKING_OPTIONS.map((opt) => {
-                        const isSelected = opt.id === agentThinkingEffort;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => {
-                              setAgentThinkingEffort(opt.id);
-                              setAgentThinkingMenuOpen(false);
-                            }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
-                              isSelected
-                                ? 'bg-control font-semibold text-fg'
-                                : 'text-fg-muted hover:bg-hover hover:text-fg'
-                            }`}
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              {opt.id === 'auto' ? (
-                                <Sparkles className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
-                              ) : opt.id === 'none' ? (
-                                <TimerOff
-                                  className="h-3.5 w-3.5 text-fg-faint"
-                                  strokeWidth={1.75}
-                                />
-                              ) : (
-                                <Timer className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
-                              )}
-                              <span>{opt.label}</span>
-                            </span>
-                            {isSelected && (
-                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAgentThinkingMenuOpen((v) => !v);
-                      setAgentModelMenuOpen(false);
-                      setMediaTierMenuOpen(false);
-                      setPlusMenuOpen(false);
-                    }}
-                    title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
-                    className={`inline-flex h-[26px] items-center rounded-full border border-line bg-control/75 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer ${
-                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
-                    }`}
-                  >
-                    {activeThinkingOpt.id === 'auto' ? (
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
-                    ) : (
-                      <AgentSignalBars bars={activeThinkingOpt.bars} />
-                    )}
-                    {!isCompactComposer && <span>思考 · {activeThinkingOpt.shortLabel}</span>}
-                  </button>
-                </div>
-
-                {/* Media Generation Quality Tier Chip */}
-                <div ref={mediaTierMenuRef} className="relative shrink-0">
-                  {mediaTierMenuOpen && (
-                    <div
-                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
-                    >
-                      {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
-                        const isSelected = opt.id === mediaQualityTier;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => handleSelectDrawerMediaTier(opt.id)}
-                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                              isSelected ? 'bg-control' : 'hover:bg-hover'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div
-                                className={`flex items-center gap-1.5 truncate text-[12px] text-fg ${
-                                  isSelected ? 'font-semibold' : 'font-medium'
-                                }`}
-                              >
-                                {opt.id === 'economy' ? (
-                                  <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
-                                ) : (
-                                  <Sparkles
-                                    className={`h-3.5 w-3.5 shrink-0 ${opt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
-                                    strokeWidth={1.75}
-                                  />
-                                )}
-                                <span>{opt.label}</span>
-                              </div>
-                              <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
-                                {opt.desc}
-                              </div>
-                            </div>
-                            {isSelected && (
-                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMediaTierMenuOpen((v) => !v);
-                      setAgentThinkingMenuOpen(false);
-                      setAgentModelMenuOpen(false);
-                      setPlusMenuOpen(false);
-                    }}
-                    title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
-                    className={`inline-flex h-[26px] items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
-                      isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
-                    } ${
-                      activeMediaTierOpt.id === 'economy'
-                        ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
-                        : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
-                    }`}
-                  >
-                    {activeMediaTierOpt.id === 'economy' ? (
-                      <Zap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                    ) : (
-                      <Sparkles
-                        className={`h-3.5 w-3.5 shrink-0 ${activeMediaTierOpt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
-                        strokeWidth={1.75}
-                      />
-                    )}
-                    {!isCompactComposer && <span>出片 · {activeMediaTierOpt.shortLabel}</span>}
-                  </button>
-                </div>
-
-                {/* Smart Web Search Toggle Chip */}
-                <button
-                  type="button"
-                  aria-pressed={agentWebSearch}
-                  onClick={() => setAgentWebSearch(!agentWebSearch)}
-                  title="开启后支持实时联网搜索与网页抓取（¥0.005/次）"
-                  className={`inline-flex h-[26px] shrink-0 items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
-                    receptionWidth < 420 ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
-                  } ${
-                    agentWebSearch
-                      ? 'border-accent/35 bg-accent-soft text-accent'
-                      : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
-                  }`}
-                >
-                  <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  {receptionWidth >= 420 && <span>联网</span>}
-                </button>
-              </div>
-
-              {/* Bottom-Right Circle-to-Agent, Mic & Send / Stop */}
-              <div className="flex shrink-0 items-center gap-0.5">
-                <Tooltip label="圈画给 Agent" shortcut="A">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      setAgentModelMenuOpen(false);
-                      setAgentThinkingMenuOpen(false);
-                      setAtMatch(null);
-                      setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
-                    }}
-                    aria-label="圈画给 Agent"
-                    className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
-                      canvasToolMode === 'annotate'
-                        ? 'bg-accent-soft text-accent'
-                        : 'text-fg-muted hover:bg-control hover:text-fg'
-                    }`}
-                  >
-                    <SquareDashedMousePointer className="h-4 w-4" strokeWidth={1.75} />
-                  </button>
-                </Tooltip>
-
-                <Tooltip label="语音输入">
-                  <button
-                    type="button"
-                    onClick={toggleDictation}
-                    aria-label="语音输入"
-                    className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
-                      dictating
-                        ? 'bg-danger text-white animate-pulse'
-                        : 'text-fg-muted hover:bg-control hover:text-fg'
-                    }`}
-                  >
-                    <Mic className="h-4 w-4" strokeWidth={1.75} />
-                  </button>
-                </Tooltip>
-
-                {isRunBusy && (
-                  <Tooltip label="停止本次回复">
-                    <button
-                      type="button"
-                      onClick={() => void handleStopActiveRun()}
-                      aria-label="停止本次回复"
-                      className="flex h-8 w-8 items-center justify-center rounded-full border border-line-strong bg-control text-fg transition-colors hover:bg-hover cursor-pointer"
-                    >
-                      <Square className="h-3 w-3 fill-current" />
-                    </button>
-                  </Tooltip>
-                )}
-
-                {(!isRunBusy || canSendComposer) && (
-                  <button
-                    type="button"
-                    onClick={() => void sendPrompt(input, undefined, false, true)}
-                    disabled={!canSendComposer}
-                    title={isRunBusy ? '发送插话（将在下一步处理）' : '发送 (Enter)'}
-                    aria-label="发送"
-                    className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
-                  >
-                    {awaitingSendUploads ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
-                    )}
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
+      {/* Bottom Composer Card (isolated leaf component owning composerDraft & attachments) */}
+      <DrawerComposer
+        activeCanvasId={activeCanvasId}
+        activeFolderId={activeFolderId}
+        activeFolderName={activeFolderName}
+        activeFolderCanEdit={activeFolderCanEdit}
+        canEditActiveCanvas={canEditActiveCanvas}
+        activeCanvasOwnerName={activeCanvasOwnerName}
+        activeCanvasPendingRequestId={activeCanvasPendingRequestId}
+        activeCanvasTitle={activeCanvasTitle}
+        receptionOpen={receptionOpen}
+        currentThreadId={currentThreadId}
+        currentThreadTitle={currentThread?.title || '当前会话'}
+        isRunBusy={isRunBusy}
+        nodesById={nodesById}
+        allMentionableNodes={allMentionableNodes}
+        onFocusNode={handleFocusCanvasNode}
+        onSendFromComposer={stableSendFromComposer}
+        onStopActiveRun={stableStopActiveRun}
+        composerBridgeRef={composerBridgeRef}
+      />
 
       {/* Confirmed Thread Delete Dialog */}
       <ConfirmDialogModal

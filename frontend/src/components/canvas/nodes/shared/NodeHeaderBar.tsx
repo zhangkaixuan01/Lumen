@@ -7,7 +7,6 @@ import {
 import { MODALITY_DOT_COLORS, PIN_SWATCHES } from '@/components/canvas/nodes/shared/nodeConstants';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
-import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { NodeModality, NodeStatus, NodeVersionItem, PinColor } from '@/types/canvas';
@@ -36,9 +35,9 @@ export function NodeLowDetailHeader({
   return (
     <div
       style={{
-        transform: 'scale(var(--lumen-inv-zoom, 1))',
+        bottom: '100%',
         transformOrigin: 'bottom left',
-        bottom: 'calc(100% + calc(6px * var(--lumen-inv-zoom, 1)))',
+        transform: 'scale(var(--lumen-inv-zoom, 1)) translateY(-6px)',
       }}
       className="pointer-events-none absolute left-0.5 flex items-center gap-1.5 whitespace-nowrap text-[12px] text-fg-muted/85 dark:text-fg-faint"
     >
@@ -70,6 +69,8 @@ export interface NodeHeaderBarProps {
   progress: number;
   status: NodeStatus;
   versions: NodeVersionItem[];
+  versionsCount?: number;
+  versionsTrimmed?: boolean;
   activeVersion: number;
   versionMenuOpen: boolean;
   setVersionMenuOpen: (updater: boolean | ((prev: boolean) => boolean)) => void;
@@ -96,6 +97,8 @@ export function NodeHeaderBar({
   progress,
   status,
   versions,
+  versionsCount,
+  versionsTrimmed,
   activeVersion,
   versionMenuOpen,
   setVersionMenuOpen,
@@ -109,50 +112,32 @@ export function NodeHeaderBar({
   const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
   const splitVersionToNewNode = useCanvasStore((s) => s.splitVersionToNewNode);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
-  const unresolvedCommentCount = useCanvasStore((s) => {
-    if (s.currentView !== 'canvas') return 0;
-    const list = s.canvasSettings.comments;
-    if (!list || list.length === 0) return 0;
-    let cnt = 0;
-    for (const c of list) {
-      if (c.node_id === nodeId && !c.resolved) cnt += 1;
-    }
-    return cnt;
-  });
-  const currentUserId = useAuthStore((s) => s.user?.id);
-
-  const [, setExpiryTick] = useState(0);
-  const editingCollabLabel = useRuntimeStore((s) => {
-    const nowSec = Date.now() / 1000;
-    let firstLabel = '';
-    let count = 0;
-    for (const c of s.collaborators) {
-      if (
-        c.editing_node_id === nodeId &&
-        c.user_id !== currentUserId &&
-        nowSec - (c.ts || 0) <= 35
-      ) {
-        if (!firstLabel) {
-          firstLabel = c.nickname || c.username || '协作者';
-        }
-        count += 1;
-      }
-    }
-    if (!firstLabel) return '';
-    return count > 1 ? `${firstLabel} 等 ${count} 人` : firstLabel;
-  });
-
-  useEffect(() => {
-    if (!editingCollabLabel) return;
-    const timer = window.setInterval(() => {
-      setExpiryTick((v) => v + 1);
-    }, 10_000);
-    return () => window.clearInterval(timer);
-  }, [editingCollabLabel]);
+  const unresolvedCommentCount = useCanvasStore((s) =>
+    s.currentView === 'canvas' ? (s.unresolvedCommentCountByNodeId[nodeId] ?? 0) : 0,
+  );
+  const editingCollabLabel = useRuntimeStore((s) => s.editingCollabLabelByNodeId[nodeId] ?? '');
 
   const [titleEditing, setTitleEditing] = useState(false);
   const [localTitle, setLocalTitle] = useState(title || defaultTitle);
   const cancellingRef = useRef(false);
+  const titleEditingRef = useRef(false);
+  const localTitleRef = useRef(title || defaultTitle);
+  const latestServerTitleRef = useRef(title || defaultTitle);
+  const defaultTitleRef = useRef(defaultTitle);
+
+  titleEditingRef.current = titleEditing;
+  localTitleRef.current = localTitle;
+  latestServerTitleRef.current = title || defaultTitle;
+  defaultTitleRef.current = defaultTitle;
+
+  const effectiveVersionCount = Math.max(versions.length, versionsCount ?? 0);
+
+  useEffect(() => {
+    if (!versionMenuOpen) return;
+    if (versionsTrimmed || (versionsCount !== undefined && versionsCount > versions.length)) {
+      void useCanvasStore.getState().loadNodeVersions(nodeId).catch(() => {});
+    }
+  }, [versionMenuOpen, versionsTrimmed, versionsCount, versions.length, nodeId]);
 
   useEffect(() => {
     if (!titleEditing) {
@@ -163,13 +148,26 @@ export function NodeHeaderBar({
   useEffect(() => {
     if (titleEditing && (locked || lockedByAgent)) {
       cancellingRef.current = true;
+      titleEditingRef.current = false;
       setLocalTitle(title || defaultTitle);
       setTitleEditing(false);
     }
   }, [locked, lockedByAgent, title, defaultTitle, titleEditing]);
 
+  useEffect(() => {
+    return () => {
+      if (titleEditingRef.current && !cancellingRef.current) {
+        const clean = localTitleRef.current.trim() || defaultTitleRef.current;
+        if (clean !== latestServerTitleRef.current) {
+          useCanvasStore.getState().updateNodeData(nodeId, { title: clean });
+        }
+      }
+    };
+  }, [nodeId]);
+
   const handleCancelTitle = () => {
     cancellingRef.current = true;
+    titleEditingRef.current = false;
     setLocalTitle(title || defaultTitle);
     setTitleEditing(false);
   };
@@ -177,8 +175,10 @@ export function NodeHeaderBar({
   useEscapeLayer(titleEditing, handleCancelTitle, LAYERS.CONTEXT_PORTAL);
 
   const handleCommitTitle = () => {
+    titleEditingRef.current = false;
     setTitleEditing(false);
-    const clean = localTitle.trim() || defaultTitle;
+    const clean = localTitleRef.current.trim() || defaultTitle;
+    localTitleRef.current = clean;
     setLocalTitle(clean);
     if (clean !== (title || defaultTitle)) {
       updateNodeData(nodeId, { title: clean });
@@ -190,9 +190,9 @@ export function NodeHeaderBar({
       onPointerDown={(e) => e.stopPropagation()}
       onContextMenu={onContextMenu}
       style={{
-        transform: 'scale(var(--lumen-inv-zoom, 1))',
+        bottom: '100%',
         transformOrigin: 'bottom left',
-        bottom: 'calc(100% + calc(6px * var(--lumen-inv-zoom, 1)))',
+        transform: 'scale(var(--lumen-inv-zoom, 1)) translateY(-6px)',
       }}
       className={`nodrag nopan absolute left-0.5 ${versionMenuOpen ? 'z-50' : 'z-10'} flex items-center gap-1.5 whitespace-nowrap text-[12px] transition-colors duration-150 ${
         isSingleSelected ? 'text-fg' : 'text-fg-muted/85 dark:text-fg-faint'
@@ -215,7 +215,11 @@ export function NodeHeaderBar({
           <input
             autoFocus
             value={localTitle}
-            onChange={(e) => setLocalTitle(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              localTitleRef.current = v;
+              setLocalTitle(v);
+            }}
             onBlur={() => {
               if (cancellingRef.current) {
                 cancellingRef.current = false;
@@ -244,7 +248,10 @@ export function NodeHeaderBar({
               e.stopPropagation();
               if (!canEditActiveCanvas || locked || lockedByAgent) return;
               cancellingRef.current = false;
-              setLocalTitle(title || defaultTitle);
+              const initial = title || defaultTitle;
+              localTitleRef.current = initial;
+              titleEditingRef.current = true;
+              setLocalTitle(initial);
               setTitleEditing(true);
             }}
             title={!canEditActiveCanvas || locked || lockedByAgent ? undefined : '双击重命名节点'}
@@ -253,7 +260,7 @@ export function NodeHeaderBar({
             {title || defaultTitle}
           </span>
         )}
-        {versions.length > 1 && (
+        {effectiveVersionCount > 1 && (
           <div data-lumen-popover="version" className="relative">
             <button
               type="button"
@@ -261,7 +268,7 @@ export function NodeHeaderBar({
                 e.stopPropagation();
                 setVersionMenuOpen((v) => !v);
               }}
-              title={`切换历史版本 (共 ${versions.length} 版)`}
+              title={`切换历史版本 (共 ${effectiveVersionCount} 版)`}
               className="nodrag inline-flex items-center rounded-[6px] px-1 py-0.5 text-[12px] font-medium tabular-nums text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
             >
               · v{activeVersion}
@@ -321,7 +328,7 @@ export function NodeHeaderBar({
             <Lock className="h-3 w-3 shrink-0 text-warn" strokeWidth={1.75} />
           </span>
         )}
-        <NodeHeaderAgentBadge agentName={agentName} agentColor={agentColor} />
+        {agentName && <NodeHeaderAgentBadge agentName={agentName} agentColor={agentColor} />}
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">

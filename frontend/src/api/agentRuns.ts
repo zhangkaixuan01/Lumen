@@ -62,6 +62,8 @@ export interface RuntimeSnapshotResponse {
       created_at: string;
     }[]
   >;
+  messages_has_more_by_thread?: Record<string, boolean>;
+  messages_oldest_id_by_thread?: Record<string, string | null>;
   latest_run: {
     id: string;
     thread_id?: string | null;
@@ -145,11 +147,52 @@ export interface RuntimeSnapshotResponse {
 
 export async function fetchCanvasRuntimeSnapshot(
   canvasId: string,
+  opts?: { messagesLimit?: number },
 ): Promise<RuntimeSnapshotResponse> {
-  const res = await fetch(`${API_BASE}/canvases/${canvasId}/runtime-snapshot`, {
-    headers: authHeaders(),
-  });
+  const qs = new URLSearchParams();
+  if (
+    typeof opts?.messagesLimit === 'number' &&
+    Number.isFinite(opts.messagesLimit) &&
+    opts.messagesLimit > 0
+  ) {
+    qs.set('messages_limit', String(Math.round(opts.messagesLimit)));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/runtime-snapshot${suffix}`,
+    {
+      headers: authHeaders(),
+    },
+  );
   if (!res.ok) throw new Error(await parseErrorMessage(res, '加载运行快照失败'));
+  return res.json();
+}
+
+export interface ThreadMessagesPageResponse {
+  messages: RuntimeSnapshotResponse['messages_by_thread'][string];
+  has_more: boolean;
+  oldest_id: string | null;
+}
+
+export async function fetchThreadMessagesApi(
+  canvasId: string,
+  threadId: string,
+  beforeId?: string | null,
+  limit = 50,
+): Promise<ThreadMessagesPageResponse> {
+  const qs = new URLSearchParams();
+  if (beforeId) qs.set('before_id', beforeId);
+  if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
+    qs.set('limit', String(Math.round(limit)));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/threads/${encodeURIComponent(threadId)}/messages${suffix}`,
+    {
+      headers: authHeaders(),
+    },
+  );
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载更早历史消息失败'));
   return res.json();
 }
 
@@ -413,6 +456,7 @@ export interface CanvasStreamLifecycleCallbacks {
   onOpen?: (info: { isReconnect: boolean }) => void;
   onError?: (info: { readyState: number }) => void;
   onFatalStatus?: (status: number) => void;
+  onActivity?: () => void;
 }
 
 export function subscribeCanvasEvents(
@@ -631,14 +675,16 @@ export function subscribeCanvasEvents(
         if (done) break;
         if (closedByCaller || gen !== connectGen) break;
 
+        lifecycle?.onActivity?.();
         buffer += decoder.decode(value, { stream: true });
-        let newlineIdx = buffer.indexOf('\n');
+        let cursor = 0;
+        let newlineIdx = buffer.indexOf('\n', cursor);
         while (newlineIdx !== -1) {
-          const rawLine = buffer.slice(0, newlineIdx);
-          buffer = buffer.slice(newlineIdx + 1);
-          newlineIdx = buffer.indexOf('\n');
+          const rawLine = buffer.slice(cursor, newlineIdx);
+          cursor = newlineIdx + 1;
+          newlineIdx = buffer.indexOf('\n', cursor);
 
-          const line = rawLine.replace(/\r$/, '');
+          const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
           if (line === '') {
             dispatchFrame();
             continue;
@@ -660,6 +706,9 @@ export function subscribeCanvasEvents(
               currentEventId = val;
             }
           }
+        }
+        if (cursor > 0) {
+          buffer = buffer.slice(cursor);
         }
       }
 

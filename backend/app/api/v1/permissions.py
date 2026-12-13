@@ -17,11 +17,13 @@ from app.api.deps import (
     can_manage_folder,
     cancel_user_runs_on_canvases,
     cleanup_resource_permissions,
+    flush_pending_user_revocations,
     get_accessible_canvas,
     has_canvas_access,
     has_folder_access,
     is_team_member_or_owner,
     mark_request_notifications_resolved,
+    queue_user_revocation,
     resolve_canvas_access,
     resolve_canvas_permission_metadata,
     resolve_folder_access,
@@ -385,6 +387,7 @@ async def resolve_edit_permission_request(
                 request_status="rejected",
             )
             await db.commit()
+            await flush_pending_user_revocations(db)
             raise HTTPException(
                 status_code=400,
                 detail="申请人已不在当前团队或资源已移出团队空间",
@@ -494,6 +497,7 @@ async def resolve_edit_permission_request(
             )
         )
         await db.commit()
+        await flush_pending_user_revocations(db)
         await publish_user_notification_event(
             req.requester_user_id,
             {
@@ -573,6 +577,7 @@ async def resolve_edit_permission_request(
         )
     )
     await db.commit()
+    await flush_pending_user_revocations(db)
     await publish_user_notification_event(
         req.requester_user_id,
         {
@@ -906,6 +911,7 @@ async def grant_edit_permission_direct(
         )
 
     await db.commit()
+    await flush_pending_user_revocations(db)
     await db.refresh(grant)
 
     if created_new or resolved_ids:
@@ -1032,6 +1038,7 @@ async def revoke_edit_permission_grant(
         user_id=grantee_id,
         canvas_ids=revoked_cids,
     )
+    queue_user_revocation(db, grantee_id, "permission_revoked")
 
     db.add(
         UserNotification(
@@ -1055,6 +1062,7 @@ async def revoke_edit_permission_grant(
         )
     )
     await db.commit()
+    await flush_pending_user_revocations(db)
     await publish_user_notification_event(
         grantee_id,
         {

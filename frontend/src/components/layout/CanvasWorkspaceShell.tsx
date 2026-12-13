@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '@/styles/canvas-flow.css';
 import { Check, ChevronDown, PanelLeftOpen, Plus, Search } from 'lucide-react';
 import { fetchFolders } from '@/api';
 import { InfiniteCanvas } from '@/components/canvas/InfiniteCanvas';
@@ -7,12 +8,15 @@ import { LumenLogo } from '@/components/common/LumenLogo';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
 import { IconButton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { abortAllWavesForCanvas } from '@/lib/groupWaveManager';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
   clampPanelWidthsToViewport,
+  flushPersistPanelWidths,
   getDefaultReceptionWidth,
   getDefaultSidebarWidth,
   RECEPTION_COLLAPSE_AT,
@@ -349,6 +353,14 @@ export function CanvasWorkspaceShell() {
   const stageMainRef = useRef<HTMLDivElement | null>(null);
   const rightSlotRef = useRef<HTMLDivElement | null>(null);
 
+  // Stop canvas audio playback & abort any running group waves when unmounting the workspace shell
+  useEffect(() => {
+    return () => {
+      useAudioPlaybackStore.getState().stop();
+      abortAllWavesForCanvas(useCanvasStore.getState().activeCanvasId);
+    };
+  }, []);
+
   // Blur any focused control inside Right Agent Panel on collapse so single-key canvas hotkeys never trap
   useEffect(() => {
     if (!receptionOpen) {
@@ -496,6 +508,7 @@ export function CanvasWorkspaceShell() {
         useRuntimeStore.getState().setReceptionWidth(startWidthsRef.current.reception);
         useCanvasStore.getState().setReceptionOpen(false);
       }
+      flushPersistPanelWidths();
     };
 
     window.addEventListener('pointermove', onPointerMove);

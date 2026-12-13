@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.orm import Session
+from sqlalchemy.orm.session import SessionTransactionOrigin
 
 from app.core.config import get_settings
 from app.models import Base
@@ -43,7 +45,7 @@ def get_engine() -> AsyncEngine:
                     Path(raw_path).resolve().parent.mkdir(parents=True, exist_ok=True)
         else:
             kwargs["pool_size"] = 10
-            kwargs["max_overflow"] = 15
+            kwargs["max_overflow"] = 10
             kwargs["pool_recycle"] = 1800
         _engine = create_async_engine(url, **kwargs)
         if is_sqlite:
@@ -74,6 +76,63 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
             expire_on_commit=False,
         )
     return _session_factory
+
+
+_TX_WRITE_TRACKER_INSTALLED = False
+
+
+def _install_tx_write_tracker() -> None:
+    """Track per-transaction writes/locks on all Sessions so `release_readonly_tx` never commits dirty work."""
+    global _TX_WRITE_TRACKER_INSTALLED
+    if _TX_WRITE_TRACKER_INSTALLED:
+        return
+    _TX_WRITE_TRACKER_INSTALLED = True
+
+    @event.listens_for(Session, "after_flush")
+    def _mark_tx_dirty_on_flush(session: Session, _flush_context: Any) -> None:
+        session.info["_tx_has_writes"] = True
+
+    @event.listens_for(Session, "do_orm_execute")
+    def _mark_tx_dirty_on_execute(execute_state: Any) -> None:
+        if (
+            execute_state.is_insert
+            or execute_state.is_update
+            or execute_state.is_delete
+            or not execute_state.is_select
+            or getattr(execute_state.statement, "_for_update_arg", None) is not None
+        ):
+            execute_state.session.info["_tx_has_writes"] = True
+
+    @event.listens_for(Session, "after_transaction_end")
+    def _clear_tx_dirty_on_root_end(session: Session, transaction: Any) -> None:
+        if getattr(transaction, "parent", None) is None and not session.in_transaction():
+            session.info["_tx_has_writes"] = False
+
+
+_install_tx_write_tracker()
+
+
+async def release_readonly_tx(db: AsyncSession) -> bool:
+    """Release an idle read-only transaction before external I/O without expiring ORM state."""
+    if (
+        db.in_transaction()
+        and getattr(db, "is_active", True)
+        and not bool((getattr(db, "info", None) or {}).get("_tx_has_writes"))
+        and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
+    ):
+        sync_sess = getattr(db, "sync_session", None)
+        if sync_sess is not None:
+            if getattr(sync_sess, "_trans_context_manager", None) is not None:
+                return False
+            tx = sync_sess.get_transaction()
+            if (
+                tx is None
+                or getattr(tx, "origin", None) is not SessionTransactionOrigin.AUTOBEGIN
+            ):
+                return False
+        await db.commit()
+        return True
+    return False
 
 
 async def init_db_tables() -> None:
@@ -246,6 +305,118 @@ async def init_db_tables() -> None:
                     "ON user_notifications (recipient_user_id, is_read, created_at DESC)"
                 )
             )
+            # --- 0008 performance indexes (PostgreSQL) ---
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvas_nodes_generating_partial "
+                    "ON canvas_nodes (updated_at) WHERE status = 'generating'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_usage_audit_logs_running_partial "
+                    "ON usage_audit_logs (started_at) WHERE status = 'running'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_usage_audit_logs_folder_started "
+                    "ON usage_audit_logs (folder_id, started_at DESC, id DESC) "
+                    "WHERE folder_id IS NOT NULL"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_active_partial "
+                    "ON agent_runs (status, canvas_id, updated_at DESC) "
+                    "WHERE status IN ('planning','running','waiting_generation','waiting_approval','queued')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_thread_status_created "
+                    "ON agent_runs (thread_id, status, created_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_task_items_active_partial "
+                    "ON task_items (status, assigned_agent, updated_at) "
+                    "WHERE status IN ('pending','ready','running')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_task_items_run_created "
+                    "ON task_items (run_id, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_task_items_running_requester_agent "
+                    "ON task_items ((result_payload->>'requester_user_id'), assigned_agent) "
+                    "WHERE status = 'running'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvases_user_space_updated "
+                    "ON canvases (user_id, space_type, updated_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvases_team_space_updated "
+                    "ON canvases (team_id, space_type, updated_at DESC) "
+                    "WHERE team_id IS NOT NULL"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvases_folder_updated_id "
+                    "ON canvases (folder_id, updated_at DESC, id DESC) "
+                    "WHERE folder_id IS NOT NULL"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_canvas_created_id "
+                    "ON canvas_edges (canvas_id, created_at, id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_edit_perm_req_pending_lookup "
+                    "ON edit_permission_requests (requester_user_id, resource_type, resource_id, created_at DESC) "
+                    "WHERE status = 'pending'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_user_notifications_recipient_created "
+                    "ON user_notifications (recipient_user_id, created_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_user_notifications_edit_req_id "
+                    "ON user_notifications ((payload->>'request_id')) "
+                    "WHERE kind = 'edit_request'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_workflow_templates_team_created "
+                    "ON workflow_templates ((graph_data->>'team_id'), created_at DESC) "
+                    "WHERE space_type = 'team'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_workflow_templates_space_created "
+                    "ON workflow_templates (space_type, created_at DESC)"
+                )
+            )
         elif dialect_name == "sqlite":
             pragma_rows = (await conn.execute(text("PRAGMA table_info(canvas_folders)"))).fetchall()
             col_names = {str(row[1]) for row in pragma_rows}
@@ -387,6 +558,43 @@ async def init_db_tables() -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_user_notifications_recipient_read_created "
                     "ON user_notifications (recipient_user_id, is_read, created_at DESC)"
+                )
+            )
+            # --- 0008 portable B-tree performance indexes (SQLite) ---
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_thread_status_created "
+                    "ON agent_runs (thread_id, status, created_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_task_items_run_created "
+                    "ON task_items (run_id, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvases_user_space_updated "
+                    "ON canvases (user_id, space_type, updated_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_canvas_created_id "
+                    "ON canvas_edges (canvas_id, created_at, id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_user_notifications_recipient_created "
+                    "ON user_notifications (recipient_user_id, created_at DESC)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_workflow_templates_space_created "
+                    "ON workflow_templates (space_type, created_at DESC)"
                 )
             )
 

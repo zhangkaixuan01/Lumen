@@ -52,6 +52,7 @@ import {
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
   flushPendingNodeMutations,
   runWithoutTemporalHistory,
@@ -984,6 +985,7 @@ export function VideoStudioModal() {
                 ref={videoRef}
                 src={activeVideoUrl}
                 controls
+                onPlay={() => useAudioPlaybackStore.getState().stop()}
                 onLoadedMetadata={(e) => syncVideoDurationElement(e.currentTarget)}
                 onDurationChange={(e) => syncVideoDurationElement(e.currentTarget)}
                 onTimeUpdate={(e) => {

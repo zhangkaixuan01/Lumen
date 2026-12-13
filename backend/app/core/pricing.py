@@ -375,18 +375,12 @@ def estimate_generation_cost_cny(
     return 0.0, True
 
 
-def estimate_tokens_from_text(text: str) -> int:
+def estimate_tokens_from_text(text: str | None) -> int:
     if not text:
         return 0
-    cjk = 0
-    cjk_punct = 0
-    for ch in text:
-        if "\u4e00" <= ch <= "\u9fff":
-            cjk += 1
-        elif "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef":
-            cjk_punct += 1
-    other = len(text) - cjk - cjk_punct
-    return max(1, int(cjk * 0.72 + cjk_punct * 0.95 + other * 0.30))
+    ascii_cnt = len(text.encode("ascii", "ignore"))
+    non_ascii = len(text) - ascii_cnt
+    return max(1, int(non_ascii * 0.74 + ascii_cnt * 0.30))
 
 
 @dataclass(frozen=True)

@@ -25,14 +25,16 @@ from app.agents.deps import AgentDeps
 from app.core.events import CanvasEvent
 from app.orchestration.lease import _build_canvas_event, _safe_publish
 
-DELTA_FLUSH_INTERVAL_SEC = 0.075
-DELTA_FLUSH_MIN_CHARS = 16
+DELTA_FLUSH_INTERVAL_SEC = 0.08
+DELTA_FLUSH_MAX_CHARS = 256
+DELTA_FLUSH_MIN_CHARS = DELTA_FLUSH_MAX_CHARS
 _TRAILING_PARTIAL_ID_RE = re.compile(r"(?:[ng][0-9a-z]{0,7}|(?:nod|edg)_[A-Za-z0-9_-]{0,60})$")
 _JSON_TITLE_RE = re.compile(r'"title"\s*:\s*"([^"\\]{1,40})"')
+_JSON_TITLE_LOOKBEHIND_CHARS = 128
 
 
 class DeltaStreamThrottler:
-    """Coalesce streaming deltas to ~75ms or >=16 chars with alias sanitization & cross-suspend continuity."""
+    """Coalesce streaming deltas to >=80ms or >=256 chars with alias sanitization & cross-suspend continuity."""
 
     def __init__(
         self,
@@ -165,8 +167,8 @@ class DeltaStreamThrottler:
         if (
             not force
             and elapsed < DELTA_FLUSH_INTERVAL_SEC
-            and len(self._buf_thinking) < DELTA_FLUSH_MIN_CHARS
-            and len(self._buf_text) < DELTA_FLUSH_MIN_CHARS
+            and len(self._buf_thinking) < DELTA_FLUSH_MAX_CHARS
+            and len(self._buf_text) < DELTA_FLUSH_MAX_CHARS
         ):
             return
         if self._buf_thinking:
@@ -339,7 +341,7 @@ async def stream_model_request_step(
                         )
                         if tc_id_str:
                             deps.active_tool_step_ids[tc_id_str] = sid
-                        streaming_tc_by_idx[ev.index] = [sid, t_name, tc_id_str, ""]
+                        streaming_tc_by_idx[ev.index] = [sid, t_name, tc_id_str, "", 0, ""]
                 elif isinstance(ev, PartDeltaEvent):
                     if isinstance(ev.delta, ThinkingPartDelta):
                         thinking_chunk = _extract_thinking_delta_text(ev.delta)
@@ -358,25 +360,34 @@ async def stream_model_request_step(
                             deps.active_tool_step_ids[rec[2]] = rec[0]
                         arg_d = ev.delta.args_delta
                         if isinstance(arg_d, str) and arg_d:
-                            rec[3] += arg_d
-                            now_tc = time.perf_counter()
-                            if (now_tc - last_tc_emit) >= 0.30 and rec[1] in (
-                                "canvas_ops",
-                                "generate",
-                            ):
-                                titles = _JSON_TITLE_RE.findall(rec[3])
-                                if titles:
-                                    last_tc_emit = now_tc
-                                    await _emit_step(
-                                        deps,
-                                        tool=rec[1],
-                                        summary=(
-                                            f"正在构建「{titles[-1][:18]}」"
-                                            f"(已规划 {len(titles)} 项)..."
-                                        ),
-                                        status="running",
-                                        step_id=rec[0],
+                            if rec[1] in ("canvas_ops", "generate"):
+                                rec[3] += arg_d
+                                now_tc = time.perf_counter()
+                                if (now_tc - last_tc_emit) >= 0.30:
+                                    last_end = 0
+                                    matched_new = False
+                                    for m in _JSON_TITLE_RE.finditer(rec[3]):
+                                        rec[4] += 1
+                                        rec[5] = m.group(1)
+                                        last_end = m.end()
+                                        matched_new = True
+                                    trim_to = max(
+                                        last_end, len(rec[3]) - _JSON_TITLE_LOOKBEHIND_CHARS
                                     )
+                                    if trim_to > 0:
+                                        rec[3] = rec[3][trim_to:]
+                                    if matched_new and rec[4] > 0:
+                                        last_tc_emit = now_tc
+                                        await _emit_step(
+                                            deps,
+                                            tool=rec[1],
+                                            summary=(
+                                                f"正在构建「{rec[5][:18]}」"
+                                                f"(已规划 {rec[4]} 项)..."
+                                            ),
+                                            status="running",
+                                            step_id=rec[0],
+                                        )
     finally:
         throttler.end_thinking_phase(use_now=False)
         await throttler.flush()

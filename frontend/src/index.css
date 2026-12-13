@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "@xyflow/react/dist/style.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -493,17 +492,20 @@ button:not(:disabled) {
 
 @keyframes lumen-shimmer-pass {
   0% {
-    background-position: 130% 0;
+    transform: translate3d(-45%, 0, 0);
   }
   100% {
-    background-position: -130% 0;
+    transform: translate3d(45%, 0, 0);
   }
 }
 
 .lumen-gen-shimmer::after {
   content: "";
   position: absolute;
-  inset: 0;
+  top: 0;
+  bottom: 0;
+  left: -60%;
+  width: 220%;
   pointer-events: none;
   background: linear-gradient(
     102deg,
@@ -512,7 +514,7 @@ button:not(:disabled) {
     rgba(148, 150, 253, 0.11) 54%,
     transparent 70%
   );
-  background-size: 220% 100%;
+  will-change: transform;
   animation: lumen-shimmer-pass 1.8s linear infinite;
 }
 
@@ -523,144 +525,39 @@ button:not(:disabled) {
     rgba(255, 255, 255, 0.065) 50%,
     transparent 68%
   );
-  background-size: 220% 100%;
 }
 
 @keyframes lumen-agent-flash-pulse {
   0% {
-    box-shadow:
-      0 0 0 0 var(--lm-accent-ring),
-      0 0 18px 2px var(--lm-accent-soft);
+    opacity: 0.72;
   }
   55% {
-    box-shadow:
-      0 0 0 4px var(--lm-accent-ring),
-      0 0 24px 3px var(--lm-accent-soft);
+    opacity: 1;
   }
   100% {
-    box-shadow:
-      0 0 0 0 transparent,
-      0 0 0 0 transparent;
+    opacity: 0;
   }
 }
 
 .lumen-agent-flash {
+  position: relative;
   border-color: var(--lm-accent) !important;
-  animation: lumen-agent-flash-pulse 1.4s var(--ease-out-smooth) both;
 }
 
-/* ==========================================================================
-   React Flow Canvas — High-Refresh GPU Layer & Selection Geometry
-   ========================================================================== */
-.react-flow__node {
-  contain: style;
-  transition: none !important;
-}
-
-.react-flow__node.dragging {
-  will-change: transform;
-}
-
-.react-flow__handle {
-  transition:
-    scale 140ms var(--ease-out-smooth),
-    background-color 140ms var(--ease-out-smooth),
-    border-color 140ms var(--ease-out-smooth);
-}
-
-.react-flow__handle:hover {
-  scale: 1.28;
-}
-
-/* Suppress hover UI across all nodes while dragging, panning, or picking references */
-.lumen-canvas-dragging .lumen-node-hover-ui,
-.lumen-ref-picking .lumen-node-hover-ui {
-  opacity: 0 !important;
-  pointer-events: none !important;
-  transition: none !important;
-}
-
-.lumen-canvas-dragging .lumen-node-card {
-  transition: none !important;
-}
-
-.react-flow__node.selected .lumen-node-card {
-  border-color: var(--lm-accent);
+.lumen-agent-flash::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 15;
   box-shadow:
-    0 0 0 2.5px var(--lm-accent-ring),
-    var(--lm-shadow-md);
-}
-
-/* Marquee Drag Box & Multi-Node Bounding Frame (14px/18px padding synced with MultiSelectToolbar) */
-.react-flow__selection {
-  border-radius: 12px !important;
-  background: var(--lm-accent-soft) !important;
-  border: 1px solid var(--lm-accent) !important;
-}
-
-.react-flow__nodesselection-rect {
-  box-sizing: content-box !important;
-  padding: 14px 18px !important;
-  margin-top: -14px !important;
-  margin-left: -18px !important;
-  border-radius: 12px !important;
-  background: color-mix(in srgb, var(--lm-accent) 5%, transparent) !important;
-  border: 1px dashed color-mix(in srgb, var(--lm-accent) 55%, transparent) !important;
-  cursor: grab !important;
-}
-
-.react-flow__nodesselection-rect:active {
-  cursor: grabbing !important;
-}
-
-/* When 2+ nodes are enclosed in a multi-selection box, keep inner cards clean */
-.lumen-multi-selected .react-flow__node.selected .lumen-node-card {
-  border-color: var(--lm-line-strong);
-  box-shadow: var(--lm-shadow-sm);
-}
-
-.lumen-multi-selected .lumen-node-hover-ui {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
-
-/* Keep group containers beneath media nodes so inner nodes stay clickable */
-.react-flow__node-groupNode {
-  z-index: -1 !important;
-  outline: none !important;
-}
-
-.react-flow__controls button {
-  background-color: var(--lm-bg-elevated);
-  border-color: var(--lm-line);
-  color: var(--lm-fg-muted);
-  fill: var(--lm-fg-muted);
-}
-
-.react-flow__controls button:hover {
-  background-color: var(--lm-bg-control);
-  color: var(--lm-fg);
-}
-
-/* Spacebar Hand-Panning Mode */
-.lumen-hand-panning,
-.lumen-hand-panning .react-flow__pane,
-.lumen-hand-panning .react-flow__node {
-  cursor: grab !important;
-}
-
-.lumen-hand-panning:active,
-.lumen-hand-panning .react-flow__pane.dragging,
-.lumen-hand-panning .react-flow__pane:active,
-.lumen-hand-panning .react-flow__node:active {
-  cursor: grabbing !important;
-}
-
-.lumen-hand-panning .react-flow__nodes,
-.lumen-hand-panning .react-flow__edges,
-.lumen-hand-panning .react-flow__nodesselection,
-.lumen-hand-panning .react-flow__node-toolbar {
-  pointer-events: none !important;
+    inset 0 0 0 2px var(--lm-accent-ring),
+    inset 0 0 18px 2px var(--lm-accent-soft),
+    0 0 0 4px var(--lm-accent-ring),
+    0 0 24px 3px var(--lm-accent-soft);
+  will-change: opacity;
+  animation: lumen-agent-flash-pulse 1.4s var(--ease-out-smooth) both;
 }
 
 /* ==========================================================================

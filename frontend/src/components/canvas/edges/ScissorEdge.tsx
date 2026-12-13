@@ -188,7 +188,7 @@ function ScissorEdgeComponent({
                 </span>
               )
             ) : (
-              <span className="rounded-[5px] border border-line bg-panel/92 px-1.5 py-0.5 text-[10px] leading-none font-medium text-fg-muted shadow-lm-sm backdrop-blur-xs select-none">
+              <span className="rounded-[5px] border border-line bg-panel/95 px-1.5 py-0.5 text-[10px] leading-none font-medium text-fg-muted shadow-lm-sm select-none">
                 {idleBadgeText}
               </span>
             )}

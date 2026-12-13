@@ -16,6 +16,7 @@ import {
 import { Button, IconButton, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
+import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { NodeModality } from '@/types/canvas';
@@ -39,29 +40,8 @@ const FAN_IN_ITEMS: readonly {
 export const MultiSelectToolbar = memo(function MultiSelectToolbar({
   isDragging,
 }: MultiSelectToolbarProps) {
-  // Primitive selection signature ignores node position — zero re-renders during single or multi-node drag!
-  const selSig = useCanvasStore((s) => {
-    let groupMetaSig = '';
-    let selectedGroupCount = 0;
-    for (const n of s.nodes) {
-      if (n.type === 'groupNode') {
-        if (n.selected) selectedGroupCount += 1;
-        groupMetaSig += `${n.id}:${n.selected ? '1' : '0'}:${(n.data.memberNodeIds ?? []).join(',')};`;
-      }
-    }
-    let count = 0;
-    let sig = '';
-    for (const n of s.nodes) {
-      if (n.selected && !n.hidden && n.type === 'mediaNode') {
-        count += 1;
-        const hasMedia = n.data.output?.url ? '1' : '0';
-        sig += `${n.id}:${n.type}:${n.data.modality}:${hasMedia}|`;
-      }
-    }
-    return count >= 1 || selectedGroupCount >= 2
-      ? `${count}:${selectedGroupCount}#${sig}#${groupMetaSig}`
-      : '';
-  });
+  // Subscribe to graphMetaVersion (O(1), unchanged during pure position/dimensions drag!)
+  const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
 
   const groupSelectedNodes = useCanvasStore((s) => s.groupSelectedNodes);
   const fanInDownstreamNode = useCanvasStore((s) => s.fanInDownstreamNode);
@@ -79,6 +59,33 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
   const [fanInOpen, setFanInOpen] = useState(false);
   const fanInRef = useRef<HTMLDivElement | null>(null);
+  const stageWidthRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const el = document.querySelector('.react-flow') as HTMLElement | null;
+    if (!el) return;
+    const syncWidth = () => {
+      if (el.clientWidth > 0) {
+        stageWidthRef.current = el.clientWidth;
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', syncWidth);
+      return () => window.removeEventListener('resize', syncWidth);
+    }
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (w && w > 0) {
+        stageWidthRef.current = w;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const {
     selectedIds,
@@ -87,16 +94,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
     emptySelectedGroupIds,
     hasPartialGroup,
   } = useMemo(() => {
-    if (!selSig) {
-      return {
-        selectedIds: [] as string[],
-        ungroupedSelectedIds: [] as string[],
-        includedWholeGroupIds: [] as string[],
-        emptySelectedGroupIds: [] as string[],
-        hasPartialGroup: false,
-      };
-    }
-
+    void graphMetaVersion;
     const allNodes = useCanvasStore.getState().nodes;
     const visContentNodes = allNodes.filter((n) => !n.hidden && n.type === 'mediaNode');
     const visContentSet = new Set(visContentNodes.map((n) => n.id));
@@ -138,7 +136,20 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
       emptySelectedGroupIds: emptyGrpIds,
       hasPartialGroup: partialGroupDetected,
     };
-  }, [selSig]);
+  }, [graphMetaVersion]);
+
+  const playableSelectedVideoCount = useMemo(() => {
+    void graphMetaVersion;
+    if (selectedIds.length < 2) return 0;
+    const selSet = new Set(selectedIds);
+    let count = 0;
+    for (const nd of useCanvasStore.getState().nodes) {
+      if (selSet.has(nd.id) && isPlayableCanvasVideoNode(nd)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [selectedIds, graphMetaVersion]);
 
   const totalSelectedCount = selectedIds.length + emptySelectedGroupIds.length;
   // Activate box & floating toolbar for >=2 selected items OR a 1-node left-mouse marquee selection
@@ -245,11 +256,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
   const boxRight = maxX * zoom + tx + 18 * zoom;
   const boxTop = minY * zoom + ty - 14 * zoom;
 
-  const rfRect =
-    typeof document !== 'undefined'
-      ? document.querySelector('.react-flow')?.getBoundingClientRect()
-      : null;
-  const stageW = rfRect?.width || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+  const stageW = stageWidthRef.current || (typeof window !== 'undefined' ? window.innerWidth : 1280);
   const rawPillLeft = (boxLeft + boxRight) / 2;
   const pillLeft = Math.max(180, Math.min(rawPillLeft, Math.max(180, stageW - 180)));
   const pillTop = Math.max(54, boxTop - 48);
@@ -260,19 +267,6 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
   const canDelete = canEditActiveCanvas && !hasPartialGroup && totalSelectedCount > 0;
   const canFanIn = canEditActiveCanvas && selectedIds.length >= 2;
 
-  let playableSelectedVideoCount = 0;
-  if (selectedIds.length >= 2) {
-    const selSet = new Set(selectedIds);
-    for (const nd of useCanvasStore.getState().nodes) {
-      if (nd.type === 'mediaNode' && selSet.has(nd.id) && nd.data.modality === 'video') {
-        const url = nd.data.output?.url || '';
-        const mime = nd.data.output?.mime_type || '';
-        if (url && (mime.startsWith('video/') || /\.(mp4|mov|webm)(\?|$)/i.test(url))) {
-          playableSelectedVideoCount += 1;
-        }
-      }
-    }
-  }
   const canStoryboard = selectedIds.length >= 2 && playableSelectedVideoCount >= 1;
 
   const handleCopy = () => {

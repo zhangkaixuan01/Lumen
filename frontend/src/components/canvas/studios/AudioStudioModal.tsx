@@ -27,6 +27,7 @@ import {
   type NodeAudioClipResponse,
 } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { type AudioStudioTool, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode } from '@/types/canvas';
@@ -125,6 +126,7 @@ export function AudioStudioModal() {
       setPreviewingSegment(false);
       return;
     }
+    useAudioPlaybackStore.getState().stop();
     backdropPointerDownRef.current = false;
     metadataLoadedNodeRef.current = null;
     previewStopAtRef.current = null;
@@ -504,6 +506,7 @@ export function AudioStudioModal() {
                 ref={audioRef}
                 src={activeAudioUrl}
                 controls
+                onPlay={() => useAudioPlaybackStore.getState().stop()}
                 onLoadedMetadata={(e) => syncAudioDurationElement(e.currentTarget)}
                 onDurationChange={(e) => syncAudioDurationElement(e.currentTarget)}
                 onSeeked={(e) => {

@@ -8,7 +8,7 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
@@ -20,7 +20,7 @@ export function ForceChangePasswordModal() {
   const user = useAuthStore((s) => s.user);
   const setSession = useAuthStore((s) => s.setSession);
   const logout = useAuthStore((s) => s.logout);
-  const goHome = useCanvasStore((s) => s.goHome);
+  const goHome = useNavigationStore((s) => s.goHome);
   const showToast = useRuntimeStore((s) => s.showToast);
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
   const { t } = useI18n();
@@ -94,10 +94,10 @@ export function ForceChangePasswordModal() {
         }
         if (rawTarget) {
           const cleanId = rawTarget.split('?')[0];
-          const cvsState = useCanvasStore.getState();
-          if (cleanId && cleanId !== cvsState.activeCanvasId && cleanId !== cvsState.openingCanvasId) {
+          const navState = useNavigationStore.getState();
+          if (cleanId && cleanId !== navState.activeCanvasId && cleanId !== navState.openingCanvasId) {
             try {
-              await cvsState.openCanvasInWorkspace(rawTarget);
+              await navState.openCanvasInWorkspace(rawTarget);
             } catch (err) {
               showToast(err instanceof Error ? err.message : '打开画布失败', 'warning');
               goHome();

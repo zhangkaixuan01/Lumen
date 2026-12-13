@@ -7,7 +7,7 @@ import { GlobalToast } from '@/components/ui/GlobalToast';
 import { useHashRouter } from '@/hooks/useHashRouter';
 import { useI18n } from '@/lib/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -51,7 +51,7 @@ function DeferredSettingsModal() {
 }
 
 export function App() {
-  const currentView = useCanvasStore((s) => s.currentView);
+  const currentView = useNavigationStore((s) => s.currentView);
   const { t } = useI18n();
 
   useEffect(() => {

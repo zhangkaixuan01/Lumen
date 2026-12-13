@@ -19,6 +19,7 @@ export type NodeStatus =
 export type ExecutionMode = 'manual' | 'agent';
 
 export interface NodeVersionItem {
+  id?: string;
   version: number;
   prompt: string;
   created_at: string;
@@ -76,7 +77,11 @@ export interface MediaNodeData extends Record<string, unknown> {
     track_description?: string;
     dubbed_video_url?: string;
     active_version?: number;
+    active_version_id?: string | null;
     versions?: NodeVersionItem[];
+    versions_count?: number;
+    versions_max_version?: number;
+    versions_trimmed?: boolean;
     error?: string | null;
   };
 }

@@ -7,7 +7,11 @@ import {
   type DeepSeekThinkingEffort,
   usePreferencesStore,
 } from '@/store/usePreferencesStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
+import {
+  getLatestStreamId,
+  setLatestStreamId,
+  useRuntimeStore,
+} from '@/store/useRuntimeStore';
 import type { MessageAttachmentItem, NodeModality } from '@/types/canvas';
 
 interface PromptContinuationPayload {
@@ -93,7 +97,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
   }
 
   // Connect SSE from the beginning of the brand-new canvas stream instead of "$"
-  useRuntimeStore.getState().setLatestStreamId('0-0');
+  setLatestStreamId('0-0');
 
   // Upload any pasted/dropped files onto the newly created canvas and bind them as selected refs
   const uploadedNodeIds: string[] = [];
@@ -267,8 +271,8 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           return;
         }
       }
-      if (!useRuntimeStore.getState().latestStreamId) {
-        useRuntimeStore.getState().setLatestStreamId('0-0');
+      if (!getLatestStreamId()) {
+        setLatestStreamId('0-0');
       }
       const res = await triggerReceptionRun(created.id, finalPrompt, {
         model: payload.modelId,

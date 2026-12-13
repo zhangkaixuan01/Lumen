@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+import uuid
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -18,6 +20,7 @@ from app.agents.canvas_ops import summarize_changeset
 from app.agents.context import prune_large_run_observations
 from app.agents.deps import AgentDeps
 from app.core.events import CanvasEvent
+from app.core.redis import delete_run_messages_checkpoint, save_run_messages_checkpoint
 from app.models.task import AgentRun, TaskItem
 
 if TYPE_CHECKING:
@@ -26,6 +29,82 @@ if TYPE_CHECKING:
 MAX_WALL_CLOCK_SECONDS = 600.0  # 10 minutes (excluding waiting_generation)
 USER_CONCURRENCY_LIMITS: dict[str, int] = {"video": 2, "image": 4, "audio": 4, "text": 6}
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+logger = logging.getLogger(__name__)
+
+
+def pop_run_messages_checkpoint_meta(
+    state: dict[str, Any],
+) -> list[tuple[int | None, str | None]]:
+    """Clear inline/checkpoint message fields and return deduplicated Redis targets to delete.
+
+    MUST be called before incrementing/mutating `state["lease_epoch"]` so the active epoch
+    checkpoint key is included in the returned cleanup targets.
+    """
+    raw_prev_cp_epoch = state.get("messages_checkpoint_epoch")
+    prev_cp_epoch = (
+        raw_prev_cp_epoch
+        if isinstance(raw_prev_cp_epoch, int) and not isinstance(raw_prev_cp_epoch, bool)
+        else None
+    )
+    raw_prev_cp_token = state.get("messages_checkpoint_token")
+    prev_cp_token = (
+        raw_prev_cp_token.strip()
+        if isinstance(raw_prev_cp_token, str) and raw_prev_cp_token.strip()
+        else None
+    )
+    raw_cur_lease_epoch = state.get("lease_epoch")
+    cur_lease_epoch = (
+        raw_cur_lease_epoch
+        if isinstance(raw_cur_lease_epoch, int) and not isinstance(raw_cur_lease_epoch, bool)
+        else None
+    )
+
+    state["messages_json"] = None
+    state["partial_thinking"] = ""
+    state["partial_text"] = ""
+    state["throttler_thinking_sec"] = 0.0
+    state["messages_checkpoint_in_redis"] = False
+    state.pop("messages_checkpoint_epoch", None)
+    state.pop("messages_checkpoint_token", None)
+
+    candidates: list[tuple[int | None, str | None]] = []
+    if prev_cp_epoch is not None or prev_cp_token is not None:
+        candidates.append((prev_cp_epoch, prev_cp_token))
+    if cur_lease_epoch is not None:
+        candidates.append((cur_lease_epoch, None))
+    candidates.append((None, None))
+
+    targets: list[tuple[int | None, str | None]] = []
+    seen: set[tuple[int | None, str | None]] = set()
+    for pair in candidates:
+        if pair not in seen:
+            seen.add(pair)
+            targets.append(pair)
+    return targets
+
+
+async def cleanup_run_messages_checkpoints(
+    run_id: str,
+    targets: list[tuple[int | None, str | None]],
+) -> None:
+    """Best-effort post-commit deletion of Redis run-message checkpoints."""
+    seen: set[tuple[int | None, str | None]] = set()
+    for ep, tok in targets:
+        pair = (ep, tok)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        try:
+            await delete_run_messages_checkpoint(run_id, epoch=ep, token=tok)
+        except Exception as exc:
+            logger.debug(
+                "Failed to delete run messages checkpoint run_id=%s epoch=%s token=%s: %s",
+                run_id,
+                ep,
+                tok,
+                exc,
+            )
 
 
 def _coerce_lease_epoch(deps: Any) -> int | None:
@@ -175,6 +254,15 @@ async def drain_queued_steers(
     queued_steers_now: list[dict[str, Any]] = []
     canvas_id: str | None = None
     thread_id: str | None = None
+    if is_pg:
+        try:
+            probe = await db.scalar(
+                select(AgentRun.state["queued_steers"]).where(AgentRun.id == run_id)
+            )
+            if not probe:
+                return []
+        except Exception:
+            pass
     async with _fresh_db_scope(db) as sdb:
         sr_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
         if is_pg:
@@ -416,6 +504,10 @@ def _merge_changesets(
     return merged
 
 
+def _dump_messages_json_sync(messages: list[ModelMessage]) -> str:
+    return ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
+
+
 async def _persist_run_state(
     run_id: str,
     deps: AgentDeps,
@@ -434,134 +526,235 @@ async def _persist_run_state(
     """
     if lease_epoch is None and enforce_lease:
         lease_epoch = _coerce_lease_epoch(deps)
-    async with _fresh_db_scope(deps.db) as sdb:
-        stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-        if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":
-            stmt = stmt.with_for_update()
-        fresh = await sdb.scalar(stmt)
-        if fresh is None:
-            return False, {}
-        state = dict(fresh.state or {})
-        if fresh.status in TERMINAL_RUN_STATUSES and (
-            fresh.status != "completed" or new_status is not None or lease_epoch is not None
-        ):
-            return False, state
-        if lease_epoch is not None and int(state.get("lease_epoch") or 0) != lease_epoch:
-            return False, state
 
-        # Recompute generation_cny & reserved_cny from TaskItems SSOT!
-        gen_cny, res_cny = await _recompute_task_costs_ssot(sdb, run_id)
-        deps.cost.generation_cny = gen_cny
-        deps.cost.reserved_cny = res_cny
+    # Offload multi-MB message pruning & Pydantic JSON dump off the event loop and outside PG row lock!
+    # Immutable `(epoch, token)` Redis keys (`lumen:run_msgs:{run_id}:ep{lease_epoch}:{token}`) isolate
+    # zombie workers & concurrent saves from live checkpoints while keeping Redis I/O outside PG FOR UPDATE.
+    dumped_messages_json: str | None = None
+    saved_checkpoint_to_redis = False
+    new_cp_token: str | None = None
+    persist_messages_to_db = new_status in (
+        "waiting_approval",
+        "waiting_generation",
+        *TERMINAL_RUN_STATUSES,
+    )
+    if not prune_messages and messages is not None:
+        pruned = _call_prune_observations_for_deps(messages, deps)
+        dumped_messages_json = await asyncio.to_thread(_dump_messages_json_sync, pruned)
+        if lease_epoch is not None and not persist_messages_to_db:
+            new_cp_token = uuid.uuid4().hex[:16]
+            try:
+                saved_checkpoint_to_redis = await save_run_messages_checkpoint(
+                    run_id,
+                    dumped_messages_json,
+                    epoch=lease_epoch,
+                    token=new_cp_token,
+                )
+            except Exception:
+                saved_checkpoint_to_redis = False
+            if not saved_checkpoint_to_redis:
+                new_cp_token = None
 
-        # Merge `pending_confirmations` preserving any concurrent `/confirm` approvals/rejections!
-        db_cfms = {
-            str(c.get("request_id")): c
-            for c in list(state.get("pending_confirmations") or [])
-            if c.get("request_id")
-        }
-        merged_cfms: list[dict[str, Any]] = []
-        seen_cfm_ids: set[str] = set()
-        for c in deps.pending_confirmations:
-            cid = str(c.get("request_id") or "")
-            if cid and cid in db_cfms and db_cfms[cid].get("status") != "pending":
-                merged_cfms.append(db_cfms[cid])
+    checkpoints_to_delete_after_commit: list[tuple[int | None, str | None]] = []
+    should_cleanup_orphan = saved_checkpoint_to_redis and bool(new_cp_token)
+    try:
+        async with _fresh_db_scope(deps.db) as sdb:
+            stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+            if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":
+                stmt = stmt.with_for_update()
+            fresh = await sdb.scalar(stmt)
+            if fresh is None:
+                return False, {}
+            state = dict(fresh.state or {})
+            if fresh.status in TERMINAL_RUN_STATUSES and (
+                fresh.status != "completed" or new_status is not None or lease_epoch is not None
+            ):
+                return False, state
+            if lease_epoch is not None and int(state.get("lease_epoch") or 0) != lease_epoch:
+                return False, state
+
+            # Recompute generation_cny & reserved_cny from TaskItems SSOT!
+            gen_cny, res_cny = await _recompute_task_costs_ssot(sdb, run_id)
+            deps.cost.generation_cny = gen_cny
+            deps.cost.reserved_cny = res_cny
+
+            # Merge `pending_confirmations` preserving any concurrent `/confirm` approvals/rejections!
+            db_cfms = {
+                str(c.get("request_id")): c
+                for c in list(state.get("pending_confirmations") or [])
+                if c.get("request_id")
+            }
+            merged_cfms: list[dict[str, Any]] = []
+            seen_cfm_ids: set[str] = set()
+            for c in deps.pending_confirmations:
+                cid = str(c.get("request_id") or "")
+                if cid and cid in db_cfms and db_cfms[cid].get("status") != "pending":
+                    merged_cfms.append(db_cfms[cid])
+                else:
+                    merged_cfms.append(c)
+                if cid:
+                    seen_cfm_ids.add(cid)
+            for cid, db_c in db_cfms.items():
+                if cid not in seen_cfm_ids:
+                    merged_cfms.append(db_c)
+            deps.pending_confirmations = merged_cfms
+
+            # Idempotent key-based changeset merge preserving DB `task_executor` updates & explicit removals
+            db_cs = list(state.get("changeset") or [])
+            removed_tids = set(getattr(deps, "removed_changeset_task_ids", None) or set()) | {
+                str(t).strip()
+                for t in list(state.get("pruned_changeset_task_ids") or [])
+                if str(t or "").strip()
+            }
+            deps.changeset = _merge_changesets(deps.changeset, db_cs, removed_task_ids=removed_tids)
+
+            raw_prev_cp_epoch = state.get("messages_checkpoint_epoch")
+            prev_cp_epoch = int(raw_prev_cp_epoch) if raw_prev_cp_epoch is not None else None
+            raw_prev_cp_token = state.get("messages_checkpoint_token")
+            prev_cp_token = (
+                str(raw_prev_cp_token).strip()
+                if raw_prev_cp_token is not None and str(raw_prev_cp_token).strip()
+                else None
+            )
+            had_prev_redis_cp = bool(
+                state.get("messages_checkpoint_in_redis")
+                or prev_cp_epoch is not None
+                or prev_cp_token is not None
+            )
+
+            if prune_messages:
+                state["messages_json"] = None
+                state.pop("messages_checkpoint_in_redis", None)
+                state.pop("messages_checkpoint_epoch", None)
+                state.pop("messages_checkpoint_token", None)
+                state["partial_thinking"] = ""
+                state["partial_text"] = ""
+                state["throttler_thinking_sec"] = 0.0
+                if had_prev_redis_cp:
+                    checkpoints_to_delete_after_commit.append((prev_cp_epoch, prev_cp_token))
+                if lease_epoch is not None:
+                    checkpoints_to_delete_after_commit.append((lease_epoch, None))
+                checkpoints_to_delete_after_commit.append((None, None))  # legacy unscoped key cleanup
             else:
-                merged_cfms.append(c)
-            if cid:
-                seen_cfm_ids.add(cid)
-        for cid, db_c in db_cfms.items():
-            if cid not in seen_cfm_ids:
-                merged_cfms.append(db_c)
-        deps.pending_confirmations = merged_cfms
+                if dumped_messages_json is not None:
+                    if (
+                        lease_epoch is not None
+                        and saved_checkpoint_to_redis
+                        and new_cp_token
+                        and not persist_messages_to_db
+                    ):
+                        # Mid-run step: keep `AgentRun.state` lightweight in PG;
+                        # immutable `(epoch, token)` checkpoint lives in Redis.
+                        state["messages_json"] = None
+                        state["messages_checkpoint_in_redis"] = True
+                        state["messages_checkpoint_epoch"] = lease_epoch
+                        state["messages_checkpoint_token"] = new_cp_token
+                        if had_prev_redis_cp and (
+                            prev_cp_epoch != lease_epoch or prev_cp_token != new_cp_token
+                        ):
+                            checkpoints_to_delete_after_commit.append((prev_cp_epoch, prev_cp_token))
+                    else:
+                        # Durable suspend/terminal state, enforce_lease=False, or Redis unavailable:
+                        # persist full messages in PG JSONB and retire any prior Redis checkpoint.
+                        state["messages_json"] = dumped_messages_json
+                        state["messages_checkpoint_in_redis"] = False
+                        state.pop("messages_checkpoint_epoch", None)
+                        state.pop("messages_checkpoint_token", None)
+                        if had_prev_redis_cp:
+                            checkpoints_to_delete_after_commit.append((prev_cp_epoch, prev_cp_token))
+                if throttler is not None:
+                    state["partial_thinking"] = throttler.accumulated_thinking[-8000:]
+                    state["partial_text"] = throttler.accumulated_text[-12000:]
+                    state["throttler_step"] = throttler.step_idx
+                    state["throttler_emitted"] = throttler.emitted_any_text
+                    state["throttler_seq"] = throttler.seq
+                    state["throttler_thinking_sec"] = throttler.thinking_accum_seconds
 
-        # Idempotent key-based changeset merge preserving DB `task_executor` updates & explicit removals
-        db_cs = list(state.get("changeset") or [])
-        removed_tids = set(getattr(deps, "removed_changeset_task_ids", None) or set()) | {
-            str(t).strip()
-            for t in list(state.get("pruned_changeset_task_ids") or [])
-            if str(t or "").strip()
-        }
-        deps.changeset = _merge_changesets(deps.changeset, db_cs, removed_task_ids=removed_tids)
-
-        if prune_messages:
-            state["messages_json"] = None
-            state["partial_thinking"] = ""
-            state["partial_text"] = ""
-            state["throttler_thinking_sec"] = 0.0
-        else:
-            if messages is not None:
-                pruned = _call_prune_observations_for_deps(messages, deps)
-                state["messages_json"] = ModelMessagesTypeAdapter.dump_json(pruned).decode("utf-8")
-            if throttler is not None:
-                state["partial_thinking"] = throttler.accumulated_thinking[-8000:]
-                state["partial_text"] = throttler.accumulated_text[-12000:]
-                state["throttler_step"] = throttler.step_idx
-                state["throttler_emitted"] = throttler.emitted_any_text
-                state["throttler_seq"] = throttler.seq
-                state["throttler_thinking_sec"] = throttler.thinking_accum_seconds
-
-        # Note: `queued_steers` in `state` is intentionally preserved untouched unless explicitly drained!
-        state["alias_refs"] = deps.aliases.export_refs()
-        state["spatial_annotations"] = deps.spatial_annotations
-        state["explicit_character_ids"] = list(
-            dict.fromkeys(
-                str(cid).strip()
-                for cid in list(getattr(deps, "explicit_character_ids", None) or [])
-                if str(cid or "").strip()
+            # Note: `queued_steers` in `state` is intentionally preserved untouched unless explicitly drained!
+            state["alias_refs"] = deps.aliases.export_refs()
+            state["spatial_annotations"] = deps.spatial_annotations
+            state["explicit_character_ids"] = list(
+                dict.fromkeys(
+                    str(cid).strip()
+                    for cid in list(getattr(deps, "explicit_character_ids", None) or [])
+                    if str(cid or "").strip()
+                )
             )
-        )
-        state["selected_node_ids"] = list(
-            dict.fromkeys(
-                str(sid).strip()
-                for sid in list(getattr(deps, "selected_node_ids", None) or [])
-                if str(sid or "").strip()
+            state["selected_node_ids"] = list(
+                dict.fromkeys(
+                    str(sid).strip()
+                    for sid in list(getattr(deps, "selected_node_ids", None) or [])
+                    if str(sid or "").strip()
+                )
             )
-        )
-        state["attachments"] = [
-            dict(a) for a in list(getattr(deps, "attachments", None) or []) if isinstance(a, dict)
-        ]
-        state["changeset"] = deps.changeset
-        state["executed_tool_calls"] = deps.executed_tool_calls
-        state["steps"] = deps.steps
-        state["pending_confirmations"] = deps.pending_confirmations
-        state["pending_spec_confirmation"] = bool(
-            getattr(deps, "pending_spec_confirmation", False)
-        )
-        state["search_sources"] = deps.search_sources
-        state["suggestions"] = deps.suggestions
-        state["client_actions"] = deps.client_actions
-        state["cost"] = deps.cost.to_dict()
-        state["dispatched_generation_batches"] = deps.dispatched_generation_batches
-        state["unapproved_spent_cny"] = round(
-            float(getattr(deps, "unapproved_spent_cny", 0.0) or 0.0), 6
-        )
-        state["active_generation_task_ids"] = deps.active_generation_task_ids
-        state["waiting_approval_task_ids"] = deps.waiting_approval_task_ids
-        state["node_retry_counts"] = deps.node_retry_counts
-        state["node_aesthetic_reroll_counts"] = dict(
-            getattr(deps, "node_aesthetic_reroll_counts", {}) or {}
-        )
-        state["recent_op_signatures"] = list(
-            getattr(deps, "recent_op_signatures", []) or []
-        )[-24:]
-        state["step_counter"] = deps.step_counter
-        state["repeat_tool_key"] = deps.repeat_tool_key
-        state["repeat_tool_count"] = deps.repeat_tool_count
-        state["latest_user_text"] = (deps.latest_user_text or "")[-4000:]
-        state["pending_wake_reason"] = None
-        state.pop("resume_prompt", None)
-        if extra_state:
-            for k, v in extra_state.items():
-                if k != "queued_steers":
-                    state[k] = v
-        state["heartbeat_at"] = datetime.now(UTC).isoformat()
+            state["attachments"] = [
+                dict(a) for a in list(getattr(deps, "attachments", None) or []) if isinstance(a, dict)
+            ]
+            state["changeset"] = deps.changeset
+            state["executed_tool_calls"] = deps.executed_tool_calls
+            state["steps"] = deps.steps
+            state["pending_confirmations"] = deps.pending_confirmations
+            state["pending_spec_confirmation"] = bool(
+                getattr(deps, "pending_spec_confirmation", False)
+            )
+            state["search_sources"] = deps.search_sources
+            state["suggestions"] = deps.suggestions
+            state["client_actions"] = deps.client_actions
+            state["cost"] = deps.cost.to_dict()
+            state["dispatched_generation_batches"] = deps.dispatched_generation_batches
+            state["unapproved_spent_cny"] = round(
+                float(getattr(deps, "unapproved_spent_cny", 0.0) or 0.0), 6
+            )
+            state["active_generation_task_ids"] = deps.active_generation_task_ids
+            state["waiting_approval_task_ids"] = deps.waiting_approval_task_ids
+            state["node_retry_counts"] = deps.node_retry_counts
+            state["node_aesthetic_reroll_counts"] = dict(
+                getattr(deps, "node_aesthetic_reroll_counts", {}) or {}
+            )
+            state["recent_op_signatures"] = list(
+                getattr(deps, "recent_op_signatures", []) or []
+            )[-24:]
+            state["step_counter"] = deps.step_counter
+            state["repeat_tool_key"] = deps.repeat_tool_key
+            state["repeat_tool_count"] = deps.repeat_tool_count
+            state["latest_user_text"] = (deps.latest_user_text or "")[-4000:]
+            state["pending_wake_reason"] = None
+            state.pop("resume_prompt", None)
+            if extra_state:
+                for k, v in extra_state.items():
+                    if k != "queued_steers":
+                        state[k] = v
+            state["heartbeat_at"] = datetime.now(UTC).isoformat()
 
-        fresh.state = state
-        if new_status is not None:
-            fresh.status = new_status
-        if new_summary is not None:
-            fresh.summary = new_summary
-        flag_modified(fresh, "state")
-        await sdb.commit()
-        return True, state
+            fresh.state = state
+            if new_status is not None:
+                fresh.status = new_status
+            if new_summary is not None:
+                fresh.summary = new_summary
+            flag_modified(fresh, "state")
+            should_cleanup_orphan = False
+            try:
+                await sdb.commit()
+            except Exception:
+                should_cleanup_orphan = saved_checkpoint_to_redis and bool(new_cp_token)
+                raise
+    finally:
+        if should_cleanup_orphan:
+            try:
+                await delete_run_messages_checkpoint(
+                    run_id, epoch=lease_epoch, token=new_cp_token
+                )
+            except Exception:
+                pass
+
+    seen_del_cps: set[tuple[int | None, str | None]] = set()
+    for old_ep, old_tok in checkpoints_to_delete_after_commit:
+        pair = (old_ep, old_tok)
+        if pair in seen_del_cps:
+            continue
+        seen_del_cps.add(pair)
+        try:
+            await delete_run_messages_checkpoint(run_id, epoch=old_ep, token=old_tok)
+        except Exception:
+            pass
+    return True, state

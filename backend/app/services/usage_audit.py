@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -83,6 +84,11 @@ class AuditScopeContext:
     task_item_id: str | None = None
     client_ip: str | None = None
     user_provider_credentials: dict[str, Any] | None = None
+    preloaded_user: Any = None
+    preloaded_canvas: Any = None
+    preloaded_folder: Any = None
+    preloaded_team: Any = None
+    preloaded_node: Any = None
 
 
 current_audit_context_var: ContextVar[AuditScopeContext | None] = ContextVar(
@@ -169,6 +175,80 @@ async def drain_eval_pending_audit_tasks(
     tasks.clear()
 
 
+_USER_SNAPSHOT_ATTRS: tuple[str, ...] = ("id", "username", "nickname", "provider_credentials")
+_CANVAS_SNAPSHOT_ATTRS: tuple[str, ...] = (
+    "id",
+    "title",
+    "space_type",
+    "team_id",
+    "folder_id",
+    "user_id",
+)
+_TEAM_SNAPSHOT_ATTRS: tuple[str, ...] = ("id", "name")
+_FOLDER_SNAPSHOT_ATTRS: tuple[str, ...] = ("id", "name")
+_NODE_SNAPSHOT_ATTRS: tuple[str, ...] = ("id", "title")
+
+
+def _snapshot_entity(obj: Any, required_attrs: tuple[str, ...]) -> dict[str, Any] | None:
+    """Fail-safely extract a plain primitive snapshot dict without triggering ORM lazy loads."""
+    if obj is None:
+        return None
+    try:
+        if isinstance(obj, dict):
+            if not obj.get("id"):
+                return None
+            snap: dict[str, Any] = {}
+            for attr in required_attrs:
+                val = obj.get(attr)
+                if attr == "provider_credentials" and isinstance(val, dict):
+                    val = dict(val)
+                snap[attr] = val
+            return snap
+
+        insp = sa_inspect(obj, raiseerr=False)
+        if insp is not None:
+            state_dict = getattr(insp, "dict", None)
+            if not isinstance(state_dict, dict):
+                return None
+            expired = getattr(insp, "expired_attributes", None)
+            if expired and any(attr in expired for attr in required_attrs):
+                return None
+            if not all(attr in state_dict for attr in required_attrs):
+                return None
+            if not state_dict.get("id"):
+                return None
+            snap = {}
+            for attr in required_attrs:
+                val = state_dict.get(attr)
+                if attr == "provider_credentials" and isinstance(val, dict):
+                    val = dict(val)
+                snap[attr] = val
+            return snap
+
+        if not getattr(obj, "id", None):
+            return None
+        snap = {}
+        for attr in required_attrs:
+            val = getattr(obj, attr, None)
+            if attr == "provider_credentials" and isinstance(val, dict):
+                val = dict(val)
+            snap[attr] = val
+        return snap
+    except Exception:
+        return None
+
+
+def _resolve_preloaded_entity(
+    explicit: Any,
+    ctx_val: Any,
+    required_attrs: tuple[str, ...],
+) -> dict[str, Any] | None:
+    snap = _snapshot_entity(explicit, required_attrs)
+    if snap is not None:
+        return snap
+    return _snapshot_entity(ctx_val, required_attrs)
+
+
 @contextmanager
 def audit_scope(
     *,
@@ -180,8 +260,18 @@ def audit_scope(
     task_item_id: str | None = None,
     client_ip: str | None = None,
     user_provider_credentials: dict[str, Any] | None = None,
+    preloaded_user: Any = None,
+    preloaded_canvas: Any = None,
+    preloaded_folder: Any = None,
+    preloaded_team: Any = None,
+    preloaded_node: Any = None,
 ):
     prev = current_audit_context_var.get() or AuditScopeContext()
+    snap_user = _snapshot_entity(preloaded_user, _USER_SNAPSHOT_ATTRS)
+    snap_canvas = _snapshot_entity(preloaded_canvas, _CANVAS_SNAPSHOT_ATTRS)
+    snap_folder = _snapshot_entity(preloaded_folder, _FOLDER_SNAPSHOT_ATTRS)
+    snap_team = _snapshot_entity(preloaded_team, _TEAM_SNAPSHOT_ATTRS)
+    snap_node = _snapshot_entity(preloaded_node, _NODE_SNAPSHOT_ATTRS)
     merged = replace(
         prev,
         user_id=user_id if user_id is not None else prev.user_id,
@@ -196,6 +286,11 @@ def audit_scope(
             if user_provider_credentials is not None
             else prev.user_provider_credentials
         ),
+        preloaded_user=snap_user if snap_user is not None else prev.preloaded_user,
+        preloaded_canvas=snap_canvas if snap_canvas is not None else prev.preloaded_canvas,
+        preloaded_folder=snap_folder if snap_folder is not None else prev.preloaded_folder,
+        preloaded_team=snap_team if snap_team is not None else prev.preloaded_team,
+        preloaded_node=snap_node if snap_node is not None else prev.preloaded_node,
     )
     tok = current_audit_context_var.set(merged)
     try:
@@ -501,13 +596,70 @@ def _extract_error_code_and_message(error: BaseException | str | None) -> tuple[
     return code_str, msg
 
 
+def _extract_preloaded_snapshots(
+    *,
+    user_id: str | None,
+    canvas_id: str | None,
+    node_id: str | None,
+    preloaded_user: Any = None,
+    preloaded_canvas: Any = None,
+    preloaded_folder: Any = None,
+    preloaded_team: Any = None,
+    preloaded_node: Any = None,
+) -> dict[str, Any]:
+    """Extract primitive snapshot fields from caller ORM objects or dicts before opening audit session."""
+    out: dict[str, Any] = {}
+    u_snap = _snapshot_entity(preloaded_user, _USER_SNAPSHOT_ATTRS)
+    if u_snap is not None:
+        pu_id = u_snap.get("id")
+        if not user_id or pu_id == user_id:
+            uname = u_snap.get("username") or u_snap.get("nickname") or ""
+            creds = u_snap.get("provider_credentials")
+            out["user_loaded"] = True
+            out["username_snapshot"] = str(uname)[:100] or None
+            out["user_creds"] = dict(creds) if isinstance(creds, dict) else None
+    c_snap = _snapshot_entity(preloaded_canvas, _CANVAS_SNAPSHOT_ATTRS)
+    if c_snap is not None:
+        pc_id = c_snap.get("id")
+        if not canvas_id or pc_id == canvas_id:
+            out["canvas_loaded"] = True
+            out["canvas_title_snapshot"] = str(c_snap.get("title") or "")[:200] or None
+            out["space_type"] = c_snap.get("space_type") or "personal"
+            out["team_id"] = c_snap.get("team_id")
+            out["folder_id"] = c_snap.get("folder_id")
+            out["canvas_user_id"] = c_snap.get("user_id")
+    t_snap = _snapshot_entity(preloaded_team, _TEAM_SNAPSHOT_ATTRS)
+    if t_snap is not None:
+        pt_id = t_snap.get("id")
+        target_tid = out.get("team_id")
+        if pt_id and (target_tid is None or pt_id == target_tid):
+            out["team_loaded_id"] = pt_id
+            out["team_name_snapshot"] = str(t_snap.get("name") or "")[:200] or None
+    f_snap = _snapshot_entity(preloaded_folder, _FOLDER_SNAPSHOT_ATTRS)
+    if f_snap is not None:
+        pf_id = f_snap.get("id")
+        target_fid = out.get("folder_id")
+        if pf_id and (target_fid is None or pf_id == target_fid):
+            out["folder_loaded_id"] = pf_id
+            out["folder_name_snapshot"] = str(f_snap.get("name") or "")[:200] or None
+    n_snap = _snapshot_entity(preloaded_node, _NODE_SNAPSHOT_ATTRS)
+    if n_snap is not None:
+        pn_id = n_snap.get("id")
+        if not node_id or pn_id == node_id:
+            out["node_loaded"] = True
+            out["node_title_snapshot"] = str(n_snap.get("title") or "")[:200] or None
+    return out
+
+
 async def _load_snapshots(
     db: AsyncSession,
     *,
     user_id: str | None,
     canvas_id: str | None,
     node_id: str | None,
+    preloaded: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    pre = preloaded or {}
     snap: dict[str, Any] = {
         "username_snapshot": None,
         "space_type": "personal",
@@ -520,39 +672,69 @@ async def _load_snapshots(
         "user_creds": None,
     }
     if user_id:
-        user = await db.get(User, user_id)
-        if user is not None:
-            snap["username_snapshot"] = (user.username or user.nickname or "")[:100] or None
-            snap["user_creds"] = user.provider_credentials if isinstance(user.provider_credentials, dict) else None
+        if pre.get("user_loaded"):
+            snap["username_snapshot"] = pre.get("username_snapshot")
+            snap["user_creds"] = pre.get("user_creds")
+        else:
+            user = await db.get(User, user_id)
+            if user is not None:
+                snap["username_snapshot"] = (user.username or user.nickname or "")[:100] or None
+                snap["user_creds"] = (
+                    user.provider_credentials if isinstance(user.provider_credentials, dict) else None
+                )
     if canvas_id:
-        canvas = await db.get(Canvas, canvas_id)
-        if canvas is not None:
-            snap["canvas_title_snapshot"] = (canvas.title or "")[:200] or None
-            snap["space_type"] = canvas.space_type or "personal"
-            snap["team_id"] = canvas.team_id
-            snap["folder_id"] = canvas.folder_id
-            if not user_id and canvas.user_id:
-                snap["resolved_user_id"] = canvas.user_id
-                owner = await db.get(User, canvas.user_id)
-                if owner is not None:
-                    snap["username_snapshot"] = (owner.username or owner.nickname or "")[:100] or None
-                    snap["user_creds"] = (
-                        owner.provider_credentials
-                        if isinstance(owner.provider_credentials, dict)
-                        else None
-                    )
-            if canvas.team_id:
-                team = await db.get(Team, canvas.team_id)
+        c_team_id: str | None = None
+        c_folder_id: str | None = None
+        c_user_id: str | None = None
+        if pre.get("canvas_loaded"):
+            snap["canvas_title_snapshot"] = pre.get("canvas_title_snapshot")
+            snap["space_type"] = pre.get("space_type") or "personal"
+            c_team_id = pre.get("team_id")
+            c_folder_id = pre.get("folder_id")
+            c_user_id = pre.get("canvas_user_id")
+            snap["team_id"] = c_team_id
+            snap["folder_id"] = c_folder_id
+        else:
+            canvas = await db.get(Canvas, canvas_id)
+            if canvas is not None:
+                snap["canvas_title_snapshot"] = (canvas.title or "")[:200] or None
+                snap["space_type"] = canvas.space_type or "personal"
+                c_team_id = canvas.team_id
+                c_folder_id = canvas.folder_id
+                c_user_id = canvas.user_id
+                snap["team_id"] = c_team_id
+                snap["folder_id"] = c_folder_id
+        if not user_id and c_user_id:
+            snap["resolved_user_id"] = c_user_id
+            owner = await db.get(User, c_user_id)
+            if owner is not None:
+                snap["username_snapshot"] = (owner.username or owner.nickname or "")[:100] or None
+                snap["user_creds"] = (
+                    owner.provider_credentials
+                    if isinstance(owner.provider_credentials, dict)
+                    else None
+                )
+        if c_team_id:
+            if pre.get("team_loaded_id") == c_team_id:
+                snap["team_name_snapshot"] = pre.get("team_name_snapshot")
+            else:
+                team = await db.get(Team, c_team_id)
                 if team is not None:
                     snap["team_name_snapshot"] = (team.name or "")[:200] or None
-            if canvas.folder_id:
-                folder = await db.get(CanvasFolder, canvas.folder_id)
+        if c_folder_id:
+            if pre.get("folder_loaded_id") == c_folder_id:
+                snap["folder_name_snapshot"] = pre.get("folder_name_snapshot")
+            else:
+                folder = await db.get(CanvasFolder, c_folder_id)
                 if folder is not None:
                     snap["folder_name_snapshot"] = (folder.name or "")[:200] or None
     if node_id:
-        node = await db.get(CanvasNode, node_id)
-        if node is not None:
-            snap["node_title_snapshot"] = (node.title or "")[:200] or None
+        if pre.get("node_loaded"):
+            snap["node_title_snapshot"] = pre.get("node_title_snapshot")
+        else:
+            node = await db.get(CanvasNode, node_id)
+            if node is not None:
+                snap["node_title_snapshot"] = (node.title or "")[:200] or None
     return snap
 
 
@@ -823,6 +1005,11 @@ async def begin_audit(
     client_ip: str | None = None,
     key_source: str | None = None,
     parent_vendor_task_id: str | None = None,
+    preloaded_user: Any = None,
+    preloaded_canvas: Any = None,
+    preloaded_folder: Any = None,
+    preloaded_team: Any = None,
+    preloaded_node: Any = None,
 ) -> AuditHandle:
     """Create a `status='running'` UsageAuditLog row and return its live `AuditHandle`."""
     ctx = current_audit_context_var.get()
@@ -848,6 +1035,26 @@ async def begin_audit(
 
     audit_id: str | None = None
     try:
+        preloaded_snap = _extract_preloaded_snapshots(
+            user_id=eff_uid,
+            canvas_id=eff_cid,
+            node_id=eff_nid,
+            preloaded_user=_resolve_preloaded_entity(
+                preloaded_user, ctx.preloaded_user if ctx else None, _USER_SNAPSHOT_ATTRS
+            ),
+            preloaded_canvas=_resolve_preloaded_entity(
+                preloaded_canvas, ctx.preloaded_canvas if ctx else None, _CANVAS_SNAPSHOT_ATTRS
+            ),
+            preloaded_folder=_resolve_preloaded_entity(
+                preloaded_folder, ctx.preloaded_folder if ctx else None, _FOLDER_SNAPSHOT_ATTRS
+            ),
+            preloaded_team=_resolve_preloaded_entity(
+                preloaded_team, ctx.preloaded_team if ctx else None, _TEAM_SNAPSHOT_ATTRS
+            ),
+            preloaded_node=_resolve_preloaded_entity(
+                preloaded_node, ctx.preloaded_node if ctx else None, _NODE_SNAPSHOT_ATTRS
+            ),
+        )
         sanitized_in = sanitize_audit_value(input_payload or {}, max_str=4000)
         sanitized_params = sanitize_audit_value(params or {}, max_str=1000)
         if not isinstance(sanitized_in, dict):
@@ -857,7 +1064,11 @@ async def begin_audit(
         async def _insert_audit_row() -> str:
             async with _get_session_factory()() as db:
                 snap = await _load_snapshots(
-                    db, user_id=eff_uid, canvas_id=eff_cid, node_id=eff_nid
+                    db,
+                    user_id=eff_uid,
+                    canvas_id=eff_cid,
+                    node_id=eff_nid,
+                    preloaded=preloaded_snap,
                 )
                 final_uid = eff_uid or snap.get("resolved_user_id")
                 eff_creds = ctx_creds if ctx_creds is not None else snap.get("user_creds")
@@ -1105,6 +1316,11 @@ async def record_completed_audit(
     task_item_id: str | None = None,
     client_ip: str | None = None,
     key_source: str | None = None,
+    preloaded_user: Any = None,
+    preloaded_canvas: Any = None,
+    preloaded_folder: Any = None,
+    preloaded_team: Any = None,
+    preloaded_node: Any = None,
 ) -> str | None:
     """Single-transaction atomic INSERT for completed/fast calls (e.g. ASR session close, web search)."""
     ctx = current_audit_context_var.get()
@@ -1125,6 +1341,26 @@ async def record_completed_audit(
         else {}
     )
     try:
+        preloaded_snap = _extract_preloaded_snapshots(
+            user_id=eff_uid,
+            canvas_id=eff_cid,
+            node_id=eff_nid,
+            preloaded_user=_resolve_preloaded_entity(
+                preloaded_user, ctx.preloaded_user if ctx else None, _USER_SNAPSHOT_ATTRS
+            ),
+            preloaded_canvas=_resolve_preloaded_entity(
+                preloaded_canvas, ctx.preloaded_canvas if ctx else None, _CANVAS_SNAPSHOT_ATTRS
+            ),
+            preloaded_folder=_resolve_preloaded_entity(
+                preloaded_folder, ctx.preloaded_folder if ctx else None, _FOLDER_SNAPSHOT_ATTRS
+            ),
+            preloaded_team=_resolve_preloaded_entity(
+                preloaded_team, ctx.preloaded_team if ctx else None, _TEAM_SNAPSHOT_ATTRS
+            ),
+            preloaded_node=_resolve_preloaded_entity(
+                preloaded_node, ctx.preloaded_node if ctx else None, _NODE_SNAPSHOT_ATTRS
+            ),
+        )
         completed_at = datetime.now(UTC)
         if started_at is not None:
             eff_started_at = _normalize_utc(started_at, completed_at)
@@ -1188,7 +1424,11 @@ async def record_completed_audit(
     async def _commit_record() -> None:
         async with _get_session_factory()() as db:
             snap = await _load_snapshots(
-                db, user_id=eff_uid, canvas_id=eff_cid, node_id=eff_nid
+                db,
+                user_id=eff_uid,
+                canvas_id=eff_cid,
+                node_id=eff_nid,
+                preloaded=preloaded_snap,
             )
             final_uid = eff_uid or snap.get("resolved_user_id")
             eff_creds = ctx_creds if ctx_creds is not None else snap.get("user_creds")

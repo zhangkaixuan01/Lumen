@@ -80,6 +80,7 @@ import { LOCALE_OPTIONS, useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import {
   AGENT_THINKING_OPTIONS,
   type DeepSeekThinkingEffort,
@@ -737,10 +738,7 @@ function ProfileSection({
   }, [cropSource]);
 
   const closeCropModal = useCallback(() => {
-    setCropSource((prev) => {
-      if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
-      return null;
-    });
+    setCropSource(null);
   }, []);
 
   const handleSelectAvatarFile = useCallback(
@@ -773,14 +771,11 @@ function ProfileSection({
           URL.revokeObjectURL(objectUrl);
           return;
         }
-        setCropSource((prev) => {
-          if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
-          return {
-            file,
-            objectUrl,
-            naturalW: Math.max(1, probe.naturalWidth || 256),
-            naturalH: Math.max(1, probe.naturalHeight || 256),
-          };
+        setCropSource({
+          file,
+          objectUrl,
+          naturalW: Math.max(1, probe.naturalWidth || 256),
+          naturalH: Math.max(1, probe.naturalHeight || 256),
         });
       };
       probe.onerror = () => {
@@ -1513,6 +1508,7 @@ function MemorySection() {
   const updateCanvasMemories = useCanvasStore((s) => s.updateCanvasMemories);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const activeFolderCanEdit = useCanvasStore((s) => s.activeFolderCanEdit);
+  const workspaceFolderCanEdit = useNavigationStore((s) => s.workspaceFolderCanEdit);
 
   const initialScope = useRuntimeStore((s) => s.settingsMemoryScope);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
@@ -1599,7 +1595,7 @@ function MemorySection() {
   const customInstructions = (user?.preferences?.custom_instructions ?? '').trim();
   const folderReadOnly = inCanvas
     ? !canEditActiveCanvas || !activeFolderCanEdit
-    : !activeFolderCanEdit;
+    : !workspaceFolderCanEdit;
 
   return (
     <div className="space-y-4">

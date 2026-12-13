@@ -40,6 +40,7 @@ from app.agents.perception import (
     _normalize_image_for_deepseek_vision,
     _run_ark_video_stream_understanding,
     answer_visual_question_with_vlm,
+    batch_hydrate_character_cards,
     build_video_keyframes_sheet,
     load_node_media,
     perceive_media_nodes_for_agent,
@@ -52,9 +53,12 @@ from app.agents.tools.common import (
     _safe_publish,
     emit_step,
 )
+from app.api.deps import has_canvas_access
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
+from app.storage.auth import is_storage_object_key_authorized, normalize_storage_object_key
 
 _CLOSING_EXT_TAG_RE = re.compile(r"</\s*external_content\s*>", re.IGNORECASE)
 _SRT_CUE_RE = re.compile(
@@ -141,18 +145,82 @@ async def _hydrate_character_cards_live_urls(
         )
         if isinstance(res, list) and all(isinstance(x, dict) for x in res):
             return res
-    hydrated: list[dict[str, Any]] = []
-    for raw_c in cards:
-        if not isinstance(raw_c, dict):
+    return await batch_hydrate_character_cards(db, canvas_id, cards)
+
+
+async def _preauthorize_inspect_storage_keys(
+    db: Any,
+    *,
+    storage: Any,
+    canvas_id: str | None,
+    requester_user_id: str | None,
+    url_items: Sequence[tuple[CanvasNode | None, str, dict[str, Any], bool]],
+    cards: Sequence[dict[str, Any]] = (),
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Pre-authorize storage keys sequentially (cached by prefix) so parallel inspect runs safely with `db=None`."""
+    preauth_by_node: dict[str, set[str]] = {}
+    shared_preauth: set[str] = set()
+    if storage is None:
+        return preauth_by_node, shared_preauth
+
+    canvas_prefix_cache: dict[str, bool] = {}
+    exact_key_cache: dict[tuple[str, str], bool] = {}
+
+    async def _check_norm_key(norm_key: str, scope_cid: str | None) -> bool:
+        parts = norm_key.split("/")
+        prefix = parts[0].lower() if parts else ""
+        if prefix in ("users", "avatars") and len(parts) >= 3 and requester_user_id and parts[1] == requester_user_id:
+            return True
+        if prefix == "canvas" and len(parts) >= 2 and parts[1]:
+            tcid = parts[1]
+            if requester_user_id is None and scope_cid and tcid == scope_cid:
+                return True
+            if requester_user_id and db is not None:
+                if tcid not in canvas_prefix_cache:
+                    t_cvs = await db.get(Canvas, tcid)
+                    canvas_prefix_cache[tcid] = await has_canvas_access(db, t_cvs, requester_user_id)
+                if canvas_prefix_cache[tcid]:
+                    return True
+        ck = (norm_key, scope_cid or "")
+        if ck in exact_key_cache:
+            return exact_key_cache[ck]
+        ok = await is_storage_object_key_authorized(
+            norm_key,
+            db=db,
+            requester_user_id=requester_user_id,
+            canvas_id=scope_cid,
+            allow_unauthenticated_same_canvas=(requester_user_id is None),
+        )
+        exact_key_cache[ck] = ok
+        return ok
+
+    for nd, url, meta, is_hist in url_items:
+        clean_u = (url or "").strip()
+        if not clean_u or clean_u.startswith("data:"):
             continue
-        c_copy = dict(raw_c)
-        live_urls = await resolve_character_card_live_urls(db, canvas_id, c_copy)
-        if live_urls:
-            c_copy["reference_image_urls"] = live_urls
-            if not c_copy.get("avatar_url"):
-                c_copy["avatar_url"] = live_urls[0]
-        hydrated.append(c_copy)
-    return hydrated
+        scope_cid = (nd.canvas_id if nd is not None else None) or canvas_id
+        obj_key = _extract_storage_object_key(meta if not is_hist else {}, clean_u, storage)
+        norm_k = normalize_storage_object_key(obj_key) if obj_key else None
+        if norm_k and await _check_norm_key(norm_k, scope_cid):
+            if nd is not None:
+                preauth_by_node.setdefault(nd.id, set()).add(norm_k)
+            else:
+                shared_preauth.add(norm_k)
+
+    for cc in cards:
+        if not isinstance(cc, dict):
+            continue
+        for raw_u in [*list(cc.get("reference_image_urls") or []), cc.get("avatar_url")]:
+            cu = str(raw_u or "").strip()
+            if not cu or cu.startswith("data:"):
+                continue
+            ckey = _extract_storage_object_key({}, cu, storage)
+            norm_ck = normalize_storage_object_key(ckey) if ckey else None
+            if norm_ck and norm_ck not in shared_preauth:
+                if await _check_norm_key(norm_ck, canvas_id):
+                    shared_preauth.add(norm_ck)
+
+    return preauth_by_node, shared_preauth
 
 
 async def canvas_ops(ctx: RunContext[AgentDeps], ops: list[dict[str, Any]]) -> str:
@@ -243,6 +311,7 @@ async def _run_native_video_audio_review(
     v_meta: dict[str, Any] | None = None,
     is_historical: bool = False,
     dur_sec: float | None = None,
+    preauthorized_keys: set[str] | None = None,
 ) -> str:
     """Thin wrapper over `perception._run_ark_video_stream_understanding` with SSRF/S3/transcode guards."""
     if not getattr(deps.models.settings, "volcengine_ark_api_key", None):
@@ -297,6 +366,7 @@ async def _run_native_video_audio_review(
             max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
             db=db,
             requester_user_id=deps.requester_user_id,
+            preauthorized_keys=preauthorized_keys,
             allow_temp_file=True,
         ),
     )
@@ -356,17 +426,27 @@ async def inspect(
 
     async with deps.op_lock:
         db = deps.db
-        resolved_nodes: list[CanvasNode] = []
+        resolved_nids_ordered: list[str] = []
         for tok in _as_str_list(targets)[:8]:
             nid = deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None)
             if nid:
-                nd = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == nid, CanvasNode.canvas_id == deps.canvas_id)
-                    .execution_options(populate_existing=True)
-                )
-                if nd is not None:
-                    resolved_nodes.append(nd)
+                resolved_nids_ordered.append(nid)
+        unique_nids = list(dict.fromkeys(resolved_nids_ordered))
+        resolved_by_id: dict[str, CanvasNode] = {}
+        if unique_nids:
+            fetched_nodes = list(
+                (
+                    await db.scalars(
+                        select(CanvasNode)
+                        .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(unique_nids))
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            resolved_by_id = {n.id: n for n in fetched_nodes}
+        resolved_nodes: list[CanvasNode] = [
+            resolved_by_id[nid] for nid in resolved_nids_ordered if nid in resolved_by_id
+        ]
 
         if detail == "comments":
             canvas = await db.scalar(
@@ -456,6 +536,7 @@ async def inspect(
             if str(cid or "").strip()
         ]
         eff_cards = list(getattr(deps, "character_cards", None) or [])
+        cards_prehydrated = False
         if detail in ("image", "keyframes", "video_audio") and (question or eff_explicit_cids):
             cvs_for_cards = (
                 await db.scalar(
@@ -486,6 +567,7 @@ async def inspect(
                 eff_cards = await _hydrate_character_cards_live_urls(
                     db, canvas_id=deps.canvas_id, cards=eff_cards
                 )
+                cards_prehydrated = True
 
         if detail == "image":
             color_notes = [
@@ -507,6 +589,7 @@ async def inspect(
                 character_cards=eff_cards,
                 explicit_character_ids=eff_explicit_cids,
                 deps=deps,
+                skip_card_hydration=cards_prehydrated,
             )
             await emit_step(
                 deps,
@@ -535,57 +618,103 @@ async def inspect(
         if detail == "keyframes":
             llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
             supports_vis = llm_prov.provider_name == "deepseek" and model_id == "deepseek-flash"
-            kf_lines: list[str] = []
-            kf_binaries: list[BinaryContent] = []
+
+            kf_specs: list[tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool]] = []
+            auth_items: list[tuple[CanvasNode | None, str, dict[str, Any], bool]] = []
+            vis_slot_count = 0
             for nd in resolved_nodes:
                 al = deps.aliases.alias_of(nd.id)
                 c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
-                if nd.node_type != "video":
-                    kf_lines.append(
-                        f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
-                        "如需审阅图片请用 inspect(detail='image')。"
+                if nd.node_type == "video":
+                    v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
+                    allow_inline = bool(
+                        supports_vis and v_url and vis_slot_count < MAX_FLASH_INLINE_IMAGES
                     )
-                    continue
-                v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
+                    if allow_inline:
+                        vis_slot_count += 1
+                    kf_specs.append((nd, al, c_meta, v_url, v_meta, is_hist, allow_inline))
+                    if v_url:
+                        auth_items.append((nd, v_url, v_meta, is_hist))
+                else:
+                    kf_specs.append((nd, al, c_meta, "", {}, False, False))
+
+            preauth_by_node, shared_preauth = await _preauthorize_inspect_storage_keys(
+                db,
+                storage=deps.storage,
+                canvas_id=deps.canvas_id,
+                requester_user_id=deps.requester_user_id,
+                url_items=auth_items,
+                cards=eff_cards,
+            )
+            if db is not None:
+                await release_readonly_tx(db)
+
+            kf_sem = asyncio.Semaphore(6)
+
+            async def _inspect_single_keyframes(
+                spec: tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool],
+            ) -> tuple[str, BinaryContent | None]:
+                nd, al, c_meta, v_url, v_meta, is_hist, allow_inline = spec
+                if nd.node_type != "video":
+                    return (
+                        f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
+                        "如需审阅图片请用 inspect(detail='image')。",
+                        None,
+                    )
                 if not v_url:
                     ver_lbl = f" v{version}" if version is not None else ""
-                    kf_lines.append(f"- {al}「{nd.title}」{c_meta} 暂无可用的{ver_lbl}视频文件。")
-                    continue
-                sheet_png = await build_video_keyframes_sheet(
-                    v_url,
-                    num_frames=5,
-                    storage=deps.storage,
-                    node=nd,
-                    db=db,
-                    requester_user_id=deps.requester_user_id,
-                )
+                    return f"- {al}「{nd.title}」{c_meta} 暂无可用的{ver_lbl}视频文件。", None
+
+                node_preauth = preauth_by_node.get(nd.id, set()) | shared_preauth
                 ver_tag = f" [v{version}]" if version is not None else ""
+                async with kf_sem:
+                    sheet_png, native_va_summary = await asyncio.gather(
+                        build_video_keyframes_sheet(
+                            v_url,
+                            num_frames=5,
+                            storage=deps.storage,
+                            node=nd,
+                            db=None,
+                            requester_user_id=deps.requester_user_id,
+                            preauthorized_keys=node_preauth,
+                        ),
+                        _run_native_video_audio_review(
+                            nd=nd,
+                            v_url=v_url,
+                            question=question,
+                            deps=deps,
+                            db=None,
+                            v_meta=v_meta,
+                            is_historical=is_hist,
+                            preauthorized_keys=node_preauth,
+                        ),
+                    )
                 if not sheet_png:
-                    kf_lines.append(
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：未能提取关键帧胶片（视频尚未就绪或格式不支持）。"
+                    return (
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：未能提取关键帧胶片（视频尚未就绪或格式不支持）。",
+                        None,
                     )
-                    continue
-                nb, nm, tw, th = _normalize_image_for_deepseek_vision(sheet_png, "image/png")
-                if supports_vis and nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
-                    if len(kf_binaries) < MAX_FLASH_INLINE_IMAGES:
-                        kf_binaries.append(BinaryContent(data=nb, media_type=nm))
+                nb, nm, tw, th = await asyncio.to_thread(
+                    _normalize_image_for_deepseek_vision, sheet_png, "image/png"
+                )
+                va_sfx = f"\n  [原生音画流感知]: {native_va_summary}" if native_va_summary else ""
+                if (
+                    allow_inline
+                    and supports_vis
+                    and nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES
+                    and len(nb) <= MAX_DEEPSEEK_VISION_BYTES
+                ):
                     q_sfx = f"；请重点核查：{question}" if question else ""
-                    native_va_summary = await _run_native_video_audio_review(
-                        nd=nd,
-                        v_url=v_url,
-                        question=question,
-                        deps=deps,
-                        db=db,
-                        v_meta=v_meta,
-                        is_historical=is_hist,
+                    return (
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}："
+                        f"已提取 5 帧带时间戳分格胶片 ({tw}x{th}){q_sfx}{va_sfx}",
+                        BinaryContent(data=nb, media_type=nm),
                     )
-                    va_sfx = f"\n  [原生音画流感知]: {native_va_summary}" if native_va_summary else ""
-                    kf_lines.append(
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：已提取 5 帧带时间戳分格胶片 ({tw}x{th}){q_sfx}{va_sfx}"
-                    )
-                else:
-                    sheet_uri = LoadedMedia(mime_type=nm, url=v_url, size=len(nb), data=nb).to_data_uri()
-                    vlm_q = (question or "").strip() or VIDEO_KEYFRAMES_PROMPT
+                sheet_uri = await LoadedMedia(
+                    mime_type=nm, url=v_url, size=len(nb), data=nb
+                ).to_data_uri_async()
+                vlm_q = (question or "").strip() or VIDEO_KEYFRAMES_PROMPT
+                async with kf_sem:
                     ans = await answer_visual_question_with_vlm(
                         question=vlm_q,
                         models=deps.models,
@@ -594,23 +723,23 @@ async def inspect(
                         explicit_character_ids=eff_explicit_cids,
                         storage=deps.storage,
                         node=nd,
-                        db=db,
+                        db=None,
                         requester_user_id=deps.requester_user_id,
+                        preauthorized_keys=node_preauth,
                     )
-                    native_va_summary = await _run_native_video_audio_review(
-                        nd=nd,
-                        v_url=v_url,
-                        question=question,
-                        deps=deps,
-                        db=db,
-                        v_meta=v_meta,
-                        is_historical=is_hist,
-                    )
-                    va_sfx = f"\n  [原生音画流感知]: {native_va_summary}" if native_va_summary else ""
-                    kf_lines.append(
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta} 关键帧审片报告：\n"
-                        f"  {ans or '（未配置可用多模态模型，暂无法解析关键帧细节）'}{va_sfx}"
-                    )
+                return (
+                    f"- {al}{ver_tag}「{nd.title}」{c_meta} 关键帧审片报告：\n"
+                    f"  {ans or '（未配置可用多模态模型，暂无法解析关键帧细节）'}{va_sfx}",
+                    None,
+                )
+
+            kf_results = await asyncio.gather(*[_inspect_single_keyframes(sp) for sp in kf_specs])
+            kf_lines: list[str] = []
+            kf_binaries: list[BinaryContent] = []
+            for line_txt, bin_img in kf_results:
+                kf_lines.append(line_txt)
+                if bin_img is not None and len(kf_binaries) < MAX_FLASH_INLINE_IMAGES:
+                    kf_binaries.append(bin_img)
 
             await emit_step(
                 deps,
@@ -633,29 +762,63 @@ async def inspect(
             llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
             supports_vis = llm_prov.provider_name == "deepseek" and model_id == "deepseek-flash"
             has_ark = bool(getattr(deps.models.settings, "volcengine_ark_api_key", None))
-            va_lines: list[str] = []
-            va_binaries: list[BinaryContent] = []
+
+            va_specs: list[tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool]] = []
+            auth_items_va: list[tuple[CanvasNode | None, str, dict[str, Any], bool]] = []
+            vis_slot_count = 0
             for nd in resolved_nodes:
                 al = deps.aliases.alias_of(nd.id)
                 c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
-                if nd.node_type != "video":
-                    va_lines.append(
-                        f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
-                        "请改用 inspect(detail='image'|'timeline')。"
+                if nd.node_type == "video":
+                    v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
+                    want_vis_sheet = bool(
+                        v_url and supports_vis and vis_slot_count < MAX_FLASH_INLINE_IMAGES
                     )
-                    continue
-                v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
+                    if want_vis_sheet:
+                        vis_slot_count += 1
+                    va_specs.append((nd, al, c_meta, v_url, v_meta, is_hist, want_vis_sheet))
+                    if v_url:
+                        auth_items_va.append((nd, v_url, v_meta, is_hist))
+                else:
+                    va_specs.append((nd, al, c_meta, "", {}, False, False))
+
+            preauth_by_node_va, shared_preauth_va = await _preauthorize_inspect_storage_keys(
+                db,
+                storage=deps.storage,
+                canvas_id=deps.canvas_id,
+                requester_user_id=deps.requester_user_id,
+                url_items=auth_items_va,
+                cards=eff_cards,
+            )
+            if db is not None:
+                await release_readonly_tx(db)
+
+            va_sem = asyncio.Semaphore(6)
+
+            async def _inspect_single_video_audio(
+                spec: tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool],
+            ) -> tuple[str, BinaryContent | None]:
+                nd, al, c_meta, v_url, v_meta, is_hist, want_vis_sheet = spec
+                if nd.node_type != "video":
+                    return (
+                        f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
+                        "请改用 inspect(detail='image'|'timeline')。",
+                        None,
+                    )
                 ver_tag = f" [v{version}]" if version is not None else ""
                 if not v_url:
-                    va_lines.append(f"- {al}{ver_tag}「{nd.title}」{c_meta} 暂无可用的视频文件。")
-                    continue
-                probed = await probe_node_media_timeline(
-                    nd,
-                    deps.storage,
-                    target_url=v_url,
-                    db=db,
-                    requester_user_id=deps.requester_user_id,
-                )
+                    return f"- {al}{ver_tag}「{nd.title}」{c_meta} 暂无可用的视频文件。", None
+
+                node_preauth = preauth_by_node_va.get(nd.id, set()) | shared_preauth_va
+                async with va_sem:
+                    probed = await probe_node_media_timeline(
+                        nd,
+                        deps.storage,
+                        target_url=v_url,
+                        db=None,
+                        requester_user_id=deps.requester_user_id,
+                        preauthorized_keys=node_preauth,
+                    )
                 dur_s = probed.get("duration_sec")
                 has_aud_track = bool(probed.get("has_audio"))
                 eff_dur_s = (
@@ -663,107 +826,148 @@ async def inspect(
                     if isinstance(dur_s, (int, float)) and not isinstance(dur_s, bool) and dur_s > 0
                     else None
                 )
-                native_va = await _run_native_video_audio_review(
-                    nd=nd,
-                    v_url=v_url,
-                    question=question,
-                    deps=deps,
-                    db=db,
-                    v_meta=v_meta,
-                    is_historical=is_hist,
-                    dur_sec=eff_dur_s,
-                )
                 track_meta = (
                     f"时长 {eff_dur_s:.2f}s · {'含内嵌音轨' if has_aud_track else '静音/无音轨'}"
                     if eff_dur_s is not None
                     else ("含内嵌音轨" if has_aud_track else "音轨状态未知")
                 )
-                attached_visual = False
-                vlm_fallback_ans = ""
-                if supports_vis and len(va_binaries) < MAX_FLASH_INLINE_IMAGES:
-                    sheet_png = await build_video_keyframes_sheet(
-                        v_url,
-                        num_frames=5,
-                        storage=deps.storage,
-                        node=nd,
-                        db=db,
-                        requester_user_id=deps.requester_user_id,
-                    )
-                    if sheet_png:
-                        nb, nm, _tw, _th = _normalize_image_for_deepseek_vision(
-                            sheet_png, "image/png"
-                        )
-                        if nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
-                            va_binaries.append(BinaryContent(data=nb, media_type=nm))
-                            attached_visual = True
-                elif not supports_vis and not native_va:
-                    sheet_png = await build_video_keyframes_sheet(
-                        v_url,
-                        num_frames=5,
-                        storage=deps.storage,
-                        node=nd,
-                        db=db,
-                        requester_user_id=deps.requester_user_id,
-                    )
-                    if sheet_png:
-                        nb, nm, _tw, _th = _normalize_image_for_deepseek_vision(
-                            sheet_png, "image/png"
-                        )
-                        sheet_uri = LoadedMedia(
-                            mime_type=nm, url=v_url, size=len(nb), data=nb
-                        ).to_data_uri()
-                        vlm_q = (question or "").strip() or VIDEO_KEYFRAMES_PROMPT
-                        vlm_fallback_ans = (
-                            await answer_visual_question_with_vlm(
-                                question=vlm_q,
-                                models=deps.models,
-                                image_urls=[sheet_uri],
-                                character_cards=eff_cards,
-                                explicit_character_ids=eff_explicit_cids,
+
+                sheet_png: bytes | None = None
+                async with va_sem:
+                    if want_vis_sheet:
+                        native_va, sheet_png = await asyncio.gather(
+                            _run_native_video_audio_review(
+                                nd=nd,
+                                v_url=v_url,
+                                question=question,
+                                deps=deps,
+                                db=None,
+                                v_meta=v_meta,
+                                is_historical=is_hist,
+                                dur_sec=eff_dur_s,
+                                preauthorized_keys=node_preauth,
+                            ),
+                            build_video_keyframes_sheet(
+                                v_url,
+                                num_frames=5,
                                 storage=deps.storage,
                                 node=nd,
-                                db=db,
+                                db=None,
                                 requester_user_id=deps.requester_user_id,
-                            )
-                        ).strip()
-                if native_va:
-                    va_lines.append(
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）原生音画审片：\n  {native_va}"
-                    )
-                elif not has_ark:
-                    if attached_visual:
-                        va_lines.append(
-                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
-                            "已附带关键帧视觉画面，无法直接听取原生音轨内容。"
+                                preauthorized_keys=node_preauth,
+                                duration_sec=eff_dur_s,
+                            ),
                         )
-                    elif vlm_fallback_ans:
-                        va_lines.append(
+                    else:
+                        native_va = await _run_native_video_audio_review(
+                            nd=nd,
+                            v_url=v_url,
+                            question=question,
+                            deps=deps,
+                            db=None,
+                            v_meta=v_meta,
+                            is_historical=is_hist,
+                            dur_sec=eff_dur_s,
+                            preauthorized_keys=node_preauth,
+                        )
+
+                attached_bin: BinaryContent | None = None
+                vlm_fallback_ans = ""
+                if want_vis_sheet and sheet_png:
+                    nb, nm, _tw, _th = await asyncio.to_thread(
+                        _normalize_image_for_deepseek_vision, sheet_png, "image/png"
+                    )
+                    if nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
+                        attached_bin = BinaryContent(data=nb, media_type=nm)
+                elif not supports_vis and not native_va:
+                    async with va_sem:
+                        sheet_png = await build_video_keyframes_sheet(
+                            v_url,
+                            num_frames=5,
+                            storage=deps.storage,
+                            node=nd,
+                            db=None,
+                            requester_user_id=deps.requester_user_id,
+                            preauthorized_keys=node_preauth,
+                            duration_sec=eff_dur_s,
+                        )
+                    if sheet_png:
+                        nb, nm, _tw, _th = await asyncio.to_thread(
+                            _normalize_image_for_deepseek_vision, sheet_png, "image/png"
+                        )
+                        sheet_uri = await LoadedMedia(
+                            mime_type=nm, url=v_url, size=len(nb), data=nb
+                        ).to_data_uri_async()
+                        vlm_q = (question or "").strip() or VIDEO_KEYFRAMES_PROMPT
+                        async with va_sem:
+                            vlm_fallback_ans = (
+                                await answer_visual_question_with_vlm(
+                                    question=vlm_q,
+                                    models=deps.models,
+                                    image_urls=[sheet_uri],
+                                    character_cards=eff_cards,
+                                    explicit_character_ids=eff_explicit_cids,
+                                    storage=deps.storage,
+                                    node=nd,
+                                    db=None,
+                                    requester_user_id=deps.requester_user_id,
+                                    preauthorized_keys=node_preauth,
+                                )
+                            ).strip()
+
+                attached_visual = attached_bin is not None
+                if native_va:
+                    return (
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）原生音画审片：\n  {native_va}",
+                        attached_bin,
+                    )
+                if not has_ark:
+                    if attached_visual:
+                        return (
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                            "已附带关键帧视觉画面，无法直接听取原生音轨内容。",
+                            attached_bin,
+                        )
+                    if vlm_fallback_ans:
+                        return (
                             f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
                             "无法直接听取原生音轨内容；已回退关键帧视觉审片：\n"
-                            f"  {vlm_fallback_ans}"
+                            f"  {vlm_fallback_ans}",
+                            None,
                         )
-                    else:
-                        va_lines.append(
-                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
-                            "且未能获取关键帧视觉画面或原生音轨解析（请勿猜测画面与声音细节）。"
-                        )
-                else:
-                    if attached_visual:
-                        va_lines.append(
-                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析暂未返回结果，"
-                            "已附带关键帧视觉画面，请结合胶片与 timeline 核查。"
-                        )
-                    elif vlm_fallback_ans:
-                        va_lines.append(
-                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析暂未返回结果，"
-                            "已回退关键帧视觉审片：\n"
-                            f"  {vlm_fallback_ans}"
-                        )
-                    else:
-                        va_lines.append(
-                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析与关键帧视觉分析均暂未返回结果，"
-                            "请检查视频文件状态或改用 timeline 核查（切勿猜测内容）。"
-                        )
+                    return (
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                        "且未能获取关键帧视觉画面或原生音轨解析（请勿猜测画面与声音细节）。",
+                        None,
+                    )
+                if attached_visual:
+                    return (
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析暂未返回结果，"
+                        "已附带关键帧视觉画面，请结合胶片与 timeline 核查。",
+                        attached_bin,
+                    )
+                if vlm_fallback_ans:
+                    return (
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：原生视频流解析暂未返回结果，"
+                        "已回退关键帧视觉审片：\n"
+                        f"  {vlm_fallback_ans}",
+                        None,
+                    )
+                return (
+                    f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）："
+                    "原生视频流解析与关键帧视觉分析均暂未返回结果，"
+                    "请检查视频文件状态或改用 timeline 核查（切勿猜测内容）。",
+                    None,
+                )
+
+            va_results = await asyncio.gather(*[_inspect_single_video_audio(sp) for sp in va_specs])
+            va_lines: list[str] = []
+            va_binaries: list[BinaryContent] = []
+            for line_txt, bin_img in va_results:
+                va_lines.append(line_txt)
+                if bin_img is not None and len(va_binaries) < MAX_FLASH_INLINE_IMAGES:
+                    va_binaries.append(bin_img)
+
             await emit_step(
                 deps,
                 tool="inspect",
@@ -780,6 +984,152 @@ async def inspect(
             if va_binaries:
                 return ToolReturn(return_value=va_out, content=va_binaries)
             return va_out
+
+        # Batch-preload metadata for `group_members`, `upstream`, and `timeline` to avoid N+1 SQL queries.
+        group_member_by_id: dict[str, CanvasNode] = {}
+        if detail == "group_members":
+            all_mids: list[str] = []
+            for nd in resolved_nodes:
+                if is_group_node(nd):
+                    for mid in list((nd.config or {}).get("member_node_ids") or []):
+                        if mid and mid not in all_mids:
+                            all_mids.append(mid)
+            if all_mids:
+                all_members = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode).where(
+                                CanvasNode.canvas_id == deps.canvas_id,
+                                CanvasNode.id.in_(all_mids),
+                            )
+                        )
+                    ).all()
+                )
+                group_member_by_id = {m.id: m for m in all_members}
+
+        upstream_edges_by_target: dict[str, list[CanvasEdge]] = {}
+        upstream_src_by_id: dict[str, CanvasNode] = {}
+        if detail == "upstream":
+            target_ids_up = [nd.id for nd in resolved_nodes]
+            all_up_edges = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge)
+                        .where(
+                            CanvasEdge.canvas_id == deps.canvas_id,
+                            CanvasEdge.target_node_id.in_(target_ids_up),
+                        )
+                        .order_by(CanvasEdge.created_at.asc(), CanvasEdge.id.asc())
+                    )
+                ).all()
+            )
+            all_up_src_ids: list[str] = []
+            for e in all_up_edges:
+                upstream_edges_by_target.setdefault(e.target_node_id, []).append(e)
+                if e.source_node_id not in all_up_src_ids:
+                    all_up_src_ids.append(e.source_node_id)
+            if all_up_src_ids:
+                all_up_srcs = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode).where(
+                                CanvasNode.canvas_id == deps.canvas_id,
+                                CanvasNode.id.in_(all_up_src_ids),
+                            )
+                        )
+                    ).all()
+                )
+                upstream_src_by_id = {s.id: s for s in all_up_srcs}
+
+        timeline_neighbors_by_nid: dict[str, list[CanvasNode]] = {}
+        timeline_probe_results: dict[tuple[str, str], dict[str, Any]] = {}
+        if detail == "timeline":
+            tl_target_ids = [nd.id for nd in resolved_nodes]
+            all_tl_edges = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge).where(
+                            CanvasEdge.canvas_id == deps.canvas_id,
+                            or_(
+                                CanvasEdge.source_node_id.in_(tl_target_ids),
+                                CanvasEdge.target_node_id.in_(tl_target_ids),
+                            ),
+                        )
+                    )
+                ).all()
+            )
+            neighbor_id_sets: dict[str, set[str]] = {nid: set() for nid in tl_target_ids}
+            for e in all_tl_edges:
+                if e.source_node_id in neighbor_id_sets and e.target_node_id != e.source_node_id:
+                    neighbor_id_sets[e.source_node_id].add(e.target_node_id)
+                if e.target_node_id in neighbor_id_sets and e.source_node_id != e.target_node_id:
+                    neighbor_id_sets[e.target_node_id].add(e.source_node_id)
+            for nd in resolved_nodes:
+                spawned_sub = str((nd.output or {}).get("spawned_subtitle_node_id") or "").strip()
+                if spawned_sub and spawned_sub != nd.id:
+                    neighbor_id_sets[nd.id].add(spawned_sub)
+            all_nb_ids = list({nb_id for s in neighbor_id_sets.values() for nb_id in s})
+            nb_by_id: dict[str, CanvasNode] = {}
+            if all_nb_ids:
+                all_nb_rows = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode).where(
+                                CanvasNode.canvas_id == deps.canvas_id,
+                                CanvasNode.id.in_(all_nb_ids),
+                            )
+                        )
+                    ).all()
+                )
+                nb_by_id = {n.id: n for n in all_nb_rows}
+            for nid, nb_set in neighbor_id_sets.items():
+                timeline_neighbors_by_nid[nid] = [nb_by_id[i] for i in nb_set if i in nb_by_id]
+
+            # Collect unique `(node, url)` media probe jobs, pre-auth keys, release DB tx, probe concurrently.
+            probe_jobs: dict[tuple[str, str], tuple[CanvasNode, str, dict[str, Any], bool]] = {}
+            for nd in resolved_nodes:
+                if nd.node_type in ("video", "audio"):
+                    v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
+                    if v_url:
+                        probe_jobs[(nd.id, v_url)] = (nd, v_url, v_meta, is_hist)
+                for nb_nd in timeline_neighbors_by_nid.get(nd.id, []):
+                    nb_out = dict(nb_nd.output or {})
+                    nb_url = str(nb_out.get("url") or "").strip()
+                    if nb_nd.node_type in ("video", "audio") and nb_url:
+                        probe_jobs.setdefault((nb_nd.id, nb_url), (nb_nd, nb_url, nb_out, False))
+
+            if probe_jobs:
+                tl_preauth_by_node, tl_shared_preauth = await _preauthorize_inspect_storage_keys(
+                    db,
+                    storage=deps.storage,
+                    canvas_id=deps.canvas_id,
+                    requester_user_id=deps.requester_user_id,
+                    url_items=list(probe_jobs.values()),
+                )
+                if db is not None:
+                    await release_readonly_tx(db)
+                tl_sem = asyncio.Semaphore(6)
+
+                async def _probe_one(
+                    key: tuple[str, str],
+                    item: tuple[CanvasNode, str, dict[str, Any], bool],
+                ) -> tuple[tuple[str, str], dict[str, Any]]:
+                    p_nd, p_url, _p_meta, _p_hist = item
+                    async with tl_sem:
+                        res = await probe_node_media_timeline(
+                            p_nd,
+                            deps.storage,
+                            target_url=p_url,
+                            db=None,
+                            requester_user_id=deps.requester_user_id,
+                            preauthorized_keys=tl_preauth_by_node.get(p_nd.id, set()) | tl_shared_preauth,
+                        )
+                    return key, res
+
+                probed_pairs = await asyncio.gather(
+                    *[_probe_one(k, v) for k, v in probe_jobs.items()]
+                )
+                timeline_probe_results = dict(probed_pairs)
 
         lines_out: list[str] = []
         safe_off = max(0, int(offset or 0))
@@ -871,20 +1221,7 @@ async def inspect(
                     lines_out.append(f"- {al}「{nd.title}」{c_meta} 不是分组")
                     continue
                 mids = list(cfg.get("member_node_ids") or [])
-                members = (
-                    list(
-                        (
-                            await db.scalars(
-                                select(CanvasNode).where(
-                                    CanvasNode.canvas_id == deps.canvas_id,
-                                    CanvasNode.id.in_(mids),
-                                )
-                            )
-                        ).all()
-                    )
-                    if mids
-                    else []
-                )
+                members = [group_member_by_id[mid] for mid in mids if mid in group_member_by_id]
                 m_lines = [
                     f"  - {deps.aliases.alias_of(m.id)} "
                     f"({m.node_type}, {m.status}, ({int(m.position_x)},{int(m.position_y)}))"
@@ -896,37 +1233,10 @@ async def inspect(
                     + ("\n".join(m_lines) or "  (空组)")
                 )
             elif detail == "upstream":
-                edges = list(
-                    (
-                        await db.scalars(
-                            select(CanvasEdge)
-                            .where(
-                                CanvasEdge.canvas_id == deps.canvas_id,
-                                CanvasEdge.target_node_id == nd.id,
-                            )
-                            .order_by(CanvasEdge.created_at.asc(), CanvasEdge.id.asc())
-                        )
-                    ).all()
-                )
-                src_ids = list(dict.fromkeys(e.source_node_id for e in edges))
-                srcs = (
-                    list(
-                        (
-                            await db.scalars(
-                                select(CanvasNode).where(
-                                    CanvasNode.canvas_id == deps.canvas_id,
-                                    CanvasNode.id.in_(src_ids),
-                                )
-                            )
-                        ).all()
-                    )
-                    if src_ids
-                    else []
-                )
-                src_by_id = {s.id: s for s in srcs}
+                edges = upstream_edges_by_target.get(nd.id, [])
                 s_lines: list[str] = []
                 for e in edges:
-                    s = src_by_id.get(e.source_node_id)
+                    s = upstream_src_by_id.get(e.source_node_id)
                     if s is None:
                         continue
                     s_out = dict(s.output or {})
@@ -955,16 +1265,11 @@ async def inspect(
 
                 if nd.node_type in ("video", "audio"):
                     v_url, _, _ = resolve_node_version_url(nd, version)
-                    if v_url:
-                        probed = await probe_node_media_timeline(
-                            nd,
-                            deps.storage,
-                            target_url=v_url,
-                            db=db,
-                            requester_user_id=deps.requester_user_id,
-                        )
-                    else:
-                        probed = {"duration_sec": None, "has_audio": False, "has_video": False}
+                    probed = (
+                        timeline_probe_results.get((nd.id, v_url))
+                        if v_url
+                        else None
+                    ) or {"duration_sec": None, "has_audio": False, "has_video": False}
                     p_dur = probed.get("duration_sec")
                     if isinstance(p_dur, (int, float)) and p_dur > 0:
                         eff_dur = float(p_dur)
@@ -1012,77 +1317,40 @@ async def inspect(
                 elif nd.node_type == "text":
                     tl_bullets.append("  - 未检测到标准 SRT 时间轴（`00:00:00,000 --> ...`）")
 
-                # Inspect connected upstream & downstream nodes for audio/video/SRT duration mismatches
-                rel_edges = list(
-                    (
-                        await db.scalars(
-                            select(CanvasEdge).where(
-                                CanvasEdge.canvas_id == deps.canvas_id,
-                                or_(
-                                    CanvasEdge.source_node_id == nd.id,
-                                    CanvasEdge.target_node_id == nd.id,
-                                ),
-                            )
-                        )
-                    ).all()
-                )
-                neighbor_ids: set[str] = {
-                    e.target_node_id if e.source_node_id == nd.id else e.source_node_id
-                    for e in rel_edges
-                }
-                spawned_sub = str(out.get("spawned_subtitle_node_id") or "").strip()
-                if spawned_sub:
-                    neighbor_ids.add(spawned_sub)
-                neighbor_ids.discard(nd.id)
+                neighbors = timeline_neighbors_by_nid.get(nd.id, [])
+                for nb_nd in neighbors:
+                    nb_al = deps.aliases.alias_of(nb_nd.id)
+                    nb_out = dict(nb_nd.output or {})
+                    nb_cfg_p = dict(dict(nb_nd.config or {}).get("params") or {})
+                    nb_dur: float | None = None
+                    nb_url = str(nb_out.get("url") or "").strip()
+                    if nb_nd.node_type in ("video", "audio") and nb_url:
+                        nb_probe = timeline_probe_results.get((nb_nd.id, nb_url)) or {}
+                        if isinstance(nb_probe.get("duration_sec"), (int, float)):
+                            nb_dur = float(nb_probe["duration_sec"])
+                        elif (nb_out.get("duration") or nb_cfg_p.get("duration")) is not None:
+                            try:
+                                raw_nd = float(nb_out.get("duration") or nb_cfg_p.get("duration"))
+                                nb_dur = raw_nd / 1000.0 if raw_nd > 3600.0 else raw_nd
+                            except (TypeError, ValueError):
+                                pass
+                    nb_cues = _parse_srt_cues(str(nb_out.get("srt") or nb_out.get("text") or ""))
+                    if nb_cues and nb_dur is None:
+                        nb_dur = max(c[1] for c in nb_cues)
 
-                if neighbor_ids:
-                    neighbors = list(
-                        (
-                            await db.scalars(
-                                select(CanvasNode).where(
-                                    CanvasNode.canvas_id == deps.canvas_id,
-                                    CanvasNode.id.in_(list(neighbor_ids)),
-                                )
+                    if eff_dur is not None and nb_dur is not None:
+                        diff_s = abs(eff_dur - nb_dur)
+                        if diff_s > 0.5:
+                            tl_bullets.append(
+                                f"  - ⚠️ 时长不匹配警告：当前节点 ({eff_dur:.2f}s) 与关联节点 "
+                                f"{nb_al}「{nb_nd.title}」({nb_nd.node_type}, {nb_dur:.2f}s) "
+                                f"相差 {diff_s:.2f}s，建议用 video_clip / audio_clip 对齐后再口型驱动或粗剪合成！"
                             )
-                        ).all()
-                    )
-                    for nb_nd in neighbors:
-                        nb_al = deps.aliases.alias_of(nb_nd.id)
-                        nb_out = dict(nb_nd.output or {})
-                        nb_cfg_p = dict(dict(nb_nd.config or {}).get("params") or {})
-                        nb_dur: float | None = None
-                        if nb_nd.node_type in ("video", "audio") and nb_out.get("url"):
-                            nb_probe = await probe_node_media_timeline(
-                                nb_nd,
-                                deps.storage,
-                                db=db,
-                                requester_user_id=deps.requester_user_id,
+                        else:
+                            tl_bullets.append(
+                                f"  - 关联节点 {nb_al}「{nb_nd.title}」"
+                                f"({nb_nd.node_type}): {nb_dur:.2f}s（时长匹配良好）"
                             )
-                            if isinstance(nb_probe.get("duration_sec"), (int, float)):
-                                nb_dur = float(nb_probe["duration_sec"])
-                            elif (nb_out.get("duration") or nb_cfg_p.get("duration")) is not None:
-                                try:
-                                    raw_nd = float(nb_out.get("duration") or nb_cfg_p.get("duration"))
-                                    nb_dur = raw_nd / 1000.0 if raw_nd > 3600.0 else raw_nd
-                                except (TypeError, ValueError):
-                                    pass
-                        nb_cues = _parse_srt_cues(str(nb_out.get("srt") or nb_out.get("text") or ""))
-                        if nb_cues and nb_dur is None:
-                            nb_dur = max(c[1] for c in nb_cues)
-
-                        if eff_dur is not None and nb_dur is not None:
-                            diff_s = abs(eff_dur - nb_dur)
-                            if diff_s > 0.5:
-                                tl_bullets.append(
-                                    f"  - ⚠️ 时长不匹配警告：当前节点 ({eff_dur:.2f}s) 与关联节点 "
-                                    f"{nb_al}「{nb_nd.title}」({nb_nd.node_type}, {nb_dur:.2f}s) "
-                                    f"相差 {diff_s:.2f}s，建议用 video_clip / audio_clip 对齐后再口型驱动或粗剪合成！"
-                                )
-                            else:
-                                tl_bullets.append(
-                                    f"  - 关联节点 {nb_al}「{nb_nd.title}」"
-                                    f"({nb_nd.node_type}): {nb_dur:.2f}s（时长匹配良好）"
-                                )
 
                 lines_out.append(
                     f"### {al}「{nd.title}」{c_meta} 时间轴与音画同步诊断：\n"

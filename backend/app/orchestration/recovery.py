@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm.attributes import flag_modified
@@ -11,11 +12,17 @@ from app.agents.deps import RunCostTracker
 from app.core.config import get_settings
 from app.core.events import CanvasEvent
 from app.core.redis import (
+    _get_eval_redis_sandbox,
     get_arq_pool,
     get_redis,
     is_node_locked,
+    is_nodes_locked_batch,
+    is_run_cancelled,
     is_run_lease_held,
+    run_cancel_key,
+    run_lease_key,
     set_run_cancelled,
+    set_task_cancelled,
 )
 from app.models.audit import UsageAuditLog
 from app.models.canvas import CanvasNode
@@ -26,6 +33,8 @@ from app.orchestration.approvals import _refresh_changeset_node_timestamps
 from app.orchestration.lease import (
     _recompute_task_costs_ssot,
     _safe_publish,
+    cleanup_run_messages_checkpoints,
+    pop_run_messages_checkpoint_meta,
 )
 from app.orchestration.task_executor import (
     _cascade_cancel_dependents_and_sync_cost,
@@ -35,10 +44,21 @@ from app.orchestration.task_executor import (
 MAX_CRASH_RECOVERY_ATTEMPTS = 3
 WAITING_APPROVAL_TTL_HOURS = 24
 
+_ORIG_IS_NODE_LOCKED = is_node_locked
+_ORIG_IS_RUN_LEASE_HELD = is_run_lease_held
+_ORIG_IS_RUN_CANCELLED = is_run_cancelled
+
 
 def _reset_cancelled_node_status(nd: CanvasNode) -> str:
     out = dict(nd.output or {})
     return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+
+
+async def _safe_set_task_cancelled(task_id: str) -> None:
+    try:
+        await set_task_cancelled(task_id)
+    except Exception:
+        pass
 
 
 async def _check_node_locked_fail_closed(node_id: str) -> bool:
@@ -48,11 +68,69 @@ async def _check_node_locked_fail_closed(node_id: str) -> bool:
         return await is_node_locked(node_id)
 
 
+async def _check_nodes_locked_batch_fail_closed(node_ids: list[str]) -> set[str]:
+    """Batch-check Redis node locks in 1 MGET RTT (fail-closed on error); honors monkeypatches."""
+    uniq = list(dict.fromkeys(nid for nid in node_ids if nid))
+    if not uniq:
+        return set()
+    if is_node_locked is _ORIG_IS_NODE_LOCKED:
+        try:
+            return await is_nodes_locked_batch(uniq, default_on_error=True)
+        except Exception:
+            return set(uniq)
+    locked: set[str] = set()
+    for nid in uniq:
+        if await _check_node_locked_fail_closed(nid):
+            locked.add(nid)
+    return locked
+
+
 async def _check_run_lease_fail_closed(run_id: str) -> bool:
     try:
         return await is_run_lease_held(run_id, default_on_error=True)
     except TypeError:
         return await is_run_lease_held(run_id)
+
+
+async def _filter_active_runs_needing_recovery(
+    run_ids: list[str],
+    ar_mod: Any,
+) -> list[str]:
+    """Pipeline Redis cancel + lease checks across candidate active runs in 1 RTT (fail-closed)."""
+    uniq = list(dict.fromkeys(rid for rid in run_ids if rid))
+    if not uniq:
+        return []
+    ar_is_cancelled = getattr(ar_mod, "is_run_cancelled", None)
+    if (
+        _get_eval_redis_sandbox() is None
+        and is_run_lease_held is _ORIG_IS_RUN_LEASE_HELD
+        and ar_is_cancelled is _ORIG_IS_RUN_CANCELLED
+    ):
+        try:
+            r_cli = get_redis()
+            if hasattr(r_cli, "pipeline"):
+                async with r_cli.pipeline(transaction=False) as pipe:
+                    for rid in uniq:
+                        pipe.get(run_cancel_key(rid))
+                        pipe.exists(run_lease_key(rid))
+                    raw_res = await pipe.execute()
+                candidates: list[str] = []
+                for idx, rid in enumerate(uniq):
+                    cancelled_val = raw_res[idx * 2]
+                    lease_exists = raw_res[idx * 2 + 1]
+                    if cancelled_val == "1" or bool(lease_exists):
+                        continue
+                    candidates.append(rid)
+                return candidates
+        except Exception:
+            # Fail-closed on Redis error: do not falsely recover live runs.
+            return []
+    candidates = []
+    for rid in uniq:
+        if await ar_mod.is_run_cancelled(rid) or await _check_run_lease_fail_closed(rid):
+            continue
+        candidates.append(rid)
+    return candidates
 
 
 async def _is_eval_lease_held_fail_closed(eval_run_id: str) -> bool:
@@ -102,24 +180,44 @@ async def recover_orphaned_work() -> dict[str, int]:
                 )
             ).all()
         )
-        orphaned_by_run: dict[tuple[str, str], set[str]] = {}
-        healed_task_rows: list[TaskItem] = []
-        healed_completed_rows: list[tuple[TaskItem, CanvasNode]] = []
-        healed_node_events: list[tuple[str, str | None, str, str]] = []
+        stale_running_candidates: list[TaskItem] = []
         for t in running_tasks:
             ts = t.updated_at or t.created_at
             ts_utc = _as_utc(ts) if ts is not None else None
             if ts_utc is not None and ts_utc >= running_cutoff:
                 continue
-            nd = await db.get(CanvasNode, t.target_node_id) if t.target_node_id else None
+            stale_running_candidates.append(t)
+        locked_running_nids = await _check_nodes_locked_batch_fail_closed(
+            [str(t.target_node_id) for t in stale_running_candidates if t.target_node_id]
+        )
+        unlocked_running_nids = list(
+            dict.fromkeys(
+                str(t.target_node_id)
+                for t in stale_running_candidates
+                if t.target_node_id and str(t.target_node_id) not in locked_running_nids
+            )
+        )
+        running_nodes_by_id: dict[str, CanvasNode] = {}
+        if unlocked_running_nids:
+            rn_rows = (
+                await db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.id.in_(unlocked_running_nids))
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+            running_nodes_by_id = {n.id: n for n in rn_rows}
+        orphaned_by_run: dict[tuple[str, str], set[str]] = {}
+        healed_task_rows: list[TaskItem] = []
+        healed_completed_rows: list[tuple[TaskItem, CanvasNode]] = []
+        healed_node_events: list[tuple[str, str | None, str, str]] = []
+        for t in stale_running_candidates:
             locked = (
-                await _check_node_locked_fail_closed(t.target_node_id)
-                if t.target_node_id
-                else False
+                str(t.target_node_id) in locked_running_nids if t.target_node_id else False
             )
             if not locked:
+                nd = running_nodes_by_id.get(str(t.target_node_id)) if t.target_node_id else None
                 if nd is not None:
-                    await db.refresh(nd)
                     if (
                         nd.status == "done"
                         and nd.updated_at is not None
@@ -283,16 +381,33 @@ async def recover_orphaned_work() -> dict[str, int]:
                 )
             ).all()
         )
-        cancelled_ready_tasks: list[TaskItem] = []
-        cancelled_ready_nodes: list[tuple[str, str, str, str]] = []
+        stale_ready_tasks: list[TaskItem] = []
         for rt in ready_tasks:
             ts = rt.updated_at or rt.created_at
             if ts is not None and _as_utc(ts) >= ready_cutoff:
                 continue
-            parent_run = await db.get(AgentRun, rt.run_id) if rt.run_id else None
+            stale_ready_tasks.append(rt)
+        ready_parent_run_ids = list(
+            dict.fromkeys(str(rt.run_id) for rt in stale_ready_tasks if rt.run_id)
+        )
+        # Lightweight tuple projection (id, status) — never pull multi-MB `AgentRun.state` JSONB!
+        ready_parent_statuses: dict[str, str] = {}
+        if ready_parent_run_ids:
+            pr_rows = (
+                await db.execute(
+                    select(AgentRun.id, AgentRun.status).where(
+                        AgentRun.id.in_(ready_parent_run_ids)
+                    )
+                )
+            ).all()
+            ready_parent_statuses = {str(r_id): str(r_st) for r_id, r_st in pr_rows}
+        cancelled_ready_tasks: list[TaskItem] = []
+        cancelled_ready_nodes: list[tuple[str, str, str, str]] = []
+        for rt in stale_ready_tasks:
+            parent_status = ready_parent_statuses.get(str(rt.run_id)) if rt.run_id else None
             if (
-                parent_run is None
-                or parent_run.status in ("failed", "cancelled")
+                parent_status is None
+                or parent_status in ("failed", "cancelled")
                 or await _ar.is_run_cancelled(rt.run_id)
             ):
                 rt.status = "cancelled"
@@ -320,6 +435,8 @@ async def recover_orphaned_work() -> dict[str, int]:
                 pass
         if cancelled_ready_tasks:
             await db.commit()
+            for crt in cancelled_ready_tasks:
+                await _safe_set_task_cancelled(crt.id)
             for cid, rid, nid, nst in cancelled_ready_nodes:
                 await _safe_publish(
                     cid,
@@ -344,23 +461,40 @@ async def recover_orphaned_work() -> dict[str, int]:
                 )
 
         # Unblock `waiting_generation` Runs' fan-in `pending` tasks & wake Runs whose tasks finished
-        waiting_runs = list(
-            (
-                await db.scalars(
-                    select(AgentRun)
-                    .where(AgentRun.status == "waiting_generation")
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
-        for wr in waiting_runs:
-            if await _ar.is_run_cancelled(wr.id):
+        is_pg_sweep = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+        # Lightweight projection avoiding multi-MB `AgentRun.state["messages_json"]` on PG.
+        if is_pg_sweep:
+            waiting_run_rows = [
+                (str(r_id), str(r_cid), bool(r_steers))
+                for r_id, r_cid, r_steers in (
+                    await db.execute(
+                        select(
+                            AgentRun.id,
+                            AgentRun.canvas_id,
+                            AgentRun.state.op("->")("queued_steers"),
+                        ).where(AgentRun.status == "waiting_generation")
+                    )
+                ).all()
+            ]
+        else:
+            waiting_run_rows = [
+                (str(r_id), str(r_cid), bool((r_st or {}).get("queued_steers")))
+                for r_id, r_cid, r_st in (
+                    await db.execute(
+                        select(AgentRun.id, AgentRun.canvas_id, AgentRun.state).where(
+                            AgentRun.status == "waiting_generation"
+                        )
+                    )
+                ).all()
+            ]
+        for wr_id, wr_canvas_id, wr_has_steers in waiting_run_rows:
+            if await _ar.is_run_cancelled(wr_id):
                 continue
             wr_tasks = list(
                 (
                     await db.scalars(
                         select(TaskItem)
-                        .where(TaskItem.run_id == wr.id)
+                        .where(TaskItem.run_id == wr_id)
                         .order_by(TaskItem.id.asc())
                         .execution_options(populate_existing=True)
                     )
@@ -374,8 +508,8 @@ async def recover_orphaned_work() -> dict[str, int]:
             ):
                 await _cascade_cancel_dependents_and_sync_cost(
                     db,
-                    run_id=wr.id,
-                    canvas_id=wr.canvas_id,
+                    run_id=wr_id,
+                    canvas_id=wr_canvas_id,
                     failed_or_cancelled_ids=bad_ids,
                     reason_prefix="前置依赖任务失败或已取消",
                 )
@@ -383,7 +517,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     (
                         await db.scalars(
                             select(TaskItem)
-                            .where(TaskItem.run_id == wr.id)
+                            .where(TaskItem.run_id == wr_id)
                             .order_by(TaskItem.id.asc())
                             .execution_options(populate_existing=True)
                         )
@@ -417,21 +551,16 @@ async def recover_orphaned_work() -> dict[str, int]:
                 except Exception:
                     pass
 
-            if await _try_wake_run_if_ready(wr.id):
+            if await _try_wake_run_if_ready(wr_id):
                 resumed_runs += 1
-            elif (wr.state or {}).get("queued_steers") and not await _check_run_lease_fail_closed(
-                wr.id
-            ):
+            elif wr_has_steers and not await _check_run_lease_fail_closed(wr_id):
                 # Recover queued steers left behind on a `waiting_generation` Run (e.g., after a Redis blip)
-                is_pg_wr = (
-                    db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-                )
                 wr_stmt = (
                     select(AgentRun)
-                    .where(AgentRun.id == wr.id)
+                    .where(AgentRun.id == wr_id)
                     .execution_options(populate_existing=True)
                 )
-                if is_pg_wr:
+                if is_pg_sweep:
                     wr_stmt = wr_stmt.with_for_update()
                 wr_locked = await db.scalar(wr_stmt)
                 if (
@@ -461,17 +590,27 @@ async def recover_orphaned_work() -> dict[str, int]:
             (
                 await db.scalars(
                     select(CanvasNode)
-                    .where(CanvasNode.status == "generating")
+                    .where(
+                        CanvasNode.status == "generating",
+                        func.coalesce(CanvasNode.updated_at, CanvasNode.created_at)
+                        < orphan_node_cutoff,
+                    )
                     .execution_options(populate_existing=True)
                 )
             ).all()
         )
+        stale_gen_nodes = [
+            gnd
+            for gnd in generating_nodes
+            if (gnd.updated_at or gnd.created_at) is None
+            or _as_utc(gnd.updated_at or gnd.created_at) < orphan_node_cutoff
+        ]
+        locked_gen_nids = await _check_nodes_locked_batch_fail_closed(
+            [gnd.id for gnd in stale_gen_nodes]
+        )
         orphan_node_events: list[tuple[str, str, str, str]] = []
-        for gnd in generating_nodes:
-            gts = gnd.updated_at or gnd.created_at
-            if gts is not None and _as_utc(gts) >= orphan_node_cutoff:
-                continue
-            if await _check_node_locked_fail_closed(gnd.id):
+        for gnd in stale_gen_nodes:
+            if gnd.id in locked_gen_nids:
                 continue
             active_ti = await db.scalar(
                 select(TaskItem.id)
@@ -508,21 +647,23 @@ async def recover_orphaned_work() -> dict[str, int]:
                     ),
                 )
 
-        # Expire abandoned `waiting_approval` AgentRuns past 24h TTL
-        stale_approval_runs = list(
+        # Expire abandoned `waiting_approval` AgentRuns past 24h TTL (filter cutoff in SQL BEFORE `FOR UPDATE`!)
+        stale_approval_run_ids = list(
             (
                 await db.scalars(
-                    select(AgentRun)
-                    .where(AgentRun.status == "waiting_approval")
-                    .execution_options(populate_existing=True)
+                    select(AgentRun.id).where(
+                        AgentRun.status == "waiting_approval",
+                        func.coalesce(AgentRun.updated_at, AgentRun.created_at)
+                        < approval_expiry_cutoff,
+                    )
                 )
             ).all()
         )
-        for ar in stale_approval_runs:
+        for ar_id in stale_approval_run_ids:
             is_pg_ar = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
             ar_stmt = (
                 select(AgentRun)
-                .where(AgentRun.id == ar.id)
+                .where(AgentRun.id == ar_id)
                 .execution_options(populate_existing=True)
             )
             if is_pg_ar:
@@ -567,6 +708,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                         exp_reset_nodes.append(end)
             await db.flush()
             _refresh_changeset_node_timestamps(ar_st, exp_reset_nodes)
+            exp_cp_targets = pop_run_messages_checkpoint_meta(ar_st)
             ar_st["waiting_approval_task_ids"] = []
             ar_st["queued_steers"] = []
             ar_st["lease_epoch"] = int(ar_st.get("lease_epoch") or 0) + 1
@@ -580,11 +722,13 @@ async def recover_orphaned_work() -> dict[str, int]:
             ar.summary = exp_msg
             flag_modified(ar, "state")
             await db.commit()
+            await cleanup_run_messages_checkpoints(ar.id, exp_cp_targets)
             try:
                 await set_run_cancelled(ar.id)
             except Exception:
                 pass
             for et in exp_tasks:
+                await _safe_set_task_cancelled(et.id)
                 await _safe_publish(
                     ar.canvas_id,
                     CanvasEvent(
@@ -641,9 +785,8 @@ async def recover_orphaned_work() -> dict[str, int]:
                 )
             ).all()
         )
-        for cand_rid in active_run_ids:
-            if await _ar.is_run_cancelled(cand_rid) or await _check_run_lease_fail_closed(cand_rid):
-                continue
+        candidate_recovery_rids = await _filter_active_runs_needing_recovery(active_run_ids, _ar)
+        for cand_rid in candidate_recovery_rids:
             r_stmt = (
                 select(AgentRun)
                 .where(AgentRun.id == cand_rid)
@@ -703,6 +846,8 @@ async def recover_orphaned_work() -> dict[str, int]:
                             cap_reset_nodes.append(snd)
                 await db.flush()
                 _refresh_changeset_node_timestamps(st, cap_reset_nodes)
+                cap_cp_targets = pop_run_messages_checkpoint_meta(st)
+                st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
                 cost_obj = RunCostTracker.from_dict(st.get("cost"))
                 gen_cny, res_cny = await _recompute_task_costs_ssot(db, r.id)
                 cost_obj.generation_cny = gen_cny
@@ -743,7 +888,9 @@ async def recover_orphaned_work() -> dict[str, int]:
                     cap_msg_id = err_msg_row.id
 
                 await db.commit()
+                await cleanup_run_messages_checkpoints(r.id, cap_cp_targets)
                 for spt in stale_pending:
+                    await _safe_set_task_cancelled(spt.id)
                     await _safe_publish(
                         r.canvas_id,
                         CanvasEvent(

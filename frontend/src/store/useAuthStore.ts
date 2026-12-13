@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import { type AuthUser, fetchCurrentUser, TOKEN_STORAGE_KEY } from '@/lib/api';
 import { stopActiveVoiceAsrSession } from '@/lib/voiceAsrCoordinator';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { type DeepSeekThinkingEffort, usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -15,7 +15,7 @@ function resetAllUserSessionStores(opts?: { preserveView?: boolean }): void {
   useRequestEditModalStore.getState().closeRequestEditModal();
   useNotificationStore.getState().resetNotifications();
   useRuntimeStore.getState().resetRuntimeSession();
-  useCanvasStore.getState().resetCanvasSession(opts);
+  useNavigationStore.getState().resetCanvasSession(opts);
   useTeamStore.getState().resetTeams();
   usePreferencesStore.getState().resetAgentComposerDefaults();
   usePreferencesStore.getState().resetUserSessionPreferences();
@@ -197,9 +197,9 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
           const sid = hash.slice('#share/'.length).split('?')[0];
           set({ token: null, user: null, pendingIntent: null, completingPostAuth: false });
           if (sid) {
-            useCanvasStore.getState().enterSharedCanvas(sid);
+            useNavigationStore.getState().enterSharedCanvas(sid);
           } else {
-            useCanvasStore.getState().goHome();
+            useNavigationStore.getState().goHome();
           }
         } else if (hash.startsWith('#canvas')) {
           const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';
@@ -213,7 +213,7 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
               ...(rawTarget ? { canvasId: rawTarget } : {}),
             },
           });
-          useCanvasStore.getState().enterAuth('login');
+          useNavigationStore.getState().enterAuth('login');
         } else if (hash === '#workspace') {
           set({
             token: null,
@@ -222,7 +222,7 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
             authMode: 'login',
             pendingIntent: { type: 'enter_workspace' },
           });
-          useCanvasStore.getState().enterAuth('login');
+          useNavigationStore.getState().enterAuth('login');
         } else if (
           hash === '#/audit' ||
           hash.startsWith('#/audit?') ||
@@ -236,7 +236,7 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
             authMode: 'login',
             pendingIntent: { type: 'enter_audit' },
           });
-          useCanvasStore.getState().enterAuth('login');
+          useNavigationStore.getState().enterAuth('login');
         } else if (
           hash === '#/admin/evals' ||
           hash.startsWith('#/admin/evals?') ||
@@ -250,7 +250,7 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
             authMode: 'login',
             pendingIntent: { type: 'enter_admin_evals', hash },
           });
-          useCanvasStore.getState().enterAuth('login');
+          useNavigationStore.getState().enterAuth('login');
         } else if (hash === '#login' || hash === '#register') {
           const mode = hash === '#register' ? 'register' : 'login';
           set({
@@ -260,10 +260,10 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
             authMode: mode,
             pendingIntent: get().pendingIntent,
           });
-          useCanvasStore.getState().enterAuth(mode);
+          useNavigationStore.getState().enterAuth(mode);
         } else {
           set({ token: null, user: null, pendingIntent: null, completingPostAuth: false });
-          useCanvasStore.getState().goHome();
+          useNavigationStore.getState().goHome();
         }
       }
     })().finally(() => {

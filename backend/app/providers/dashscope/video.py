@@ -13,11 +13,12 @@ video extend, native audio generation, last-frame extraction, and 2~45s duration
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -39,6 +40,7 @@ HAPPYWAN_SYNTHESIS_PATH = "/api/v1/services/aigc/video-generation/video-synthesi
 HAPPYWAN_TASK_PATH_PREFIX = "/api/v1/tasks"
 
 logger = logging.getLogger(__name__)
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _MAX_CONSECUTIVE_POLL_ERRORS = 10
 _TRANSIENT_POLL_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -224,7 +226,11 @@ def translate_dashscope_error(
 
     code_low = code.lower()
     msg_low = message.lower()
-    detail_suffix = f"（{code}: {message}）" if (code and message) else (f"（{message or code}）" if (message or code) else "")
+    detail_suffix = (
+        f"（{code}: {message}）"
+        if (code and message)
+        else (f"（{message or code}）" if (message or code) else "")
+    )
 
     if is_generic_dashscope_host(base_url) or "maas.aliyuncs.com" in msg_low or "workspace" in msg_low:
         if status_code in (400, 403, 404) or "not support" in msg_low or "invalid" in code_low:
@@ -290,6 +296,50 @@ class DashScopeVideoProvider(VideoGenProvider):
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop_id: int | None = None
+
+    @staticmethod
+    def _current_loop_id() -> int | None:
+        try:
+            return id(asyncio.get_running_loop())
+        except RuntimeError:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _borrow_http_client(self) -> AsyncIterator[httpx.AsyncClient]:
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False
+            ) as temp_client:
+                yield temp_client
+            return
+        loop_id = self._current_loop_id()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or (self._http_client_loop_id is not None and loop_id is not None and self._http_client_loop_id != loop_id)
+        ):
+            self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
+                timeout=httpx.Timeout(60.0, connect=20.0),
+                trust_env=False,
+                limits=httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=12,
+                    keepalive_expiry=30.0,
+                ),
+            )
+            self._http_client_loop_id = loop_id
+        yield self._http_client
+
+    async def aclose(self) -> None:
+        """Close the pooled HTTP client held by this provider instance."""
+        cli = self._http_client
+        self._http_client = None
+        self._http_client_loop_id = None
+        if cli is not None and not cli.is_closed:
+            with contextlib.suppress(Exception):
+                await cli.aclose()
 
     def _resolve_credentials(self) -> tuple[str, str]:
         api_key = (self.settings.dashscope_api_key or "").strip()
@@ -429,9 +479,7 @@ class DashScopeVideoProvider(VideoGenProvider):
             "Accept": "application/json",
         }
 
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False
-        ) as client:
+        async with self._borrow_http_client() as client:
             submit_request_id: str | None = None
             if clean_resume_id:
                 task_id = clean_resume_id
@@ -712,7 +760,10 @@ async def probe_dashscope_connection(
         return {
             "ok": False,
             "status": "invalid_endpoint",
-            "detail": "HappyWan 不支持通用 dashscope.aliyuncs.com 域名，请改用百炼业务空间 ID 或专属域名（*.maas.aliyuncs.com）",
+            "detail": (
+                "HappyWan 不支持通用 dashscope.aliyuncs.com 域名，"
+                "请改用百炼业务空间 ID 或专属域名（*.maas.aliyuncs.com）"
+            ),
             "resolved_base_url": base_url,
             "checked_at": checked_at,
             "console_url": BAILIAN_CONSOLE_URL,
@@ -751,13 +802,17 @@ async def probe_dashscope_connection(
         return {
             "ok": False,
             "status": "auth_error",
-            "detail": f"API Key 无效或与当前地域/业务空间不匹配（{code or f'HTTP {res.status_code}'}{f': {msg}' if msg else ''}）",
+            "detail": (
+                "API Key 无效或与当前地域/业务空间不匹配"
+                f"（{code or f'HTTP {res.status_code}'}{f': {msg}' if msg else ''}）"
+            ),
             "resolved_base_url": base_url,
             "checked_at": checked_at,
             "console_url": BAILIAN_CONSOLE_URL,
         }
 
-    # For a dummy task_id, DashScope responds with 200 (output.task_status=UNKNOWN) or 400/404 with a JSON request_id/code
+    # For a dummy task_id, DashScope responds with 200 (output.task_status=UNKNOWN)
+    # or 400/404 with a JSON request_id/code
     if res.status_code == 200 or (
         res.status_code in (400, 404)
         and isinstance(body, dict)

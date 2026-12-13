@@ -20,6 +20,8 @@ from typing import Any, Literal
 import imageio_ffmpeg
 from PIL import Image
 from sqlalchemy import String, and_, cast, or_, select
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry, is_group_node
@@ -91,6 +93,7 @@ from app.agents.ops.spatial import (
     apply_auto_layout,
     get_node_dimensions,
 )
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
@@ -125,6 +128,15 @@ _VIDEO_EXT_TO_MIME: dict[str, str] = {
     ".3gp": "video/3gpp",
     ".m4v": "video/mp4",
 }
+
+
+async def _delete_or_expunge(db: AsyncSession, obj: Any) -> None:
+    """Safely remove an ORM object whether already flushed (persistent), unflushed (pending), or detached."""
+    st = sa_inspect(obj)
+    if st.persistent:
+        await db.delete(obj)
+    elif st.pending:
+        db.expunge(obj)
 
 
 def _normalize_extend_direction(raw_direction: Any) -> Literal["forward", "backward"]:
@@ -728,10 +740,7 @@ async def _stage_a_and_b_prepare_media(
     all_uploaded_keys: list[str] = []
 
     async def _release_clean_read_tx() -> None:
-        if db.in_transaction() and not (
-            db.new or db.dirty or db.deleted or db.in_nested_transaction()
-        ):
-            await db.rollback()
+        await release_readonly_tx(db)
 
     # ---------------- STAGE A: Short Read Pre-Flight ----------------
     canvas = await db.scalar(select(Canvas).where(Canvas.id == deps.canvas_id))
@@ -757,11 +766,12 @@ async def _stage_a_and_b_prepare_media(
     for nd in stage_a_nodes:
         sim_aliases.register_node(nd)
 
-    # Pure dict simulation of nodes & edges so Stage A NEVER dirties ORM objects before `db.rollback()`!
+    # Lightweight read-only views of nodes & edges in Stage A; only `_clone_vspec` copies nodes actually
+    # referenced/mutated by ops (avoiding O(N_canvas) deep copies of multi-version `output` arrays!).
     virtual_nodes: dict[str, dict[str, Any]] = {}
     for nd in stage_a_nodes:
-        out_d = copy.deepcopy(dict(nd.output or {}))
-        cfg_d = copy.deepcopy(dict(nd.config or {}))
+        out_d = nd.output if isinstance(nd.output, dict) else {}
+        cfg_d = nd.config if isinstance(nd.config, dict) else {}
         virtual_nodes[nd.id] = {
             "id": nd.id,
             "ref": None,
@@ -792,7 +802,7 @@ async def _stage_a_and_b_prepare_media(
             "id": e.id,
             "source_node_id": e.source_node_id,
             "target_node_id": e.target_node_id,
-            "edge_meta": copy.deepcopy(dict(e.edge_meta or {})),
+            "edge_meta": dict(e.edge_meta or {}),
         }
         for e in stage_a_edges
     ]
@@ -816,7 +826,12 @@ async def _stage_a_and_b_prepare_media(
 
     def _clone_vspec(sp: dict[str, Any]) -> dict[str, Any]:
         cloned = dict(sp)
-        cloned["output"] = copy.deepcopy(dict(sp.get("output") or {}))
+        raw_out = dict(sp.get("output") or {})
+        raw_vers = raw_out.pop("versions", None)
+        cloned_out = copy.deepcopy(raw_out)
+        if raw_vers is not None:
+            cloned_out["versions"] = raw_vers
+        cloned["output"] = cloned_out
         cloned["config"] = copy.deepcopy(dict(sp.get("config") or {}))
         return cloned
 
@@ -3975,7 +3990,6 @@ async def execute_canvas_ops_batch(
                     version=version_val,
                 )
                 db.add(new_node)
-                await db.flush()
                 all_nodes.append(new_node)
                 by_id[new_node.id] = new_node
                 _record_op_node(idx, new_node.id)
@@ -4338,7 +4352,6 @@ async def execute_canvas_ops_batch(
                     version=src.version,
                 )
                 db.add(dup)
-                await db.flush()
                 all_nodes.append(dup)
                 by_id[dup.id] = dup
                 _record_op_node(idx, dup.id)
@@ -4616,7 +4629,7 @@ async def execute_canvas_ops_batch(
                     for e in attached_edges:
                         removed_edge_ids.add(e.id)
                         upserted_edges.pop(e.id, None)
-                        await db.delete(e)
+                        await _delete_or_expunge(db, e)
                     grp = _find_containing_group(nd.id, all_nodes, removed_node_ids)
                     if grp is not None and grp.id not in immediate_node_ids and grp.id not in removed_node_ids:
                         _record_group_before_once(grp)
@@ -4631,7 +4644,7 @@ async def execute_canvas_ops_batch(
                     upserted_nodes.pop(nd.id, None)
                     if hasattr(deps.aliases, "unregister_node"):
                         deps.aliases.unregister_node(nd.id)
-                    await db.delete(nd)
+                    await _delete_or_expunge(db, nd)
 
                 for gid in affected_groups_del:
                     grp = by_id.get(gid)
@@ -4736,7 +4749,7 @@ async def execute_canvas_ops_batch(
                     )
                     removed_edge_ids.add(rep_edge.id)
                     upserted_edges.pop(rep_edge.id, None)
-                    await db.delete(rep_edge)
+                    await _delete_or_expunge(db, rep_edge)
                     if rep_slot in ("first_frame", "last_frame") and rep_src is not None:
                         await _clear_stale_slot_frame_url_if_matching(rep_src, dst, rep_slot)
 
@@ -4814,7 +4827,6 @@ async def execute_canvas_ops_batch(
                     edge_meta=edge_meta_new,
                 )
                 db.add(edge)
-                await db.flush()
                 all_edges.append(edge)
                 edge_by_id[edge.id] = edge
                 upserted_edges[edge.id] = edge
@@ -4855,7 +4867,7 @@ async def execute_canvas_ops_batch(
                 )
                 removed_edge_ids.add(target_edge.id)
                 upserted_edges.pop(target_edge.id, None)
-                await db.delete(target_edge)
+                await _delete_or_expunge(db, target_edge)
                 if (
                     prev_slot_disc in ("first_frame", "last_frame")
                     and src_disc is not None
@@ -4934,7 +4946,7 @@ async def execute_canvas_ops_batch(
                         upserted_nodes.pop(old_g.id, None)
                         if hasattr(deps.aliases, "unregister_node"):
                             deps.aliases.unregister_node(old_g.id)
-                        await db.delete(old_g)
+                        await _delete_or_expunge(db, old_g)
                     else:
                         if old_g.id not in recorded_group_snapshots:
                             recorded_group_snapshots.add(old_g.id)
@@ -4975,7 +4987,6 @@ async def execute_canvas_ops_batch(
                     },
                 )
                 db.add(grp)
-                await db.flush()
                 all_nodes.append(grp)
                 by_id[grp.id] = grp
                 alias = deps.aliases.register_node(grp, ref=ref)
@@ -5027,7 +5038,7 @@ async def execute_canvas_ops_batch(
                 upserted_nodes.pop(grp.id, None)
                 if hasattr(deps.aliases, "unregister_node"):
                     deps.aliases.unregister_node(grp.id)
-                await db.delete(grp)
+                await _delete_or_expunge(db, grp)
                 results_lines.append(f"#{idx + 1} 已解组「{grp.title}」（成员节点已保留）")
                 summary_tags.append("解组")
 
@@ -5117,7 +5128,7 @@ async def execute_canvas_ops_batch(
                         upserted_nodes.pop(og_nd.id, None)
                         if hasattr(deps.aliases, "unregister_node"):
                             deps.aliases.unregister_node(og_nd.id)
-                        await db.delete(og_nd)
+                        await _delete_or_expunge(db, og_nd)
                     else:
                         if og_nd.id not in recorded_group_snapshots:
                             recorded_group_snapshots.add(og_nd.id)
@@ -5432,7 +5443,6 @@ async def execute_canvas_ops_batch(
                     version=1,
                 )
                 db.add(new_nd)
-                await db.flush()
                 all_nodes.append(new_nd)
                 by_id[new_nd.id] = new_nd
                 _record_op_node(idx, new_nd.id)
@@ -6136,7 +6146,6 @@ async def execute_canvas_ops_batch(
                     existing_tpl.graph_data = graph_data
                     flag_modified(existing_tpl, "graph_data")
                     existing_tpl.updated_at = datetime.now(UTC)
-                    await db.flush()
                     new_changeset_entries.append(
                         {
                             "kind": "update_template",
@@ -6172,7 +6181,6 @@ async def execute_canvas_ops_batch(
                         graph_data=graph_data,
                     )
                     db.add(new_tpl)
-                    await db.flush()
                     new_changeset_entries.append(
                         {
                             "kind": "save_template",
@@ -6591,7 +6599,6 @@ async def execute_canvas_ops_batch(
                         summary=nd_summary,
                     )
                     db.add(nd)
-                    await db.flush()
                     all_nodes.append(nd)
                     by_id[nd.id] = nd
                     al = deps.aliases.register_node(nd)
@@ -6661,7 +6668,6 @@ async def execute_canvas_ops_batch(
                         },
                     )
                     db.add(wrap_grp)
-                    await db.flush()
                     all_nodes.append(wrap_grp)
                     by_id[wrap_grp.id] = wrap_grp
                     w_al = deps.aliases.register_node(wrap_grp)
@@ -6701,7 +6707,6 @@ async def execute_canvas_ops_batch(
                             edge_meta=te_meta,
                         )
                         db.add(ed)
-                        await db.flush()
                         all_edges.append(ed)
                         edge_by_id[ed.id] = ed
                         upserted_edges[ed.id] = ed
@@ -7163,7 +7168,6 @@ async def execute_canvas_ops_batch(
                         },
                     )
                     db.add(ast)
-                    await db.flush()
 
                     out = dict(target.output or {})
                     versions = list(out.get("versions") or [])
@@ -7329,7 +7333,6 @@ async def execute_canvas_ops_batch(
                             version=1,
                         )
                         db.add(seg_nd)
-                        await db.flush()
                         all_nodes.append(seg_nd)
                         by_id[seg_nd.id] = seg_nd
                         _record_op_node(idx, seg_nd.id)
@@ -7484,7 +7487,6 @@ async def execute_canvas_ops_batch(
                     version=1,
                 )
                 db.add(frame_nd)
-                await db.flush()
                 all_nodes.append(frame_nd)
                 by_id[frame_nd.id] = frame_nd
                 _record_op_node(idx, frame_nd.id)
@@ -7729,7 +7731,6 @@ async def execute_canvas_ops_batch(
                         version=1,
                     )
                     db.add(vid_nd)
-                    await db.flush()
                     all_nodes.append(vid_nd)
                     by_id[vid_nd.id] = vid_nd
                     _record_op_node(idx, vid_nd.id)
@@ -7858,7 +7859,6 @@ async def execute_canvas_ops_batch(
                     version=1,
                 )
                 db.add(frame_nd)
-                await db.flush()
                 all_nodes.append(frame_nd)
                 by_id[frame_nd.id] = frame_nd
                 _record_op_node(idx, frame_nd.id)
@@ -7979,7 +7979,6 @@ async def execute_canvas_ops_batch(
                     version=1,
                 )
                 db.add(vid_nd)
-                await db.flush()
                 all_nodes.append(vid_nd)
                 by_id[vid_nd.id] = vid_nd
                 _record_op_node(idx, vid_nd.id)
@@ -8078,7 +8077,6 @@ async def execute_canvas_ops_batch(
                         version=1,
                     )
                     db.add(sub_nd)
-                    await db.flush()
                     all_nodes.append(sub_nd)
                     by_id[sub_nd.id] = sub_nd
                     _record_op_node(idx, sub_nd.id)
@@ -8134,7 +8132,6 @@ async def execute_canvas_ops_batch(
                             },
                         )
                         db.add(ast)
-                        await db.flush()
 
                         out = dict(target.output or {})
                         versions = list(out.get("versions") or [])
@@ -8283,7 +8280,6 @@ async def execute_canvas_ops_batch(
                             version=1,
                         )
                         db.add(aud_nd)
-                        await db.flush()
                         all_nodes.append(aud_nd)
                         by_id[aud_nd.id] = aud_nd
                         _record_op_node(idx, aud_nd.id)
@@ -8428,7 +8424,6 @@ async def execute_canvas_ops_batch(
                     version=1,
                 )
                 db.add(ps_nd)
-                await db.flush()
                 all_nodes.append(ps_nd)
                 by_id[ps_nd.id] = ps_nd
                 _record_op_node(idx, ps_nd.id)
@@ -8593,7 +8588,6 @@ async def execute_canvas_ops_batch(
                             version=1,
                         )
                         db.add(t_nd)
-                        await db.flush()
                         all_nodes.append(t_nd)
                         by_id[t_nd.id] = t_nd
                         _record_op_node(idx, t_nd.id)
@@ -8641,7 +8635,6 @@ async def execute_canvas_ops_batch(
                         },
                     )
                     db.add(sg_grp)
-                    await db.flush()
                     all_nodes.append(sg_grp)
                     by_id[sg_grp.id] = sg_grp
                     al_sg_grp = deps.aliases.register_node(sg_grp, ref=eff_group_ref_c)
@@ -8705,7 +8698,6 @@ async def execute_canvas_ops_batch(
                             },
                         )
                         db.add(ast)
-                        await db.flush()
 
                         out = dict(target.output or {})
                         versions = list(out.get("versions") or [])
@@ -8876,7 +8868,6 @@ async def execute_canvas_ops_batch(
                             version=1,
                         )
                         db.add(img_nd)
-                        await db.flush()
                         all_nodes.append(img_nd)
                         by_id[img_nd.id] = img_nd
                         _record_op_node(idx, img_nd.id)
@@ -9114,7 +9105,6 @@ async def execute_canvas_ops_batch(
                     version=1,
                 )
                 db.add(cut_node)
-                await db.flush()
 
                 all_nodes.append(cut_node)
                 by_id[cut_node.id] = cut_node
@@ -9205,7 +9195,6 @@ async def execute_canvas_ops_batch(
                         },
                     )
                     db.add(ast)
-                    await db.flush()
                     vb_obj_keys = [stored_img.object_key]
                     if stored_thumb.object_key and stored_thumb.object_key != stored_img.object_key:
                         vb_obj_keys.append(stored_thumb.object_key)

@@ -2,6 +2,70 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
+const MARKDOWN_EXACT_PKGS = new Set([
+  'react-markdown',
+  'unified',
+  'vfile',
+  'character-entities',
+  'decode-named-character-reference',
+  'property-information',
+  'markdown-table',
+  'parse-entities',
+  'stringify-entities',
+  'style-to-object',
+  'inline-style-parser',
+  'trough',
+  'zwitch',
+  'bail',
+  'ccount',
+  'devlop',
+  'html-url-attributes',
+  'comma-separated-tokens',
+  'space-separated-tokens',
+  'trim-lines',
+  'longest-streak',
+  'is-alphabetical',
+  'is-alphanumerical',
+  'is-decimal',
+  'is-hexadecimal',
+  'is-plain-obj',
+  'extend',
+  'escape-string-regexp',
+  'estree-util-is-identifier-name',
+  'dequal',
+  'debug',
+  'ms',
+  '@ungap/structured-clone',
+]);
+
+const MARKDOWN_PKG_PREFIXES = [
+  'remark-',
+  'rehype-',
+  'micromark',
+  'mdast-',
+  'hast-',
+  'unist-',
+  'vfile-',
+  'character-entities-',
+];
+
+function getNodeModulePackageName(id: string): string | null {
+  const normalized = id.replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/node_modules/');
+  if (idx === -1) return null;
+  const rest = normalized.slice(idx + '/node_modules/'.length);
+  const parts = rest.split('/');
+  if (parts[0]?.startsWith('@') && parts.length >= 2) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return parts[0] || null;
+}
+
+function isMarkdownEcosystemPkg(pkgName: string): boolean {
+  if (MARKDOWN_EXACT_PKGS.has(pkgName)) return true;
+  return MARKDOWN_PKG_PREFIXES.some((prefix) => pkgName.startsWith(prefix));
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
@@ -18,14 +82,16 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
+          const pkgName = getNodeModulePackageName(id);
           if (id.includes('elkjs')) return 'elk';
           if (id.includes('@xyflow')) return 'xyflow';
           if (id.includes('lucide-react')) return 'icons';
+          if (pkgName && isMarkdownEcosystemPkg(pkgName)) return 'markdown';
+          if (id.includes('immer')) return undefined;
           if (
             id.includes('react-dom') ||
             id.includes('/react/') ||
-            id.includes('zustand') ||
-            id.includes('immer')
+            id.includes('zustand')
           ) {
             return 'vendor';
           }

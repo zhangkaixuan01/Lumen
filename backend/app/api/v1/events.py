@@ -29,7 +29,42 @@ from app.models.user import User
 
 router = APIRouter(prefix="/canvases", tags=["events"])
 
-_ACCESS_RECHECK_INTERVAL_SEC = 30.0
+_ACCESS_RECHECK_INTERVAL_SEC = 120.0
+_REVOCATION_POLL_INTERVAL_SEC = 5.0
+_REVOCATION_CLOCK_SKEW_SEC = 5.0
+_EPHEMERAL_SSE_EVENT_TYPES = frozenset(
+    {
+        "reception.thinking.delta",
+        "reception.message.delta",
+        "collab.presence",
+        "collab.spotlight",
+    }
+)
+
+
+async def _is_user_revocation_flagged(user_id: str, since_ts: float) -> bool:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "is_user_revocation_flagged", None)
+        if fn is not None:
+            return bool(await fn(user_id, since_ts))
+    except Exception:
+        pass
+    return False
+
+
+async def _get_user_revocation_ts(user_id: str) -> float | None:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "get_user_revocation_ts", None)
+        if fn is not None:
+            val = await fn(user_id)
+            return float(val) if val is not None else None
+    except Exception:
+        pass
+    return None
 
 
 async def _has_live_canvas_access(
@@ -93,6 +128,7 @@ async def subscribe_canvas_events(
     token_payload = decode_access_token_payload(raw_token)
     user_id = str(token_payload["sub"])
 
+    connected_at = time.time()
     db_dep = request.app.dependency_overrides.get(get_db, get_db)
     gen = db_dep()
     try:
@@ -121,16 +157,25 @@ async def subscribe_canvas_events(
 
     async def event_generator() -> AsyncIterator[str]:
         last_recheck = time.monotonic()
+        last_rev_poll: float | None = None
+        last_rev_check_ts = connected_at
+        last_recheck_error: float | None = None
 
         async def _recheck_and_maybe_revoke() -> str | None:
-            nonlocal last_recheck
-            last_recheck = time.monotonic()
+            nonlocal last_recheck, last_rev_poll, last_rev_check_ts, last_recheck_error
+            now_mono = time.monotonic()
+            last_rev_poll = now_mono
+            check_started_at = time.time()
+            seen_rev_ts = await _get_user_revocation_ts(user_id)
             try:
                 still_ok = await _has_live_canvas_access(
                     db_dep, canvas_id, user_id, token_payload=token_payload
                 )
             except Exception:
+                last_recheck_error = time.monotonic()
                 return None
+            last_recheck_error = None
+            last_recheck = now_mono
             if not still_ok:
                 revoke_payload = {
                     "type": "canvas.access.revoked",
@@ -139,6 +184,12 @@ async def subscribe_canvas_events(
                 }
                 data_str = json.dumps(revoke_payload, ensure_ascii=False)
                 return f"event: canvas.access.revoked\ndata: {data_str}\n\n"
+            next_since = (
+                max(check_started_at, seen_rev_ts + _REVOCATION_CLOCK_SKEW_SEC + 1e-4)
+                if seen_rev_ts is not None
+                else check_started_at
+            )
+            last_rev_check_ts = max(last_rev_check_ts, next_since)
             return None
 
         # Flush SSE response headers immediately so fetch()/EventSource clients and proxies
@@ -152,9 +203,19 @@ async def subscribe_canvas_events(
             if ptype == "noop":
                 continue
             if ptype == "heartbeat":
-                if (
-                    is_token_payload_expired(token_payload)
-                    or (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC
+                now_mono = time.monotonic()
+                last_rev_poll = now_mono
+                token_expired = is_token_payload_expired(token_payload)
+                can_recheck_db = (
+                    last_recheck_error is None
+                    or (now_mono - last_recheck_error) >= _REVOCATION_POLL_INTERVAL_SEC
+                )
+                if token_expired or (
+                    can_recheck_db
+                    and (
+                        (now_mono - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC
+                        or await _is_user_revocation_flagged(user_id, last_rev_check_ts)
+                    )
                 ):
                     revoked_frame = await _recheck_and_maybe_revoke()
                     if revoked_frame is not None:
@@ -165,13 +226,33 @@ async def subscribe_canvas_events(
             if ptype == "canvas.access.revoked":
                 if _is_access_revoked_for_user(payload.get("data"), user_id):
                     data_str = json.dumps(payload, ensure_ascii=False)
-                    yield f"id: {event_id}\nevent: {ptype}\ndata: {data_str}\n\n"
+                    clean_eid = str(event_id or "").replace("\r", "").replace("\n", "").strip()
+                    if clean_eid:
+                        yield f"id: {clean_eid}\nevent: {ptype}\ndata: {data_str}\n\n"
+                    else:
+                        yield f"event: {ptype}\ndata: {data_str}\n\n"
                     break
                 continue
+            now_mono = time.monotonic()
+            token_expired = is_token_payload_expired(token_payload)
+            can_recheck_db = (
+                last_recheck_error is None
+                or (now_mono - last_recheck_error) >= _REVOCATION_POLL_INTERVAL_SEC
+            )
+            should_recheck = token_expired or (
+                can_recheck_db and (now_mono - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC
+            )
             if (
-                is_token_payload_expired(token_payload)
-                or (time.monotonic() - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC
+                not should_recheck
+                and can_recheck_db
+                and (
+                    last_rev_poll is None
+                    or (now_mono - last_rev_poll) >= _REVOCATION_POLL_INTERVAL_SEC
+                )
             ):
+                last_rev_poll = now_mono
+                should_recheck = await _is_user_revocation_flagged(user_id, last_rev_check_ts)
+            if should_recheck:
                 revoked_frame = await _recheck_and_maybe_revoke()
                 if revoked_frame is not None:
                     yield revoked_frame
@@ -221,7 +302,11 @@ async def subscribe_canvas_events(
                     ):
                         continue
             data_str = json.dumps(payload, ensure_ascii=False)
-            yield f"id: {event_id}\nevent: {ptype or 'message'}\ndata: {data_str}\n\n"
+            clean_eid = str(event_id or "").replace("\r", "").replace("\n", "").strip()
+            if clean_eid and ptype not in _EPHEMERAL_SSE_EVENT_TYPES:
+                yield f"id: {clean_eid}\nevent: {ptype or 'message'}\ndata: {data_str}\n\n"
+            else:
+                yield f"event: {ptype or 'message'}\ndata: {data_str}\n\n"
 
     return StreamingResponse(
         event_generator(),

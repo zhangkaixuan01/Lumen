@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { useReactFlow, useStore, useStoreApi } from '@xyflow/react';
 import {
   HelpCircle,
@@ -27,7 +27,12 @@ export interface CanvasBottomRightControlsProps {
   onAutoLayout?: () => void;
 }
 
-export function CanvasBottomRightControls({
+const ZoomPercentLabel = memo(function ZoomPercentLabel() {
+  const zoomPercent = useStore((s) => Math.round((s.transform[2] || 0.82) * 100));
+  return <>{zoomPercent}%</>;
+});
+
+export const CanvasBottomRightControls = memo(function CanvasBottomRightControls({
   onAutoLayout,
 }: CanvasBottomRightControlsProps = {}) {
   const minimapVisible = useRuntimeStore((s) => s.minimapVisible);
@@ -50,7 +55,6 @@ export function CanvasBottomRightControls({
 
   const { zoomIn, zoomOut, zoomTo, fitView } = useReactFlow();
   const rfStore = useStoreApi();
-  const zoom = useStore((s) => s.transform[2]);
   const isCanvasLocked = canvasInteractiveLocked;
 
   const handleToggleCanvasLock = () => {
@@ -106,8 +110,6 @@ export function CanvasBottomRightControls({
     }
   };
 
-  const zoomPercent = Math.round((zoom || 0.82) * 100);
-
   return (
     <div
       style={{ zIndex: settingsOpen ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
@@ -129,7 +131,7 @@ export function CanvasBottomRightControls({
         title="点击重置缩放至 82%"
         className="inline-flex h-7 min-w-[44px] items-center justify-center rounded-full px-1.5 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
       >
-        {zoomPercent}%
+        <ZoomPercentLabel />
       </button>
 
       <IconButton
@@ -334,4 +336,4 @@ export function CanvasBottomRightControls({
       </IconButton>
     </div>
   );
-}
+});

@@ -3,7 +3,8 @@
    - Text-to-Audio (up to 6 min, 21 languages, timeline control)
    - Omni-Modal Reference-to-Audio (TA2A <=6 audios, TI2A 1 image, TV2A 1 video, TAV2A 1 video + <=6 audios)
    - Audio Stem Separation (`separate_audio`, up to 6 stems: speaker/sfx/bgm/composite)
-   - Video Dubbing (`dubbing_video`, 30 target languages, dialogue enhancement, glossaries/custom_subtitle, SRT + dubbed MP4)
+   - Video Dubbing (`dubbing_video`, 30 target languages, dialogue enhancement,
+     glossaries/custom_subtitle, SRT + dubbed MP4)
 2. Seed-Audio-1.0 (`POST https://openspeech.bytedance.com/api/v3/tts/create`, OpenSpeech API Key)
 3. Real-Time Streaming ASR WebSocket (`wss://.../api/v3/sauc/bigmodel_async`, SAUC 2.0)
 """
@@ -370,6 +371,96 @@ class VolcengineAudioProvider(AudioProvider):
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop_id: int | None = None
+        self._srt_http_client: httpx.AsyncClient | None = None
+        self._srt_http_client_loop_id: int | None = None
+
+    @staticmethod
+    def _current_loop_id() -> int | None:
+        try:
+            return id(asyncio.get_running_loop())
+        except RuntimeError:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _borrow_http_client(
+        self,
+        *,
+        timeout: float | httpx.Timeout,
+        follow_redirects: bool = False,
+    ) -> AsyncIterator[httpx.AsyncClient]:
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                trust_env=False,
+                follow_redirects=follow_redirects,
+            ) as temp_client:
+                yield temp_client
+            return
+        loop_id = self._current_loop_id()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or (self._http_client_loop_id is not None and loop_id is not None and self._http_client_loop_id != loop_id)
+        ):
+            self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
+                timeout=httpx.Timeout(360.0, connect=20.0),
+                trust_env=False,
+                follow_redirects=False,
+                limits=httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=12,
+                    keepalive_expiry=30.0,
+                ),
+            )
+            self._http_client_loop_id = loop_id
+        yield self._http_client
+
+    @contextlib.asynccontextmanager
+    async def _borrow_srt_http_client(self) -> AsyncIterator[httpx.AsyncClient]:
+        if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+            async with create_ssrf_safe_async_client(
+                timeout=20.0,
+                follow_redirects=False,
+                allow_configured_storage=False,
+            ) as temp_client:
+                yield temp_client
+            return
+        loop_id = self._current_loop_id()
+        if (
+            self._srt_http_client is None
+            or self._srt_http_client.is_closed
+            or (
+                self._srt_http_client_loop_id is not None
+                and loop_id is not None
+                and self._srt_http_client_loop_id != loop_id
+            )
+        ):
+            self._srt_http_client = create_ssrf_safe_async_client(
+                timeout=20.0,
+                follow_redirects=False,
+                allow_configured_storage=False,
+                limits=httpx.Limits(
+                    max_connections=16,
+                    max_keepalive_connections=8,
+                    keepalive_expiry=30.0,
+                ),
+            )
+            self._srt_http_client_loop_id = loop_id
+        yield self._srt_http_client
+
+    async def aclose(self) -> None:
+        """Close pooled HTTP clients held by this provider instance."""
+        main_cli, srt_cli = self._http_client, self._srt_http_client
+        self._http_client = None
+        self._http_client_loop_id = None
+        self._srt_http_client = None
+        self._srt_http_client_loop_id = None
+        for cli in (main_cli, srt_cli):
+            if cli is not None and not cli.is_closed:
+                with contextlib.suppress(Exception):
+                    await cli.aclose()
 
     def _speech_auth_headers(self, *, is_asr: bool = False) -> dict[str, str]:
         headers: dict[str, str] = {"X-Api-Request-Id": str(uuid.uuid4())}
@@ -542,7 +633,8 @@ class VolcengineAudioProvider(AudioProvider):
                         )
                 elif not _is_public_http_url(sub_url):
                     raise ValueError(
-                        "Seed Audio 1.5 视频翻配的 custom_subtitle.url 必须为公网可访问的 HTTP(S) URL 或 TOS URI（不支持本地/内网地址或 data URI）"
+                        "Seed Audio 1.5 视频翻配的 custom_subtitle.url 必须为公网可访问的 "
+                        "HTTP(S) URL 或 TOS URI（不支持本地/内网地址或 data URI）"
                     )
                 dubbing_payload["custom_subtitle"] = {"format": "srt", "url": sub_url}
             elif has_gloss:
@@ -736,10 +828,15 @@ class VolcengineAudioProvider(AudioProvider):
 
         req_timeout = httpx.Timeout(900.0 if task_type == "dubbing" else 360.0, connect=20.0)
         is_mocked_http = httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT
-        async with httpx.AsyncClient(timeout=req_timeout, trust_env=False) as client:
+        async with self._borrow_http_client(timeout=req_timeout) as client:
             is_mocked_client = is_mocked_http or not isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
             try:
-                resp = await client.post(create_url, headers=headers, json=payload)
+                if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
+                    resp = await client.post(
+                        create_url, headers=headers, json=payload, timeout=req_timeout
+                    )
+                else:
+                    resp = await client.post(create_url, headers=headers, json=payload)
             except httpx.HTTPError as exc:
                 err_str = f"{type(exc).__name__}: {exc}".rstrip(": ")
                 raise RuntimeError(f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}") from exc
@@ -815,11 +912,7 @@ class VolcengineAudioProvider(AudioProvider):
                     return None, None
                 current_url = srt_url
                 try:
-                    async with create_ssrf_safe_async_client(
-                        timeout=20.0,
-                        follow_redirects=False,
-                        allow_configured_storage=False,
-                    ) as srt_client:
+                    async with self._borrow_srt_http_client() as srt_client:
                         srt_is_mocked = is_mocked_client or not isinstance(
                             srt_client, _ORIG_HTTPX_ASYNC_CLIENT
                         )
@@ -1010,10 +1103,15 @@ class VolcengineAudioProvider(AudioProvider):
         if on_progress:
             await on_progress(20, f"正在调用豆包音频生成 ({payload['model']})...")
 
-        async with httpx.AsyncClient(
-            timeout=300.0, trust_env=False, follow_redirects=False
+        async with self._borrow_http_client(
+            timeout=300.0, follow_redirects=False
         ) as client:
-            resp = await client.post(AUDIO_CREATE_URL, headers=headers, json=payload)
+            if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
+                resp = await client.post(
+                    AUDIO_CREATE_URL, headers=headers, json=payload, timeout=300.0
+                )
+            else:
+                resp = await client.post(AUDIO_CREATE_URL, headers=headers, json=payload)
             tts_req_id = _extract_http_request_id(resp)
             if resp.status_code >= 400:
                 err_detail = ""

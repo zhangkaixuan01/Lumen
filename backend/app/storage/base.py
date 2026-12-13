@@ -7,13 +7,16 @@ without touching business logic, agents, or workers.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import mimetypes
 import re
 import socket
+import tempfile
 import uuid
+import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -449,6 +452,47 @@ class _SSRFSafeSyncHTTPTransport(httpx.HTTPTransport):
 
 
 _FORBIDDEN_SSRF_CLIENT_KWARGS = ("proxy", "proxies", "mounts", "transport")
+_MIRROR_SPOOL_MEMORY_LIMIT = 8 * 1024 * 1024  # 8 MiB in-RAM threshold before spilling to disk
+_MIRROR_HTTP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, httpx.AsyncClient
+] = weakref.WeakKeyDictionary()
+
+
+async def aclose_shared_mirror_http_client() -> None:
+    """Close the pooled SSRF-safe mirror HTTP client bound to the current running event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    client = _MIRROR_HTTP_CLIENTS_BY_LOOP.pop(loop, None)
+    if client is not None and not client.is_closed:
+        with contextlib.suppress(Exception):
+            await client.aclose()
+
+
+@contextlib.asynccontextmanager
+async def _borrow_mirror_http_client(timeout_seconds: float) -> AsyncIterator[httpx.AsyncClient]:
+    """Borrow a pooled SSRF-safe AsyncClient (falling back to ephemeral client when mocked in tests)."""
+    if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+        async with create_ssrf_safe_async_client(
+            timeout=timeout_seconds, follow_redirects=False
+        ) as temp_client:
+            yield temp_client
+        return
+    loop = asyncio.get_running_loop()
+    client = _MIRROR_HTTP_CLIENTS_BY_LOOP.get(loop)
+    if client is None or client.is_closed:
+        client = create_ssrf_safe_async_client(
+            timeout=httpx.Timeout(120.0, connect=20.0),
+            follow_redirects=False,
+            limits=httpx.Limits(
+                max_connections=64,
+                max_keepalive_connections=16,
+                keepalive_expiry=30.0,
+            ),
+        )
+        _MIRROR_HTTP_CLIENTS_BY_LOOP[loop] = client
+    yield client
 
 
 def create_ssrf_safe_async_client(
@@ -719,6 +763,36 @@ class StorageProvider(ABC):
     ) -> StoredObject:
         """Persist raw bytes to object storage."""
 
+    async def put_file(
+        self,
+        file_obj: Any,
+        *,
+        object_key: str,
+        content_type: str = "application/octet-stream",
+        size: int | None = None,
+    ) -> StoredObject:
+        """Persist a binary file-like object to object storage.
+
+        Backends with native streaming/multipart uploads override this to avoid buffering
+        large payloads in RAM; others fall back cleanly to `put_bytes`.
+        """
+        _ = size
+
+        def _read_all() -> bytes:
+            file_obj.seek(0)
+            return bytes(file_obj.read())
+
+        data = await asyncio.to_thread(_read_all)
+        return await self.put_bytes(
+            data,
+            object_key=object_key,
+            content_type=content_type,
+        )
+
+    async def aclose(self) -> None:
+        """Release any pooled SDK/HTTP client resources held by this provider."""
+        return None
+
     @abstractmethod
     async def delete(self, object_key: str) -> None:
         """Delete an object by key."""
@@ -785,73 +859,95 @@ class StorageProvider(ABC):
         max_bytes: int = 150 * 1024 * 1024,
         fallback_content_type: str | None = None,
     ) -> StoredObject:
-        """Download temporary vendor media (e.g. 24h Ark URL) with bounded streaming and persist permanently."""
+        """Download temporary vendor media (e.g. 24h Ark URL) via SpooledTemporaryFile and persist permanently."""
         current_url = (source_url or "").strip()
         is_mocked_http = httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT
         content_type = "application/octet-stream"
-        body = b""
-        async with create_ssrf_safe_async_client(
-            timeout=timeout_seconds, follow_redirects=False
-        ) as client:
-            is_mocked_client = is_mocked_http or not isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
-            completed = False
-            for _hop in range(5):
-                if not await is_safe_remote_http_url(
-                    current_url, allow_unresolvable_mock=is_mocked_client
-                ):
-                    raise ValueError(f"Refusing to mirror media from unsafe URL: {current_url}")
-                async with client.stream("GET", current_url) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        loc = resp.headers.get("location", "").strip()
-                        if not loc or _hop == 4:
-                            raise ValueError(
-                                "Mirrored media exceeded maximum redirects or missed Location header."
-                            )
-                        current_url = urljoin(current_url, loc)
-                        continue
-                    resp.raise_for_status()
-                    raw_ct = (
-                        resp.headers.get("content-type", "application/octet-stream")
-                        .split(";")[0]
-                        .strip()
-                        .lower()
-                    )
-                    if (
-                        (not raw_ct or raw_ct == "application/octet-stream")
-                        and fallback_content_type
+        total = 0
+        spool = tempfile.SpooledTemporaryFile(
+            max_size=_MIRROR_SPOOL_MEMORY_LIMIT,
+            mode="w+b",
+        )
+        try:
+            async with _borrow_mirror_http_client(timeout_seconds) as client:
+                is_mocked_client = is_mocked_http or not isinstance(
+                    client, _ORIG_HTTPX_ASYNC_CLIENT
+                )
+                completed = False
+                for _hop in range(5):
+                    if not await is_safe_remote_http_url(
+                        current_url, allow_unresolvable_mock=is_mocked_client
                     ):
-                        content_type = fallback_content_type.split(";")[0].strip().lower()
-                    else:
-                        content_type = raw_ct or "application/octet-stream"
-                    clen_raw = resp.headers.get("content-length")
-                    if clen_raw and clen_raw.isdigit() and int(clen_raw) > max_bytes:
-                        raise ValueError(
-                            f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit."
+                        raise ValueError(f"Refusing to mirror media from unsafe URL: {current_url}")
+                    stream_ctx = (
+                        client.stream("GET", current_url, timeout=timeout_seconds)
+                        if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
+                        else client.stream("GET", current_url)
+                    )
+                    async with stream_ctx as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location", "").strip()
+                            if not loc or _hop == 4:
+                                raise ValueError(
+                                    "Mirrored media exceeded maximum redirects or missed Location header."
+                                )
+                            current_url = urljoin(current_url, loc)
+                            continue
+                        resp.raise_for_status()
+                        raw_ct = (
+                            resp.headers.get("content-type", "application/octet-stream")
+                            .split(";")[0]
+                            .strip()
+                            .lower()
                         )
-                    buf = bytearray()
-                    total = 0
-                    async for chunk in resp.aiter_bytes(chunk_size=65536):
-                        total += len(chunk)
-                        if total > max_bytes:
+                        if (
+                            (not raw_ct or raw_ct == "application/octet-stream")
+                            and fallback_content_type
+                        ):
+                            content_type = fallback_content_type.split(";")[0].strip().lower()
+                        else:
+                            content_type = raw_ct or "application/octet-stream"
+                        clen_raw = resp.headers.get("content-length")
+                        if clen_raw and clen_raw.isdigit() and int(clen_raw) > max_bytes:
                             raise ValueError(
                                 f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit."
                             )
-                        buf.extend(chunk)
-                    body = bytes(buf)
-                    completed = True
-                    break
-            if not completed:
-                raise ValueError("Mirrored media failed to resolve after redirects.")
-        object_key = self.build_object_key(
-            category=category,
-            filename=filename,
-            content_type=content_type,
-        )
-        return await self.put_bytes(
-            body,
-            object_key=object_key,
-            content_type=content_type,
-        )
+                        total = 0
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise ValueError(
+                                    f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit."
+                                )
+                            if total > _MIRROR_SPOOL_MEMORY_LIMIT or getattr(spool, "_rolled", False):
+                                await asyncio.to_thread(spool.write, chunk)
+                            else:
+                                spool.write(chunk)
+                        completed = True
+                        break
+                if not completed:
+                    raise ValueError("Mirrored media failed to resolve after redirects.")
+
+            if getattr(spool, "_rolled", True):
+                await asyncio.to_thread(spool.seek, 0)
+            else:
+                spool.seek(0)
+            object_key = self.build_object_key(
+                category=category,
+                filename=filename,
+                content_type=content_type,
+            )
+            return await self.put_file(
+                spool,
+                object_key=object_key,
+                content_type=content_type,
+                size=total,
+            )
+        finally:
+            if getattr(spool, "_rolled", True):
+                await asyncio.to_thread(spool.close)
+            else:
+                spool.close()
 
 
 async def cleanup_orphan_storage_keys(

@@ -35,6 +35,7 @@ from app.core.redis import (
     get_arq_pool,
     is_run_lease_held,
     publish_canvas_event,
+    set_task_cancelled,
 )
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
@@ -54,9 +55,14 @@ from app.orchestration.direct_runner import (
     NodeLockLostError,
     execute_node_directly,
 )
+from app.orchestration.lease import (
+    cleanup_run_messages_checkpoints,
+    pop_run_messages_checkpoint_meta,
+)
 from app.providers.registry import close_cached_registries, get_model_registry
 from app.services.usage_audit import audit_scope, drain_pending_audit_tasks
 from app.storage import get_storage_provider
+from app.storage.base import aclose_shared_mirror_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -92,11 +98,20 @@ async def cron_recover_orphaned_work(ctx: dict[str, Any]) -> None:
         pass
 
 
+async def _close_storage_provider() -> None:
+    storage_provider = get_storage_provider()
+    aclose_fn = getattr(storage_provider, "aclose", None)
+    if callable(aclose_fn):
+        await aclose_fn()
+
+
 async def on_worker_shutdown(ctx: dict[str, Any]) -> None:
     for cleanup in (
         lambda: drain_pending_audit_tasks(timeout_sec=5.0),
         close_cached_registries,
         lambda: get_model_registry().aclose(),
+        _close_storage_provider,
+        aclose_shared_mirror_http_client,
         close_redis,
         close_db,
     ):
@@ -199,18 +214,32 @@ async def job_run_reception(
                         )
                     ).all()
                 )
+                stranded_nids = list(
+                    dict.fromkeys(
+                        str(st_task.target_node_id)
+                        for st_task in stranded_tasks
+                        if st_task.target_node_id
+                    )
+                )
+                stranded_nodes_by_id: dict[str, CanvasNode] = {}
+                if stranded_nids:
+                    sn_rows = (
+                        await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(stranded_nids)))
+                    ).all()
+                    stranded_nodes_by_id = {n.id: n for n in sn_rows}
                 reset_nodes: list[CanvasNode] = []
                 for st_task in stranded_tasks:
                     st_task.status = "cancelled"
                     st_task.error_message = f"后台任务异常终止：{err_summary[:180]}"
                     if st_task.target_node_id:
-                        snd = await db.get(CanvasNode, st_task.target_node_id)
+                        snd = stranded_nodes_by_id.get(str(st_task.target_node_id))
                         if snd is not None and snd.status in ("queued", "needs_review", "planning"):
                             snd.status = _reset_cancelled_node_status(snd)
                             reset_nodes.append(snd)
                 await db.flush()
 
                 st = dict(fresh_run.state or {})
+                cp_targets = pop_run_messages_checkpoint_meta(st)
                 cost_obj = RunCostTracker.from_dict(st.get("cost"))
                 gen_cny, res_cny = await _recompute_task_costs_ssot(db, run_id)
                 cost_obj.generation_cny = gen_cny
@@ -255,7 +284,12 @@ async def job_run_reception(
                     err_msg_id = err_msg_row.id
 
                 await db.commit()
+                await cleanup_run_messages_checkpoints(fresh_run.id, cp_targets)
                 for st_task in stranded_tasks:
+                    try:
+                        await set_task_cancelled(st_task.id)
+                    except Exception:
+                        pass
                     try:
                         await publish_canvas_event(
                             fresh_run.canvas_id,
@@ -624,7 +658,7 @@ class WorkerSettings:
     on_startup = on_worker_startup
     on_shutdown = on_worker_shutdown
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
-    max_jobs = 30
+    max_jobs = 20
     job_timeout = int(getattr(get_settings(), "arq_job_timeout_seconds", 2100) or 2100)
     poll_delay = 0.05
     keep_result = 0

@@ -20,16 +20,7 @@ export function useNodeApprovalState(
   lockedByAgent: boolean;
 } {
   const runtime = useRuntimeStore((s) => s.nodeRuntime[nodeId]);
-  const isTaskAwaitingApproval = useRuntimeStore((s) =>
-    s.taskBoard.some(
-      (t) =>
-        t.targetNodeId === nodeId &&
-        Boolean(t.awaitingApproval) &&
-        t.status !== 'completed' &&
-        t.status !== 'cancelled' &&
-        t.status !== 'failed',
-    ),
-  );
+  const isTaskAwaitingApproval = useRuntimeStore((s) => Boolean(s.awaitingApprovalNodeIds[nodeId]));
   const status: NodeStatus = runtime?.status ?? (hasOutput ? 'done' : 'idle');
   const progress = runtime?.progress ?? 0;
   const isWaitingApproval = status === 'needs_review' || isTaskAwaitingApproval;
@@ -152,7 +143,7 @@ export function NodeCardWaitingOverlay({
       <button
         type="button"
         onClick={handleOpenApproval}
-        className="nodrag absolute top-2 left-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-warn/35 bg-elevated/92 px-2 py-1 text-[11px] font-medium text-amber-800 shadow-lm-sm backdrop-blur-xs transition hover:bg-elevated dark:text-warn cursor-pointer"
+        className="nodrag absolute top-2 left-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-warn/35 bg-elevated/95 px-2 py-1 text-[11px] font-medium text-amber-800 shadow-lm-sm transition hover:bg-elevated dark:text-warn cursor-pointer"
       >
         <Clock className="h-3 w-3 shrink-0" strokeWidth={1.75} />
         <span>待确认生成</span>
@@ -163,7 +154,7 @@ export function NodeCardWaitingOverlay({
   return (
     <div
       onClick={handleOpenApproval}
-      className="nodrag absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 bg-warn/[0.05] px-3 text-center backdrop-blur-[1px] transition hover:bg-warn/[0.09] cursor-pointer"
+      className="nodrag absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 bg-panel/88 px-3 text-center transition hover:bg-panel/92 cursor-pointer"
     >
       <span className="inline-flex items-center gap-1.5 rounded-[8px] border border-warn/30 bg-warn/12 px-2.5 py-1 text-[12px] font-medium text-amber-800 dark:text-warn">
         <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />

@@ -30,11 +30,14 @@ from app.agents.canvas_ops import (
 )
 from app.agents.perception import (
     LoadedMedia,
+    _extract_storage_object_key,
+    _is_local_object_key_authorized,
     _is_local_storage_backed,
     _is_public_http_url,
     _is_safe_download_url,
     load_node_media,
 )
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.user_credentials import resolve_user_registry
 from app.models.asset import Asset
@@ -55,6 +58,7 @@ from app.services.image_studio import (
 )
 from app.services.usage_audit import audit_scope, begin_audit
 from app.storage import StorageProvider, get_storage_provider
+from app.storage.auth import normalize_storage_object_key
 from app.storage.base import cleanup_orphan_storage_keys
 
 logger = logging.getLogger(__name__)
@@ -1017,19 +1021,6 @@ async def execute_node_audio_clip(
         )
 
     store = storage or get_storage_provider()
-    media = await load_node_media(
-        node,
-        store,
-        max_inline_bytes=AUDIO_CLIP_MAX_BYTES,
-        db=db,
-        requester_user_id=requester_user_id,
-    )
-    if media is None or (media.local_path is None and not media.data) or media.mime_type == "image/svg+xml":
-        raise HTTPException(
-            status_code=400,
-            detail=f"无法读取音频节点「{node_title or node_id}」的音频文件",
-        )
-
     user_models: Any = None
     if payload.mode == "extract_subtitles" and requester_user_id:
         try:
@@ -1041,14 +1032,37 @@ async def execute_node_audio_clip(
             )
             user_models = None
 
-    # Release idle read-only transaction before FFmpeg / VLM / upload
+    # Pre-authorize storage object key BEFORE releasing read-only DB transaction
+    preauth_keys: set[str] = set()
+    if audio_url and not audio_url.startswith("data:"):
+        obj_key = _extract_storage_object_key(aout, audio_url, store)
+        norm_key = normalize_storage_object_key(obj_key) if obj_key else None
+        if norm_key and await _is_local_object_key_authorized(
+            norm_key,
+            node=node,
+            db=db,
+            requester_user_id=requester_user_id,
+        ):
+            preauth_keys.add(norm_key)
+
+    # Release idle read-only transaction before media download / FFmpeg / VLM / upload
     # (commit preserves expire_on_commit=False for caller-held ORM instances)
-    if (
-        commit
-        and db.in_transaction()
-        and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
-    ):
-        await db.commit()
+    if commit:
+        await release_readonly_tx(db)
+
+    media = await load_node_media(
+        node,
+        store,
+        max_inline_bytes=AUDIO_CLIP_MAX_BYTES,
+        db=None,
+        requester_user_id=requester_user_id,
+        preauthorized_keys=preauth_keys,
+    )
+    if media is None or (media.local_path is None and not media.data) or media.mime_type == "image/svg+xml":
+        raise HTTPException(
+            status_code=400,
+            detail=f"无法读取音频节点「{node_title or node_id}」的音频文件",
+        )
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     now_iso = datetime.now(UTC).isoformat()

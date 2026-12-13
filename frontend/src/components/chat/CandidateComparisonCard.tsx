@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Columns2,
@@ -9,6 +9,8 @@ import {
 } from 'lucide-react';
 import { MODALITY_DOT_COLORS } from '@/components/chat/chatHelpers';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import type {
   AgentClientAction,
   LumenMediaNode,
@@ -37,7 +39,7 @@ export interface CandidateComparisonCardProps {
   ) => Promise<boolean | void> | boolean | void;
 }
 
-export function CandidateComparisonCard({
+export const CandidateComparisonCard = memo(function CandidateComparisonCard({
   action,
   nodesById,
   isRunBusy,
@@ -105,6 +107,54 @@ export function CandidateComparisonCard({
     }
     return list;
   }, [action.nodeIds, nodesById]);
+
+  const targetNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of candidates) ids.add(c.node.id);
+    return ids;
+  }, [candidates]);
+
+  const lastSigCacheRef = useRef<{
+    ver: number;
+    ids: Set<string>;
+    sig: string;
+  }>({ ver: -1, ids: targetNodeIds, sig: '' });
+
+  const liveTextSig = useCanvasStore(
+    useCallback(
+      (s) => {
+        if (targetNodeIds.size === 0) return '';
+        const cache = lastSigCacheRef.current;
+        if (cache.ver === s.graphMetaVersion && cache.ids === targetNodeIds) {
+          return cache.sig;
+        }
+        let sig = '';
+        for (const n of s.nodes) {
+          if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
+            sig += `${n.id}:${n.data.output?.text ?? ''}\0${n.data.prompt ?? ''}|`;
+          }
+        }
+        lastSigCacheRef.current = { ver: s.graphMetaVersion, ids: targetNodeIds, sig };
+        return sig;
+      },
+      [targetNodeIds],
+    ),
+  );
+
+  const liveTextById = useMemo(() => {
+    void liveTextSig;
+    const map = new Map<string, { text: string; prompt: string }>();
+    if (targetNodeIds.size === 0) return map;
+    for (const n of useCanvasStore.getState().nodes) {
+      if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
+        map.set(n.id, {
+          text: String(n.data.output?.text ?? ''),
+          prompt: String(n.data.prompt ?? ''),
+        });
+      }
+    }
+    return map;
+  }, [liveTextSig, targetNodeIds]);
 
   const settledChoice = useMemo(() => {
     if (clickedNodeId) return clickedNodeId;
@@ -174,8 +224,11 @@ export function CandidateComparisonCard({
             modality === 'video' ? mediaUrl || rawThumb : rawThumb || mediaUrl;
           const videoPoster =
             modality === 'video' && rawThumb && rawThumb !== mediaUrl ? rawThumb : undefined;
-          const textExcerpt = (nd.data.output?.text || nd.data.prompt || '').trim();
-          const optionNote = (action.options?.[originalIndex] || nd.data.prompt || '').trim();
+          const liveInfo = liveTextById.get(nd.id);
+          const liveOutputText = liveInfo ? liveInfo.text : (nd.data.output?.text || '');
+          const livePrompt = liveInfo ? liveInfo.prompt : (nd.data.prompt || '');
+          const textExcerpt = (liveOutputText || livePrompt).trim();
+          const optionNote = (action.options?.[originalIndex] || livePrompt).trim();
           const isSelectedCard = settledChoice === nd.id;
           const isOtherDimmed = Boolean(settledChoice && !isSelectedCard);
           const ctaDisabled = readOnly || isRunBusy || submitting || Boolean(settledChoice);
@@ -220,6 +273,7 @@ export function CandidateComparisonCard({
                         controls
                         preload="metadata"
                         src={mediaUrl}
+                        onPlay={() => useAudioPlaybackStore.getState().stop()}
                         className="h-7 w-full max-w-[220px]"
                       />
                     ) : (
@@ -369,4 +423,4 @@ export function CandidateComparisonCard({
       )}
     </div>
   );
-}
+});

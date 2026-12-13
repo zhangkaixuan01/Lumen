@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
 import { useCanvasStore } from '@/store/useCanvasStore';
-import type { NodeModality, PinColor } from '@/types/canvas';
+import type { LumenEdge, LumenNode, NodeModality, PinColor } from '@/types/canvas';
 
 export const PIN_SWATCHES: { color: Exclude<PinColor, null>; cls: string; label: string }[] = [
   { color: 'emerald', cls: 'bg-emerald-500', label: '已确认' },
@@ -344,58 +344,45 @@ function parseTimestampSortKey(raw: unknown): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+const EMPTY_INCOMING_EDGES: LumenEdge[] = [];
+const EMPTY_UPSTREAM_REFS: UpstreamNodeRefItem[] = [];
+
 export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamNodeRefItem[] {
-  const upstreamSig = useCanvasStore((s) => {
-    if (!enabled) return '';
-    let sig = '';
-    const edges = s.edges;
-    const nodes = s.nodes;
-    for (let i = 0; i < edges.length; i += 1) {
-      const e = edges[i];
-      if (e.target !== nodeId) continue;
-      const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
-      const edgeCreatedAt = typeof e.data?.created_at === 'string' ? e.data.created_at : '';
-      let snap = '';
-      let title = '';
-      let dur = '';
-      let srcCreatedAt = '';
-      for (let j = 0; j < nodes.length; j += 1) {
-        const n = nodes[j];
-        if (n.id === e.source) {
-          if (n.type === 'mediaNode') {
-            title = n.data.title || '';
-            srcCreatedAt = typeof n.data.created_at === 'string' ? n.data.created_at : '';
-            snap = `${n.data.output?.url || ''}~${n.data.output?.thumbnail_url || ''}~${(n.data.output?.text || '').slice(0, 48)}`;
-            const rawD = Number(n.data.output?.duration ?? n.data.params?.duration ?? 0);
-            if (Number.isFinite(rawD) && rawD > 0) dur = String(Math.round(rawD));
-          }
-          break;
-        }
-      }
-      sig += `${e.id}:${e.source}:${slot}:${edgeCreatedAt}:${srcCreatedAt}:${title}:${snap}:${dur}|`;
-    }
-    return sig;
-  });
+  const incomingEdges = useCanvasStore((s) =>
+    enabled ? (s.incomingEdgesByTarget[nodeId] ?? EMPTY_INCOMING_EDGES) : EMPTY_INCOMING_EDGES,
+  );
+  const graphMetaVersion = useCanvasStore((s) =>
+    enabled && (s.incomingEdgesByTarget[nodeId]?.length ?? 0) > 0 ? s.graphMetaVersion : -1,
+  );
 
   return useMemo(() => {
-    if (!upstreamSig) return [];
-    const { edges, nodes } = useCanvasStore.getState();
-    const byId = new Map(nodes.map((n) => [n.id, n]));
-    const sortedIncoming = edges
-      .filter((e) => e.target === nodeId)
-      .sort((a, b) => {
-        const edgeTsDiff =
-          parseTimestampSortKey(a.data?.created_at) - parseTimestampSortKey(b.data?.created_at);
-        if (edgeTsDiff !== 0) return edgeTsDiff;
-        const srcA = byId.get(a.source);
-        const srcB = byId.get(b.source);
-        const srcTsA =
-          srcA && srcA.type === 'mediaNode' ? parseTimestampSortKey(srcA.data.created_at) : 0;
-        const srcTsB =
-          srcB && srcB.type === 'mediaNode' ? parseTimestampSortKey(srcB.data.created_at) : 0;
-        if (srcTsA !== srcTsB) return srcTsA - srcTsB;
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-      });
+    if (!enabled || incomingEdges.length === 0) return EMPTY_UPSTREAM_REFS;
+    const { nodes } = useCanvasStore.getState();
+    const neededSourceIds = new Set<string>();
+    for (let i = 0; i < incomingEdges.length; i += 1) {
+      neededSourceIds.add(incomingEdges[i].source);
+    }
+    const byId = new Map<string, LumenNode>();
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if (neededSourceIds.has(n.id)) {
+        byId.set(n.id, n);
+        if (byId.size === neededSourceIds.size) break;
+      }
+    }
+    const sortedIncoming = [...incomingEdges].sort((a, b) => {
+      const edgeTsDiff =
+        parseTimestampSortKey(a.data?.created_at) - parseTimestampSortKey(b.data?.created_at);
+      if (edgeTsDiff !== 0) return edgeTsDiff;
+      const srcA = byId.get(a.source);
+      const srcB = byId.get(b.source);
+      const srcTsA =
+        srcA && srcA.type === 'mediaNode' ? parseTimestampSortKey(srcA.data.created_at) : 0;
+      const srcTsB =
+        srcB && srcB.type === 'mediaNode' ? parseTimestampSortKey(srcB.data.created_at) : 0;
+      if (srcTsA !== srcTsB) return srcTsA - srcTsB;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
     return sortedIncoming
       .map((edge) => {
         const src = byId.get(edge.source);
@@ -416,7 +403,7 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
         };
       })
       .filter((x): x is UpstreamNodeRefItem => Boolean(x));
-  }, [upstreamSig, nodeId]);
+  }, [enabled, incomingEdges, graphMetaVersion]);
 }
 
 export function useNodeSpeechDictation(opts: {

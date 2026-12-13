@@ -49,7 +49,7 @@ import {
   fetchAuditSummaryApi,
 } from '@/lib/api';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { AuditDetailDrawer } from './AuditDetailDrawer';
 import {
@@ -625,8 +625,8 @@ function TopRankingsPanel({
    ========================================================================== */
 export function AuditPage() {
   const user = useAuthStore((s) => s.user);
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
-  const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
+  const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
+  const openCanvasInWorkspace = useNavigationStore((s) => s.openCanvasInWorkspace);
   const showToast = useRuntimeStore((s) => s.showToast);
 
   const isAdmin = Boolean(user?.is_admin);

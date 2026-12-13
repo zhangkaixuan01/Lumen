@@ -38,6 +38,8 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
+import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -46,19 +48,7 @@ import type { LumenEdge, LumenMediaNode, LumenNode } from '@/types/canvas';
 const EMPTY_NODES: LumenNode[] = [];
 const EMPTY_EDGES: LumenEdge[] = [];
 
-export function isPlayableCanvasVideoNode(node: LumenNode): node is LumenMediaNode {
-  if (node.type !== 'mediaNode' || node.hidden || node.data.modality !== 'video') {
-    return false;
-  }
-  const url = node.data.output?.url || '';
-  const mime = node.data.output?.mime_type || '';
-  return (
-    Boolean(url) &&
-    (mime.startsWith('video/') ||
-      /^blob:/i.test(url) ||
-      /\.(mp4|mov|webm|m4v)(\?|$)/i.test(url))
-  );
-}
+export { isPlayableCanvasVideoNode };
 
 function isPlayableCanvasAudioNode(node: LumenNode): node is LumenMediaNode {
   return (
@@ -474,6 +464,7 @@ export function StoryboardPlayerModal() {
       return;
     }
 
+    useAudioPlaybackStore.getState().stop();
     backdropPointerDownRef.current = false;
     const curState = useCanvasStore.getState();
     const curVideos = curState.nodes.filter(isPlayableCanvasVideoNode);
@@ -1332,6 +1323,7 @@ export function StoryboardPlayerModal() {
             src={selectedAudioNode.data.output.url}
             loop
             preload="auto"
+            onPlay={() => useAudioPlaybackStore.getState().stop()}
             className="hidden"
           />
         )}
@@ -1385,7 +1377,10 @@ export function StoryboardPlayerModal() {
                     playsInline
                     preload="auto"
                     muted={muteClipNativeAudio}
-                    onPlay={() => setIsPlaying(true)}
+                    onPlay={() => {
+                      useAudioPlaybackStore.getState().stop();
+                      setIsPlaying(true);
+                    }}
                     onPause={() => setIsPlaying(false)}
                     onLoadedMetadata={(e) => {
                       const d = e.currentTarget.duration;

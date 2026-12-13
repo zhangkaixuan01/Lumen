@@ -54,9 +54,12 @@ function formatDayLabel(d: Date, currentYear: number): string {
   return `${month}月${day}日 ${wk}`;
 }
 
+const assistantPreviewCache = new WeakMap<ReceptionMessage, string>();
+
 function summarizeAssistantPreview(raw: string): string {
   if (!raw) return '';
-  const cleaned = raw
+  const head = raw.length > 600 ? raw.slice(0, 600) : raw;
+  const cleaned = head
     .replace(/```[\s\S]*?```/g, ' [代码] ')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
@@ -65,6 +68,14 @@ function summarizeAssistantPreview(raw: string): string {
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned;
+}
+
+function getCachedAssistantPreview(msg: ReceptionMessage): string {
+  const cached = assistantPreviewCache.get(msg);
+  if (cached !== undefined) return cached;
+  const computed = summarizeAssistantPreview(msg.content);
+  assistantPreviewCache.set(msg, computed);
+  return computed;
 }
 
 function buildQuestionTitle(msg: ReceptionMessage): string {
@@ -101,7 +112,7 @@ function buildTimelineRailData(messages: ReceptionMessage[]): {
       const next = messages[j];
       if (next.role === 'user') break;
       if (next.role === 'assistant' && next.content?.trim()) {
-        assistantPreview = summarizeAssistantPreview(next.content);
+        assistantPreview = getCachedAssistantPreview(next);
         break;
       }
     }
@@ -215,14 +226,22 @@ export const ChatTimelineMinimap = memo(function ChatTimelineMinimap({
     setCanScrollDown(el.scrollHeight - el.scrollTop - el.clientHeight > 4);
   }, []);
 
+  const hasItems = totalTurns > 0 && items.length > 0;
+
   useEffect(() => {
+    if (!hasItems) return;
     syncRailOverflow();
     const el = railScrollRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => syncRailOverflow());
     ro.observe(el);
     return () => ro.disconnect();
-  }, [items.length, syncRailOverflow]);
+  }, [hasItems, syncRailOverflow]);
+
+  useEffect(() => {
+    if (!hasItems) return;
+    syncRailOverflow();
+  }, [hasItems, items.length, syncRailOverflow]);
 
   useEffect(() => {
     if (!visible) {

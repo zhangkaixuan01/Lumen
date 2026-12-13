@@ -16,13 +16,19 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.api.deps import (
     cancel_user_runs_on_canvases,
     cleanup_resource_permissions,
+    flush_pending_user_revocations,
     is_team_member_or_owner,
     mark_request_notifications_resolved,
+    queue_user_revocation,
     user_display_name,
 )
 from app.core.database import get_db
 from app.core.events import CanvasEvent
-from app.core.redis import publish_canvas_event, publish_user_notification_event
+from app.core.redis import (
+    publish_canvas_event,
+    publish_user_notification_event,
+    set_canvas_revoked,
+)
 from app.core.security import get_current_user
 from app.models.asset import Asset
 from app.models.canvas import Canvas
@@ -684,7 +690,9 @@ async def remove_team_member(
         user_id=member_user_id,
         canvas_ids=cids,
     )
+    queue_user_revocation(db, member_user_id, "team_member_removed")
     await db.commit()
+    await flush_pending_user_revocations(db)
     await publish_user_notification_event(
         member_user_id,
         {
@@ -820,13 +828,21 @@ async def delete_team(
         flag_modified(ast, "meta")
         ast.updated_at = now_utc
 
+    for uid in member_uids:
+        if uid:
+            queue_user_revocation(db, str(uid), "team_deleted")
     await db.flush()
     await db.delete(team)
     await db.commit()
+    await flush_pending_user_revocations(db)
 
     for ev in cancel_events:
         await _safe_publish(ev.canvas_id, ev)
     for cid in team_cids:
+        try:
+            await set_canvas_revoked(cid)
+        except Exception:
+            pass
         await _safe_publish(
             cid,
             CanvasEvent(

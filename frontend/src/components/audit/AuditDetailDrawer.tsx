@@ -32,7 +32,7 @@ import {
 } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 const AuditToEvalCaseModal = lazy(() => import('@/components/evals/AuditToEvalCaseModal'));
@@ -166,7 +166,7 @@ export function AuditDetailDrawer({
   const presence = usePresence(isOpen, 220);
   const showToast = useRuntimeStore((s) => s.showToast);
   const isAdmin = Boolean(useAuthStore((s) => s.user?.is_admin));
-  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
+  const enterAdminEvals = useNavigationStore((s) => s.enterAdminEvals);
 
   const [detail, setDetail] = useState<AuditLogDetail | null>(null);
   const [loading, setLoading] = useState(false);

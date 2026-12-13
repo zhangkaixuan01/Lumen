@@ -20,8 +20,9 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import String, case, cast, func, literal, or_, select
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.core.database import get_db, get_session_factory
 from app.core.security import (
@@ -48,6 +49,51 @@ _RANKING_LIMIT = 15
 _RELATED_LOGS_LIMIT = 30
 _FACET_SMALL_LIMIT = 200
 _FACET_ENTITY_LIMIT = 500
+
+_AUDIT_LIST_LOAD_ONLY = load_only(
+    UsageAuditLog.id,
+    UsageAuditLog.status,
+    UsageAuditLog.user_id,
+    UsageAuditLog.username_snapshot,
+    UsageAuditLog.client_ip,
+    UsageAuditLog.space_type,
+    UsageAuditLog.team_id,
+    UsageAuditLog.team_name_snapshot,
+    UsageAuditLog.folder_id,
+    UsageAuditLog.folder_name_snapshot,
+    UsageAuditLog.canvas_id,
+    UsageAuditLog.canvas_title_snapshot,
+    UsageAuditLog.node_id,
+    UsageAuditLog.node_title_snapshot,
+    UsageAuditLog.run_id,
+    UsageAuditLog.category,
+    UsageAuditLog.action,
+    UsageAuditLog.provider,
+    UsageAuditLog.model_id,
+    UsageAuditLog.vendor_task_id,
+    UsageAuditLog.vendor_request_id,
+    UsageAuditLog.parent_vendor_task_id,
+    UsageAuditLog.input_summary,
+    UsageAuditLog.params,
+    UsageAuditLog.output_summary,
+    UsageAuditLog.error_code,
+    UsageAuditLog.error_message,
+    UsageAuditLog.key_source,
+    UsageAuditLog.input_tokens,
+    UsageAuditLog.cache_read_tokens,
+    UsageAuditLog.output_tokens,
+    UsageAuditLog.reasoning_tokens,
+    UsageAuditLog.billing_tokens,
+    UsageAuditLog.media_count,
+    UsageAuditLog.duration_sec,
+    UsageAuditLog.cost_cny,
+    UsageAuditLog.cost_basis,
+    UsageAuditLog.started_at,
+    UsageAuditLog.completed_at,
+    UsageAuditLog.created_at,
+    UsageAuditLog.latency_ms,
+    UsageAuditLog.first_token_ms,
+)
 
 
 @dataclass(frozen=True)
@@ -841,10 +887,12 @@ async def list_audit_logs(
     q: str | None = Query(None),
     page: int = Query(1, ge=1, le=10000),
     page_size: int = Query(25, ge=1, le=100),
+    before_started_at: str | None = Query(None),
+    before_id: str | None = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Return paginated usage audit logs ordered by `started_at DESC, id DESC`."""
+    """Return paginated usage audit logs ordered by `started_at DESC, id DESC` (supports keyset cursor)."""
     resolved = await _resolve_scope(db, current_user, scope, team_id)
     conditions = _build_filter_conditions(
         resolved=resolved,
@@ -866,17 +914,46 @@ async def list_audit_logs(
     total = int(
         (await db.scalar(select(func.count()).select_from(UsageAuditLog).where(*conditions))) or 0
     )
-    offset = (page - 1) * page_size
-    rows = list(
-        (
-            await db.scalars(
-                select(UsageAuditLog)
-                .where(*conditions)
-                .order_by(UsageAuditLog.started_at.desc(), UsageAuditLog.id.desc())
-                .offset(offset)
-                .limit(page_size)
+
+    cursor_dt = _parse_iso_datetime(before_started_at, is_end=False) if before_started_at else None
+    clean_before_id = (before_id or "").strip()
+
+    stmt = select(UsageAuditLog).options(_AUDIT_LIST_LOAD_ONLY).where(*conditions)
+    if cursor_dt is not None:
+        if clean_before_id:
+            stmt = stmt.where(
+                or_(
+                    UsageAuditLog.started_at < cursor_dt,
+                    and_(
+                        UsageAuditLog.started_at == cursor_dt,
+                        UsageAuditLog.id < clean_before_id,
+                    ),
+                )
             )
-        ).all()
+        else:
+            stmt = stmt.where(UsageAuditLog.started_at < cursor_dt)
+        stmt = stmt.order_by(UsageAuditLog.started_at.desc(), UsageAuditLog.id.desc()).limit(
+            page_size + 1
+        )
+    else:
+        offset = (page - 1) * page_size
+        stmt = (
+            stmt.order_by(UsageAuditLog.started_at.desc(), UsageAuditLog.id.desc())
+            .offset(offset)
+            .limit(page_size + 1)
+        )
+
+    rows = list((await db.scalars(stmt)).all())
+    has_more = len(rows) > page_size
+    if has_more:
+        rows = rows[:page_size]
+    next_cursor = (
+        {
+            "before_started_at": _iso_utc(rows[-1].started_at),
+            "before_id": rows[-1].id,
+        }
+        if (has_more and rows)
+        else None
     )
 
     return {
@@ -887,6 +964,8 @@ async def list_audit_logs(
         "total": total,
         "page": page,
         "page_size": page_size,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
         "can_view_client_ip": resolved.can_view_client_ip,
     }
 
@@ -968,6 +1047,7 @@ async def get_audit_log_detail(
             (
                 await db.scalars(
                     select(UsageAuditLog)
+                    .options(_AUDIT_LIST_LOAD_ONLY)
                     .where(
                         UsageAuditLog.run_id == row.run_id,
                         UsageAuditLog.id != row.id,

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 /**
  * Lightweight two-phase mount/unmount presence hook for silky CSS enter & exit transitions.
@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
  * - Flips `active = true` after double-rAF so GPU transitions always interpolate cleanly.
  * - Flips `active = false` on the exact frame `isOpen` turns `false` and unmounts after `durationMs`.
  * - Reverses smoothly mid-flight if toggled rapidly.
+ * - Guards initial `isOpen === false` via `mountedRef` so mounting 150 closed nodes schedules 0 timers.
  */
 export function usePresence(
   isOpen: boolean,
@@ -13,6 +14,7 @@ export function usePresence(
 ): { mounted: boolean; active: boolean } {
   const [keepMounted, setKeepMounted] = useState(isOpen);
   const [entered, setEntered] = useState(isOpen);
+  const mountedRef = useRef(isOpen);
 
   useEffect(() => {
     let raf1 = 0;
@@ -20,6 +22,7 @@ export function usePresence(
     let timer: number | undefined;
 
     if (isOpen) {
+      mountedRef.current = true;
       setKeepMounted(true);
       raf1 = window.requestAnimationFrame(() => {
         raf2 = window.requestAnimationFrame(() => {
@@ -28,9 +31,12 @@ export function usePresence(
       });
     } else {
       setEntered(false);
-      timer = window.setTimeout(() => {
-        setKeepMounted(false);
-      }, durationMs);
+      if (mountedRef.current) {
+        timer = window.setTimeout(() => {
+          mountedRef.current = false;
+          setKeepMounted(false);
+        }, durationMs);
+      }
     }
 
     return () => {

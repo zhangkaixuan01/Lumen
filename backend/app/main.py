@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.router import api_router
@@ -124,6 +125,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await close_cached_registries()
     with contextlib.suppress(Exception):
         await get_model_registry().aclose()
+    with contextlib.suppress(Exception):
+        storage_provider = get_storage_provider()
+        aclose_fn = getattr(storage_provider, "aclose", None)
+        if callable(aclose_fn):
+            await aclose_fn()
+    with contextlib.suppress(Exception):
+        from app.storage.base import aclose_shared_mirror_http_client
+
+        await aclose_shared_mirror_http_client()
     await close_redis()
     await close_db()
 
@@ -136,6 +146,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,

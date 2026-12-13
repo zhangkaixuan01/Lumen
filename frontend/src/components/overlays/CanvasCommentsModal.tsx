@@ -41,6 +41,7 @@ import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { markRunTerminated, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CanvasCommentItem, LumenNode } from '@/types/canvas';
 
@@ -392,7 +393,8 @@ export function CanvasCommentsModal({
         existingRun.status !== 'stopped',
     );
     const hadExistingRun = Boolean(
-      targetTid && (isExistingRunLive || rtPre.streamingByThread[targetTid]?.runId),
+      targetTid &&
+        (isExistingRunLive || useChatStreamStore.getState().streamingByThread[targetTid]?.runId),
     );
     if (targetTid) {
       appendThreadMessage(targetTid, {

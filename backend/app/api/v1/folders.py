@@ -17,6 +17,7 @@ from app.agents.memory import MAX_FOLDER_MEMORIES, sanitize_memory_items
 from app.api.deps import (
     can_manage_folder,
     cleanup_resource_permissions,
+    flush_pending_user_revocations,
     has_folder_access,
     populate_folders_access_metadata,
     require_folder_edit,
@@ -26,7 +27,7 @@ from app.api.deps import (
 from app.api.v1.teams import resolve_accessible_team
 from app.core.database import get_db
 from app.core.events import CanvasEvent
-from app.core.redis import publish_canvas_event
+from app.core.redis import publish_canvas_event, set_canvas_revoked
 from app.core.security import get_current_user
 from app.models.canvas import Canvas
 from app.models.folder import CanvasFolder
@@ -354,6 +355,7 @@ async def delete_folder(
     )
     await db.delete(folder)
     await db.commit()
+    await flush_pending_user_revocations(db)
 
     for ev in cancel_events:
         try:
@@ -361,6 +363,10 @@ async def delete_folder(
         except Exception:
             pass
     for cid in child_cids:
+        try:
+            await set_canvas_revoked(cid)
+        except Exception:
+            pass
         try:
             await publish_canvas_event(
                 cid,

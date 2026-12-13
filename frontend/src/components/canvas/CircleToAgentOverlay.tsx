@@ -30,6 +30,7 @@ import {
   mergeActiveCharacterCards,
   useCanvasStore,
 } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
   markRunTerminated,
@@ -661,6 +662,65 @@ function MarkMiniThumb({ mark, index }: { mark: AnnotationMark; index: number })
   );
 }
 
+function renderStrokeSvgElement(
+  pts: FlowPoint[],
+  kind: MarkKind,
+  color: string,
+  sWidth: number,
+  keyId: string,
+  invZoom: number,
+  cachedPathD?: string,
+) {
+  if (pts.length === 0 || kind === 'point') return null;
+  const d = cachedPathD ?? buildSmoothSvgPath(pts);
+  const innerW = sWidth * invZoom;
+  const outerW = (sWidth + 3.5) * invZoom;
+  const haloColor = color.toUpperCase() === '#FFFFFF' ? '#27272A' : '#FFFFFF';
+  const headSize = (sWidth * 2.3 + 9) * invZoom;
+  const outerHeadPoly =
+    kind === 'arrow' ? computeArrowHeadPolygon(pts, headSize + 2.4 * invZoom) : null;
+  const innerHeadPoly = kind === 'arrow' ? computeArrowHeadPolygon(pts, headSize) : null;
+
+  return (
+    <g key={keyId}>
+      <path
+        d={d}
+        stroke={haloColor}
+        strokeWidth={outerW}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        fill="none"
+      />
+      <path
+        d={d}
+        stroke={color}
+        strokeWidth={innerW}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        fill="none"
+      />
+      {outerHeadPoly && (
+        <polygon
+          points={outerHeadPoly}
+          fill={haloColor}
+          stroke={haloColor}
+          strokeWidth={2.2 * invZoom}
+          strokeLinejoin="round"
+        />
+      )}
+      {innerHeadPoly && (
+        <polygon
+          points={innerHeadPoly}
+          fill={color}
+          stroke={haloColor}
+          strokeWidth={1.4 * invZoom}
+          strokeLinejoin="round"
+        />
+      )}
+    </g>
+  );
+}
+
 export function CircleToAgentOverlay({
   getViewportCenter: _getViewportCenter,
 }: {
@@ -688,8 +748,15 @@ export function CircleToAgentOverlay({
 
   const [marks, setMarks] = useState<AnnotationMark[]>([]);
   const [draftPoints, setDraftPoints] = useState<FlowPoint[] | null>(null);
+  const [liveDraftHighlights, setLiveDraftHighlights] = useState<ReturnType<
+    typeof detectTargetNodes
+  > | null>(null);
   const [activeMarkId, setActiveMarkId] = useState<string | null>(null);
   const [noteFocused, setNoteFocused] = useState(false);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 720,
+  }));
 
   const [brushColor, setBrushColor] = useState('#F97316');
   const [strokeWidth, setStrokeWidth] = useState<number>(7);
@@ -1026,7 +1093,9 @@ export function CircleToAgentOverlay({
     const resolvedCharacterIds = resolveMarkupCharacterIds(composedPrompt, mergedCharacters);
 
     const rtSnapshot = useRuntimeStore.getState();
-    const liveStream = targetThread ? rtSnapshot.streamingByThread[targetThread.id] : undefined;
+    const liveStream = targetThread
+      ? useChatStreamStore.getState().streamingByThread[targetThread.id]
+      : undefined;
     const threadRun = targetThread ? rtSnapshot.activeRunsByThread[targetThread.id] : undefined;
     const isThreadRunLive = Boolean(
       threadRun?.status &&
@@ -1269,6 +1338,32 @@ export function CircleToAgentOverlay({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [handleSendAll, isActive, marks.length]);
 
+  // Cache stage container dimensions via ResizeObserver (avoids getBoundingClientRect() during render)
+  useEffect(() => {
+    if (!isActive) return;
+    const parentEl = stageRef.current?.parentElement;
+    if (!parentEl) return;
+    const syncSize = () => {
+      const w = parentEl.clientWidth || window.innerWidth;
+      const h = parentEl.clientHeight || window.innerHeight;
+      setStageSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', syncSize);
+      return () => window.removeEventListener('resize', syncSize);
+    }
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      const w = Math.round(rect.width) || window.innerWidth;
+      const h = Math.round(rect.height) || window.innerHeight;
+      setStageSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    });
+    ro.observe(parentEl);
+    return () => ro.disconnect();
+  }, [isActive]);
+
   // Capture left-pointer drawing on canvas without blocking wheel zoom, Space hand-panning, or canvas chrome
   useEffect(() => {
     if (!isActive) return;
@@ -1304,18 +1399,45 @@ export function CircleToAgentOverlay({
 
       const startPt = screenToFlowPosition({ x: e.clientX, y: e.clientY });
       const collected: FlowPoint[] = [startPt];
-      setDraftPoints(collected);
+      let rafId: number | null = null;
+      let dirty = false;
+      let lastDetectAt = performance.now();
+
+      setDraftPoints([startPt]);
+      setLiveDraftHighlights(detectTargetNodes('point', collected));
+
+      const flushDraft = () => {
+        rafId = null;
+        if (!dirty) return;
+        dirty = false;
+        const snapshot = [...collected];
+        setDraftPoints(snapshot);
+        const now = performance.now();
+        if (now - lastDetectAt >= 100) {
+          lastDetectAt = now;
+          const curZoom = zoomRef.current || 1;
+          const kind = classifyGesture(snapshot, curZoom);
+          setLiveDraftHighlights(detectTargetNodes(kind, snapshot));
+        }
+      };
 
       const onMove = (ev: PointerEvent) => {
         const nextPt = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
         const prev = collected[collected.length - 1];
         if (dist(prev, nextPt) * zoomRef.current >= 3) {
           collected.push(nextPt);
-          setDraftPoints([...collected]);
+          dirty = true;
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(flushDraft);
+          }
         }
       };
 
       const detachStrokeListeners = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         window.removeEventListener('pointermove', onMove, true);
         window.removeEventListener('pointerup', onUp, true);
         window.removeEventListener('pointercancel', onUp, true);
@@ -1353,6 +1475,7 @@ export function CircleToAgentOverlay({
         };
 
         setDraftPoints(null);
+        setLiveDraftHighlights(null);
         setMarks((prev) => [...prev, created]);
         setActiveMarkId(newId);
         setNoteFocused(false);
@@ -1370,6 +1493,7 @@ export function CircleToAgentOverlay({
       activeStrokeCleanup?.();
       activeStrokeCleanup = null;
       setDraftPoints(null);
+      setLiveDraftHighlights(null);
       parentEl.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, [isActive, screenToFlowPosition]);
@@ -1406,7 +1530,7 @@ export function CircleToAgentOverlay({
 
   const draftKind: MarkKind = draftPoints ? classifyGesture(draftPoints, zoom) : 'loop';
 
-  // Compute live + committed warm-amber dashed highlight rings around matched nodes & sub-regions
+  // Compute live (throttled to 100ms / pointerup) + committed warm-amber dashed highlight rings
   const highlightedNodeBounds = useMemo(() => {
     if (!isActive) return [];
     const byKey = new Map<string, { x: number; y: number; w: number; h: number }>();
@@ -1418,83 +1542,55 @@ export function CircleToAgentOverlay({
         byKey.set(tn.id, tn.bounds);
       }
     }
-    if (draftPoints && draftPoints.length > 0) {
-      const liveAnalysis = detectTargetNodes(draftKind, draftPoints);
-      if (liveAnalysis.sourceNode) {
-        byKey.set(`src_${liveAnalysis.sourceNode.id}`, liveAnalysis.sourceNode.bounds);
+    if (liveDraftHighlights) {
+      if (liveDraftHighlights.sourceNode) {
+        byKey.set(
+          `src_${liveDraftHighlights.sourceNode.id}`,
+          liveDraftHighlights.sourceNode.bounds,
+        );
       }
-      for (const tn of liveAnalysis.targetNodes) {
+      for (const tn of liveDraftHighlights.targetNodes) {
         byKey.set(tn.id, tn.bounds);
       }
     }
     return Array.from(byKey.entries());
-  }, [draftKind, draftPoints, isActive, marks]);
+  }, [isActive, liveDraftHighlights, marks]);
+
+  const invZoom = 1 / Math.max(zoom, 0.15);
+
+  // Memoize committed marks' smoothed SVG path strings & rendered elements across draft rAF frames
+  const committedMarkPaths = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of marks) {
+      if (m.points.length > 0 && m.kind !== 'point') {
+        map.set(m.id, buildSmoothSvgPath(m.points));
+      }
+    }
+    return map;
+  }, [marks]);
+
+  const committedMarkSvgNodes = useMemo(
+    () =>
+      marks.map((m) =>
+        renderStrokeSvgElement(
+          m.points,
+          m.kind,
+          m.color,
+          m.strokeWidth,
+          m.id,
+          invZoom,
+          committedMarkPaths.get(m.id),
+        ),
+      ),
+    [marks, committedMarkPaths, invZoom],
+  );
 
   if (!isActive) {
     return <div ref={stageRef} className="hidden" />;
   }
 
-  const stageRect = stageRef.current?.parentElement?.getBoundingClientRect();
-  const stageW = stageRect?.width || window.innerWidth;
-  const stageH = stageRect?.height || window.innerHeight;
-  const invZoom = 1 / Math.max(zoom, 0.15);
-
-  const renderStrokeSvg = (
-    pts: FlowPoint[],
-    kind: MarkKind,
-    color: string,
-    sWidth: number,
-    keyId: string,
-  ) => {
-    if (pts.length === 0 || kind === 'point') return null;
-    const d = buildSmoothSvgPath(pts);
-    const innerW = sWidth * invZoom;
-    const outerW = (sWidth + 3.5) * invZoom;
-    const haloColor = color.toUpperCase() === '#FFFFFF' ? '#27272A' : '#FFFFFF';
-    const headSize = (sWidth * 2.3 + 9) * invZoom;
-    const outerHeadPoly =
-      kind === 'arrow' ? computeArrowHeadPolygon(pts, headSize + 2.4 * invZoom) : null;
-    const innerHeadPoly = kind === 'arrow' ? computeArrowHeadPolygon(pts, headSize) : null;
-
-    return (
-      <g key={keyId}>
-        <path
-          d={d}
-          stroke={haloColor}
-          strokeWidth={outerW}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          fill="none"
-        />
-        <path
-          d={d}
-          stroke={color}
-          strokeWidth={innerW}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          fill="none"
-        />
-        {outerHeadPoly && (
-          <polygon
-            points={outerHeadPoly}
-            fill={haloColor}
-            stroke={haloColor}
-            strokeWidth={2.2 * invZoom}
-            strokeLinejoin="round"
-          />
-        )}
-        {innerHeadPoly && (
-          <polygon
-            points={innerHeadPoly}
-            fill={color}
-            stroke={haloColor}
-            strokeWidth={1.4 * invZoom}
-            strokeLinejoin="round"
-          />
-        )}
-      </g>
-    );
-  };
+  const stageW = stageSize.w;
+  const stageH = stageSize.h;
 
   const activeColorMeta =
     STUDIO_SWATCHES.find((sw) => sw.color.toUpperCase() === brushColor.toUpperCase()) ??
@@ -1526,10 +1622,10 @@ export function CircleToAgentOverlay({
               strokeDasharray={`${6 * invZoom} ${4 * invZoom}`}
             />
           ))}
-          {marks.map((m) => renderStrokeSvg(m.points, m.kind, m.color, m.strokeWidth, m.id))}
+          {committedMarkSvgNodes}
           {draftPoints &&
             draftPoints.length > 1 &&
-            renderStrokeSvg(draftPoints, draftKind, brushColor, strokeWidth, 'draft')}
+            renderStrokeSvgElement(draftPoints, draftKind, brushColor, strokeWidth, 'draft', invZoom)}
         </g>
       </svg>
 

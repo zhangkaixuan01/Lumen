@@ -39,7 +39,7 @@ class Message(TimestampMixin, Base):
         String(64), primary_key=True, default=lambda: generate_id("msg")
     )
     thread_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("threads.id", ondelete="CASCADE"), index=True, nullable=False
+        String(64), ForeignKey("threads.id", ondelete="CASCADE"), nullable=False
     )
     # user | assistant | system | tool
     sender_role: Mapped[str] = mapped_column(String(32), nullable=False)

@@ -9,6 +9,7 @@ import 'yet-another-react-lightbox/plugins/thumbnails.css';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 
 export interface MediaLightboxItem {
   id: string;
@@ -109,7 +110,19 @@ export function MediaLightboxModal({
 
   const hasMultiple = items.length > 1;
   const currentItem = items[activeIndex] ?? items[safeIndex] ?? null;
+  const currentItemId = currentItem?.id ?? null;
+  const currentItemModality = currentItem?.modality ?? null;
   const zoomPercent = Math.round(zoomRatio * 100);
+
+  useEffect(() => {
+    if (
+      open &&
+      currentItemId !== null &&
+      (currentItemModality === 'video' || currentItemModality === 'audio')
+    ) {
+      useAudioPlaybackStore.getState().stop();
+    }
+  }, [open, currentItemId, currentItemModality]);
 
   const labels = useMemo(() => {
     if (locale === 'en') {
@@ -285,6 +298,7 @@ export function MediaLightboxModal({
                   src={slide.src}
                   controls
                   autoPlay
+                  onPlay={() => useAudioPlaybackStore.getState().stop()}
                   className="w-full"
                 />
               </div>

@@ -46,8 +46,10 @@ import {
 } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
 import { useAuthStore } from '@/store/useAuthStore';
 import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
@@ -97,37 +99,32 @@ export const CanvasTopBar = memo(function CanvasTopBar({
     [folderCharacterCards, canvasCharacterCards],
   );
 
-  // Primitive count of real video nodes on canvas — zero re-renders on 60-120Hz node dragging!
-  const playableVideoCount = useCanvasStore((s) => {
-    let count = 0;
-    for (const n of s.nodes) {
-      if (n.type === 'mediaNode' && !n.hidden && n.data.modality === 'video') {
-        const url = n.data.output?.url || '';
-        const mime = n.data.output?.mime_type || '';
-        if (url && (mime.startsWith('video/') || /\.(mp4|mov|webm)(\?|$)/i.test(url))) {
-          count += 1;
-        }
-      }
-    }
-    return count;
-  });
+  // Subscribe to graphMetaVersion (O(1), unchanged on 60-120Hz pure node drag!)
+  const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
 
-  // Primitive pin signature ignores node position — zero re-renders on 60-120Hz node dragging!
-  const pinSignature = useCanvasStore((s) => {
-    let sig = '';
-    for (const n of s.nodes) {
-      if (n.type === 'mediaNode' && !n.hidden) {
-        const cols = n.data.pinColors?.length
-          ? n.data.pinColors.join(',')
-          : (n.data.pinColor ?? '');
-        if (cols) {
-          const thumb = n.data.output?.thumbnail_url || n.data.output?.url || '';
-          sig += `${n.id}:${cols}:${n.data.title}:${thumb}|`;
-        }
+  const { playableVideoCount, pinGroups } = useMemo(() => {
+    void graphMetaVersion;
+    let videoCount = 0;
+    const map = new Map<Exclude<PinColor, null>, LumenMediaNode[]>();
+    for (const n of useCanvasStore.getState().nodes) {
+      if (n.type !== 'mediaNode' || n.hidden) continue;
+      if (isPlayableCanvasVideoNode(n)) {
+        videoCount += 1;
+      }
+      const colors =
+        n.data.pinColors && n.data.pinColors.length > 0
+          ? n.data.pinColors
+          : n.data.pinColor
+            ? [n.data.pinColor]
+            : [];
+      for (const c of colors) {
+        const list = map.get(c) ?? [];
+        list.push(n);
+        map.set(c, list);
       }
     }
-    return sig;
-  });
+    return { playableVideoCount: videoCount, pinGroups: map };
+  }, [graphMetaVersion]);
 
   const hasBlockingOverlay = useRuntimeStore((s) =>
     Boolean(
@@ -155,8 +152,8 @@ export const CanvasTopBar = memo(function CanvasTopBar({
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const showToast = useRuntimeStore((s) => s.showToast);
 
-  // Primitive boolean indicating whether an Agent run is currently active
-  const hasActiveAgentRun = useRuntimeStore((s) => {
+  // Primitive booleans indicating whether an Agent run is currently active
+  const hasActiveRuntimeRun = useRuntimeStore((s) => {
     const st = s.activeRunStatus;
     if (
       st &&
@@ -166,9 +163,6 @@ export const CanvasTopBar = memo(function CanvasTopBar({
       st !== 'stopped'
     ) {
       return true;
-    }
-    for (const key in s.streamingByThread) {
-      if (Object.prototype.hasOwnProperty.call(s.streamingByThread, key)) return true;
     }
     for (const r of Object.values(s.activeRunsByThread)) {
       if (
@@ -186,6 +180,13 @@ export const CanvasTopBar = memo(function CanvasTopBar({
       s.pendingConfirmations.some((c) => c.status === 'pending')
     );
   });
+  const hasStreamingThread = useChatStreamStore((s) => {
+    for (const key in s.streamingByThread) {
+      if (Object.prototype.hasOwnProperty.call(s.streamingByThread, key)) return true;
+    }
+    return false;
+  });
+  const hasActiveAgentRun = hasActiveRuntimeRun || hasStreamingThread;
 
   const unresolvedCommentCount = useCanvasStore((s) => {
     const list = s.canvasSettings.comments;
@@ -379,28 +380,6 @@ export const CanvasTopBar = memo(function CanvasTopBar({
       setCollabOpen(false);
     }
   }, [hasBlockingOverlay]);
-
-  // Aggregate Pin Color Groups across media nodes only when pinSignature changes
-  const pinGroups = useMemo(() => {
-    const map = new Map<Exclude<PinColor, null>, LumenMediaNode[]>();
-    if (!pinSignature) return map;
-    for (const n of useCanvasStore.getState().nodes) {
-      if (n.type === 'mediaNode' && !n.hidden) {
-        const colors =
-          n.data.pinColors && n.data.pinColors.length > 0
-            ? n.data.pinColors
-            : n.data.pinColor
-              ? [n.data.pinColor]
-              : [];
-        for (const c of colors) {
-          const list = map.get(c) ?? [];
-          list.push(n);
-          map.set(c, list);
-        }
-      }
-    }
-    return map;
-  }, [pinSignature]);
 
   useEffect(() => {
     if (openPinGroup && (pinGroups.get(openPinGroup)?.length ?? 0) === 0) {

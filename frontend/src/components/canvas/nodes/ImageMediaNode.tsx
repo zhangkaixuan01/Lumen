@@ -201,11 +201,26 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [localPrompt, setLocalPrompt] = useState(data.prompt ?? '');
   const [polishing, setPolishing] = useState(false);
   const [prePolishPrompt, setPrePolishPrompt] = useState<string | null>(null);
+  const promptDirtyRef = useRef(false);
+  const localPromptRef = useRef(data.prompt ?? '');
+  const latestServerPromptRef = useRef(data.prompt ?? '');
+  localPromptRef.current = localPrompt;
+  latestServerPromptRef.current = data.prompt ?? '';
+
+  const setUserPrompt = (next: string) => {
+    promptDirtyRef.current = true;
+    localPromptRef.current = next;
+    setLocalPrompt(next);
+  };
 
   useEffect(() => {
     return () => {
       if (useRuntimeStore.getState().localEditingNodeId === id) {
         useRuntimeStore.getState().setLocalEditingNodeId(null);
+      }
+      if (promptDirtyRef.current && localPromptRef.current !== latestServerPromptRef.current) {
+        promptDirtyRef.current = false;
+        void useCanvasStore.getState().updateNodeData(id, { prompt: localPromptRef.current });
       }
     };
   }, [id]);
@@ -257,20 +272,23 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   } = useNodeMention({
     nodeId: id,
     localPrompt,
-    setLocalPrompt,
+    setLocalPrompt: setUserPrompt,
     promptInputRef,
     allowedModalities: ALLOWED_REF_MODALITIES,
   });
 
   const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
-    getCurrentPrompt: () => localPrompt,
-    onTranscript: setLocalPrompt,
+    getCurrentPrompt: () => localPromptRef.current,
+    onTranscript: setUserPrompt,
     focusElement: () => promptInputRef.current?.focus(),
   });
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
-      setLocalPrompt(data.prompt ?? '');
+      const serverPrompt = data.prompt ?? '';
+      promptDirtyRef.current = false;
+      localPromptRef.current = serverPrompt;
+      setLocalPrompt(serverPrompt);
     }
   }, [data.prompt]);
 
@@ -347,6 +365,10 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const pinColors = resolveNodePinColors(data);
   const versions = data.output?.versions ?? [];
+  const rawOutputMeta = data.output as Record<string, unknown> | undefined;
+  const versionsCount =
+    typeof rawOutputMeta?.versions_count === 'number' ? rawOutputMeta.versions_count : undefined;
+  const versionsTrimmed = Boolean(rawOutputMeta?.versions_trimmed);
   const activeVersion = data.output?.active_version ?? versions.length;
   const activeVerItem =
     versions.find((v) => v.version === activeVersion) ?? versions[versions.length - 1];
@@ -520,7 +542,19 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传图片中...' });
       const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const nextVer = versions.length + 1;
+      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
+      const curOutput =
+        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
+      const curVersions = curOutput?.versions ?? versions;
+      const prevCount = curOutput?.versions_count ?? 0;
+      const maxVer = Math.max(
+        curOutput?.versions_max_version ?? 0,
+        prevCount,
+        curOutput?.active_version ?? 0,
+        ...curVersions.map((v) => v.version ?? 0),
+        curVersions.length,
+      );
+      const nextVer = maxVer + 1;
       const newVerItem = {
         version: nextVer,
         prompt: `本地上传: ${file.name}`,
@@ -540,14 +574,17 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           is_uploaded: true,
         },
         output: {
-          ...data.output,
+          ...curOutput,
           asset_id: uploaded.id,
           url: uploaded.url,
           thumbnail_url: uploaded.thumbnail_url,
           ...(file.type ? { mime_type: file.type } : {}),
           ratio,
           active_version: nextVer,
-          versions: [...versions, newVerItem],
+          active_version_id: null,
+          versions: [...curVersions, newVerItem],
+          versions_count: Math.max(prevCount, curVersions.length) + 1,
+          versions_max_version: nextVer,
         },
       });
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
@@ -702,6 +739,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       message: t.canvas.directGenerating,
     });
     try {
+      promptDirtyRef.current = false;
       await updateNodeData(id, {
         executionMode: 'manual',
         prompt: promptToRun,
@@ -746,6 +784,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (res.polished_prompt?.trim()) {
         const polished = res.polished_prompt.trim();
         setPrePolishPrompt(raw);
+        promptDirtyRef.current = false;
+        localPromptRef.current = polished;
         setLocalPrompt(polished);
         void updateNodeData(id, { prompt: polished });
         showToast('已扩写润色提示词，可点击「撤回」恢复原文', 'success');
@@ -760,6 +800,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleUndoPolish = () => {
     if (prePolishPrompt === null) return;
+    promptDirtyRef.current = false;
+    localPromptRef.current = prePolishPrompt;
     setLocalPrompt(prePolishPrompt);
     void updateNodeData(id, { prompt: prePolishPrompt });
     setPrePolishPrompt(null);
@@ -770,7 +812,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     ? 'bg-[linear-gradient(45deg,var(--lm-bg-control)_25%,transparent_25%),linear-gradient(-45deg,var(--lm-bg-control)_25%,transparent_25%),linear-gradient(45deg,transparent_75%,var(--lm-bg-control)_75%),linear-gradient(-45deg,transparent_75%,var(--lm-bg-control)_75%)] bg-[length:16px_16px] bg-[position:0_0,0_8px,8px_-8px,-8px_0]'
     : '';
 
-  const ctxMenuPortal = (
+  const ctxMenuPortal = ctxMenuPos ? (
     <NodeContextMenuPortal
       nodeId={id}
       ctxMenuRef={ctxMenuRef}
@@ -872,7 +914,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ) : undefined
       }
     />
-  );
+  ) : null;
 
   // Low-zoom LOD card
   if (
@@ -908,6 +950,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           <img
             src={imageSrc}
             alt={data.title || 'Image'}
+            loading="lazy"
+            decoding="async"
             draggable={false}
             className={`h-full w-full rounded-[11px] select-none ${
               isTransparentBg ? 'object-contain' : 'object-cover'
@@ -941,15 +985,16 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         }}
       />
 
-      {/* Top Action Bar (only when image content exists) */}
-      <NodeToolbar
-        isVisible={toolbarPresence.mounted && !dragging}
-        position={Position.Top}
-        align="center"
-        offset={34}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan"
-      >
+      {/* Top Action Bar (conditionally mounted with explicit isVisible) */}
+      {toolbarPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Top}
+          align="center"
+          offset={34}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1035,6 +1080,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           />
         </div>
       </NodeToolbar>
+      )}
 
       {/* External Header Row Above Card */}
       <NodeHeaderBar
@@ -1054,6 +1100,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         progress={progress}
         status={status}
         versions={versions}
+        versionsCount={versionsCount}
+        versionsTrimmed={versionsTrimmed}
         activeVersion={activeVersion}
         versionMenuOpen={versionMenuOpen}
         setVersionMenuOpen={setVersionMenuOpen}
@@ -1207,7 +1255,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     e.stopPropagation();
                     fileUploadInputRef.current?.click();
                   }}
-                  className="lumen-node-hover-ui nodrag pointer-events-none absolute top-2 right-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-white/15 bg-black/65 px-2 py-1 text-[11px] font-medium text-white opacity-0 backdrop-blur-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-black/80 cursor-pointer"
+                  className="lumen-node-hover-ui nodrag pointer-events-none absolute top-2 right-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-white/15 bg-black/75 px-2 py-1 text-[11px] font-medium text-white opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-black/85 cursor-pointer"
                 >
                   <Upload className="h-3 w-3" strokeWidth={1.75} />
                   <span>替换</span>
@@ -1232,14 +1280,14 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           )}
 
           {isBusy && (
-            <div className="pointer-events-none absolute bottom-2 left-2 z-20 inline-flex items-center gap-1.5 rounded-[6px] border border-line-strong bg-elevated/90 px-2 py-0.5 text-[11px] font-medium tabular-nums text-fg shadow-lm-sm backdrop-blur-sm">
+            <div className="pointer-events-none absolute bottom-2 left-2 z-20 inline-flex items-center gap-1.5 rounded-[6px] border border-line-strong bg-elevated/95 px-2 py-0.5 text-[11px] font-medium tabular-nums text-fg shadow-lm-sm">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent animate-pulse" />
               <span>生成中 {Math.max(8, progress)}%</span>
             </div>
           )}
 
           {status === 'failed' && !isBusy && (
-            <div className="nodrag absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/30 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm backdrop-blur-sm">
+            <div className="nodrag absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/30 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm">
               <span className="truncate">{runtime?.message || data.output?.error || '生成失败'}</span>
               {canMutateNode && (
                 <button
@@ -1259,15 +1307,16 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         </div>
       </div>
 
-      {/* Bottom Parameter Console */}
-      <NodeToolbar
-        isVisible={bottomComposerPresence.mounted && !dragging}
-        position={Position.Bottom}
-        align="center"
-        offset={14}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan nowheel"
-      >
+      {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
+      {bottomComposerPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Bottom}
+          align="center"
+          offset={14}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan nowheel"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1313,6 +1362,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   if (useRuntimeStore.getState().localEditingNodeId === id) {
                     setLocalEditingNodeId(null);
                   }
+                  promptDirtyRef.current = false;
                   if (localPrompt !== (data.prompt ?? '')) {
                     void updateNodeData(id, { prompt: localPrompt });
                   }
@@ -1554,6 +1604,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           </div>
         </div>
       </NodeToolbar>
+      )}
 
       {ctxMenuPortal}
     </div>

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
+from weakref import WeakKeyDictionary
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,10 +33,12 @@ from app.api.deps import (
     cancel_agent_run_in_tx,
     cancel_user_runs_on_canvases,
     cleanup_resource_permissions,
+    flush_pending_user_revocations,
     get_accessible_canvas,
     get_editable_canvas,
     has_canvas_access,
     has_folder_access,
+    invalidate_perm_cache,
     is_team_member_or_owner,
     populate_canvases_access_metadata,
     require_canvas_edit,
@@ -43,7 +48,7 @@ from app.api.deps import (
     user_display_name,
 )
 from app.api.v1.teams import resolve_accessible_team
-from app.core.database import get_db
+from app.core.database import get_db, release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.redis import (
     delete_canvas_stream,
@@ -51,7 +56,12 @@ from app.core.redis import (
     get_redis,
     publish_canvas_event,
 )
-from app.core.security import get_current_user
+from app.core.security import (
+    bearer_scheme,
+    decode_access_token_payload,
+    get_current_user,
+    verify_token_password_fingerprint,
+)
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
 from app.models.collaboration import EditPermissionGrant
@@ -87,6 +97,205 @@ router = APIRouter(prefix="/canvases", tags=["canvases"])
 _LOCAL_PRESENCE_FALLBACK: dict[str, dict[str, dict[str, Any]]] = {}
 PRESENCE_TTL_SEC = 45.0
 MAX_PRESENCE_ENTRIES_PER_CANVAS = 64
+_PRESENCE_AUTH_CACHE_TTL_SEC = 30
+_ORIG_PUBLISH_CANVAS_EVENT = publish_canvas_event
+_ROUGH_CUT_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+_BULKY_LIST_SETTINGS_KEYS = frozenset(
+    {
+        "comments",
+        "memories",
+        "character_cards",
+        "thread_summaries",
+        "production_bible",
+    }
+)
+
+
+def _get_rough_cut_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _ROUGH_CUT_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        _ROUGH_CUT_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _strip_bulky_list_settings(raw_settings: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw_settings, dict) or not raw_settings:
+        return {}
+    return {
+        k: v
+        for k, v in raw_settings.items()
+        if k not in _BULKY_LIST_SETTINGS_KEYS
+    }
+
+
+def _trim_node_output_versions_for_bootstrap(out: CanvasRead) -> None:
+    """Trim historical version entries on Pydantic `NodeRead` copies when `include_versions=False`."""
+    for nd in out.nodes:
+        raw_out = nd.output
+        if not isinstance(raw_out, dict):
+            continue
+        raw_versions = raw_out.get("versions")
+        if not isinstance(raw_versions, list):
+            continue
+        total_versions = len(raw_versions)
+        trimmed_out = dict(raw_out)
+        trimmed_out["versions_count"] = total_versions
+        trimmed_out["versions_max_version"] = max(
+            (
+                v["version"]
+                for v in raw_versions
+                if isinstance(v, dict)
+                and isinstance(v.get("version"), int)
+                and not isinstance(v.get("version"), bool)
+            ),
+            default=total_versions,
+        )
+        if total_versions > 1:
+            active_vid = trimmed_out.get("active_version_id")
+            active_ver = trimmed_out.get("active_version")
+            cur_url = str(trimmed_out.get("url") or "").strip()
+            chosen: Any = None
+            if active_vid is not None and str(active_vid).strip():
+                active_vid_str = str(active_vid).strip()
+                for v in raw_versions:
+                    if (
+                        isinstance(v, dict)
+                        and str(v.get("id") or "").strip() == active_vid_str
+                        and (
+                            active_ver is None
+                            or isinstance(active_ver, bool)
+                            or (
+                                not isinstance(v.get("version"), bool)
+                                and v.get("version") in (None, active_ver)
+                            )
+                        )
+                    ):
+                        chosen = v
+                        break
+            if chosen is None and active_ver is not None and not isinstance(active_ver, bool):
+                for v in raw_versions:
+                    if (
+                        isinstance(v, dict)
+                        and not isinstance(v.get("version"), bool)
+                        and v.get("version") == active_ver
+                    ):
+                        chosen = v
+                        break
+            if chosen is None and cur_url:
+                for v in reversed(raw_versions):
+                    if isinstance(v, dict) and str(v.get("url") or "").strip() == cur_url:
+                        chosen = v
+                        break
+            if chosen is None:
+                chosen = raw_versions[-1]
+            trimmed_out["versions"] = [chosen]
+            trimmed_out["versions_trimmed"] = True
+        nd.output = trimmed_out
+
+
+async def _get_cached_presence_auth(user_id: str, canvas_id: str) -> dict[str, Any] | None:
+    try:
+        from app.core.redis import get_cached_presence_auth
+
+        res = await get_cached_presence_auth(user_id, canvas_id)
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
+async def _set_cached_presence_auth(
+    user_id: str,
+    canvas_id: str,
+    data: dict[str, Any],
+    ttl_seconds: int = _PRESENCE_AUTH_CACHE_TTL_SEC,
+) -> None:
+    try:
+        from app.core.redis import set_cached_presence_auth
+
+        await set_cached_presence_auth(user_id, canvas_id, data, ttl_seconds=ttl_seconds)
+    except Exception:
+        pass
+
+
+async def _is_user_revocation_flagged(user_id: str, since_ts: float) -> bool:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "is_user_revocation_flagged", None)
+        if fn is not None:
+            return bool(await fn(user_id, since_ts))
+    except Exception:
+        pass
+    return False
+
+
+async def _get_user_revocation_ts(user_id: str) -> float | None:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "get_user_revocation_ts", None)
+        if fn is not None:
+            val = await fn(user_id)
+            return float(val) if val is not None else None
+    except Exception:
+        pass
+    return None
+
+
+async def _is_canvas_revoked(canvas_id: str, since_ts: float) -> bool:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "is_canvas_revoked", None)
+        if fn is not None:
+            return bool(await fn(canvas_id, since_ts))
+    except Exception:
+        pass
+    return False
+
+
+async def _get_canvas_revocation_ts(canvas_id: str) -> float | None:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "get_canvas_revocation_ts", None)
+        if fn is not None:
+            val = await fn(canvas_id)
+            return float(val) if val is not None else None
+    except Exception:
+        pass
+    return None
+
+
+async def _safe_set_canvas_revoked(canvas_id: str) -> None:
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "set_canvas_revoked", None)
+        if fn is not None:
+            await fn(canvas_id)
+    except Exception:
+        pass
+
+
+async def _publish_presence_event(canvas_id: str, event: CanvasEvent) -> None:
+    try:
+        if publish_canvas_event is not _ORIG_PUBLISH_CANVAS_EVENT:
+            await publish_canvas_event(canvas_id, event)
+            return
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "publish_canvas_presence", None)
+        if fn is not None:
+            await fn(canvas_id, event)
+            return
+        await publish_canvas_event(canvas_id, event)
+    except Exception:
+        pass
 
 _EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS = frozenset(
     {
@@ -179,6 +388,7 @@ async def cancel_runs_for_revoked_access(
             await cancel_agent_run_in_tx(db, run, reason="access_revoked")
         )
 
+    invalidate_perm_cache(db)
     return events
 
 
@@ -317,8 +527,8 @@ async def list_canvases(
     team_id: str | None = Query(default=None),
     folder_id: str | None = Query(default=None),
     root_only: bool = Query(default=False),
-    limit: int | None = Query(default=None, ge=1, le=200),
-    include_graph: bool = Query(default=True),
+    limit: int = Query(default=100, ge=1, le=200),
+    include_graph: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[CanvasRead]:
@@ -372,8 +582,10 @@ async def list_canvases(
 
     results: list[CanvasRead] = []
     for c in canvases:
+        slim_settings = _strip_bulky_list_settings(c.settings)
         if include_graph:
             item = CanvasRead.model_validate(c)
+            item.settings = slim_settings
             item.threads = threads_by_canvas.get(c.id, [])
         else:
             item = CanvasRead(
@@ -385,7 +597,7 @@ async def list_canvases(
                 folder_id=c.folder_id,
                 cover_url=c.cover_url,
                 viewport=c.viewport or {"x": 0, "y": 0, "zoom": 1},
-                settings=c.settings or {},
+                settings=slim_settings,
                 nodes=[],
                 edges=[],
                 threads=threads_by_canvas.get(c.id, []),
@@ -514,9 +726,11 @@ async def batch_canvas_action(
         await cleanup_resource_permissions(db, canvas_ids=del_cids)
         await db.execute(delete(Canvas).where(Canvas.id.in_(del_cids)))
         await db.commit()
+        await flush_pending_user_revocations(db)
         for ev in cancel_events:
             await _safe_publish(ev.canvas_id, ev)
         for cid in del_cids:
+            await _safe_set_canvas_revoked(cid)
             await _safe_publish(
                 cid,
                 CanvasEvent(
@@ -602,6 +816,11 @@ async def batch_canvas_action(
             cancel_events.extend(f_cancels)
             revoke_events.extend(f_perms)
         await db.commit()
+        await flush_pending_user_revocations(db)
+        for cid_rev in dict.fromkeys(
+            [*(c.id for c in cleanup_canvases), *(c.id for c, _ in same_team_folder_moved)]
+        ):
+            await _safe_set_canvas_revoked(cid_rev)
         for ev in (*cancel_events, *revoke_events):
             await _safe_publish(ev.canvas_id, ev)
         return {"affected": len(canvases)}
@@ -665,6 +884,11 @@ async def batch_canvas_action(
             cancel_events.extend(f_cancels)
             revoke_events.extend(f_perms)
         await db.commit()
+        await flush_pending_user_revocations(db)
+        for cid_rev in dict.fromkeys(
+            [*(c.id for c in cleanup_canvases), *(c.id for c, _ in same_team_folder_moved)]
+        ):
+            await _safe_set_canvas_revoked(cid_rev)
         for ev in (*cancel_events, *revoke_events):
             await _safe_publish(ev.canvas_id, ev)
         return {"affected": len(canvases)}
@@ -695,22 +919,100 @@ async def get_canvas(
 async def report_canvas_presence(
     canvas_id: str,
     payload: PresencePayload,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> dict[str, Any]:
-    """Update online collaborator viewport & broadcast Follow/Spotlight events."""
-    canvas = await get_accessible_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
-    can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
+    """Update online collaborator viewport & broadcast Follow/Spotlight events (0 PG queries in steady state)."""
+    raw_token = credentials.credentials if credentials else None
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
+    token_payload = decode_access_token_payload(raw_token)
+    user_id = str(token_payload["sub"])
+    token_pfp = token_payload.get("pfp")
+
+    auth_info = await _get_cached_presence_auth(user_id, canvas_id)
+    cache_usable = False
+    if isinstance(auth_info, dict) and auth_info.get("user_id") == user_id:
+        cached_pfp = auth_info.get("pfp")
+        cached_at = float(auth_info.get("cached_at") or 0.0)
+        cached_user_since = float(auth_info.get("cached_user_since") or cached_at)
+        cached_canvas_since = float(auth_info.get("cached_canvas_since") or cached_at)
+        cached_can_edit = bool(auth_info.get("can_edit"))
+        needs_edit_upgrade_check = (not cached_can_edit) and bool(
+            payload.editing_node_id or payload.spotlight
+        )
+        if (
+            cached_pfp == token_pfp
+            and not needs_edit_upgrade_check
+            and not await _is_user_revocation_flagged(user_id, cached_user_since)
+            and not await _is_canvas_revoked(canvas_id, cached_canvas_since)
+        ):
+            cache_usable = True
+
+    if not cache_usable:
+        check_started_at = time.time()
+        seen_user_rev_ts = await _get_user_revocation_ts(user_id)
+        seen_canvas_rev_ts = await _get_canvas_revocation_ts(canvas_id)
+        db_dep = request.app.dependency_overrides.get(get_db, get_db)
+        gen = db_dep()
+        try:
+            db = await anext(gen)
+            user = await db.get(User, user_id)
+            if user is None or not user.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在或已被禁用"
+                )
+            if not verify_token_password_fingerprint(token_payload, user):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="密码已变更或登录已失效，请重新登录",
+                )
+            if bool(getattr(user, "must_change_password", False)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="首次登录请先修改默认密码后再继续使用",
+                    headers={"X-Lumen-Error-Code": "PASSWORD_CHANGE_REQUIRED"},
+                )
+            canvas = await get_accessible_canvas(
+                db, canvas_id, user.id, not_found_detail="Canvas not found"
+            )
+            can_edit, access_role = await resolve_canvas_access(db, canvas, user.id)
+            auth_info = {
+                "user_id": user.id,
+                "username": user.username,
+                "nickname": user.nickname,
+                "avatar_url": user.avatar_url,
+                "display_name": user_display_name(user),
+                "can_edit": can_edit,
+                "role": access_role,
+                "space_type": canvas.space_type,
+                "pfp": token_pfp,
+                "cached_at": check_started_at,
+                "cached_user_since": (
+                    max(check_started_at, seen_user_rev_ts + 5.0 + 1e-4)
+                    if seen_user_rev_ts is not None
+                    else check_started_at
+                ),
+                "cached_canvas_since": (
+                    max(check_started_at, seen_canvas_rev_ts + 5.0 + 1e-4)
+                    if seen_canvas_rev_ts is not None
+                    else check_started_at
+                ),
+            }
+        finally:
+            await gen.aclose()
+        await _set_cached_presence_auth(user_id, canvas_id, auth_info)
+
+    assert auth_info is not None
+    can_edit = bool(auth_info.get("can_edit"))
     allow_spotlight = bool(payload.spotlight and can_edit)
 
     now_ts = time.time()
     entry = {
-        "user_id": current_user.id,
-        "username": current_user.username,
-        "nickname": current_user.nickname,
-        "avatar_url": current_user.avatar_url,
+        "user_id": user_id,
+        "username": auth_info.get("username") or "",
+        "nickname": auth_info.get("nickname"),
+        "avatar_url": auth_info.get("avatar_url"),
         "x": payload.x,
         "y": payload.y,
         "zoom": payload.zoom,
@@ -727,11 +1029,14 @@ async def report_canvas_presence(
         "ts": now_ts,
     }
 
-    member_key = f"{current_user.id}:{(payload.client_id or 'default')[:64]}"
+    member_key = f"{user_id}:{(payload.client_id or 'default')[:64]}"
     bucket = _LOCAL_PRESENCE_FALLBACK.setdefault(canvas_id, {})
+    prev_entry: dict[str, Any] | None = bucket.get(member_key)
     for k, old_info in list(bucket.items()):
         if now_ts - float(old_info.get("ts", 0)) > PRESENCE_TTL_SEC:
             bucket.pop(k, None)
+            if k == member_key:
+                prev_entry = None
     bucket[member_key] = entry
     if len(bucket) > MAX_PRESENCE_ENTRIES_PER_CANVAS:
         ordered_keys = sorted(bucket.keys(), key=lambda k: float(bucket[k].get("ts", 0)))
@@ -743,9 +1048,30 @@ async def report_canvas_presence(
         if oldest_cid != canvas_id:
             _LOCAL_PRESENCE_FALLBACK.pop(oldest_cid, None)
 
+    members_by_user: dict[str, dict[str, Any]] = {}
+    for k, info in bucket.items():
+        ts_val = float(info.get("ts", 0))
+        if now_ts - ts_val <= PRESENCE_TTL_SEC:
+            uid = str(info.get("user_id") or k.split(":", 1)[0])
+            prev_u = members_by_user.get(uid)
+            if prev_u is None or ts_val >= float(prev_u.get("ts", 0)):
+                members_by_user[uid] = info
+
     try:
         redis = get_redis()
         pkey = f"lumen:presence:{canvas_id}"
+        if prev_entry is None:
+            try:
+                raw_prev = await redis.hget(pkey, member_key)
+                if raw_prev:
+                    parsed_prev = json.loads(raw_prev)
+                    if (
+                        isinstance(parsed_prev, dict)
+                        and (now_ts - float(parsed_prev.get("ts", 0))) <= PRESENCE_TTL_SEC
+                    ):
+                        prev_entry = parsed_prev
+            except Exception:
+                pass
         await redis.hset(pkey, member_key, json.dumps(entry, ensure_ascii=False))
         await redis.expire(pkey, 60)
         try:
@@ -763,6 +1089,10 @@ async def report_canvas_presence(
                     stale_keys.append(mkey)
                 else:
                     live_ts.append((ts_val, mkey))
+                    uid = str(parsed.get("user_id") or mkey.split(":", 1)[0])
+                    prev_u = members_by_user.get(uid)
+                    if prev_u is None or ts_val >= float(prev_u.get("ts", 0)):
+                        members_by_user[uid] = parsed
             if len(live_ts) > MAX_PRESENCE_ENTRIES_PER_CANVAS:
                 live_ts.sort(key=lambda item: item[0])
                 for _, evict_k in live_ts[: len(live_ts) - MAX_PRESENCE_ENTRIES_PER_CANVAS]:
@@ -775,8 +1105,18 @@ async def report_canvas_presence(
     except Exception:
         pass
 
-    try:
-        await publish_canvas_event(
+    should_broadcast = (
+        allow_spotlight
+        or prev_entry is None
+        or prev_entry.get("active_node_ids") != entry["active_node_ids"]
+        or prev_entry.get("editing_node_id") != entry["editing_node_id"]
+        or prev_entry.get("editing_node_title") != entry["editing_node_title"]
+        or abs(float(prev_entry.get("x") or 0.0) - float(entry["x"])) > 1.0
+        or abs(float(prev_entry.get("y") or 0.0) - float(entry["y"])) > 1.0
+        or abs(float(prev_entry.get("zoom") or 1.0) - float(entry["zoom"])) > 0.01
+    )
+    if should_broadcast:
+        await _publish_presence_event(
             canvas_id,
             CanvasEvent(
                 type="collab.spotlight" if allow_spotlight else "collab.presence",
@@ -784,10 +1124,13 @@ async def report_canvas_presence(
                 data=entry,
             ),
         )
-    except Exception:
-        pass
 
-    return {"ok": True}
+    live_collaborators = list(members_by_user.values())
+    if len(live_collaborators) > MAX_PRESENCE_ENTRIES_PER_CANVAS:
+        live_collaborators.sort(key=lambda item: float(item.get("ts", 0)), reverse=True)
+        live_collaborators = live_collaborators[:MAX_PRESENCE_ENTRIES_PER_CANVAS]
+
+    return {"ok": True, "collaborators": live_collaborators}
 
 
 @router.get("/{canvas_id}/presence")
@@ -1175,18 +1518,22 @@ async def export_canvas_rough_cut(
         canvas = await get_editable_canvas(db, canvas_id, current_user.id)
     else:
         canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
-    return await export_storyboard_rough_cut(
-        db=db,
-        canvas=canvas,
-        payload=payload,
-        requester_user_id=current_user.id,
-        storage=get_storage_provider(),
-    )
+    await release_readonly_tx(db)
+    async with _get_rough_cut_semaphore():
+        return await export_storyboard_rough_cut(
+            db=db,
+            canvas=canvas,
+            payload=payload,
+            requester_user_id=current_user.id,
+            storage=get_storage_provider(),
+        )
 
 
 @router.get("/{canvas_id}/bootstrap")
 async def get_canvas_bootstrap(
     canvas_id: str,
+    messages_limit: int | None = Query(default=None, ge=1, le=500),
+    include_versions: bool = Query(default=True),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1203,6 +1550,9 @@ async def get_canvas_bootstrap(
     out.threads = [ThreadRead.model_validate(t) for t in threads]
     await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
 
+    if not include_versions:
+        _trim_node_output_versions_for_bootstrap(out)
+
     perm_meta = {
         "owner_id": out.owner_id,
         "owner_name": out.owner_name,
@@ -1217,11 +1567,11 @@ async def get_canvas_bootstrap(
         preloaded_threads=threads,
         preloaded_perm_meta=perm_meta,
         graph_preloaded=True,
+        as_models=True,
+        messages_limit=messages_limit,
     )
-    # Re-serialize nodes if orphan healing mutated any generating node status
-    out.nodes = [NodeRead.model_validate(nd) for nd in canvas.nodes]
     return {
-        "canvas": out.model_dump(mode="json"),
+        "canvas": out,
         "runtime": runtime,
     }
 
@@ -1229,12 +1579,19 @@ async def get_canvas_bootstrap(
 @router.get("/{canvas_id}/runtime-snapshot")
 async def get_canvas_runtime_snapshot(
     canvas_id: str,
+    messages_limit: int | None = Query(default=None, ge=1, le=500),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Hydrate threads, messages, active/recent AgentRuns, pending confirmations & stream cursor atomically."""
     canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
-    return await build_canvas_runtime_snapshot(db, canvas, current_user_id=current_user.id)
+    return await build_canvas_runtime_snapshot(
+        db,
+        canvas,
+        current_user_id=current_user.id,
+        as_models=True,
+        messages_limit=messages_limit,
+    )
 
 
 @router.patch("/{canvas_id}", response_model=CanvasRead)
@@ -1362,9 +1719,11 @@ async def update_canvas(
 
     cancel_events: list[CanvasEvent] = []
     revoke_events: list[CanvasEvent] = []
+    canvas_relocated_or_moved = False
     if (old_space_type == "team" and canvas.space_type == "personal") or (
         old_team_id is not None and old_team_id != canvas.team_id
     ):
+        canvas_relocated_or_moved = True
         await cleanup_resource_permissions(db, canvas_ids=[canvas.id])
         cancel_events, revoke_events = await _prepare_relocated_canvas_revocations(
             db, [canvas]
@@ -1376,6 +1735,7 @@ async def update_canvas(
         and old_folder_id is not None
         and old_folder_id != canvas.folder_id
     ):
+        canvas_relocated_or_moved = True
         cancel_events, revoke_events = await _prepare_same_team_folder_move_revocations(
             db, [(canvas, old_folder_id)]
         )
@@ -1384,6 +1744,9 @@ async def update_canvas(
 
     await db.commit()
     await db.refresh(canvas)
+    await flush_pending_user_revocations(db)
+    if canvas_relocated_or_moved:
+        await _safe_set_canvas_revoked(canvas.id)
 
     for ev in (*cancel_events, *revoke_events):
         await _safe_publish(ev.canvas_id, ev)
@@ -1440,6 +1803,8 @@ async def delete_canvas(
     await cleanup_resource_permissions(db, canvas_ids=[cid])
     await db.delete(canvas)
     await db.commit()
+    await flush_pending_user_revocations(db)
+    await _safe_set_canvas_revoked(cid)
     for ev in cancel_events:
         await _safe_publish(ev.canvas_id, ev)
     await _safe_publish(

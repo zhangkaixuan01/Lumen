@@ -96,7 +96,7 @@ import {
   Tooltip,
 } from '@/components/ui';
 import { LAYERS } from '@/lib/layers';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { EvalCompareDrawer } from './EvalCompareDrawer';
 import { EvalDiffViewer } from './EvalDiffViewer';
@@ -1535,7 +1535,7 @@ function EvalCaseEditorModal({
    Main Admin Evals & Spec Governance Console (#/admin/evals)
    ========================================================================== */
 export function AdminEvalsPage() {
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
+  const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const showToast = useRuntimeStore((s) => s.showToast);
 

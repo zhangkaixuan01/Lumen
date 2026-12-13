@@ -44,6 +44,7 @@ from app.agents.aliases import AliasRegistry, compute_node_alias, is_group_node
 from app.agents.perception import DEFAULT_GENERIC_TITLES
 from app.agents.prompt import CANVAS_AGENT_SYSTEM_PROMPT
 from app.core.config import Settings, get_settings
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_tokens_from_text
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -460,23 +461,25 @@ async def _load_canvas_node_title_map(
     if db is None or not canvas_id:
         return {}, set()
     try:
-        rows = list(
-            (
-                await db.scalars(
-                    select(CanvasNode)
-                    .where(CanvasNode.canvas_id == canvas_id)
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
+        rows = (
+            await db.execute(
+                select(
+                    CanvasNode.id,
+                    CanvasNode.node_type,
+                    CanvasNode.title,
+                    CanvasNode.config,
+                ).where(CanvasNode.canvas_id == canvas_id)
+            )
+        ).all()
         titles: dict[str, str] = {}
         grp_ids: set[str] = set()
-        for nd in rows:
-            if is_group_node(nd):
-                grp_ids.add(nd.id)
-            t = (nd.title or ("新建组" if is_group_node(nd) else nd.node_type) or "").strip()
+        for nid, ntype, ntitle, ncfg in rows:
+            is_grp = ntype == "group" or bool(dict(ncfg or {}).get("is_group"))
+            if is_grp:
+                grp_ids.add(nid)
+            t = (ntitle or ("新建组" if is_grp else ntype) or "").strip()
             if t:
-                titles[nd.id] = t
+                titles[nid] = t
         return titles, grp_ids
     except Exception:
         return {}, set()
@@ -498,6 +501,12 @@ def _format_user_history_message(
             if k and v:
                 persisted_titles[str(k)] = str(v).strip()
     live_titles: dict[str, str] = dict(node_titles or {})
+    raw_meta_grps = meta.get("selected_group_ids")
+    eff_grp_ids: set[str] | None = (
+        {str(x).strip() for x in raw_meta_grps if str(x or "").strip()}
+        if isinstance(raw_meta_grps, list)
+        else group_ids
+    )
 
     notes: list[str] = []
     sel = [str(s).strip() for s in list(meta.get("selected_node_ids") or []) if str(s).strip()]
@@ -509,7 +518,7 @@ def _format_user_history_message(
                 t_str = str(meta_titles[idx] or "").strip()
             if not t_str:
                 t_str = live_titles.get(sid, "").strip()
-            s_al = _history_node_alias(sid, group_ids)
+            s_al = _history_node_alias(sid, eff_grp_ids)
             sel_refs.append(f"「{t_str}」({s_al})" if t_str else s_al)
         extra_n = f" 等共{len(sel)}个" if len(sel) > 10 else ""
         notes.append("当时选中节点: " + "、".join(sel_refs) + extra_n)
@@ -532,7 +541,7 @@ def _format_user_history_message(
                 raw_tt = a.get("target_node_titles")
                 if isinstance(raw_tt, list) and raw_tt:
                     atitle = "、".join(str(x).strip() for x in raw_tt[:4] if str(x or "").strip())
-            aal = _history_node_alias(anid, group_ids) if anid else ""
+            aal = _history_node_alias(anid, eff_grp_ids) if anid else ""
             anote = str(
                 a.get("note") or a.get("comment") or a.get("label") or a.get("text") or ""
             ).strip()
@@ -562,7 +571,7 @@ def _format_user_history_message(
                 continue
             aname = str(a.get("name") or a.get("title") or "图片附件")
             anid = str(a.get("node_id") or "").strip()
-            aal = _history_node_alias(anid, group_ids) if anid else ""
+            aal = _history_node_alias(anid, eff_grp_ids) if anid else ""
             att_names.append(f"{aname}({aal})" if aal else aname)
         if att_names:
             notes.append("附带图片/文件(已降级为引用): " + "、".join(att_names))
@@ -980,6 +989,26 @@ def _reset_anchor_after_compaction(
     return next_anchor_in, after_z23
 
 
+def _estimate_history_message_tokens(
+    m: Message,
+    *,
+    node_titles: dict[str, str] | None = None,
+    group_ids: set[str] | None = None,
+) -> int:
+    """Reuse persisted `metadata_json['estimated_tokens']` when available; otherwise compute once."""
+    meta = m.metadata_json if isinstance(m.metadata_json, dict) else None
+    if meta is not None:
+        cached = meta.get("estimated_tokens")
+        if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+            return cached
+    txt = (
+        _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
+        if m.sender_role == "user"
+        else _format_folded_assistant_message(m)
+    )
+    return estimate_tokens_from_text(txt)
+
+
 def _split_by_keep_recent_tokens(
     msgs: list[Message],
     keep_tokens: int = KEEP_RECENT_TOKENS,
@@ -994,12 +1023,7 @@ def _split_by_keep_recent_tokens(
     cut_idx = len(msgs)
     for idx in range(len(msgs) - 1, -1, -1):
         m = msgs[idx]
-        txt = (
-            _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
-            if m.sender_role == "user"
-            else _format_folded_assistant_message(m)
-        )
-        t = estimate_tokens_from_text(txt)
+        t = _estimate_history_message_tokens(m, node_titles=node_titles, group_ids=group_ids)
         if acc + t > keep_tokens and cut_idx < len(msgs):
             break
         acc += t
@@ -1023,6 +1047,23 @@ def _slice_after_covered(
     return msgs
 
 
+def _build_bounded_thread_messages_stmt(
+    thread_id: str,
+    covered_until_ts: float,
+    *,
+    populate_existing: bool = True,
+) -> Any:
+    """Build SQL query for thread messages bounded by `covered_until_ts` (with 60s overlap buffer)."""
+    stmt = select(Message).where(Message.thread_id == thread_id)
+    if covered_until_ts > 0.0:
+        cutoff_dt = datetime.fromtimestamp(max(0.0, covered_until_ts - 60.0), tz=UTC)
+        stmt = stmt.where(Message.created_at >= cutoff_dt)
+    stmt = stmt.order_by(Message.created_at.asc(), Message.id.asc())
+    if populate_existing:
+        stmt = stmt.execution_options(populate_existing=True)
+    return stmt
+
+
 async def compact_thread_history(
     *,
     db: AsyncSession,
@@ -1036,19 +1077,26 @@ async def compact_thread_history(
     model_spec: str | None = None,
     user_cache_key: str | None = None,
     override_model: Any = None,
+    preloaded_node_titles: dict[str, str] | None = None,
+    preloaded_group_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Compress older turns into `canvas.settings['thread_summaries'][thread_id]`, keeping newest 32K verbatim."""
     spec = resolve_compact_spec(model_spec, settings=models.settings if models else None)
     eff_keep = keep_recent_tokens if keep_recent_tokens is not None else spec["keep_recent_tokens"]
     sys_tokens, tools_tokens = get_zone1_token_estimates()
 
+    c_settings = dict(canvas.settings or {})
+    entry = dict((c_settings.get("thread_summaries") or {}).get(thread_id) or {})
+    prev_summary = str(entry.get("summary") or "")
+    covered_until_id = str(entry.get("covered_until_id") or "")
+    covered_until_ts = float(entry.get("covered_until_ts") or 0.0)
+
     all_msgs = list(
         (
             await db.scalars(
-                select(Message)
-                .where(Message.thread_id == thread_id)
-                .order_by(Message.created_at.asc(), Message.id.asc())
-                .execution_options(populate_existing=True)
+                _build_bounded_thread_messages_stmt(
+                    thread_id, covered_until_ts, populate_existing=True
+                )
             )
         ).all()
     )
@@ -1063,26 +1111,21 @@ async def compact_thread_history(
             continue
         valid_msgs.append(m)
 
-    c_settings = dict(canvas.settings or {})
-    entry = dict((c_settings.get("thread_summaries") or {}).get(thread_id) or {})
-    prev_summary = str(entry.get("summary") or "")
-    covered_until_id = str(entry.get("covered_until_id") or "")
-    covered_until_ts = float(entry.get("covered_until_ts") or 0.0)
-
-    node_titles, group_ids = (
-        await _load_canvas_node_title_map(db, canvas.id) if valid_msgs else ({}, set())
-    )
+    if preloaded_node_titles is not None:
+        node_titles = dict(preloaded_node_titles)
+        group_ids = set(preloaded_group_ids or set())
+    else:
+        node_titles, group_ids = (
+            await _load_canvas_node_title_map(db, canvas.id) if valid_msgs else ({}, set())
+        )
     active_msgs = _slice_after_covered(valid_msgs, covered_until_id, covered_until_ts)
     before_z23 = estimate_tokens_from_text(prev_summary) + sum(
-        estimate_tokens_from_text(
-            _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
-            if m.sender_role == "user"
-            else _format_folded_assistant_message(m)
-        )
+        _estimate_history_message_tokens(m, node_titles=node_titles, group_ids=group_ids)
         for m in active_msgs
     )
+    has_any_history = bool(valid_msgs or prev_summary or covered_until_id or covered_until_ts > 0.0)
     has_anchor = int(entry.get("anchor_input_tokens") or 0) > 0
-    prev_proj, _, _ = project_thread_context_tokens(before_z23, entry, has_messages=bool(valid_msgs))
+    prev_proj, _, _ = project_thread_context_tokens(before_z23, entry, has_messages=has_any_history)
 
     if force and len(active_msgs) >= 4:
         target_keep = min(eff_keep, max(2000, before_z23 // 3))
@@ -1096,7 +1139,7 @@ async def compact_thread_history(
 
     if not to_compact:
         # Reset inflated anchor / `last_input_tokens` so we never spin on no-op compactions
-        settled_proj = sys_tokens + tools_tokens + before_z23 if valid_msgs else 0
+        settled_proj = sys_tokens + tools_tokens + before_z23 if has_any_history else 0
         if int(entry.get("last_input_tokens") or 0) > settled_proj or has_anchor:
             entry = await _atomic_update_thread_summary(
                 db,
@@ -1106,7 +1149,7 @@ async def compact_thread_history(
                     **cur,
                     "last_tokens": before_z23,
                     "last_input_tokens": settled_proj,
-                    "anchor_input_tokens": settled_proj if valid_msgs else 0,
+                    "anchor_input_tokens": settled_proj if has_any_history else 0,
                     "anchor_zone23_tokens": before_z23,
                 },
             )
@@ -1128,6 +1171,8 @@ async def compact_thread_history(
             "message_id": None,
         }
 
+    # Release read-only PG tx before multi-second compaction LLM call (/compact & auto-compact).
+    await release_readonly_tx(db)
     with audit_scope(canvas_id=canvas.id if canvas is not None else None, thread_id=thread_id):
         new_summary = await _llm_compact_messages(
             prev_summary,
@@ -1143,11 +1188,7 @@ async def compact_thread_history(
     new_covered_id = last_compacted.id
     new_covered_ts = _to_utc_ts(last_compacted.created_at)
     after_z23 = estimate_tokens_from_text(new_summary) + sum(
-        estimate_tokens_from_text(
-            _format_user_history_message(m, node_titles=node_titles, group_ids=group_ids)
-            if m.sender_role == "user"
-            else _format_folded_assistant_message(m)
-        )
+        _estimate_history_message_tokens(m, node_titles=node_titles, group_ids=group_ids)
         for m in kept
     )
 
@@ -1180,7 +1221,7 @@ async def compact_thread_history(
     if has_anchor:
         report_before = max(before_z23, prev_proj)
         report_after = next_proj
-    elif valid_msgs:
+    elif has_any_history:
         report_before = sys_tokens + tools_tokens + before_z23
         report_after = sys_tokens + tools_tokens + after_z23
     else:
@@ -1230,6 +1271,8 @@ async def build_thread_history_messages(
     keep_recent_tokens: int | None = None,
     node_titles: dict[str, str] | None = None,
     group_ids: set[str] | None = None,
+    preloaded_node_titles: dict[str, str] | None = None,
+    preloaded_group_ids: set[str] | None = None,
 ) -> tuple[list[ModelMessage], dict[str, Any]]:
     """Build Zone 2 (archive summary) + Zone 3 (real user/assistant turns) + trigger 120K/160K compaction."""
     spec = resolve_compact_spec(model_spec, settings=models.settings if models else None)
@@ -1253,13 +1296,20 @@ async def build_thread_history_messages(
             "should_bg_compact": False,
         }
 
+    c_settings = dict(canvas.settings or {}) if canvas is not None else {}
+    summaries_map = dict(c_settings.get("thread_summaries") or {})
+    entry = dict(summaries_map.get(thread_id) or {})
+
+    summary_text = str(entry.get("summary") or "")
+    covered_until_id = str(entry.get("covered_until_id") or "")
+    covered_until_ts = float(entry.get("covered_until_ts") or 0.0)
+
     all_msgs = list(
         (
             await db.scalars(
-                select(Message)
-                .where(Message.thread_id == thread_id)
-                .order_by(Message.created_at.asc(), Message.id.asc())
-                .execution_options(populate_existing=True)
+                _build_bounded_thread_messages_stmt(
+                    thread_id, covered_until_ts, populate_existing=True
+                )
             )
         ).all()
     )
@@ -1275,30 +1325,26 @@ async def build_thread_history_messages(
             continue
         prior_msgs.append(m)
 
-    c_settings = dict(canvas.settings or {}) if canvas is not None else {}
-    summaries_map = dict(c_settings.get("thread_summaries") or {})
-    entry = dict(summaries_map.get(thread_id) or {})
-
-    summary_text = str(entry.get("summary") or "")
-    covered_until_id = str(entry.get("covered_until_id") or "")
-    covered_until_ts = float(entry.get("covered_until_ts") or 0.0)
-
-    eff_titles: dict[str, str] = dict(node_titles or {})
-    eff_grp_ids: set[str] = set(group_ids or set())
-    if prior_msgs and not eff_titles and canvas is not None:
+    has_preloaded = preloaded_node_titles is not None or node_titles is not None
+    eff_titles: dict[str, str] = dict(
+        preloaded_node_titles if preloaded_node_titles is not None else (node_titles or {})
+    )
+    eff_grp_ids: set[str] = set(
+        preloaded_group_ids if preloaded_group_ids is not None else (group_ids or set())
+    )
+    if prior_msgs and not has_preloaded and canvas is not None:
         eff_titles, eff_grp_ids = await _load_canvas_node_title_map(db, canvas.id)
 
+    has_any_history = bool(
+        prior_msgs or summary_text or covered_until_id or covered_until_ts > 0.0
+    )
     active_msgs = _slice_after_covered(prior_msgs, covered_until_id, covered_until_ts)
     est_zone23 = estimate_tokens_from_text(summary_text) + sum(
-        estimate_tokens_from_text(
-            _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
-            if m.sender_role == "user"
-            else _format_folded_assistant_message(m)
-        )
+        _estimate_history_message_tokens(m, node_titles=eff_titles, group_ids=eff_grp_ids)
         for m in active_msgs
     )
     projected_tokens, _, _ = project_thread_context_tokens(
-        est_zone23, entry, has_messages=bool(prior_msgs)
+        est_zone23, entry, has_messages=has_any_history
     )
     to_compact_probe, _ = _split_by_keep_recent_tokens(
         active_msgs, eff_keep, node_titles=eff_titles, group_ids=eff_grp_ids
@@ -1324,10 +1370,8 @@ async def build_thread_history_messages(
             draft_cov_id = str(pending_draft["covered_until_id"])
             after_msgs_cand = _slice_after_covered(prior_msgs, draft_cov_id, draft_ts)
             new_est = estimate_tokens_from_text(draft_summary) + sum(
-                estimate_tokens_from_text(
-                    _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
-                    if m.sender_role == "user"
-                    else _format_folded_assistant_message(m)
+                _estimate_history_message_tokens(
+                    m, node_titles=eff_titles, group_ids=eff_grp_ids
                 )
                 for m in after_msgs_cand
             )
@@ -1362,15 +1406,13 @@ async def build_thread_history_messages(
             covered_until_ts = float(entry.get("covered_until_ts") or draft_ts)
             active_msgs = _slice_after_covered(prior_msgs, covered_until_id, covered_until_ts)
             est_zone23 = estimate_tokens_from_text(summary_text) + sum(
-                estimate_tokens_from_text(
-                    _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
-                    if m.sender_role == "user"
-                    else _format_folded_assistant_message(m)
+                _estimate_history_message_tokens(
+                    m, node_titles=eff_titles, group_ids=eff_grp_ids
                 )
                 for m in active_msgs
             )
             projected_tokens, _, _ = project_thread_context_tokens(
-                est_zone23, entry, has_messages=bool(prior_msgs)
+                est_zone23, entry, has_messages=has_any_history
             )
             if int(entry.get("compacted_count") or 0) > prev_count_before_swap:
                 await _emit_compaction_marker(
@@ -1401,6 +1443,8 @@ async def build_thread_history_messages(
                 exclude_run_id=exclude_run_id,
                 model_spec=model_spec,
                 user_cache_key=user_cache_key,
+                preloaded_node_titles=eff_titles,
+                preloaded_group_ids=eff_grp_ids,
             )
             entry = dict((canvas.settings or {}).get("thread_summaries", {}).get(thread_id) or {})
             summary_text = str(entry.get("summary") or "")
@@ -1408,15 +1452,13 @@ async def build_thread_history_messages(
             covered_until_ts = float(entry.get("covered_until_ts") or 0.0)
             active_msgs = _slice_after_covered(prior_msgs, covered_until_id, covered_until_ts)
             est_zone23 = estimate_tokens_from_text(summary_text) + sum(
-                estimate_tokens_from_text(
-                    _format_user_history_message(m, node_titles=eff_titles, group_ids=eff_grp_ids)
-                    if m.sender_role == "user"
-                    else _format_folded_assistant_message(m)
+                _estimate_history_message_tokens(
+                    m, node_titles=eff_titles, group_ids=eff_grp_ids
                 )
                 for m in active_msgs
             )
             projected_tokens, _, _ = project_thread_context_tokens(
-                est_zone23, entry, has_messages=bool(prior_msgs)
+                est_zone23, entry, has_messages=has_any_history
             )
 
     to_compact_after, _ = _split_by_keep_recent_tokens(
@@ -1475,12 +1517,17 @@ async def run_background_precompact(
             canvas = await db.get(Canvas, canvas_id)
             if canvas is None:
                 return
+            c_settings = dict(canvas.settings or {})
+            entry = dict((c_settings.get("thread_summaries") or {}).get(thread_id) or {})
+            prev_summary = str(entry.get("summary") or "")
+            covered_id = str(entry.get("covered_until_id") or "")
+            covered_ts = float(entry.get("covered_until_ts") or 0.0)
             all_msgs = list(
                 (
                     await db.scalars(
-                        select(Message)
-                        .where(Message.thread_id == thread_id)
-                        .order_by(Message.created_at.asc(), Message.id.asc())
+                        _build_bounded_thread_messages_stmt(
+                            thread_id, covered_ts, populate_existing=False
+                        )
                     )
                 ).all()
             )
@@ -1489,11 +1536,6 @@ async def run_background_precompact(
                 for m in all_msgs
                 if m.sender_role in ("user", "assistant") and _has_renderable_history_content(m)
             ]
-            c_settings = dict(canvas.settings or {})
-            entry = dict((c_settings.get("thread_summaries") or {}).get(thread_id) or {})
-            prev_summary = str(entry.get("summary") or "")
-            covered_id = str(entry.get("covered_until_id") or "")
-            covered_ts = float(entry.get("covered_until_ts") or 0.0)
             bg_titles, bg_grps = await _load_canvas_node_title_map(db, canvas.id)
             active = _slice_after_covered(valid, covered_id, covered_ts)
             to_compact, _ = _split_by_keep_recent_tokens(
@@ -1501,6 +1543,7 @@ async def run_background_precompact(
             )
             if not to_compact:
                 return
+            await release_readonly_tx(db)
             with audit_scope(canvas_id=canvas_id, thread_id=thread_id):
                 draft_summary = await _llm_compact_messages(
                     prev_summary,
@@ -1830,22 +1873,28 @@ def _offload_quantum_inline_images(
     return out
 
 
-def _bound_single_tool_return_text(txt: str) -> tuple[str, bool]:
-    """Bound a single gigantic `ToolReturnPart` (> 12.5K tokens or > 36K chars) via 50/50 head + tail."""
+def _bound_single_tool_return_text_with_tokens(txt: str) -> tuple[str, bool, int]:
+    """Bound a single large `ToolReturnPart` (>12.5K tok / >36K chars); return `(text, bounded, tok)`."""
     tok = estimate_tokens_from_text(txt)
     if len(txt) <= MAX_SINGLE_TOOL_RETURN_CHARS and tok <= MAX_SINGLE_TOOL_RETURN_TOKENS:
-        return txt, False
+        return txt, False, tok
     if _SINGLE_OBS_OMIT_MARKER in txt:
-        return txt, False
+        return txt, False, tok
     char_budget = min(
         MAX_SINGLE_TOOL_RETURN_CHARS - len(_SINGLE_OBS_OMIT_MARKER),
         max(4_000, int(len(txt) * (11_500 / max(1, tok)))),
     )
     half = max(2_000, char_budget // 2)
     if len(txt) <= half * 2 + len(_SINGLE_OBS_OMIT_MARKER):
-        return txt, False
+        return txt, False, tok
     bounded = txt[:half] + _SINGLE_OBS_OMIT_MARKER + txt[-half:]
-    return bounded, True
+    return bounded, True, estimate_tokens_from_text(bounded)
+
+
+def _bound_single_tool_return_text(txt: str) -> tuple[str, bool]:
+    """Bound a single gigantic `ToolReturnPart` (> 12.5K tokens or > 36K chars) via 50/50 head + tail."""
+    bounded, did_bound, _ = _bound_single_tool_return_text_with_tokens(txt)
+    return bounded, did_bound
 
 
 def prune_large_run_observations(
@@ -1878,7 +1927,7 @@ def prune_large_run_observations(
             if not isinstance(part, ToolReturnPart):
                 continue
             if isinstance(part.content, str):
-                bounded_txt, did_bound = _bound_single_tool_return_text(part.content)
+                bounded_txt, did_bound, tok = _bound_single_tool_return_text_with_tokens(part.content)
                 if did_bound:
                     if not copied:
                         pruned = list(pruned)
@@ -1890,7 +1939,7 @@ def prune_large_run_observations(
                 raw_txt = bounded_txt
             else:
                 raw_txt = str(part.content or "")
-            tok = estimate_tokens_from_text(raw_txt)
+                tok = estimate_tokens_from_text(raw_txt)
             total += tok
             if len(raw_txt) > 1600 or tok > 400:
                 obs_entries.append((mi, pi, tok, len(raw_txt)))
@@ -2175,12 +2224,11 @@ def _select_newest_memory_lines(
     used_tokens = 0
     for idx in range(len(enabled_items) - 1, -1, -1):
         line = _format_scoped_memory_line(enabled_items[idx], idx)
-        cand_joined = "\n".join([line, *reversed(kept_rev)])
-        cand_tokens = estimate_tokens_from_text(cand_joined)
-        if cand_tokens > token_budget:
+        line_tokens = estimate_tokens_from_text(line)
+        if used_tokens + line_tokens > token_budget:
             break
         kept_rev.append(line)
-        used_tokens = cand_tokens
+        used_tokens += line_tokens
 
     kept_rev.reverse()
     return kept_rev, used_tokens
@@ -2399,7 +2447,16 @@ def _render_production_bible_block(bible: Any) -> str:
         return ""
     lines: list[str] = []
     skip_meta_keys = {"updated_at", "created_at", "updated_by", "version", "id"}
-    for raw_k, raw_v in bible.items():
+    known_order = {k: idx for idx, k in enumerate(_BIBLE_FIELD_LABELS)}
+    ordered_items = sorted(
+        bible.items(),
+        key=lambda kv: (
+            0 if str(kv[0] or "").strip() in known_order else 1,
+            known_order.get(str(kv[0] or "").strip(), 0),
+            str(kv[0] or "").strip(),
+        ),
+    )
+    for raw_k, raw_v in ordered_items:
         k_str = str(raw_k or "").strip()
         if not k_str or k_str in skip_meta_keys or raw_v in (None, "", [], {}):
             continue
@@ -2408,7 +2465,9 @@ def _render_production_bible_block(bible: Any) -> str:
             val_txt = "、".join(str(x).strip() for x in raw_v if str(x).strip())
         elif isinstance(raw_v, dict):
             val_txt = "；".join(
-                f"{sk}:{sv}" for sk, sv in raw_v.items() if sv not in (None, "", [], {})
+                f"{sk}:{sv}"
+                for sk, sv in sorted(raw_v.items(), key=lambda item: str(item[0]))
+                if sv not in (None, "", [], {})
             )
         else:
             val_txt = str(raw_v).strip()

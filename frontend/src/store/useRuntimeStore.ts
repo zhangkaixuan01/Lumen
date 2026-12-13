@@ -1,6 +1,15 @@
 import { create } from 'zustand';
 import type { RuntimeActiveRunSnapshot, RuntimeSnapshotResponse } from '@/lib/api';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
+import {
+  clearTerminatedRunIds,
+  isRunTerminated,
+  markRunTerminated,
+  type StreamingThreadState,
+  type ThreadStreamState,
+  unmarkRunTerminated,
+  useChatStreamStore,
+} from '@/store/useChatStreamStore';
 import {
   type AgentChangesetSummary,
   type AgentClientAction,
@@ -64,16 +73,13 @@ export interface NodeRuntimeInfo {
   lockedByAgent?: boolean;
 }
 
-export interface StreamingThreadState {
-  runId: string;
-  thinking: string;
-  text: string;
-  steps: AgentStepItem[];
-  startedAt: number;
-  suggestions?: string[];
-  clientActions?: AgentClientAction[];
-  waitingGeneration?: { pendingTaskIds: string[]; titles: string[] } | null;
-}
+export {
+  isRunTerminated,
+  markRunTerminated,
+  type StreamingThreadState,
+  type ThreadStreamState,
+  unmarkRunTerminated,
+};
 
 export interface QueuedSteerItem {
   id: string;
@@ -682,10 +688,198 @@ export function parseThreadContextUsage(
   };
 }
 
+export type RawServerThreadMessage = RuntimeSnapshotResponse['messages_by_thread'][string][number];
+
+export function parseServerThreadMessage(
+  m: RawServerThreadMessage,
+  opts?: {
+    hasLiveRunForThread?: boolean;
+    revertedRunIds?: Set<string>;
+  },
+): ReceptionMessage {
+  const meta = (m.metadata_json && typeof m.metadata_json === 'object'
+    ? m.metadata_json
+    : {}) as Record<string, unknown>;
+  const rawSelIds = Array.isArray(meta.selected_node_ids)
+    ? (meta.selected_node_ids as string[]).map(String).filter(Boolean)
+    : undefined;
+  const parsedAttachments = parseMessageAttachments(
+    Array.isArray(m.attachments) && m.attachments.length > 0
+      ? m.attachments
+      : meta.attachments,
+  );
+  const attachmentNodeIds = (parsedAttachments ?? [])
+    .map((a) => a.node_id)
+    .filter((x): x is string => Boolean(x));
+  const mergedSelIds =
+    rawSelIds && rawSelIds.length > 0
+      ? attachmentNodeIds.length > 0
+        ? Array.from(new Set([...rawSelIds, ...attachmentNodeIds]))
+        : rawSelIds
+      : attachmentNodeIds.length > 0
+        ? Array.from(new Set(attachmentNodeIds))
+        : undefined;
+  const rawAnnotationItems = Array.isArray(meta.annotations)
+    ? meta.annotations.filter(
+        (a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'),
+      )
+    : undefined;
+  const rawAnns = rawAnnotationItems ? rawAnnotationItems.length : 0;
+  const rawPointAnchor =
+    meta.point_anchor && typeof meta.point_anchor === 'object'
+      ? (meta.point_anchor as Record<string, unknown>)
+      : null;
+  const pointAnchor =
+    rawPointAnchor &&
+    typeof rawPointAnchor.x === 'number' &&
+    Number.isFinite(rawPointAnchor.x) &&
+    typeof rawPointAnchor.y === 'number' &&
+    Number.isFinite(rawPointAnchor.y)
+      ? { x: rawPointAnchor.x, y: rawPointAnchor.y }
+      : undefined;
+  const characterIds = Array.isArray(meta.character_ids)
+    ? meta.character_ids.map(String).filter(Boolean)
+    : undefined;
+  const entityLinks = parseEntityLinks(meta.entity_links);
+  const errorCode =
+    typeof meta.error_code === 'string' && meta.error_code ? meta.error_code : undefined;
+  const isNonFatalStopCode =
+    errorCode === 'step_limit_reached' || errorCode === 'loop_breaker';
+  const isErr =
+    typeof meta.is_error === 'boolean'
+      ? meta.is_error
+      : Boolean(meta.error || (errorCode && !isNonFatalStopCode));
+  let thinkingSeconds: number | null | undefined;
+  if (
+    m.sender_role !== 'user' &&
+    m.sender_role !== 'system_stopped' &&
+    m.sender_role !== 'system_compacted' &&
+    !isErr
+  ) {
+    if ('thinking_seconds' in meta) {
+      thinkingSeconds =
+        meta.thinking_seconds === null
+          ? null
+          : typeof meta.thinking_seconds === 'number'
+            ? meta.thinking_seconds
+            : 1;
+    } else {
+      thinkingSeconds = 1;
+    }
+  }
+  const compactionMeta: CompactionMeta | undefined =
+    m.sender_role === 'system_compacted'
+      ? {
+          beforeTokens:
+            typeof meta.before_tokens === 'number'
+              ? meta.before_tokens
+              : typeof meta.beforeTokens === 'number'
+                ? meta.beforeTokens
+                : undefined,
+          afterTokens:
+            typeof meta.after_tokens === 'number'
+              ? meta.after_tokens
+              : typeof meta.afterTokens === 'number'
+                ? meta.afterTokens
+                : undefined,
+          compactedCount:
+            typeof meta.compacted_count === 'number'
+              ? meta.compacted_count
+              : typeof meta.compactedCount === 'number'
+                ? meta.compactedCount
+                : undefined,
+          summary:
+            typeof meta.summary === 'string' && meta.summary.trim()
+              ? meta.summary.trim()
+              : typeof meta.summary_preview === 'string' && meta.summary_preview.trim()
+                ? meta.summary_preview.trim()
+                : undefined,
+        }
+      : undefined;
+  const reasoning =
+    typeof meta.reasoning === 'string' && meta.reasoning ? meta.reasoning : undefined;
+  const rawSources = Array.isArray(meta.search_sources)
+    ? (meta.search_sources as ReceptionMessage['searchSources'])
+    : undefined;
+  const rawSteps = Array.isArray(meta.steps)
+    ? meta.steps
+        .map((s, idx) => parseAgentStep(s, idx + 1))
+        .filter((x): x is AgentStepItem => Boolean(x))
+    : undefined;
+  const changesetSummary = parseChangesetSummary(meta.changeset_summary);
+  const rawSuggestions = Array.isArray(meta.suggestions)
+    ? meta.suggestions.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : undefined;
+  const rawActions = Array.isArray(meta.client_actions)
+    ? dedupeClientActions(
+        meta.client_actions
+          .map((a) => parseClientAction(a))
+          .filter((x): x is AgentClientAction => Boolean(x)),
+      )
+    : undefined;
+  const costBreakdown =
+    meta.cost_breakdown && typeof meta.cost_breakdown === 'object'
+      ? parseCostBreakdown(meta.cost_breakdown)
+      : undefined;
+  const msgRunId = typeof meta.run_id === 'string' && meta.run_id ? meta.run_id : undefined;
+  const isReverted =
+    Boolean(meta.reverted) || Boolean(msgRunId && opts?.revertedRunIds?.has(msgRunId));
+  const isStreaming = Boolean(opts?.hasLiveRunForThread) && Boolean(meta.streaming);
+
+  return {
+    id: m.id,
+    role:
+      m.sender_role === 'user'
+        ? 'user'
+        : m.sender_role === 'system_stopped'
+          ? 'system_stopped'
+          : m.sender_role === 'system_compacted'
+            ? 'system_compacted'
+            : 'assistant',
+    content: m.content,
+    isOptimistic: false,
+    ...(isStreaming ? { streaming: true } : meta.streaming ? { streaming: false } : {}),
+    isError: isErr || undefined,
+    selectedNodeIds: mergedSelIds,
+    attachments: parsedAttachments,
+    pointAnchor,
+    rawAnnotations:
+      rawAnnotationItems && rawAnnotationItems.length > 0 ? rawAnnotationItems : undefined,
+    characterIds: characterIds && characterIds.length > 0 ? characterIds : undefined,
+    entityLinks,
+    annotationCount: rawAnns > 0 ? rawAnns : undefined,
+    thinkingSeconds,
+    reasoning,
+    searchSources: rawSources && rawSources.length > 0 ? rawSources : undefined,
+    runId: msgRunId,
+    steps: rawSteps && rawSteps.length > 0 ? rawSteps : undefined,
+    changesetSummary,
+    reverted: isReverted || undefined,
+    costCny: typeof meta.cost_cny === 'number' ? meta.cost_cny : undefined,
+    costBreakdown,
+    budgetCny:
+      typeof meta.budget_cny === 'number'
+        ? meta.budget_cny
+        : meta.budget_cny === null
+          ? null
+          : undefined,
+    hasUnpriced: Boolean(meta.has_unpriced) || undefined,
+    suggestions: rawSuggestions && rawSuggestions.length > 0 ? rawSuggestions : undefined,
+    clientActions: rawActions && rawActions.length > 0 ? rawActions : undefined,
+    ...(compactionMeta ? { compactionMeta } : {}),
+    errorCode,
+    createdAt: m.created_at,
+  };
+}
+
 interface RuntimeStoreState {
   nodeRuntime: Record<string, NodeRuntimeInfo>;
   messagesByThread: Record<string, ReceptionMessage[]>;
+  messagesHasMoreByThread: Record<string, boolean>;
+  messagesOldestIdByThread: Record<string, string | null>;
+  loadingOlderMessagesByThread: Record<string, boolean>;
   taskBoard: TaskBoardItem[];
+  awaitingApprovalNodeIds: Record<string, true>;
   activeRunId: string | null;
   activeRunStatus: string | null;
   activeRunsByThread: Record<string, { runId: string; status: string }>;
@@ -698,8 +892,6 @@ interface RuntimeStoreState {
   pendingByokAction: (() => void | Promise<void>) | null;
 
   // AI-Native Agent runtime state
-  latestStreamId: string | null;
-  streamingByThread: Record<string, StreamingThreadState>;
   pendingConfirmations: AgentConfirmItem[];
   libraryRefreshTicks: { assets: number; templates: number };
   runCostByRunId: Record<string, AgentCostState>;
@@ -711,7 +903,6 @@ interface RuntimeStoreState {
   hoveredAnnotations: Record<string, unknown>[] | null;
   viewportSuggestion: ViewportSuggestion | null;
   viewportFocusRequest: ViewportFocusRequest | null;
-  lastCanvasInteractionAt: number;
   toastMessage: ToastMessage | null;
 
   // Canvas interaction & Point-and-Mark state
@@ -756,6 +947,7 @@ interface RuntimeStoreState {
 
   // Real-time collaborator presence & viewport following
   collaborators: CollaboratorPresence[];
+  editingCollabLabelByNodeId: Record<string, string>;
   followingUserId: string | null;
   spotlightInvite: CollaboratorPresence | null;
 
@@ -775,7 +967,15 @@ interface RuntimeStoreState {
   uploadTriggerTick: number;
 
   setNodeRuntime: (nodeId: string, patch: Partial<NodeRuntimeInfo>) => void;
+  setNodeRuntimesBatch: (patches: Record<string, Partial<NodeRuntimeInfo>>) => void;
   appendThreadMessage: (threadId: string, msg: ReceptionMessage) => void;
+  prependOlderThreadMessages: (
+    threadId: string,
+    olderMsgs: ReceptionMessage[],
+    hasMore: boolean,
+    oldestId: string | null,
+  ) => void;
+  setLoadingOlderMessages: (threadId: string, loading: boolean) => void;
   patchThreadMessage: (
     threadId: string,
     messageId: string,
@@ -904,8 +1104,8 @@ interface RuntimeStoreState {
   consumePendingComposerInsert: () => string | null;
   pulseHighlightNode: (nodeId: string) => void;
 
-  setCollaborators: (items: CollaboratorPresence[]) => void;
-  upsertCollaborator: (item: CollaboratorPresence) => void;
+  setCollaborators: (items: CollaboratorPresence[], currentUserId?: string | null) => void;
+  upsertCollaborator: (item: CollaboratorPresence, currentUserId?: string | null) => void;
   setFollowingUserId: (userId: string | null) => void;
   setSpotlightInvite: (invite: CollaboratorPresence | null) => void;
 
@@ -1011,7 +1211,10 @@ function readInitialPanelWidths(): { sidebarWidth: number; receptionWidth: numbe
   }
 }
 
-function persistPanelWidths(sidebarWidth: number, receptionWidth: number): void {
+let panelWidthPersistTimer: number | null = null;
+let pendingPanelWidths: { sidebarWidth: number; receptionWidth: number } | null = null;
+
+function writePanelWidthsNow(sidebarWidth: number, receptionWidth: number): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(
@@ -1023,12 +1226,272 @@ function persistPanelWidths(sidebarWidth: number, receptionWidth: number): void 
   }
 }
 
+function persistPanelWidths(sidebarWidth: number, receptionWidth: number): void {
+  if (typeof window === 'undefined') return;
+  pendingPanelWidths = { sidebarWidth, receptionWidth };
+  if (panelWidthPersistTimer !== null) {
+    window.clearTimeout(panelWidthPersistTimer);
+  }
+  panelWidthPersistTimer = window.setTimeout(() => {
+    panelWidthPersistTimer = null;
+    if (pendingPanelWidths) {
+      const { sidebarWidth: sw, receptionWidth: rw } = pendingPanelWidths;
+      pendingPanelWidths = null;
+      writePanelWidthsNow(sw, rw);
+    }
+  }, 200);
+}
+
+export function flushPersistPanelWidths(): void {
+  if (panelWidthPersistTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(panelWidthPersistTimer);
+    panelWidthPersistTimer = null;
+  }
+  if (pendingPanelWidths) {
+    const { sidebarWidth, receptionWidth } = pendingPanelWidths;
+    pendingPanelWidths = null;
+    writePanelWidthsNow(sidebarWidth, receptionWidth);
+  }
+}
+
 const initialPanelWidths = readInitialPanelWidths();
+
+let _lastCanvasInteractionAt = 0;
+let _latestStreamId: string | null = null;
+
+export function markCanvasInteraction(): void {
+  _lastCanvasInteractionAt = Date.now();
+}
+
+export function getLastCanvasInteractionAt(): number {
+  return _lastCanvasInteractionAt;
+}
+
+export function getLatestStreamId(): string | null {
+  return _latestStreamId;
+}
+
+export function setLatestStreamId(streamId: string | null): void {
+  _latestStreamId = streamId;
+}
 
 let cursorFadeTimer: number | null = null;
 let toastClearTimer: number | null = null;
 let memoryBannerTimer: number | null = null;
 let highlightClearTimer: number | null = null;
+let collabExpiryTimer: number | null = null;
+let lastCollaboratorCurrentUserId: string | null = null;
+const flashTimers = new Set<number>();
+
+function clearAllFlashTimers(): void {
+  if (typeof window === 'undefined') {
+    flashTimers.clear();
+    return;
+  }
+  for (const tid of flashTimers) {
+    window.clearTimeout(tid);
+  }
+  flashTimers.clear();
+}
+
+function clearCollabExpiryTimer(): void {
+  if (collabExpiryTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(collabExpiryTimer);
+    collabExpiryTimer = null;
+  }
+}
+
+function computeAwaitingApprovalNodeIds(
+  taskBoard: TaskBoardItem[],
+  prev?: Record<string, true>,
+): Record<string, true> {
+  const next: Record<string, true> = {};
+  for (const t of taskBoard) {
+    if (
+      t.targetNodeId &&
+      Boolean(t.awaitingApproval) &&
+      t.status !== 'completed' &&
+      t.status !== 'cancelled' &&
+      t.status !== 'failed'
+    ) {
+      next[t.targetNodeId] = true;
+    }
+  }
+  if (prev) {
+    const prevKeys = Object.keys(prev);
+    const nextKeys = Object.keys(next);
+    if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === true)) {
+      return prev;
+    }
+  }
+  return next;
+}
+
+function areCollaboratorsEqual(
+  a: CollaboratorPresence[],
+  b: CollaboratorPresence[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ca = a[i];
+    const cb = b[i];
+    if (
+      ca.user_id !== cb.user_id ||
+      ca.username !== cb.username ||
+      ca.nickname !== cb.nickname ||
+      ca.avatar_url !== cb.avatar_url ||
+      ca.x !== cb.x ||
+      ca.y !== cb.y ||
+      ca.zoom !== cb.zoom ||
+      ca.ts !== cb.ts ||
+      ca.editing_node_id !== cb.editing_node_id ||
+      ca.editing_node_title !== cb.editing_node_title
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computeEditingCollabLabels(
+  collaborators: CollaboratorPresence[],
+  currentUserId: string | null,
+  prev?: Record<string, string>,
+): { labels: Record<string, string>; earliestExpiryMs: number | null } {
+  const nowMs = Date.now();
+  const nowSec = nowMs / 1000;
+  const byNode = new Map<string, { firstLabel: string; count: number }>();
+  let earliestExpiryMs: number | null = null;
+
+  for (const c of collaborators) {
+    const nodeId = c.editing_node_id;
+    if (!nodeId) continue;
+    if (currentUserId && c.user_id === currentUserId) continue;
+    const tsSec = c.ts || 0;
+    if (nowSec - tsSec > 35) continue;
+    const expiryMs = (tsSec + 35) * 1000;
+    if (earliestExpiryMs === null || expiryMs < earliestExpiryMs) {
+      earliestExpiryMs = expiryMs;
+    }
+    const existing = byNode.get(nodeId);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      byNode.set(nodeId, {
+        firstLabel: c.nickname || c.username || '协作者',
+        count: 1,
+      });
+    }
+  }
+
+  const next: Record<string, string> = {};
+  for (const [nodeId, info] of byNode.entries()) {
+    next[nodeId] = info.count > 1 ? `${info.firstLabel} 等 ${info.count} 人` : info.firstLabel;
+  }
+
+  if (prev) {
+    const prevKeys = Object.keys(prev);
+    const nextKeys = Object.keys(next);
+    if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+      return { labels: prev, earliestExpiryMs };
+    }
+  }
+
+  return { labels: next, earliestExpiryMs };
+}
+
+function scheduleCollabExpiry(
+  set: (
+    partial:
+      | RuntimeStoreState
+      | Partial<RuntimeStoreState>
+      | ((state: RuntimeStoreState) => RuntimeStoreState | Partial<RuntimeStoreState>),
+  ) => void,
+  earliestExpiryMs: number | null,
+): void {
+  clearCollabExpiryTimer();
+  if (earliestExpiryMs === null || typeof window === 'undefined') return;
+  const delayMs = Math.max(50, Math.ceil(earliestExpiryMs - Date.now()) + 50);
+  collabExpiryTimer = window.setTimeout(() => {
+    collabExpiryTimer = null;
+    let nextExpiryMs: number | null = null;
+    set((state) => {
+      const { labels, earliestExpiryMs: followingExpiry } = computeEditingCollabLabels(
+        state.collaborators,
+        lastCollaboratorCurrentUserId,
+        state.editingCollabLabelByNodeId,
+      );
+      nextExpiryMs = followingExpiry;
+      if (labels === state.editingCollabLabelByNodeId) return state;
+      return { editingCollabLabelByNodeId: labels };
+    });
+    if (nextExpiryMs !== null) {
+      scheduleCollabExpiry(set, nextExpiryMs);
+    }
+  }, delayMs);
+}
+
+function isNodeRuntimeEqual(a: NodeRuntimeInfo | undefined, b: NodeRuntimeInfo): boolean {
+  if (!a) return false;
+  return (
+    a.status === b.status &&
+    a.progress === b.progress &&
+    a.message === b.message &&
+    Boolean(a.lockedByAgent) === Boolean(b.lockedByAgent)
+  );
+}
+
+function isReceptionMessageStructurallySame(
+  prev: ReceptionMessage,
+  next: ReceptionMessage,
+): boolean {
+  if (
+    prev.id !== next.id ||
+    prev.role !== next.role ||
+    prev.content !== next.content ||
+    prev.reverted !== next.reverted ||
+    prev.isError !== next.isError ||
+    prev.errorCode !== next.errorCode ||
+    prev.streaming !== next.streaming ||
+    prev.isOptimistic !== next.isOptimistic ||
+    prev.thinkingSeconds !== next.thinkingSeconds ||
+    prev.reasoning !== next.reasoning ||
+    prev.runId !== next.runId ||
+    prev.costCny !== next.costCny ||
+    prev.budgetCny !== next.budgetCny ||
+    prev.hasUnpriced !== next.hasUnpriced ||
+    prev.annotationCount !== next.annotationCount ||
+    prev.createdAt !== next.createdAt
+  ) {
+    return false;
+  }
+  const prevStepsLen = prev.steps?.length ?? 0;
+  const nextStepsLen = next.steps?.length ?? 0;
+  if (prevStepsLen !== nextStepsLen) return false;
+  if (prevStepsLen > 0 && prev.steps && next.steps) {
+    const pLast = prev.steps[prevStepsLen - 1];
+    const nLast = next.steps[nextStepsLen - 1];
+    if (pLast.status !== nLast.status || pLast.summary !== nLast.summary) return false;
+  }
+  if ((prev.changesetSummary?.total ?? -1) !== (next.changesetSummary?.total ?? -1)) {
+    return false;
+  }
+  const prevSugLen = prev.suggestions?.length ?? 0;
+  const nextSugLen = next.suggestions?.length ?? 0;
+  if (prevSugLen !== nextSugLen) return false;
+  if (prevSugLen > 0 && prev.suggestions && next.suggestions) {
+    for (let i = 0; i < prevSugLen; i += 1) {
+      if (prev.suggestions[i] !== next.suggestions[i]) return false;
+    }
+  }
+  if ((prev.clientActions?.length ?? 0) !== (next.clientActions?.length ?? 0)) return false;
+  if ((prev.entityLinks?.length ?? 0) !== (next.entityLinks?.length ?? 0)) return false;
+  if ((prev.selectedNodeIds?.length ?? 0) !== (next.selectedNodeIds?.length ?? 0)) return false;
+  if ((prev.attachments?.length ?? 0) !== (next.attachments?.length ?? 0)) return false;
+  if ((prev.searchSources?.length ?? 0) !== (next.searchSources?.length ?? 0)) return false;
+  return true;
+}
 
 function parseStreamIdParts(id: string): [number, number] | null {
   const trimmed = id.trim();
@@ -1061,8 +1524,6 @@ export function compareStreamIds(
   if (pb) return -1;
   return a.localeCompare(b);
 }
-
-const terminatedRunIds = new Set<string>();
 
 interface PendingLaunchCancelEntry {
   wildcard: boolean;
@@ -1105,25 +1566,6 @@ export function clearPendingLaunchCancelled(threadId: string): void {
   pendingLaunchCancellations.delete(threadId);
 }
 
-export function markRunTerminated(runId: string | null | undefined): void {
-  if (!runId || runId === 'pending') return;
-  terminatedRunIds.add(runId);
-  if (terminatedRunIds.size > 300) {
-    const oldest = terminatedRunIds.values().next().value;
-    if (oldest) terminatedRunIds.delete(oldest);
-  }
-}
-
-export function unmarkRunTerminated(runId: string | null | undefined): void {
-  if (!runId || runId === 'pending') return;
-  terminatedRunIds.delete(runId);
-}
-
-export function isRunTerminated(runId: string | null | undefined): boolean {
-  if (!runId || runId === 'pending') return false;
-  return terminatedRunIds.has(runId);
-}
-
 export function resolveThreadIdForRun(
   runId: string | null | undefined,
   fallbackThreadId?: string | null,
@@ -1133,14 +1575,16 @@ export function resolveThreadIdForRun(
     for (const [tid, info] of Object.entries(rt.activeRunsByThread)) {
       if (info.runId === runId) return tid;
     }
-    for (const [tid, stream] of Object.entries(rt.streamingByThread)) {
+    const streams = useChatStreamStore.getState().streamingByThread;
+    for (const [tid, stream] of Object.entries(streams)) {
       if (stream.runId === runId) return tid;
     }
     const matchedTask = rt.taskBoard.find((t) => t.runId === runId && t.threadId);
     if (matchedTask?.threadId) return matchedTask.threadId;
   }
   if (fallbackThreadId) return fallbackThreadId;
-  const cs = useCanvasStore.getState();
+  const cs = getCanvasStoreState();
+  if (!cs) return undefined;
   if (cs.activeThreadId) return cs.activeThreadId;
   const reception = cs.threads.find((t) => t.role === 'reception_desk') ?? cs.threads[0];
   return reception?.id || undefined;
@@ -1162,7 +1606,7 @@ export function placeAgentCursorForSend(opts: {
     x = opts.pointAnchor.x;
     y = opts.pointAnchor.y;
   } else if (opts.nodeIds && opts.nodeIds.length > 0) {
-    const curNodes = useCanvasStore.getState().nodes;
+    const curNodes = getCanvasStoreState()?.nodes ?? [];
     for (const nid of opts.nodeIds) {
       const nd = curNodes.find((n) => n.id === nid && !n.hidden);
       if (nd) {
@@ -1212,7 +1656,7 @@ function scheduleCursorFadeOut(
         isAgentActivelyWorking(
           state.activeRunStatus,
           state.activeRunsByThread,
-          state.streamingByThread,
+          useChatStreamStore.getState().streamingByThread,
         )
       ) {
         return state;
@@ -1240,7 +1684,11 @@ function mergeDefinedTaskBoardItem(
 export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   nodeRuntime: {},
   messagesByThread: {},
+  messagesHasMoreByThread: {},
+  messagesOldestIdByThread: {},
+  loadingOlderMessagesByThread: {},
   taskBoard: [],
+  awaitingApprovalNodeIds: {},
   activeRunId: null,
   activeRunStatus: null,
   activeRunsByThread: {},
@@ -1258,8 +1706,6 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   },
   pendingByokAction: null,
 
-  latestStreamId: null,
-  streamingByThread: {},
   pendingConfirmations: [],
   libraryRefreshTicks: { assets: 0, templates: 0 },
   runCostByRunId: {},
@@ -1271,7 +1717,6 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   hoveredAnnotations: null,
   viewportSuggestion: null,
   viewportFocusRequest: null,
-  lastCanvasInteractionAt: 0,
   toastMessage: null,
 
   spacePanning: false,
@@ -1313,6 +1758,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   highlightedNodeId: null,
 
   collaborators: [],
+  editingCollabLabelByNodeId: {},
   followingUserId: null,
   spotlightInvite: null,
   composerDraft: '',
@@ -1328,16 +1774,43 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   setNodeRuntime: (nodeId, patch) =>
     set((state) => {
-      const prev: NodeRuntimeInfo = state.nodeRuntime[nodeId] ?? {
+      const existing = state.nodeRuntime[nodeId];
+      const prev: NodeRuntimeInfo = existing ?? {
         status: 'idle',
         progress: 0,
       };
+      const nextInfo: NodeRuntimeInfo = { ...prev, ...patch };
+      if (isNodeRuntimeEqual(existing, nextInfo)) {
+        return state;
+      }
       return {
         nodeRuntime: {
           ...state.nodeRuntime,
-          [nodeId]: { ...prev, ...patch },
+          [nodeId]: nextInfo,
         },
       };
+    }),
+
+  setNodeRuntimesBatch: (patches) =>
+    set((state) => {
+      const entries = Object.entries(patches);
+      if (entries.length === 0) return state;
+      let nextMap: Record<string, NodeRuntimeInfo> | null = null;
+      for (const [nodeId, patch] of entries) {
+        if (!nodeId || !patch) continue;
+        const existing = (nextMap ?? state.nodeRuntime)[nodeId];
+        const prev: NodeRuntimeInfo = existing ?? {
+          status: 'idle',
+          progress: 0,
+        };
+        const nextInfo: NodeRuntimeInfo = { ...prev, ...patch };
+        if (isNodeRuntimeEqual(existing, nextInfo)) continue;
+        if (!nextMap) {
+          nextMap = { ...state.nodeRuntime };
+        }
+        nextMap[nodeId] = nextInfo;
+      }
+      return nextMap ? { nodeRuntime: nextMap } : state;
     }),
 
   appendThreadMessage: (threadId, msg) =>
@@ -1348,6 +1821,50 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         messagesByThread: {
           ...state.messagesByThread,
           [threadId]: [...existing, msg],
+        },
+      };
+    }),
+
+  prependOlderThreadMessages: (threadId, olderMsgs, hasMore, oldestId) =>
+    set((state) => {
+      if (!threadId) return state;
+      const existing = state.messagesByThread[threadId] ?? [];
+      const existingIds = new Set(existing.map((m) => m.id));
+      const uniqueOlder = olderMsgs.filter((m) => m && m.id && !existingIds.has(m.id));
+      const nextList = uniqueOlder.length > 0 ? [...uniqueOlder, ...existing] : existing;
+      return {
+        ...(nextList !== existing
+          ? {
+              messagesByThread: {
+                ...state.messagesByThread,
+                [threadId]: nextList,
+              },
+            }
+          : {}),
+        messagesHasMoreByThread: {
+          ...state.messagesHasMoreByThread,
+          [threadId]: hasMore,
+        },
+        messagesOldestIdByThread: {
+          ...state.messagesOldestIdByThread,
+          [threadId]: oldestId ?? (nextList[0]?.id ?? null),
+        },
+        loadingOlderMessagesByThread: {
+          ...state.loadingOlderMessagesByThread,
+          [threadId]: false,
+        },
+      };
+    }),
+
+  setLoadingOlderMessages: (threadId, loading) =>
+    set((state) => {
+      if (!threadId || Boolean(state.loadingOlderMessagesByThread[threadId]) === loading) {
+        return state;
+      }
+      return {
+        loadingOlderMessagesByThread: {
+          ...state.loadingOlderMessagesByThread,
+          [threadId]: loading,
         },
       };
     }),
@@ -1398,12 +1915,19 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   removeThreadMessages: (threadId) => {
     clearPendingLaunchCancelled(threadId);
+    const removedStream = useChatStreamStore.getState().streamingByThread[threadId];
+    if (removedStream) {
+      useChatStreamStore.getState().clearThreadStreaming(threadId);
+    }
     set((state) => {
       const next = { ...state.messagesByThread };
       delete next[threadId];
-      const removedStream = state.streamingByThread[threadId];
-      const nextStream = { ...state.streamingByThread };
-      delete nextStream[threadId];
+      const nextHasMore = { ...state.messagesHasMoreByThread };
+      delete nextHasMore[threadId];
+      const nextOldest = { ...state.messagesOldestIdByThread };
+      delete nextOldest[threadId];
+      const nextLoadingOlder = { ...state.loadingOlderMessagesByThread };
+      delete nextLoadingOlder[threadId];
       const nextUsage = { ...state.threadContextUsage };
       delete nextUsage[threadId];
       const removedActive = state.activeRunsByThread[threadId];
@@ -1426,6 +1950,10 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         (t) =>
           t.threadId !== threadId &&
           (!t.runId || !removedRunIds.has(t.runId)),
+      );
+      const nextAwaitingApproval = computeAwaitingApprovalNodeIds(
+        nextTaskBoard,
+        state.awaitingApprovalNodeIds,
       );
 
       let nextRunCost = state.runCostByRunId;
@@ -1484,12 +2012,15 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
       return {
         messagesByThread: next,
-        streamingByThread: nextStream,
+        messagesHasMoreByThread: nextHasMore,
+        messagesOldestIdByThread: nextOldest,
+        loadingOlderMessagesByThread: nextLoadingOlder,
         threadContextUsage: nextUsage,
         activeRunsByThread: nextActiveByThread,
         queuedSteers: nextSteers,
         pendingConfirmations: nextConfs,
         taskBoard: nextTaskBoard,
+        awaitingApprovalNodeIds: nextAwaitingApproval,
         runCostByRunId: nextRunCost,
         activeRunId: nextActiveRunId,
         activeRunStatus: nextActiveRunStatus,
@@ -1504,7 +2035,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       !isAgentActivelyWorking(
         after.activeRunStatus,
         after.activeRunsByThread,
-        after.streamingByThread,
+        useChatStreamStore.getState().streamingByThread,
       )
     ) {
       scheduleCursorFadeOut(set, after.agentCursor.updatedAt, 3200);
@@ -1529,15 +2060,24 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       for (const newItem of incomingById.values()) {
         next.push(newItem);
       }
-      return { taskBoard: next };
+      const awaitingApprovalNodeIds = computeAwaitingApprovalNodeIds(
+        next,
+        state.awaitingApprovalNodeIds,
+      );
+      return { taskBoard: next, awaitingApprovalNodeIds };
     }),
 
   updateTaskBoardItem: (taskId, patch) =>
-    set((state) => ({
-      taskBoard: state.taskBoard.map((item) =>
+    set((state) => {
+      const next = state.taskBoard.map((item) =>
         item.id === taskId ? mergeDefinedTaskBoardItem(item, patch) : item,
-      ),
-    })),
+      );
+      const awaitingApprovalNodeIds = computeAwaitingApprovalNodeIds(
+        next,
+        state.awaitingApprovalNodeIds,
+      );
+      return { taskBoard: next, awaitingApprovalNodeIds };
+    }),
 
   setActiveRun: (runId, status, threadId) => {
     set((state) => {
@@ -1547,7 +2087,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         const liveRunId =
           runId ||
           (threadId ? state.activeRunsByThread[threadId]?.runId : null) ||
-          (threadId ? state.streamingByThread[threadId]?.runId : null) ||
+          (threadId ? useChatStreamStore.getState().streamingByThread[threadId]?.runId : null) ||
           (!threadId ? state.activeRunId : null) ||
           null;
         if (!liveRunId || isRunTerminated(liveRunId)) {
@@ -1621,7 +2161,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       isAgentActivelyWorking(
         after.activeRunStatus,
         after.activeRunsByThread,
-        after.streamingByThread,
+        useChatStreamStore.getState().streamingByThread,
       )
     ) {
       clearCursorFadeTimer();
@@ -1674,235 +2214,82 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     isPendingLaunchCancelled(threadId, launchId),
   clearPendingLaunchCancelled: (threadId) => clearPendingLaunchCancelled(threadId),
 
-  setLatestStreamId: (latestStreamId) => set({ latestStreamId }),
+  setLatestStreamId: (latestStreamId) => {
+    setLatestStreamId(latestStreamId);
+  },
 
-  startThreadStreaming: (threadId, runId) =>
-    set((state) => {
-      if (isRunTerminated(runId)) return state;
-      const prev = state.streamingByThread[threadId];
-      const nextConfs = state.pendingConfirmations.filter(
-        (c) => c.status === 'pending' || c.threadId !== threadId,
-      );
-      if (prev && (prev.runId === runId || (prev.runId === 'pending' && runId !== 'pending'))) {
-        if (prev.runId === 'pending' && runId && runId !== 'pending') {
-          return {
-            ...(nextConfs.length !== state.pendingConfirmations.length
-              ? { pendingConfirmations: nextConfs }
-              : {}),
-            streamingByThread: {
-              ...state.streamingByThread,
-              [threadId]: { ...prev, runId },
-            },
-          };
-        }
-        return nextConfs.length !== state.pendingConfirmations.length
-          ? { pendingConfirmations: nextConfs }
-          : state;
+  startThreadStreaming: (threadId, runId) => {
+    if (isRunTerminated(runId)) return;
+    const chatStream = useChatStreamStore.getState();
+    const prev = chatStream.streamingByThread[threadId];
+    if (prev && (prev.runId === runId || (prev.runId === 'pending' && runId !== 'pending'))) {
+      if (prev.runId === 'pending' && runId && runId !== 'pending') {
+        chatStream.setThreadStreaming(threadId, { ...prev, runId });
       }
-      return {
-        ...(nextConfs.length !== state.pendingConfirmations.length
-          ? { pendingConfirmations: nextConfs }
-          : {}),
-        streamingByThread: {
-          ...state.streamingByThread,
-          [threadId]: {
-            runId,
-            thinking: '',
-            text: '',
-            steps: [],
-            startedAt: Date.now(),
-            waitingGeneration: null,
-          },
-        },
-      };
-    }),
-
-  appendStreamingThinking: (threadId, runId, delta) =>
-    set((state) => {
-      if (isRunTerminated(runId)) return state;
-      const prev = state.streamingByThread[threadId];
-      const base: StreamingThreadState =
-        prev && (!runId || prev.runId === runId || prev.runId === 'pending')
-          ? prev
-          : {
-              runId: runId || prev?.runId || '',
-              thinking: '',
-              text: '',
-              steps: [],
-              startedAt: Date.now(),
-              waitingGeneration: null,
-            };
-      return {
-        streamingByThread: {
-          ...state.streamingByThread,
-          [threadId]: {
-            ...base,
-            runId: runId && runId !== 'pending' ? runId : base.runId,
-            thinking: base.thinking + delta,
-            waitingGeneration: null,
-          },
-        },
-      };
-    }),
-
-  appendStreamingText: (threadId, runId, delta, newSegment = false) =>
-    set((state) => {
-      if (isRunTerminated(runId)) return state;
-      const prev = state.streamingByThread[threadId];
-      const base: StreamingThreadState =
-        prev && (!runId || prev.runId === runId || prev.runId === 'pending')
-          ? prev
-          : {
-              runId: runId || prev?.runId || '',
-              thinking: '',
-              text: '',
-              steps: [],
-              startedAt: Date.now(),
-              waitingGeneration: null,
-            };
-      const sep = newSegment && base.text.length > 0 && !base.text.endsWith('\n\n') ? '\n\n' : '';
-      return {
-        streamingByThread: {
-          ...state.streamingByThread,
-          [threadId]: {
-            ...base,
-            runId: runId && runId !== 'pending' ? runId : base.runId,
-            text: base.text + sep + delta,
-            waitingGeneration: null,
-          },
-        },
-      };
-    }),
-
-  resetStreamingStep: (threadId, runId, textLen, thinkingLen) =>
-    set((state) => {
-      if (!threadId || isRunTerminated(runId)) return state;
-      const prev = state.streamingByThread[threadId];
-      if (!prev) return state;
-      if (runId && prev.runId && prev.runId !== 'pending' && prev.runId !== runId) {
-        return state;
-      }
-      const nextText =
-        typeof textLen === 'number' && Number.isFinite(textLen)
-          ? Array.from(prev.text).slice(0, Math.max(0, textLen)).join('')
-          : prev.text;
-      const nextThinking =
-        typeof thinkingLen === 'number' && Number.isFinite(thinkingLen)
-          ? Array.from(prev.thinking).slice(0, Math.max(0, thinkingLen)).join('')
-          : prev.thinking;
-      if (nextText === prev.text && nextThinking === prev.thinking) return state;
-      return {
-        streamingByThread: {
-          ...state.streamingByThread,
-          [threadId]: {
-            ...prev,
-            text: nextText,
-            thinking: nextThinking,
-          },
-        },
-      };
-    }),
-
-  upsertStreamingStep: (threadId, runId, stepItem) =>
-    set((state) => {
-      if (isRunTerminated(runId)) return state;
-      const prev = state.streamingByThread[threadId];
-      const base: StreamingThreadState =
-        prev && (!runId || prev.runId === runId || prev.runId === 'pending')
-          ? prev
-          : {
-              runId: runId || prev?.runId || '',
-              thinking: '',
-              text: '',
-              steps: [],
-              startedAt: Date.now(),
-              waitingGeneration: null,
-            };
-      // Upsert in place by step integer; otherwise finalize earlier running steps and append
-      const idx = base.steps.findIndex((s) => s.step === stepItem.step);
-      let nextSteps: AgentStepItem[];
-      if (idx >= 0) {
-        nextSteps = base.steps.map((s, i) =>
-          i === idx
-            ? {
-                ...s,
-                ...stepItem,
-                nodeIds: stepItem.nodeIds.length > 0 ? stepItem.nodeIds : s.nodeIds,
-              }
-            : s,
-        );
-      } else {
-        const finalizedPrev = base.steps.map((s) =>
-          s.status === 'running' && s.step < stepItem.step
-            ? { ...s, status: 'done' as const }
-            : s,
-        );
-        nextSteps = [...finalizedPrev, stepItem];
-      }
-      return {
-        streamingByThread: {
-          ...state.streamingByThread,
-          [threadId]: {
-            ...base,
-            runId: runId && runId !== 'pending' ? runId : base.runId,
-            steps: nextSteps,
-            waitingGeneration: null,
-          },
-        },
-      };
-    }),
-
-  setStreamingWaitingGeneration: (threadId, runId, info) => {
-    set((state) => {
-      if (isRunTerminated(runId)) return state;
-      const prev = state.streamingByThread[threadId];
-      const base: StreamingThreadState = prev ?? {
+    } else {
+      chatStream.setThreadStreaming(threadId, {
         runId,
         thinking: '',
         text: '',
         steps: [],
         startedAt: Date.now(),
-      };
-      return {
-        streamingByThread: {
-          ...state.streamingByThread,
-          [threadId]: {
-            ...base,
-            runId: runId || base.runId,
-            waitingGeneration: info,
-          },
-        },
-      };
+        waitingGeneration: null,
+      });
+    }
+    set((state) => {
+      const nextConfs = state.pendingConfirmations.filter(
+        (c) => c.status === 'pending' || c.threadId !== threadId,
+      );
+      return nextConfs.length !== state.pendingConfirmations.length
+        ? { pendingConfirmations: nextConfs }
+        : state;
     });
+  },
+
+  appendStreamingThinking: (threadId, runId, delta) => {
+    useChatStreamStore.getState().appendStreamingThinking(threadId, runId, delta);
+  },
+
+  appendStreamingText: (threadId, runId, delta, newSegment = false) => {
+    useChatStreamStore.getState().appendStreamingText(threadId, runId, delta, newSegment);
+  },
+
+  resetStreamingStep: (threadId, runId, textLen, thinkingLen) => {
+    useChatStreamStore.getState().resetStreamingStep(threadId, runId, textLen, thinkingLen);
+  },
+
+  upsertStreamingStep: (threadId, runId, stepItem) => {
+    useChatStreamStore.getState().upsertStreamingStep(threadId, runId, stepItem);
+  },
+
+  setStreamingWaitingGeneration: (threadId, runId, info) => {
+    useChatStreamStore.getState().setStreamingWaitingGeneration(threadId, runId, info);
     const after = get();
     if (
       after.agentCursor &&
       !isAgentActivelyWorking(
         after.activeRunStatus,
         after.activeRunsByThread,
-        after.streamingByThread,
+        useChatStreamStore.getState().streamingByThread,
       )
     ) {
       scheduleCursorFadeOut(set, after.agentCursor.updatedAt, 3200);
     }
   },
 
-  attachSuggestionsToThread: (threadId, options) =>
+  attachSuggestionsToThread: (threadId, options) => {
+    const clean = options.map((o) => o.trim()).filter(Boolean).slice(0, 4);
+    if (clean.length === 0) return;
+    const chatStream = useChatStreamStore.getState();
+    const curStream = chatStream.streamingByThread[threadId];
+    if (curStream) {
+      chatStream.setThreadStreaming(threadId, {
+        ...curStream,
+        suggestions: clean,
+      });
+      return;
+    }
     set((state) => {
-      const clean = options.map((o) => o.trim()).filter(Boolean).slice(0, 4);
-      if (clean.length === 0) return state;
-      const curStream = state.streamingByThread[threadId];
-      if (curStream) {
-        return {
-          streamingByThread: {
-            ...state.streamingByThread,
-            [threadId]: {
-              ...curStream,
-              suggestions: clean,
-            },
-          },
-        };
-      }
       const list = state.messagesByThread[threadId];
       if (!list || list.length === 0) return state;
       const lastIdx = list.length - 1;
@@ -1918,16 +2305,22 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           [threadId]: nextList,
         },
       };
-    }),
+    });
+  },
 
-  attachClientActionToThread: (threadId, action) =>
-    set((state) => {
-      const isPureCanvas = !useCanvasStore.getState().receptionOpen;
-      const isInteractiveCard = hasPendingInteractiveAction([action]);
-      const curStream = state.streamingByThread[threadId];
-      if (curStream) {
-        const existing = curStream.clientActions ?? [];
-        const nextStreamActions = upsertClientActionList(existing, action);
+  attachClientActionToThread: (threadId, action) => {
+    const isPureCanvas = !(getCanvasStoreState()?.receptionOpen ?? true);
+    const isInteractiveCard = hasPendingInteractiveAction([action]);
+    const chatStream = useChatStreamStore.getState();
+    const curStream = chatStream.streamingByThread[threadId];
+    if (curStream) {
+      const existing = curStream.clientActions ?? [];
+      const nextStreamActions = upsertClientActionList(existing, action);
+      chatStream.setThreadStreaming(threadId, {
+        ...curStream,
+        clientActions: nextStreamActions,
+      });
+      set((state) => {
         const nextFloating =
           isPureCanvas && isInteractiveCard
             ? {
@@ -1960,17 +2353,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
                   ),
                 }
               : undefined;
-        return {
-          streamingByThread: {
-            ...state.streamingByThread,
-            [threadId]: {
-              ...curStream,
-              clientActions: nextStreamActions,
-            },
-          },
-          ...(nextFloating !== undefined ? { floatingAgentCard: nextFloating } : {}),
-        };
-      }
+        return nextFloating !== undefined ? { floatingAgentCard: nextFloating } : state;
+      });
+      return;
+    }
+    set((state) => {
       const list = state.messagesByThread[threadId];
       if (!list || list.length === 0) return state;
       const lastIdx = list.length - 1;
@@ -2016,7 +2403,8 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           [threadId]: nextList,
         },
       };
-    }),
+    });
+  },
 
   clearThreadSuggestions: (threadId) =>
     set((state) => {
@@ -2039,12 +2427,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       };
     }),
 
-  finalizeThreadStreamMessage: (threadId, msg) =>
+  finalizeThreadStreamMessage: (threadId, msg) => {
+    const chatStream = useChatStreamStore.getState();
+    const stream = chatStream.streamingByThread[threadId];
+    if (stream) {
+      chatStream.clearThreadStreaming(threadId);
+    }
     set((state) => {
-      const stream = state.streamingByThread[threadId];
-      const nextStreaming = { ...state.streamingByThread };
-      delete nextStreaming[threadId];
-
       const runId = msg.runId || stream?.runId || undefined;
       const costFromRun = runId ? state.runCostByRunId[runId] : undefined;
 
@@ -2099,32 +2488,23 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           : [...existing, mergedMsg];
 
       return {
-        streamingByThread: nextStreaming,
         messagesByThread: {
           ...state.messagesByThread,
           [threadId]: nextList,
         },
       };
-    }),
+    });
+  },
 
   clearThreadStreaming: (threadId) => {
-    set((state) => {
-      if (!threadId) {
-        if (Object.keys(state.streamingByThread).length === 0) return state;
-        return { streamingByThread: {} };
-      }
-      if (!(threadId in state.streamingByThread)) return state;
-      const next = { ...state.streamingByThread };
-      delete next[threadId];
-      return { streamingByThread: next };
-    });
+    useChatStreamStore.getState().clearThreadStreaming(threadId);
     const after = get();
     if (
       after.agentCursor &&
       !isAgentActivelyWorking(
         after.activeRunStatus,
         after.activeRunsByThread,
-        after.streamingByThread,
+        useChatStreamStore.getState().streamingByThread,
       )
     ) {
       scheduleCursorFadeOut(set, after.agentCursor.updatedAt, 3200);
@@ -2199,8 +2579,8 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           nextByThread[tid] = list;
         }
       }
-      const canvasSnap = useCanvasStore.getState();
-      const isPureCanvasMode = !canvasSnap.receptionOpen;
+      const canvasSnap = getCanvasStoreState();
+      const isPureCanvasMode = !(canvasSnap?.receptionOpen ?? true);
       let nextFloatingCard: FloatingAgentReplyState | undefined;
       if (state.floatingAgentCard && state.floatingAgentCard.runId === runId) {
         if (
@@ -2213,7 +2593,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
             ...(summary.total > 0 ? { canRevert: true, reverted: false } : {}),
           };
         }
-      } else if (summary.total > 0 && isPureCanvasMode) {
+      } else if (summary.total > 0 && isPureCanvasMode && canvasSnap) {
         const confirmTid = state.pendingConfirmations.find(
           (c) => c.runId === runId && c.threadId,
         )?.threadId;
@@ -2512,7 +2892,8 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       return { flashingNodeIds: next };
     });
     if (typeof window !== 'undefined') {
-      window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+        flashTimers.delete(timerId);
         set((state) => {
           let changed = false;
           const next = { ...state.flashingNodeIds };
@@ -2525,6 +2906,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           return changed ? { flashingNodeIds: next } : state;
         });
       }, 1550);
+      flashTimers.add(timerId);
     }
   },
 
@@ -2536,7 +2918,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       const isWorking = isAgentActivelyWorking(
         state.activeRunStatus,
         state.activeRunsByThread,
-        state.streamingByThread,
+        useChatStreamStore.getState().streamingByThread,
       );
       if (!isWorking) {
         scheduleCursorFadeOut(set, cursor.updatedAt, 3200);
@@ -2565,7 +2947,9 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   setViewportSuggestion: (viewportSuggestion) => set({ viewportSuggestion }),
   requestViewportFocus: (viewportFocusRequest) => set({ viewportFocusRequest }),
 
-  markCanvasInteraction: () => set({ lastCanvasInteractionAt: Date.now() }),
+  markCanvasInteraction: () => {
+    markCanvasInteraction();
+  },
 
   showToast: (text, kind = 'info') => {
     if (toastClearTimer !== null && typeof window !== 'undefined') {
@@ -2727,12 +3111,66 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     }
   },
 
-  setCollaborators: (items) => set({ collaborators: items }),
-  upsertCollaborator: (item) =>
-    set((s) => {
-      const rest = s.collaborators.filter((c) => c.user_id !== item.user_id);
-      return { collaborators: [...rest, item] };
-    }),
+  setCollaborators: (items, currentUserId) => {
+    if (currentUserId !== undefined) {
+      lastCollaboratorCurrentUserId = currentUserId;
+    }
+    const effUserId =
+      currentUserId !== undefined ? currentUserId : lastCollaboratorCurrentUserId;
+    let nextExpiryMs: number | null = null;
+    set((state) => {
+      const { labels, earliestExpiryMs } = computeEditingCollabLabels(
+        items,
+        effUserId,
+        state.editingCollabLabelByNodeId,
+      );
+      nextExpiryMs = earliestExpiryMs;
+      if (
+        areCollaboratorsEqual(state.collaborators, items) &&
+        labels === state.editingCollabLabelByNodeId
+      ) {
+        return state;
+      }
+      return {
+        collaborators: items,
+        editingCollabLabelByNodeId: labels,
+      };
+    });
+    scheduleCollabExpiry(set, nextExpiryMs);
+  },
+
+  upsertCollaborator: (item, currentUserId) => {
+    if (currentUserId !== undefined) {
+      lastCollaboratorCurrentUserId = currentUserId;
+    }
+    const effUserId =
+      currentUserId !== undefined ? currentUserId : lastCollaboratorCurrentUserId;
+    let nextExpiryMs: number | null = null;
+    set((state) => {
+      const existing = state.collaborators.find((c) => c.user_id === item.user_id);
+      const nextCollabs = existing
+        ? state.collaborators.map((c) => (c.user_id === item.user_id ? item : c))
+        : [...state.collaborators, item];
+      const { labels, earliestExpiryMs } = computeEditingCollabLabels(
+        nextCollabs,
+        effUserId,
+        state.editingCollabLabelByNodeId,
+      );
+      nextExpiryMs = earliestExpiryMs;
+      if (
+        existing &&
+        areCollaboratorsEqual([existing], [item]) &&
+        labels === state.editingCollabLabelByNodeId
+      ) {
+        return state;
+      }
+      return {
+        collaborators: nextCollabs,
+        editingCollabLabelByNodeId: labels,
+      };
+    });
+    scheduleCollabExpiry(set, nextExpiryMs);
+  },
   setFollowingUserId: (followingUserId) => set({ followingUserId }),
   setSpotlightInvite: (spotlightInvite) => set({ spotlightInvite }),
 
@@ -2858,9 +3296,14 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   hydrateFromSnapshot: (snapshot, initialNodeStatuses, opts) => {
     const preserveTransientUi = Boolean(opts?.preserveTransientUi);
     if (!preserveTransientUi) {
-      terminatedRunIds.clear();
+      clearTerminatedRunIds();
       pendingLaunchCancellations.clear();
+      clearCollabExpiryTimer();
+      clearAllFlashTimers();
     }
+    const prevStreamingByThread = useChatStreamStore.getState().streamingByThread;
+    let nextStreamingToCommit: Record<string, StreamingThreadState> = {};
+
     set((prevState) => {
       const revertedRunIds = new Set<string>();
       if (snapshot.latest_run?.reverted && snapshot.latest_run.id) {
@@ -3023,7 +3466,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
                 .filter(Boolean)
                 .slice(0, 4)
             : undefined;
-          const prevStream = preserveTransientUi ? prevState.streamingByThread[targetTid] : undefined;
+          const prevStream = preserveTransientUi ? prevStreamingByThread[targetTid] : undefined;
           const sameRun = Boolean(prevStream && prevStream.runId === ar.id);
           const snapThinking = typeof ar.partial_thinking === 'string' ? ar.partial_thinking : '';
           const snapText = typeof ar.partial_text === 'string' ? ar.partial_text : '';
@@ -3039,37 +3482,57 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
             sameRun && prevStream && prevStream.steps.length > steps.length
               ? prevStream.steps
               : steps;
-          streamingByThread[targetTid] = {
-            runId: ar.id,
-            thinking: mergedThinking,
-            text: mergedText,
-            steps: mergedSteps,
-            startedAt: sameRun && prevStream ? prevStream.startedAt : Date.now(),
-            ...(liveClientActions && liveClientActions.length > 0
-              ? { clientActions: liveClientActions }
+          const nextWaitGen =
+            ar.status === 'waiting_generation'
+              ? {
+                  pendingTaskIds: waitTaskIds,
+                  titles: waitTitles,
+                }
+              : null;
+          const nextClientActions =
+            liveClientActions && liveClientActions.length > 0
+              ? liveClientActions
               : sameRun && prevStream?.clientActions && prevStream.clientActions.length > 0
-                ? { clientActions: prevStream.clientActions }
-                : {}),
-            ...(liveSuggestions && liveSuggestions.length > 0
-              ? { suggestions: liveSuggestions }
+                ? prevStream.clientActions
+                : undefined;
+          const nextSuggestions =
+            liveSuggestions && liveSuggestions.length > 0
+              ? liveSuggestions
               : sameRun && prevStream?.suggestions && prevStream.suggestions.length > 0
-                ? { suggestions: prevStream.suggestions }
-                : {}),
-            waitingGeneration:
-              ar.status === 'waiting_generation'
-                ? {
-                    pendingTaskIds: waitTaskIds,
-                    titles: waitTitles,
-                  }
-                : null,
-          };
+                ? prevStream.suggestions
+                : undefined;
+
+          const canReusePrevStream =
+            sameRun &&
+            prevStream &&
+            prevStream.thinking === mergedThinking &&
+            prevStream.text === mergedText &&
+            prevStream.steps.length === mergedSteps.length &&
+            (prevStream.clientActions?.length ?? 0) === (nextClientActions?.length ?? 0) &&
+            (prevStream.suggestions?.length ?? 0) === (nextSuggestions?.length ?? 0) &&
+            Boolean(prevStream.waitingGeneration) === Boolean(nextWaitGen) &&
+            (prevStream.waitingGeneration?.pendingTaskIds.length ?? 0) ===
+              (nextWaitGen?.pendingTaskIds.length ?? 0);
+
+          streamingByThread[targetTid] = canReusePrevStream
+            ? prevStream
+            : {
+                runId: ar.id,
+                thinking: mergedThinking,
+                text: mergedText,
+                steps: mergedSteps,
+                startedAt: sameRun && prevStream ? prevStream.startedAt : Date.now(),
+                ...(nextClientActions ? { clientActions: nextClientActions } : {}),
+                ...(nextSuggestions ? { suggestions: nextSuggestions } : {}),
+                waitingGeneration: nextWaitGen,
+              };
         }
       }
 
       if (preserveTransientUi) {
         const nowMs = Date.now();
         const validThreadIds = new Set((snapshot.threads ?? []).map((th) => th.id));
-        for (const [tid, prevStream] of Object.entries(prevState.streamingByThread)) {
+        for (const [tid, prevStream] of Object.entries(prevStreamingByThread)) {
           if (
             !streamingByThread[tid] &&
             !nextActiveRuns[tid] &&
@@ -3082,188 +3545,33 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         }
       }
 
+      nextStreamingToCommit = streamingByThread;
       const activeRunsByThread = nextActiveRuns;
 
-      const messagesByThread: Record<string, ReceptionMessage[]> = {};
+      const rawHasMoreMap = snapshot.messages_has_more_by_thread ?? undefined;
+      const rawOldestIdMap = snapshot.messages_oldest_id_by_thread ?? undefined;
+      const messagesHasMoreByThread: Record<string, boolean> = {};
+      const messagesOldestIdByThread: Record<string, string | null> = {};
+
+      const messagesByThreadDraft: Record<string, ReceptionMessage[]> = {};
       for (const [tid, list] of Object.entries(snapshot.messages_by_thread || {})) {
         const hasLiveRunForThread = Boolean(nextActiveRuns[tid]);
-        messagesByThread[tid] = (list ?? []).map((m) => {
-          const meta = (m.metadata_json && typeof m.metadata_json === 'object'
-            ? m.metadata_json
-            : {}) as Record<string, unknown>;
-          const rawSelIds = Array.isArray(meta.selected_node_ids)
-            ? (meta.selected_node_ids as string[]).map(String).filter(Boolean)
-            : undefined;
-          const parsedAttachments = parseMessageAttachments(
-            Array.isArray(m.attachments) && m.attachments.length > 0
-              ? m.attachments
-              : meta.attachments,
-          );
-          const attachmentNodeIds = (parsedAttachments ?? [])
-            .map((a) => a.node_id)
-            .filter((x): x is string => Boolean(x));
-          const mergedSelIds =
-            rawSelIds && rawSelIds.length > 0
-              ? attachmentNodeIds.length > 0
-                ? Array.from(new Set([...rawSelIds, ...attachmentNodeIds]))
-                : rawSelIds
-              : attachmentNodeIds.length > 0
-                ? Array.from(new Set(attachmentNodeIds))
-                : undefined;
-          const rawAnnotationItems = Array.isArray(meta.annotations)
-            ? (meta.annotations.filter(
-                (a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'),
-              ))
-            : undefined;
-          const rawAnns = rawAnnotationItems ? rawAnnotationItems.length : 0;
-          const rawPointAnchor =
-            meta.point_anchor && typeof meta.point_anchor === 'object'
-              ? (meta.point_anchor as Record<string, unknown>)
-              : null;
-          const pointAnchor =
-            rawPointAnchor &&
-            typeof rawPointAnchor.x === 'number' &&
-            Number.isFinite(rawPointAnchor.x) &&
-            typeof rawPointAnchor.y === 'number' &&
-            Number.isFinite(rawPointAnchor.y)
-              ? { x: rawPointAnchor.x, y: rawPointAnchor.y }
-              : undefined;
-          const characterIds = Array.isArray(meta.character_ids)
-            ? meta.character_ids.map(String).filter(Boolean)
-            : undefined;
-          const entityLinks = parseEntityLinks(meta.entity_links);
-          const errorCode =
-            typeof meta.error_code === 'string' && meta.error_code ? meta.error_code : undefined;
-          const isNonFatalStopCode =
-            errorCode === 'step_limit_reached' || errorCode === 'loop_breaker';
-          const isErr =
-            typeof meta.is_error === 'boolean'
-              ? meta.is_error
-              : Boolean(meta.error || (errorCode && !isNonFatalStopCode));
-          let thinkingSeconds: number | null | undefined;
-          if (
-            m.sender_role !== 'user' &&
-            m.sender_role !== 'system_stopped' &&
-            m.sender_role !== 'system_compacted' &&
-            !isErr
-          ) {
-            if ('thinking_seconds' in meta) {
-              thinkingSeconds =
-                meta.thinking_seconds === null
-                  ? null
-                  : typeof meta.thinking_seconds === 'number'
-                    ? meta.thinking_seconds
-                    : 1;
-            } else {
-              thinkingSeconds = 1;
-            }
+        const prevListForThread = prevState.messagesByThread[tid];
+        const prevById = new Map<string, ReceptionMessage>();
+        if (prevListForThread) {
+          for (const pm of prevListForThread) {
+            prevById.set(pm.id, pm);
           }
-          const compactionMeta: CompactionMeta | undefined =
-            m.sender_role === 'system_compacted'
-              ? {
-                  beforeTokens:
-                    typeof meta.before_tokens === 'number'
-                      ? meta.before_tokens
-                      : typeof meta.beforeTokens === 'number'
-                        ? meta.beforeTokens
-                        : undefined,
-                  afterTokens:
-                    typeof meta.after_tokens === 'number'
-                      ? meta.after_tokens
-                      : typeof meta.afterTokens === 'number'
-                        ? meta.afterTokens
-                        : undefined,
-                  compactedCount:
-                    typeof meta.compacted_count === 'number'
-                      ? meta.compacted_count
-                      : typeof meta.compactedCount === 'number'
-                        ? meta.compactedCount
-                        : undefined,
-                  summary:
-                    typeof meta.summary === 'string' && meta.summary.trim()
-                      ? meta.summary.trim()
-                      : typeof meta.summary_preview === 'string' && meta.summary_preview.trim()
-                        ? meta.summary_preview.trim()
-                        : undefined,
-                }
-              : undefined;
-          const reasoning =
-            typeof meta.reasoning === 'string' && meta.reasoning ? meta.reasoning : undefined;
-          const rawSources = Array.isArray(meta.search_sources)
-            ? (meta.search_sources as ReceptionMessage['searchSources'])
-            : undefined;
-          const rawSteps = Array.isArray(meta.steps)
-            ? meta.steps
-                .map((s, idx) => parseAgentStep(s, idx + 1))
-                .filter((x): x is AgentStepItem => Boolean(x))
-            : undefined;
-          const changesetSummary = parseChangesetSummary(meta.changeset_summary);
-          const rawSuggestions = Array.isArray(meta.suggestions)
-            ? meta.suggestions.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-            : undefined;
-          const rawActions = Array.isArray(meta.client_actions)
-            ? dedupeClientActions(
-                meta.client_actions
-                  .map((a) => parseClientAction(a))
-                  .filter((x): x is AgentClientAction => Boolean(x)),
-              )
-            : undefined;
-          const costBreakdown =
-            meta.cost_breakdown && typeof meta.cost_breakdown === 'object'
-              ? parseCostBreakdown(meta.cost_breakdown)
-              : undefined;
-          const msgRunId =
-            typeof meta.run_id === 'string' && meta.run_id ? meta.run_id : undefined;
-          const isReverted =
-            Boolean(meta.reverted) || Boolean(msgRunId && revertedRunIds.has(msgRunId));
-          const isStreaming = hasLiveRunForThread && Boolean(meta.streaming);
-
-          return {
-            id: m.id,
-            role:
-              m.sender_role === 'user'
-                ? 'user'
-                : m.sender_role === 'system_stopped'
-                  ? 'system_stopped'
-                  : m.sender_role === 'system_compacted'
-                    ? 'system_compacted'
-                    : 'assistant',
-            content: m.content,
-            isOptimistic: false,
-            ...(isStreaming ? { streaming: true } : meta.streaming ? { streaming: false } : {}),
-            isError: isErr || undefined,
-            selectedNodeIds: mergedSelIds,
-            attachments: parsedAttachments,
-            pointAnchor,
-            rawAnnotations:
-              rawAnnotationItems && rawAnnotationItems.length > 0
-                ? rawAnnotationItems
-                : undefined,
-            characterIds: characterIds && characterIds.length > 0 ? characterIds : undefined,
-            entityLinks,
-            annotationCount: rawAnns > 0 ? rawAnns : undefined,
-            thinkingSeconds,
-            reasoning,
-            searchSources: rawSources && rawSources.length > 0 ? rawSources : undefined,
-            runId: msgRunId,
-            steps: rawSteps && rawSteps.length > 0 ? rawSteps : undefined,
-            changesetSummary,
-            reverted: isReverted || undefined,
-            costCny: typeof meta.cost_cny === 'number' ? meta.cost_cny : undefined,
-            costBreakdown,
-            budgetCny:
-              typeof meta.budget_cny === 'number'
-                ? meta.budget_cny
-                : meta.budget_cny === null
-                  ? null
-                  : undefined,
-            hasUnpriced: Boolean(meta.has_unpriced) || undefined,
-            suggestions: rawSuggestions && rawSuggestions.length > 0 ? rawSuggestions : undefined,
-            clientActions: rawActions && rawActions.length > 0 ? rawActions : undefined,
-            ...(compactionMeta ? { compactionMeta } : {}),
-            errorCode,
-            createdAt: m.created_at,
-          };
+        }
+        messagesByThreadDraft[tid] = (list ?? []).map((m) => {
+          const nextMsg = parseServerThreadMessage(m, {
+            hasLiveRunForThread,
+            revertedRunIds,
+          });
+          const prevMsg = prevById.get(nextMsg.id);
+          return prevMsg && isReceptionMessageStructurallySame(prevMsg, nextMsg)
+            ? prevMsg
+            : nextMsg;
         });
       }
 
@@ -3271,9 +3579,27 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         const validThreadIds = new Set((snapshot.threads ?? []).map((th) => th.id));
         for (const [tid, prevList] of Object.entries(prevState.messagesByThread)) {
           if (!prevList || prevList.length === 0) continue;
-          if (validThreadIds.size > 0 && !validThreadIds.has(tid) && !(tid in messagesByThread)) {
+          if (validThreadIds.size > 0 && !validThreadIds.has(tid) && !(tid in messagesByThreadDraft)) {
             continue;
           }
+
+          // Preserve already-loaded older paginated prefix when snapshot returns only the latest window
+          let serverList = messagesByThreadDraft[tid] ?? [];
+          if (rawHasMoreMap?.[tid] && serverList.length > 0) {
+            const firstServerId = serverList[0].id;
+            const splitIdx = prevList.findIndex((m) => m.id === firstServerId);
+            if (splitIdx > 0) {
+              const serverIdSet = new Set(serverList.map((m) => m.id));
+              const olderPrefix = prevList
+                .slice(0, splitIdx)
+                .filter((m) => !serverIdSet.has(m.id));
+              if (olderPrefix.length > 0) {
+                serverList = [...olderPrefix, ...serverList];
+                messagesByThreadDraft[tid] = serverList;
+              }
+            }
+          }
+
           const trailingOptimistic: ReceptionMessage[] = [];
           for (let i = prevList.length - 1; i >= 0; i -= 1) {
             const msg = prevList[i];
@@ -3285,7 +3611,6 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           }
           if (trailingOptimistic.length === 0) continue;
 
-          const serverList = messagesByThread[tid] ?? [];
           const prevServerIds = new Set(
             prevList.filter((m) => !isOptimisticUserMessage(m)).map((m) => m.id),
           );
@@ -3311,22 +3636,66 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           }
 
           if (toPreserve.length > 0) {
-            messagesByThread[tid] = [...serverList, ...toPreserve];
+            messagesByThreadDraft[tid] = [...serverList, ...toPreserve];
           }
         }
       }
 
-      const nodeRuntime: Record<string, NodeRuntimeInfo> = initialNodeStatuses
-        ? {}
-        : preserveTransientUi
-          ? { ...prevState.nodeRuntime }
-          : {};
+      // Reuse unchanged thread message arrays and outer messagesByThread reference (FE-P1-3)
+      const prevThreadKeys = Object.keys(prevState.messagesByThread);
+      const nextThreadKeys = Object.keys(messagesByThreadDraft);
+      let anyThreadListChanged = prevThreadKeys.length !== nextThreadKeys.length;
+      for (const tid of nextThreadKeys) {
+        const nextList = messagesByThreadDraft[tid];
+        const prevList = prevState.messagesByThread[tid];
+        if (
+          prevList &&
+          prevList.length === nextList.length &&
+          nextList.every((m, idx) => m === prevList[idx])
+        ) {
+          messagesByThreadDraft[tid] = prevList;
+        } else {
+          anyThreadListChanged = true;
+        }
+
+        const preservedOlderPrefix = Boolean(
+          preserveTransientUi &&
+            rawHasMoreMap?.[tid] &&
+            prevList &&
+            prevList.length > 0 &&
+            nextList.length > 0 &&
+            nextList[0].id === prevList[0].id &&
+            tid in prevState.messagesHasMoreByThread,
+        );
+        messagesHasMoreByThread[tid] = preservedOlderPrefix
+          ? Boolean(prevState.messagesHasMoreByThread[tid])
+          : Boolean(rawHasMoreMap?.[tid]);
+        messagesOldestIdByThread[tid] = preservedOlderPrefix
+          ? (prevState.messagesOldestIdByThread[tid] ?? nextList[0]?.id ?? null)
+          : (rawOldestIdMap?.[tid] ?? nextList[0]?.id ?? null);
+      }
+      const messagesByThread = anyThreadListChanged
+        ? messagesByThreadDraft
+        : prevState.messagesByThread;
+
+      const awaitingApprovalNodeIds = computeAwaitingApprovalNodeIds(
+        taskBoard,
+        prevState.awaitingApprovalNodeIds,
+      );
+
+      let nodeRuntime: Record<string, NodeRuntimeInfo>;
       if (initialNodeStatuses) {
-        for (const [nid, st] of Object.entries(initialNodeStatuses)) {
-          const prevNode = preserveTransientUi ? prevState.nodeRuntime[nid] : undefined;
+        const draftNodeRuntime: Record<string, NodeRuntimeInfo> = {};
+        const prevKeys = Object.keys(prevState.nodeRuntime);
+        const nextEntries = Object.entries(initialNodeStatuses);
+        let anyRuntimeChanged = prevKeys.length !== nextEntries.length;
+        for (const [nid, st] of nextEntries) {
+          const prevNode = prevState.nodeRuntime[nid];
           const isActiveStatus = st === 'generating' || st === 'planning' || st === 'queued';
-          const sameActiveStatus = Boolean(prevNode && isActiveStatus && prevNode.status === st);
-          nodeRuntime[nid] = {
+          const sameActiveStatus = Boolean(
+            preserveTransientUi && prevNode && isActiveStatus && prevNode.status === st,
+          );
+          const candidate: NodeRuntimeInfo = {
             status: st,
             progress:
               st === 'done'
@@ -3339,7 +3708,16 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
             lockedByAgent: isActiveStatus,
             ...(sameActiveStatus && prevNode?.message ? { message: prevNode.message } : {}),
           };
+          if (prevNode && isNodeRuntimeEqual(prevNode, candidate)) {
+            draftNodeRuntime[nid] = prevNode;
+          } else {
+            draftNodeRuntime[nid] = candidate;
+            anyRuntimeChanged = true;
+          }
         }
+        nodeRuntime = anyRuntimeChanged ? draftNodeRuntime : prevState.nodeRuntime;
+      } else {
+        nodeRuntime = preserveTransientUi ? prevState.nodeRuntime : {};
       }
 
       const liveActiveRunsList = preserveTransientUi
@@ -3463,8 +3841,8 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       // In pure-canvas mode (!receptionOpen), automatically restore an unanswered ask_specs
       // or compare_candidates card from the active thread's live stream or latest assistant message.
       let restoredFloatingCard: FloatingAgentReplyState | null = null;
-      const canvasSnap = useCanvasStore.getState();
-      if (!canvasSnap.receptionOpen) {
+      const canvasSnap = getCanvasStoreState();
+      if (canvasSnap && !canvasSnap.receptionOpen) {
         const snapshotThreadIds = new Set((snapshot.threads ?? []).map((th) => th.id));
         const activeTid =
           canvasSnap.activeThreadId && snapshotThreadIds.has(canvasSnap.activeThreadId)
@@ -3536,15 +3914,19 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         typeof snapshot.latest_stream_id === 'string' && snapshot.latest_stream_id
           ? snapshot.latest_stream_id
           : null;
-      const resolvedLatestStreamId = preserveTransientUi
-        ? compareStreamIds(prevState.latestStreamId, snapshotStreamId) >= 0
-          ? prevState.latestStreamId
+      _latestStreamId = preserveTransientUi
+        ? compareStreamIds(_latestStreamId, snapshotStreamId) >= 0
+          ? _latestStreamId
           : snapshotStreamId
         : snapshotStreamId;
 
       return {
         messagesByThread,
+        messagesHasMoreByThread,
+        messagesOldestIdByThread,
+        ...(!preserveTransientUi ? { loadingOlderMessagesByThread: {} } : {}),
         taskBoard,
+        awaitingApprovalNodeIds,
         nodeRuntime,
         activeRunId: effectiveRunId,
         activeRunStatus: effectiveRunStatus,
@@ -3553,8 +3935,6 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         memorySavedBanner: preserveTransientUi ? prevState.memorySavedBanner : null,
         floatingAgentCard: resolvedFloatingCard,
         waitingApprovalMinimized: preserveTransientUi ? prevState.waitingApprovalMinimized : false,
-        latestStreamId: resolvedLatestStreamId,
-        streamingByThread,
         pendingConfirmations,
         runCostByRunId,
         queuedSteers,
@@ -3596,6 +3976,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
               pendingComposerInsertText: null,
               highlightedNodeId: null,
               collaborators: [],
+              editingCollabLabelByNodeId: {},
               followingUserId: null,
               spotlightInvite: null,
               composerDraft: '',
@@ -3608,17 +3989,22 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           : {}),
       };
     });
+    useChatStreamStore.getState().replaceAllStreaming(nextStreamingToCommit);
     if (snapshot.production_bible !== undefined) {
-      useCanvasStore
-        .getState()
-        .setServerProductionBible(snapshot.production_bible as ProductionBibleData | null);
+      getCanvasStoreState()?.setServerProductionBible(
+        snapshot.production_bible as ProductionBibleData | null,
+      );
     }
   },
 
   resetRuntime: () => {
-    terminatedRunIds.clear();
+    clearTerminatedRunIds();
     pendingLaunchCancellations.clear();
     clearCursorFadeTimer();
+    clearCollabExpiryTimer();
+    clearAllFlashTimers();
+    lastCollaboratorCurrentUserId = null;
+    _latestStreamId = null;
     if (memoryBannerTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(memoryBannerTimer);
       memoryBannerTimer = null;
@@ -3631,10 +4017,15 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       window.clearTimeout(toastClearTimer);
       toastClearTimer = null;
     }
+    useChatStreamStore.getState().clearAllStreaming();
     set({
       nodeRuntime: {},
       messagesByThread: {},
+      messagesHasMoreByThread: {},
+      messagesOldestIdByThread: {},
+      loadingOlderMessagesByThread: {},
       taskBoard: [],
+      awaitingApprovalNodeIds: {},
       activeRunId: null,
       activeRunStatus: null,
       activeRunsByThread: {},
@@ -3644,8 +4035,6 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       waitingApprovalMinimized: false,
       lastSubmittedPrompt: null,
       pendingByokAction: null,
-      latestStreamId: null,
-      streamingByThread: {},
       pendingConfirmations: [],
       runCostByRunId: {},
       queuedSteers: [],
@@ -3673,6 +4062,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       videoStudioNodeId: null,
       audioStudioNodeId: null,
       collaborators: [],
+      editingCollabLabelByNodeId: {},
       followingUserId: null,
       spotlightInvite: null,
       composerDraft: '',
@@ -3696,7 +4086,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   },
 
   resetRuntimeSession: () => {
-    terminatedRunIds.clear();
+    clearTerminatedRunIds();
     pendingLaunchCancellations.clear();
     get().resetRuntime();
     set({

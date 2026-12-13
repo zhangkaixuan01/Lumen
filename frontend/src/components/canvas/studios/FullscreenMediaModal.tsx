@@ -42,11 +42,13 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { executeNodeDirect, triggerReceptionRun } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode, NodeModality, NodeVersionItem } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
+const EMPTY_VERSIONS: NodeVersionItem[] = [];
 
 type ImageCompareViewMode = 'slider' | 'side_by_side';
 type LoupeViewMode = 'single' | 'slider' | 'side_by_side';
@@ -130,6 +132,12 @@ export function FullscreenMediaModal() {
 
   const currentIdx = node ? loupeMediaNodes.findIndex((n) => n.id === node.id) : -1;
   const isMediaLoupeOpen = Boolean(node && node.data.modality !== 'text');
+  const isModalOpen = Boolean(fullscreenNodeId && node);
+  const nodeId = node?.id ?? null;
+  const nodeVersions = node?.data.output?.versions ?? EMPTY_VERSIONS;
+  const nodeVersionsTrimmed = Boolean(node?.data.output?.versions_trimmed);
+  const nodeVersionsCount = node?.data.output?.versions_count ?? 0;
+  const nodeActiveVer = node?.data.output?.active_version ?? nodeVersions.length;
 
   useEscapeLayer(
     isMediaLoupeOpen,
@@ -172,6 +180,58 @@ export function FullscreenMediaModal() {
     setLeftVerNum(prevCandidate?.version ?? 1);
     setRightVerNum(curAct || vers[vers.length - 1]?.version || 1);
   }, [node?.id]);
+
+  // Lazy-load full version history when opening a node whose versions were trimmed at bootstrap
+  useEffect(() => {
+    if (!isModalOpen || !nodeId) return;
+    if (nodeVersionsTrimmed || nodeVersionsCount > nodeVersions.length) {
+      void useCanvasStore.getState().loadNodeVersions(nodeId).catch(() => {});
+    }
+  }, [isModalOpen, nodeId, nodeVersionsTrimmed, nodeVersionsCount, nodeVersions.length]);
+
+  const previewMediaUrl = node
+    ? node.data.output?.url || node.data.output?.thumbnail_url || ''
+    : '';
+  const previewActiveVerObj =
+    nodeVersions.find((v) => v.version === nodeActiveVer) ??
+    nodeVersions[nodeVersions.length - 1];
+  const previewMediaMime = previewActiveVerObj?.mime_type ?? node?.data.output?.mime_type;
+  const willAutoPlayFullscreenMedia = Boolean(
+    isModalOpen &&
+      node &&
+      previewMediaUrl &&
+      (node.data.modality === 'audio' ||
+        (node.data.modality === 'video' && isVideoResource(previewMediaUrl, previewMediaMime))),
+  );
+
+  // Stop canvas-level background audio whenever opening an auto-playing fullscreen audio/video node
+  useEffect(() => {
+    if (willAutoPlayFullscreenMedia) {
+      useAudioPlaybackStore.getState().stop();
+    }
+  }, [willAutoPlayFullscreenMedia, nodeId]);
+
+  // Sync compare version pair once hydrated version history arrives
+  useEffect(() => {
+    if (!isModalOpen || !nodeId || nodeVersions.length < 2) return;
+    const rightExists = nodeVersions.some((v) => v.version === rightVerNum);
+    const resolvedRight = rightExists
+      ? rightVerNum
+      : nodeActiveVer || nodeVersions[nodeVersions.length - 1]?.version || 1;
+    if (resolvedRight !== rightVerNum) {
+      setRightVerNum(resolvedRight);
+    }
+    const leftExists = nodeVersions.some((v) => v.version === leftVerNum);
+    if (!leftExists || (!compareOpen && leftVerNum === resolvedRight)) {
+      const prevCandidate =
+        nodeVersions.find((v) => v.version === resolvedRight - 1) ??
+        nodeVersions.find((v) => v.version !== resolvedRight) ??
+        nodeVersions[0];
+      if (prevCandidate && prevCandidate.version !== leftVerNum) {
+        setLeftVerNum(prevCandidate.version);
+      }
+    }
+  }, [isModalOpen, nodeId, nodeVersions, nodeActiveVer, leftVerNum, rightVerNum, compareOpen]);
 
   useEffect(() => {
     if (!node || !canEditActiveCanvas || node.data.modality !== 'text') return;
@@ -580,9 +640,10 @@ export function FullscreenMediaModal() {
             {node.data.title}
           </span>
 
-          {versions.length > 0 && (
+          {(versions.length > 0 || nodeVersionsCount > 0) && (
             <Badge className="tabular-nums">
-              v{comparingPrev && prevVer ? prevVer.version : activeVerNum}/{versions.length}
+              v{comparingPrev && prevVer ? prevVer.version : activeVerNum}/
+              {Math.max(versions.length, nodeVersionsCount)}
             </Badge>
           )}
         </div>
@@ -970,7 +1031,10 @@ export function FullscreenMediaModal() {
                             loop
                             playsInline
                             muted={idx === 1}
-                            onPlay={() => setSyncVideoPlaying(true)}
+                            onPlay={() => {
+                              useAudioPlaybackStore.getState().stop();
+                              setSyncVideoPlaying(true);
+                            }}
                             onPause={() => {
                               const lvPaused = leftVideoRef.current?.paused ?? true;
                               const rvPaused = rightVideoRef.current?.paused ?? true;
@@ -1014,6 +1078,7 @@ export function FullscreenMediaModal() {
                     autoPlay
                     loop
                     playsInline
+                    onPlay={() => useAudioPlaybackStore.getState().stop()}
                     className="block max-h-[62vh] max-w-full object-contain"
                   />
                 </div>
@@ -1037,7 +1102,14 @@ export function FullscreenMediaModal() {
                   </span>
                   <span className="text-[14px] font-semibold text-fg">{node.data.title}</span>
                 </div>
-                <audio ref={audioRef} controls autoPlay src={displayUrl} className="w-full" />
+                <audio
+                  ref={audioRef}
+                  controls
+                  autoPlay
+                  src={displayUrl}
+                  onPlay={() => useAudioPlaybackStore.getState().stop()}
+                  className="w-full"
+                />
                 <div className="flex items-center gap-2">
                   <Button
                     variant="secondary"

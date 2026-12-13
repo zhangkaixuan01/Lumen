@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Archive,
@@ -48,7 +48,7 @@ export interface ContextMeterProps {
   onCompact: () => void;
 }
 
-export function ContextMeter({
+export const ContextMeter = memo(function ContextMeter({
   usage,
   isRunBusy,
   compacting,
@@ -388,4 +388,4 @@ export function ContextMeter({
         )}
     </>
   );
-}
+});

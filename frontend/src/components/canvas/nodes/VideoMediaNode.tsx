@@ -101,16 +101,85 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
-import { captureVideoFrameToFile, validateMediaUploadFile } from '@/lib/mediaTools';
+import {
+  captureVideoFrameToFile,
+  getCachedVideoPosterSnapshot,
+  hasRealVideoPosterUrl,
+  requestVideoPosterSnapshot,
+  validateMediaUploadFile,
+} from '@/lib/mediaTools';
 import {
   enqueueNodeMutation,
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenEdgeData, LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
+import type {
+  LumenEdge,
+  LumenEdgeData,
+  LumenMediaNode,
+  NodeModality,
+  PinColor,
+} from '@/types/canvas';
 
 export type { VideoMode, VideoRatio, VideoResolution };
+
+const EMPTY_VIDEO_INCOMING_EDGES: LumenEdge[] = [];
+
+/**
+ * Ephemeral hover-preview `<video>` mounted ONLY while the user hovers a VideoMediaNode card
+ * (`FE-C-P0-4`). Immediately tears down `src` + `load()` on unmount so idle video cards hold
+ * zero Chromium `WebMediaPlayer` decoders in GPU/system memory.
+ */
+function HoverPreviewVideo({
+  src,
+  poster,
+  onMeta,
+}: {
+  src: string;
+  poster?: string;
+  onMeta: (duration: number, videoWidth: number, videoHeight: number) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.getAttribute('src') !== src) {
+      el.src = src;
+    }
+    void el.play().catch(() => {});
+    return () => {
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // ignore decoder teardown errors
+      }
+    };
+  }, [src]);
+
+  return (
+    <video
+      ref={videoRef}
+      poster={poster}
+      preload="auto"
+      autoPlay
+      muted
+      loop
+      playsInline
+      onLoadedMetadata={(e) => {
+        onMeta(
+          e.currentTarget.duration,
+          e.currentTarget.videoWidth,
+          e.currentTarget.videoHeight,
+        );
+      }}
+      className="absolute inset-0 h-full w-full object-cover select-none"
+    />
+  );
+}
 
 const ALLOWED_VIDEO_REF_MODALITIES = VIDEO_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
 const ALL_VIDEO_INDEX_BADGES: readonly NodeModality[] = ['image', 'video', 'audio'];
@@ -333,9 +402,20 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [leftBranchOpen, setLeftBranchOpen] = useState(false);
   const [rightBranchOpen, setRightBranchOpen] = useState(false);
   const videoUrl = data.output?.url || '';
-  const previewSrc = data.output?.thumbnail_url || videoUrl;
+  const rawPosterUrl = data.output?.thumbnail_url || '';
+  const previewSrc = rawPosterUrl || videoUrl;
   const hasVideo = Boolean(previewSrc);
+  const isRealVideo =
+    Boolean(videoUrl) &&
+    (data.output?.mime_type?.startsWith('video/') ||
+      /^blob:/i.test(videoUrl) ||
+      /\.(mp4|mov|webm|m4v)(\?|$)/i.test(videoUrl));
+  const hasRealPoster = hasRealVideoPosterUrl(rawPosterUrl, videoUrl);
   const versions = data.output?.versions ?? [];
+  const rawOutputMeta = data.output as Record<string, unknown> | undefined;
+  const versionsCount =
+    typeof rawOutputMeta?.versions_count === 'number' ? rawOutputMeta.versions_count : undefined;
+  const versionsTrimmed = Boolean(rawOutputMeta?.versions_trimmed);
   const activeVersion = data.output?.active_version ?? versions.length;
   const activeVerItem =
     versions.find((v) => v.version === activeVersion) ?? versions[versions.length - 1];
@@ -395,25 +475,95 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [polishing, setPolishing] = useState(false);
   const [prePolishPrompt, setPrePolishPrompt] = useState<string | null>(null);
   const [continuingLastFrame, setContinuingLastFrame] = useState(false);
+  const promptDirtyRef = useRef(false);
+  const localPromptRef = useRef(data.prompt ?? '');
+  const latestServerPromptRef = useRef(data.prompt ?? '');
+  localPromptRef.current = localPrompt;
+  latestServerPromptRef.current = data.prompt ?? '';
+
+  const setUserPrompt = (next: string) => {
+    promptDirtyRef.current = true;
+    localPromptRef.current = next;
+    setLocalPrompt(next);
+  };
 
   useEffect(() => {
     return () => {
       if (useRuntimeStore.getState().localEditingNodeId === id) {
         useRuntimeStore.getState().setLocalEditingNodeId(null);
       }
+      if (promptDirtyRef.current && localPromptRef.current !== latestServerPromptRef.current) {
+        promptDirtyRef.current = false;
+        void useCanvasStore.getState().updateNodeData(id, { prompt: localPromptRef.current });
+      }
     };
   }, [id]);
 
+  // Poster-first lazy snapshot extraction & hover-only <video> mount (`FE-C-P0-4`)
+  const [extractedPosterUrl, setExtractedPosterUrl] = useState<string | null>(() =>
+    !hasRealPoster && isRealVideo && videoUrl
+      ? (getCachedVideoPosterSnapshot(videoUrl) ?? null)
+      : null,
+  );
+  const [hoverPreviewVideo, setHoverPreviewVideo] = useState(false);
+
+  useEffect(() => {
+    if (hasRealPoster || !isRealVideo || !videoUrl) {
+      setExtractedPosterUrl(null);
+      return;
+    }
+    const cached = getCachedVideoPosterSnapshot(videoUrl);
+    if (cached !== undefined) {
+      setExtractedPosterUrl(cached);
+      return;
+    }
+    let cancelled = false;
+    void requestVideoPosterSnapshot(videoUrl).then((snap) => {
+      if (!cancelled) {
+        setExtractedPosterUrl(snap);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasRealPoster, isRealVideo, videoUrl]);
+
+  useEffect(() => {
+    if (dragging || isLowDetail) {
+      setHoverPreviewVideo(false);
+    }
+  }, [dragging, isLowDetail]);
+
+  const effectivePosterUrl = hasRealPoster
+    ? rawPosterUrl
+    : extractedPosterUrl || (!isRealVideo ? previewSrc : '');
+
   const upstreamRefs = useUpstreamNodeRefs(id, true);
-  const upstreamVideoFrameSig = useCanvasStore((s) => {
+  const incomingEdges = useCanvasStore(
+    (s) => s.incomingEdgesByTarget[id] ?? EMPTY_VIDEO_INCOMING_EDGES,
+  );
+  const incomingGraphMetaVersion = useCanvasStore((s) =>
+    (s.incomingEdgesByTarget[id]?.length ?? 0) > 0 ? s.graphMetaVersion : -1,
+  );
+  const upstreamVideoFrameSig = useMemo(() => {
+    void incomingGraphMetaVersion;
+    if (incomingEdges.length === 0) return '';
+    let slottedEdges: LumenEdge[] | null = null;
+    for (let i = 0; i < incomingEdges.length; i += 1) {
+      const slot = incomingEdges[i].data?.slot;
+      if (slot === 'first_frame' || slot === 'last_frame') {
+        if (!slottedEdges) slottedEdges = [];
+        slottedEdges.push(incomingEdges[i]);
+      }
+    }
+    if (!slottedEdges) return '';
+    const nodes = useCanvasStore.getState().nodes;
     let sig = '';
-    for (let i = 0; i < s.edges.length; i += 1) {
-      const e = s.edges[i];
-      if (e.target !== id) continue;
+    for (let i = 0; i < slottedEdges.length; i += 1) {
+      const e = slottedEdges[i];
       const slot = e.data?.slot;
-      if (slot !== 'first_frame' && slot !== 'last_frame') continue;
-      for (let j = 0; j < s.nodes.length; j += 1) {
-        const n = s.nodes[j];
+      for (let j = 0; j < nodes.length; j += 1) {
+        const n = nodes[j];
         if (n.id === e.source && n.type === 'mediaNode' && n.data.modality === 'video') {
           sig += `${e.id}:${slot}:${n.data.output?.last_frame_url ?? ''}:${n.data.output?.thumbnail_url ?? ''}:${n.data.output?.url ?? ''}|`;
           break;
@@ -421,7 +571,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       }
     }
     return sig;
-  });
+  }, [incomingEdges, incomingGraphMetaVersion]);
 
   const hasSlottedIncomingKeyframe = useMemo(
     () =>
@@ -484,6 +634,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   useEffect(() => {
     setVideoDuration(0);
+    setHoverPreviewVideo(false);
   }, [videoUrl]);
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
@@ -522,14 +673,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   } = useNodeMention({
     nodeId: id,
     localPrompt,
-    setLocalPrompt,
+    setLocalPrompt: setUserPrompt,
     promptInputRef,
     allowedModalities: ALLOWED_VIDEO_REF_MODALITIES,
   });
 
   const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
-    getCurrentPrompt: () => localPrompt,
-    onTranscript: setLocalPrompt,
+    getCurrentPrompt: () => localPromptRef.current,
+    onTranscript: setUserPrompt,
     focusElement: () => promptInputRef.current?.focus(),
   });
 
@@ -541,7 +692,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
-      setLocalPrompt(data.prompt ?? '');
+      const serverPrompt = data.prompt ?? '';
+      promptDirtyRef.current = false;
+      localPromptRef.current = serverPrompt;
+      setLocalPrompt(serverPrompt);
     }
   }, [data.prompt]);
 
@@ -660,9 +814,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [anyMenuOpen, id, setAtMatch]);
 
   const pinColors = resolveNodePinColors(data);
-  const isRealVideo =
-    Boolean(videoUrl) &&
-    (data.output?.mime_type?.startsWith('video/') || /\.(mp4|mov|webm)(\?|$)/i.test(videoUrl));
 
   const activeRatioSpec = getVideoRatioSpec(ratio);
   const displayCardSize =
@@ -1540,7 +1691,19 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传视频中...' });
       const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const nextVer = versions.length + 1;
+      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
+      const curOutput =
+        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
+      const curVersions = curOutput?.versions ?? versions;
+      const prevCount = curOutput?.versions_count ?? 0;
+      const maxVer = Math.max(
+        curOutput?.versions_max_version ?? 0,
+        prevCount,
+        curOutput?.active_version ?? 0,
+        ...curVersions.map((v) => v.version ?? 0),
+        curVersions.length,
+      );
+      const nextVer = maxVer + 1;
       const newVerItem = {
         version: nextVer,
         prompt: `本地上传: ${file.name}`,
@@ -1561,7 +1724,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           is_uploaded: true,
         },
         output: {
-          ...data.output,
+          ...curOutput,
           asset_id: uploaded.id,
           url: uploaded.url,
           thumbnail_url: uploaded.thumbnail_url,
@@ -1570,7 +1733,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           resolution,
           is_draft: false,
           active_version: nextVer,
-          versions: [...versions, newVerItem],
+          active_version_id: null,
+          versions: [...curVersions, newVerItem],
+          versions_count: Math.max(prevCount, curVersions.length) + 1,
+          versions_max_version: nextVer,
         },
       });
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
@@ -1654,6 +1820,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       message: `正在基于样片升清至 ${targetLabel} 正式版...`,
     });
     try {
+      promptDirtyRef.current = false;
       setResolution(targetRes);
       await updateNodeData(id, {
         executionMode: 'manual',
@@ -1796,6 +1963,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       message: t.canvas.directGenerating,
     });
     try {
+      promptDirtyRef.current = false;
       await updateNodeData(id, {
         executionMode: 'manual',
         prompt: promptToRun,
@@ -1837,6 +2005,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (res.polished_prompt?.trim()) {
         const polished = res.polished_prompt.trim();
         setPrePolishPrompt(raw);
+        promptDirtyRef.current = false;
+        localPromptRef.current = polished;
         setLocalPrompt(polished);
         void updateNodeData(id, { prompt: polished });
         showToast('已扩写润色镜头提示词，可点击「撤回」恢复原文', 'success');
@@ -1851,6 +2021,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleUndoPolish = () => {
     if (prePolishPrompt === null) return;
+    promptDirtyRef.current = false;
+    localPromptRef.current = prePolishPrompt;
     setLocalPrompt(prePolishPrompt);
     void updateNodeData(id, { prompt: prePolishPrompt });
     setPrePolishPrompt(null);
@@ -1863,7 +2035,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
     setContinuingLastFrame(true);
     try {
-      const safeFallbackImg = data.output?.thumbnail_url || (!isRealVideo ? previewSrc : '');
+      const safeFallbackImg = hasRealPoster ? rawPosterUrl : (!isRealVideo ? previewSrc : '');
       let resolvedFrameUrl = data.output?.last_frame_url || '';
       if (!resolvedFrameUrl && isRealVideo && videoUrl) {
         showToast('正在提取本段尾帧...', 'info');
@@ -1939,7 +2111,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
   };
 
-  const ctxMenuPortal = (
+  const ctxMenuPortal = ctxMenuPos ? (
     <NodeContextMenuPortal
       nodeId={id}
       ctxMenuRef={ctxMenuRef}
@@ -2030,7 +2202,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ) : undefined
       }
     />
-  );
+  ) : null;
 
   // Low-zoom LOD card
   if (
@@ -2040,7 +2212,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !leftBranchOpen &&
     !rightBranchOpen
   ) {
-    const lodThumb = data.output?.thumbnail_url || (!isRealVideo ? previewSrc : '');
+    const lodThumb = effectivePosterUrl;
     return (
       <div
         ref={nodeRootRef}
@@ -2067,6 +2239,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           <img
             src={lodThumb}
             alt={data.title || 'Video'}
+            loading="lazy"
+            decoding="async"
             draggable={false}
             className="h-full w-full rounded-[11px] object-cover select-none"
           />
@@ -2106,15 +2280,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         }}
       />
 
-      {/* Top Action Bar (only mounted when video media exists) */}
-      <NodeToolbar
-        isVisible={toolbarPresence.mounted && !dragging}
-        position={Position.Top}
-        align="center"
-        offset={34}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan"
-      >
+      {/* Top Action Bar (conditionally mounted with explicit isVisible) */}
+      {toolbarPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Top}
+          align="center"
+          offset={34}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -2209,6 +2384,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           />
         </div>
       </NodeToolbar>
+      )}
 
       {/* External Header Row Above Card */}
       <NodeHeaderBar
@@ -2228,6 +2404,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         progress={progress}
         status={status}
         versions={versions}
+        versionsCount={versionsCount}
+        versionsTrimmed={versionsTrimmed}
         activeVersion={activeVersion}
         versionMenuOpen={versionMenuOpen}
         setVersionMenuOpen={setVersionMenuOpen}
@@ -2283,6 +2461,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
         <div
           style={{ width: displayCardSize.w, height: displayCardSize.h }}
+          onMouseEnter={(e) => {
+            if (isRealVideo && hasVideo && e.buttons === 0 && !dragging) {
+              setHoverPreviewVideo(true);
+            }
+          }}
+          onMouseLeave={() => {
+            if (hoverPreviewVideo) {
+              setHoverPreviewVideo(false);
+            }
+          }}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -2344,52 +2532,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
           {hasVideo ? (
             <>
-              {isRealVideo ? (
-                <video
-                  src={videoUrl}
-                  poster={data.output?.thumbnail_url || undefined}
-                  preload="metadata"
-                  muted
-                  loop
-                  playsInline
-                  onLoadedMetadata={(e) => {
-                    const dur = e.currentTarget.duration;
-                    if (Number.isFinite(dur) && dur > 0) {
-                      setVideoDuration(dur);
-                    }
-                    const nw = e.currentTarget.videoWidth;
-                    const nh = e.currentTarget.videoHeight;
-                    if (nw > 0 && nh > 0) {
-                      const fitted = fitNaturalMediaDims(nw, nh, { w: 336, h: 189 });
-                      if (
-                        !naturalSize ||
-                        Math.abs(naturalSize.w - fitted.w) > 2 ||
-                        Math.abs(naturalSize.h - fitted.h) > 2
-                      ) {
-                        setNaturalSize(fitted);
-                      }
-                      if (
-                        !data.cardWidth ||
-                        !data.cardHeight ||
-                        Math.abs(data.cardWidth - fitted.w) > 2 ||
-                        Math.abs(data.cardHeight - fitted.h) > 2
-                      ) {
-                        persistNodeSize(id, fitted.w, fitted.h, { recordHistory: false });
-                      }
-                    }
-                  }}
-                  onMouseEnter={(e) => {
-                    if (e.buttons !== 0) return;
-                    void e.currentTarget.play().catch(() => {});
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.pause();
-                  }}
-                  className="h-full w-full object-cover select-none"
-                />
-              ) : (
+              {effectivePosterUrl ? (
                 <img
-                  src={previewSrc}
+                  src={effectivePosterUrl}
                   alt={data.title || 'Video'}
                   loading="lazy"
                   decoding="async"
@@ -2418,6 +2563,40 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   }}
                   className="h-full w-full object-cover select-none"
                 />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center bg-black/80">
+                  <Video className="h-8 w-8 text-white/40" strokeWidth={1.5} />
+                </div>
+              )}
+
+              {isRealVideo && hoverPreviewVideo && !dragging && (
+                <HoverPreviewVideo
+                  src={videoUrl}
+                  poster={effectivePosterUrl || undefined}
+                  onMeta={(dur, nw, nh) => {
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setVideoDuration(dur);
+                    }
+                    if (nw > 0 && nh > 0) {
+                      const fitted = fitNaturalMediaDims(nw, nh, { w: 336, h: 189 });
+                      if (
+                        !naturalSize ||
+                        Math.abs(naturalSize.w - fitted.w) > 2 ||
+                        Math.abs(naturalSize.h - fitted.h) > 2
+                      ) {
+                        setNaturalSize(fitted);
+                      }
+                      if (
+                        !data.cardWidth ||
+                        !data.cardHeight ||
+                        Math.abs(data.cardWidth - fitted.w) > 2 ||
+                        Math.abs(data.cardHeight - fitted.h) > 2
+                      ) {
+                        persistNodeSize(id, fitted.w, fitted.h, { recordHistory: false });
+                      }
+                    }
+                  }}
+                />
               )}
 
               {canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy && (
@@ -2428,14 +2607,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     e.stopPropagation();
                     fileUploadInputRef.current?.click();
                   }}
-                  className="lumen-node-hover-ui nodrag pointer-events-none absolute top-2 right-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-white/15 bg-black/65 px-2 py-1 text-[11px] font-medium text-white opacity-0 backdrop-blur-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-black/80 cursor-pointer"
+                  className="lumen-node-hover-ui nodrag pointer-events-none absolute top-2 right-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-white/15 bg-black/75 px-2 py-1 text-[11px] font-medium text-white opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-black/85 cursor-pointer"
                 >
                   <Upload className="h-3 w-3" strokeWidth={1.75} />
                   <span>替换</span>
                 </button>
               )}
 
-              <span className="pointer-events-none absolute bottom-2 left-2 z-10 rounded-[6px] border border-white/15 bg-black/65 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-sm">
+              <span className="pointer-events-none absolute bottom-2 left-2 z-10 rounded-[6px] border border-white/15 bg-black/75 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white">
                 ▶ {data.output?.resolution || resolution} · {displayDurationLabel}
               </span>
 
@@ -2449,7 +2628,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       void handleDraftUpscale('1080p');
                     }}
                     title="基于当前 480p 样片直接升清为 1080p 正式版（保持构图与运镜一致，样片 14 天内有效）"
-                    className="inline-flex items-center gap-1 rounded-full border border-accent/45 bg-accent/90 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm backdrop-blur-sm transition-colors hover:bg-accent cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-full border border-accent/45 bg-accent/95 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm transition-colors hover:bg-accent cursor-pointer"
                   >
                     <Sparkles className="h-3 w-3 shrink-0" strokeWidth={2} />
                     <span>升清 1080p</span>
@@ -2462,7 +2641,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       void handleDraftUpscale('4k');
                     }}
                     title="基于当前 480p 样片直接升清为 4K 超清正式版（4K 并发限 1，样片 14 天内有效）"
-                    className="inline-flex items-center gap-1 rounded-full border border-white/25 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm backdrop-blur-sm transition-colors hover:border-accent/60 hover:bg-black/90 cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-full border border-white/25 bg-black/80 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm transition-colors hover:border-accent/60 hover:bg-black/90 cursor-pointer"
                   >
                     <span>升清 4K</span>
                   </button>
@@ -2473,7 +2652,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     type="button"
                     disabled
                     title="样片已超 14 天有效期"
-                    className="inline-flex cursor-not-allowed items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/50 backdrop-blur-sm"
+                    className="inline-flex cursor-not-allowed items-center gap-1 rounded-full border border-white/15 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white/55"
                   >
                     <span>样片已过期</span>
                   </button>
@@ -2485,7 +2664,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       handlePromoteDraftTo1080p();
                     }}
                     title="样片已超 14 天有效期，可切换为 1080p 重新生成正式片"
-                    className="rounded-[6px] border border-white/20 bg-black/70 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-sm transition-colors hover:bg-black/85 cursor-pointer"
+                    className="rounded-[6px] border border-white/20 bg-black/75 px-2 py-1 text-[11px] font-medium text-white transition-colors hover:bg-black/85 cursor-pointer"
                   >
                     重跑 1080P
                   </button>
@@ -2504,7 +2683,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       e.stopPropagation();
                       handlePromoteDraftTo1080p();
                     }}
-                    className="nodrag absolute right-2 bottom-2 z-20 rounded-[6px] border border-white/20 bg-black/70 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-sm transition-colors hover:bg-black/85 cursor-pointer"
+                    className="nodrag absolute right-2 bottom-2 z-20 rounded-[6px] border border-white/20 bg-black/75 px-2 py-1 text-[11px] font-medium text-white transition-colors hover:bg-black/85 cursor-pointer"
                   >
                     升级正式片 1080P
                   </button>
@@ -2532,10 +2711,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
           {isBusy && (
             <div
-              className={`pointer-events-none absolute right-2 bottom-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] px-2 py-1 text-[11px] font-medium tabular-nums backdrop-blur-sm ${
+              className={`pointer-events-none absolute right-2 bottom-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] px-2 py-1 text-[11px] font-medium tabular-nums ${
                 hasVideo
-                  ? 'border border-white/15 bg-black/65 text-white'
-                  : 'border border-line bg-elevated/90 text-accent shadow-lm-sm'
+                  ? 'border border-white/15 bg-black/75 text-white'
+                  : 'border border-line bg-elevated/95 text-accent shadow-lm-sm'
               }`}
             >
               <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.75} />
@@ -2544,7 +2723,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           )}
 
           {status === 'failed' && !isBusy && (
-            <div className="nodrag absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/35 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm backdrop-blur-sm">
+            <div className="nodrag absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/35 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm">
               <span className="truncate">{runtime?.message || data.output?.error || '生成失败'}</span>
               {canMutateNode && (
                 <button
@@ -2568,15 +2747,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         </div>
       </div>
 
-      {/* Bottom Parameter Console */}
-      <NodeToolbar
-        isVisible={bottomComposerPresence.mounted && !dragging}
-        position={Position.Bottom}
-        align="center"
-        offset={14}
-        style={{ zIndex: 1020 }}
-        className="lumen-node-hover-ui nodrag nopan nowheel"
-      >
+      {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
+      {bottomComposerPresence.mounted && !dragging && (
+        <NodeToolbar
+          isVisible
+          position={Position.Bottom}
+          align="center"
+          offset={14}
+          style={{ zIndex: 1020 }}
+          className="lumen-node-hover-ui nodrag nopan nowheel"
+        >
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -2649,6 +2829,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   if (useRuntimeStore.getState().localEditingNodeId === id) {
                     setLocalEditingNodeId(null);
                   }
+                  promptDirtyRef.current = false;
                   if (localPrompt !== (data.prompt ?? '')) {
                     void updateNodeData(id, { prompt: localPrompt });
                   }
@@ -3085,6 +3266,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           </div>
         </div>
       </NodeToolbar>
+      )}
 
       {ctxMenuPortal}
     </div>

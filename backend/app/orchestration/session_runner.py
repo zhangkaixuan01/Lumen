@@ -30,11 +30,11 @@ from pydantic_ai.messages import (
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 import app.agents.aliases as _aliases_mod
 import app.providers.deepseek.llm as _ds_llm
-from app.agents.aliases import AliasRegistry, sanitize_reply_aliases
+from app.agents.aliases import AliasRegistry, is_group_node, sanitize_reply_aliases
 from app.agents.canvas_agent import _emit_step, build_unified_canvas_agent
 from app.agents.canvas_ops import summarize_changeset
 from app.agents.character_cards import (
@@ -77,9 +77,10 @@ from app.agents.turn_intent import (
     log_turn_intent,
 )
 from app.core.client_ip import get_current_client_ip
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.pricing import calculate_actual_cost_cny, estimate_tokens_from_text
-from app.core.redis import get_arq_pool
+from app.core.redis import get_arq_pool, load_run_messages_checkpoint, set_task_cancelled
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
@@ -1273,6 +1274,9 @@ async def _conclude_run(
                 "entity_links": entity_links,
             },
         )
+        msg.metadata_json["estimated_tokens"] = estimate_tokens_from_text(
+            _format_folded_assistant_message(msg)
+        )
         db.add(msg)
         await db.commit()
         msg_id = msg.id
@@ -1519,15 +1523,13 @@ async def run_canvas_agent_session(
 
     run_id = str(run.id)
 
-    # Fresh status check BEFORE acquiring lease so terminal runs are never resurrected!
-    fresh_entry = await db.scalar(
-        select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-    )
-    if fresh_entry is None:
+    # Lightweight status check BEFORE acquiring lease so terminal runs are never resurrected
+    # without fetching multi-MB `AgentRun.state` JSONB prematurely.
+    fresh_status = await db.scalar(select(AgentRun.status).where(AgentRun.id == run_id))
+    if fresh_status is None:
         return {"status": "not_found", "run_id": run_id}
-    if fresh_entry.status in TERMINAL_RUN_STATUSES:
-        return {"status": fresh_entry.status, "run_id": run_id}
-    run = fresh_entry
+    if fresh_status in TERMINAL_RUN_STATUSES:
+        return {"status": str(fresh_status), "run_id": run_id}
 
     lease_owner = str(uuid.uuid4())
     acquired = await _ar.acquire_run_lease(run_id, lease_owner, ttl_seconds=90)
@@ -1574,14 +1576,28 @@ async def run_canvas_agent_session(
             locked_r.state = state
             locked_r.status = "running"
             flag_modified(locked_r, "state")
+            locked_goal = locked_r.goal
+            locked_canvas_id = locked_r.canvas_id
+            locked_thread_id = locked_r.thread_id
             await init_db.commit()
 
         if is_pg:
-            run = (
-                await db.scalar(
-                    select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-                )
-            ) or run
+            # Sync in-memory `run` attributes without dirtying the ORM row or issuing a 3rd full
+            # `SELECT * FROM agent_runs` round-trip.
+            try:
+                set_committed_value(run, "status", "running")
+                set_committed_value(run, "state", state)
+                set_committed_value(run, "goal", locked_goal)
+                set_committed_value(run, "canvas_id", locked_canvas_id)
+                set_committed_value(run, "thread_id", locked_thread_id)
+            except Exception:
+                run = (
+                    await db.scalar(
+                        select(AgentRun)
+                        .where(AgentRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ) or run
 
         run_cfg = dict(state.get("run_config") or {})
         req_uid = requester_user_id or run_cfg.get("requester_user_id")
@@ -1677,16 +1693,6 @@ async def run_canvas_agent_session(
             or (run.state or {}).get("client_ip")
             or get_current_client_ip()
         )
-        audit_stack.enter_context(
-            audit_scope(
-                user_id=req_uid,
-                canvas_id=run.canvas_id,
-                thread_id=run.thread_id,
-                run_id=run_id,
-                client_ip=client_ip,
-                user_provider_credentials=user_creds,
-            )
-        )
         user_prefs = dict(user.preferences or {}) if user else {}
         canvas_settings = dict(canvas.settings or {}) if canvas else {}
         folder: CanvasFolder | None = None
@@ -1696,6 +1702,19 @@ async def run_canvas_agent_session(
                 .where(CanvasFolder.id == canvas.folder_id)
                 .execution_options(populate_existing=True)
             )
+        audit_stack.enter_context(
+            audit_scope(
+                user_id=req_uid,
+                canvas_id=run.canvas_id,
+                thread_id=run.thread_id,
+                run_id=run_id,
+                client_ip=client_ip,
+                user_provider_credentials=user_creds,
+                preloaded_user=user,
+                preloaded_canvas=canvas,
+                preloaded_folder=folder,
+            )
+        )
         user_memories: list[dict[str, Any]] = list(user_prefs.get("memories") or [])
         folder_memories: list[dict[str, Any]] = (
             list((folder.settings or {}).get("memories") or []) if folder is not None else []
@@ -1925,10 +1944,12 @@ async def run_canvas_agent_session(
                 restore_status = "completed"
 
             # Commit restored status WHILE still holding the Redis lease, THEN release lease!
+            is_terminal_restore = restore_status == "completed"
             still_owner, _ = await _persist_run_state(
                 run_id,
                 deps,
-                messages=messages_to_persist,
+                messages=None if is_terminal_restore else messages_to_persist,
+                prune_messages=is_terminal_restore,
                 lease_epoch=lease_epoch,
                 new_status=restore_status,
             )
@@ -1996,6 +2017,20 @@ async def run_canvas_agent_session(
         compact_spec = resolve_compact_spec(agent_model, settings=models.settings)
 
         saved_messages_json = state.get("messages_json")
+        if not saved_messages_json and (
+            state.get("messages_checkpoint_in_redis") or resume_reason is not None
+        ):
+            raw_cp_epoch = state.get("messages_checkpoint_epoch")
+            cp_epoch = int(raw_cp_epoch) if raw_cp_epoch is not None else None
+            raw_cp_token = state.get("messages_checkpoint_token")
+            cp_token = (
+                str(raw_cp_token).strip()
+                if raw_cp_token is not None and str(raw_cp_token).strip()
+                else None
+            )
+            saved_messages_json = await load_run_messages_checkpoint(
+                run_id, epoch=cp_epoch, token=cp_token
+            )
         restored_history: list[ModelMessage] = []
         excl_msg_ids: set[str] = set()
         usage_meta: dict[str, Any] = {
@@ -2154,7 +2189,9 @@ async def run_canvas_agent_session(
         user_prompt_input: Any
         eff_canvas_id = canvas.id if canvas is not None else run.canvas_id
         if saved_messages_json:
-            restored_history = list(ModelMessagesTypeAdapter.validate_json(saved_messages_json))
+            restored_history = list(
+                await asyncio.to_thread(ModelMessagesTypeAdapter.validate_json, saved_messages_json)
+            )
             if restored_history and isinstance(restored_history[-1], ModelResponse):
                 dangling_calls = [
                     p for p in restored_history[-1].parts if isinstance(p, ToolCallPart)
@@ -2907,6 +2944,16 @@ async def run_canvas_agent_session(
             for qs in queued_steers_now:
                 if qs.get("message_id"):
                     excl_msg_ids.add(str(qs["message_id"]))
+            preloaded_titles: dict[str, str] = {}
+            preloaded_grp_ids: set[str] = set()
+            for _en in existing_nodes:
+                if is_group_node(_en):
+                    preloaded_grp_ids.add(_en.id)
+                _t = (
+                    _en.title or ("新建组" if is_group_node(_en) else _en.node_type) or ""
+                ).strip()
+                if _t:
+                    preloaded_titles[_en.id] = _t
             restored_history, usage_meta = await build_thread_history_messages(
                 db=db,
                 canvas=canvas,
@@ -2919,6 +2966,8 @@ async def run_canvas_agent_session(
                 precompact_tokens=compact_spec["precompact_tokens"],
                 hard_compact_tokens=compact_spec["hard_tokens"],
                 keep_recent_tokens=compact_spec["keep_recent_tokens"],
+                preloaded_node_titles=preloaded_titles,
+                preloaded_group_ids=preloaded_grp_ids,
             )
             history_prefix_len = len(restored_history)
             run_extra_state["history_prefix_len"] = history_prefix_len
@@ -3219,6 +3268,9 @@ async def run_canvas_agent_session(
                 "selected_node_ids": list(deps.selected_node_ids[:20]),
             },
             params=turn_audit_params,
+            preloaded_user=user,
+            preloaded_canvas=canvas,
+            preloaded_folder=folder,
         )
 
         is_replaced_turn = resume_reason == "approval_replaced"
@@ -3472,6 +3524,9 @@ async def run_canvas_agent_session(
                                 if deps.cost.is_exhausted():
                                     deps.suspend_reason = "budget_exhausted"
                                     break
+                                # Release any clean read-only PG transaction BEFORE every LLM
+                                # streaming or non-streaming call so no connection idles in tx.
+                                await release_readonly_tx(db)
                                 try:
                                     hist_ref = agent_run.ctx.state.message_history
                                     if hist_ref:
@@ -3491,10 +3546,19 @@ async def run_canvas_agent_session(
                                     await _sync_usage(agent_run, attempt_start_hist_len)
                                     wrapup_state["downgrade_next"] = False
                                     all_msgs = list(agent_run.all_messages())
+                                    if lease_lost.is_set():
+                                        turn_audit_status = "cancelled"
+                                        turn_audit_outcome = "lease_superseded"
+                                        turn_audit_output_text = (
+                                            final_output_text or throttler.accumulated_text
+                                        )
+                                        return {"status": "lease_superseded", "run_id": run_id}
                                     if (
                                         all_msgs
                                         and isinstance(all_msgs[-1], ModelResponse)
-                                        and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
+                                        and any(
+                                            isinstance(p, ToolCallPart) for p in all_msgs[-1].parts
+                                        )
                                     ):
                                         still_owner, _ = await _persist_run_state(
                                             run_id,
@@ -3505,6 +3569,7 @@ async def run_canvas_agent_session(
                                             extra_state=run_extra_state,
                                         )
                                         if not still_owner:
+                                            lease_lost.set()
                                             turn_audit_status = "cancelled"
                                             turn_audit_outcome = "lease_superseded"
                                             turn_audit_output_text = (
@@ -3524,10 +3589,19 @@ async def run_canvas_agent_session(
                                 if not can_stream:
                                     await _sync_usage(agent_run, attempt_start_hist_len)
                                     all_msgs = list(agent_run.all_messages())
+                                    if lease_lost.is_set():
+                                        turn_audit_status = "cancelled"
+                                        turn_audit_outcome = "lease_superseded"
+                                        turn_audit_output_text = (
+                                            final_output_text or throttler.accumulated_text
+                                        )
+                                        return {"status": "lease_superseded", "run_id": run_id}
                                     if (
                                         all_msgs
                                         and isinstance(all_msgs[-1], ModelResponse)
-                                        and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
+                                        and any(
+                                            isinstance(p, ToolCallPart) for p in all_msgs[-1].parts
+                                        )
                                     ):
                                         still_owner, _ = await _persist_run_state(
                                             run_id,
@@ -3538,6 +3612,7 @@ async def run_canvas_agent_session(
                                             extra_state=run_extra_state,
                                         )
                                         if not still_owner:
+                                            lease_lost.set()
                                             turn_audit_status = "cancelled"
                                             turn_audit_outcome = "lease_superseded"
                                             turn_audit_output_text = (
@@ -4429,11 +4504,25 @@ async def run_canvas_agent_session(
                             )
                         ).all()
                     )
-                    for pt in select_approval_scoped_tasks(wa_pending):
+                    wa_scoped = select_approval_scoped_tasks(wa_pending)
+                    wa_target_nids = list(
+                        dict.fromkeys(
+                            str(pt.target_node_id) for pt in wa_scoped if pt.target_node_id
+                        )
+                    )
+                    wa_nodes_by_id: dict[str, CanvasNode] = {}
+                    if wa_target_nids:
+                        wa_node_rows = (
+                            await sdb.scalars(
+                                select(CanvasNode).where(CanvasNode.id.in_(wa_target_nids))
+                            )
+                        ).all()
+                        wa_nodes_by_id = {n.id: n for n in wa_node_rows}
+                    for pt in wa_scoped:
                         pt.status = "cancelled"
                         wa_cancelled_tasks.append(pt)
                         if pt.target_node_id:
-                            nd_r = await sdb.get(CanvasNode, pt.target_node_id)
+                            nd_r = wa_nodes_by_id.get(str(pt.target_node_id))
                             if nd_r is not None and nd_r.status in ("needs_review", "queued"):
                                 out_r = dict(nd_r.output or {})
                                 nd_r.status = (
@@ -4517,6 +4606,10 @@ async def run_canvas_agent_session(
                         ),
                     )
                 for pt in wa_cancelled_tasks:
+                    try:
+                        await set_task_cancelled(pt.id)
+                    except Exception:
+                        pass
                     await _safe_publish(
                         run.canvas_id,
                         CanvasEvent(

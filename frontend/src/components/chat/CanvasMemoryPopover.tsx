@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -805,7 +806,9 @@ export function MemoryTierListEditor({
 
 const EMPTY_MEMORIES: CanvasMemoryItem[] = [];
 
-export function CanvasMemoryPopover({ readOnly }: { readOnly?: boolean } = {}) {
+export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
+  readOnly,
+}: { readOnly?: boolean } = {}) {
   const [open, setOpen] = useState(false);
   const [activeScope, setActiveScope] = useState<MemoryScope>('canvas');
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({
@@ -1096,4 +1099,4 @@ export function CanvasMemoryPopover({ readOnly }: { readOnly?: boolean } = {}) {
         )}
     </>
   );
-}
+});

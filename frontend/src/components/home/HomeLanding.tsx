@@ -31,14 +31,13 @@ import { HomeAuroraCanvas } from '@/components/home/HomeAuroraCanvas';
 import { Button, Skeleton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { fetchCanvases, updateUserPreferencesApi } from '@/lib/api';
-import { continuePromptIntoCanvas } from '@/lib/continueToCanvas';
 import { formatRelativeTime, getCanvasCoverGradient } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { preloadCanvasStudioChunks, scheduleIdleStudioPreload } from '@/lib/preloadStudio';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
@@ -73,11 +72,11 @@ function formatFileSizeShort(bytes: number): string {
 }
 
 export function HomeLanding() {
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
-  const enterAuth = useCanvasStore((s) => s.enterAuth);
-  const createAndOpenCanvas = useCanvasStore((s) => s.createAndOpenCanvas);
-  const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
-  const openingCanvasId = useCanvasStore((s) => s.openingCanvasId);
+  const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
+  const enterAuth = useNavigationStore((s) => s.enterAuth);
+  const createAndOpenCanvas = useNavigationStore((s) => s.createAndOpenCanvas);
+  const openCanvasInWorkspace = useNavigationStore((s) => s.openCanvasInWorkspace);
+  const openingCanvasId = useNavigationStore((s) => s.openingCanvasId);
 
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
@@ -108,6 +107,8 @@ export function HomeLanding() {
   const [dragOverCard, setDragOverCard] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  const attachedItemsRef = useRef<HomeAttachmentItem[]>(attachedItems);
+  attachedItemsRef.current = attachedItems;
   const liveObjectUrlsRef = useRef<Set<string>>(new Set());
   const attachedFiles = useMemo(() => attachedItems.map((it) => it.file), [attachedItems]);
   const lightboxItems = useMemo<MediaLightboxItem[]>(
@@ -353,13 +354,30 @@ export function HomeLanding() {
         : `思考 · ${activeThinkingOption.shortLabel}`;
 
   const removeAttachmentById = useCallback((targetId: string) => {
-    setAttachedItems((prev) => {
-      const hit = prev.find((it) => it.id === targetId);
-      if (hit) {
-        URL.revokeObjectURL(hit.objectUrl);
-        liveObjectUrlsRef.current.delete(hit.objectUrl);
+    const prev = attachedItemsRef.current;
+    const hit = prev.find((it) => it.id === targetId);
+    if (!hit) return;
+    URL.revokeObjectURL(hit.objectUrl);
+    liveObjectUrlsRef.current.delete(hit.objectUrl);
+    const next = prev.filter((it) => it.id !== targetId);
+    attachedItemsRef.current = next;
+    setAttachedItems(next);
+  }, []);
+
+  const hasHomeClearable = prompt.length > 0 || attachedItems.length > 0;
+  const handleClearHomeComposer = useCallback(() => {
+    setPrompt('');
+    const prev = attachedItemsRef.current;
+    if (prev.length > 0) {
+      for (const it of prev) {
+        URL.revokeObjectURL(it.objectUrl);
+        liveObjectUrlsRef.current.delete(it.objectUrl);
       }
-      return prev.filter((it) => it.id !== targetId);
+      attachedItemsRef.current = [];
+      setAttachedItems([]);
+    }
+    requestAnimationFrame(() => {
+      promptInputRef.current?.focus();
     });
   }, []);
 
@@ -377,7 +395,8 @@ export function HomeLanding() {
       }
     }
     if (valid.length > 0) {
-      if (attachedItems.length + valid.length > 6) {
+      const prev = attachedItemsRef.current;
+      if (prev.length + valid.length > 6) {
         const limitMsg =
           locale === 'en'
             ? 'Up to 6 reference files can be attached at once'
@@ -386,10 +405,9 @@ export function HomeLanding() {
               : '最多同时附加 6 个参考素材';
         useRuntimeStore.getState().showToast(limitMsg, 'warning');
       }
-      setAttachedItems((prev) => {
-        const room = Math.max(0, 6 - prev.length);
-        if (room === 0) return prev;
-        const created = valid.slice(0, room).map(({ file, modality }) => {
+      const room = Math.max(0, 6 - prev.length);
+      if (room > 0) {
+        const created: HomeAttachmentItem[] = valid.slice(0, room).map(({ file, modality }) => {
           const objectUrl = URL.createObjectURL(file);
           liveObjectUrlsRef.current.add(objectUrl);
           return {
@@ -399,8 +417,10 @@ export function HomeLanding() {
             modality,
           };
         });
-        return [...prev, ...created];
-      });
+        const next = [...prev, ...created];
+        attachedItemsRef.current = next;
+        setAttachedItems(next);
+      }
     }
   };
 
@@ -450,6 +470,7 @@ export function HomeLanding() {
 
       setSubmitting(true);
       try {
+        const { continuePromptIntoCanvas } = await import('@/lib/continueToCanvas');
         await continuePromptIntoCanvas({
           prompt: trimmed,
           uploadedFiles: attachedFiles,
@@ -625,11 +646,41 @@ export function HomeLanding() {
                   : 'border-line-strong/80 dark:border-white/12'
               }`}
             >
+              {hasHomeClearable && (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleClearHomeComposer();
+                  }}
+                  title={
+                    locale === 'en'
+                      ? 'Clear input'
+                      : locale === 'zh-TW'
+                        ? '清空輸入'
+                        : '清空输入'
+                  }
+                  aria-label={
+                    locale === 'en'
+                      ? 'Clear input'
+                      : locale === 'zh-TW'
+                        ? '清空輸入'
+                        : '清空输入'
+                  }
+                  className="absolute top-3 right-3 z-20 inline-flex h-6 w-6 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control/85 hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
+
               {/* Reference Media Visual Thumbnails (Click to Enlarge) */}
               {attachedItems.length > 0 && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="mb-3 flex flex-wrap items-center gap-2.5 cursor-default"
+                  className={`mb-3 flex flex-wrap items-center gap-2.5 cursor-default ${
+                    hasHomeClearable ? 'pr-7' : ''
+                  }`}
                 >
                   {attachedItems.map((item, fIdx) => (
                     <div key={item.id} className="group/att relative shrink-0">
@@ -749,7 +800,9 @@ export function HomeLanding() {
                   onCompositionEnd={() => setIsComposing(false)}
                   placeholder={attachedFiles.length > 0 ? attachedPlaceholder : undefined}
                   aria-label={t.home.inputAria}
-                  className="relative z-10 block max-h-[168px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent p-0 text-[15px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint"
+                  className={`relative z-10 block max-h-[168px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent p-0 text-[15px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint ${
+                    hasHomeClearable ? 'pr-7' : ''
+                  }`}
                 />
               </div>
 

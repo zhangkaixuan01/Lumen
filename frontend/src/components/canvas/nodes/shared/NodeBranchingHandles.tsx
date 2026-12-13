@@ -27,115 +27,117 @@ export function NodeBranchMenus({
   rightItems: BranchMenuItem[];
   hideLeftBranch?: boolean;
 }) {
-  const branchUpstreamNode = useCanvasStore((s) => s.branchUpstreamNode);
-  const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
 
   if (!canEditActiveCanvas) return null;
 
   return (
     <>
-      <NodeToolbar
-        isVisible={leftBranchOpen && !hideLeftBranch}
-        position={Position.Left}
-        align="center"
-        offset={34}
-        style={{ zIndex: 1030 }}
-        className="nodrag nopan"
-      >
-        <div
-          data-lumen-popover="left-branch"
-          data-lumen-popover-node={nodeId}
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          className="lumen-anim-popover-left w-[216px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
+      {leftBranchOpen && !hideLeftBranch && (
+        <NodeToolbar
+          isVisible
+          position={Position.Left}
+          align="center"
+          offset={34}
+          style={{ zIndex: 1030 }}
+          className="nodrag nopan"
         >
-          <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
-            接入上游参考
-          </div>
-          <div className="space-y-0.5">
-            {leftItems.map(({ modality, title, desc, Icon }) => (
-              <button
-                key={modality}
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setLeftBranchOpen(false);
-                  branchUpstreamNode(nodeId, modality);
-                }}
-                className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
-              >
-                <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
-                  <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span
-                    style={{ backgroundColor: MODALITY_DOT_COLORS[modality] }}
-                    className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
-                  />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[12px] font-medium leading-snug text-fg">
-                    {title}
+          <div
+            data-lumen-popover="left-branch"
+            data-lumen-popover-node={nodeId}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="lumen-anim-popover-left w-[216px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
+          >
+            <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
+              接入上游参考
+            </div>
+            <div className="space-y-0.5">
+              {leftItems.map(({ modality, title, desc, Icon }) => (
+                <button
+                  key={modality}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLeftBranchOpen(false);
+                    useCanvasStore.getState().branchUpstreamNode(nodeId, modality);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
+                >
+                  <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span
+                      style={{ backgroundColor: MODALITY_DOT_COLORS[modality] }}
+                      className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
+                    />
                   </span>
-                  <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
-                    {desc}
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[12px] font-medium leading-snug text-fg">
+                      {title}
+                    </span>
+                    <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
+                      {desc}
+                    </span>
                   </span>
-                </span>
-              </button>
-            ))}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
-      </NodeToolbar>
+        </NodeToolbar>
+      )}
 
-      <NodeToolbar
-        isVisible={rightBranchOpen}
-        position={Position.Right}
-        align="center"
-        offset={34}
-        style={{ zIndex: 1030 }}
-        className="nodrag nopan"
-      >
-        <div
-          data-lumen-popover="right-branch"
-          data-lumen-popover-node={nodeId}
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          className="lumen-anim-popover-side w-[220px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
+      {rightBranchOpen && (
+        <NodeToolbar
+          isVisible
+          position={Position.Right}
+          align="center"
+          offset={34}
+          style={{ zIndex: 1030 }}
+          className="nodrag nopan"
         >
-          <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
-            衍生下游节点
-          </div>
-          <div className="space-y-0.5">
-            {rightItems.map(({ modality, title, desc, Icon }) => (
-              <button
-                key={modality}
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setRightBranchOpen(false);
-                  branchDownstreamNode(nodeId, modality);
-                }}
-                className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
-              >
-                <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
-                  <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span
-                    style={{ backgroundColor: MODALITY_DOT_COLORS[modality] }}
-                    className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
-                  />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[12px] font-medium leading-snug text-fg">
-                    {title}
+          <div
+            data-lumen-popover="right-branch"
+            data-lumen-popover-node={nodeId}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="lumen-anim-popover-side w-[220px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
+          >
+            <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
+              衍生下游节点
+            </div>
+            <div className="space-y-0.5">
+              {rightItems.map(({ modality, title, desc, Icon }) => (
+                <button
+                  key={modality}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRightBranchOpen(false);
+                    useCanvasStore.getState().branchDownstreamNode(nodeId, modality);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
+                >
+                  <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span
+                      style={{ backgroundColor: MODALITY_DOT_COLORS[modality] }}
+                      className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
+                    />
                   </span>
-                  <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
-                    {desc}
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[12px] font-medium leading-snug text-fg">
+                      {title}
+                    </span>
+                    <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
+                      {desc}
+                    </span>
                   </span>
-                </span>
-              </button>
-            ))}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
-      </NodeToolbar>
+        </NodeToolbar>
+      )}
     </>
   );
 }

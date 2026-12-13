@@ -117,6 +117,30 @@ class NodeUpdate(BaseModel):
     summary: str | None = None
 
 
+class BatchNodePatchItem(NodeUpdate):
+    id: str = Field(..., min_length=1, max_length=64)
+
+
+class BatchNodePatchRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    nodes: list[BatchNodePatchItem] = Field(..., min_length=1, max_length=500)
+
+
+class BatchNodePatchResponse(BaseModel):
+    updated: list[NodeRead] = Field(default_factory=list)
+
+
+class BatchNodeDeleteRequest(BaseModel):
+    node_ids: list[str] = Field(..., min_length=1, max_length=500)
+    force: bool = False
+
+
+class BatchNodeDeleteResponse(BaseModel):
+    deleted_ids: list[str] = Field(default_factory=list)
+    skipped_locked_ids: list[str] = Field(default_factory=list)
+
+
 class NodeRead(BaseModel):
     id: str
     canvas_id: str

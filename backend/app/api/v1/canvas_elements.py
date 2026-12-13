@@ -3,26 +3,39 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.canvas_ops import serialize_node_for_sse
 from app.agents.ops.serializers import normalize_edge_slot, normalize_node_model_spec
-from app.api.deps import can_manage_canvas, cancel_agent_run_in_tx, get_editable_canvas
+from app.api.deps import (
+    can_manage_canvas,
+    cancel_agent_run_in_tx,
+    flush_pending_user_revocations,
+    get_accessible_canvas,
+    get_editable_canvas,
+)
 from app.core.database import get_db
 from app.core.events import CanvasEvent
 from app.core.security import get_current_user
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
-from app.models.task import AgentRun
-from app.models.thread import Thread
+from app.models.task import AgentRun, TaskItem
+from app.models.thread import Message, Thread
 from app.models.user import User
 from app.schemas.canvas import (
+    BatchNodeDeleteRequest,
+    BatchNodeDeleteResponse,
+    BatchNodePatchRequest,
+    BatchNodePatchResponse,
     EdgeCreate,
     EdgeRead,
     EdgeUpdate,
+    MessageRead,
     NodeCreate,
     NodeRead,
     NodeUpdate,
@@ -32,6 +45,238 @@ from app.schemas.canvas import (
 )
 
 router = APIRouter(prefix="/canvases", tags=["canvas-elements"])
+
+_MAX_NODE_VERSIONS = 20
+
+
+def _is_postgres(db: AsyncSession) -> bool:
+    return db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+
+
+def _group_nodes_filter(is_pg: bool) -> Any:
+    """SQL predicate matching group nodes (`node_type == 'group'` OR `config.is_group == true`)."""
+    if is_pg:
+        return or_(
+            CanvasNode.node_type == "group",
+            CanvasNode.config.op("->>")("is_group") == "true",
+        )
+    is_grp_expr = func.json_extract(CanvasNode.config, "$.is_group")
+    return or_(
+        CanvasNode.node_type == "group",
+        is_grp_expr == 1,
+        is_grp_expr == "true",
+    )
+
+
+async def _safe_set_task_cancelled(task_id: str) -> None:
+    if not task_id:
+        return
+    try:
+        from app.core import redis as _redis_mod
+
+        fn = getattr(_redis_mod, "set_task_cancelled", None)
+        if fn is not None:
+            await fn(task_id)
+    except Exception:
+        pass
+
+
+def _coerce_int_version(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _version_entry_key(v: dict[str, Any]) -> str | None:
+    vid = v.get("id")
+    if vid is not None and str(vid).strip():
+        return f"id:{str(vid).strip()}"
+    ver = _coerce_int_version(v.get("version"))
+    if ver is not None:
+        return f"ver:{ver}"
+    raw_ver = v.get("version")
+    if raw_ver is not None and not isinstance(raw_ver, bool):
+        return f"ver:{raw_ver}"
+    asset_id = v.get("asset_id")
+    if asset_id is not None and str(asset_id).strip():
+        return f"ast:{str(asset_id).strip()}"
+    created_at = v.get("created_at")
+    if created_at is not None and str(created_at).strip():
+        return f"ts:{str(created_at).strip()}"
+    return None
+
+
+def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: dict[str, Any]) -> dict[str, Any]:
+    """Merge node `output` while preserving historical versions unless `_replace_versions=True`."""
+    cur = dict(existing_output or {})
+    patch = dict(incoming_output)
+    replace_versions = bool(patch.pop("_replace_versions", False))
+    for meta_key in ("versions_trimmed", "versions_count", "versions_max_version"):
+        cur.pop(meta_key, None)
+        patch.pop(meta_key, None)
+
+    cur_active_ver = _coerce_int_version(cur.get("active_version"))
+    remapped_versions: dict[int, int] = {}
+
+    if "versions" in patch and isinstance(patch["versions"], list):
+        incoming_versions = [dict(v) for v in patch["versions"] if isinstance(v, dict)]
+        if replace_versions:
+            patch["versions"] = incoming_versions[-_MAX_NODE_VERSIONS:]
+        else:
+            existing_versions = [
+                dict(v) for v in list(cur.get("versions") or []) if isinstance(v, dict)
+            ]
+            merged_versions: list[dict[str, Any]] = list(existing_versions)
+            index_by_key: dict[str, int] = {}
+            index_by_ver: dict[int, int] = {}
+            max_existing_ver = 0
+            for idx, ev in enumerate(merged_versions):
+                k = _version_entry_key(ev)
+                if k is not None:
+                    index_by_key[k] = idx
+                ev_ver = _coerce_int_version(ev.get("version"))
+                if ev_ver is not None:
+                    index_by_ver[ev_ver] = idx
+                    if ev_ver > max_existing_ver:
+                        max_existing_ver = ev_ver
+            if max_existing_ver < len(merged_versions):
+                max_existing_ver = len(merged_versions)
+
+            for iv in incoming_versions:
+                k = _version_entry_key(iv)
+                iv_ver = _coerce_int_version(iv.get("version"))
+                matched_by_id = bool(k is not None and k.startswith("id:") and k in index_by_key)
+                pos: int | None = None
+                if k is not None and k in index_by_key:
+                    pos = index_by_key[k]
+                elif iv_ver is not None and iv_ver in index_by_ver:
+                    pos = index_by_ver[iv_ver]
+
+                if pos is not None:
+                    ev = merged_versions[pos]
+                    iv_ts = str(iv.get("created_at") or "").strip()
+                    ev_ts = str(ev.get("created_at") or "").strip()
+                    iv_id = str(iv.get("id") or "").strip()
+                    ev_id = str(ev.get("id") or "").strip()
+                    is_version_collision = (not matched_by_id) and (
+                        (bool(iv_id) and bool(ev_id) and iv_id != ev_id)
+                        or (bool(iv_ts) and bool(ev_ts) and iv_ts != ev_ts)
+                        or any(
+                            bool(str(iv.get(f) or "").strip())
+                            and bool(str(ev.get(f) or "").strip())
+                            and str(iv.get(f) or "").strip() != str(ev.get(f) or "").strip()
+                            for f in ("url", "asset_id", "text")
+                        )
+                    )
+                    if is_version_collision:
+                        new_ver = max_existing_ver + 1
+                        max_existing_ver = new_ver
+                        iv["version"] = new_ver
+                        if iv_ver is not None:
+                            remapped_versions[iv_ver] = new_ver
+                        new_pos = len(merged_versions)
+                        merged_versions.append(iv)
+                        new_k = _version_entry_key(iv)
+                        if new_k is not None:
+                            index_by_key[new_k] = new_pos
+                        index_by_ver[new_ver] = new_pos
+                    else:
+                        merged_ev = {**ev, **iv}
+                        merged_versions[pos] = merged_ev
+                        merged_k = _version_entry_key(merged_ev)
+                        if merged_k is not None:
+                            index_by_key[merged_k] = pos
+                        merged_ver = _coerce_int_version(merged_ev.get("version"))
+                        if merged_ver is not None:
+                            index_by_ver[merged_ver] = pos
+                            if merged_ver > max_existing_ver:
+                                max_existing_ver = merged_ver
+                elif k is not None:
+                    new_pos = len(merged_versions)
+                    index_by_key[k] = new_pos
+                    if iv_ver is not None:
+                        index_by_ver[iv_ver] = new_pos
+                        if iv_ver > max_existing_ver:
+                            max_existing_ver = iv_ver
+                    merged_versions.append(iv)
+                elif iv not in merged_versions:
+                    merged_versions.append(iv)
+
+            patch["versions"] = merged_versions[-_MAX_NODE_VERSIONS:]
+
+    if remapped_versions:
+        old_av = _coerce_int_version(patch.get("active_version"))
+        if old_av is not None and old_av in remapped_versions:
+            patch["active_version"] = remapped_versions[old_av]
+
+    merged = {**cur, **patch}
+    next_active_ver = _coerce_int_version(merged.get("active_version"))
+    if "active_version" in patch and next_active_ver is not None:
+        final_versions = [v for v in list(merged.get("versions") or []) if isinstance(v, dict)]
+        matched = next(
+            (
+                v
+                for v in reversed(final_versions)
+                if _coerce_int_version(v.get("version")) == next_active_ver
+            ),
+            None,
+        )
+        if matched is not None:
+            matched_id = str(matched.get("id") or "").strip()
+            if matched_id:
+                merged["active_version_id"] = matched_id
+            else:
+                merged.pop("active_version_id", None)
+        elif (
+            next_active_ver != cur_active_ver
+            or bool(remapped_versions)
+            or patch.get("active_version_id") is None
+        ):
+            merged.pop("active_version_id", None)
+    elif "active_version_id" in patch and patch.get("active_version_id") is None:
+        merged.pop("active_version_id", None)
+
+    return merged
+
+
+_NULLABLE_NODE_PATCH_FIELDS = frozenset({"width", "height"})
+
+
+def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool:
+    """Apply node patch fields safely, skipping `None` on non-nullable columns."""
+    changed = False
+    if "config" in updates:
+        raw_cfg = updates.pop("config")
+        if raw_cfg is not None:
+            cfg_patch = dict(raw_cfg)
+            merged_cfg = {**dict(node.config or {}), **cfg_patch}
+            if "model" in cfg_patch and cfg_patch.get("model"):
+                norm_m, _ = normalize_node_model_spec(node.node_type, cfg_patch.get("model"))
+                if norm_m:
+                    merged_cfg["model"] = norm_m
+                merged_cfg.pop("model_source", None)
+            node.config = merged_cfg
+            flag_modified(node, "config")
+            changed = True
+    if "output" in updates:
+        raw_out = updates.pop("output")
+        if raw_out is not None:
+            node.output = _merge_node_output(node.output, raw_out)
+            flag_modified(node, "output")
+            changed = True
+
+    for field_name, value in updates.items():
+        if value is None and field_name not in _NULLABLE_NODE_PATCH_FIELDS:
+            continue
+        setattr(node, field_name, value)
+        changed = True
+    return changed
 
 
 @router.post("/{canvas_id}/threads", response_model=ThreadRead, status_code=status.HTTP_201_CREATED)
@@ -157,8 +402,17 @@ async def delete_canvas_thread(
         )
 
     await db.delete(thread)
+    c_settings = dict(canvas.settings or {})
+    t_summaries = c_settings.get("thread_summaries")
+    if isinstance(t_summaries, dict) and thread_id in t_summaries:
+        t_summaries_copy = dict(t_summaries)
+        t_summaries_copy.pop(thread_id, None)
+        c_settings["thread_summaries"] = t_summaries_copy
+        canvas.settings = c_settings
+        flag_modified(canvas, "settings")
     canvas.updated_at = datetime.now(UTC)
     await db.commit()
+    await flush_pending_user_revocations(db)
 
     for ev in cancel_events:
         try:
@@ -166,6 +420,54 @@ async def delete_canvas_thread(
         except Exception:
             pass
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/{canvas_id}/threads/{thread_id}/messages")
+async def list_thread_messages(
+    canvas_id: str,
+    thread_id: str,
+    before_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Cursor-paginated messages for a thread, returned in ascending `(created_at, id)` order."""
+    await get_accessible_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    thread = await db.get(Thread, thread_id)
+    if thread is None or thread.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    stmt = select(Message).where(Message.thread_id == thread_id)
+    if before_id:
+        anchor = await db.get(Message, before_id)
+        if anchor is None or anchor.thread_id != thread_id:
+            return {"messages": [], "has_more": False, "oldest_id": None}
+        stmt = stmt.where(
+            or_(
+                Message.created_at < anchor.created_at,
+                and_(Message.created_at == anchor.created_at, Message.id < anchor.id),
+            )
+        )
+
+    rows = list(
+        (
+            await db.scalars(
+                stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(limit + 1)
+            )
+        ).all()
+    )
+    has_more = len(rows) > limit
+    if has_more:
+        rows = rows[:limit]
+    rows.reverse()
+    oldest_id = rows[0].id if rows else None
+    return {
+        "messages": [MessageRead.model_validate(m) for m in rows],
+        "has_more": has_more,
+        "oldest_id": oldest_id,
+    }
 
 
 @router.post("/{canvas_id}/nodes", response_model=NodeRead, status_code=status.HTTP_201_CREATED)
@@ -206,6 +508,232 @@ async def create_node(
     return NodeRead.model_validate(node)
 
 
+@router.patch("/{canvas_id}/nodes/batch", response_model=BatchNodePatchResponse)
+async def batch_update_nodes(
+    canvas_id: str,
+    payload: BatchNodePatchRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> BatchNodePatchResponse:
+    """Batch-patch up to 500 canvas nodes in a single transaction + single SSE `canvas.patch`."""
+    import app.api.v1.canvases as _canvases_api
+
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    req_ids = list(dict.fromkeys(item.id for item in payload.nodes if item.id))
+    if not req_ids:
+        return BatchNodePatchResponse(updated=[])
+
+    existing_rows = list(
+        (
+            await db.scalars(
+                select(CanvasNode).where(
+                    CanvasNode.canvas_id == canvas_id,
+                    CanvasNode.id.in_(req_ids),
+                )
+            )
+        ).all()
+    )
+    by_id = {nd.id: nd for nd in existing_rows}
+
+    updated_nodes: list[CanvasNode] = []
+    seen_updated: set[str] = set()
+    now_utc = datetime.now(UTC)
+    for item in payload.nodes:
+        node = by_id.get(item.id)
+        if node is None:
+            continue
+        updates = item.model_dump(exclude_unset=True)
+        updates.pop("id", None)
+        if updates and _apply_node_patch_updates(node, updates):
+            node.updated_at = now_utc
+            if node.id not in seen_updated:
+                seen_updated.add(node.id)
+                updated_nodes.append(node)
+
+    if updated_nodes:
+        canvas.updated_at = now_utc
+        await db.commit()
+        try:
+            await _canvases_api.publish_canvas_event(
+                canvas_id,
+                CanvasEvent(
+                    type="canvas.patch",
+                    canvas_id=canvas_id,
+                    data={
+                        "actor": "user",
+                        "nodes": [serialize_node_for_sse(n) for n in updated_nodes],
+                        "edges": [],
+                    },
+                ),
+            )
+        except Exception:
+            pass
+
+    return BatchNodePatchResponse(
+        updated=[NodeRead.model_validate(n) for n in updated_nodes]
+    )
+
+
+@router.post("/{canvas_id}/nodes/batch-delete", response_model=BatchNodeDeleteResponse)
+async def batch_delete_nodes(
+    canvas_id: str,
+    payload: BatchNodeDeleteRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> BatchNodeDeleteResponse:
+    """Batch-delete canvas nodes, cancel active tasks, clean group references & emit 1 SSE event."""
+    import app.api.v1.canvases as _canvases_api
+
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    req_ids = list(dict.fromkeys(nid.strip() for nid in payload.node_ids if nid and nid.strip()))
+    if not req_ids:
+        return BatchNodeDeleteResponse(deleted_ids=[], skipped_locked_ids=[])
+
+    target_nodes = list(
+        (
+            await db.scalars(
+                select(CanvasNode).where(
+                    CanvasNode.canvas_id == canvas_id,
+                    CanvasNode.id.in_(req_ids),
+                )
+            )
+        ).all()
+    )
+    if not target_nodes:
+        return BatchNodeDeleteResponse(deleted_ids=[], skipped_locked_ids=[])
+
+    skipped_locked_ids: list[str] = []
+    del_ids: list[str] = []
+    for nd in target_nodes:
+        if not payload.force and bool((nd.config or {}).get("locked")):
+            skipped_locked_ids.append(nd.id)
+        else:
+            del_ids.append(nd.id)
+
+    if not del_ids:
+        raise HTTPException(status_code=409, detail="节点已锁定，请先解锁后再删除")
+
+    del_id_set = set(del_ids)
+    is_pg = _is_postgres(db)
+
+    # Cancel active TaskItems targeting any deleted node so billing stops immediately
+    active_tasks = list(
+        (
+            await db.scalars(
+                select(TaskItem).where(
+                    TaskItem.target_node_id.in_(del_ids),
+                    TaskItem.status.in_(("pending", "ready", "running")),
+                )
+            )
+        ).all()
+    )
+    cancelled_task_ids: list[str] = []
+    for pt in active_tasks:
+        pt.status = "cancelled"
+        pt.error_message = pt.error_message or "目标节点已删除"
+        cancelled_task_ids.append(pt.id)
+
+    del_edge_ids = list(
+        (
+            await db.scalars(
+                select(CanvasEdge.id).where(
+                    CanvasEdge.canvas_id == canvas_id,
+                    or_(
+                        CanvasEdge.source_node_id.in_(del_ids),
+                        CanvasEdge.target_node_id.in_(del_ids),
+                    ),
+                )
+            )
+        ).all()
+    )
+    if del_edge_ids:
+        await db.execute(
+            delete(CanvasEdge).where(
+                CanvasEdge.canvas_id == canvas_id,
+                CanvasEdge.id.in_(del_edge_ids),
+            )
+        )
+
+    group_nodes = (
+        await db.scalars(
+            select(CanvasNode).where(
+                CanvasNode.canvas_id == canvas_id,
+                CanvasNode.id.notin_(del_ids),
+                _group_nodes_filter(is_pg),
+            )
+        )
+    ).all()
+    for g in group_nodes:
+        gcfg = dict(g.config or {})
+        mids = gcfg.get("member_node_ids")
+        if isinstance(mids, list) and any(m in del_id_set for m in mids):
+            gcfg["member_node_ids"] = [m for m in mids if m not in del_id_set]
+            g.config = gcfg
+            flag_modified(g, "config")
+
+    await db.execute(
+        delete(CanvasNode).where(
+            CanvasNode.canvas_id == canvas_id,
+            CanvasNode.id.in_(del_ids),
+        )
+    )
+    canvas.updated_at = datetime.now(UTC)
+    await db.commit()
+
+    for tid in cancelled_task_ids:
+        await _safe_set_task_cancelled(tid)
+
+    try:
+        await _canvases_api.publish_canvas_event(
+            canvas_id,
+            CanvasEvent(
+                type="canvas.remove",
+                canvas_id=canvas_id,
+                data={
+                    "actor": "user",
+                    "node_ids": del_ids,
+                    "edge_ids": del_edge_ids,
+                },
+            ),
+        )
+    except Exception:
+        pass
+
+    return BatchNodeDeleteResponse(
+        deleted_ids=del_ids,
+        skipped_locked_ids=skipped_locked_ids,
+    )
+
+
+@router.get("/{canvas_id}/nodes/{node_id}/versions")
+async def get_node_versions(
+    canvas_id: str,
+    node_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return full version history for a canvas node (supports trimmed `/bootstrap` lazy load)."""
+    await get_accessible_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    node = await db.get(CanvasNode, node_id)
+    if node is None or node.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Node not found")
+    out = dict(node.output or {})
+    versions = [v for v in list(out.get("versions") or []) if isinstance(v, dict)]
+    return {
+        "node_id": node.id,
+        "versions": versions,
+        "active_version_id": out.get("active_version_id"),
+        "active_version": out.get("active_version"),
+        "total": len(versions),
+    }
+
+
 @router.patch("/{canvas_id}/nodes/{node_id}", response_model=NodeRead)
 async def update_node(
     canvas_id: str,
@@ -223,25 +751,10 @@ async def update_node(
         raise HTTPException(status_code=404, detail="Node not found")
 
     updates = payload.model_dump(exclude_unset=True)
-    if "config" in updates and updates["config"] is not None:
-        cfg_patch = dict(updates.pop("config"))
-        merged_cfg = {**dict(node.config or {}), **cfg_patch}
-        if "model" in cfg_patch and cfg_patch.get("model"):
-            norm_m, _ = normalize_node_model_spec(node.node_type, cfg_patch.get("model"))
-            if norm_m:
-                merged_cfg["model"] = norm_m
-            merged_cfg.pop("model_source", None)
-        node.config = merged_cfg
-        flag_modified(node, "config")
-    if "output" in updates and updates["output"] is not None:
-        node.output = {**dict(node.output or {}), **updates.pop("output")}
-        flag_modified(node, "output")
-
-    for field_name, value in updates.items():
-        setattr(node, field_name, value)
-    canvas.updated_at = datetime.now(UTC)
-    await db.commit()
-    await db.refresh(node)
+    if _apply_node_patch_updates(node, updates):
+        canvas.updated_at = datetime.now(UTC)
+        await db.commit()
+        await db.refresh(node)
     return NodeRead.model_validate(node)
 
 
@@ -264,6 +777,22 @@ async def delete_node(
     if not force and bool((node.config or {}).get("locked")):
         raise HTTPException(status_code=409, detail="节点已锁定，请先解锁后再删除")
 
+    active_tasks = list(
+        (
+            await db.scalars(
+                select(TaskItem).where(
+                    TaskItem.target_node_id == node_id,
+                    TaskItem.status.in_(("pending", "ready", "running")),
+                )
+            )
+        ).all()
+    )
+    cancelled_task_ids: list[str] = []
+    for pt in active_tasks:
+        pt.status = "cancelled"
+        pt.error_message = pt.error_message or "目标节点已删除"
+        cancelled_task_ids.append(pt.id)
+
     await db.execute(
         delete(CanvasEdge).where(
             CanvasEdge.canvas_id == canvas_id,
@@ -273,15 +802,16 @@ async def delete_node(
             ),
         )
     )
-    other_nodes = (
+    group_nodes = (
         await db.scalars(
             select(CanvasNode).where(
                 CanvasNode.canvas_id == canvas_id,
                 CanvasNode.id != node_id,
+                _group_nodes_filter(_is_postgres(db)),
             )
         )
     ).all()
-    for g in other_nodes:
+    for g in group_nodes:
         gcfg = dict(g.config or {})
         mids = gcfg.get("member_node_ids")
         if isinstance(mids, list) and node_id in mids:
@@ -292,6 +822,9 @@ async def delete_node(
     await db.delete(node)
     canvas.updated_at = datetime.now(UTC)
     await db.commit()
+
+    for tid in cancelled_task_ids:
+        await _safe_set_task_cancelled(tid)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

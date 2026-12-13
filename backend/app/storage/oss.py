@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from app.core.config import Settings
 from app.storage.auth import normalize_storage_object_key
 from app.storage.base import (
     ObjectHead,
+    PresignedUpload,
     StorageObjectTooLargeError,
     StorageProvider,
     StoredObject,
@@ -24,9 +26,14 @@ class AliyunOSSProvider(StorageProvider):
     def __init__(self, settings: Settings) -> None:
         self.access_key_id = settings.oss_access_key_id
         self.access_key_secret = settings.oss_access_key_secret
-        self.endpoint = re.sub(
-            r"^https?://", "", (settings.oss_endpoint or "").strip(), flags=re.IGNORECASE
-        ).rstrip("/")
+        raw_ep = (settings.oss_endpoint or "").strip().rstrip("/")
+        scheme_match = re.match(r"^(https?)://", raw_ep, flags=re.IGNORECASE)
+        self.endpoint = re.sub(r"^https?://", "", raw_ep, flags=re.IGNORECASE).rstrip("/")
+        if self.endpoint:
+            scheme = scheme_match.group(1).lower() if scheme_match else "https"
+            self._bucket_endpoint = f"{scheme}://{self.endpoint}"
+        else:
+            self._bucket_endpoint = ""
         self.bucket_name = settings.oss_bucket
         self.cdn_domain = normalize_cdn_domain(settings.oss_cdn_domain)
         self._bucket: Any = None
@@ -38,7 +45,7 @@ class AliyunOSSProvider(StorageProvider):
             except ImportError as exc:
                 raise RuntimeError("oss2 not installed. Run: uv sync --extra oss") from exc
             auth = oss2.Auth(self.access_key_id, self.access_key_secret)
-            self._bucket = oss2.Bucket(auth, self.endpoint, self.bucket_name)
+            self._bucket = oss2.Bucket(auth, self._bucket_endpoint, self.bucket_name)
         return self._bucket
 
     async def put_bytes(
@@ -68,6 +75,94 @@ class AliyunOSSProvider(StorageProvider):
             content_type=content_type,
             size=len(data),
         )
+
+    async def put_file(
+        self,
+        file_obj: Any,
+        *,
+        object_key: str,
+        content_type: str = "application/octet-stream",
+        size: int | None = None,
+    ) -> StoredObject:
+        """Stream a file-like object directly to Aliyun OSS without full-file RAM buffering."""
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
+        bucket = self._get_bucket()
+
+        def _upload_sync() -> int:
+            if size is None:
+                file_obj.seek(0, 2)
+                eff_size = int(file_obj.tell())
+                file_obj.seek(0)
+            else:
+                file_obj.seek(0)
+                eff_size = int(size)
+            bucket.put_object(
+                clean_key,
+                file_obj,
+                headers={"Content-Type": content_type},
+            )
+            return eff_size
+
+        eff_size = await asyncio.to_thread(_upload_sync)
+        public_url = self.get_public_url(clean_key)
+        thumb = self.get_thumbnail_url(clean_key) if content_type.startswith("image/") else None
+        return StoredObject(
+            provider=self.name,
+            object_key=clean_key,
+            public_url=public_url,
+            thumbnail_url=thumb,
+            content_type=content_type,
+            size=eff_size,
+        )
+
+    async def create_presigned_put(
+        self,
+        *,
+        object_key: str,
+        content_type: str,
+        content_length: int,
+        expires_seconds: int = 600,
+    ) -> PresignedUpload | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
+        if content_length <= 0:
+            return None
+        clean_ct = (
+            (content_type or "application/octet-stream").split(";", 1)[0].strip()
+            or "application/octet-stream"
+        )
+        bucket = self._get_bucket()
+
+        def _sign_sync() -> PresignedUpload:
+            signed_url = bucket.sign_url(
+                "PUT",
+                clean_key,
+                int(expires_seconds),
+                headers={"Content-Type": clean_ct},
+                slash_safe=True,
+            )
+            return PresignedUpload(
+                upload_url=str(signed_url),
+                method="PUT",
+                headers={"Content-Type": clean_ct},
+                expires_seconds=int(expires_seconds),
+            )
+
+        return await asyncio.to_thread(_sign_sync)
+
+    async def aclose(self) -> None:
+        bucket = self._bucket
+        self._bucket = None
+        if bucket is not None:
+            session = getattr(bucket, "session", None)
+            inner = getattr(session, "session", None)
+            close_fn = getattr(inner, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(close_fn)
 
     async def delete(self, object_key: str) -> None:
         clean_key = normalize_storage_object_key(object_key)

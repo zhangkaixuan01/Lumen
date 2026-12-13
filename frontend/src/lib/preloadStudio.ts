@@ -39,6 +39,6 @@ export function scheduleIdleStudioPreload(): () => void {
   }
   const timer = window.setTimeout(() => {
     void preloadCanvasStudioChunks().catch(() => {});
-  }, 240);
+  }, 1500);
   return () => window.clearTimeout(timer);
 }

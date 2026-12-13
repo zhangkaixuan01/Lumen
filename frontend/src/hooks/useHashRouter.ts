@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 function isAdminEvalsHash(hash: string): boolean {
@@ -17,16 +17,16 @@ function isAdminEvalsHash(hash: string): boolean {
  * hydrates authenticated `#canvas/<id>` deep links, and enforces the protected-view & admin RBAC guards.
  */
 export function useHashRouter(isAuthenticated: boolean, mustChangePassword = false) {
-  const currentView = useCanvasStore((s) => s.currentView);
-  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
-  const enterAuth = useCanvasStore((s) => s.enterAuth);
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
-  const enterAudit = useCanvasStore((s) => s.enterAudit);
-  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
-  const enterSharedCanvas = useCanvasStore((s) => s.enterSharedCanvas);
-  const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
-  const applyCanvasDeepLinkParams = useCanvasStore((s) => s.applyCanvasDeepLinkParams);
-  const goHome = useCanvasStore((s) => s.goHome);
+  const currentView = useNavigationStore((s) => s.currentView);
+  const activeCanvasId = useNavigationStore((s) => s.activeCanvasId);
+  const enterAuth = useNavigationStore((s) => s.enterAuth);
+  const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
+  const enterAudit = useNavigationStore((s) => s.enterAudit);
+  const enterAdminEvals = useNavigationStore((s) => s.enterAdminEvals);
+  const enterSharedCanvas = useNavigationStore((s) => s.enterSharedCanvas);
+  const openCanvasInWorkspace = useNavigationStore((s) => s.openCanvasInWorkspace);
+  const applyCanvasDeepLinkParams = useNavigationStore((s) => s.applyCanvasDeepLinkParams);
+  const goHome = useNavigationStore((s) => s.goHome);
 
   const isAdmin = Boolean(useAuthStore((s) => s.user?.is_admin));
   const setAuthMode = useAuthStore((s) => s.setAuthMode);
@@ -42,7 +42,7 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
       const cleanId = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
       const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
       if (cleanId && cleanId !== activeCanvasId) {
-        if (cleanId !== useCanvasStore.getState().openingCanvasId) {
+        if (cleanId !== useNavigationStore.getState().openingCanvasId) {
           void openCanvasInWorkspace(rawTarget).catch((err) => {
             useRuntimeStore
               .getState()
@@ -81,12 +81,12 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
         const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
         const auth = useAuthStore.getState();
         if (auth.token && auth.user) {
-          const cvsState = useCanvasStore.getState();
-          if (cleanId && cleanId === cvsState.activeCanvasId && cvsState.currentView === 'canvas') {
+          const navState = useNavigationStore.getState();
+          if (cleanId && cleanId === navState.activeCanvasId && navState.currentView === 'canvas') {
             if (rawQuery) {
               applyCanvasDeepLinkParams(rawQuery);
             }
-          } else if (cleanId && cleanId !== cvsState.openingCanvasId) {
+          } else if (cleanId && cleanId !== navState.openingCanvasId) {
             void openCanvasInWorkspace(rawTarget).catch((err) => {
               useRuntimeStore
                 .getState()
@@ -175,7 +175,7 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
       } else {
         const hash = window.location.hash;
         const rawTarget = hash.startsWith('#canvas/') ? hash.slice('#canvas/'.length) : '';
-        const fallbackId = rawTarget || useCanvasStore.getState().activeCanvasId || undefined;
+        const fallbackId = rawTarget || useNavigationStore.getState().activeCanvasId || undefined;
         setPendingIntent({
           type: 'enter_canvas',
           ...(fallbackId ? { canvasId: fallbackId } : {}),

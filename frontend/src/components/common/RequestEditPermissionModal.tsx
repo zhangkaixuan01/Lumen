@@ -4,7 +4,7 @@ import { create } from 'zustand';
 import { Button, Dialog, Input } from '@/components/ui';
 import { requestEditPermissionApi } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 export interface RequestEditModalParams {
@@ -69,7 +69,8 @@ export function RequestEditPermissionModal() {
 
   const unlockActivePermissionsIfMatched = () => {
     if (!target) return;
-    const canvasState = useCanvasStore.getState();
+    const canvasState = getCanvasStoreState();
+    if (!canvasState) return;
     const affectsActiveCanvas =
       (target.resourceType === 'canvas' && canvasState.activeCanvasId === target.resourceId) ||
       (effectiveScope === 'folder' &&
@@ -120,17 +121,19 @@ export function RequestEditPermissionModal() {
       }
 
       const reqId = res.request_id || 'pending';
-      const canvasState = useCanvasStore.getState();
-      const affectsActiveCanvas =
-        (target.resourceType === 'canvas' && canvasState.activeCanvasId === target.resourceId) ||
-        (effectiveScope === 'folder' &&
-          Boolean(effectiveResourceId) &&
-          canvasState.activeFolderId === effectiveResourceId);
-      if (affectsActiveCanvas) {
-        canvasState.setActiveCanvasPermissions({
-          pendingRequestId: reqId,
-          ...(effectiveScope === 'folder' ? { folderPendingRequestId: reqId } : {}),
-        });
+      const canvasState = getCanvasStoreState();
+      if (canvasState) {
+        const affectsActiveCanvas =
+          (target.resourceType === 'canvas' && canvasState.activeCanvasId === target.resourceId) ||
+          (effectiveScope === 'folder' &&
+            Boolean(effectiveResourceId) &&
+            canvasState.activeFolderId === effectiveResourceId);
+        if (affectsActiveCanvas) {
+          canvasState.setActiveCanvasPermissions({
+            pendingRequestId: reqId,
+            ...(effectiveScope === 'folder' ? { folderPendingRequestId: reqId } : {}),
+          });
+        }
       }
       target.onSuccess?.({
         requestId: reqId,

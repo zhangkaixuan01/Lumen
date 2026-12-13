@@ -4,7 +4,7 @@
  * Brush Mask Composite, and Video Frame Capture even in offline/local sandbox mode.
  */
 
-import type { NodeModality } from '@/types/canvas';
+import type { LumenMediaNode, LumenNode, NodeModality } from '@/types/canvas';
 
 const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'svg', 'gif']);
 const VIDEO_EXTS = new Set(['mp4', 'mov', 'webm', 'm4v']);
@@ -540,4 +540,264 @@ export async function captureVideoFrameToFile(
 
     vid.src = url;
   });
+}
+
+const VIDEO_FILE_URL_RE = /\.(mp4|mov|webm|m4v)(\?|#|$)/i;
+
+/**
+ * Check whether a canvas node is a visible, playable video MediaNode.
+ * Extracted out of StoryboardPlayerModal so SharedCanvasView does not pull editor chunks (`FE-P1-4`).
+ */
+export function isPlayableCanvasVideoNode(node: LumenNode): node is LumenMediaNode {
+  if (node.type !== 'mediaNode' || node.hidden || node.data.modality !== 'video') {
+    return false;
+  }
+  const url = node.data.output?.url || '';
+  const mime = node.data.output?.mime_type || '';
+  return (
+    Boolean(url) &&
+    (mime.startsWith('video/') || /^blob:/i.test(url) || VIDEO_FILE_URL_RE.test(url))
+  );
+}
+
+/**
+ * Guard against legacy video nodes whose `thumbnail_url` is empty, identical to the video URL,
+ * or points directly to a video container (`.mp4/.mov/.webm/.m4v`), which breaks `<img>` rendering (`FE-C-P0-4`).
+ */
+export function hasRealVideoPosterUrl(
+  posterUrl?: string | null,
+  videoUrl?: string | null,
+): boolean {
+  const cleanPoster = (posterUrl || '').trim();
+  if (!cleanPoster) return false;
+  const cleanVideo = (videoUrl || '').trim();
+  if (cleanVideo && cleanPoster === cleanVideo) return false;
+  if (VIDEO_FILE_URL_RE.test(cleanPoster)) return false;
+  return true;
+}
+
+const MAX_POSTER_CACHE_ENTRIES = 120;
+const MAX_CONCURRENT_POSTER_EXTRACTIONS = 2;
+
+const videoPosterLruCache = new Map<string, string | null>();
+const inFlightPosterRequests = new Map<string, Promise<string | null>>();
+
+interface PosterQueueJob {
+  videoUrl: string;
+  resolve: (url: string | null) => void;
+}
+
+const posterExtractionQueue: PosterQueueJob[] = [];
+let activePosterExtractions = 0;
+
+function setPosterCacheEntry(videoUrl: string, posterUrl: string | null): void {
+  if (videoPosterLruCache.has(videoUrl)) {
+    const prev = videoPosterLruCache.get(videoUrl);
+    if (prev && prev !== posterUrl && prev.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(prev);
+      } catch {
+        // ignore
+      }
+    }
+    videoPosterLruCache.delete(videoUrl);
+  }
+  videoPosterLruCache.set(videoUrl, posterUrl);
+  while (videoPosterLruCache.size > MAX_POSTER_CACHE_ENTRIES) {
+    const oldest = videoPosterLruCache.entries().next().value as [string, string | null] | undefined;
+    if (!oldest) break;
+    const [oldestKey, oldestVal] = oldest;
+    videoPosterLruCache.delete(oldestKey);
+    if (oldestVal && oldestVal.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(oldestVal);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function extractSingleVideoPosterFrame(videoUrl: string): Promise<string | null> {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    const vid = document.createElement('video');
+    vid.crossOrigin = 'anonymous';
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      vid.onloadedmetadata = null;
+      vid.onloadeddata = null;
+      vid.onseeked = null;
+      vid.onerror = null;
+      try {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      } catch {
+        // ignore decoder teardown errors
+      }
+    };
+
+    const finish = (result: string | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const drawAndFinish = () => {
+      if (settled) return;
+      const vw = vid.videoWidth || 0;
+      const vh = vid.videoHeight || 0;
+      if (vw <= 0 || vh <= 0) {
+        finish(null);
+        return;
+      }
+      try {
+        const maxEdge = 640;
+        const scale = Math.min(1, maxEdge / Math.max(vw, vh));
+        const cw = Math.max(16, Math.round(vw * scale));
+        const ch = Math.max(16, Math.round(vh * scale));
+        const cvs = document.createElement('canvas');
+        cvs.width = cw;
+        cvs.height = ch;
+        const ctx = cvs.getContext('2d');
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(vid, 0, 0, cw, ch);
+        cvs.toBlob(
+          (blob) => {
+            if (settled || !blob) {
+              finish(null);
+              return;
+            }
+            try {
+              finish(URL.createObjectURL(blob));
+            } catch {
+              finish(null);
+            }
+          },
+          'image/jpeg',
+          0.82,
+        );
+      } catch {
+        // Cross-origin tainted canvas or decode error
+        finish(null);
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      finish(null);
+    }, 8000);
+
+    let sought = false;
+    vid.onloadedmetadata = () => {
+      if (settled) return;
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+      const targetSec = dur > 0 ? Math.min(0.05, Math.max(0.001, dur * 0.02)) : 0;
+      if (targetSec > 0) {
+        sought = true;
+        try {
+          vid.currentTime = targetSec;
+          return;
+        } catch {
+          sought = false;
+        }
+      }
+      if (vid.readyState >= 2) {
+        drawAndFinish();
+      }
+    };
+
+    vid.onseeked = () => {
+      drawAndFinish();
+    };
+
+    vid.onloadeddata = () => {
+      if (!sought) {
+        drawAndFinish();
+      }
+    };
+
+    vid.onerror = () => {
+      finish(null);
+    };
+
+    vid.src = videoUrl;
+  });
+}
+
+function pumpPosterExtractionQueue(): void {
+  while (
+    activePosterExtractions < MAX_CONCURRENT_POSTER_EXTRACTIONS &&
+    posterExtractionQueue.length > 0
+  ) {
+    const job = posterExtractionQueue.shift()!;
+    activePosterExtractions += 1;
+    void extractSingleVideoPosterFrame(job.videoUrl)
+      .then((posterUrl) => {
+        setPosterCacheEntry(job.videoUrl, posterUrl);
+        job.resolve(posterUrl);
+      })
+      .catch(() => {
+        setPosterCacheEntry(job.videoUrl, null);
+        job.resolve(null);
+      })
+      .finally(() => {
+        activePosterExtractions = Math.max(0, activePosterExtractions - 1);
+        pumpPosterExtractionQueue();
+      });
+  }
+}
+
+/**
+ * Synchronously read an already-cached offscreen poster snapshot (promotes LRU order).
+ * Returns `undefined` on cache miss, `null` if extraction previously failed, or a `blob:` URL string.
+ */
+export function getCachedVideoPosterSnapshot(videoUrl: string): string | null | undefined {
+  const cleanUrl = (videoUrl || '').trim();
+  if (!cleanUrl || !videoPosterLruCache.has(cleanUrl)) return undefined;
+  const hit = videoPosterLruCache.get(cleanUrl) ?? null;
+  videoPosterLruCache.delete(cleanUrl);
+  videoPosterLruCache.set(cleanUrl, hit);
+  return hit;
+}
+
+/**
+ * Concurrency-limited (max 2 concurrent) offscreen `<video preload="metadata">` -> `<canvas>`
+ * 1st-frame poster snapshot with bounded LRU cache (120 entries, revoking evicted blob URLs).
+ * Immediately tears down the `<video>` element (`src = ''`, `load()`) so 0 WebMediaPlayers stay resident.
+ */
+export function requestVideoPosterSnapshot(videoUrl: string): Promise<string | null> {
+  const cleanUrl = (videoUrl || '').trim();
+  if (!cleanUrl) return Promise.resolve(null);
+
+  const cached = getCachedVideoPosterSnapshot(cleanUrl);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+
+  const existing = inFlightPosterRequests.get(cleanUrl);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = new Promise<string | null>((resolve) => {
+    posterExtractionQueue.push({ videoUrl: cleanUrl, resolve });
+    pumpPosterExtractionQueue();
+  }).finally(() => {
+    inFlightPosterRequests.delete(cleanUrl);
+  });
+
+  inFlightPosterRequests.set(cleanUrl, promise);
+  return promise;
 }

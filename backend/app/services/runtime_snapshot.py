@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.character_cards import merge_production_bible
@@ -40,6 +41,19 @@ def _is_confirm_visible_to_user(
     return True
 
 
+@dataclass(slots=True)
+class _RunSummaryRow:
+    id: str
+    thread_id: str | None
+    status: str
+    goal: str
+    summary: str | None
+    reverted: bool
+    pending_confirmations: list[Any]
+    requester_user_id: str | None
+    active_state: dict[str, Any] | None = None
+
+
 async def build_canvas_runtime_snapshot(
     db: AsyncSession,
     canvas: Canvas,
@@ -48,13 +62,20 @@ async def build_canvas_runtime_snapshot(
     preloaded_threads: Sequence[Thread] | None = None,
     preloaded_perm_meta: dict[str, Any] | None = None,
     graph_preloaded: bool = False,
+    as_models: bool = False,
+    messages_limit: int | None = None,
 ) -> dict[str, Any]:
     """Hydrate threads, messages, active/recent AgentRuns, pending confirmations & stream cursor atomically."""
     import app.api.v1.canvases as _canvases_api
-    from app.api.deps import resolve_canvas_permission_metadata, resolve_folder_access
+    from app.api.deps import (
+        get_cached_folder,
+        resolve_canvas_permission_metadata,
+        resolve_folder_access,
+    )
     from app.models.collaboration import EditPermissionRequest
 
     canvas_id = canvas.id
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     # Capture Redis Stream cursor BEFORE querying DB so zero events published mid-query are missed!
     latest_stream_id = await _canvases_api.get_latest_stream_id(canvas_id)
 
@@ -72,39 +93,191 @@ async def build_canvas_runtime_snapshot(
         )
     )
     thread_ids = [t.id for t in threads]
-    messages_by_thread: dict[str, list[dict[str, Any]]] = {tid: [] for tid in thread_ids}
+    messages_by_thread: dict[str, list[Any]] = {tid: [] for tid in thread_ids}
+    messages_has_more_by_thread: dict[str, bool] = {tid: False for tid in thread_ids}
+    messages_oldest_id_by_thread: dict[str, str | None] = {tid: None for tid in thread_ids}
     if thread_ids:
-        msgs = (
-            await db.scalars(
-                select(Message)
+        if messages_limit is not None and messages_limit > 0:
+            rn = func.row_number().over(
+                partition_by=Message.thread_id,
+                order_by=(Message.created_at.desc(), Message.id.desc()),
+            ).label("_rn")
+            ranked_subq = (
+                select(Message.id.label("_mid"), rn)
                 .where(Message.thread_id.in_(thread_ids))
-                .order_by(Message.created_at.asc())
+                .subquery()
             )
-        ).all()
-        for m in msgs:
-            messages_by_thread.setdefault(m.thread_id, []).append(
-                MessageRead.model_validate(m).model_dump(mode="json")
-            )
+            msgs_desc = (
+                await db.scalars(
+                    select(Message)
+                    .join(ranked_subq, Message.id == ranked_subq.c._mid)
+                    .where(ranked_subq.c._rn <= messages_limit + 1)
+                    .order_by(
+                        Message.thread_id.asc(),
+                        Message.created_at.desc(),
+                        Message.id.desc(),
+                    )
+                )
+            ).all()
+            grouped_desc: dict[str, list[Message]] = {tid: [] for tid in thread_ids}
+            for m in msgs_desc:
+                grouped_desc.setdefault(m.thread_id, []).append(m)
+            for tid, bucket in grouped_desc.items():
+                if len(bucket) > messages_limit:
+                    messages_has_more_by_thread[tid] = True
+                    bucket = bucket[:messages_limit]
+                bucket.reverse()
+                if bucket:
+                    messages_oldest_id_by_thread[tid] = bucket[0].id
+                messages_by_thread[tid] = [
+                    MessageRead.model_validate(m)
+                    if as_models
+                    else MessageRead.model_validate(m).model_dump(mode="json")
+                    for m in bucket
+                ]
+        else:
+            msgs = (
+                await db.scalars(
+                    select(Message)
+                    .where(Message.thread_id.in_(thread_ids))
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                )
+            ).all()
+            for m in msgs:
+                if messages_oldest_id_by_thread.get(m.thread_id) is None:
+                    messages_oldest_id_by_thread[m.thread_id] = m.id
+                m_val = MessageRead.model_validate(m)
+                messages_by_thread.setdefault(m.thread_id, []).append(
+                    m_val if as_models else m_val.model_dump(mode="json")
+                )
 
-    recent_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun)
+    recent_run_rows: list[_RunSummaryRow] = []
+    if is_pg:
+        pg_rows = (
+            await db.execute(
+                select(
+                    AgentRun.id,
+                    AgentRun.thread_id,
+                    AgentRun.status,
+                    AgentRun.goal,
+                    AgentRun.summary,
+                    AgentRun.state["reverted"].label("st_reverted"),
+                    AgentRun.state["pending_confirmations"].label("st_pending_confirmations"),
+                    AgentRun.state.op("->")("run_config")
+                    .op("->>")("requester_user_id")
+                    .label("st_req_uid"),
+                )
                 .where(AgentRun.canvas_id == canvas_id)
                 .order_by(AgentRun.created_at.desc())
                 .limit(15)
             )
         ).all()
-    )
+        active_ids = [
+            str(row.id)
+            for row in pg_rows
+            if row.status in ("planning", "running", "waiting_generation", "waiting_approval")
+        ]
+        active_state_map: dict[str, dict[str, Any]] = {}
+        if active_ids:
+            active_proj_rows = (
+                await db.execute(
+                    select(
+                        AgentRun.id,
+                        AgentRun.state["steps"].label("st_steps"),
+                        AgentRun.state["pending_confirmations"].label("st_pending_confirmations"),
+                        AgentRun.state["cost"].label("st_cost"),
+                        AgentRun.state["queued_steers"].label("st_queued_steers"),
+                        AgentRun.state["client_actions"].label("st_client_actions"),
+                        AgentRun.state["suggestions"].label("st_suggestions"),
+                        AgentRun.state.op("->>")("partial_thinking").label("st_partial_thinking"),
+                        AgentRun.state.op("->>")("partial_text").label("st_partial_text"),
+                        AgentRun.state["run_config"].label("st_run_config"),
+                    ).where(AgentRun.id.in_(active_ids))
+                )
+            ).all()
+            for arow in active_proj_rows:
+                active_state_map[str(arow.id)] = {
+                    "steps": arow.st_steps if isinstance(arow.st_steps, list) else [],
+                    "pending_confirmations": (
+                        arow.st_pending_confirmations
+                        if isinstance(arow.st_pending_confirmations, list)
+                        else []
+                    ),
+                    "cost": arow.st_cost,
+                    "queued_steers": (
+                        arow.st_queued_steers if isinstance(arow.st_queued_steers, list) else []
+                    ),
+                    "client_actions": (
+                        arow.st_client_actions if isinstance(arow.st_client_actions, list) else []
+                    ),
+                    "suggestions": (
+                        arow.st_suggestions if isinstance(arow.st_suggestions, list) else []
+                    ),
+                    "partial_thinking": str(arow.st_partial_thinking or ""),
+                    "partial_text": str(arow.st_partial_text or ""),
+                    "run_config": (
+                        arow.st_run_config if isinstance(arow.st_run_config, dict) else {}
+                    ),
+                }
+        for row in pg_rows:
+            rid = str(row.id)
+            pc = row.st_pending_confirmations
+            recent_run_rows.append(
+                _RunSummaryRow(
+                    id=rid,
+                    thread_id=row.thread_id,
+                    status=row.status,
+                    goal=row.goal,
+                    summary=row.summary,
+                    reverted=bool(row.st_reverted),
+                    pending_confirmations=list(pc) if isinstance(pc, list) else [],
+                    requester_user_id=str(row.st_req_uid or "").strip() or None,
+                    active_state=active_state_map.get(rid),
+                )
+            )
+    else:
+        recent_runs = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(AgentRun.canvas_id == canvas_id)
+                    .order_by(AgentRun.created_at.desc())
+                    .limit(15)
+                )
+            ).all()
+        )
+        for r in recent_runs:
+            rst = dict(r.state or {})
+            r_run_cfg = rst.get("run_config") if isinstance(rst.get("run_config"), dict) else {}
+            pc = rst.get("pending_confirmations")
+            recent_run_rows.append(
+                _RunSummaryRow(
+                    id=r.id,
+                    thread_id=r.thread_id,
+                    status=r.status,
+                    goal=r.goal,
+                    summary=r.summary,
+                    reverted=bool(rst.get("reverted", False)),
+                    pending_confirmations=list(pc) if isinstance(pc, list) else [],
+                    requester_user_id=str(r_run_cfg.get("requester_user_id") or "").strip() or None,
+                    active_state=(
+                        rst
+                        if r.status
+                        in ("planning", "running", "waiting_generation", "waiting_approval")
+                        else None
+                    ),
+                )
+            )
+
     # Read-only snapshot: never mutate Run/Task/Node state on GET /bootstrap or GET /runtime!
     # Orphan cleanup is exclusively owned by leader-locked `cron_recover_orphaned_work`.
     _ = graph_preloaded
 
-    run_thread_map = {r.id: r.thread_id for r in recent_runs}
-    latest_run = recent_runs[0] if recent_runs else None
+    run_thread_map = {r.id: r.thread_id for r in recent_run_rows}
+    latest_run = recent_run_rows[0] if recent_run_rows else None
     active_runs = [
         r
-        for r in recent_runs
+        for r in recent_run_rows
         if r.status in ("planning", "running", "waiting_generation", "waiting_approval")
     ]
     run_ids_for_tasks = {r.id for r in active_runs}
@@ -149,7 +322,7 @@ async def build_canvas_runtime_snapshot(
 
     active_runs_payload: list[dict[str, Any]] = []
     for ar in active_runs:
-        ar_state = dict(ar.state or {})
+        ar_state = dict(ar.active_state or {})
         pending_items = [
             ti
             for ti in tasks_out
@@ -161,8 +334,7 @@ async def build_canvas_runtime_snapshot(
             scoped_items = pending_items
         p_titles = [ti["title"] for ti in scoped_items]
         p_ids = [ti["id"] for ti in scoped_items]
-        ar_run_cfg = ar_state.get("run_config") if isinstance(ar_state.get("run_config"), dict) else {}
-        ar_req_uid = str(ar_run_cfg.get("requester_user_id") or "").strip() or None
+        ar_req_uid = ar.requester_user_id
         ar_cfms = [
             {**c, "run_id": ar.id, "thread_id": ar.thread_id}
             for c in list(ar_state.get("pending_confirmations") or [])
@@ -212,13 +384,11 @@ async def build_canvas_runtime_snapshot(
     # Collect unresolved (`status == "pending"`) confirmations across ALL recent runs
     all_pending_confirmations: list[dict[str, Any]] = []
     seen_cfm_ids: set[str] = set()
-    for r in recent_runs:
-        rst = dict(r.state or {})
-        if rst.get("reverted"):
+    for r in recent_run_rows:
+        if r.reverted:
             continue
-        r_run_cfg = rst.get("run_config") if isinstance(rst.get("run_config"), dict) else {}
-        r_req_uid = str(r_run_cfg.get("requester_user_id") or "").strip() or None
-        for c in list(rst.get("pending_confirmations") or []):
+        r_req_uid = r.requester_user_id
+        for c in r.pending_confirmations:
             if not isinstance(c, dict):
                 continue
             req_id = str(c.get("request_id") or "")
@@ -242,8 +412,9 @@ async def build_canvas_runtime_snapshot(
     for tid in thread_ids:
         entry = dict(summaries_map.get(tid) or {})
         msg_toks = int(entry.get("last_tokens") or 0)
-        has_msgs = any(
-            m.get("sender_role") in ("user", "assistant")
+        has_msgs = bool(messages_has_more_by_thread.get(tid)) or any(
+            (m.sender_role if isinstance(m, MessageRead) else m.get("sender_role"))
+            in ("user", "assistant")
             for m in messages_by_thread.get(tid, [])
         )
         proj_toks, _, _ = project_thread_context_tokens(msg_toks, entry, has_messages=has_msgs)
@@ -265,7 +436,7 @@ async def build_canvas_runtime_snapshot(
 
     folder: CanvasFolder | None = None
     if canvas.folder_id:
-        folder = await db.get(CanvasFolder, canvas.folder_id)
+        folder = await get_cached_folder(db, canvas.folder_id)
 
     perm_meta = (
         preloaded_perm_meta
@@ -318,8 +489,15 @@ async def build_canvas_runtime_snapshot(
             (canvas.settings or {}).get("production_bible"),
         ),
         "comments": list((canvas.settings or {}).get("comments") or []),
-        "threads": [ThreadRead.model_validate(t).model_dump(mode="json") for t in threads],
+        "threads": [
+            ThreadRead.model_validate(t)
+            if as_models
+            else ThreadRead.model_validate(t).model_dump(mode="json")
+            for t in threads
+        ],
         "messages_by_thread": messages_by_thread,
+        "messages_has_more_by_thread": messages_has_more_by_thread,
+        "messages_oldest_id_by_thread": messages_oldest_id_by_thread,
         "latest_run": (
             {
                 "id": latest_run.id,
@@ -327,7 +505,7 @@ async def build_canvas_runtime_snapshot(
                 "status": latest_run.status,
                 "goal": latest_run.goal,
                 "summary": latest_run.summary,
-                "reverted": bool(dict(latest_run.state or {}).get("reverted", False)),
+                "reverted": latest_run.reverted,
             }
             if latest_run
             else None

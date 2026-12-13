@@ -64,11 +64,12 @@ import { formatRelativeTime, getCanvasCoverGradient, parseUtcMs } from '@/lib/fo
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { preloadCanvasStudioChunks, scheduleIdleStudioPreload } from '@/lib/preloadStudio';
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
-import type { CanvasSummary, FolderItem } from '@/types/canvas';
+import type { CanvasMemoryItem, CanvasSummary, FolderItem } from '@/types/canvas';
 
 type FilterKind = 'all' | 'folders' | 'canvases';
 
@@ -109,18 +110,34 @@ interface DragOverTarget {
 }
 
 export function WorkspacePage() {
-  const workspaceSpace = useCanvasStore((s) => s.workspaceSpace);
-  const workspaceFolder = useCanvasStore((s) => s.workspaceFolder);
-  const folderMemoriesById = useCanvasStore((s) => s.folderMemoriesById);
-  const loadFolderMemories = useCanvasStore((s) => s.loadFolderMemories);
-  const syncRenamedFolder = useCanvasStore((s) => s.syncRenamedFolder);
-  const cleanupDeletedFolder = useCanvasStore((s) => s.cleanupDeletedFolder);
-  const setWorkspaceSpace = useCanvasStore((s) => s.setWorkspaceSpace);
-  const setWorkspaceFolder = useCanvasStore((s) => s.setWorkspaceFolder);
-  const enterAudit = useCanvasStore((s) => s.enterAudit);
-  const openCanvasInWorkspace = useCanvasStore((s) => s.openCanvasInWorkspace);
-  const openingCanvasId = useCanvasStore((s) => s.openingCanvasId);
-  const createAndOpenCanvas = useCanvasStore((s) => s.createAndOpenCanvas);
+  const workspaceSpace = useNavigationStore((s) => s.workspaceSpace);
+  const workspaceFolder = useNavigationStore((s) => s.workspaceFolder);
+  const setWorkspaceSpace = useNavigationStore((s) => s.setWorkspaceSpace);
+  const setWorkspaceFolder = useNavigationStore((s) => s.setWorkspaceFolder);
+  const enterAudit = useNavigationStore((s) => s.enterAudit);
+  const openCanvasInWorkspace = useNavigationStore((s) => s.openCanvasInWorkspace);
+  const openingCanvasId = useNavigationStore((s) => s.openingCanvasId);
+  const createAndOpenCanvas = useNavigationStore((s) => s.createAndOpenCanvas);
+
+  const [folderMemoriesById, setFolderMemoriesById] = useState<
+    Record<string, CanvasMemoryItem[]>
+  >({});
+
+  const syncRenamedFolder = useCallback((folderId: string, newName: string) => {
+    useNavigationStore.getState().syncRenamedWorkspaceFolder(folderId, newName);
+    getCanvasStoreState()?.syncRenamedFolderCanvasOnly(folderId, newName);
+  }, []);
+
+  const cleanupDeletedFolder = useCallback((folderId: string) => {
+    useNavigationStore.getState().cleanupDeletedWorkspaceFolder(folderId);
+    getCanvasStoreState()?.cleanupDeletedFolderCanvasOnly(folderId);
+    setFolderMemoriesById((prev) => {
+      if (!(folderId in prev)) return prev;
+      const next = { ...prev };
+      delete next[folderId];
+      return next;
+    });
+  }, []);
 
   const token = useAuthStore((s) => s.token);
   const currentUser = useAuthStore((s) => s.user);
@@ -277,14 +294,14 @@ export function WorkspacePage() {
         setFolders(resolvedFolders);
         setCanvases(resolvedCanvases);
         setActiveFolderDetail(folderDetail);
-        useCanvasStore.setState({
-          activeFolderId: folderDetail.id,
-          activeFolderName: folderDetail.name,
-          activeFolderCanEdit: folderDetail.can_edit !== false,
-          activeFolderAccessRole:
-            folderDetail.access_role ?? (folderDetail.can_edit === false ? 'viewer' : 'owner'),
-          activeFolderPendingRequestId: folderDetail.pending_request_id ?? null,
-        });
+        if (Array.isArray(folderDetail.settings?.memories)) {
+          const detailMems = folderDetail.settings.memories;
+          setFolderMemoriesById((prev) => ({ ...prev, [folderDetail.id]: detailMems }));
+        }
+        useNavigationStore
+          .getState()
+          .setWorkspaceFolderCanEdit(folderDetail.can_edit !== false);
+        getCanvasStoreState()?.syncActiveFolderFromWorkspace(folderDetail);
       } else {
         const [fldList, cvsList] = await Promise.all([
           fetchFolders(workspaceSpace, teamParam),
@@ -342,12 +359,19 @@ export function WorkspacePage() {
   }, [loadTeams, loadWorkspaceData]);
 
   useEffect(() => {
-    const fid = workspaceFolder?.id;
-    if (!fid) return;
-    if (!(fid in useCanvasStore.getState().folderMemoriesById)) {
-      void loadFolderMemories(fid).catch(() => {});
-    }
-  }, [workspaceFolder?.id, loadFolderMemories]);
+    const onFolderMemsUpdated = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ folderId?: string; memories?: CanvasMemoryItem[] }>
+      ).detail;
+      if (!detail?.folderId || !Array.isArray(detail.memories)) return;
+      const { folderId, memories } = detail;
+      setFolderMemoriesById((prev) => ({ ...prev, [folderId]: memories }));
+    };
+    window.addEventListener('lumen:folder-memories-updated', onFolderMemsUpdated);
+    return () => {
+      window.removeEventListener('lumen:folder-memories-updated', onFolderMemsUpdated);
+    };
+  }, []);
 
   // Escape layer for batch selection mode
   useEscapeLayer(
@@ -706,11 +730,7 @@ export function WorkspacePage() {
               : c,
           ),
         );
-        if (useCanvasStore.getState().activeCanvasId === canvas.id) {
-          useCanvasStore.setState((s) => ({
-            canvasSettings: { ...s.canvasSettings, shared_public: true },
-          }));
-        }
+        getCanvasStoreState()?.syncCanvasSharedPublic(canvas.id);
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : t.workspace.toastShareEnableFailed,

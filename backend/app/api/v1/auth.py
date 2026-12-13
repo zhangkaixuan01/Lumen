@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.memory import MAX_USER_MEMORIES, sanitize_memory_items
-from app.core.database import get_db
+from app.core.database import get_db, release_readonly_tx
+from app.core.redis import publish_user_revocation
 from app.core.security import (
     create_access_token,
     get_authenticated_user,
@@ -186,6 +187,10 @@ async def change_password(
     user.preferences = prefs
     flag_modified(user, "preferences")
     await db.commit()
+    try:
+        await publish_user_revocation(current_user.id, "password_changed")
+    except Exception:
+        pass
     await db.refresh(user)
     token = create_access_token(user.id, password_hash=user.password_hash)
     return AuthTokenResponse(
@@ -262,6 +267,7 @@ async def upload_user_avatar(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserRead:
+    await release_readonly_tx(db)
     raw = await file.read(MAX_AVATAR_BYTES + 1)
     if not raw:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="上传的头像文件为空")

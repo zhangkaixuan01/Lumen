@@ -11,7 +11,7 @@ import {
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
   normalizeMediaQualityTier,
-} from '@/config/models';
+} from '@/config/agentPreferences';
 
 export {
   AGENT_MODEL_OPTIONS,

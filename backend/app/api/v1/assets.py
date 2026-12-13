@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import mimetypes
 import re
+import shutil
+import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Literal
@@ -12,13 +16,13 @@ from urllib.parse import urljoin
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import get_accessible_node, has_canvas_access
 from app.core.config import get_settings
-from app.core.database import get_db
+from app.core.database import get_db, release_readonly_tx
 from app.core.security import create_scoped_token, decode_scoped_token, get_current_user
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
@@ -33,6 +37,7 @@ from app.services.library_ops import (
     is_team_asset_visible,
     json_text_field,
     list_user_asset_folder_names,
+    preload_asset_canvases,
     resolve_asset_team_id,
     resolve_team_id_for_asset_write,
     soft_delete_asset_in_place,
@@ -58,6 +63,107 @@ MAX_VIDEO_BYTES = 500 * 1024 * 1024  # 500 MB
 MAX_DOC_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_BATCH_ZIP_BYTES = 200 * 1024 * 1024  # 200 MB
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB
+UPLOAD_SPOOL_MAX_BYTES = 8 * 1024 * 1024  # 8 MB RAM spool threshold before spilling to disk
+_FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_FFMPEG_VIDEO_DIM_RE = re.compile(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b")
+
+
+def _extract_video_poster_and_meta_sync(
+    spool_file: Any,
+    *,
+    filename: str | None = None,
+    timeout_sec: float = 8.0,
+) -> tuple[bytes | None, int | None, int | None, float | None]:
+    """Best-effort 1st-frame JPEG poster + `(width, height, duration)` via fast FFmpeg input seek."""
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None, None, None, None
+
+    ext = Path(Path((filename or "upload.mp4").replace("\\", "/")).name).suffix.lower()
+    if ext not in (".mp4", ".mov", ".webm", ".mkv", ".m4v"):
+        ext = ".mp4"
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="lumen_vid_poster_") as tmpdir_str:
+            tmpdir = Path(tmpdir_str)
+            tmp_vid = tmpdir / f"source{ext}"
+            tmp_poster = tmpdir / "poster.jpg"
+            spool_file.seek(0)
+            with open(tmp_vid, "wb") as out_fp:
+                shutil.copyfileobj(spool_file, out_fp, length=1024 * 1024)
+
+            def _run_extract(seek_str: str) -> tuple[bytes | None, str]:
+                cmd = [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel",
+                    "info",
+                    "-ss",
+                    seek_str,
+                    "-i",
+                    str(tmp_vid),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(960,iw)':-2",
+                    "-q:v",
+                    "3",
+                    "-y",
+                    str(tmp_poster),
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                stderr_txt = proc.stderr or ""
+                if tmp_poster.is_file() and tmp_poster.stat().st_size > 0:
+                    return tmp_poster.read_bytes(), stderr_txt
+                return None, stderr_txt
+
+            poster_bytes, stderr_txt = _run_extract("0.1")
+            if not poster_bytes:
+                poster_bytes, stderr_fb = _run_extract("0")
+                if not stderr_txt:
+                    stderr_txt = stderr_fb
+
+            width: int | None = None
+            height: int | None = None
+            duration: float | None = None
+
+            m_dur = _FFMPEG_DURATION_RE.search(stderr_txt)
+            if m_dur:
+                try:
+                    d_sec = (
+                        int(m_dur.group(1)) * 3600
+                        + int(m_dur.group(2)) * 60
+                        + float(m_dur.group(3))
+                    )
+                    if d_sec > 0:
+                        duration = round(d_sec, 3)
+                except Exception:
+                    pass
+
+            m_dim = _FFMPEG_VIDEO_DIM_RE.search(stderr_txt)
+            if m_dim:
+                try:
+                    w_val = int(m_dim.group(1))
+                    h_val = int(m_dim.group(2))
+                    if w_val > 0 and h_val > 0:
+                        width, height = w_val, h_val
+                except Exception:
+                    pass
+
+            return poster_bytes, width, height, duration
+    except Exception:
+        return None, None, None, None
 
 ALLOWED_EXT_BY_TYPE: dict[str, set[str]] = {
     "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
@@ -359,51 +465,149 @@ async def list_user_assets(
     uid_empty = or_(meta_uid_expr.is_(None), meta_uid_expr == "")
     tid_empty = or_(meta_tid_expr.is_(None), meta_tid_expr == "")
 
-    if space_type == "team":
-        if not effective_tids:
-            return []
-        if clean_team_id:
-            team_scope_clauses: list[Any] = [meta_tid_expr == clean_team_id]
-            if team_canvas_ids:
-                team_scope_clauses.append(
-                    and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
+    fetch_cap = limit * 4
+
+    def _apply_common_filters(s: Any) -> Any:
+        if media_type:
+            s = s.where(Asset.media_type == media_type)
+        if canvas_id:
+            s = s.where(Asset.canvas_id == canvas_id)
+        if meta_clauses:
+            s = s.where(*meta_clauses)
+        return s
+
+    if is_pg:
+        # Avoid OR across JSONB expression index and canvas_id B-tree by using indexed UNION ALL branches
+        branches: list[Any] = []
+        base_id = _apply_common_filters(select(Asset.id, Asset.created_at))
+        if space_type == "team":
+            if not effective_tids:
+                return []
+            if clean_team_id:
+                branches.append(
+                    base_id.where(meta_tid_expr == clean_team_id)
+                    .order_by(Asset.created_at.desc())
+                    .limit(fetch_cap)
                 )
-            stmt = stmt.where(or_(*team_scope_clauses))
+                if team_canvas_ids:
+                    branches.append(
+                        base_id.where(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
+                        .order_by(Asset.created_at.desc())
+                        .limit(fetch_cap)
+                    )
+            else:
+                branches.append(
+                    base_id.where(meta_tid_expr.in_(list(effective_tids)))
+                    .order_by(Asset.created_at.desc())
+                    .limit(fetch_cap)
+                )
+                branches.append(
+                    base_id.where(tid_empty, meta_uid_expr == current_user.id)
+                    .order_by(Asset.created_at.desc())
+                    .limit(fetch_cap)
+                )
+                legacy_team_cids = team_canvas_ids | owned_canvas_ids
+                if legacy_team_cids:
+                    branches.append(
+                        base_id.where(tid_empty, Asset.canvas_id.in_(legacy_team_cids))
+                        .order_by(Asset.created_at.desc())
+                        .limit(fetch_cap)
+                    )
         else:
-            legacy_own_clause: Any = (
-                or_(
-                    meta_uid_expr == current_user.id,
-                    and_(uid_empty, Asset.canvas_id.in_(owned_canvas_ids)),
-                )
-                if owned_canvas_ids
-                else (meta_uid_expr == current_user.id)
+            branches.append(
+                base_id.where(meta_uid_expr == current_user.id)
+                .order_by(Asset.created_at.desc())
+                .limit(fetch_cap)
             )
-            team_scope_clauses = [
-                meta_tid_expr.in_(list(effective_tids)),
-                and_(tid_empty, legacy_own_clause),
-            ]
-            if team_canvas_ids:
-                team_scope_clauses.append(
-                    and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
+            if owned_canvas_ids:
+                branches.append(
+                    base_id.where(uid_empty, Asset.canvas_id.in_(owned_canvas_ids))
+                    .order_by(Asset.created_at.desc())
+                    .limit(fetch_cap)
                 )
-            stmt = stmt.where(or_(*team_scope_clauses))
+
+        if len(branches) == 1:
+            stmt = (
+                _apply_common_filters(select(Asset))
+                .where(
+                    meta_tid_expr == clean_team_id
+                    if (space_type == "team" and clean_team_id)
+                    else (
+                        meta_tid_expr.in_(list(effective_tids))
+                        if space_type == "team"
+                        else meta_uid_expr == current_user.id
+                    )
+                )
+                .order_by(Asset.created_at.desc())
+                .limit(fetch_cap)
+            )
+            rows = list((await db.scalars(stmt)).all())
+        else:
+            u_subq = union_all(*branches).subquery()
+            raw_ids = list(
+                (
+                    await db.scalars(
+                        select(u_subq.c.id)
+                        .order_by(u_subq.c.created_at.desc())
+                        .limit(fetch_cap * 2)
+                    )
+                ).all()
+            )
+            unique_ids = list(dict.fromkeys(str(i) for i in raw_ids if i))[:fetch_cap]
+            if unique_ids:
+                fetched = list((await db.scalars(select(Asset).where(Asset.id.in_(unique_ids)))).all())
+                rank = {aid: idx for idx, aid in enumerate(unique_ids)}
+                fetched.sort(key=lambda a: rank.get(a.id, fetch_cap))
+                rows = fetched
+            else:
+                rows = []
     else:
-        if owned_canvas_ids:
-            stmt = stmt.where(
-                or_(
-                    meta_uid_expr == current_user.id,
-                    and_(uid_empty, Asset.canvas_id.in_(owned_canvas_ids)),
+        if space_type == "team":
+            if not effective_tids:
+                return []
+            if clean_team_id:
+                team_scope_clauses: list[Any] = [meta_tid_expr == clean_team_id]
+                if team_canvas_ids:
+                    team_scope_clauses.append(
+                        and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
+                    )
+                stmt = stmt.where(or_(*team_scope_clauses))
+            else:
+                legacy_own_clause: Any = (
+                    or_(
+                        meta_uid_expr == current_user.id,
+                        and_(uid_empty, Asset.canvas_id.in_(owned_canvas_ids)),
+                    )
+                    if owned_canvas_ids
+                    else (meta_uid_expr == current_user.id)
                 )
-            )
+                team_scope_clauses = [
+                    meta_tid_expr.in_(list(effective_tids)),
+                    and_(tid_empty, legacy_own_clause),
+                ]
+                if team_canvas_ids:
+                    team_scope_clauses.append(
+                        and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
+                    )
+                stmt = stmt.where(or_(*team_scope_clauses))
         else:
-            stmt = stmt.where(meta_uid_expr == current_user.id)
+            if owned_canvas_ids:
+                stmt = stmt.where(
+                    or_(
+                        meta_uid_expr == current_user.id,
+                        and_(uid_empty, Asset.canvas_id.in_(owned_canvas_ids)),
+                    )
+                )
+            else:
+                stmt = stmt.where(meta_uid_expr == current_user.id)
 
-    stmt = stmt.order_by(Asset.created_at.desc()).limit(limit * 4)
+        stmt = stmt.order_by(Asset.created_at.desc()).limit(fetch_cap)
+        rows = list((await db.scalars(stmt)).all())
 
-    rows = (await db.scalars(stmt)).all()
     kw = q.strip().lower() if q else ""
     out: list[dict[str, Any]] = []
     canvas_cache: dict[str, Canvas | None] = {}
+    await preload_asset_canvases(db, rows, canvas_cache)
 
     for a in rows:
         meta = dict(a.meta or {})
@@ -550,7 +754,7 @@ async def upload_asset_file(
     folder: str | None = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, str | None]:
+) -> dict[str, Any]:
     content_type = file.content_type or "application/octet-stream"
     media_type, max_bytes = _classify_upload(file.filename, content_type)
 
@@ -561,22 +765,8 @@ async def upload_asset_file(
             db, current_user.id, team_id, raise_http=True
         )
 
-    chunks: list[bytes] = []
-    total_size = 0
-    while True:
-        to_read = min(UPLOAD_READ_CHUNK_BYTES, max_bytes - total_size + 1)
-        chunk = await file.read(to_read)
-        if not chunk:
-            break
-        total_size += len(chunk)
-        if total_size > max_bytes:
-            max_mb = max_bytes // (1024 * 1024)
-            raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
-        chunks.append(chunk)
-    raw = b"".join(chunks)
-    if not raw:
-        raise HTTPException(status_code=400, detail="上传文件为空")
-    _validate_upload_magic_bytes(raw, media_type)
+    # Release idle read-only transaction BEFORE streaming up to 500 MB from client & uploading!
+    await release_readonly_tx(db)
 
     storage = get_storage_provider()
     object_key = storage.build_object_key(
@@ -584,7 +774,76 @@ async def upload_asset_file(
         filename=file.filename,
         content_type=content_type,
     )
-    stored = await storage.put_bytes(raw, object_key=object_key, content_type=content_type)
+
+    video_poster_url: str | None = None
+    video_width: int | None = None
+    video_height: int | None = None
+    video_duration: float | None = None
+
+    with tempfile.SpooledTemporaryFile(max_size=UPLOAD_SPOOL_MAX_BYTES) as spool:
+        head_buf = bytearray()
+        total_size = 0
+        while True:
+            to_read = min(UPLOAD_READ_CHUNK_BYTES, max_bytes - total_size + 1)
+            chunk = await file.read(to_read)
+            if not chunk:
+                break
+            total_size += len(chunk)
+            if total_size > max_bytes:
+                max_mb = max_bytes // (1024 * 1024)
+                raise HTTPException(
+                    status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB"
+                )
+            if len(head_buf) < 512:
+                head_buf.extend(chunk[: 512 - len(head_buf)])
+            await asyncio.to_thread(spool.write, chunk)
+
+        if total_size <= 0:
+            raise HTTPException(status_code=400, detail="上传文件为空")
+        _validate_upload_magic_bytes(bytes(head_buf), media_type)
+
+        if hasattr(storage, "put_file"):
+            await asyncio.to_thread(spool.seek, 0)
+            stored = await storage.put_file(
+                spool,
+                object_key=object_key,
+                content_type=content_type,
+                size=total_size,
+            )
+        else:
+            def _read_spool() -> bytes:
+                spool.seek(0)
+                return bytes(spool.read())
+
+            raw_bytes = await asyncio.to_thread(_read_spool)
+            stored = await storage.put_bytes(
+                raw_bytes, object_key=object_key, content_type=content_type
+            )
+
+        if media_type == "video" or content_type.lower().startswith("video/"):
+            poster_bytes, video_width, video_height, video_duration = await asyncio.to_thread(
+                _extract_video_poster_and_meta_sync,
+                spool,
+                filename=file.filename,
+                timeout_sec=8.0,
+            )
+            if poster_bytes:
+                try:
+                    poster_key = storage.build_object_key(
+                        category=f"users/{current_user.id}/posters",
+                        filename="poster.jpg",
+                        content_type="image/jpeg",
+                    )
+                    poster_stored = await storage.put_bytes(
+                        poster_bytes,
+                        object_key=poster_key,
+                        content_type="image/jpeg",
+                    )
+                    video_poster_url = poster_stored.public_url
+                except Exception:
+                    video_poster_url = None
+
+    effective_thumb_url = video_poster_url or stored.thumbnail_url
 
     clean_folder = (folder or "").strip() or None
     meta_dict: dict[str, Any] = {
@@ -596,6 +855,11 @@ async def upload_asset_file(
     }
     if eff_team_id:
         meta_dict["team_id"] = eff_team_id
+    if video_width is not None and video_height is not None:
+        meta_dict["width"] = video_width
+        meta_dict["height"] = video_height
+    if video_duration is not None:
+        meta_dict["duration"] = video_duration
 
     asset = Asset(
         canvas_id=None,
@@ -603,7 +867,7 @@ async def upload_asset_file(
         storage_provider=stored.provider,
         object_key=stored.object_key,
         public_url=stored.public_url,
-        thumbnail_url=stored.thumbnail_url,
+        thumbnail_url=effective_thumb_url,
         mime_type=stored.content_type,
         file_size=stored.size,
         meta=meta_dict,
@@ -612,13 +876,19 @@ async def upload_asset_file(
     await db.commit()
     await db.refresh(asset)
 
-    return {
+    resp: dict[str, Any] = {
         "id": asset.id,
         "media_type": media_type,
         "title": file.filename or "上传素材",
         "url": stored.public_url,
-        "thumbnail_url": stored.thumbnail_url or stored.public_url,
+        "thumbnail_url": effective_thumb_url or stored.public_url,
     }
+    if video_width is not None and video_height is not None:
+        resp["width"] = video_width
+        resp["height"] = video_height
+    if video_duration is not None:
+        resp["duration"] = video_duration
+    return resp
 
 
 @router.post("/upload-presign")
@@ -747,6 +1017,7 @@ async def complete_asset_direct_upload(
         eff_team_id = None
 
     storage = get_storage_provider()
+    await release_readonly_tx(db)
     head = await storage.head_object(object_key)
     if head is None:
         raise HTTPException(status_code=400, detail="文件尚未上传完成或已失效，请重新上传")
@@ -993,6 +1264,7 @@ async def _resolve_url_bytes(
     db: AsyncSession | None = None,
     canvas_id: str | None = None,
     object_key: str | None = None,
+    is_preauthorized: bool = False,
 ) -> tuple[bytes | None, str]:
     max_dl = 50 * 1024 * 1024
     clean_url = (url or "").strip()
@@ -1012,7 +1284,7 @@ async def _resolve_url_bytes(
         )
         if obj_key is None:
             return None, ""
-        if not await is_storage_object_key_authorized(
+        if not is_preauthorized and not await is_storage_object_key_authorized(
             obj_key,
             db=db,
             requester_user_id=user_id,
@@ -1128,6 +1400,45 @@ async def batch_download_zip(
         if it.url or it.text:
             raw_targets.append((it.url, it.filename, it.text, None, None))
 
+    # Pre-authorize all internal storage targets per (obj_key, src_canvas_id) while DB tx is open,
+    # then release the read-only transaction before external storage / remote HTTP I/O.
+    preauth_by_target: dict[tuple[str, str | None], bool] = {}
+    targets_with_auth: list[
+        tuple[str | None, str, str | None, str | None, str | None, bool]
+    ] = []
+    for url, name, txt, src_canvas_id, obj_key in raw_targets:
+        target_preauth = False
+        if url or obj_key:
+            clean_url = (url or "").strip()
+            raw_ok_str = str(obj_key or "").strip()
+            has_internal_key_hint = bool(
+                raw_ok_str
+                and (
+                    is_internal_storage_url(raw_ok_str, storage=storage)
+                    or not raw_ok_str.lower().startswith(("http://", "https://"))
+                )
+            )
+            if is_internal_storage_url(clean_url, storage=storage) or has_internal_key_hint:
+                resolved_key = extract_storage_object_key(
+                    clean_url,
+                    object_key=obj_key,
+                    storage=storage,
+                )
+                if resolved_key is not None:
+                    auth_key = (resolved_key, src_canvas_id)
+                    if auth_key not in preauth_by_target:
+                        preauth_by_target[auth_key] = await is_storage_object_key_authorized(
+                            resolved_key,
+                            db=db,
+                            requester_user_id=current_user.id,
+                            canvas_id=src_canvas_id,
+                            allow_unauthenticated_same_canvas=False,
+                        )
+                    target_preauth = preauth_by_target[auth_key]
+        targets_with_auth.append((url, name, txt, src_canvas_id, obj_key, target_preauth))
+
+    await release_readonly_tx(db)
+
     seen_urls: set[str] = set()
     used_names: set[str] = set()
     buf = io.BytesIO()
@@ -1135,7 +1446,7 @@ async def batch_download_zip(
     total_uncompressed_bytes = 0
 
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for url, name, txt, src_canvas_id, obj_key in raw_targets:
+        for url, name, txt, src_canvas_id, obj_key, target_preauth in targets_with_auth:
             if url or obj_key:
                 dedup_token = (
                     extract_storage_object_key(
@@ -1153,9 +1464,10 @@ async def batch_download_zip(
                     url or "",
                     storage,
                     current_user.id,
-                    db=db,
+                    db=None,
                     canvas_id=src_canvas_id,
                     object_key=obj_key,
+                    is_preauthorized=target_preauth,
                 )
                 if file_bytes:
                     total_uncompressed_bytes += len(file_bytes)

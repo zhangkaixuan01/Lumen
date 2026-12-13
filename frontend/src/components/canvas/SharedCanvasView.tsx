@@ -2,7 +2,6 @@ import {
   type CSSProperties,
   lazy,
   memo,
-  type RefObject,
   Suspense,
   useEffect,
   useMemo,
@@ -17,6 +16,7 @@ import {
   ReactFlowProvider,
   useReactFlow,
   useStore,
+  useStoreApi,
 } from '@xyflow/react';
 import {
   Clapperboard,
@@ -28,15 +28,17 @@ import {
   Plus,
   Sparkles,
 } from 'lucide-react';
-import { normalizeCanvasShiftWheel } from '@/components/canvas/InfiniteCanvas';
+import '@/styles/canvas-flow.css';
 import { ScissorEdge } from '@/components/canvas/edges/ScissorEdge';
 import { GroupNode } from '@/components/canvas/nodes/GroupNode';
 import { MediaNode } from '@/components/canvas/nodes/MediaNode';
-import { isPlayableCanvasVideoNode } from '@/components/canvas/studios/StoryboardPlayerModal';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { Badge, Button, IconButton, Tooltip } from '@/components/ui';
 import { cloneCanvasApi, fetchSharedCanvasApi, triggerReceptionRun } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
+import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
+import { normalizeCanvasShiftWheel } from '@/lib/viewportGeometry';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
   mapApiEdges,
@@ -74,25 +76,34 @@ const SHARED_FIT_VIEW_OPTIONS = {
   maxZoom: DEFAULT_SHARED_ZOOM,
 };
 
-const SharedZoomVarSync = memo(function SharedZoomVarSync({
-  stageRef,
-}: {
-  stageRef: RefObject<HTMLDivElement | null>;
-}) {
-  const zoom = useStore((s) => s.transform[2]);
+const SharedZoomVarSync = memo(function SharedZoomVarSync() {
+  const rfStore = useStoreApi();
   useEffect(() => {
-    const el = stageRef.current;
-    if (el && zoom > 0) {
-      el.style.setProperty('--lumen-inv-zoom', String(1 / Math.max(0.15, zoom)));
-    }
-  }, [zoom, stageRef]);
+    let nodesEl: HTMLElement | null = null;
+    let lastZoom = -1;
+    const applyZoom = (zoom: number) => {
+      if (!(zoom > 0) || Math.abs(zoom - lastZoom) < 0.001) return;
+      if (!nodesEl || !nodesEl.isConnected) {
+        const root = rfStore.getState().domNode;
+        nodesEl =
+          (root?.querySelector('.react-flow__nodes') as HTMLElement | null) ??
+          (document.querySelector('.react-flow__nodes') as HTMLElement | null);
+      }
+      if (!nodesEl) return;
+      lastZoom = zoom;
+      nodesEl.style.setProperty('--lumen-inv-zoom', String(1 / Math.max(0.15, zoom)));
+    };
+    applyZoom(rfStore.getState().transform[2] || DEFAULT_SHARED_ZOOM);
+    return rfStore.subscribe((state) => {
+      applyZoom(state.transform[2]);
+    });
+  }, [rfStore]);
   return null;
 });
 
 const SharedZoomBar = memo(function SharedZoomBar() {
-  const zoom = useStore((s) => s.transform[2]);
+  const pct = useStore((s) => Math.round((s.transform[2] || DEFAULT_SHARED_ZOOM) * 100));
   const { zoomIn, zoomOut, zoomTo, fitView } = useReactFlow();
-  const pct = Math.round((zoom || DEFAULT_SHARED_ZOOM) * 100);
 
   return (
     <div
@@ -103,7 +114,7 @@ const SharedZoomBar = memo(function SharedZoomBar() {
         <IconButton
           size="sm"
           aria-label="缩小视口"
-          disabled={zoom <= 0.16}
+          disabled={pct <= 16}
           onClick={() => void zoomOut({ duration: 160 })}
         >
           <Minus className="h-3.5 w-3.5" />
@@ -124,7 +135,7 @@ const SharedZoomBar = memo(function SharedZoomBar() {
         <IconButton
           size="sm"
           aria-label="放大视口"
-          disabled={zoom >= 2.19}
+          disabled={pct >= 219}
           onClick={() => void zoomIn({ duration: 160 })}
         >
           <Plus className="h-3.5 w-3.5" />
@@ -272,11 +283,13 @@ export function SharedCanvasView() {
         },
       });
     });
+    useCanvasStore.getState().syncUnresolvedCommentCounts();
   }, [detail, roNodes, roEdges]);
 
   // Clean up modals and restore store state on unmount (unless already navigated into a workspace canvas via Clone)
   useEffect(() => {
     return () => {
+      useAudioPlaybackStore.getState().stop();
       const rt = useRuntimeStore.getState();
       rt.openFullscreenNode(null);
       rt.closeStoryboardPlayer();
@@ -307,6 +320,7 @@ export function SharedCanvasView() {
             canvasSettings: prev?.canvasSettings ?? { memories: [], comments: [] },
           });
         });
+        useCanvasStore.getState().syncUnresolvedCommentCounts();
       }
     };
   }, []);
@@ -448,7 +462,6 @@ export function SharedCanvasView() {
         className="relative min-h-0 flex-1 bg-canvas"
       >
         <ReactFlowProvider>
-          <SharedZoomVarSync stageRef={stageWrapRef} />
           <ReactFlow
             nodes={effectiveNodes}
             edges={effectiveEdges}
@@ -471,6 +484,7 @@ export function SharedCanvasView() {
             zoomActivationKeyCode={['Control', 'Meta']}
             zoomOnDoubleClick={false}
             colorMode={resolvedTheme}
+            onlyRenderVisibleElements={effectiveNodes.length > 55}
             defaultViewport={{ x: 0, y: 0, zoom: DEFAULT_SHARED_ZOOM }}
             fitView
             fitViewOptions={SHARED_FIT_VIEW_OPTIONS}
@@ -478,6 +492,7 @@ export function SharedCanvasView() {
             maxZoom={2.2}
             proOptions={{ hideAttribution: true }}
           >
+            <SharedZoomVarSync />
             <Background
               variant={BackgroundVariant.Dots}
               gap={20}

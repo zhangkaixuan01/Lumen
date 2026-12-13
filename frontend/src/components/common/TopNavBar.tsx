@@ -5,7 +5,7 @@ import { Button } from '@/components/ui';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 
 interface TopNavBarProps {
@@ -13,11 +13,11 @@ interface TopNavBarProps {
 }
 
 export function TopNavBar({ activeTab }: TopNavBarProps) {
-  const goHome = useCanvasStore((s) => s.goHome);
-  const enterWorkspace = useCanvasStore((s) => s.enterWorkspace);
-  const enterAudit = useCanvasStore((s) => s.enterAudit);
-  const enterAdminEvals = useCanvasStore((s) => s.enterAdminEvals);
-  const enterAuth = useCanvasStore((s) => s.enterAuth);
+  const goHome = useNavigationStore((s) => s.goHome);
+  const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
+  const enterAudit = useNavigationStore((s) => s.enterAudit);
+  const enterAdminEvals = useNavigationStore((s) => s.enterAdminEvals);
+  const enterAuth = useNavigationStore((s) => s.enterAuth);
 
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);

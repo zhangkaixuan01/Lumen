@@ -3,7 +3,6 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type RefObject,
-  useMemo,
   useState,
 } from 'react';
 import {
@@ -34,13 +33,10 @@ export function useNodeMention({
   const [atMatch, setAtMatch] = useState<AtMentionMatch | null>(null);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
 
-  const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
-  const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
-
-  const mergedCharacters = useMemo(
-    () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
-    [folderCharacterCards, canvasCharacterCards],
-  );
+  const getMergedCharacters = () => {
+    const { folderCharacterCards, canvasCharacterCards } = useCanvasStore.getState();
+    return mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards);
+  };
 
   const getEligibleNodes = () =>
     useCanvasStore
@@ -57,14 +53,14 @@ export function useNodeMention({
     ? buildAtMentionCandidates(getEligibleNodes(), atMatch.query, {
         excludeNodeId: nodeId,
         includeGroups: false,
-        characterCards: mergedCharacters,
+        characterCards: getMergedCharacters(),
       })
     : [];
 
   const syncMentionAtCaret = (el: HTMLTextAreaElement) => {
     const m = detectAtMentionAtCursor(el.value, el.selectionStart, {
       nodes: getEligibleNodes(),
-      characterCards: mergedCharacters,
+      characterCards: getMergedCharacters(),
     });
     setAtMatch((prev) => {
       if (!m) return null;
@@ -81,7 +77,7 @@ export function useNodeMention({
     setLocalPrompt(val);
     const m = detectAtMentionAtCursor(val, e.target.selectionStart, {
       nodes: getEligibleNodes(),
-      characterCards: mergedCharacters,
+      characterCards: getMergedCharacters(),
     });
     setAtMatch(m);
     if (m) setAtActiveIdx(0);

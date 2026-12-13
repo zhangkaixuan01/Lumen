@@ -25,6 +25,7 @@ from typing import Any, Literal
 from PIL import Image, ImageChops, ImageFilter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -47,6 +48,7 @@ from app.agents.perception import (
     load_node_media,
 )
 from app.core.client_ip import get_current_client_ip
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.redis import (
     acquire_node_lock,
@@ -89,6 +91,208 @@ from app.storage.auth import is_internal_storage_url
 logger = logging.getLogger(__name__)
 
 MAX_SPAWNED_LAYER_NODES = 20
+_MAX_NODE_VERSIONS = 20
+_B64_THREAD_THRESHOLD = 256 * 1024
+_SUBTITLE_SRT_INLINE_LIMIT_BYTES = 100 * 1024
+_SUBTITLE_SRT_EXCERPT_CHARS = 16384
+
+
+async def _b64encode_async(data: bytes) -> str:
+    if len(data) > _B64_THREAD_THRESHOLD:
+        return await asyncio.to_thread(lambda b: base64.b64encode(b).decode("ascii"), data)
+    return base64.b64encode(data).decode("ascii")
+
+
+async def _b64decode_async(payload: str, *, validate: bool = False) -> bytes:
+    if len(payload) > _B64_THREAD_THRESHOLD:
+        return await asyncio.to_thread(base64.b64decode, payload, validate=validate)
+    return base64.b64decode(payload, validate=validate)
+
+
+def _extract_video_poster_jpeg_sync(video_path: Path, out_path: Path) -> bytes | None:
+    """Extract a fast 1st-frame JPEG poster via ffmpeg (`-ss 0.1 -frames:v 1`, 8s timeout)."""
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+    for seek_ts in ("0.1", "0"):
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    seek_ts,
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "4",
+                    "-vf",
+                    "scale='min(960,iw)':-2",
+                    str(out_path),
+                ],
+                capture_output=True,
+                timeout=8,
+            )
+            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                return out_path.read_bytes()
+        except Exception:
+            break
+    return None
+
+
+def _sync_pending_asset_thumbnail(
+    pending_assets: list[Asset], asset_id: Any, thumbnail_url: str
+) -> None:
+    if not asset_id or not thumbnail_url:
+        return
+    aid_s = str(asset_id)
+    for pa in pending_assets:
+        if pa.id == aid_s:
+            pa.thumbnail_url = thumbnail_url
+            return
+
+
+async def _maybe_extract_video_poster(
+    entry: dict[str, Any],
+    *,
+    storage: StorageProvider,
+    canvas_id: str,
+    node_id: str,
+    video_bytes: bytes | None = None,
+    pending_assets: list[Asset] | None = None,
+) -> None:
+    """Best-effort fast 1st-frame JPEG poster extraction when video lacks a real image thumbnail."""
+    vid_url = str(entry.get("url") or "").strip()
+    cur_thumb = str(entry.get("thumbnail_url") or "").strip()
+    if cur_thumb and not _is_video_url_or_same_as_video(cur_thumb, vid_url):
+        return
+    obj_key = str(entry.get("object_key") or "").strip()
+    if not video_bytes and not obj_key:
+        return
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="lumen_vid_poster_", ignore_cleanup_errors=True
+        ) as td:
+            td_path = Path(td)
+            out_jpg = td_path / "poster.jpg"
+            src_path: Path | None = None
+            if video_bytes:
+                src_path = td_path / "input.mp4"
+                await asyncio.to_thread(src_path.write_bytes, video_bytes)
+            elif obj_key:
+                resolve_local = getattr(storage, "_resolve_safe_path", None)
+                if callable(resolve_local):
+                    try:
+                        cand_local = resolve_local(obj_key)
+                        if isinstance(cand_local, Path) and cand_local.is_file():
+                            src_path = cand_local
+                    except Exception:
+                        src_path = None
+                if src_path is None:
+                    dl_path = td_path / "input.mp4"
+                    n_written = await storage.download_to_file(
+                        obj_key, dl_path, max_bytes=256 * 1024 * 1024
+                    )
+                    if n_written and n_written > 0:
+                        src_path = dl_path
+            if src_path is None:
+                return
+            poster_bytes = await asyncio.to_thread(
+                _extract_video_poster_jpeg_sync, src_path, out_jpg
+            )
+            if not poster_bytes:
+                return
+            p_key = storage.build_object_key(
+                category=f"canvas/{canvas_id}/posters",
+                filename=f"{node_id}_poster.jpg",
+                content_type="image/jpeg",
+            )
+            stored_poster = await storage.put_bytes(
+                poster_bytes, object_key=p_key, content_type="image/jpeg"
+            )
+            entry["thumbnail_url"] = stored_poster.public_url
+            if pending_assets is not None:
+                _sync_pending_asset_thumbnail(
+                    pending_assets, entry.get("asset_id"), stored_poster.public_url
+                )
+    except Exception as poster_exc:
+        logger.debug("Best-effort video poster extraction skipped for node %s: %s", node_id, poster_exc)
+
+
+async def _maybe_offload_large_srt(
+    srt_text: str,
+    *,
+    storage: StorageProvider,
+    canvas_id: str,
+    node_id: str,
+    suffix: str,
+) -> tuple[str, str | None]:
+    """If SRT exceeds 100 KB, store full file in object storage and return (compact_excerpt, url)."""
+    raw_bytes = srt_text.encode("utf-8")
+    if len(raw_bytes) <= _SUBTITLE_SRT_INLINE_LIMIT_BYTES:
+        return srt_text, None
+    try:
+        key = storage.build_object_key(
+            category=f"canvas/{canvas_id}/subtitles",
+            filename=f"{node_id}_{suffix}.srt",
+            content_type="text/plain; charset=utf-8",
+        )
+        stored = await storage.put_bytes(
+            raw_bytes, object_key=key, content_type="text/plain; charset=utf-8"
+        )
+        excerpt = (
+            srt_text[:_SUBTITLE_SRT_EXCERPT_CHARS].rstrip()
+            + "\n\n... (完整 SRT 字幕已转存至 subtitle_srt_url)"
+        )
+        return excerpt, stored.public_url
+    except Exception as srt_exc:
+        logger.warning("Failed offloading large SRT for node %s: %s", node_id, srt_exc)
+        return srt_text[:_SUBTITLE_SRT_EXCERPT_CHARS], None
+
+
+async def _call_persist_media_result(
+    db: AsyncSession,
+    node: CanvasNode,
+    storage: StorageProvider,
+    media_url: str | None,
+    media_bytes: bytes | None,
+    mime_type: str,
+    *,
+    owner_user_id: str | None = None,
+    prompt: str = "",
+    media_type_override: str | None = None,
+    max_mirror_bytes: int | None = None,
+    pending_assets: list[Asset] | None = None,
+) -> dict[str, Any]:
+    """Invoke `_persist_media_result` passing optional kwargs only when supported (monkeypatch-safe)."""
+    sig_params = inspect.signature(_persist_media_result).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+    extra_kw: dict[str, Any] = {}
+    if media_type_override is not None and (has_var_kw or "media_type_override" in sig_params):
+        extra_kw["media_type_override"] = media_type_override
+    if max_mirror_bytes is not None and (has_var_kw or "max_mirror_bytes" in sig_params):
+        extra_kw["max_mirror_bytes"] = max_mirror_bytes
+    if pending_assets is not None and (has_var_kw or "pending_assets" in sig_params):
+        extra_kw["pending_assets"] = pending_assets
+    return await _persist_media_result(
+        db,
+        node,
+        storage,
+        media_url,
+        media_bytes,
+        mime_type,
+        owner_user_id=owner_user_id,
+        prompt=prompt,
+        **extra_kw,
+    )
 MAX_TOTAL_INLINE_BYTES_SEEDANCE = 35 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5 = 60 * 1024 * 1024
 _SEED_AUDIO_1_5_SEPARATE_MAX_BYTES = 90 * 1024 * 1024
@@ -2135,10 +2339,11 @@ async def collect_upstream_context(
 async def _load_media_bytes_for_processing(
     url_or_data: str | None,
     *,
-    db: AsyncSession,
+    db: AsyncSession | None,
     node: CanvasNode,
     storage: StorageProvider,
     requester_user_id: str | None = None,
+    preauthorized_keys: set[str] | None = None,
 ) -> bytes | None:
     s = (url_or_data or "").strip()
     if not s:
@@ -2148,17 +2353,23 @@ async def _load_media_bytes_for_processing(
         if not b64_payload:
             return None
         try:
-            return base64.b64decode(b64_payload)
+            return await _b64decode_async(b64_payload)
         except Exception:
             return None
     try:
+        eff_db = (
+            db
+            if (db is not None and not preauthorized_keys and is_internal_storage_url(s, storage=storage))
+            else None
+        )
         media = await load_node_media(
             node,
             storage,
             target_url=s,
             max_inline_bytes=MAX_MEDIA_INLINE_BYTES * 3,
-            db=db,
+            db=eff_db,
             requester_user_id=requester_user_id,
+            preauthorized_keys=preauthorized_keys,
         )
         if media and media.data:
             return media.data
@@ -2338,7 +2549,7 @@ async def _ensure_sa15_supported_audio_url(
             return s
         b64_clean = "".join(b64_part.split())
         try:
-            raw_b = base64.b64decode(b64_clean, validate=True)
+            raw_b = await _b64decode_async(b64_clean, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise ValueError(
                 "Seed Audio 1.5 参考音频的 Base64 数据已损坏或格式无效，请重新上传标准 WAV/MP3 音频后重试"
@@ -2355,7 +2566,7 @@ async def _ensure_sa15_supported_audio_url(
                 f"音频转码 WAV 后体积（{actual_mb} MB）超出 Seed Audio 1.5 上限（{limit_mb} MB），"
                 "请先转为更短的 MP3/WAV 或配置公网对象存储 URL 后重试"
             )
-        return "data:audio/wav;base64," + base64.b64encode(wav_b).decode("ascii")
+        return "data:audio/wav;base64," + await _b64encode_async(wav_b)
     if s.startswith(("http://", "https://")):
         ext = Path(s.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
         if ext in _SA15_UNSUPPORTED_REMOTE_AUDIO_EXTS:
@@ -2422,11 +2633,12 @@ async def _resolve_audio_duration_with_source(
     audio_url: str | None,
     mime_type: str,
     prompt: str,
-    db: AsyncSession,
+    db: AsyncSession | None,
     node: CanvasNode,
     storage: StorageProvider,
     owner_user_id: str | None,
     fallback_duration: float | None = None,
+    preauthorized_keys: set[str] | None = None,
 ) -> tuple[float, Literal["vendor", "probed", "fallback", "heuristic"]]:
     dur_val = _safe_num(raw_duration, 0.0)
     if dur_val > 3600.0:
@@ -2442,6 +2654,7 @@ async def _resolve_audio_duration_with_source(
             node=node,
             storage=storage,
             requester_user_id=owner_user_id,
+            preauthorized_keys=preauthorized_keys,
         )
     if data_bytes:
         low_m = (mime_type or "").lower()
@@ -2469,11 +2682,12 @@ async def _resolve_audio_duration_seconds(
     audio_url: str | None,
     mime_type: str,
     prompt: str,
-    db: AsyncSession,
+    db: AsyncSession | None,
     node: CanvasNode,
     storage: StorageProvider,
     owner_user_id: str | None,
     fallback_duration: float | None = None,
+    preauthorized_keys: set[str] | None = None,
 ) -> float:
     dur, _ = await _resolve_audio_duration_with_source(
         raw_duration,
@@ -2486,6 +2700,7 @@ async def _resolve_audio_duration_seconds(
         storage=storage,
         owner_user_id=owner_user_id,
         fallback_duration=fallback_duration,
+        preauthorized_keys=preauthorized_keys,
     )
     return dur
 
@@ -2704,6 +2919,11 @@ async def execute_node_directly(
                     eff_client_ip = (parent_run_ip.state or {}).get("client_ip")
             except Exception:
                 pass
+        folder = (
+            await db.get(CanvasFolder, canvas.folder_id)
+            if (canvas is not None and canvas.folder_id)
+            else None
+        )
         audit_stack.enter_context(
             audit_scope(
                 user_id=owner_user_id,
@@ -2712,12 +2932,10 @@ async def execute_node_directly(
                 run_id=run_id,
                 task_item_id=task_id,
                 client_ip=eff_client_ip,
+                preloaded_canvas=canvas,
+                preloaded_folder=folder,
+                preloaded_node=node,
             )
-        )
-        folder = (
-            await db.get(CanvasFolder, canvas.folder_id)
-            if (canvas is not None and canvas.folder_id)
-            else None
         )
         production_bible = merge_production_bible(
             (folder.settings or {}).get("production_bible") if folder is not None else None,
@@ -2958,6 +3176,8 @@ async def execute_node_directly(
             )
         else:
             watermark = False
+        # Close any read-only PG transaction opened by `owner_user` lookup before provider calls.
+        await release_readonly_tx(db)
         is_draft = (
             False
             if draft_task_id_param
@@ -3036,6 +3256,7 @@ async def execute_node_directly(
                 eff_resolution = "480p"
 
         result_entry: dict[str, Any] = {}
+        pending_assets: list[Asset] = []
         extra_layer_entries: list[dict[str, Any]] = []
         extra_audio_stem_entries: list[dict[str, Any]] = []
         dubbed_video_entry: dict[str, Any] | None = None
@@ -3081,7 +3302,7 @@ async def execute_node_directly(
                     watermark=watermark,
                     transparent_bg=transparent_bg,
                 )
-                result_entry = await _persist_media_result(
+                result_entry = await _call_persist_media_result(
                     db,
                     node,
                     storage,
@@ -3090,6 +3311,7 @@ async def execute_node_directly(
                     "image/svg+xml",
                     owner_user_id=owner_user_id,
                     prompt=prompt,
+                    pending_assets=pending_assets,
                 )
                 result_entry["model_id"] = model_spec or (
                     "sandbox:seedream-5.5" if node.node_type == "image" else "sandbox:seedance-2.5"
@@ -3170,7 +3392,7 @@ async def execute_node_directly(
                             watermark=watermark,
                             transparent_bg=True,
                         )
-                        l_entry = await _persist_media_result(
+                        l_entry = await _call_persist_media_result(
                             db,
                             node,
                             storage,
@@ -3179,6 +3401,7 @@ async def execute_node_directly(
                             "image/svg+xml",
                             owner_user_id=owner_user_id,
                             prompt=f"{prompt} (图层 #{l_idx} · {l_label})",
+                            pending_assets=pending_assets,
                         )
                         l_entry["model_id"] = model_spec or "sandbox:seedream-5.5"
                         l_entry["ratio"] = ratio
@@ -3188,7 +3411,7 @@ async def execute_node_directly(
 
             elif node.node_type == "audio":
                 wav_bytes = synthesize_sandbox_wav(prompt)
-                result_entry = await _persist_media_result(
+                result_entry = await _call_persist_media_result(
                     db,
                     node,
                     storage,
@@ -3197,6 +3420,7 @@ async def execute_node_directly(
                     "audio/wav",
                     owner_user_id=owner_user_id,
                     prompt=prompt,
+                    pending_assets=pending_assets,
                 )
                 sb_voice = resolve_voice_preset(
                     params.get("voice_id")
@@ -3309,7 +3533,7 @@ async def execute_node_directly(
                                         sheet_b,
                                         "image/png",
                                     )
-                                    data_u = f"data:{nm};base64,{base64.b64encode(nb).decode('ascii')}"
+                                    data_u = f"data:{nm};base64,{await _b64encode_async(nb)}"
                                     if data_u not in text_img_urls:
                                         text_img_urls.append(data_u)
                                         ds_media_notes.append(
@@ -3361,6 +3585,7 @@ async def execute_node_directly(
                     },
                 )
                 active_audit_handle = text_audit
+                await release_readonly_tx(db)
                 try:
                     with text_audit.bind():
                         res = await provider.generate_text(
@@ -3480,7 +3705,7 @@ async def execute_node_directly(
                                 else "image/png"
                             )
                             try:
-                                raw_ld_bytes = base64.b64decode(b64_ld)
+                                raw_ld_bytes = await _b64decode_async(b64_ld)
                             except Exception:
                                 raw_ld_bytes = b""
                             if raw_ld_bytes:
@@ -3489,7 +3714,7 @@ async def execute_node_directly(
                                 )
                                 primary_layer_img = (
                                     f"data:{conv_m};base64,"
-                                    + base64.b64encode(conv_b).decode("ascii")
+                                    + await _b64encode_async(conv_b)
                                 )
                         elif primary_layer_img.startswith(("http://", "https://")):
                             ld_ext = Path(
@@ -3511,7 +3736,7 @@ async def execute_node_directly(
                                     )
                                     primary_layer_img = (
                                         f"data:{conv_m};base64,"
-                                        + base64.b64encode(conv_b).decode("ascii")
+                                        + await _b64encode_async(conv_b)
                                     )
                     ref_imgs = [primary_layer_img] if primary_layer_img else []
                     clean_lp = (prompt or "").strip()
@@ -3843,6 +4068,7 @@ async def execute_node_directly(
                     },
                 )
                 active_audit_handle = img_audit
+                await release_readonly_tx(db)
                 try:
                     with img_audit.bind():
                         res = await provider.generate_image(
@@ -3964,7 +4190,8 @@ async def execute_node_directly(
                                     persist_url = top_layer_url
                                     persist_bytes = None
 
-                    result_entry = await _persist_media_result(
+                    await release_readonly_tx(db)
+                    result_entry = await _call_persist_media_result(
                         db,
                         node,
                         storage,
@@ -3973,6 +4200,7 @@ async def execute_node_directly(
                         persist_mime,
                         owner_user_id=owner_user_id,
                         prompt=prompt,
+                        pending_assets=pending_assets,
                     )
                     result_entry["model_id"] = model_id
                     result_entry["ratio"] = ratio
@@ -4067,10 +4295,11 @@ async def execute_node_directly(
                                     storage=storage,
                                     requester_user_id=owner_user_id,
                                 )
+                                await release_readonly_tx(db)
                                 extra_dims = await asyncio.to_thread(
                                     _probe_image_dimensions_sync, extra_bytes
                                 )
-                                l_entry = await _persist_media_result(
+                                l_entry = await _call_persist_media_result(
                                     db,
                                     node,
                                     storage,
@@ -4079,6 +4308,7 @@ async def execute_node_directly(
                                     layer_mime,
                                     owner_user_id=owner_user_id,
                                     prompt=f"{prompt} ({l_name or f'图层 #{l_idx}'})".strip(),
+                                    pending_assets=pending_assets,
                                 )
                                 l_entry["mime_type"] = layer_mime
                                 l_entry["model_id"] = model_id
@@ -4148,7 +4378,7 @@ async def execute_node_directly(
                                                     ov_ext = (
                                                         ".jpg" if ov_mime == "image/jpeg" else ".png"
                                                     )
-                                                    ov_bytes = base64.b64decode(b64_payload)
+                                                    ov_bytes = await _b64decode_async(b64_payload)
                                                     ov_key = storage.build_object_key(
                                                         category=ov_category,
                                                         filename=f"{ov_node_id}_layer_{ov_idx}{ov_ext}",
@@ -4213,10 +4443,11 @@ async def execute_node_directly(
                                 storage=storage,
                                 requester_user_id=owner_user_id,
                             )
+                            await release_readonly_tx(db)
                             extra_dims = await asyncio.to_thread(
                                 _probe_image_dimensions_sync, extra_bytes
                             )
-                            l_entry = await _persist_media_result(
+                            l_entry = await _call_persist_media_result(
                                 db,
                                 node,
                                 storage,
@@ -4225,6 +4456,7 @@ async def execute_node_directly(
                                 res.mime_type,
                                 owner_user_id=owner_user_id,
                                 prompt=f"{prompt} (分镜 #{l_idx})",
+                                pending_assets=pending_assets,
                             )
                             l_entry["model_id"] = model_id
                             l_entry["ratio"] = ratio
@@ -4895,6 +5127,7 @@ async def execute_node_directly(
                 except (TypeError, ValueError):
                     pass
 
+                await release_readonly_tx(db)
                 try:
                     with vid_audit.bind():
                         res = await provider.generate_video(
@@ -4938,7 +5171,7 @@ async def execute_node_directly(
                         except (TypeError, ValueError):
                             pass
                 try:
-                    result_entry = await _persist_media_result(
+                    result_entry = await _call_persist_media_result(
                         db,
                         node,
                         storage,
@@ -4947,6 +5180,7 @@ async def execute_node_directly(
                         res.mime_type,
                         owner_user_id=owner_user_id,
                         prompt=prompt,
+                        pending_assets=pending_assets,
                     )
                     lf_vendor_url = vid_meta.get("last_frame_url")
                     if isinstance(lf_vendor_url, str) and lf_vendor_url:
@@ -4954,8 +5188,6 @@ async def execute_node_directly(
                         for _lf_attempt in range(2):
                             try:
                                 if lf_vendor_url.startswith("data:"):
-                                    import base64 as _b64
-
                                     hdr_f, _, b64_f = lf_vendor_url.partition(",")
                                     f_mime = "image/png"
                                     if ";" in hdr_f and hdr_f.startswith("data:"):
@@ -4967,7 +5199,9 @@ async def execute_node_directly(
                                         content_type=f_mime,
                                     )
                                     stored_frame = await storage.put_bytes(
-                                        _b64.b64decode(b64_f), object_key=f_key, content_type=f_mime
+                                        await _b64decode_async(b64_f),
+                                        object_key=f_key,
+                                        content_type=f_mime,
                                     )
                                 else:
                                     stored_frame = await storage.mirror_from_url(
@@ -4975,6 +5209,11 @@ async def execute_node_directly(
                                     )
                                 result_entry["thumbnail_url"] = stored_frame.public_url
                                 result_entry["last_frame_url"] = stored_frame.public_url
+                                _sync_pending_asset_thumbnail(
+                                    pending_assets,
+                                    result_entry.get("asset_id"),
+                                    stored_frame.public_url,
+                                )
                                 last_lf_exc = None
                                 break
                             except Exception as lf_exc:
@@ -4987,6 +5226,16 @@ async def execute_node_directly(
                                 node_id,
                                 last_lf_exc,
                             )
+                    # Real Video Poster (FE-C-P0-4): extract a fast 1st-frame JPEG poster if no
+                    # real image `last_frame_url` / thumbnail exists so cards avoid loading `.mp4`!
+                    await _maybe_extract_video_poster(
+                        result_entry,
+                        storage=storage,
+                        canvas_id=node.canvas_id,
+                        node_id=node.id,
+                        video_bytes=res.media_bytes,
+                        pending_assets=pending_assets,
+                    )
                     if vid_meta.get("seed") is not None:
                         meta_vid_seed = _coerce_seed_int(vid_meta["seed"])
                         result_entry["seed"] = (
@@ -5677,6 +5926,7 @@ async def execute_node_directly(
                     },
                 )
                 active_audit_handle = aud_audit
+                await release_readonly_tx(db)
                 try:
                     with aud_audit.bind():
                         res = await provider.generate_audio(
@@ -5746,7 +5996,7 @@ async def execute_node_directly(
                 ):
                     eff_aud_usage = {"duration": vendor_dur_for_audit}
                 try:
-                    result_entry = await _persist_media_result(
+                    result_entry = await _call_persist_media_result(
                         db,
                         node,
                         storage,
@@ -5755,6 +6005,7 @@ async def execute_node_directly(
                         res.mime_type,
                         owner_user_id=owner_user_id,
                         prompt=prompt,
+                        pending_assets=pending_assets,
                     )
                     if is_voice_purpose:
                         result_entry["transcript"] = prompt
@@ -5762,9 +6013,27 @@ async def execute_node_directly(
                     result_entry["watermark"] = watermark
                     result_entry["model_id"] = res.model_id or model_id
                     if srt_tgt:
-                        result_entry["subtitle_srt"] = srt_tgt
+                        srt_tgt_stored, srt_tgt_url = await _maybe_offload_large_srt(
+                            srt_tgt,
+                            storage=storage,
+                            canvas_id=node.canvas_id,
+                            node_id=node.id,
+                            suffix="subtitle",
+                        )
+                        result_entry["subtitle_srt"] = srt_tgt_stored
+                        if srt_tgt_url:
+                            result_entry["subtitle_srt_url"] = srt_tgt_url
                     if srt_src:
-                        result_entry["subtitle_source_srt"] = srt_src
+                        srt_src_stored, srt_src_url = await _maybe_offload_large_srt(
+                            srt_src,
+                            storage=storage,
+                            canvas_id=node.canvas_id,
+                            node_id=node.id,
+                            suffix="source_subtitle",
+                        )
+                        result_entry["subtitle_source_srt"] = srt_src_stored
+                        if srt_src_url:
+                            result_entry["subtitle_source_srt_url"] = srt_src_url
                     compact_sub = _compact_audio_subtitle_payload(raw_audio_subtitle)
                     if compact_sub:
                         result_entry["subtitle"] = compact_sub
@@ -5772,16 +6041,22 @@ async def execute_node_directly(
                         result_entry["track_type"] = res_meta["track_type"]
                     if res_meta.get("track_description"):
                         result_entry["track_description"] = res_meta["track_description"]
+                    main_aud_preauth = (
+                        {str(result_entry["object_key"])}
+                        if result_entry.get("object_key")
+                        else None
+                    )
                     aud_dur_sec, aud_dur_source = await _resolve_audio_duration_with_source(
                         vendor_audio_duration,
                         audio_bytes=res.media_bytes,
                         audio_url=result_entry.get("url") or res.media_url,
                         mime_type=res.mime_type or f"audio/{audio_fmt}",
                         prompt=prompt,
-                        db=db,
+                        db=None if main_aud_preauth else db,
                         node=node,
                         storage=storage,
                         owner_user_id=owner_user_id,
+                        preauthorized_keys=main_aud_preauth,
                     )
                     raw_audio_duration = aud_dur_sec
                     result_entry["duration"] = aud_dur_sec
@@ -5818,7 +6093,7 @@ async def execute_node_directly(
                         if not s_url:
                             continue
                         try:
-                            s_entry = await _persist_media_result(
+                            s_entry = await _call_persist_media_result(
                                 db,
                                 node,
                                 storage,
@@ -5827,6 +6102,7 @@ async def execute_node_directly(
                                 res.mime_type,
                                 owner_user_id=owner_user_id,
                                 prompt=prompt,
+                                pending_assets=pending_assets,
                             )
                             s_track_type = str(stem_item.get("type") or "").strip()
                             s_entry["purpose"] = stem_purpose_map.get(s_track_type.lower(), "voice")
@@ -5844,12 +6120,18 @@ async def execute_node_directly(
                                 s_persisted_url.startswith("data:")
                                 or _is_local_storage_backed(s_entry, s_persisted_url, storage)
                             ):
+                                s_preauth = (
+                                    {str(s_entry["object_key"])}
+                                    if s_entry.get("object_key")
+                                    else None
+                                )
                                 stem_bytes = await _load_media_bytes_for_processing(
                                     s_persisted_url,
-                                    db=db,
+                                    db=None if s_preauth else db,
                                     node=node,
                                     storage=storage,
                                     requester_user_id=owner_user_id,
+                                    preauthorized_keys=s_preauth,
                                 )
                                 if stem_bytes:
                                     stem_dur = await _resolve_audio_duration_seconds(
@@ -5862,7 +6144,7 @@ async def execute_node_directly(
                                             or f"audio/{audio_fmt}"
                                         ),
                                         prompt="",
-                                        db=db,
+                                        db=None,
                                         node=node,
                                         storage=storage,
                                         owner_user_id=owner_user_id,
@@ -5893,17 +6175,7 @@ async def execute_node_directly(
                                 prompt
                                 or f"翻配视频 ({(dubbing_cfg or {}).get('target_language', '')})"
                             )
-                            persist_sig_params = inspect.signature(_persist_media_result).parameters
-                            has_var_kw = any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in persist_sig_params.values()
-                            )
-                            persist_vid_kwargs: dict[str, Any] = {}
-                            if has_var_kw or "media_type_override" in persist_sig_params:
-                                persist_vid_kwargs["media_type_override"] = "video"
-                            if has_var_kw or "max_mirror_bytes" in persist_sig_params:
-                                persist_vid_kwargs["max_mirror_bytes"] = 512 * 1024 * 1024
-                            dubbed_video_entry = await _persist_media_result(
+                            dubbed_video_entry = await _call_persist_media_result(
                                 db,
                                 node,
                                 storage,
@@ -5912,7 +6184,16 @@ async def execute_node_directly(
                                 dub_vid_mime,
                                 owner_user_id=owner_user_id,
                                 prompt=dub_vid_prompt,
-                                **persist_vid_kwargs,
+                                media_type_override="video",
+                                max_mirror_bytes=512 * 1024 * 1024,
+                                pending_assets=pending_assets,
+                            )
+                            await _maybe_extract_video_poster(
+                                dubbed_video_entry,
+                                storage=storage,
+                                canvas_id=node.canvas_id,
+                                node_id=node.id,
+                                pending_assets=pending_assets,
                             )
                             dubbed_video_entry["model_id"] = res.model_id or model_id
                             dubbed_video_entry["duration"] = aud_dur_sec
@@ -6009,6 +6290,8 @@ async def execute_node_directly(
                 raise ExecutionCancelledError("目标节点已被删除或撤销，放弃写入结果")
             return {"status": "cancelled", "deleted": True}
         node = fresh_node
+        for _pa in pending_assets:
+            db.add(_pa)
 
         fresh_output = dict(node.output or {})
         fresh_versions: list[dict[str, Any]] = [
@@ -6038,7 +6321,7 @@ async def execute_node_directly(
             "created_at": datetime.now(UTC).isoformat(),
             **result_entry,
         }
-        updated_versions = [*fresh_versions, version_item]
+        updated_versions = [*fresh_versions, version_item][-_MAX_NODE_VERSIONS:]
         merged_output: dict[str, Any] = {
             **result_entry,
             "prompt": prompt,
@@ -6107,6 +6390,7 @@ async def execute_node_directly(
                         "text": sub_text,
                     }
                 )
+                sub_vers = sub_vers[-_MAX_NODE_VERSIONS:]
                 sub_out.update({"text": sub_text, "active_version": sub_ver, "versions": sub_vers})
                 existing_sub.output = sub_out
                 existing_sub.version = sub_ver
@@ -6125,7 +6409,23 @@ async def execute_node_directly(
                 )
 
                 all_cvs_nodes = list(
-                    (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
+                    (
+                        await db.scalars(
+                            select(CanvasNode)
+                            .options(
+                                load_only(
+                                    CanvasNode.id,
+                                    CanvasNode.node_type,
+                                    CanvasNode.position_x,
+                                    CanvasNode.position_y,
+                                    CanvasNode.width,
+                                    CanvasNode.height,
+                                    CanvasNode.config,
+                                )
+                            )
+                            .where(CanvasNode.canvas_id == canvas_id)
+                        )
+                    ).all()
                 )
                 sub_x, sub_y = _compute_semantic_position(
                     placement="right_of",
@@ -6180,6 +6480,13 @@ async def execute_node_directly(
 
                 parent_grp = _find_containing_group(node_id, all_cvs_nodes)
                 if parent_grp is not None:
+                    parent_grp = (
+                        await db.scalar(
+                            select(CanvasNode)
+                            .where(CanvasNode.id == parent_grp.id)
+                            .execution_options(populate_existing=True)
+                        )
+                    ) or parent_grp
                     before_sub_grp = {
                         "id": parent_grp.id,
                         "title": parent_grp.title,
@@ -6222,7 +6529,19 @@ async def execute_node_directly(
             all_cvs_nodes_for_layers = list(
                 (
                     await db.scalars(
-                        select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
+                        select(CanvasNode)
+                        .options(
+                            load_only(
+                                CanvasNode.id,
+                                CanvasNode.node_type,
+                                CanvasNode.position_x,
+                                CanvasNode.position_y,
+                                CanvasNode.width,
+                                CanvasNode.height,
+                                CanvasNode.config,
+                            )
+                        )
+                        .where(CanvasNode.canvas_id == canvas_id)
                     )
                 ).all()
             )
@@ -6385,6 +6704,13 @@ async def execute_node_directly(
 
             parent_grp_layers = _find_containing_group(node_id, all_cvs_nodes_for_layers)
             if parent_grp_layers is not None:
+                parent_grp_layers = (
+                    await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == parent_grp_layers.id)
+                        .execution_options(populate_existing=True)
+                    )
+                ) or parent_grp_layers
                 before_layer_grp = {
                     "id": parent_grp_layers.id,
                     "title": parent_grp_layers.title,
@@ -6453,7 +6779,23 @@ async def execute_node_directly(
                 "sfx": "sfx",
             }
             all_cvs_aud = list(
-                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
+                (
+                    await db.scalars(
+                        select(CanvasNode)
+                        .options(
+                            load_only(
+                                CanvasNode.id,
+                                CanvasNode.node_type,
+                                CanvasNode.position_x,
+                                CanvasNode.position_y,
+                                CanvasNode.width,
+                                CanvasNode.height,
+                                CanvasNode.config,
+                            )
+                        )
+                        .where(CanvasNode.canvas_id == canvas_id)
+                    )
+                ).all()
             )
             now_aud_iso = datetime.now(UTC).isoformat()
             base_aud_title = (node.title or "音频").strip()[:140] or "音频"
@@ -6595,6 +6937,13 @@ async def execute_node_directly(
 
             parent_grp_aud = _find_containing_group(node_id, all_cvs_aud)
             if parent_grp_aud is not None:
+                parent_grp_aud = (
+                    await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == parent_grp_aud.id)
+                        .execution_options(populate_existing=True)
+                    )
+                ) or parent_grp_aud
                 before_aud_grp = {
                     "id": parent_grp_aud.id,
                     "title": parent_grp_aud.title,
@@ -6676,6 +7025,28 @@ async def execute_node_directly(
             patch_edges: list[dict[str, Any]] = []
             seen_patch_nids: set[str] = set()
 
+            # Hydrate full columns for any `load_only` pushed nodes before SSE serialization.
+            pushed_ids_to_hydrate = list(
+                dict.fromkeys(
+                    pn.id
+                    for pn in [
+                        *pushed_nodes_for_sub,
+                        *pushed_nodes_for_layers,
+                        *pushed_nodes_for_audio_derived,
+                    ]
+                )
+            )
+            hydrated_pushed_map: dict[str, CanvasNode] = {}
+            if pushed_ids_to_hydrate:
+                hydrated_rows = (
+                    await db.scalars(
+                        select(CanvasNode)
+                        .where(CanvasNode.id.in_(pushed_ids_to_hydrate))
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+                hydrated_pushed_map = {hr.id: hr for hr in hydrated_rows}
+
             for sn in [
                 *([spawned_sub_node] if spawned_sub_node is not None else []),
                 *spawned_layer_nodes,
@@ -6687,9 +7058,21 @@ async def execute_node_directly(
                     if updated_group_for_audio_derived is not None
                     else []
                 ),
-                *pushed_nodes_for_sub,
-                *pushed_nodes_for_layers,
-                *pushed_nodes_for_audio_derived,
+                *[
+                    hydrated_pushed_map[pn.id]
+                    for pn in pushed_nodes_for_sub
+                    if pn.id in hydrated_pushed_map
+                ],
+                *[
+                    hydrated_pushed_map[pn.id]
+                    for pn in pushed_nodes_for_layers
+                    if pn.id in hydrated_pushed_map
+                ],
+                *[
+                    hydrated_pushed_map[pn.id]
+                    for pn in pushed_nodes_for_audio_derived
+                    if pn.id in hydrated_pushed_map
+                ],
             ]:
                 if sn.id not in seen_patch_nids:
                     seen_patch_nids.add(sn.id)
@@ -6876,18 +7259,17 @@ async def _persist_media_result(
     prompt: str = "",
     media_type_override: str | None = None,
     max_mirror_bytes: int | None = None,
+    pending_assets: list[Asset] | None = None,
 ) -> dict[str, Any]:
     """Always mirror vendor/generated media into our configured StorageProvider so URLs never expire."""
     if media_url and media_url.startswith("data:"):
-        import base64 as _b64
-
         header, _, b64_payload = media_url.partition(",")
         data_mime = mime_type
         if ";" in header and header.startswith("data:"):
             parsed_m = header[5:].split(";", 1)[0].strip()
             if parsed_m:
                 data_mime = parsed_m
-        raw_data = _b64.b64decode(b64_payload)
+        raw_data = await _b64decode_async(b64_payload)
         key = storage.build_object_key(
             category=f"canvas/{node.canvas_id}",
             content_type=data_mime,
@@ -6916,7 +7298,9 @@ async def _persist_media_result(
         raise RuntimeError("Provider returned neither media_url nor media_bytes.")
 
     eff_media_type = (media_type_override or node.node_type or "image").strip()
+    asset_id = generate_id("ast")
     asset = Asset(
+        id=asset_id,
         canvas_id=node.canvas_id,
         media_type=eff_media_type,
         storage_provider=stored.provider,
@@ -6933,13 +7317,18 @@ async def _persist_media_result(
             "saved": False,
         },
     )
-    db.add(asset)
-    await db.flush()
+    if pending_assets is not None:
+        # Defer `db.add` until the final commit transaction AFTER `fresh_node is None` check
+        # so zero PG transactions remain open during vendor downloads/mirroring.
+        pending_assets.append(asset)
+    else:
+        db.add(asset)
+        await db.flush()
     return {
         "url": stored.public_url,
         "thumbnail_url": stored.thumbnail_url or stored.public_url,
         "object_key": stored.object_key,
         "mime_type": stored.content_type,
         "size_bytes": stored.size,
-        "asset_id": asset.id,
+        "asset_id": asset_id,
     }

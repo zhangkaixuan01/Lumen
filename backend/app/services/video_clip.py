@@ -18,7 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
 from app.agents.canvas_ops import serialize_edge_for_sse, serialize_node_for_sse
-from app.agents.perception import load_node_media
+from app.agents.perception import (
+    _extract_storage_object_key,
+    _is_local_object_key_authorized,
+    load_node_media,
+)
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
@@ -30,6 +35,7 @@ from app.services.image_studio import (
     run_ffmpeg_killable,
 )
 from app.storage import StorageProvider, get_storage_provider
+from app.storage.auth import normalize_storage_object_key
 from app.storage.base import cleanup_orphan_storage_keys
 
 VIDEO_CLIP_MAX_BYTES = 150 * 1024 * 1024
@@ -492,12 +498,32 @@ async def execute_node_video_clip(
         )
 
     store = storage or get_storage_provider()
+    # Pre-authorize storage object key BEFORE releasing read-only DB transaction
+    preauth_keys: set[str] = set()
+    raw_video_url = str(vout.get("url") or "").strip()
+    if raw_video_url and not raw_video_url.startswith("data:"):
+        obj_key = _extract_storage_object_key(vout, raw_video_url, store)
+        norm_key = normalize_storage_object_key(obj_key) if obj_key else None
+        if norm_key and await _is_local_object_key_authorized(
+            norm_key,
+            node=node,
+            db=db,
+            requester_user_id=requester_user_id,
+        ):
+            preauth_keys.add(norm_key)
+
+    # Release idle read-only transaction before media download, FFmpeg & object storage upload
+    # (commit preserves expire_on_commit=False for caller-held ORM instances)
+    if commit:
+        await release_readonly_tx(db)
+
     media = await load_node_media(
         node,
         store,
         max_inline_bytes=VIDEO_CLIP_MAX_BYTES,
-        db=db,
+        db=None,
         requester_user_id=requester_user_id,
+        preauthorized_keys=preauth_keys,
     )
     if media is None or (media.local_path is None and not media.data):
         raise HTTPException(
@@ -506,15 +532,6 @@ async def execute_node_video_clip(
         )
     if media.mime_type == "image/svg+xml":
         raise HTTPException(status_code=400, detail=UNGENERATED_CLIP_VIDEO_DETAIL)
-
-    # Release idle read-only transaction before FFmpeg & object storage upload
-    # (commit preserves expire_on_commit=False for caller-held ORM instances)
-    if (
-        commit
-        and db.in_transaction()
-        and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
-    ):
-        await db.commit()
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 

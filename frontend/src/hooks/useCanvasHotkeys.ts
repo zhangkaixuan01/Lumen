@@ -1,6 +1,8 @@
 import { useEffect } from 'react';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import {
+  batchDeleteCanvasNodesApi,
+  batchUpdateCanvasNodesApi,
   createCanvasEdgeApi,
   createCanvasNodeApi,
   deleteCanvasEdgeApi,
@@ -258,6 +260,7 @@ export function useCanvasHotkeys(opts: {
 
       const runTemporalHistoryStep = (mode: 'undo' | 'redo') => {
         const beforeCanvas = useCanvasStore.getState();
+        if (beforeCanvas.nodes.some((n) => n.dragging)) return;
         const prevNodes = new Map<string, PersistedNodeSnapshot>(
           beforeCanvas.nodes.map((n) => [n.id, snapshotPersistedNode(n)]),
         );
@@ -468,9 +471,17 @@ export function useCanvasHotkeys(opts: {
           for (const oldEdge of removedEdges) {
             if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, oldEdge.id)))) return;
           }
-          // 2. Delete removed nodes (`force=true`)
-          for (const oldNid of removedNodeIds) {
-            if (!(await runSyncStep(() => deleteCanvasNodeApi(cid, oldNid, true)))) return;
+          // 2. Delete removed nodes (`force=true`), using batch endpoint when multiple nodes are removed
+          if (removedNodeIds.length === 1) {
+            if (!(await runSyncStep(() => deleteCanvasNodeApi(cid, removedNodeIds[0], true)))) {
+              return;
+            }
+          } else if (removedNodeIds.length > 1) {
+            if (
+              !(await runSyncStep(() => batchDeleteCanvasNodesApi(cid, removedNodeIds, true)))
+            ) {
+              return;
+            }
           }
           // 3. Recreate restored nodes BEFORE restoring edges referencing them
           for (const newNd of createdNodesSnapshot) {
@@ -482,10 +493,22 @@ export function useCanvasHotkeys(opts: {
               return;
             }
           }
-          // 4. Persist all modified persisted fields (position, size, title, prompt, pinColors, locked, output, model, params, group config, etc.)
-          for (const modItem of modifiedNodePatches) {
+          // 4. Persist all modified persisted fields using batch endpoint when multiple nodes changed
+          if (modifiedNodePatches.length === 1) {
+            const modItem = modifiedNodePatches[0];
             if (
               !(await runSyncStep(() => updateCanvasNodeApi(cid, modItem.id, modItem.payload)))
+            ) {
+              return;
+            }
+          } else if (modifiedNodePatches.length > 1) {
+            if (
+              !(await runSyncStep(() =>
+                batchUpdateCanvasNodesApi(
+                  cid,
+                  modifiedNodePatches.map((m) => ({ id: m.id, ...m.payload })),
+                ),
+              ))
             ) {
               return;
             }
