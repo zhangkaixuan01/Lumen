@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import UTC, datetime
 from typing import Any
 
@@ -79,6 +80,77 @@ async def _safe_set_task_cancelled(task_id: str) -> None:
             await fn(task_id)
     except Exception:
         pass
+
+
+async def _publish_cancelled_tasks_and_sync_run_costs(
+    db: AsyncSession,
+    *,
+    canvas_id: str,
+    cancelled_task_events: list[CanvasEvent],
+    affected_run_ids: set[str],
+) -> None:
+    """Post-commit SSE notification + clean follow-up tx cost sync in canonical `AgentRun` lock order."""
+    if not cancelled_task_events and not affected_run_ids:
+        return
+    import app.api.v1.canvases as _canvases_api
+
+    for ev in cancelled_task_events:
+        try:
+            await _canvases_api.publish_canvas_event(canvas_id, ev)
+        except Exception:
+            pass
+
+    if not affected_run_ids:
+        return
+
+    from app.agents.deps import RunCostTracker
+    from app.orchestration.lease import _recompute_task_costs_ssot
+
+    cost_events: list[CanvasEvent] = []
+    try:
+        is_pg = _is_postgres(db)
+        sorted_rids = sorted(affected_run_ids)
+        r_stmt = (
+            select(AgentRun)
+            .where(AgentRun.id.in_(sorted_rids))
+            .order_by(AgentRun.id.asc())
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            r_stmt = r_stmt.with_for_update()
+        affected_runs = list((await db.scalars(r_stmt)).all())
+        for ar in affected_runs:
+            st = dict(ar.state or {})
+            cost_obj = RunCostTracker.from_dict(st.get("cost"))
+            gen_cny, res_cny = await _recompute_task_costs_ssot(db, ar.id)
+            cost_obj.generation_cny = gen_cny
+            cost_obj.reserved_cny = res_cny
+            st["cost"] = cost_obj.to_dict()
+            ar.state = st
+            flag_modified(ar, "state")
+            cost_events.append(
+                CanvasEvent(
+                    type="run.cost",
+                    canvas_id=ar.canvas_id,
+                    run_id=ar.id,
+                    thread_id=ar.thread_id,
+                    data={"run_id": ar.id, **cost_obj.to_dict()},
+                )
+            )
+        if cost_events:
+            await db.commit()
+        elif db.in_transaction():
+            await db.rollback()
+    except Exception:
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        cost_events = []
+
+    for cev in cost_events:
+        try:
+            await _canvases_api.publish_canvas_event(cev.canvas_id, cev)
+        except Exception:
+            pass
 
 
 def _coerce_int_version(val: Any) -> int | None:
@@ -632,10 +704,28 @@ async def batch_delete_nodes(
         ).all()
     )
     cancelled_task_ids: list[str] = []
+    cancelled_task_events: list[CanvasEvent] = []
+    affected_run_ids: set[str] = set()
     for pt in active_tasks:
         pt.status = "cancelled"
         pt.error_message = pt.error_message or "目标节点已删除"
         cancelled_task_ids.append(pt.id)
+        if pt.run_id:
+            affected_run_ids.add(pt.run_id)
+        cancelled_task_events.append(
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=canvas_id,
+                run_id=pt.run_id,
+                node_id=pt.target_node_id,
+                data={
+                    "task_id": pt.id,
+                    "status": "cancelled",
+                    "progress": 0,
+                    "error": pt.error_message,
+                },
+            )
+        )
 
     del_edge_ids = list(
         (
@@ -686,6 +776,12 @@ async def batch_delete_nodes(
 
     for tid in cancelled_task_ids:
         await _safe_set_task_cancelled(tid)
+    await _publish_cancelled_tasks_and_sync_run_costs(
+        db,
+        canvas_id=canvas_id,
+        cancelled_task_events=cancelled_task_events,
+        affected_run_ids=affected_run_ids,
+    )
 
     try:
         await _canvases_api.publish_canvas_event(
@@ -788,10 +884,28 @@ async def delete_node(
         ).all()
     )
     cancelled_task_ids: list[str] = []
+    cancelled_task_events: list[CanvasEvent] = []
+    affected_run_ids: set[str] = set()
     for pt in active_tasks:
         pt.status = "cancelled"
         pt.error_message = pt.error_message or "目标节点已删除"
         cancelled_task_ids.append(pt.id)
+        if pt.run_id:
+            affected_run_ids.add(pt.run_id)
+        cancelled_task_events.append(
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=canvas_id,
+                run_id=pt.run_id,
+                node_id=pt.target_node_id,
+                data={
+                    "task_id": pt.id,
+                    "status": "cancelled",
+                    "progress": 0,
+                    "error": pt.error_message,
+                },
+            )
+        )
 
     await db.execute(
         delete(CanvasEdge).where(
@@ -825,6 +939,12 @@ async def delete_node(
 
     for tid in cancelled_task_ids:
         await _safe_set_task_cancelled(tid)
+    await _publish_cancelled_tasks_and_sync_run_costs(
+        db,
+        canvas_id=canvas_id,
+        cancelled_task_events=cancelled_task_events,
+        affected_run_ids=affected_run_ids,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

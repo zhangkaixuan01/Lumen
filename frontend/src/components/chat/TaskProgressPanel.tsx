@@ -555,6 +555,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
             const isCompleted = task.status === 'completed';
             const isRunning = task.status === 'running';
             const isFailed = task.status === 'failed';
+            const isGracefulLanding = isRunning && Boolean(task.gracefulLanding);
             return (
               <button
                 key={task.id}
@@ -566,7 +567,11 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                   {isCompleted ? (
                     <Check className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={2} />
                   ) : isRunning ? (
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                    <Loader2
+                      className={`h-3.5 w-3.5 shrink-0 animate-spin ${
+                        isGracefulLanding ? 'text-warn' : 'text-accent'
+                      }`}
+                    />
                   ) : isFailed ? (
                     <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" strokeWidth={1.75} />
                   ) : (
@@ -586,15 +591,26 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                     {task.title}
                   </span>
                 </div>
-                <span className="ml-2 shrink-0 font-mono text-[11px] text-fg-faint tabular-nums">
-                  {isCompleted
-                    ? '完成'
-                    : isFailed
-                      ? '失败'
-                      : task.status === 'cancelled'
-                        ? '已跳过'
-                        : `${task.progress}%`}
-                </span>
+                <div className="ml-2 flex shrink-0 items-center gap-1.5">
+                  {isGracefulLanding && (
+                    <span className="rounded-[5px] border border-warn/30 bg-warn/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-warn">
+                      收尾落盘中
+                    </span>
+                  )}
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${
+                      isGracefulLanding ? 'text-warn' : 'text-fg-faint'
+                    }`}
+                  >
+                    {isCompleted
+                      ? '完成'
+                      : isFailed
+                        ? '失败'
+                        : task.status === 'cancelled'
+                          ? '已跳过'
+                          : `${task.progress}%`}
+                  </span>
+                </div>
               </button>
             );
           })}

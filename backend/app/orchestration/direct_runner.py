@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -2878,7 +2879,114 @@ async def execute_node_directly(
     audit_stack = contextlib.ExitStack()
     active_audit_handle: Any = None
 
+    vendor_dispatched = False
+    graceful_landing_active = False
+    graceful_landing_last_checked_mono: float = 0.0
+    _GRACEFUL_LANDING_RECHECK_INTERVAL_SEC = 8.0
+
+    async def _check_task_graceful_landing(*, allow_pre_dispatch: bool = False) -> bool:
+        """True iff this task was marked `stop_after_land` by manual_stop (not reverted/deleted)."""
+        nonlocal graceful_landing_active, graceful_landing_last_checked_mono
+        if not task_id or (not vendor_dispatched and not allow_pre_dispatch):
+            return False
+        from app.core.redis import is_task_cancelled
+        from app.models.task import TaskItem
+
+        # Always check Redis immediately (no throttle — sub-second abort for node delete / revert)
+        try:
+            if await is_task_cancelled(task_id):
+                graceful_landing_active = False
+                return False
+        except Exception:
+            pass
+
+        now_mono = time.monotonic()
+        if (
+            graceful_landing_active
+            and graceful_landing_last_checked_mono > 0.0
+            and (now_mono - graceful_landing_last_checked_mono)
+            < _GRACEFUL_LANDING_RECHECK_INTERVAL_SEC
+        ):
+            return True
+
+        try:
+            with db.no_autoflush:
+                row = (
+                    await db.execute(
+                        select(TaskItem.status, TaskItem.result_payload)
+                        .where(TaskItem.id == task_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).first()
+                node_exists = await db.scalar(
+                    select(CanvasNode.id)
+                    .where(CanvasNode.id == node_id)
+                    .execution_options(populate_existing=True)
+                )
+        except Exception:
+            # Fail-safe: once graceful landing was verified True, a transient DB error must
+            # NEVER abort an already-paid in-flight vendor call.
+            return graceful_landing_active
+        finally:
+            with contextlib.suppress(Exception):
+                await release_readonly_tx(db)
+
+        graceful_landing_last_checked_mono = time.monotonic()
+        if row is None or node_exists is None:
+            graceful_landing_active = False
+            return False
+        cur_t_status, cur_t_payload = row
+        if cur_t_status == "running" and bool(
+            isinstance(cur_t_payload, dict) and cur_t_payload.get("stop_after_land")
+        ):
+            graceful_landing_active = True
+            return True
+        graceful_landing_active = False
+        return False
+
+    async def _abort_if_stopped_before_vendor_call(
+        *, allow_graceful_resume: bool = False
+    ) -> None:
+        """Prevent spending vendor money if the run/task was stopped before the HTTP call left."""
+        if lock_lost.is_set():
+            raise NodeLockLostError(f"Node {node_id} lock expired before generation; aborting.")
+        if cancel_check is not None:
+            try:
+                if await cancel_check():
+                    raise ExecutionCancelledError("任务在发起模型请求前已取消")
+            except (NodeLockLostError, ExecutionCancelledError):
+                raise
+            except Exception:
+                pass
+        if task_id:
+            from app.core.redis import is_task_cancelled
+
+            if await is_task_cancelled(task_id):
+                raise ExecutionCancelledError("任务在发起模型请求前已取消")
+        if run_id:
+            from app.core.redis import is_run_cancelled
+
+            if await is_run_cancelled(run_id):
+                if allow_graceful_resume and await _check_task_graceful_landing(
+                    allow_pre_dispatch=True
+                ):
+                    return
+                raise ExecutionCancelledError("任务在发起模型请求前已停止")
+
     async def on_progress(pct: int, msg: str) -> None:
+        nonlocal graceful_landing_active
+        eff_msg = msg
+        is_gl = graceful_landing_active
+        if not is_gl and vendor_dispatched and run_id and task_id:
+            from app.core.redis import is_run_cancelled
+
+            try:
+                if await is_run_cancelled(run_id) and await _check_task_graceful_landing():
+                    is_gl = True
+            except Exception:
+                pass
+        if is_gl:
+            eff_msg = "已停止后续，等待当前已扣费生成落盘…"
         await _safe_publish(
             canvas_id,
             CanvasEvent(
@@ -2886,7 +2994,12 @@ async def execute_node_directly(
                 canvas_id=canvas_id,
                 run_id=run_id,
                 node_id=node_id,
-                data={"status": "generating", "progress": pct, "message": msg},
+                data={
+                    "status": "generating",
+                    "progress": pct,
+                    "message": eff_msg,
+                    **({"graceful_landing": True} if is_gl else {}),
+                },
             ),
         )
 
@@ -2905,6 +3018,8 @@ async def execute_node_directly(
             from app.core.redis import is_run_cancelled
 
             if await is_run_cancelled(run_id):
+                if await _check_task_graceful_landing():
+                    return False
                 return True
         return False
 
@@ -3348,6 +3463,7 @@ async def execute_node_directly(
         suppress_audio_subtitle_fallback = False
 
         if use_sandbox:
+            await _abort_if_stopped_before_vendor_call()
             await asyncio.sleep(0.35)
             await on_progress(55, "本地沙盒引擎正在合成结果...")
             await asyncio.sleep(0.35)
@@ -3645,6 +3761,7 @@ async def execute_node_directly(
                     text_vid_urls = []
                     text_aud_urls = []
 
+                await _abort_if_stopped_before_vendor_call()
                 text_audit = await begin_audit(
                     category="text_gen",
                     provider=getattr(provider, "provider_name", None),
@@ -3666,6 +3783,7 @@ async def execute_node_directly(
                     },
                 )
                 active_audit_handle = text_audit
+                vendor_dispatched = True
                 await release_readonly_tx(db)
                 try:
                     with text_audit.bind():
@@ -4127,6 +4245,7 @@ async def execute_node_directly(
                     img_action = "image_edit"
                 else:
                     img_action = "image_gen"
+                await _abort_if_stopped_before_vendor_call()
                 img_audit = await begin_audit(
                     category="image",
                     provider=getattr(provider, "provider_name", None),
@@ -4149,6 +4268,7 @@ async def execute_node_directly(
                     },
                 )
                 active_audit_handle = img_audit
+                vendor_dispatched = True
                 await release_readonly_tx(db)
                 try:
                     with img_audit.bind():
@@ -5177,6 +5297,9 @@ async def execute_node_directly(
                     },
                     "parent_vendor_task_id": draft_task_id_param,
                 }
+                await _abort_if_stopped_before_vendor_call(
+                    allow_graceful_resume=bool(resume_provider_task_id)
+                )
                 if resume_provider_task_id:
                     vid_audit = await resume_audit_by_vendor_task(
                         vendor_task_id=resume_provider_task_id,
@@ -5187,11 +5310,14 @@ async def execute_node_directly(
                 active_audit_handle = vid_audit
 
                 async def _audited_on_task_created(ptid: str) -> None:
+                    nonlocal vendor_dispatched
+                    vendor_dispatched = True
                     await vid_audit.attach_vendor_ids(vendor_task_id=ptid)
                     if on_provider_task_created is not None:
                         await on_provider_task_created(ptid)
 
                 gen_vid_kwargs: dict[str, Any] = {"on_progress": on_progress}
+                supports_on_task_created = False
                 try:
                     gv_params = inspect.signature(provider.generate_video).parameters
                     gv_var_kw = any(
@@ -5199,15 +5325,15 @@ async def execute_node_directly(
                     )
                     if gv_var_kw or "cancel_check" in gv_params:
                         gen_vid_kwargs["cancel_check"] = _is_execution_cancelled
-                    if (gv_var_kw or "on_task_created" in gv_params) and (
-                        on_provider_task_created is not None
-                    ):
+                    supports_on_task_created = bool(gv_var_kw or "on_task_created" in gv_params)
+                    if supports_on_task_created:
                         gen_vid_kwargs["on_task_created"] = _audited_on_task_created
                     if (gv_var_kw or "resume_task_id" in gv_params) and resume_provider_task_id:
                         gen_vid_kwargs["resume_task_id"] = resume_provider_task_id
                 except (TypeError, ValueError):
                     pass
 
+                vendor_dispatched = bool(resume_provider_task_id) or not supports_on_task_created
                 await release_readonly_tx(db)
                 try:
                     with vid_audit.bind():
@@ -5215,6 +5341,7 @@ async def execute_node_directly(
                             VideoGenerationRequest(**vid_req_kwargs),
                             **gen_vid_kwargs,
                         )
+                    vendor_dispatched = True
                 except BaseException as exc:
                     is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
                     with contextlib.suppress(Exception, asyncio.CancelledError):
@@ -5981,6 +6108,7 @@ async def execute_node_directly(
                     aud_action = "tts_generate"
                 else:
                     aud_action = f"audio_{purpose_val or 'generate'}"
+                await _abort_if_stopped_before_vendor_call()
                 aud_audit = await begin_audit(
                     category="audio",
                     provider=getattr(provider, "provider_name", None),
@@ -6008,6 +6136,7 @@ async def execute_node_directly(
                     },
                 )
                 active_audit_handle = aud_audit
+                vendor_dispatched = True
                 await release_readonly_tx(db)
                 try:
                     with aud_audit.bind():
@@ -6342,22 +6471,36 @@ async def execute_node_directly(
             )
 
         if run_id or task_id:
+            if task_id:
+                from app.core.redis import is_task_cancelled
+                from app.models.task import TaskItem
+
+                if await is_task_cancelled(task_id):
+                    raise ExecutionCancelledError("任务已取消，放弃写入结果")
+                with db.no_autoflush:
+                    cur_t_row = (
+                        await db.execute(
+                            select(TaskItem.status, TaskItem.result_payload)
+                            .where(TaskItem.id == task_id)
+                            .execution_options(populate_existing=True)
+                        )
+                    ).first()
+                cur_t_status = cur_t_row[0] if cur_t_row is not None else None
+                cur_t_pl = cur_t_row[1] if cur_t_row is not None else None
+                if cur_t_status == "cancelled":
+                    raise ExecutionCancelledError("任务已取消，放弃写入结果")
+                if (
+                    cur_t_status == "running"
+                    and isinstance(cur_t_pl, dict)
+                    and cur_t_pl.get("stop_after_land")
+                ):
+                    graceful_landing_active = True
             if run_id:
                 from app.core.redis import is_run_cancelled
 
                 if await is_run_cancelled(run_id):
-                    raise ExecutionCancelledError("任务已被停止或撤销，放弃写入结果")
-            if task_id:
-                from app.models.task import TaskItem
-
-                with db.no_autoflush:
-                    cur_t_status = await db.scalar(
-                        select(TaskItem.status)
-                        .where(TaskItem.id == task_id)
-                        .execution_options(populate_existing=True)
-                    )
-                if cur_t_status == "cancelled":
-                    raise ExecutionCancelledError("任务已取消，放弃写入结果")
+                    if not await _check_task_graceful_landing():
+                        raise ExecutionCancelledError("任务已被停止或撤销，放弃写入结果")
 
         pending_summary = str(node.summary or "")
         old_next_ver = next_ver
@@ -7271,6 +7414,7 @@ async def execute_node_directly(
                         flag_modified(node, "output")
 
         node_summary = str(node.summary or "")
+        node_title = str(node.title or "")
         try:
             await db.commit()
         except StaleDataError as stale_exc:
@@ -7292,6 +7436,14 @@ async def execute_node_directly(
                     "summary": node_summary,
                     "version": next_ver,
                     "prompt": prompt,
+                    **(
+                        {
+                            "graceful_landed": True,
+                            "node_title": node_title,
+                        }
+                        if graceful_landing_active
+                        else {}
+                    ),
                 },
             ),
         )

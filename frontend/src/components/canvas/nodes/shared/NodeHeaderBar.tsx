@@ -52,6 +52,7 @@ export interface NodeHeaderBarProps {
   agentColor?: string;
   isWaitingApproval: boolean;
   isBusy: boolean;
+  gracefulLanding?: boolean;
   progress: number;
   status: NodeStatus;
   versions: NodeVersionItem[];
@@ -79,6 +80,7 @@ export function NodeHeaderBar({
   agentColor,
   isWaitingApproval,
   isBusy,
+  gracefulLanding,
   progress,
   status,
   versions,
@@ -342,11 +344,16 @@ export function NodeHeaderBar({
         )}
         {extraBadge}
         {isWaitingApproval && <NodeHeaderWaitingBadge />}
-        {isBusy && (
-          <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-accent">
-            · 生成中 {Math.max(8, progress)}%
-          </span>
-        )}
+        {isBusy &&
+          (status === 'generating' && gracefulLanding ? (
+            <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-warn">
+              · 收尾落盘中 {Math.max(8, progress)}%
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-accent">
+              · 生成中 {Math.max(8, progress)}%
+            </span>
+          ))}
         {status === 'failed' && !isBusy && (
           <span className="rounded-[6px] border border-danger/25 bg-danger/12 px-1.5 py-0.5 text-[11px] font-medium text-danger">
             失败

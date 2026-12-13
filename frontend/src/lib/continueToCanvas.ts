@@ -1,4 +1,8 @@
 import { triggerReceptionRun, uploadAssetApi } from '@/lib/api';
+import {
+  resolveEffectiveGenerationMode,
+  syncUserGenerationModePreference,
+} from '@/lib/generationModeSync';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
@@ -12,7 +16,7 @@ import {
   setLatestStreamId,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
-import type { MessageAttachmentItem, NodeModality } from '@/types/canvas';
+import type { GenerationAutonomy, MessageAttachmentItem, NodeModality } from '@/types/canvas';
 
 interface PromptContinuationPayload {
   prompt: string;
@@ -22,6 +26,7 @@ interface PromptContinuationPayload {
   modelLabel?: string;
   thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
   webSearch?: boolean;
+  generationMode?: GenerationAutonomy;
 }
 
 function inferModalityFromUpload(
@@ -198,6 +203,21 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
   if (typeof payload.webSearch === 'boolean') {
     prefs.setAgentWebSearch(payload.webSearch);
   }
+  const effectiveGenerationMode: GenerationAutonomy | undefined =
+    payload.generationMode === 'smart' ||
+    payload.generationMode === 'manual' ||
+    payload.generationMode === 'auto'
+      ? payload.generationMode
+      : undefined;
+  if (effectiveGenerationMode) {
+    prefs.setGenerationMode(effectiveGenerationMode);
+    if (useCanvasStore.getState().canvasSettings.generation_mode !== effectiveGenerationMode) {
+      void useCanvasStore.getState().updateCanvasSettings({ generation_mode: effectiveGenerationMode });
+    }
+    if (useAuthStore.getState().user?.preferences?.generation_mode !== effectiveGenerationMode) {
+      void syncUserGenerationModePreference(effectiveGenerationMode);
+    }
+  }
 
   if (payload.uploadedFiles?.length && uploadedNodeIds.length === 0 && !trimmed) {
     const warnMsg = lastUploadError || '参考素材上传失败，请重新上传后再试';
@@ -220,7 +240,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
   if (finalPrompt) {
     useCanvasStore.getState().setReceptionOpen(true, { persist: false });
     const receptionThreadId = created.threads[0]?.id ?? '';
-    const tempMsgId = `msg_user_${Date.now()}`;
+    const tempMsgId = `msg_user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     if (receptionThreadId) {
       appendThreadMessage(receptionThreadId, {
         id: tempMsgId,
@@ -274,10 +294,18 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       if (!getLatestStreamId()) {
         setLatestStreamId('0-0');
       }
+      const resolvedGenMode =
+        effectiveGenerationMode ??
+        resolveEffectiveGenerationMode(
+          useCanvasStore.getState().canvasSettings.generation_mode,
+          useAuthStore.getState().user?.preferences?.generation_mode,
+          usePreferencesStore.getState().generationMode,
+        );
       const res = await triggerReceptionRun(created.id, finalPrompt, {
         model: payload.modelId,
         thinkingEffort: payload.thinkingEffort,
         webSearch: payload.webSearch,
+        generationMode: resolvedGenMode,
         selectedNodeIds: uploadedNodeIds,
         attachments: wireAttachments as unknown as Record<string, unknown>[],
       });
@@ -294,7 +322,11 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       if (res.message_id && targetTid) {
         useRuntimeStore.getState().reconcileUserMessageId(targetTid, tempMsgId, res.message_id);
       }
-      if (res.status !== 'queued') {
+      if (res.status === 'queued') {
+        if (targetTid) {
+          useRuntimeStore.getState().clearThreadStreaming(targetTid, 'pending');
+        }
+      } else {
         if (targetTid && res.run_id) {
           startThreadStreaming(targetTid, res.run_id);
         }

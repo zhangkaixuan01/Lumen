@@ -349,6 +349,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
     extra_changeset_entries: list[dict[str, Any]] | None = None,
     prune_cancelled_changeset: bool = False,
     guard_running_task_id: str | None = None,
+    allow_cancelled_parent_for_graceful_land: bool = False,
 ) -> bool:
     """Cascade-cancel any downstream `depends_on` tasks and recompute `AgentRun.state['cost']`.
 
@@ -365,11 +366,27 @@ async def _cascade_cancel_dependents_and_sync_cost(
     with db.no_autoflush:
         parent_run = await db.scalar(stmt)
         if guard_running_task_id:
-            db_task_status = await db.scalar(
-                select(TaskItem.status).where(TaskItem.id == guard_running_task_id)
+            t_guard_row = (
+                await db.execute(
+                    select(TaskItem.status, TaskItem.result_payload)
+                    .where(TaskItem.id == guard_running_task_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).first()
+            db_task_status = t_guard_row[0] if t_guard_row is not None else None
+            db_task_pl = t_guard_row[1] if t_guard_row is not None else None
+            is_allowed_graceful_land = (
+                allow_cancelled_parent_for_graceful_land
+                and db_task_status == "running"
+                and isinstance(db_task_pl, dict)
+                and bool(db_task_pl.get("stop_after_land"))
             )
             if (
-                (parent_run is not None and parent_run.status == "cancelled")
+                (
+                    parent_run is not None
+                    and parent_run.status == "cancelled"
+                    and not is_allowed_graceful_land
+                )
                 or db_task_status != "running"
             ):
                 await db.rollback()
@@ -591,7 +608,14 @@ async def execute_generation_task(
 
         run_cancelled_pre = await _ar.is_run_cancelled(run_id)
         task_cancelled_pre = await is_task_cancelled(task_id)
-        if run_cancelled_pre or task_cancelled_pre:
+        allow_graceful_resume_pre = (
+            task.status == "ready"
+            and run_cancelled_pre
+            and not task_cancelled_pre
+            and bool(payload.get("stop_after_land"))
+            and bool(str(payload.get("provider_task_id") or "").strip())
+        )
+        if (run_cancelled_pre and not allow_graceful_resume_pre) or task_cancelled_pre:
             cancel_pre_msg = "任务已手动停止" if run_cancelled_pre else "任务已取消"
             task.status = "cancelled"
             task.error_message = task.error_message or cancel_pre_msg
@@ -733,6 +757,8 @@ async def execute_generation_task(
             return {"status": "skipped", "task_id": task_id}
 
         succeeded = False
+        is_graceful_land = False
+        output: Any = None
         completed_upd: tuple[str, str, int] | None = None
         extra_node_upds: list[tuple[str, str, int]] = []
         extra_updated_nodes_final: list[CanvasNode] = []
@@ -741,6 +767,7 @@ async def execute_generation_task(
         node_id_str = str(node.id)
         try:
             await db.refresh(task)
+            payload = dict(task.result_payload or {})
             await db.refresh(node)
             if bool((node.config or {}).get("locked")):
                 lock_msg = "节点在排队期间被用户锁定，已自动跳过生成"
@@ -806,6 +833,7 @@ async def execute_generation_task(
                         "status": "running",
                         "progress": 15,
                         "agent_name": payload.get("agent_name", "Agent"),
+                        **({"graceful_landing": True} if payload.get("stop_after_land") else {}),
                     },
                 ),
             )
@@ -866,6 +894,87 @@ async def execute_generation_task(
                         cost_chk.reserved_cny = res_chk
                         delta_est = recomputed_est - old_est
                         if not cost_chk.can_spend(delta_est):
+                            task_cancelled_b = await is_task_cancelled(task_id)
+                            run_cancelled_b = await _ar.is_run_cancelled(run_id)
+                            await db.refresh(task)
+                            is_stop_after_land_b = bool(
+                                (task.result_payload or {}).get("stop_after_land")
+                            )
+                            if (
+                                task_cancelled_b
+                                or run_cancelled_b
+                                or parent_run_chk.status == "cancelled"
+                                or is_stop_after_land_b
+                            ):
+                                cancel_b_msg = "任务已手动停止"
+                                task.status = "cancelled"
+                                task.progress = 0
+                                task.error_message = cancel_b_msg
+                                budget_cancel_nodes: list[CanvasNode] = []
+                                budget_cancel_sse: list[tuple[str, CanvasEvent]] = []
+                                prev_node_st = node.status
+                                if prev_node_st in ("queued", "needs_review", "generating"):
+                                    node.status = _reset_cancelled_node_status(node)
+                                    budget_cancel_nodes.append(node)
+                                if (
+                                    prev_node_st in ("queued", "needs_review", "generating")
+                                    or is_stop_after_land_b
+                                ):
+                                    budget_cancel_sse.append(
+                                        (
+                                            task.canvas_id,
+                                            CanvasEvent(
+                                                type="node.status",
+                                                canvas_id=task.canvas_id,
+                                                run_id=run_id,
+                                                node_id=node.id,
+                                                data={
+                                                    "status": node.status,
+                                                    "progress": 0,
+                                                    "message": cancel_b_msg,
+                                                },
+                                            ),
+                                        )
+                                    )
+                                await _cascade_cancel_dependents_and_sync_cost(
+                                    db,
+                                    run_id=run_id,
+                                    canvas_id=task.canvas_id,
+                                    failed_or_cancelled_ids={task.id},
+                                    reason_prefix=cancel_b_msg,
+                                    extra_updated_nodes=budget_cancel_nodes or None,
+                                    deferred_sse_events=budget_cancel_sse or None,
+                                    prune_cancelled_changeset=True,
+                                    guard_running_task_id=task.id,
+                                    allow_cancelled_parent_for_graceful_land=(
+                                        is_stop_after_land_b
+                                        or run_cancelled_b
+                                        or parent_run_chk.status == "cancelled"
+                                    ),
+                                )
+                                await _safe_set_task_cancelled(task.id)
+                                await _safe_publish(
+                                    task.canvas_id,
+                                    CanvasEvent(
+                                        type="task.item.updated",
+                                        canvas_id=task.canvas_id,
+                                        run_id=run_id,
+                                        node_id=task.target_node_id,
+                                        data={
+                                            "task_id": task.id,
+                                            "status": "cancelled",
+                                            "progress": 0,
+                                            "error": cancel_b_msg,
+                                            "agent_name": payload.get("agent_name", "Agent"),
+                                        },
+                                    ),
+                                )
+                                if not (
+                                    run_cancelled_b or parent_run_chk.status == "cancelled"
+                                ):
+                                    await _try_wake_run_if_ready(run_id)
+                                return {"status": "cancelled", "task_id": task_id}
+
                             rem_cny = cost_chk.remaining_cny or 0.0
                             budget_err = (
                                 f"节点模型或参数升级后预估费用（约 ¥{recomputed_est:.2f}）"
@@ -903,7 +1012,84 @@ async def execute_generation_task(
                                 guard_running_task_id=task.id,
                             )
                             if not budget_applied:
-                                await _try_wake_run_if_ready(run_id)
+                                task_after_rb = await db.scalar(
+                                    select(TaskItem)
+                                    .where(TaskItem.id == task_id)
+                                    .execution_options(populate_existing=True)
+                                )
+                                if (
+                                    task_after_rb is not None
+                                    and task_after_rb.status == "running"
+                                    and bool(
+                                        (task_after_rb.result_payload or {}).get("stop_after_land")
+                                    )
+                                ):
+                                    cancel_rb_msg = "任务已手动停止"
+                                    task_after_rb.status = "cancelled"
+                                    task_after_rb.progress = 0
+                                    task_after_rb.error_message = cancel_rb_msg
+                                    node_rb = await db.scalar(
+                                        select(CanvasNode)
+                                        .where(CanvasNode.id == node_id_str)
+                                        .execution_options(populate_existing=True)
+                                    )
+                                    rb_nodes: list[CanvasNode] = []
+                                    rb_sse: list[tuple[str, CanvasEvent]] = []
+                                    if node_rb is not None:
+                                        if node_rb.status in (
+                                            "queued",
+                                            "needs_review",
+                                            "generating",
+                                        ):
+                                            node_rb.status = _reset_cancelled_node_status(node_rb)
+                                            rb_nodes.append(node_rb)
+                                        rb_sse.append(
+                                            (
+                                                task_after_rb.canvas_id,
+                                                CanvasEvent(
+                                                    type="node.status",
+                                                    canvas_id=task_after_rb.canvas_id,
+                                                    run_id=run_id,
+                                                    node_id=node_rb.id,
+                                                    data={
+                                                        "status": node_rb.status,
+                                                        "progress": 0,
+                                                        "message": cancel_rb_msg,
+                                                    },
+                                                ),
+                                            )
+                                        )
+                                    await _cascade_cancel_dependents_and_sync_cost(
+                                        db,
+                                        run_id=run_id,
+                                        canvas_id=task_after_rb.canvas_id,
+                                        failed_or_cancelled_ids={task_after_rb.id},
+                                        reason_prefix=cancel_rb_msg,
+                                        extra_updated_nodes=rb_nodes or None,
+                                        deferred_sse_events=rb_sse or None,
+                                        prune_cancelled_changeset=True,
+                                        guard_running_task_id=task_after_rb.id,
+                                        allow_cancelled_parent_for_graceful_land=True,
+                                    )
+                                    await _safe_set_task_cancelled(task_after_rb.id)
+                                    await _safe_publish(
+                                        task_after_rb.canvas_id,
+                                        CanvasEvent(
+                                            type="task.item.updated",
+                                            canvas_id=task_after_rb.canvas_id,
+                                            run_id=run_id,
+                                            node_id=task_after_rb.target_node_id,
+                                            data={
+                                                "task_id": task_after_rb.id,
+                                                "status": "cancelled",
+                                                "progress": 0,
+                                                "error": cancel_rb_msg,
+                                                "agent_name": payload.get("agent_name", "Agent"),
+                                            },
+                                        ),
+                                    )
+                                elif not await _ar.is_run_cancelled(run_id):
+                                    await _try_wake_run_if_ready(run_id)
                                 return {"status": "cancelled", "task_id": task_id}
                             await _safe_publish(
                                 task.canvas_id,
@@ -923,11 +1109,25 @@ async def execute_generation_task(
                             )
                             await _try_wake_run_if_ready(run_id)
                             return {"status": "failed", "task_id": task_id}
-                payload["estimated_cny"] = recomputed_est
-                payload["model_spec"] = model_spec
-                task.result_payload = payload
-                flag_modified(task, "result_payload")
-                await db.commit()
+                est_stmt = (
+                    select(TaskItem)
+                    .where(TaskItem.id == task_id)
+                    .execution_options(populate_existing=True)
+                )
+                if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
+                    est_stmt = est_stmt.with_for_update()
+                fresh_task_est = await db.scalar(est_stmt)
+                if fresh_task_est is not None:
+                    merged_est_pl = {
+                        **dict(fresh_task_est.result_payload or {}),
+                        "estimated_cny": recomputed_est,
+                        "model_spec": model_spec,
+                    }
+                    fresh_task_est.result_payload = merged_est_pl
+                    flag_modified(fresh_task_est, "result_payload")
+                    payload = dict(merged_est_pl)
+                    task = fresh_task_est
+                    await db.commit()
 
             last_db_cancel_check = time.monotonic()
 
@@ -966,11 +1166,17 @@ async def execute_generation_task(
                     return
                 payload["provider_task_id"] = clean_ptid
                 async with _fresh_db_scope(db) as pdb:
-                    pt_row = await pdb.scalar(
+                    pt_stmt = (
                         select(TaskItem)
                         .where(TaskItem.id == task_id)
                         .execution_options(populate_existing=True)
                     )
+                    if (
+                        pdb.bind is not None
+                        and getattr(pdb.bind.dialect, "name", "") == "postgresql"
+                    ):
+                        pt_stmt = pt_stmt.with_for_update()
+                    pt_row = await pdb.scalar(pt_stmt)
                     if pt_row is not None:
                         pl_new = dict(pt_row.result_payload or {})
                         pl_new["provider_task_id"] = clean_ptid
@@ -1021,9 +1227,17 @@ async def execute_generation_task(
             )
             if task is None:
                 return {"status": "skipped", "task_id": task_id}
+            task_pl_after = dict(task.result_payload or {})
+            is_graceful_land = (
+                bool(task_pl_after.get("stop_after_land"))
+                and task.status != "cancelled"
+                and not await is_task_cancelled(task_id)
+            )
             # Re-check cancellation (both Redis flag and DB status) BEFORE committing task completion/cost!
+            # Already-paid vendor calls marked `stop_after_land` by `manual_stop` gracefully land their
+            # finished media on the canvas node without unlocking downstream tasks or waking the Agent.
             if (
-                await _ar.is_run_cancelled(run_id)
+                (await _ar.is_run_cancelled(run_id) and not is_graceful_land)
                 or task.status == "cancelled"
                 or await is_task_cancelled(task_id)
             ):
@@ -1109,7 +1323,12 @@ async def execute_generation_task(
             )
             task.status = "completed"
             task.progress = 100
-            task.result_payload = {**payload, "output": output}
+            task.result_payload = {
+                **payload,
+                **task_pl_after,
+                "output": output,
+                **({"graceful_landed": True} if is_graceful_land else {}),
+            }
             flag_modified(task, "result_payload")
             succeeded = True
             completed_upd = _node_ts_tuple(fresh_node_done) if fresh_node_done is not None else None
@@ -1311,8 +1530,10 @@ async def execute_generation_task(
                     extra_updated_nodes=[node_timeout] if node_timeout is not None else None,
                     deferred_sse_events=timeout_sse,
                     guard_running_task_id=task_c.id,
+                    allow_cancelled_parent_for_graceful_land=True,
                 )
-            await _try_wake_run_if_ready(run_id)
+            if not (task_c is not None and bool((task_c.result_payload or {}).get("stop_after_land"))):
+                await _try_wake_run_if_ready(run_id)
             raise
         except ExecutionCancelledError as exc:
             await db.rollback()
@@ -1399,7 +1620,10 @@ async def execute_generation_task(
                     "status": task.status if task is not None else "skipped",
                     "task_id": task_id,
                 }
-            if await is_task_cancelled(task_id) or await _ar.is_run_cancelled(run_id):
+            is_graceful_land_exc = bool((task.result_payload or {}).get("stop_after_land"))
+            if await is_task_cancelled(task_id) or (
+                await _ar.is_run_cancelled(run_id) and not is_graceful_land_exc
+            ):
                 if task.status == "running":
                     task.status = "cancelled"
                     task.progress = 0
@@ -1469,6 +1693,8 @@ async def execute_generation_task(
             payload = {**db_pl, **payload}
             if saved_ptid:
                 payload["provider_task_id"] = saved_ptid
+            if is_graceful_land_exc:
+                payload["stop_after_land"] = True
             lock_retries = int(payload.get("lock_retries") or 0)
             if (
                 isinstance(exc, NodeLockBusyError)
@@ -1487,18 +1713,29 @@ async def execute_generation_task(
                 raise Retry(defer=4) from exc
 
             transient_retries = int(payload.get("transient_retries") or 0)
+            is_vendor_task_terminal = bool(
+                getattr(exc, "_vendor_task_terminal", False)
+                or getattr(getattr(exc, "__cause__", None), "_vendor_task_terminal", False)
+            )
+            task_cancelled_retry = await is_task_cancelled(task_id)
+            run_cancelled_retry = await _ar.is_run_cancelled(run_id)
+            can_retry_after_cancel = (
+                not run_cancelled_retry and not task_cancelled_retry
+            ) or (
+                is_graceful_land_exc
+                and bool(saved_ptid)
+                and not is_vendor_task_terminal
+                and not task_cancelled_retry
+            )
             if (
                 not isinstance(exc, NodeLockLostError)
                 and _is_transient_generation_error(exc)
                 and transient_retries < MAX_TRANSIENT_GENERATION_RETRIES
-                and not await _ar.is_run_cancelled(run_id)
-                and not await is_task_cancelled(task_id)
+                and can_retry_after_cancel
             ):
                 defer_sec = 3 * (2**transient_retries)
                 payload["transient_retries"] = transient_retries + 1
-                if getattr(exc, "_vendor_task_terminal", False) or getattr(
-                    getattr(exc, "__cause__", None), "_vendor_task_terminal", False
-                ):
+                if is_vendor_task_terminal:
                     payload.pop("provider_task_id", None)
                 tr_upd = await db.execute(
                     update(TaskItem)
@@ -1527,9 +1764,14 @@ async def execute_generation_task(
                             "status": "queued",
                             "progress": 5,
                             "message": (
-                                f"云端服务瞬态波动，将在 {defer_sec}s 后自动重试"
-                                f"（第 {transient_retries + 1}/{MAX_TRANSIENT_GENERATION_RETRIES} 次）..."
+                                "已停止后续，网络波动重试续查已扣费任务…"
+                                if is_graceful_land_exc
+                                else (
+                                    f"云端服务瞬态波动，将在 {defer_sec}s 后自动重试"
+                                    f"（第 {transient_retries + 1}/{MAX_TRANSIENT_GENERATION_RETRIES} 次）..."
+                                )
                             ),
+                            **({"graceful_landing": True} if is_graceful_land_exc else {}),
                         },
                     ),
                 )
@@ -1546,11 +1788,13 @@ async def execute_generation_task(
                             "progress": 0,
                             "error": None,
                             "agent_name": payload.get("agent_name", "Agent"),
+                            **({"graceful_landing": True} if is_graceful_land_exc else {}),
                         },
                     ),
                 )
                 raise Retry(defer=defer_sec) from exc
 
+            is_graceful_land = bool((task.result_payload or {}).get("stop_after_land"))
             task.status = "failed"
             task.error_message = str(exc)
             with db.no_autoflush:
@@ -1580,6 +1824,8 @@ async def execute_generation_task(
                     )
                 extra_updated_nodes_final.append(node_fresh)
 
+        final_error_msg: str | None = None if succeeded else (task.error_message or "生成失败")
+        mark_node_failed_on_retry = (not succeeded) and bool(deferred_sse_final)
         applied = await _cascade_cancel_dependents_and_sync_cost(
             db,
             run_id=run_id,
@@ -1592,9 +1838,69 @@ async def execute_generation_task(
             deferred_sse_events=deferred_sse_final or None,
             extra_changeset_entries=extra_sub_cs or None,
             guard_running_task_id=task.id,
+            allow_cancelled_parent_for_graceful_land=is_graceful_land,
         )
+        if not applied and not is_graceful_land:
+            task_re = await db.scalar(
+                select(TaskItem)
+                .where(TaskItem.id == task_id)
+                .execution_options(populate_existing=True)
+            )
+            if (
+                task_re is not None
+                and task_re.status == "running"
+                and bool((task_re.result_payload or {}).get("stop_after_land"))
+                and not await is_task_cancelled(task_id)
+            ):
+                is_graceful_land = True
+                task_re.status = "completed" if succeeded else "failed"
+                task_re.progress = 100 if succeeded else 0
+                task_re.error_message = None if succeeded else final_error_msg
+                pl_re = {
+                    **payload,
+                    **dict(task_re.result_payload or {}),
+                    "stop_after_land": True,
+                }
+                if succeeded:
+                    pl_re["output"] = output
+                    pl_re["graceful_landed"] = True
+                task_re.result_payload = pl_re
+                flag_modified(task_re, "result_payload")
+                task = task_re
+                re_extra_nodes: list[CanvasNode] = []
+                if not succeeded:
+                    with db.no_autoflush:
+                        node_re_fail = await db.scalar(
+                            select(CanvasNode)
+                            .where(CanvasNode.id == node_id_str)
+                            .execution_options(populate_existing=True)
+                        )
+                    if node_re_fail is not None:
+                        if mark_node_failed_on_retry and node_re_fail.status != "failed":
+                            node_re_fail.status = "failed"
+                            node_re_fail.output = {
+                                **dict(node_re_fail.output or {}),
+                                "error": final_error_msg or "生成失败",
+                            }
+                            flag_modified(node_re_fail, "output")
+                        re_extra_nodes.append(node_re_fail)
+                applied = await _cascade_cancel_dependents_and_sync_cost(
+                    db,
+                    run_id=run_id,
+                    canvas_id=task.canvas_id,
+                    failed_or_cancelled_ids=set() if succeeded else {task.id},
+                    reason_prefix=f"前置任务「{task.title}」失败",
+                    completed_node_update=completed_upd,
+                    extra_node_updates=extra_node_upds or None,
+                    extra_updated_nodes=re_extra_nodes or None,
+                    deferred_sse_events=deferred_sse_final or None,
+                    extra_changeset_entries=extra_sub_cs or None,
+                    guard_running_task_id=task.id,
+                    allow_cancelled_parent_for_graceful_land=True,
+                )
         if not applied:
-            await _try_wake_run_if_ready(run_id)
+            if not is_graceful_land:
+                await _try_wake_run_if_ready(run_id)
             return {"status": "cancelled", "task_id": task_id}
 
         await _safe_publish(
@@ -1610,13 +1916,19 @@ async def execute_generation_task(
                     "progress": 100 if succeeded else 0,
                     "error": task.error_message,
                     "agent_name": payload.get("agent_name", "Agent"),
+                    **(
+                        {"graceful_landed": True, "title": task.title}
+                        if is_graceful_land and succeeded
+                        else {}
+                    ),
                 },
             ),
         )
 
         # Atomic diamond-DAG fan-in: only the worker winning `pending -> ready` enqueues downstream!
+        # Never enqueue downstream tasks or wake up a manually-stopped Run after graceful landing.
         to_enqueue: list[str] = []
-        if succeeded:
+        if succeeded and not is_graceful_land:
             all_tasks = list(
                 (
                     await db.scalars(
@@ -1654,5 +1966,10 @@ async def execute_generation_task(
             except Exception:
                 pass
 
-    await _try_wake_run_if_ready(run_id)
-    return {"status": "completed" if succeeded else "failed", "task_id": task_id}
+    if not is_graceful_land:
+        await _try_wake_run_if_ready(run_id)
+    return {
+        "status": "completed" if succeeded else "failed",
+        "task_id": task_id,
+        **({"graceful_landed": True} if is_graceful_land and succeeded else {}),
+    }

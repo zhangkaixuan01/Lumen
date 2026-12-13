@@ -277,6 +277,10 @@ function mapRawTaskBoardItem(
       t.awaiting_approval !== undefined
         ? Boolean(t.awaiting_approval)
         : defaultAwaitingApproval,
+    ...(t.graceful_landing === true &&
+    ((t.status as TaskBoardItem['status']) ?? 'pending') === 'running'
+      ? { gracefulLanding: true }
+      : {}),
   };
   const resolvedRunId =
     typeof t.run_id === 'string' && t.run_id ? t.run_id : (fallbackRunId ?? undefined);
@@ -759,6 +763,7 @@ export function useCanvasStream(canvasId: string) {
                         : 15,
                 lockedByAgent: isActiveSt,
                 ...(st === 'done' || st === 'idle' ? { message: '' } : {}),
+                ...(st !== 'generating' ? { gracefulLanding: undefined } : {}),
               };
             } else if (out?.url || out?.text) {
               runtimePatches[nid] = {
@@ -766,6 +771,7 @@ export function useCanvasStream(canvasId: string) {
                 progress: 100,
                 lockedByAgent: false,
                 message: '',
+                gracefulLanding: undefined,
               };
             }
           }
@@ -1427,6 +1433,11 @@ export function useCanvasStream(canvasId: string) {
                 : status && status !== 'pending'
                   ? { awaitingApproval: false }
                   : {}),
+              ...(status && status !== 'running'
+                ? { gracefulLanding: false }
+                : typeof evt.data.graceful_landing === 'boolean'
+                  ? { gracefulLanding: evt.data.graceful_landing }
+                  : {}),
               ...(typeof evt.data.estimated_cny === 'number'
                 ? { estimatedCny: evt.data.estimated_cny }
                 : {}),
@@ -1447,6 +1458,11 @@ export function useCanvasStream(canvasId: string) {
             message:
               (evt.data.message as string | undefined) ?? (evt.data.error as string | undefined),
             lockedByAgent: st === 'generating' || st === 'planning' || st === 'queued',
+            ...(st !== 'generating'
+              ? { gracefulLanding: undefined }
+              : typeof evt.data.graceful_landing === 'boolean'
+                ? { gracefulLanding: evt.data.graceful_landing || undefined }
+                : {}),
           });
         } else if (evt.type === 'node.output' && evt.node_id) {
           if (reconcileInFlight) {
@@ -1454,6 +1470,16 @@ export function useCanvasStream(canvasId: string) {
           }
           const out = evt.data.output as MediaNodeData['output'];
           const prompt = evt.data.prompt as string | undefined;
+          const isGracefulLanded = Boolean(evt.data.graceful_landed);
+          const landedTitle =
+            typeof evt.data.node_title === 'string' && evt.data.node_title.trim()
+              ? evt.data.node_title.trim()
+              : (() => {
+                  const found = canvasStore.nodes.find((n) => n.id === evt.node_id);
+                  return typeof found?.data?.title === 'string' && found.data.title.trim()
+                    ? found.data.title.trim()
+                    : '媒体节点';
+                })();
           const keepLocalPrompt =
             runtime.localEditingNodeId === evt.node_id ||
             useCanvasStore.getState().hasPendingNodeMutation(evt.node_id);
@@ -1465,11 +1491,15 @@ export function useCanvasStream(canvasId: string) {
             },
             false,
           );
+          if (isGracefulLanded) {
+            runtime.showToast(`此前已扣费生成的「${landedTitle}」已完成并保留至画布`, 'success');
+          }
           runtime.setNodeRuntime(evt.node_id, {
             status: 'done',
             progress: 100,
             message: '',
             lockedByAgent: false,
+            gracefulLanding: undefined,
           });
         } else if (evt.type === 'run.started' && evt.run_id) {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
@@ -1753,21 +1783,34 @@ export function useCanvasStream(canvasId: string) {
               threadId || undefined,
             );
           }
+          const landingCount = Number(evt.data.landing_count ?? 0);
           if (threadId) {
             runtime.appendThreadMessage(threadId, {
               id: `msg_stop_${stopRunId}`,
               role: 'system_stopped',
-              content: '你已停止本次回复',
+              content:
+                landingCount > 0
+                  ? `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`
+                  : '你已停止本次回复',
               runId: rawStopRunId || undefined,
               createdAt: evt.timestamp || new Date().toISOString(),
             });
           }
           if (isEventForCurrentUser(evt.data, currentUserId) && !otherRunActive) {
             runtime.setWaitingApprovalMinimized(false);
-            runtime.setComposerBanner({
-              kind: 'delivered',
-              agentText: '已停止后续未开始的任务',
-            });
+            if (landingCount > 0) {
+              const notice = `已停止后续任务；已有 ${landingCount} 项已向模型发起的生成无法撤回，生成完成后将自动保留到对应节点`;
+              runtime.setComposerBanner({
+                kind: 'delivered',
+                agentText: notice,
+              });
+              runtime.showToast(notice, 'info');
+            } else {
+              runtime.setComposerBanner({
+                kind: 'delivered',
+                agentText: '已停止后续未开始的任务',
+              });
+            }
           }
         } else if (evt.type === 'run.reverted') {
           const revertedRunId = String(evt.data.run_id || evt.run_id || '');

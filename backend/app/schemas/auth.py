@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote
 
 from pydantic import BaseModel, EmailStr, Field, TypeAdapter, field_validator
@@ -84,8 +84,8 @@ class ChangePasswordRequest(BaseModel):
 
 class UserPreferencesUpdate(BaseModel):
     custom_instructions: str | None = Field(default=None, max_length=8000)
-    generation_mode: str | None = Field(default=None, max_length=32)
-    media_tier: str | None = Field(default=None, max_length=32)
+    generation_mode: Literal["manual", "smart", "auto"] | None = None
+    media_tier: Literal["auto", "economy", "quality"] | None = None
     learn_from_generations: bool | None = None
     ai_watermark: bool | None = None
     preferred_models: dict[str, str] | None = None
@@ -94,6 +94,15 @@ class UserPreferencesUpdate(BaseModel):
     agent_web_search: bool | None = None
     agent_budget_cny: float | None = Field(default=None, gt=0.0, le=100000.0)
     memories: list[dict[str, Any]] | None = None
+
+    @field_validator("generation_mode", "media_tier", mode="before")
+    @classmethod
+    def normalize_mode_or_tier(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
 
     @field_validator("preferred_models")
     @classmethod

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.character_cards import merge_production_bible
@@ -290,40 +290,76 @@ async def build_canvas_runtime_snapshot(
         run_ids_for_tasks.add(latest_run.id)
 
     tasks_out: list[dict[str, Any]] = []
+    task_cond = and_(TaskItem.canvas_id == canvas_id, TaskItem.status.in_(("running", "ready")))
     if run_ids_for_tasks:
-        t_items = (
-            await db.scalars(
-                select(TaskItem)
-                .where(TaskItem.run_id.in_(list(run_ids_for_tasks)))
-                .order_by(TaskItem.created_at.asc())
+        task_cond = or_(TaskItem.run_id.in_(list(run_ids_for_tasks)), task_cond)
+    raw_t_items = (
+        await db.scalars(
+            select(TaskItem).where(task_cond).order_by(TaskItem.created_at.asc())
+        )
+    ).all()
+    t_items = [
+        ti
+        for ti in raw_t_items
+        if (
+            ti.run_id in run_ids_for_tasks
+            or ti.status == "running"
+            or (
+                ti.status == "ready"
+                and isinstance(ti.result_payload, dict)
+                and bool(ti.result_payload.get("stop_after_land"))
+                and bool(ti.result_payload.get("provider_task_id"))
+            )
+        )
+    ]
+    missing_rids = list(
+        dict.fromkeys(
+            ti.run_id
+            for ti in t_items
+            if ti.run_id
+            and ti.run_id not in run_thread_map
+            and not (isinstance(ti.result_payload, dict) and ti.result_payload.get("thread_id"))
+        )
+    )
+    if missing_rids:
+        extra_run_rows = (
+            await db.execute(
+                select(AgentRun.id, AgentRun.thread_id).where(AgentRun.id.in_(missing_rids))
             )
         ).all()
-        for ti in t_items:
-            meta = dict(ti.result_payload or {})
-            tasks_out.append(
-                {
-                    "id": ti.id,
-                    "run_id": ti.run_id,
-                    "thread_id": meta.get("thread_id") or run_thread_map.get(ti.run_id),
-                    "title": ti.title,
-                    "assigned_agent": ti.assigned_agent,
-                    "agent_name": meta.get("agent_name", "Agent"),
-                    "agent_color": meta.get("agent_color", "#5E63F0"),
-                    "agent_role": meta.get("agent_role", ""),
-                    "target_node_id": ti.target_node_id,
-                    "status": ti.status,
-                    "progress": ti.progress,
-                    "error": ti.error_message,
-                    "awaiting_approval": bool(meta.get("awaiting_approval")),
-                    "estimated_cny": float(meta.get("estimated_cny") or 0.0),
-                    "modality": meta.get("modality")
-                    or (ti.assigned_agent or "").removesuffix("_agent")
-                    or None,
-                    "model_spec": meta.get("model_spec"),
-                    "params": meta.get("params") if isinstance(meta.get("params"), dict) else None,
-                    "depends_on": list(ti.depends_on or []),
-                }
-            )
+        for er_id, er_tid in extra_run_rows:
+            run_thread_map[str(er_id)] = er_tid
+    for ti in t_items:
+        meta = dict(ti.result_payload or {})
+        tasks_out.append(
+            {
+                "id": ti.id,
+                "run_id": ti.run_id,
+                "thread_id": meta.get("thread_id") or run_thread_map.get(ti.run_id),
+                "title": ti.title,
+                "assigned_agent": ti.assigned_agent,
+                "agent_name": meta.get("agent_name", "Agent"),
+                "agent_color": meta.get("agent_color", "#5E63F0"),
+                "agent_role": meta.get("agent_role", ""),
+                "target_node_id": ti.target_node_id,
+                "status": ti.status,
+                "progress": ti.progress,
+                "error": ti.error_message,
+                "awaiting_approval": bool(meta.get("awaiting_approval")),
+                "graceful_landing": bool(meta.get("stop_after_land"))
+                and (
+                    ti.status == "running"
+                    or (ti.status == "ready" and bool(meta.get("provider_task_id")))
+                ),
+                "estimated_cny": float(meta.get("estimated_cny") or 0.0),
+                "modality": meta.get("modality")
+                or (ti.assigned_agent or "").removesuffix("_agent")
+                or None,
+                "model_spec": meta.get("model_spec"),
+                "params": meta.get("params") if isinstance(meta.get("params"), dict) else None,
+                "depends_on": list(ti.depends_on or []),
+            }
+        )
 
     active_runs_payload: list[dict[str, Any]] = []
     for ar in active_runs:

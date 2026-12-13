@@ -33,16 +33,14 @@ import {
   fetchCanvasCommentsApi,
   replyCanvasCommentApi,
   resolveCanvasCommentApi,
-  stopReceptionRunApi,
-  triggerReceptionRun,
 } from '@/lib/api';
+import { dispatchCommentsToAgent } from '@/lib/dispatchCommentToAgent';
 import { formatRelativeTime } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
-import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
-import { useChatStreamStore } from '@/store/useChatStreamStore';
-import { markRunTerminated, useRuntimeStore } from '@/store/useRuntimeStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CanvasCommentItem, LumenNode } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
@@ -62,23 +60,12 @@ export function CanvasCommentsModal({
   const showToast = useRuntimeStore((s) => s.showToast);
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
-  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
-  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
-  const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
-  const reconcileUserMessageId = useRuntimeStore((s) => s.reconcileUserMessageId);
-  const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
-  const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
-  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
-  const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
 
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const receptionOpen = useCanvasStore((s) => s.receptionOpen);
   const comments = useCanvasStore((s) => s.canvasSettings.comments ?? EMPTY_COMMENTS);
   const setServerComments = useCanvasStore((s) => s.setServerComments);
-  const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
-  const threads = useCanvasStore((s) => s.threads);
-  const activeThreadId = useCanvasStore((s) => s.activeThreadId);
   const nodes = useCanvasStore((s) => (commentsModalOpen ? s.nodes : EMPTY_NODES));
 
   const currentUser = useAuthStore((s) => s.user);
@@ -347,155 +334,35 @@ export function CanvasCommentsModal({
     }
   };
 
-  const dispatchAgentFixPromptRef = useRef<
-    (promptText: string, selectedNodeIds: string[], bypassByok?: boolean) => Promise<void>
-  >(async () => {});
-
-  const dispatchAgentFixPrompt = async (
-    promptText: string,
-    selectedNodeIds: string[],
-    bypassByok = false,
+  const dispatchCommentsBatch = async (
+    targetComments: CanvasCommentItem[],
+    scopeLabel: '节点' | '画布',
   ) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
-      showToast('当前画布为只读浏览模式', 'warning');
-      return;
-    }
-    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
-    if (!originCanvasId || busyKey) return;
-
-    const providerStatus = useRuntimeStore.getState().providerStatus;
-    if (!bypassByok && providerStatus.loaded && !providerStatus.deepseekEnabled) {
-      setPendingByokAction(() =>
-        dispatchAgentFixPromptRef.current(promptText, selectedNodeIds, true),
-      );
-      showToast('请先配置 DeepSeek API Key，保存后将自动交给 Agent 修改', 'info');
-      openSettingsModal(true, 'providers');
-      return;
-    }
-
-    const freshThreads = useCanvasStore.getState().threads;
-    const receptionThread =
-      freshThreads.find((t) => t.role === 'reception_desk') ?? freshThreads[0];
-    const targetTid = useCanvasStore.getState().activeThreadId || receptionThread?.id || '';
-    const tempMsgId = `msg_cmt_${Date.now()}`;
-    const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const launchKey = targetTid || '__default__';
-
-    setBusyKey('agent_fix');
-    useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
-    const rtPre = useRuntimeStore.getState();
-    const existingRun = targetTid ? rtPre.activeRunsByThread[targetTid] : undefined;
-    const isExistingRunLive = Boolean(
-      existingRun?.status &&
-        existingRun.status !== 'completed' &&
-        existingRun.status !== 'failed' &&
-        existingRun.status !== 'cancelled' &&
-        existingRun.status !== 'stopped',
-    );
-    const hadExistingRun = Boolean(
-      targetTid &&
-        (isExistingRunLive || useChatStreamStore.getState().streamingByThread[targetTid]?.runId),
-    );
-    if (targetTid) {
-      appendThreadMessage(targetTid, {
-        id: tempMsgId,
-        role: 'user',
-        content: promptText,
-        isOptimistic: true,
-        selectedNodeIds,
-        createdAt: new Date().toISOString(),
-      });
-      if (!hadExistingRun) {
-        startThreadStreaming(targetTid, 'pending');
-      }
-    }
-
-    setReceptionOpen(true);
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      openCommentsModal(false);
-    }
-
-    try {
-      if (selectedNodeIds.length > 0) {
-        await flushPendingNodeMutations(selectedNodeIds);
-      }
-      if (
-        useCanvasStore.getState().activeCanvasId !== originCanvasId ||
-        useRuntimeStore.getState().isPendingLaunchCancelled(launchKey, launchId)
-      ) {
-        return;
-      }
-      const res = await triggerReceptionRun(originCanvasId, promptText, {
-        threadId: targetTid || undefined,
-        selectedNodeIds,
-      });
-      const resolvedTid = res.thread_id || targetTid;
-      const rtNow = useRuntimeStore.getState();
-      const launchCancelled =
-        rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
-        Boolean(resolvedTid && resolvedTid !== launchKey && rtNow.isPendingLaunchCancelled(resolvedTid, launchId));
-      const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
-      if (launchCancelled) {
-        if (res.run_id) {
-          markRunTerminated(res.run_id);
-          void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
+    if (busyKey || targetComments.length === 0) return;
+    await dispatchCommentsToAgent({
+      comments: targetComments,
+      scopeLabel,
+      onStart: () => {
+        setBusyKey('agent_fix');
+        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+          openCommentsModal(false);
         }
-        return;
-      }
-      if (canvasChanged) return;
-      if (resolvedTid && res.message_id) {
-        reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
-      }
-      if (res.status === 'queued') {
-        showToast('已加入 Agent 队列，将在下一步处理审片批注', 'info');
-        setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步处理审片批注' });
-      } else {
-        if (resolvedTid) {
-          useCanvasStore.getState().setActiveThreadId(resolvedTid);
-          if (res.run_id) {
-            startThreadStreaming(resolvedTid, res.run_id);
-          }
-        }
-        setActiveRun(res.run_id, res.status, resolvedTid || undefined);
-        setComposerBanner({ kind: 'delivered', agentText: 'Agent 正在按审片批注执行修改...' });
-      }
-    } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      if (targetTid && !hadExistingRun) clearThreadStreaming(targetTid);
-      const msg = err instanceof Error ? err.message : '交给 Agent 修改失败';
-      showToast(msg, 'warning');
-      setComposerBanner({ kind: 'error', text: msg });
-    } finally {
-      setBusyKey(null);
-    }
+      },
+      onFinish: () => {
+        setBusyKey(null);
+      },
+    });
   };
-  dispatchAgentFixPromptRef.current = dispatchAgentFixPrompt;
 
   const handleAskAgentSingle = (c: CanvasCommentItem) => {
-    const linked = c.node_id ? nodesById.get(c.node_id) : undefined;
-    const nodeTitle = linked?.data.title?.trim() || '';
-    const promptText = `请根据审片批注修改${nodeTitle ? `节点 [@${nodeTitle}]` : '画布内容'}：「${c.text}」，修改完成后将该批注标记为已解决。`;
-    void dispatchAgentFixPrompt(promptText, c.node_id ? [c.node_id] : []);
+    void dispatchCommentsBatch([c], c.node_id ? '节点' : '画布');
   };
 
   const handleAskAgentBatchAll = () => {
     const pendingList = scopedUnresolvedComments;
     if (pendingList.length < 2) return;
-    const nodeIds = Array.from(
-      new Set(pendingList.map((c) => c.node_id).filter((id): id is string => Boolean(id))),
-    );
-    const lines = pendingList.map((c, idx) => {
-      const linked = c.node_id ? nodesById.get(c.node_id) : undefined;
-      const titleTag = linked?.data.title ? `[@${linked.data.title}] ` : '[画布全局] ';
-      return `${idx + 1}. ${titleTag}「${c.text}」（批注ID: ${c.id}）`;
-    });
-    const promptText = `请逐一处理当前${targetNodeId ? '节点' : '画布'}的 ${pendingList.length} 条待办审片批注，修改对应节点内容并在完成后将各条批注标记为已解决：\n${lines.join('\n')}`;
-    void dispatchAgentFixPrompt(promptText, nodeIds);
+    void dispatchCommentsBatch(pendingList, targetNodeId ? '节点' : '画布');
   };
-
-  // Keep reactive reference to threads/activeThreadId so selector contract remains warm
-  void threads;
-  void activeThreadId;
 
   if (!presence.mounted || typeof document === 'undefined') return null;
 

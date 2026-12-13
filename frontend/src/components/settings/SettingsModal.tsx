@@ -76,6 +76,10 @@ import {
   uploadUserAvatarApi,
   type VolcengineModelCheckResult,
 } from '@/lib/api';
+import {
+  bumpGenerationModePrefSeq,
+  resolveEffectiveGenerationMode,
+} from '@/lib/generationModeSync';
 import { LOCALE_OPTIONS, useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -1058,15 +1062,15 @@ function ProfileSection({
    Section 2: 偏好
    ========================================================================== */
 const GEN_MODE_OPTIONS: readonly SegmentedOption<GenerationAutonomy>[] = [
-  { value: 'manual', label: '手动确认' },
-  { value: 'smart', label: '智能' },
+  { value: 'smart', label: '生成前确认' },
+  { value: 'manual', label: '仅写参数' },
   { value: 'auto', label: '全自动' },
 ];
 
 const GEN_MODE_HINTS: Record<GenerationAutonomy, string> = {
-  manual: 'Agent 备好节点参数后暂停，由你逐个点击生成',
-  smart: '自动完成首波关键帧，后续衍生步骤先向你确认',
-  auto: '全流程自动拆解、生成并串联画布节点推进到底',
+  smart: 'Agent 搭好节点与提示词后先弹勾选确认卡，可自由选择全部、部分或单个节点生成（默认）',
+  manual: 'Agent 只建节点并写好提示词与参数，完全由你在画布节点上逐个点击生成',
+  auto: '跳过确认卡，全流程自动拆解、生成并串联画布节点推进到底',
 };
 
 function resolveSavedThinking(val: unknown): DeepSeekThinkingEffort {
@@ -1076,11 +1080,13 @@ function resolveSavedThinking(val: unknown): DeepSeekThinkingEffort {
 }
 
 function PreferencesSection({
+  open,
   registerSave,
   onDirtyChange,
   onSubmitEnter,
   onNavigateSection,
 }: {
+  open: boolean;
   registerSave: (fn: (() => Promise<void>) | null) => void;
   onDirtyChange: (dirty: boolean) => void;
   onSubmitEnter: () => void;
@@ -1094,114 +1100,129 @@ function PreferencesSection({
   const setSession = useAuthStore((s) => s.setSession);
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const currentView = useCanvasStore((s) => s.currentView);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const canvasGenMode = useCanvasStore((s) => s.canvasSettings.generation_mode);
   const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
 
-  const inCanvas = Boolean(activeCanvasId && currentView === 'canvas');
+  const canSyncCanvasGenMode = Boolean(
+    activeCanvasId && currentView === 'canvas' && canEditActiveCanvas,
+  );
 
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
   const currentMediaTier = usePreferencesStore((s) => s.mediaQualityTier);
   const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
+  const prefGenMode = usePreferencesStore((s) => s.generationMode);
+  const setPrefGenerationMode = usePreferencesStore((s) => s.setGenerationMode);
   const { locale, setLocale, t } = useI18n();
 
-  const resolveSavedMediaTier = (raw: unknown): MediaQualityTier =>
-    raw === 'economy' || raw === 'quality' || raw === 'auto' ? raw : currentMediaTier;
-
-  const [instructions, setInstructions] = useState(user?.preferences?.custom_instructions ?? '');
-  const [genMode, setGenMode] = useState<GenerationAutonomy>(
-    (inCanvas ? canvasGenMode : undefined) ?? user?.preferences?.generation_mode ?? 'auto',
-  );
-  const [mediaTier, setMediaTier] = useState<MediaQualityTier>(() =>
-    resolveSavedMediaTier(user?.preferences?.media_tier),
-  );
-  const [defaultThinking, setDefaultThinking] = useState<DeepSeekThinkingEffort>(() =>
-    resolveSavedThinking(user?.preferences?.agent_thinking_effort),
-  );
   const normalizeBudgetPref = (val: unknown): string =>
     typeof val === 'number' && Number.isFinite(val) && val > 0 ? String(val) : '';
-  const [budgetInput, setBudgetInput] = useState(() =>
-    normalizeBudgetPref(user?.preferences?.agent_budget_cny),
-  );
-  const [learnHabits, setLearnHabits] = useState(user?.preferences?.learn_from_generations ?? true);
-  const [watermark, setWatermark] = useState(Boolean(user?.preferences?.ai_watermark));
 
-  useEffect(() => {
-    setInstructions(user?.preferences?.custom_instructions ?? '');
-    setGenMode(
-      (inCanvas ? canvasGenMode : undefined) ??
-        user?.preferences?.generation_mode ??
-        'auto',
-    );
-    setDefaultThinking(resolveSavedThinking(user?.preferences?.agent_thinking_effort));
-    setMediaTier(
-      user?.preferences?.media_tier === 'economy' ||
-        user?.preferences?.media_tier === 'quality' ||
-        user?.preferences?.media_tier === 'auto'
-        ? user.preferences.media_tier
-        : currentMediaTier,
-    );
-    setBudgetInput(normalizeBudgetPref(user?.preferences?.agent_budget_cny));
-    setLearnHabits(user?.preferences?.learn_from_generations ?? true);
-    setWatermark(Boolean(user?.preferences?.ai_watermark));
-  }, [
-    inCanvas,
-    canvasGenMode,
-    currentMediaTier,
-    user?.preferences?.agent_budget_cny,
-    user?.preferences?.agent_thinking_effort,
-    user?.preferences?.ai_watermark,
-    user?.preferences?.custom_instructions,
+  const savedInstructions = user?.preferences?.custom_instructions ?? '';
+  const savedGenMode: GenerationAutonomy = resolveEffectiveGenerationMode(
+    canSyncCanvasGenMode ? canvasGenMode : undefined,
     user?.preferences?.generation_mode,
-    user?.preferences?.media_tier,
-    user?.preferences?.learn_from_generations,
+    prefGenMode,
+  );
+  const savedMediaTier: MediaQualityTier =
+    user?.preferences?.media_tier === 'economy' ||
+    user?.preferences?.media_tier === 'quality' ||
+    user?.preferences?.media_tier === 'auto'
+      ? user.preferences.media_tier
+      : currentMediaTier;
+  const savedThinking = resolveSavedThinking(user?.preferences?.agent_thinking_effort);
+  const savedBudget = normalizeBudgetPref(user?.preferences?.agent_budget_cny);
+  const savedLearnHabits = user?.preferences?.learn_from_generations ?? true;
+  const savedWatermark = Boolean(user?.preferences?.ai_watermark);
+
+  const [instructions, setInstructions] = useState(savedInstructions);
+  const [genMode, setGenMode] = useState<GenerationAutonomy>(savedGenMode);
+  const [mediaTier, setMediaTier] = useState<MediaQualityTier>(savedMediaTier);
+  const [defaultThinking, setDefaultThinking] = useState<DeepSeekThinkingEffort>(savedThinking);
+  const [budgetInput, setBudgetInput] = useState(savedBudget);
+  const [learnHabits, setLearnHabits] = useState(savedLearnHabits);
+  const [watermark, setWatermark] = useState(savedWatermark);
+
+  const prevOpenRef = useRef<boolean>(open);
+  const prevUserIdRef = useRef<string | undefined>(user?.id);
+  const prevSavedGenModeRef = useRef<GenerationAutonomy>(savedGenMode);
+  const prevSavedMediaTierRef = useRef<MediaQualityTier>(savedMediaTier);
+  const isSavingRef = useRef(false);
+
+  // Reset all form fields only when the modal transitions to open or the signed-in user changes
+  useEffect(() => {
+    const openedNow = !prevOpenRef.current && open;
+    const userChanged = prevUserIdRef.current !== user?.id;
+    prevOpenRef.current = open;
+    prevUserIdRef.current = user?.id;
+    if (!openedNow && !userChanged) return;
+    setInstructions(savedInstructions);
+    setGenMode(savedGenMode);
+    setMediaTier(savedMediaTier);
+    setDefaultThinking(savedThinking);
+    setBudgetInput(savedBudget);
+    setLearnHabits(savedLearnHabits);
+    setWatermark(savedWatermark);
+    prevSavedGenModeRef.current = savedGenMode;
+    prevSavedMediaTierRef.current = savedMediaTier;
+  }, [
+    open,
+    user?.id,
+    savedInstructions,
+    savedGenMode,
+    savedMediaTier,
+    savedThinking,
+    savedBudget,
+    savedLearnHabits,
+    savedWatermark,
   ]);
 
-  const isDirty = useMemo(() => {
-    const savedInstructions = user?.preferences?.custom_instructions ?? '';
-    const savedGenMode =
-      (inCanvas ? canvasGenMode : undefined) ??
-      user?.preferences?.generation_mode ??
-      'auto';
-    const savedMediaTier: MediaQualityTier =
-      user?.preferences?.media_tier === 'economy' ||
-      user?.preferences?.media_tier === 'quality' ||
-      user?.preferences?.media_tier === 'auto'
-        ? user.preferences.media_tier
-        : currentMediaTier;
-    const savedThinking = resolveSavedThinking(user?.preferences?.agent_thinking_effort);
-    const savedBudget = normalizeBudgetPref(user?.preferences?.agent_budget_cny);
-    const savedLearnHabits = user?.preferences?.learn_from_generations ?? true;
-    const savedWatermark = Boolean(user?.preferences?.ai_watermark);
-    return (
+  // Sync genMode externally without clobbering unrelated unsaved form edits
+  useEffect(() => {
+    if (isSavingRef.current) return;
+    const prevSaved = prevSavedGenModeRef.current;
+    if (prevSaved === savedGenMode) return;
+    prevSavedGenModeRef.current = savedGenMode;
+    setGenMode((cur) => (cur === prevSaved ? savedGenMode : cur));
+  }, [savedGenMode]);
+
+  // Sync mediaTier externally without clobbering unrelated unsaved form edits
+  useEffect(() => {
+    if (isSavingRef.current) return;
+    const prevSaved = prevSavedMediaTierRef.current;
+    if (prevSaved === savedMediaTier) return;
+    prevSavedMediaTierRef.current = savedMediaTier;
+    setMediaTier((cur) => (cur === prevSaved ? savedMediaTier : cur));
+  }, [savedMediaTier]);
+
+  const isDirty = useMemo(
+    () =>
       instructions !== savedInstructions ||
       genMode !== savedGenMode ||
       mediaTier !== savedMediaTier ||
       defaultThinking !== savedThinking ||
       budgetInput.trim() !== savedBudget ||
       learnHabits !== savedLearnHabits ||
-      watermark !== savedWatermark
-    );
-  }, [
-    instructions,
-    genMode,
-    mediaTier,
-    currentMediaTier,
-    defaultThinking,
-    budgetInput,
-    learnHabits,
-    watermark,
-    inCanvas,
-    canvasGenMode,
-    user?.preferences?.custom_instructions,
-    user?.preferences?.generation_mode,
-    user?.preferences?.media_tier,
-    user?.preferences?.agent_thinking_effort,
-    user?.preferences?.agent_budget_cny,
-    user?.preferences?.learn_from_generations,
-    user?.preferences?.ai_watermark,
-  ]);
+      watermark !== savedWatermark,
+    [
+      instructions,
+      savedInstructions,
+      genMode,
+      savedGenMode,
+      mediaTier,
+      savedMediaTier,
+      defaultThinking,
+      savedThinking,
+      budgetInput,
+      savedBudget,
+      learnHabits,
+      savedLearnHabits,
+      watermark,
+      savedWatermark,
+    ],
+  );
 
   useEffect(() => {
     onDirtyChange(isDirty);
@@ -1222,30 +1243,44 @@ function PreferencesSection({
       parsedBudget = Math.round(num * 100) / 100;
     }
 
-    if (inCanvas) {
-      await updateCanvasSettings({ generation_mode: genMode });
-    }
-    const curToken = token;
-    if (curToken) {
-      const updated = await updateUserPreferencesApi({
-        custom_instructions: instructions,
-        generation_mode: genMode,
-        media_tier: mediaTier,
-        agent_thinking_effort: defaultThinking,
-        learn_from_generations: learnHabits,
-        ai_watermark: watermark,
-        agent_budget_cny: parsedBudget,
-      });
-      if (useAuthStore.getState().token !== curToken) return;
-      setSession(curToken, updated);
-      setBudgetInput(parsedBudget !== null ? String(parsedBudget) : '');
-      setAgentThinkingEffort(defaultThinking);
-      setMediaQualityTier(mediaTier);
-    } else {
-      setMediaQualityTier(mediaTier);
+    isSavingRef.current = true;
+    try {
+      const curToken = token;
+      if (curToken) {
+        bumpGenerationModePrefSeq();
+        const updated = await updateUserPreferencesApi({
+          custom_instructions: instructions,
+          generation_mode: genMode,
+          media_tier: mediaTier,
+          agent_thinking_effort: defaultThinking,
+          learn_from_generations: learnHabits,
+          ai_watermark: watermark,
+          agent_budget_cny: parsedBudget,
+        });
+        if (useAuthStore.getState().token !== curToken) return;
+        setSession(curToken, updated);
+        setBudgetInput(parsedBudget !== null ? String(parsedBudget) : '');
+        setAgentThinkingEffort(defaultThinking);
+        setMediaQualityTier(mediaTier);
+        setPrefGenerationMode(genMode);
+      } else {
+        setMediaQualityTier(mediaTier);
+        setPrefGenerationMode(genMode);
+      }
+      if (canSyncCanvasGenMode && canvasGenMode !== genMode) {
+        const ok = await updateCanvasSettings({ generation_mode: genMode });
+        if (!ok) {
+          throw new Error('同步当前画布生成方式失败，请重试');
+        }
+      }
+      prevSavedGenModeRef.current = genMode;
+      prevSavedMediaTierRef.current = mediaTier;
+    } finally {
+      isSavingRef.current = false;
     }
   }, [
-    inCanvas,
+    canSyncCanvasGenMode,
+    canvasGenMode,
     defaultThinking,
     mediaTier,
     budgetInput,
@@ -1258,6 +1293,7 @@ function PreferencesSection({
     setSession,
     setAgentThinkingEffort,
     setMediaQualityTier,
+    setPrefGenerationMode,
   ]);
 
   useEffect(() => {
@@ -1376,7 +1412,7 @@ function PreferencesSection({
 
           <FieldBlock
             label="默认生成方式"
-            meta={inCanvas ? '同步至当前画布' : undefined}
+            meta={canSyncCanvasGenMode ? '同步至当前画布' : undefined}
             hint={GEN_MODE_HINTS[genMode]}
           >
             <SegmentedControl
@@ -3089,6 +3125,7 @@ export function SettingsModal() {
               )}
               {section === 'preferences' && (
                 <PreferencesSection
+                  open={open}
                   registerSave={registerSave}
                   onDirtyChange={handleSectionDirtyChange}
                   onSubmitEnter={handleSubmitEnter}

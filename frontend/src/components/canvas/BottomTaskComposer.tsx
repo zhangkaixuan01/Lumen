@@ -72,6 +72,7 @@ import {
   spliceAtMention,
   stripSingleMentionTokenFromText,
 } from '@/components/common/AtMentionMenu';
+import { GenerationModeChip } from '@/components/common/GenerationModeChip';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import {
@@ -90,6 +91,7 @@ import {
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
+import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition, resolveViewportFlowRect } from '@/lib/viewportGeometry';
@@ -356,6 +358,7 @@ interface RetryPromptPayload {
   selectedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
+  commentIds?: string[];
   rawAnnotations?: Record<string, unknown>[];
   attachments?: MessageAttachmentItem[];
 }
@@ -686,6 +689,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [thinkingPopoverOpen, setThinkingPopoverOpen] = useState(false);
   const [mediaTierPopoverOpen, setMediaTierPopoverOpen] = useState(false);
+  const [genModePopoverOpen, setGenModePopoverOpen] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [dismissedLiveKeys, setDismissedLiveKeys] = useState<Record<string, boolean>>({});
@@ -711,6 +715,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     setModelPopoverOpen(false);
     setThinkingPopoverOpen(false);
     setMediaTierPopoverOpen(false);
+    setGenModePopoverOpen(false);
   }, [activeCanvasId]);
 
   const setText = useCallback(
@@ -765,11 +770,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   }, [composerDraft, expanded]);
 
   useEscapeLayer(
-    Boolean(modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen),
+    Boolean(
+      modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen || genModePopoverOpen,
+    ),
     () => {
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
       setMediaTierPopoverOpen(false);
+      setGenModePopoverOpen(false);
       return true;
     },
     LAYERS.INLINE_POPOVER,
@@ -802,7 +810,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
   // Outside click handling for inline menus and expanded command bar
   const hasOutsideClickWatcher = Boolean(
-    expanded || atMatch || modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen,
+    expanded ||
+      atMatch ||
+      modelPopoverOpen ||
+      thinkingPopoverOpen ||
+      mediaTierPopoverOpen ||
+      genModePopoverOpen,
   );
   const outsideStateRef = useRef({
     modelPopoverOpen,
@@ -845,6 +858,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         setModelPopoverOpen(false);
         setThinkingPopoverOpen(false);
         setMediaTierPopoverOpen(false);
+        setGenModePopoverOpen(false);
         if (!st.dictating && !useRuntimeStore.getState().refPickSession) {
           setExpanded(false);
         }
@@ -985,6 +999,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
       setMediaTierPopoverOpen(false);
+      setGenModePopoverOpen(false);
       setAtMatch(null);
     }
   }, [canEditActiveCanvas, stopDictation]);
@@ -1351,6 +1366,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           setModelPopoverOpen(false);
           setThinkingPopoverOpen(false);
           setMediaTierPopoverOpen(false);
+          setGenModePopoverOpen(false);
           setExpanded(false);
         },
       });
@@ -1369,6 +1385,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
       setMediaTierPopoverOpen(false);
+      setGenModePopoverOpen(false);
       setExpanded(false);
       setCanvasToolMode('annotate');
     },
@@ -1383,6 +1400,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         explicitNodeIds?: string[];
         explicitAnchor?: { x: number; y: number } | null;
         explicitCharacterIds?: string[];
+        explicitCommentIds?: string[];
         explicitAnnotations?: Record<string, unknown>[];
         explicitAttachments?: MessageAttachmentItem[];
         explicitThreadId?: string;
@@ -1397,6 +1415,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       explicitNodeIds?: string[];
       explicitAnchor?: { x: number; y: number } | null;
       explicitCharacterIds?: string[];
+      explicitCommentIds?: string[];
       explicitAnnotations?: Record<string, unknown>[];
       explicitAttachments?: MessageAttachmentItem[];
       explicitThreadId?: string;
@@ -1449,10 +1468,30 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       );
       rt.setAgentCursor(null);
       setActiveRun(targetRid, 'cancelled', stopTid);
-      if (targetRid) {
-        await stopReceptionRunApi(originCanvasId, targetRid).catch(() => {});
-      }
       setText('');
+      if (targetRid) {
+        const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
+        if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+          const landingCount = Number(stopRes?.landing_count ?? 0);
+          if (landingCount > 0) {
+            const rtAfter = useRuntimeStore.getState();
+            if (stopTid && stopTid !== '__default__') {
+              rtAfter.appendThreadMessage(stopTid, {
+                id: `msg_stop_${targetRid}`,
+                role: 'system_stopped',
+                content: `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`,
+                runId: targetRid,
+                createdAt: new Date().toISOString(),
+              });
+            }
+            const notice = `已停止后续任务；已有 ${landingCount} 项已向模型发起的生成无法撤回，生成完成后将自动保留到对应节点`;
+            rtAfter.setComposerBanner({
+              kind: 'delivered',
+              agentText: notice,
+            });
+          }
+        }
+      }
       return true;
     }
 
@@ -1468,6 +1507,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const rawAnnotations =
       opts?.explicitAnnotations && opts.explicitAnnotations.length > 0
         ? opts.explicitAnnotations
+        : undefined;
+    const explicitCommentIds =
+      opts?.explicitCommentIds && opts.explicitCommentIds.length > 0
+        ? opts.explicitCommentIds
         : undefined;
     const wireAttachments: MessageAttachmentItem[] = [];
     const consumedUploadNodeIds = new Set<string>();
@@ -1501,6 +1544,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           explicitNodeIds: selIds,
           explicitAnchor: anchor,
           explicitCharacterIds: referencedCharacterIds,
+          explicitCommentIds,
           explicitAnnotations: rawAnnotations,
           explicitAttachments: wireAttachments.length > 0 ? wireAttachments : undefined,
           explicitThreadId: opts?.explicitThreadId,
@@ -1552,6 +1596,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         pointAnchor: anchor ?? undefined,
         characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+        ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
         ...(rawAnnotations
           ? { rawAnnotations, annotationCount: rawAnnotations.length }
           : {}),
@@ -1573,6 +1618,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       selectedNodeIds: selIds,
       pointAnchor: anchor ?? undefined,
       characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+      ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
       ...(rawAnnotations ? { rawAnnotations } : {}),
       ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
     });
@@ -1604,15 +1650,22 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       ) {
         return false;
       }
+      const effectiveGenMode = resolveEffectiveGenerationMode(
+        useCanvasStore.getState().canvasSettings.generation_mode,
+        useAuthStore.getState().user?.preferences?.generation_mode,
+        usePreferencesStore.getState().generationMode,
+      );
       const res = await triggerReceptionRun(originCanvasId, clean, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: selIds,
+        generationMode: effectiveGenMode,
         ...(wireAttachments.length > 0
           ? { attachments: wireAttachments as unknown as Record<string, unknown>[] }
           : {}),
         pointAnchor: anchor,
         viewportRect: resolveViewportFlowRect(),
         ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+        ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
         ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
       });
       const resolvedTid = res.thread_id || targetThreadId;
@@ -1645,6 +1698,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
       if (res.status === 'queued') {
+        if (!targetHasLiveRun) {
+          if (targetThreadId) clearThreadStreaming(targetThreadId, 'pending');
+          if (resolvedTid && resolvedTid !== targetThreadId) {
+            clearThreadStreaming(resolvedTid, 'pending');
+          }
+        }
         showToast('已排队，将在下一步处理你的插话', 'info');
         setComposerBanner({
           kind: 'delivered',
@@ -1664,7 +1723,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
       if (targetThreadId && !targetHasLiveRun) {
-        clearThreadStreaming(targetThreadId);
+        clearThreadStreaming(targetThreadId, 'pending');
       }
       setLastFailedText(clean);
       setComposerBanner({
@@ -1908,9 +1967,26 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     if (!originCanvasId || !targetRid || stoppingRun) return;
     setStoppingRun(true);
     try {
-      await stopReceptionRunApi(originCanvasId, targetRid);
-    } catch {
-      // ignore if already finished
+      const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const landingCount = Number(stopRes?.landing_count ?? 0);
+      if (landingCount > 0) {
+        const rtAfter = useRuntimeStore.getState();
+        if (targetTid && targetTid !== '__default__') {
+          rtAfter.appendThreadMessage(targetTid, {
+            id: `msg_stop_${targetRid}`,
+            role: 'system_stopped',
+            content: `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`,
+            runId: targetRid,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        const notice = `已停止后续任务；已有 ${landingCount} 项已向模型发起的生成无法撤回，生成完成后将自动保留到对应节点`;
+        rtAfter.setComposerBanner({
+          kind: 'delivered',
+          agentText: notice,
+        });
+      }
     } finally {
       setStoppingRun(false);
     }
@@ -2183,6 +2259,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       explicitNodeIds: info.selectedNodeIds,
       explicitAnchor: info.pointAnchor,
       explicitCharacterIds: info.characterIds,
+      explicitCommentIds: info.commentIds,
       explicitAnnotations: info.rawAnnotations,
       explicitAttachments: info.attachments,
     });
@@ -2724,9 +2801,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="flex items-center justify-between gap-2 border-t border-line pt-2 whitespace-nowrap"
+                  className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-t border-line pt-2 whitespace-nowrap"
                 >
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     {/* Model Selector */}
                     <div ref={modelMenuRef} className="relative">
                       {modelPopoverOpen && (
@@ -2768,6 +2845,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           setModelPopoverOpen((v) => !v);
                           setThinkingPopoverOpen(false);
                           setMediaTierPopoverOpen(false);
+                          setGenModePopoverOpen(false);
                         }}
                         className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                       >
@@ -2821,6 +2899,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           setThinkingPopoverOpen((v) => !v);
                           setModelPopoverOpen(false);
                           setMediaTierPopoverOpen(false);
+                          setGenModePopoverOpen(false);
                         }}
                         title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
                         className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
@@ -2884,6 +2963,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           setMediaTierPopoverOpen((v) => !v);
                           setModelPopoverOpen(false);
                           setThinkingPopoverOpen(false);
+                          setGenModePopoverOpen(false);
                         }}
                         title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
                         className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium cursor-pointer ${
@@ -2904,6 +2984,19 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       </button>
                     </div>
 
+                    {/* Execution Confirmation Mode Selector */}
+                    <GenerationModeChip
+                      open={genModePopoverOpen}
+                      variant="floating"
+                      onToggle={() => {
+                        setGenModePopoverOpen((v) => !v);
+                        setMediaTierPopoverOpen(false);
+                        setModelPopoverOpen(false);
+                        setThinkingPopoverOpen(false);
+                      }}
+                      onClose={() => setGenModePopoverOpen(false)}
+                    />
+
                     {/* Web Search Toggle */}
                     <button
                       type="button"
@@ -2921,7 +3014,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     </button>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="ml-auto flex shrink-0 items-center gap-1">
                     <Tooltip label="上传参考素材">
                       <IconButton
                         size="sm"
@@ -3075,6 +3168,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const wireAttachments = info.attachments ? info.attachments.map((att) => ({ ...att })) : [];
       const rawAnnotations =
         info.rawAnnotations && info.rawAnnotations.length > 0 ? info.rawAnnotations : undefined;
+      const retryCommentIds =
+        info.commentIds && info.commentIds.length > 0 ? info.commentIds : undefined;
       const referencedCharacterIds = info.characterIds ?? [];
 
       const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -3094,6 +3189,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
           pointAnchor: anchor ?? undefined,
           characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+          ...(retryCommentIds ? { commentIds: retryCommentIds } : {}),
           ...(rawAnnotations
             ? { rawAnnotations, annotationCount: rawAnnotations.length }
             : {}),
@@ -3125,15 +3221,22 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         ) {
           return;
         }
+        const effectiveGenMode = resolveEffectiveGenerationMode(
+          useCanvasStore.getState().canvasSettings.generation_mode,
+          useAuthStore.getState().user?.preferences?.generation_mode,
+          usePreferencesStore.getState().generationMode,
+        );
         const res = await triggerReceptionRun(originCanvasId, clean, {
           threadId: targetThreadId || undefined,
           selectedNodeIds: selIds,
+          generationMode: effectiveGenMode,
           ...(wireAttachments.length > 0
             ? { attachments: wireAttachments as unknown as Record<string, unknown>[] }
             : {}),
           pointAnchor: anchor,
           viewportRect: resolveViewportFlowRect(),
           ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+          ...(retryCommentIds ? { commentIds: retryCommentIds } : {}),
           ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
         });
         const resolvedTid = res.thread_id || targetThreadId;
@@ -3166,6 +3269,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           rtNow.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
         }
         if (res.status === 'queued') {
+          if (!targetHasLiveRun) {
+            if (targetThreadId) rtNow.clearThreadStreaming(targetThreadId, 'pending');
+            if (resolvedTid && resolvedTid !== targetThreadId) {
+              rtNow.clearThreadStreaming(resolvedTid, 'pending');
+            }
+          }
           rtNow.showToast('已排队，将在下一步处理你的插话', 'info');
           rtNow.setComposerBanner({
             kind: 'delivered',
@@ -3182,7 +3291,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
         const rtErr = useRuntimeStore.getState();
         if (targetThreadId && !targetHasLiveRun) {
-          rtErr.clearThreadStreaming(targetThreadId);
+          rtErr.clearThreadStreaming(targetThreadId, 'pending');
         }
         setLastFailedText(clean);
         rtErr.setComposerBanner({ kind: 'error', text: errMsg });

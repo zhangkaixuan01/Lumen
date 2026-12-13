@@ -1697,6 +1697,36 @@ async def update_canvas(
             inc_settings = {
                 k: v for k, v in raw_inc_settings.items() if k in allowed_keys
             }
+            if "generation_mode" in inc_settings:
+                raw_gm = inc_settings["generation_mode"]
+                if raw_gm is not None:
+                    if not isinstance(raw_gm, str):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="无效的生成确认模式，仅支持 smart / manual / auto",
+                        )
+                    norm_gm = raw_gm.strip().lower()
+                    if norm_gm not in ("manual", "smart", "auto"):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="无效的生成确认模式，仅支持 smart / manual / auto",
+                        )
+                    inc_settings["generation_mode"] = norm_gm
+            if "media_tier" in inc_settings:
+                raw_mt = inc_settings["media_tier"]
+                if raw_mt is not None:
+                    if not isinstance(raw_mt, str):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="无效的媒体质量档位，仅支持 auto / economy / quality",
+                        )
+                    norm_mt = raw_mt.strip().lower()
+                    if norm_mt not in ("auto", "economy", "quality"):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="无效的媒体质量档位，仅支持 auto / economy / quality",
+                        )
+                    inc_settings["media_tier"] = norm_mt
             cur_settings = dict(canvas.settings or {})
             if "memories" in inc_settings and inc_settings["memories"] is not None:
                 inc_settings["memories"] = sanitize_memory_items(

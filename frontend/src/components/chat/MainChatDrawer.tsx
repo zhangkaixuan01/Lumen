@@ -15,7 +15,11 @@ import {
   Brain,
   Check,
   ChevronDown,
+  FastForward,
+  Gem,
   Globe,
+  Hand,
+  Layers,
   Loader2,
   Lock,
   MessageSquare,
@@ -23,6 +27,8 @@ import {
   PanelRightClose,
   Pencil,
   Plus,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   SquareDashedMousePointer,
@@ -93,6 +99,7 @@ import {
   stripSingleMentionTokenFromText,
 } from '@/components/common/AtMentionMenu';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
+import { GenerationModeChip } from '@/components/common/GenerationModeChip';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import {
@@ -103,6 +110,7 @@ import {
   type SlashCommandItem,
 } from '@/components/common/SlashCommandMenu';
 import { Button, IconButton, Tooltip } from '@/components/ui';
+import { DEFAULT_GENERATION_MODE, GENERATION_MODE_OPTIONS } from '@/config/agentPreferences';
 import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
@@ -113,6 +121,10 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import {
+  resolveEffectiveGenerationMode,
+  switchGenerationMode,
+} from '@/lib/generationModeSync';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import {
   findNonOverlappingPosition,
@@ -144,6 +156,7 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_LIMIT_TOKENS,
   DEFAULT_PRECOMPACT_TOKENS,
+  type GenerationAutonomy,
   type LumenNode,
   type MessageAttachmentItem,
   type NodeModality,
@@ -570,9 +583,79 @@ const DrawerComposer = memo(function DrawerComposer({
   const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
   const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
   const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
+  const prefGenMode = usePreferencesStore((s) => s.generationMode);
+  const canvasGenMode = useCanvasStore((s) => s.canvasSettings.generation_mode);
+  const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
+  const authUser = useAuthStore((s) => s.user);
+  const currentGenMode: GenerationAutonomy = resolveEffectiveGenerationMode(
+    canvasGenMode,
+    authUser?.preferences?.generation_mode,
+    prefGenMode,
+  );
+  const activeGenModeOpt =
+    GENERATION_MODE_OPTIONS.find((o) => o.id === currentGenMode) ?? GENERATION_MODE_OPTIONS[0];
 
-  const isCompactComposer = useRuntimeStore((s) => s.receptionWidth < 380);
-  const isNarrowWebSearch = useRuntimeStore((s) => s.receptionWidth < 420);
+  const handleSelectDrawerGenMode = useCallback(
+    async (mode: GenerationAutonomy) => {
+      if (mode === currentGenMode) return;
+      await switchGenerationMode(mode, {
+        syncCanvasFn: updateCanvasSettings,
+        prevMode: currentGenMode,
+        getFallbackMode: () =>
+          resolveEffectiveGenerationMode(
+            useCanvasStore.getState().canvasSettings.generation_mode,
+            useAuthStore.getState().user?.preferences?.generation_mode,
+            DEFAULT_GENERATION_MODE,
+          ),
+      });
+    },
+    [currentGenMode, updateCanvasSettings],
+  );
+
+  // Measure the actual composer toolbar inner width via ResizeObserver and quantize into
+  // progressive per-chip tiers so chips fold one-by-one and consolidate into a single settings
+  // capsule at ultra-narrow widths — ALWAYS keeping one clean horizontal row.
+  const toolbarRowRef = useRef<HTMLDivElement | null>(null);
+  const [measuredToolbarWidth, setMeasuredToolbarWidth] = useState<number>(() =>
+    Math.max(240, useRuntimeStore.getState().receptionWidth - 54),
+  );
+  useEffect(() => {
+    const el = toolbarRowRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const sync = (w: number) => {
+      if (w <= 0) return;
+      const rounded = Math.round(w);
+      setMeasuredToolbarWidth((prev) => (Math.abs(prev - rounded) >= 2 ? rounded : prev));
+    };
+    sync(el.getBoundingClientRect().width);
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) sync(entry.contentRect.width);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [canEditActiveCanvas, receptionOpen]);
+
+  const effectiveToolbarWidth = measuredToolbarWidth - (isRunBusy ? 34 : 0);
+  const isCollapsedToSettingsPill = effectiveToolbarWidth < 332;
+  const isUltraNarrowCollapsed = isCollapsedToSettingsPill && effectiveToolbarWidth < 236;
+  const showCompactSettingsLabel = effectiveToolbarWidth >= 274;
+  const showWebSearchLabel = !isCollapsedToSettingsPill && effectiveToolbarWidth >= 542;
+  const mediaTierLabelMode: 'full' | 'short' | 'icon' = isCollapsedToSettingsPill
+    ? 'icon'
+    : effectiveToolbarWidth >= 508
+      ? 'full'
+      : effectiveToolbarWidth >= 402
+        ? 'short'
+        : 'icon';
+  const thinkingLabelMode: 'full' | 'short' | 'icon' = isCollapsedToSettingsPill
+    ? 'icon'
+    : effectiveToolbarWidth >= 472
+      ? 'full'
+      : effectiveToolbarWidth >= 436
+        ? 'short'
+        : 'icon';
+  const isCompactGenMode = !isCollapsedToSettingsPill && effectiveToolbarWidth < 368;
   const input = useRuntimeStore((s) => (receptionOpen ? s.composerDraft : ''));
   const setComposerDraft = useRuntimeStore((s) => s.setComposerDraft);
   const composerRefNodeIds = useRuntimeStore((s) =>
@@ -665,6 +748,8 @@ const DrawerComposer = memo(function DrawerComposer({
   const [agentModelMenuOpen, setAgentModelMenuOpen] = useState(false);
   const [agentThinkingMenuOpen, setAgentThinkingMenuOpen] = useState(false);
   const [mediaTierMenuOpen, setMediaTierMenuOpen] = useState(false);
+  const [genModeMenuOpen, setGenModeMenuOpen] = useState(false);
+  const [compactSettingsOpen, setCompactSettingsOpen] = useState(false);
   const [atMatch, setAtMatch] = useState<AtMentionMatch | null>(null);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
   const [slashDismissedForInput, setSlashDismissedForInput] = useState<string | null>(null);
@@ -680,6 +765,8 @@ const DrawerComposer = memo(function DrawerComposer({
   const agentModelMenuRef = useRef<HTMLDivElement | null>(null);
   const agentThinkingMenuRef = useRef<HTMLDivElement | null>(null);
   const mediaTierMenuRef = useRef<HTMLDivElement | null>(null);
+  const compactSettingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const compactSettingsPopoverRef = useRef<HTMLDivElement | null>(null);
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
   const attachedFilesRef = useRef<AttachedComposerFile[]>([]);
   attachedFilesRef.current = attachedFiles;
@@ -733,7 +820,12 @@ const DrawerComposer = memo(function DrawerComposer({
     });
 
   const anyComposerMenuOpen = Boolean(
-    plusMenuOpen || agentModelMenuOpen || agentThinkingMenuOpen || mediaTierMenuOpen,
+    plusMenuOpen ||
+      agentModelMenuOpen ||
+      agentThinkingMenuOpen ||
+      mediaTierMenuOpen ||
+      genModeMenuOpen ||
+      compactSettingsOpen,
   );
 
   useEscapeLayer(
@@ -743,9 +835,21 @@ const DrawerComposer = memo(function DrawerComposer({
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
       setMediaTierMenuOpen(false);
+      setGenModeMenuOpen(false);
+      setCompactSettingsOpen(false);
     },
     LAYERS.INLINE_POPOVER,
   );
+
+  useEffect(() => {
+    if (isCollapsedToSettingsPill) {
+      setAgentThinkingMenuOpen(false);
+      setMediaTierMenuOpen(false);
+      setGenModeMenuOpen(false);
+    } else {
+      setCompactSettingsOpen(false);
+    }
+  }, [isCollapsedToSettingsPill]);
 
   useEffect(() => {
     if (!receptionOpen) {
@@ -755,6 +859,8 @@ const DrawerComposer = memo(function DrawerComposer({
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
       setMediaTierMenuOpen(false);
+      setGenModeMenuOpen(false);
+      setCompactSettingsOpen(false);
       setAtMatch(null);
     }
   }, [receptionOpen, resetPromptHistory, stopDictation]);
@@ -841,6 +947,14 @@ const DrawerComposer = memo(function DrawerComposer({
       ) {
         setMediaTierMenuOpen(false);
       }
+      if (
+        compactSettingsOpen &&
+        tgt &&
+        !compactSettingsBtnRef.current?.contains(tgt) &&
+        !compactSettingsPopoverRef.current?.contains(tgt)
+      ) {
+        setCompactSettingsOpen(false);
+      }
     };
     window.addEventListener('pointerdown', onDown, true);
     return () => window.removeEventListener('pointerdown', onDown, true);
@@ -850,6 +964,7 @@ const DrawerComposer = memo(function DrawerComposer({
     agentModelMenuOpen,
     agentThinkingMenuOpen,
     mediaTierMenuOpen,
+    compactSettingsOpen,
   ]);
 
   // Prune composer-picked character IDs whenever the draft drops their @name / @alias mentions
@@ -871,6 +986,8 @@ const DrawerComposer = memo(function DrawerComposer({
     setAgentModelMenuOpen(false);
     setAgentThinkingMenuOpen(false);
     setMediaTierMenuOpen(false);
+    setGenModeMenuOpen(false);
+    setCompactSettingsOpen(false);
   }, [activeCanvasId]);
 
   useEffect(() => {
@@ -1000,6 +1117,8 @@ const DrawerComposer = memo(function DrawerComposer({
         setAgentModelMenuOpen(false);
         setAgentThinkingMenuOpen(false);
         setMediaTierMenuOpen(false);
+        setGenModeMenuOpen(false);
+        setCompactSettingsOpen(false);
       },
     });
   };
@@ -1207,6 +1326,8 @@ const DrawerComposer = memo(function DrawerComposer({
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
       setMediaTierMenuOpen(false);
+      setGenModeMenuOpen(false);
+      setCompactSettingsOpen(false);
       setAtMatch(null);
       uploadPromisesRef.current.clear();
       if (attachedFilesRef.current.length > 0) {
@@ -1332,6 +1453,7 @@ const DrawerComposer = memo(function DrawerComposer({
       setComposerCharacterIds([]);
       mentionedNodeIdsRef.current.clear();
       clearComposerRefNodes();
+      setCompactSettingsOpen(false);
     },
     stopDictation,
     focusTextarea: () => {
@@ -1683,8 +1805,159 @@ const DrawerComposer = memo(function DrawerComposer({
             }`}
           />
 
-          <div className="flex items-center justify-between gap-1.5 pt-0.5">
-            <div className="flex min-w-0 flex-1 items-center gap-1">
+          <div
+            ref={toolbarRowRef}
+            className="relative flex items-center justify-between gap-1.5 pt-0.5"
+          >
+            {/* Ultra-Narrow Consolidated Settings Popover (flush with composer width) */}
+            {isCollapsedToSettingsPill && compactSettingsOpen && (
+              <div
+                ref={compactSettingsPopoverRef}
+                style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                className="lumen-anim-popover-up-left absolute bottom-full left-0 right-0 mb-2 rounded-[14px] border border-line-strong bg-elevated p-2.5 text-[12px] text-fg shadow-lm-lg"
+              >
+                {/* 1. Generation Confirmation Mode */}
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
+                    <span>媒体生成确认</span>
+                    <span className={currentGenMode === 'auto' ? 'text-warn' : 'text-fg-muted'}>
+                      {activeGenModeOpt.label}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-[9px] bg-control/80 p-0.5">
+                    {GENERATION_MODE_OPTIONS.map((opt) => {
+                      const isSelected = opt.id === currentGenMode;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => void handleSelectDrawerGenMode(opt.id)}
+                          className={`inline-flex h-7 items-center justify-center gap-1 rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
+                            isSelected
+                              ? opt.id === 'auto'
+                                ? 'bg-warn/15 text-warn shadow-2xs font-semibold'
+                                : 'bg-panel text-fg shadow-2xs font-semibold'
+                              : 'text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          {opt.id === 'manual' ? (
+                            <Hand className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                          ) : opt.id === 'auto' ? (
+                            <FastForward className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                          ) : (
+                            <ShieldCheck
+                              className={`h-3 w-3 shrink-0 ${isSelected ? 'text-accent' : ''}`}
+                              strokeWidth={1.75}
+                            />
+                          )}
+                          <span>{opt.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 2. Media Quality Tier */}
+                <div className="mt-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
+                    <span>默认出片档位</span>
+                    <span className="text-fg-muted">{activeMediaTierOpt.label}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-[9px] bg-control/80 p-0.5">
+                    {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                      const isSelected = opt.id === mediaQualityTier;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleSelectDrawerMediaTier(opt.id)}
+                          className={`inline-flex h-7 items-center justify-center gap-1 rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
+                            isSelected
+                              ? opt.id === 'economy'
+                                ? 'bg-ok/15 text-ok shadow-2xs font-semibold'
+                                : 'bg-panel text-fg shadow-2xs font-semibold'
+                              : 'text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          {opt.id === 'economy' ? (
+                            <Zap className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                          ) : opt.id === 'quality' ? (
+                            <Gem className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                          ) : (
+                            <Layers
+                              className={`h-3 w-3 shrink-0 ${isSelected ? 'text-accent' : ''}`}
+                              strokeWidth={1.75}
+                            />
+                          )}
+                          <span>{opt.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 3. Thinking Intensity */}
+                <div className="mt-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
+                    <span>思考强度</span>
+                    <span className="text-fg-muted">{activeThinkingOpt.label}</span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1 rounded-[9px] bg-control/80 p-0.5">
+                    {AGENT_THINKING_OPTIONS.map((opt) => {
+                      const isSelected = opt.id === agentThinkingEffort;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAgentThinkingEffort(opt.id)}
+                          className={`inline-flex h-7 items-center justify-center rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-panel text-fg shadow-2xs font-semibold'
+                              : 'text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          {opt.shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 4. Web Search Toggle */}
+                <div className="mt-2.5 border-t border-line pt-2">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={agentWebSearch}
+                    onClick={() => setAgentWebSearch(!agentWebSearch)}
+                    className="flex w-full items-center justify-between gap-2 rounded-[8px] px-1 py-1 text-left transition-colors hover:bg-hover cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-fg">
+                      <Globe
+                        className={`h-3.5 w-3.5 shrink-0 ${agentWebSearch ? 'text-accent' : 'text-fg-muted'}`}
+                        strokeWidth={1.75}
+                      />
+                      <span>实时联网搜索</span>
+                    </span>
+                    <span
+                      className={`inline-flex h-[18px] w-8 items-center rounded-full p-0.5 transition-colors ${
+                        agentWebSearch ? 'bg-accent' : 'bg-line-strong'
+                      }`}
+                    >
+                      <span
+                        className={`h-3.5 w-3.5 rounded-full bg-white shadow-2xs transition-transform ${
+                          agentWebSearch ? 'translate-x-3.5' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div
+              className={`flex min-w-0 items-center ${isUltraNarrowCollapsed ? 'gap-0.5' : 'gap-1'}`}
+            >
               {/* '+' Reference & Character Menu */}
               <div ref={plusMenuRef} className="relative shrink-0">
                 {plusMenuOpen && (
@@ -1752,6 +2025,8 @@ const DrawerComposer = memo(function DrawerComposer({
                     setAgentModelMenuOpen(false);
                     setAgentThinkingMenuOpen(false);
                     setMediaTierMenuOpen(false);
+                    setGenModeMenuOpen(false);
+                    setCompactSettingsOpen(false);
                   }}
                   title="添加参考或管理角色卡"
                   className={`flex h-[26px] w-[26px] items-center justify-center rounded-full border transition-colors cursor-pointer ${
@@ -1765,7 +2040,7 @@ const DrawerComposer = memo(function DrawerComposer({
               </div>
 
               {/* Agent Base Model Chip */}
-              <div ref={agentModelMenuRef} className="relative min-w-0">
+              <div ref={agentModelMenuRef} className="relative shrink-0">
                 {agentModelMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
@@ -1812,14 +2087,20 @@ const DrawerComposer = memo(function DrawerComposer({
                     setAgentModelMenuOpen((v) => !v);
                     setAgentThinkingMenuOpen(false);
                     setMediaTierMenuOpen(false);
+                    setGenModeMenuOpen(false);
+                    setCompactSettingsOpen(false);
                     setPlusMenuOpen(false);
                   }}
                   title={`Agent 底座模型：${activeAgentModelOpt.label}`}
-                  className="inline-flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
+                  className={`inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border border-line bg-control/75 font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer ${
+                    isUltraNarrowCollapsed
+                      ? 'gap-0.5 px-1.5 text-[11px]'
+                      : isCollapsedToSettingsPill
+                        ? 'gap-1 px-1.5 text-[12px]'
+                        : 'gap-1 px-2 text-[12px]'
+                  }`}
                 >
-                  <span className="truncate">
-                    {isCompactComposer ? activeAgentModelOpt.shortLabel : activeAgentModelOpt.label}
-                  </span>
+                  <span className="truncate">{activeAgentModelOpt.shortLabel}</span>
                   <ChevronDown
                     className={`h-3 w-3 shrink-0 opacity-70 transition-transform ${
                       agentModelMenuOpen ? 'rotate-180' : ''
@@ -1829,166 +2110,229 @@ const DrawerComposer = memo(function DrawerComposer({
                 </button>
               </div>
 
-              {/* Official DeepSeek Thinking Intensity Chip */}
-              <div ref={agentThinkingMenuRef} className="relative shrink-0">
-                {agentThinkingMenuOpen && (
-                  <div
-                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-40 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
-                  >
-                    {AGENT_THINKING_OPTIONS.map((opt) => {
-                      const isSelected = opt.id === agentThinkingEffort;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setAgentThinkingEffort(opt.id);
-                            setAgentThinkingMenuOpen(false);
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
-                            isSelected
-                              ? 'bg-control font-semibold text-fg'
-                              : 'text-fg-muted hover:bg-hover hover:text-fg'
-                          }`}
-                        >
-                          <span className="inline-flex items-center gap-2">
-                            {opt.id === 'auto' ? (
-                              <Sparkles className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
-                            ) : opt.id === 'none' ? (
-                              <TimerOff
-                                className="h-3.5 w-3.5 text-fg-faint"
-                                strokeWidth={1.75}
-                              />
-                            ) : (
-                              <Timer className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
-                            )}
-                            <span>{opt.label}</span>
-                          </span>
-                          {isSelected && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
+              {isCollapsedToSettingsPill ? (
+                /* Ultra-Narrow Single Consolidated Settings Capsule (keeps single row down to 310px!) */
                 <button
+                  ref={compactSettingsBtnRef}
                   type="button"
+                  aria-expanded={compactSettingsOpen}
                   onClick={() => {
-                    setAgentThinkingMenuOpen((v) => !v);
-                    setAgentModelMenuOpen(false);
-                    setMediaTierMenuOpen(false);
+                    setCompactSettingsOpen((v) => !v);
                     setPlusMenuOpen(false);
+                    setAgentModelMenuOpen(false);
                   }}
-                  title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
-                  className={`inline-flex h-[26px] items-center rounded-full border border-line bg-control/75 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer ${
-                    isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
+                  title={`运行选项：${activeGenModeOpt.label} · 思考${activeThinkingOpt.shortLabel} · 出片${activeMediaTierOpt.shortLabel} · 联网${agentWebSearch ? '开' : '关'}`}
+                  className={`relative inline-flex h-[26px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
+                    showCompactSettingsLabel ? 'px-2' : 'w-[26px] px-0'
+                  } ${
+                    currentGenMode === 'auto'
+                      ? 'border-warn/40 bg-warn/10 text-warn hover:bg-warn/16'
+                      : compactSettingsOpen
+                        ? 'border-line-strong bg-control text-fg'
+                        : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
                   }`}
                 >
-                  {activeThinkingOpt.id === 'auto' ? (
-                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
-                  ) : (
-                    <AgentSignalBars bars={activeThinkingOpt.bars} />
-                  )}
-                  {!isCompactComposer && <span>思考 · {activeThinkingOpt.shortLabel}</span>}
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  {showCompactSettingsLabel && <span>选项</span>}
+                  {currentGenMode !== 'auto' &&
+                    (agentWebSearch || mediaQualityTier === 'economy' || currentGenMode === 'manual') && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full border border-panel bg-accent"
+                      />
+                    )}
                 </button>
-              </div>
-
-              {/* Media Generation Quality Tier Chip */}
-              <div ref={mediaTierMenuRef} className="relative shrink-0">
-                {mediaTierMenuOpen && (
-                  <div
-                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
-                  >
-                    {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
-                      const isSelected = opt.id === mediaQualityTier;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => handleSelectDrawerMediaTier(opt.id)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                            isSelected ? 'bg-control' : 'hover:bg-hover'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div
-                              className={`flex items-center gap-1.5 truncate text-[12px] text-fg ${
-                                isSelected ? 'font-semibold' : 'font-medium'
+              ) : (
+                <>
+                  {/* Official DeepSeek Thinking Intensity Chip */}
+                  <div ref={agentThinkingMenuRef} className="relative shrink-0">
+                    {agentThinkingMenuOpen && (
+                      <div
+                        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                        className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-40 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                      >
+                        {AGENT_THINKING_OPTIONS.map((opt) => {
+                          const isSelected = opt.id === agentThinkingEffort;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                setAgentThinkingEffort(opt.id);
+                                setAgentThinkingMenuOpen(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-control font-semibold text-fg'
+                                  : 'text-fg-muted hover:bg-hover hover:text-fg'
                               }`}
                             >
-                              {opt.id === 'economy' ? (
-                                <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
-                              ) : (
-                                <Sparkles
-                                  className={`h-3.5 w-3.5 shrink-0 ${opt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
-                                  strokeWidth={1.75}
-                                />
+                              <span className="inline-flex items-center gap-2">
+                                {opt.id === 'auto' ? (
+                                  <Sparkles className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
+                                ) : opt.id === 'none' ? (
+                                  <TimerOff
+                                    className="h-3.5 w-3.5 text-fg-faint"
+                                    strokeWidth={1.75}
+                                  />
+                                ) : (
+                                  <Timer className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
+                                )}
+                                <span>{opt.label}</span>
+                              </span>
+                              {isSelected && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
                               )}
-                              <span>{opt.label}</span>
-                            </div>
-                            <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
-                              {opt.desc}
-                            </div>
-                          </div>
-                          {isSelected && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                          )}
-                        </button>
-                      );
-                    })}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAgentThinkingMenuOpen((v) => !v);
+                        setAgentModelMenuOpen(false);
+                        setMediaTierMenuOpen(false);
+                        setGenModeMenuOpen(false);
+                        setPlusMenuOpen(false);
+                      }}
+                      title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
+                      className={`inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border border-line bg-control/75 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer ${
+                        thinkingLabelMode === 'icon' ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                      }`}
+                    >
+                      {activeThinkingOpt.id === 'auto' ? (
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+                      ) : (
+                        <AgentSignalBars bars={activeThinkingOpt.bars} />
+                      )}
+                      {thinkingLabelMode !== 'icon' && (
+                        <span>
+                          {thinkingLabelMode === 'short'
+                            ? activeThinkingOpt.shortLabel
+                            : `思考 · ${activeThinkingOpt.shortLabel}`}
+                        </span>
+                      )}
+                    </button>
                   </div>
-                )}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMediaTierMenuOpen((v) => !v);
-                    setAgentThinkingMenuOpen(false);
-                    setAgentModelMenuOpen(false);
-                    setPlusMenuOpen(false);
-                  }}
-                  title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
-                  className={`inline-flex h-[26px] items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
-                    isCompactComposer ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
-                  } ${
-                    activeMediaTierOpt.id === 'economy'
-                      ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
-                      : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
-                  }`}
-                >
-                  {activeMediaTierOpt.id === 'economy' ? (
-                    <Zap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  ) : (
-                    <Sparkles
-                      className={`h-3.5 w-3.5 shrink-0 ${activeMediaTierOpt.id === 'auto' ? 'text-accent' : 'text-fg-muted'}`}
-                      strokeWidth={1.75}
-                    />
-                  )}
-                  {!isCompactComposer && <span>出片 · {activeMediaTierOpt.shortLabel}</span>}
-                </button>
-              </div>
+                  {/* Media Generation Quality Tier Chip */}
+                  <div ref={mediaTierMenuRef} className="relative shrink-0">
+                    {mediaTierMenuOpen && (
+                      <div
+                        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                        className="lumen-anim-popover-up-left absolute bottom-full left-1/2 mb-2 w-56 max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                      >
+                        {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                          const isSelected = opt.id === mediaQualityTier;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => handleSelectDrawerMediaTier(opt.id)}
+                              className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                                isSelected ? 'bg-control' : 'hover:bg-hover'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div
+                                  className={`flex items-center gap-1.5 truncate text-[12px] text-fg ${
+                                    isSelected ? 'font-semibold' : 'font-medium'
+                                  }`}
+                                >
+                                  {opt.id === 'economy' ? (
+                                    <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
+                                  ) : opt.id === 'quality' ? (
+                                    <Gem className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                                  ) : (
+                                    <Layers className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+                                  )}
+                                  <span>{opt.label}</span>
+                                </div>
+                                <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
+                                  {opt.desc}
+                                </div>
+                              </div>
+                              {isSelected && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
-              {/* Smart Web Search Toggle Chip */}
-              <button
-                type="button"
-                aria-pressed={agentWebSearch}
-                onClick={() => setAgentWebSearch(!agentWebSearch)}
-                title="开启后支持实时联网搜索与网页抓取（¥0.005/次）"
-                className={`inline-flex h-[26px] shrink-0 items-center rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
-                  isNarrowWebSearch ? 'w-[26px] justify-center px-0' : 'gap-1 px-2.5'
-                } ${
-                  agentWebSearch
-                    ? 'border-accent/35 bg-accent-soft text-accent'
-                    : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
-                }`}
-              >
-                <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                {!isNarrowWebSearch && <span>联网</span>}
-              </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaTierMenuOpen((v) => !v);
+                        setAgentThinkingMenuOpen(false);
+                        setAgentModelMenuOpen(false);
+                        setGenModeMenuOpen(false);
+                        setPlusMenuOpen(false);
+                      }}
+                      title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
+                      className={`inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
+                        mediaTierLabelMode === 'icon' ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
+                      } ${
+                        activeMediaTierOpt.id === 'economy'
+                          ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
+                          : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                      }`}
+                    >
+                      {activeMediaTierOpt.id === 'economy' ? (
+                        <Zap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                      ) : activeMediaTierOpt.id === 'quality' ? (
+                        <Gem className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                      ) : (
+                        <Layers className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+                      )}
+                      {mediaTierLabelMode !== 'icon' && (
+                        <span>
+                          {mediaTierLabelMode === 'short'
+                            ? activeMediaTierOpt.shortLabel
+                            : `出片 · ${activeMediaTierOpt.shortLabel}`}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Execution Confirmation Mode Chip */}
+                  <GenerationModeChip
+                    open={genModeMenuOpen}
+                    compact={isCompactGenMode}
+                    variant="drawer"
+                    onToggle={() => {
+                      setGenModeMenuOpen((v) => !v);
+                      setMediaTierMenuOpen(false);
+                      setAgentThinkingMenuOpen(false);
+                      setAgentModelMenuOpen(false);
+                      setPlusMenuOpen(false);
+                    }}
+                    onClose={() => setGenModeMenuOpen(false)}
+                  />
+
+                  {/* Smart Web Search Toggle Chip */}
+                  <button
+                    type="button"
+                    aria-pressed={agentWebSearch}
+                    onClick={() => setAgentWebSearch(!agentWebSearch)}
+                    title="开启后支持实时联网搜索与网页抓取（¥0.005/次）"
+                    className={`inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
+                      showWebSearchLabel ? 'gap-1 px-2' : 'w-[26px] justify-center px-0'
+                    } ${
+                      agentWebSearch
+                        ? 'border-accent/35 bg-accent-soft text-accent'
+                        : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                    }`}
+                  >
+                    <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    {showWebSearchLabel && <span>联网</span>}
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Bottom-Right Circle-to-Agent, Mic & Send / Stop */}
@@ -2001,6 +2345,8 @@ const DrawerComposer = memo(function DrawerComposer({
                     setAgentModelMenuOpen(false);
                     setAgentThinkingMenuOpen(false);
                     setMediaTierMenuOpen(false);
+                    setGenModeMenuOpen(false);
+                    setCompactSettingsOpen(false);
                     setAtMatch(null);
                     setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
                   }}
@@ -3698,6 +4044,10 @@ export function MainChatDrawer({
       retryOpts?.rawAnnotations && retryOpts.rawAnnotations.length > 0
         ? retryOpts.rawAnnotations
         : undefined;
+    const submittedCommentIds =
+      retryOpts?.commentIds && retryOpts.commentIds.length > 0
+        ? retryOpts.commentIds
+        : undefined;
     const cvsForChars = useCanvasStore.getState();
     const latestCharacterCards = mergeActiveCharacterCards(
       cvsForChars.folderCharacterCards,
@@ -3869,12 +4219,28 @@ export function MainChatDrawer({
       selectedNodeIds: boundNodeIds,
       pointAnchor: submittedAnchor ?? undefined,
       characterIds: resolvedCharacterIds.length > 0 ? resolvedCharacterIds : undefined,
+      ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
       ...(submittedAnnotations ? { rawAnnotations: submittedAnnotations } : {}),
       ...(wireAttachments.length > 0
         ? { attachments: wireAttachments as unknown as MessageAttachmentItem[] }
         : {}),
     });
     useRuntimeStore.getState().dismissFloatingAgentCard();
+
+    const rtBeforeSend = useRuntimeStore.getState();
+    const existingRunState = targetThreadId
+      ? rtBeforeSend.activeRunsByThread[targetThreadId]
+      : undefined;
+    const hadExistingRun = Boolean(
+      isRunBusy ||
+        (targetThreadId &&
+          (useChatStreamStore.getState().streamingByThread[targetThreadId] ||
+            (existingRunState?.status &&
+              existingRunState.status !== 'completed' &&
+              existingRunState.status !== 'failed' &&
+              existingRunState.status !== 'cancelled' &&
+              existingRunState.status !== 'stopped'))),
+    );
 
     const tempMsgId = `msg_${Date.now()}`;
     if (targetThreadId) {
@@ -3896,10 +4262,11 @@ export function MainChatDrawer({
               annotationCount: submittedAnnotations.length,
             }
           : {}),
+        ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
         createdAt: new Date().toISOString(),
       });
-      if (!isRunBusy) {
+      if (!hadExistingRun) {
         startThreadStreaming(targetThreadId, 'pending');
       }
     }
@@ -3921,12 +4288,19 @@ export function MainChatDrawer({
         return false;
       }
       const viewportRect = resolveViewportFlowRect();
+      const effectiveGenMode = resolveEffectiveGenerationMode(
+        useCanvasStore.getState().canvasSettings.generation_mode,
+        useAuthStore.getState().user?.preferences?.generation_mode,
+        usePreferencesStore.getState().generationMode,
+      );
       const res = await triggerReceptionRun(originCanvasId, text, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: boundNodeIds,
         attachments: wireAttachments,
+        generationMode: effectiveGenMode,
         pointAnchor: submittedAnchor,
         ...(submittedAnnotations ? { annotations: submittedAnnotations } : {}),
+        ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
         ...(viewportRect ? { viewportRect } : {}),
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       });
@@ -3959,6 +4333,12 @@ export function MainChatDrawer({
         reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
       if (res.status === 'queued') {
+        if (!hadExistingRun) {
+          if (targetThreadId) clearThreadStreaming(targetThreadId, 'pending');
+          if (resolvedTid && resolvedTid !== targetThreadId) {
+            clearThreadStreaming(resolvedTid, 'pending');
+          }
+        }
         showToast('已排队，将在下一步处理你的插话', 'info');
       } else {
         setActiveRun(res.run_id, res.status, resolvedTid || undefined);
@@ -3970,8 +4350,8 @@ export function MainChatDrawer({
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const msg = err instanceof Error ? err.message : '发送失败，请检查配置后重试';
-      if (targetThreadId && !isRunBusy) {
-        clearThreadStreaming(targetThreadId);
+      if (targetThreadId && !hadExistingRun) {
+        clearThreadStreaming(targetThreadId, 'pending');
       }
       useRuntimeStore.getState().setComposerBanner({ kind: 'error', text: msg });
       if (targetThreadId) {
@@ -4029,7 +4409,26 @@ export function MainChatDrawer({
     rt.setAgentCursor(null);
     setActiveRun(targetRid, 'cancelled', targetTid);
     if (!originCanvasId || !targetRid) return;
-    await stopReceptionRunApi(originCanvasId, targetRid).catch(() => {});
+    const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
+    if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+    const landingCount = Number(stopRes?.landing_count ?? 0);
+    if (landingCount > 0) {
+      const rtAfter = useRuntimeStore.getState();
+      if (targetTid) {
+        rtAfter.appendThreadMessage(targetTid, {
+          id: `msg_stop_${targetRid}`,
+          role: 'system_stopped',
+          content: `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`,
+          runId: targetRid,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      const notice = `已停止后续任务；已有 ${landingCount} 项已向模型发起的生成无法撤回，生成完成后将自动保留到对应节点`;
+      rtAfter.setComposerBanner({
+        kind: 'delivered',
+        agentText: notice,
+      });
+    }
   };
 
   sendPromptRef.current = sendPrompt;

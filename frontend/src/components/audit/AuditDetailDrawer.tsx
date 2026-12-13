@@ -18,10 +18,13 @@ import {
   Layers,
   Link2,
   Loader2,
+  Maximize2,
   Music,
+  Play,
   RefreshCw,
   X,
 } from 'lucide-react';
+import { type MediaLightboxItem } from '@/components/common/MediaLightboxModal';
 import { Badge, Button, IconButton, Skeleton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
@@ -36,7 +39,9 @@ import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 const AuditToEvalCaseModal = lazy(() => import('@/components/evals/AuditToEvalCaseModal'));
+const MediaLightboxModal = lazy(() => import('@/components/common/MediaLightboxModal'));
 import {
+  type ExtractedMediaRef,
   buildPricingBreakdownRows,
   extractFullPromptText,
   extractMediaRefs,
@@ -111,13 +116,13 @@ function AuditMediaThumb({
   label,
   heightClass,
   badgeText,
-  showExternalBadge = false,
+  onPreview,
 }: {
   url: string;
   label: string;
   heightClass: string;
   badgeText: string;
-  showExternalBadge?: boolean;
+  onPreview: () => void;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -126,11 +131,12 @@ function AuditMediaThumb({
   }, [url]);
 
   return (
-    <a
-      href={url}
-      target="_blank"
-      rel="noopener noreferrer"
-      className={`group relative flex ${heightClass} items-center justify-center overflow-hidden rounded-[10px] border border-line bg-control`}
+    <button
+      type="button"
+      onClick={onPreview}
+      title="点击放大查看"
+      aria-label={`放大查看 ${label || '图片'}`}
+      className={`group relative flex w-full ${heightClass} items-center justify-center overflow-hidden rounded-[10px] border border-line bg-control text-left cursor-pointer transition-colors hover:border-line-strong`}
     >
       {imgFailed ? (
         <div className="flex flex-col items-center justify-center gap-1 px-2 text-center text-[11px] text-fg-faint">
@@ -148,9 +154,9 @@ function AuditMediaThumb({
       )}
       <span className="absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-[5px] bg-black/55 px-1.5 py-0.5 text-[10px] text-white backdrop-blur-xs">
         {badgeText}
-        {showExternalBadge && <ExternalLink className="h-2.5 w-2.5" />}
+        <Maximize2 className="h-2.5 w-2.5" />
       </span>
-    </a>
+    </button>
   );
 }
 
@@ -175,6 +181,10 @@ export function AuditDetailDrawer({
   const [vendorUsageOpen, setVendorUsageOpen] = useState(false);
   const [openingCanvas, setOpeningCanvas] = useState(false);
   const [evalCaseModalOpen, setEvalCaseModalOpen] = useState(false);
+  const [lightboxState, setLightboxState] = useState<{
+    items: MediaLightboxItem[];
+    index: number;
+  } | null>(null);
   const reqSeqRef = useRef(0);
   const backdropPointerDownRef = useRef(false);
 
@@ -195,8 +205,13 @@ export function AuditDetailDrawer({
       setLoading(false);
       setVendorUsageOpen(false);
       setEvalCaseModalOpen(false);
+      setLightboxState(null);
     }
   }, [presence.mounted, isOpen]);
+
+  useEffect(() => {
+    setLightboxState(null);
+  }, [isOpen, auditId]);
 
   useEffect(() => {
     if (!auditId) return;
@@ -205,6 +220,7 @@ export function AuditDetailDrawer({
     setLoading(true);
     setError('');
     setVendorUsageOpen(false);
+    setLightboxState(null);
     fetchAuditLogDetailApi(auditId, scope, scope === 'team' ? teamId : null, {
       signal: controller.signal,
     })
@@ -234,6 +250,36 @@ export function AuditDetailDrawer({
     } catch {
       showToast('复制失败，请手动选中复制', 'warning');
     }
+  };
+
+  const openMediaPreview = (
+    refs: ExtractedMediaRef[],
+    targetUrl: string,
+    sectionPrefix: string,
+  ) => {
+    if (loading || (auditId && detail?.id && detail.id !== auditId)) return;
+    const previewable = refs.filter(
+      (r): r is ExtractedMediaRef & { kind: 'image' | 'video' | 'audio' } =>
+        r.kind === 'image' || r.kind === 'video' || r.kind === 'audio',
+    );
+    if (previewable.length === 0) return;
+    const items: MediaLightboxItem[] = previewable.map((r, i) => ({
+      id: `${detail?.id ?? 'audit'}-${sectionPrefix}-${i}`,
+      url: r.url,
+      modality: r.kind,
+      title:
+        r.label && r.label !== 'url' && r.label !== 'media'
+          ? r.label
+          : sectionPrefix === 'output'
+            ? `产出媒体 ${i + 1}`
+            : `参考素材 ${i + 1}`,
+      metaText: detail?.model_id || undefined,
+    }));
+    const targetIdx = previewable.findIndex((r) => r.url === targetUrl);
+    setLightboxState({
+      items,
+      index: targetIdx >= 0 ? targetIdx : 0,
+    });
   };
 
   if (!presence.mounted || typeof document === 'undefined') return null;
@@ -622,7 +668,24 @@ export function AuditDetailDrawer({
                             label={ref.label}
                             heightClass="h-24"
                             badgeText={ref.label}
+                            onPreview={() => openMediaPreview(inputMediaRefs, ref.url, 'input')}
                           />
+                        ) : ref.kind === 'video' || ref.kind === 'audio' ? (
+                          <button
+                            key={`${detail.id}-${ref.url}-${idx}`}
+                            type="button"
+                            onClick={() => openMediaPreview(inputMediaRefs, ref.url, 'input')}
+                            title="点击放大播放预览"
+                            className="flex w-full items-center gap-2 rounded-[10px] border border-line bg-control/70 px-2.5 py-2 text-left text-[11.5px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                          >
+                            {ref.kind === 'video' ? (
+                              <Film className="h-3.5 w-3.5 shrink-0 text-accent" />
+                            ) : (
+                              <Music className="h-3.5 w-3.5 shrink-0 text-ok" />
+                            )}
+                            <span className="min-w-0 flex-1 truncate">{ref.label}</span>
+                            <Play className="h-3 w-3 shrink-0 opacity-70" />
+                          </button>
                         ) : (
                           <a
                             key={`${detail.id}-${ref.url}-${idx}`}
@@ -631,13 +694,7 @@ export function AuditDetailDrawer({
                             rel="noopener noreferrer"
                             className="flex items-center gap-2 rounded-[10px] border border-line bg-control/70 px-2.5 py-2 text-[11.5px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg"
                           >
-                            {ref.kind === 'video' ? (
-                              <Film className="h-3.5 w-3.5 shrink-0 text-accent" />
-                            ) : ref.kind === 'audio' ? (
-                              <Music className="h-3.5 w-3.5 shrink-0 text-ok" />
-                            ) : (
-                              <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-                            )}
+                            <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                             <span className="min-w-0 flex-1 truncate">{ref.label}</span>
                             <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
                           </a>
@@ -783,9 +840,25 @@ export function AuditDetailDrawer({
                             url={ref.url}
                             label={ref.label}
                             heightClass="h-28"
-                            badgeText="原图"
-                            showExternalBadge
+                            badgeText="放大查看"
+                            onPreview={() => openMediaPreview(outputMediaRefs, ref.url, 'output')}
                           />
+                        ) : ref.kind === 'video' || ref.kind === 'audio' ? (
+                          <button
+                            key={`${detail.id}-${ref.url}-${idx}`}
+                            type="button"
+                            onClick={() => openMediaPreview(outputMediaRefs, ref.url, 'output')}
+                            title="点击放大播放预览"
+                            className="flex w-full items-center gap-2 rounded-[10px] border border-line bg-control/70 px-2.5 py-2 text-left text-[11.5px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                          >
+                            {ref.kind === 'video' ? (
+                              <Film className="h-3.5 w-3.5 shrink-0 text-accent" />
+                            ) : (
+                              <Music className="h-3.5 w-3.5 shrink-0 text-ok" />
+                            )}
+                            <span className="min-w-0 flex-1 truncate">{ref.label}</span>
+                            <Play className="h-3 w-3 shrink-0 opacity-70" />
+                          </button>
                         ) : (
                           <a
                             key={`${detail.id}-${ref.url}-${idx}`}
@@ -794,13 +867,7 @@ export function AuditDetailDrawer({
                             rel="noopener noreferrer"
                             className="flex items-center gap-2 rounded-[10px] border border-line bg-control/70 px-2.5 py-2 text-[11.5px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg"
                           >
-                            {ref.kind === 'video' ? (
-                              <Film className="h-3.5 w-3.5 shrink-0 text-accent" />
-                            ) : ref.kind === 'audio' ? (
-                              <Music className="h-3.5 w-3.5 shrink-0 text-ok" />
-                            ) : (
-                              <Globe className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-                            )}
+                            <Globe className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                             <span className="min-w-0 flex-1 truncate">{ref.label}</span>
                             <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
                           </a>
@@ -893,6 +960,19 @@ export function AuditDetailDrawer({
                 prev ? { ...prev, existing_eval_case_id: created.id } : prev,
               );
             }}
+          />
+        </Suspense>
+      )}
+      {lightboxState && (
+        <Suspense fallback={null}>
+          <MediaLightboxModal
+            open={Boolean(lightboxState)}
+            index={lightboxState.index}
+            items={lightboxState.items}
+            onIndexChange={(nextIndex) =>
+              setLightboxState((prev) => (prev ? { ...prev, index: nextIndex } : null))
+            }
+            onClose={() => setLightboxState(null)}
           />
         </Suspense>
       )}

@@ -18,13 +18,14 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import {
   stopReceptionRunApi,
   triggerReceptionRun,
-  uploadAssetApi,
   uploadAssetFile,
 } from '@/lib/api';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
+import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
+import { useAuthStore } from '@/store/useAuthStore';
 import {
   flushPendingNodeMutations,
   mergeActiveCharacterCards,
@@ -513,66 +514,6 @@ function detectTargetNodes(
   };
 }
 
-/**
- * Best-effort lightweight visual crop upload for sub-region image loops (never blocks on CORS).
- */
-async function tryUploadImageRegionCrop(
-  imageUrl: string,
-  region: RegionNorm,
-): Promise<string | null> {
-  try {
-    const cropPromise = new Promise<string | null>((resolve) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        try {
-          const sx = Math.round(region.x * img.naturalWidth);
-          const sy = Math.round(region.y * img.naturalHeight);
-          const sw = Math.max(16, Math.round(region.w * img.naturalWidth));
-          const sh = Math.max(16, Math.round(region.h * img.naturalHeight));
-          const canvas = document.createElement('canvas');
-          const scale = Math.min(1, 768 / Math.max(sw, sh));
-          canvas.width = Math.max(16, Math.round(sw * scale));
-          canvas.height = Math.max(16, Math.round(sh * scale));
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            resolve(null);
-            return;
-          }
-          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-          canvas.toBlob(
-            (blob) => {
-              if (!blob) {
-                resolve(null);
-                return;
-              }
-              const file = new File([blob], `region_crop_${Date.now()}.jpg`, {
-                type: 'image/jpeg',
-              });
-              uploadAssetApi(file, resolveActiveCanvasUploadSpace())
-                .then((res) => resolve(res.url))
-                .catch(() => resolve(null));
-            },
-            'image/jpeg',
-            0.88,
-          );
-        } catch {
-          resolve(null);
-        }
-      };
-      img.onerror = () => resolve(null);
-      img.src = imageUrl;
-    });
-
-    const timeoutPromise = new Promise<null>((resolve) => {
-      window.setTimeout(() => resolve(null), 2200);
-    });
-    return await Promise.race([cropPromise, timeoutPromise]);
-  } catch {
-    return null;
-  }
-}
-
 function formatMarkTargetLabel(mark: AnnotationMark): string {
   if (mark.kind === 'arrow') {
     if (mark.sourceNodeTitle && mark.targetNodeTitle) {
@@ -740,7 +681,6 @@ export function CircleToAgentOverlay({
 
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
-  const threads = useCanvasStore((s) => s.threads);
 
   const isActive = canvasToolMode === 'annotate' && canEditActiveCanvas;
   const { screenToFlowPosition } = useReactFlow();
@@ -959,8 +899,9 @@ export function CircleToAgentOverlay({
       new Set([...markRefIds, ...inheritedComposerRefIds, ...extraSelectedIds]),
     );
 
-    // Upload lightweight region crops + binary inpaint masks in parallel if any loop targeted a sub-region of an image node
-    const cropUrlsByMarkId = new Map<string, string>();
+    // Upload binary inpaint masks in parallel for freehand/region sub-selections on image nodes;
+    // visual sub-region crops are synthesized in memory on the backend from `region_norm` / `point_norm`
+    // without leaving temporary crop files in object storage.
     const maskUrlsByMarkId = new Map<string, string>();
     const bboxByMarkId = new Map<
       string,
@@ -981,28 +922,21 @@ export function CircleToAgentOverlay({
                 }))
               : undefined;
 
-          await Promise.all([
-            tryUploadImageRegionCrop(imgUrl, regionNorm).then((cropUrl) => {
-              if (cropUrl) cropUrlsByMarkId.set(m.id, cropUrl);
-            }),
-            (async () => {
-              try {
-                const { maskFile, bboxPct } = await exportRegionBinaryMaskFile(
-                  imgUrl,
-                  regionNorm,
-                  normPolygon,
-                  `region_mask_${m.id}.png`,
-                );
-                bboxByMarkId.set(m.id, bboxPct);
-                const uploaded = await uploadAssetFile(maskFile, resolveActiveCanvasUploadSpace());
-                if (uploaded?.url) {
-                  maskUrlsByMarkId.set(m.id, uploaded.url);
-                }
-              } catch {
-                // Mask generation or upload failure never blocks annotation submission
-              }
-            })(),
-          ]);
+          try {
+            const { maskFile, bboxPct } = await exportRegionBinaryMaskFile(
+              imgUrl,
+              regionNorm,
+              normPolygon,
+              `region_mask_${m.id}.png`,
+            );
+            bboxByMarkId.set(m.id, bboxPct);
+            const uploaded = await uploadAssetFile(maskFile, resolveActiveCanvasUploadSpace());
+            if (uploaded?.url) {
+              maskUrlsByMarkId.set(m.id, uploaded.url);
+            }
+          } catch {
+            // Mask generation or upload failure never blocks annotation submission
+          }
         }
       }),
     );
@@ -1018,34 +952,18 @@ export function CircleToAgentOverlay({
       return;
     }
 
-    const kindLabel = (k: MarkKind) =>
-      k === 'loop' ? '框选区域' : k === 'arrow' ? '箭头指向' : '点击标注';
-
-    const markLines = marks.map((m, idx) => {
-      let targetStr = '（画布空白区域）';
-      if (m.kind === 'arrow') {
-        if (m.sourceNodeTitle && m.targetNodeTitle) {
-          targetStr = `（从 @${m.sourceNodeTitle} 指向 @${m.targetNodeTitle}）`;
-        } else if (m.sourceNodeTitle) {
-          targetStr = `（从 @${m.sourceNodeTitle} 指向画布位置 (${m.centerAnchor.x}, ${m.centerAnchor.y})）`;
-        } else if (m.targetNodeTitle) {
-          targetStr = `（指向目标节点: @${m.targetNodeTitle}）`;
-        }
-      } else if (m.kind === 'point' && m.pointNorm && m.targetNodeTitle) {
-        targetStr = `（@${m.targetNodeTitle} 画面坐标 x=${m.pointNorm.x_pct}%, y=${m.pointNorm.y_pct}%）`;
-      } else if (m.regionNorm && m.targetNodeTitle) {
-        targetStr = `（@${m.targetNodeTitle} 局部区域 x=${m.regionNorm.x}, y=${m.regionNorm.y}, w=${m.regionNorm.w}, h=${m.regionNorm.h}）`;
-      } else if (m.targetNodes.length > 0) {
-        targetStr = `（目标对象: ${m.targetNodes.map((t) => `@${t.title}`).join('、')}）`;
-      }
-      const noteStr = m.note.trim() ? `：${m.note.trim()}` : '';
-      return `${idx + 1}. [${kindLabel(m.kind)}]${targetStr}${noteStr}`;
-    });
-
+    // Keep user prompt clean and human-readable; all spatial coordinates, regions, arrows,
+    // and per-mark notes are passed structurally in `annotations` and formatted once on the backend.
     const overall = summaryText.trim();
-    const composedPrompt = overall
-      ? `${overall}\n\n画布批注说明：\n${markLines.join('\n')}`
-      : `请根据我在画布上的 ${marks.length} 处标注理解意图并执行对应修改或生成：\n${markLines.join('\n')}`;
+    const markNotes = marks.map((m) => m.note.trim()).filter(Boolean);
+    const composedPrompt =
+      overall ||
+      (markNotes.length === 1
+        ? markNotes[0]
+        : markNotes.length > 1
+          ? markNotes.map((note, idx) => `${idx + 1}. ${note}`).join('\n')
+          : `请按我在画布上标记的 ${marks.length} 处位置理解意图并执行对应修改或生成`);
+    const characterScanText = [overall, ...markNotes].filter(Boolean).join('\n');
 
     const primaryMark = marks[marks.length - 1];
     const primaryAnchor = primaryMark.centerAnchor;
@@ -1064,7 +982,7 @@ export function CircleToAgentOverlay({
       source_node_title: m.sourceNodeTitle ?? null,
       region_norm: m.regionNorm ?? null,
       point_norm: m.pointNorm ?? null,
-      crop_url: cropUrlsByMarkId.get(m.id) ?? null,
+      crop_url: null,
       mask_url: maskUrlsByMarkId.get(m.id) ?? null,
       mask_bbox_pct: bboxByMarkId.get(m.id) ?? null,
       bbox: m.bbox ?? null,
@@ -1081,16 +999,22 @@ export function CircleToAgentOverlay({
     }));
 
     const canvasSnap = useCanvasStore.getState();
-    const { activeThreadId, folderCharacterCards, canvasCharacterCards } = canvasSnap;
-    const receptionDeskThread = threads.find((th) => th.role === 'reception_desk') ?? threads[0];
+    const {
+      activeThreadId,
+      folderCharacterCards,
+      canvasCharacterCards,
+      threads: freshThreads,
+    } = canvasSnap;
+    const receptionDeskThread =
+      freshThreads.find((th) => th.role === 'reception_desk') ?? freshThreads[0];
     const targetThread =
-      (activeThreadId ? threads.find((th) => th.id === activeThreadId) : undefined) ??
+      (activeThreadId ? freshThreads.find((th) => th.id === activeThreadId) : undefined) ??
       receptionDeskThread;
     const mergedCharacters = mergeActiveCharacterCards(
       folderCharacterCards,
       canvasCharacterCards,
     );
-    const resolvedCharacterIds = resolveMarkupCharacterIds(composedPrompt, mergedCharacters);
+    const resolvedCharacterIds = resolveMarkupCharacterIds(characterScanText, mergedCharacters);
 
     const rtSnapshot = useRuntimeStore.getState();
     const liveStream = targetThread
@@ -1115,7 +1039,7 @@ export function CircleToAgentOverlay({
     const hasLiveRunOnThread =
       Boolean(liveStream?.runId) || isThreadRunLive || hasQueuedOnThread;
 
-    const tempMsgId = `msg_ann_${Date.now()}`;
+    const tempMsgId = `msg_ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const launchKey = targetThread?.id || '__default__';
     useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
@@ -1124,7 +1048,6 @@ export function CircleToAgentOverlay({
         id: tempMsgId,
         role: 'user',
         content: composedPrompt,
-        displayText: overall || `按 ${marks.length} 处画布批注处理`,
         isOptimistic: true,
         selectedNodeIds: mergedNodeIds,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
@@ -1175,15 +1098,30 @@ export function CircleToAgentOverlay({
 
     try {
       await flushPendingNodeMutations();
-      if (
-        useCanvasStore.getState().activeCanvasId !== originCanvasId ||
-        useRuntimeStore.getState().isPendingLaunchCancelled(launchKey, launchId)
-      ) {
+      const canvasAfterFlush = useCanvasStore.getState();
+      const rtAfterFlush = useRuntimeStore.getState();
+      if (canvasAfterFlush.activeCanvasId !== originCanvasId) {
         return;
       }
+      if (rtAfterFlush.isPendingLaunchCancelled(launchKey, launchId)) {
+        if (targetThread?.id) {
+          rtAfterFlush.removeThreadMessage(targetThread.id, tempMsgId);
+          if (!hasLiveRunOnThread) {
+            clearThreadStreaming(targetThread.id, 'pending');
+          }
+        }
+        rtAfterFlush.clearActiveRunAnnotations('pending', targetThread?.id ?? undefined);
+        return;
+      }
+      const generationMode = resolveEffectiveGenerationMode(
+        canvasAfterFlush.canvasSettings.generation_mode,
+        useAuthStore.getState().user?.preferences?.generation_mode,
+        usePreferencesStore.getState().generationMode,
+      );
       const res = await triggerReceptionRun(originCanvasId, composedPrompt, {
         threadId: targetThread?.id,
         selectedNodeIds: mergedNodeIds,
+        generationMode,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : null,
         viewportRect: resolveViewportFlowRect(),
         annotations: annotationsPayload,
@@ -1204,17 +1142,29 @@ export function CircleToAgentOverlay({
           markRunTerminated(res.run_id);
           void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
         }
+        if (!canvasChanged && resolvedTid && res.message_id) {
+          rtNow.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+        }
         return;
       }
       if (canvasChanged) return;
       if (res.message_id && resolvedTid) {
-        useRuntimeStore.getState().reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
+        rtNow.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
       if (res.thread_title && resolvedTid) {
         useCanvasStore.getState().updateThreadTitle(resolvedTid, res.thread_title);
       }
       if (res.status === 'queued') {
-        useRuntimeStore.getState().showToast('已排队，将在下一步处理你的插话', 'info');
+        if (!hasLiveRunOnThread) {
+          if (targetThread?.id) {
+            clearThreadStreaming(targetThread.id, 'pending');
+          }
+          if (resolvedTid && resolvedTid !== targetThread?.id) {
+            clearThreadStreaming(resolvedTid, 'pending');
+          }
+          rtNow.clearActiveRunAnnotations('pending', resolvedTid ?? targetThread?.id ?? undefined);
+        }
+        rtNow.showToast('已排队，将在下一步处理你的插话', 'info');
         setComposerBanner({
           kind: 'delivered',
           agentText: '已排队，将在下一步处理你的插话',
@@ -1237,7 +1187,7 @@ export function CircleToAgentOverlay({
         .getState()
         .clearActiveRunAnnotations('pending', targetThread?.id ?? undefined);
       if (targetThread && !hasLiveRunOnThread) {
-        clearThreadStreaming(targetThread.id);
+        clearThreadStreaming(targetThread.id, 'pending');
       }
       setComposerBanner({
         kind: 'error',
@@ -1271,7 +1221,6 @@ export function CircleToAgentOverlay({
     stopVoiceDictation,
     submitting,
     summaryText,
-    threads,
   ]);
   handleSendAllRef.current = handleSendAll;
 

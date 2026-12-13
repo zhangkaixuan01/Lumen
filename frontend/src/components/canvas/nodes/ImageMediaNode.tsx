@@ -1097,6 +1097,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         agentColor={data.agentColor}
         isWaitingApproval={isWaitingApproval}
         isBusy={isBusy}
+        gracefulLanding={runtime?.gracefulLanding}
         progress={progress}
         status={status}
         versions={versions}
@@ -1280,9 +1281,24 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           )}
 
           {isBusy && (
-            <div className="pointer-events-none absolute bottom-2 left-2 z-20 inline-flex items-center gap-1.5 rounded-[6px] border border-line-strong bg-elevated/95 px-2 py-0.5 text-[11px] font-medium tabular-nums text-fg shadow-lm-sm">
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent animate-pulse" />
-              <span>生成中 {Math.max(8, progress)}%</span>
+            <div
+              title={runtime?.message}
+              className={`pointer-events-none absolute bottom-2 left-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium tabular-nums shadow-lm-sm ${
+                status === 'generating' && runtime?.gracefulLanding
+                  ? 'border-warn/35 bg-elevated/95 text-amber-800 dark:text-warn'
+                  : 'border-line-strong bg-elevated/95 text-fg'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full animate-pulse ${
+                  status === 'generating' && runtime?.gracefulLanding ? 'bg-warn' : 'bg-accent'
+                }`}
+              />
+              <span className="truncate">
+                {status === 'generating' && runtime?.gracefulLanding
+                  ? '收尾落盘中（已停后续）'
+                  : `生成中 ${Math.max(8, progress)}%`}
+              </span>
             </div>
           )}
 

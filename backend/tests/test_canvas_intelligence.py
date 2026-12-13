@@ -555,12 +555,14 @@ async def test_async_generation_suspend_wake_budget_and_smart_approval(
         assert tasks_b == []  # Rejected before creating TaskItem!
 
         # 3. Suspend on `await_generations` -> execute_generation_task -> wake-up review -> complete!
+        # Use explicit `auto` mode for the initial autonomous await_generations test, then switch
+        # to `smart` ("confirm before generate") to verify even a single image parks in `waiting_approval`.
         gen_run = AgentRun(
             canvas_id=cvs.id,
             thread_id=thd.id,
             goal="生成海报并审片",
             status="planning",
-            state={"run_config": {"generation_mode": "smart", "budget_cny": 10.0}},
+            state={"run_config": {"generation_mode": "auto", "budget_cny": 10.0}},
         )
         db.add(gen_run)
         await db.commit()
@@ -600,11 +602,12 @@ async def test_async_generation_suspend_wake_budget_and_smart_approval(
         exec_res = await execute_generation_task(task_id=gen_tasks[0].id, models=models, storage=storage)
         assert exec_res["status"] == "completed"
 
-        # Now resume the woken Run: once cumulative free spend is near the ¥5.00 smart cap,
-        # the next batch in `smart` mode pauses with `waiting_approval`!
+        # Now switch the Run to `smart` ("confirm before generate"): even a single image parks in `waiting_approval`!
         refreshed_run = await db.get(AgentRun, gen_run_id)
         assert refreshed_run is not None
-        refreshed_run.state = {**dict(refreshed_run.state or {}), "unapproved_spent_cny": 4.95}
+        st_ap = dict(refreshed_run.state or {})
+        st_ap["run_config"] = {**dict(st_ap.get("run_config") or {}), "generation_mode": "smart"}
+        refreshed_run.state = st_ap
         await db.commit()
 
         def _batch2_smart_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:

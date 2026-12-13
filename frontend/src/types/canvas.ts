@@ -567,6 +567,7 @@ export interface ReceptionMessage {
   isError?: boolean;
   selectedNodeIds?: string[];
   characterIds?: string[];
+  commentIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   rawAnnotations?: Record<string, unknown>[];
   entityLinks?: EntityLinkItem[];
@@ -600,6 +601,7 @@ export interface TaskBoardItem {
   status: 'pending' | 'ready' | 'running' | 'completed' | 'failed' | 'cancelled';
   progress: number;
   awaitingApproval?: boolean;
+  gracefulLanding?: boolean;
   estimatedCny?: number;
   modality?: NodeModality | string;
   modelSpec?: string;

@@ -298,7 +298,7 @@ async def approve_run_pending_generations(
         if str(k or "").strip() and str(v or "").strip()
     }
     if clean_task_models:
-        for pt in approval_tasks:
+        for pt in to_approve:
             override_raw = clean_task_models.get(pt.id)
             if not override_raw:
                 continue
@@ -587,6 +587,18 @@ async def approve_run_pending_generations(
     state["active_generation_task_ids"] = list(
         dict.fromkeys([*list(state.get("active_generation_task_ids") or []), *approved_ids])
     )
+    reroll_counts = (
+        dict(state.get("node_aesthetic_reroll_counts") or {})
+        if isinstance(state.get("node_aesthetic_reroll_counts"), dict)
+        else {}
+    )
+    reroll_updated = False
+    for pt in to_approve:
+        if pt.target_node_id and bool((pt.result_payload or {}).get("is_aesthetic_reroll")):
+            reroll_counts[pt.target_node_id] = int(reroll_counts.get(pt.target_node_id) or 0) + 1
+            reroll_updated = True
+    if reroll_updated:
+        state["node_aesthetic_reroll_counts"] = reroll_counts
     locked_run.state = state
     locked_run.status = "waiting_generation"
     run.status = "waiting_generation"

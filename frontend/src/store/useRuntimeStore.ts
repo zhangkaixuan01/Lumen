@@ -72,6 +72,7 @@ export interface NodeRuntimeInfo {
   progress: number;
   message?: string;
   lockedByAgent?: boolean;
+  gracefulLanding?: boolean;
 }
 
 export {
@@ -103,7 +104,7 @@ export function isOptimisticUserMessage(msg: ReceptionMessage): boolean {
   if (msg.role !== 'user') return false;
   if (msg.isOptimistic === true) return true;
   if (msg.isOptimistic === false) return false;
-  return /^msg_(?:u|user|ann|sb|cmt)_\d+$|^msg_\d{13,}$/.test(msg.id);
+  return /^msg_(?:u|user|ann|sb|cmt)_\d+(?:_[a-z0-9]+)?$|^msg_\d{13,}$/i.test(msg.id);
 }
 
 function isWorkingRunStatus(status: string | null | undefined): boolean {
@@ -171,6 +172,7 @@ export interface LastSubmittedPromptInfo {
   selectedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
+  commentIds?: string[];
   rawAnnotations?: Record<string, unknown>[];
   attachments?: MessageAttachmentItem[];
 }
@@ -741,6 +743,9 @@ export function parseServerThreadMessage(
   const characterIds = Array.isArray(meta.character_ids)
     ? meta.character_ids.map(String).filter(Boolean)
     : undefined;
+  const commentIds = Array.isArray(meta.comment_ids)
+    ? meta.comment_ids.map(String).filter(Boolean)
+    : undefined;
   const entityLinks = parseEntityLinks(meta.entity_links);
   const errorCode =
     typeof meta.error_code === 'string' && meta.error_code ? meta.error_code : undefined;
@@ -847,6 +852,7 @@ export function parseServerThreadMessage(
     rawAnnotations:
       rawAnnotationItems && rawAnnotationItems.length > 0 ? rawAnnotationItems : undefined,
     characterIds: characterIds && characterIds.length > 0 ? characterIds : undefined,
+    commentIds: commentIds && commentIds.length > 0 ? commentIds : undefined,
     entityLinks,
     annotationCount: rawAnns > 0 ? rawAnns : undefined,
     thinkingSeconds,
@@ -983,6 +989,7 @@ interface RuntimeStoreState {
     patch: Partial<ReceptionMessage>,
   ) => void;
   reconcileUserMessageId: (threadId: string, tempId: string, serverId: string) => void;
+  removeThreadMessage: (threadId: string, messageId: string) => void;
   removeThreadMessages: (threadId: string) => void;
   upsertTaskBoardItems: (items: TaskBoardItem[]) => void;
   updateTaskBoardItem: (taskId: string, patch: Partial<TaskBoardItem>) => void;
@@ -1485,8 +1492,25 @@ function isNodeRuntimeEqual(a: NodeRuntimeInfo | undefined, b: NodeRuntimeInfo):
     a.status === b.status &&
     a.progress === b.progress &&
     a.message === b.message &&
-    Boolean(a.lockedByAgent) === Boolean(b.lockedByAgent)
+    Boolean(a.lockedByAgent) === Boolean(b.lockedByAgent) &&
+    Boolean(a.gracefulLanding) === Boolean(b.gracefulLanding)
   );
+}
+
+function mergeNodeRuntimeInfo(
+  prev: NodeRuntimeInfo,
+  patch: Partial<NodeRuntimeInfo>,
+): NodeRuntimeInfo {
+  const nextInfo: NodeRuntimeInfo = { ...prev, ...patch };
+  if (
+    nextInfo.status !== 'generating' ||
+    (prev.status !== 'generating' &&
+      patch.status === 'generating' &&
+      patch.gracefulLanding === undefined)
+  ) {
+    nextInfo.gracefulLanding = undefined;
+  }
+  return nextInfo;
 }
 
 function deepValueEqual(a: unknown, b: unknown, depth = 0): boolean {
@@ -1547,6 +1571,10 @@ function isReceptionMessageStructurallySame(
   if (!deepValueEqual(prev.clientActions ?? [], next.clientActions ?? [])) return false;
   if (!deepValueEqual(prev.entityLinks ?? [], next.entityLinks ?? [])) return false;
   if (!deepValueEqual(prev.selectedNodeIds ?? [], next.selectedNodeIds ?? [])) return false;
+  if (!deepValueEqual(prev.characterIds ?? [], next.characterIds ?? [])) return false;
+  if (!deepValueEqual(prev.commentIds ?? [], next.commentIds ?? [])) return false;
+  if (!deepValueEqual(prev.pointAnchor ?? null, next.pointAnchor ?? null)) return false;
+  if (!deepValueEqual(prev.rawAnnotations ?? [], next.rawAnnotations ?? [])) return false;
   if (!deepValueEqual(prev.attachments ?? [], next.attachments ?? [])) return false;
   if (!deepValueEqual(prev.searchSources ?? [], next.searchSources ?? [])) return false;
   if (!deepValueEqual(prev.costBreakdown ?? null, next.costBreakdown ?? null)) return false;
@@ -1833,7 +1861,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         status: 'idle',
         progress: 0,
       };
-      const nextInfo: NodeRuntimeInfo = { ...prev, ...patch };
+      const nextInfo = mergeNodeRuntimeInfo(prev, patch);
       if (isNodeRuntimeEqual(existing, nextInfo)) {
         return state;
       }
@@ -1857,7 +1885,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           status: 'idle',
           progress: 0,
         };
-        const nextInfo: NodeRuntimeInfo = { ...prev, ...patch };
+        const nextInfo = mergeNodeRuntimeInfo(prev, patch);
         if (isNodeRuntimeEqual(existing, nextInfo)) continue;
         if (!nextMap) {
           nextMap = { ...state.nodeRuntime };
@@ -1870,7 +1898,29 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   appendThreadMessage: (threadId, msg) =>
     set((state) => {
       const existing = state.messagesByThread[threadId] ?? [];
-      if (existing.some((m) => m.id === msg.id)) return state;
+      const existingIdx = existing.findIndex((m) => m.id === msg.id);
+      if (existingIdx >= 0) {
+        const existingMsg = existing[existingIdx];
+        const genericStopCopy = '你已停止本次回复';
+        if (
+          msg.role === 'system_stopped' &&
+          existingMsg.role === 'system_stopped' &&
+          msg.content &&
+          msg.content !== existingMsg.content &&
+          !(existingMsg.content !== genericStopCopy && msg.content === genericStopCopy)
+        ) {
+          const nextList = existing.map((m, i) =>
+            i === existingIdx ? { ...m, content: msg.content } : m,
+          );
+          return {
+            messagesByThread: {
+              ...state.messagesByThread,
+              [threadId]: nextList,
+            },
+          };
+        }
+        return state;
+      }
       return {
         messagesByThread: {
           ...state.messagesByThread,
@@ -1963,6 +2013,21 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         messagesByThread: {
           ...state.messagesByThread,
           [threadId]: nextList,
+        },
+      };
+    }),
+
+  removeThreadMessage: (threadId, messageId) =>
+    set((state) => {
+      if (!threadId || !messageId) return state;
+      const existing = state.messagesByThread[threadId];
+      if (!existing || existing.length === 0) return state;
+      const filtered = existing.filter((m) => m.id !== messageId);
+      if (filtered.length === existing.length) return state;
+      return {
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: filtered,
         },
       };
     }),
@@ -3553,9 +3618,14 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         (snapshot.threads ?? [])[0];
       const fallbackThreadId = fallbackThread?.id ?? '';
 
+      const gracefulLandingNodeIds = new Set<string>();
       const taskBoard: TaskBoardItem[] = (snapshot.tasks || []).map((t) => {
         if (t.run_id && t.thread_id && !runIdToThreadId.has(t.run_id)) {
           runIdToThreadId.set(t.run_id, t.thread_id);
+        }
+        const isTaskGracefulLanding = t.status === 'running' && Boolean(t.graceful_landing);
+        if (isTaskGracefulLanding && t.target_node_id) {
+          gracefulLandingNodeIds.add(t.target_node_id);
         }
         const rawModality = t.modality;
         const modality: NodeModality | undefined =
@@ -3575,6 +3645,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           status: t.status as TaskBoardItem['status'],
           progress: t.progress,
           awaitingApproval: Boolean(t.awaiting_approval),
+          gracefulLanding: Boolean(t.graceful_landing),
           estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
           modality,
           modelSpec: typeof t.model_spec === 'string' && t.model_spec ? t.model_spec : undefined,
@@ -3896,6 +3967,14 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
               prevNode.status === 'failed' &&
               prevNode.message,
           );
+          const isGracefulLandingNode =
+            st === 'generating' &&
+            (gracefulLandingNodeIds.has(nid) ||
+              Boolean(
+                preserveTransientUi &&
+                  prevNode?.status === 'generating' &&
+                  prevNode.gracefulLanding,
+              ));
           const candidate: NodeRuntimeInfo = {
             status: st,
             progress:
@@ -3907,6 +3986,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
                     ? Math.max(prevNode.progress, 15)
                     : 15,
             lockedByAgent: isActiveStatus,
+            ...(isGracefulLandingNode ? { gracefulLanding: true } : {}),
             ...(sameActiveStatus && prevNode?.message
               ? { message: prevNode.message }
               : preserveFailedMessage && prevNode?.message
@@ -3921,8 +4001,18 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           }
         }
         nodeRuntime = anyRuntimeChanged ? draftNodeRuntime : prevState.nodeRuntime;
+      } else if (preserveTransientUi) {
+        let nextMap: Record<string, NodeRuntimeInfo> | null = null;
+        for (const nid of gracefulLandingNodeIds) {
+          const prevNode = prevState.nodeRuntime[nid];
+          if (prevNode && prevNode.status === 'generating' && !prevNode.gracefulLanding) {
+            if (!nextMap) nextMap = { ...prevState.nodeRuntime };
+            nextMap[nid] = { ...prevNode, gracefulLanding: true };
+          }
+        }
+        nodeRuntime = nextMap ?? prevState.nodeRuntime;
       } else {
-        nodeRuntime = preserveTransientUi ? prevState.nodeRuntime : {};
+        nodeRuntime = {};
       }
 
       const liveActiveRunsList = preserveTransientUi

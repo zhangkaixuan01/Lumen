@@ -531,6 +531,14 @@ def _format_user_history_message(
     if anns:
         ann_refs: list[str] = []
         for a in anns:
+            akind = str(a.get("kind") or "").strip().lower()
+            snid = str(a.get("source_node_id") or "").strip()
+            stitle = (
+                str(a.get("source_node_title") or "").strip()
+                or (persisted_titles.get(snid, "").strip() if snid else "")
+                or (live_titles.get(snid, "").strip() if snid else "")
+            )
+            sal = _history_node_alias(snid, eff_grp_ids) if snid else ""
             anid = str(a.get("target_node_id") or a.get("node_id") or "").strip()
             atitle = (
                 str(a.get("target_node_title") or "").strip()
@@ -551,8 +559,36 @@ def _format_user_history_message(
                 target_part = f"「{atitle}」"
             else:
                 target_part = aal or "画布区域"
-            ann_refs.append(f"{target_part}: {anote[:100]}" if anote else target_part)
+            if akind == "arrow" or snid or stitle:
+                if stitle and atitle:
+                    if sal and aal:
+                        arrow_part = f"「{stitle}」→「{atitle}」({sal}→{aal})"
+                    elif sal:
+                        arrow_part = f"「{stitle}」→「{atitle}」({sal})"
+                    elif aal:
+                        arrow_part = f"「{stitle}」→「{atitle}」({aal})"
+                    else:
+                        arrow_part = f"「{stitle}」→「{atitle}」"
+                else:
+                    if stitle and sal:
+                        src_part = f"「{stitle}」({sal})"
+                    elif stitle:
+                        src_part = f"「{stitle}」"
+                    else:
+                        src_part = sal or "起点空白处"
+                    arrow_part = f"{src_part}→{target_part}"
+                ann_refs.append(f"{arrow_part}: {anote[:100]}" if anote else arrow_part)
+            else:
+                ann_refs.append(f"{target_part}: {anote[:100]}" if anote else target_part)
         notes.append("当时圈选标注: " + "；".join(ann_refs))
+
+    raw_cids = [
+        _escape_memory_guidance_tags(str(cid).strip())
+        for cid in list(meta.get("comment_ids") or [])[:20]
+        if str(cid or "").strip()
+    ]
+    if raw_cids:
+        notes.append("指派审片批注ID: " + "、".join(raw_cids))
 
     raw_pa = meta.get("point_anchor")
     if isinstance(raw_pa, dict) and ("x" in raw_pa or "cx" in raw_pa):
@@ -592,6 +628,7 @@ def _has_renderable_history_content(msg: Message) -> bool:
             meta.get("selected_node_ids")
             or meta.get("annotations")
             or meta.get("spatial_annotations")
+            or meta.get("comment_ids")
             or meta.get("point_anchor")
         )
     return bool(_format_folded_assistant_message(msg).strip())
@@ -2160,16 +2197,18 @@ async def search_thread_history(
     return out
 
 
-_CLOSE_MEM_GUIDANCE_RE = re.compile(r"</\s*memory-guidance\s*>", re.I)
-_CLOSE_EXT_CONTENT_RE = re.compile(r"</\s*external_content\s*>", re.I)
-_CLOSE_COMPACTED_SUM_RE = re.compile(r"</\s*compacted-summary\s*>", re.I)
+_OPEN_EXT_CONTENT_RE = re.compile(r"<\s*external_content\b", re.I)
+_CLOSE_MEM_GUIDANCE_RE = re.compile(r"<\s*/\s*memory-guidance\b(?:\s*(?=>))?", re.I)
+_CLOSE_EXT_CONTENT_RE = re.compile(r"<\s*/\s*external_content\b(?:\s*(?=>))?", re.I)
+_CLOSE_COMPACTED_SUM_RE = re.compile(r"<\s*/\s*compacted-summary\b(?:\s*(?=>))?", re.I)
 
 
 def _escape_memory_guidance_tags(text: str) -> str:
-    """Escape closing boundary tags so user text / memories cannot break out of `<memory-guidance>`."""
-    escaped = _CLOSE_MEM_GUIDANCE_RE.sub(lambda _m: "<\\/memory-guidance>", text)
-    escaped = _CLOSE_EXT_CONTENT_RE.sub(lambda _m: "<\\/external_content>", escaped)
-    escaped = _CLOSE_COMPACTED_SUM_RE.sub(lambda _m: "<\\/compacted-summary>", escaped)
+    """Escape boundary tags so user text / memories cannot break out of `<memory-guidance>` or `<external_content>`."""
+    escaped = _CLOSE_MEM_GUIDANCE_RE.sub(lambda _m: "<\\/memory-guidance", text)
+    escaped = _OPEN_EXT_CONTENT_RE.sub(lambda _m: "<\\external_content", escaped)
+    escaped = _CLOSE_EXT_CONTENT_RE.sub(lambda _m: "<\\/external_content", escaped)
+    escaped = _CLOSE_COMPACTED_SUM_RE.sub(lambda _m: "<\\/compacted-summary", escaped)
     return escaped
 
 
@@ -2372,10 +2411,319 @@ def _render_unresolved_comments_block(
             lines.append(f"- [{cid}] 画布坐标({cx},{cy})（{author}）：{safe_text}{reply_suffix}")
 
     return (
-        "【画布待处理审阅批注（处理后可调用 canvas_ops 的 resolve_comment 标记已解决）】\n"
+        '【画布待处理审阅批注（处理后可通过 canvas_ops 调用 '
+        '{op: "reply_comment", comment_id: ..., text: ..., resolve: true} 回复并关闭，'
+        "异步生成须待 await_generations() 审片确认后再关闭）】\n"
         "<external_content type='canvas_comments' untrusted='true'>\n"
         + "\n".join(lines)
         + "\n</external_content>"
+    )
+
+
+_MAX_ASSIGNED_COMMENTS_INLINE = 16
+_MAX_ASSIGNED_COMMENTS_CHARS = 8_000
+_MAX_PENDING_COMMENT_REMINDERS = 20
+_MAX_PENDING_COMMENT_REMINDER_CHARS = 2_400
+
+
+def _safe_comment_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val if val is not None else default)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_assigned_comments_block(
+    comment_ids: list[str],
+    canvas_comments: list[Any],
+    *,
+    existing_nodes: list[CanvasNode],
+    aliases: AliasRegistry,
+) -> tuple[str, list[str], dict[str, float] | None]:
+    """Build `<external_content>`-isolated, char-budgeted context for explicitly assigned canvas review comments."""
+    clean_ids = list(
+        dict.fromkeys(str(cid).strip() for cid in list(comment_ids or []) if str(cid or "").strip())
+    )[:50]
+    if not clean_ids:
+        return "", [], None
+
+    comment_by_id: dict[str, dict[str, Any]] = {}
+    for c in list(canvas_comments or []):
+        if isinstance(c, dict):
+            cid_k = str(c.get("id") or "").strip()
+            if cid_k:
+                comment_by_id[cid_k] = c
+
+    nodes_by_id = {n.id: n for n in existing_nodes}
+    linked_node_ids: list[str] = []
+    fallback_point_anchor: dict[str, float] | None = None
+
+    for cid in clean_ids:
+        c = comment_by_id.get(cid)
+        if c is None:
+            continue
+        nid = str(c.get("node_id") or "").strip()
+        if nid and nid in nodes_by_id:
+            if nid not in linked_node_ids:
+                linked_node_ids.append(nid)
+        else:
+            cx = _safe_comment_float(c.get("x", 0.0))
+            cy = _safe_comment_float(c.get("y", 0.0))
+            has_nonzero_coord = (
+                (c.get("x") is not None or c.get("y") is not None)
+                and not (cx == 0.0 and cy == 0.0)
+            )
+            if fallback_point_anchor is None and has_nonzero_coord:
+                fallback_point_anchor = {"x": cx, "y": cy}
+
+    truncation_reserve = 110
+    soft_limit = _MAX_ASSIGNED_COMMENTS_CHARS - truncation_reserve
+    lines: list[str] = []
+    used_chars = 0
+    shown_comments = 0
+    omitted_comments = 0
+    budget_reached = False
+
+    for idx, cid in enumerate(clean_ids, start=1):
+        if shown_comments >= _MAX_ASSIGNED_COMMENTS_INLINE or budget_reached:
+            omitted_comments += 1
+            continue
+
+        c = comment_by_id.get(cid)
+        safe_cid = _escape_memory_guidance_tags(cid[:64])
+        if c is None:
+            header_line = f"- 评论 #{idx} [{safe_cid}]: （该批注已删除或不存在）"
+            replies_raw: list[dict[str, Any]] = []
+        else:
+            author = _escape_memory_guidance_tags(
+                re.sub(r"\s+", " ", str(c.get("author") or "审阅人")).strip()[:40] or "审阅人"
+            )
+            status_lbl = "已解决" if c.get("resolved") else "待解决"
+            body_txt = _escape_memory_guidance_tags(
+                re.sub(r"\s+", " ", str(c.get("text") or "")).strip()[:600]
+            )
+            nid = str(c.get("node_id") or "").strip()
+            cx = _safe_comment_float(c.get("x", 0.0))
+            cy = _safe_comment_float(c.get("y", 0.0))
+            if nid and nid in nodes_by_id:
+                nd = nodes_by_id[nid]
+                al = aliases.alias_of(nid)
+                ntitle = _escape_memory_guidance_tags(
+                    (nd.title or nd.node_type or "未命名").replace("\n", " ").strip()[:60]
+                )
+                loc_lbl = f"关联节点 {al}「{ntitle}」"
+            else:
+                has_nonzero_coord = (
+                    (c.get("x") is not None or c.get("y") is not None)
+                    and not (cx == 0.0 and cy == 0.0)
+                )
+                loc_lbl = f"画布坐标 ({int(cx)}, {int(cy)})" if has_nonzero_coord else "画布全局"
+
+            header_line = (
+                f"- 评论 #{idx} [comment_id={safe_cid}] "
+                f"({status_lbl} · {loc_lbl} · {author})：{body_txt or '（无正文）'}"
+            )
+            replies_raw = [r for r in list(c.get("replies") or []) if isinstance(r, dict)]
+
+        sep_len = 1 if lines else 0
+        if used_chars + sep_len + len(header_line) > soft_limit:
+            if shown_comments == 0:
+                avail = max(60, soft_limit - used_chars - sep_len - 1)
+                header_line = _escape_memory_guidance_tags(header_line[:avail].rstrip()) + "…"
+                lines.append(header_line)
+                used_chars += sep_len + len(header_line)
+                shown_comments += 1
+                budget_reached = True
+            else:
+                omitted_comments += 1
+                budget_reached = True
+            continue
+
+        lines.append(header_line)
+        used_chars += sep_len + len(header_line)
+        shown_comments += 1
+
+        if replies_raw:
+            shown_replies = replies_raw[-12:]
+            older_pre_count = len(replies_raw) - len(shown_replies)
+            reply_lines_cand: list[str] = []
+            for rep in shown_replies:
+                r_author = _escape_memory_guidance_tags(
+                    re.sub(r"\s+", " ", str(rep.get("author") or "回复")).strip()[:32] or "回复"
+                )
+                r_txt = _escape_memory_guidance_tags(
+                    re.sub(r"\s+", " ", str(rep.get("text") or "")).strip()[:300]
+                )
+                if r_txt:
+                    reply_lines_cand.append(f"  ↳ 回复 ({r_author})：{r_txt}")
+
+            if reply_lines_cand:
+                kept_rev: list[str] = []
+                avail_for_replies = max(0, soft_limit - used_chars)
+                note_buf = 68
+                r_used = 0
+                for rl in reversed(reply_lines_cand):
+                    needed = 1 + len(rl)
+                    extra_reserve = (
+                        note_buf
+                        if (older_pre_count > 0 or len(kept_rev) + 1 < len(reply_lines_cand))
+                        else 0
+                    )
+                    if r_used + needed + extra_reserve <= avail_for_replies:
+                        kept_rev.append(rl)
+                        r_used += needed
+                    else:
+                        budget_reached = True
+                        break
+                kept_replies = list(reversed(kept_rev))
+                omitted_r_total = older_pre_count + (len(reply_lines_cand) - len(kept_replies))
+                if omitted_r_total > 0:
+                    omit_r_line = (
+                        f'  （省略更早的 {omitted_r_total} 条回复，可调用 inspect(detail="comments") 查看）'
+                    )
+                    if used_chars + 1 + len(omit_r_line) <= soft_limit:
+                        lines.append(omit_r_line)
+                        used_chars += 1 + len(omit_r_line)
+                for rl in kept_replies:
+                    if used_chars + 1 + len(rl) <= soft_limit:
+                        lines.append(rl)
+                        used_chars += 1 + len(rl)
+
+    if not lines:
+        return "", linked_node_ids, fallback_point_anchor
+
+    if omitted_comments > 0:
+        lines.append(
+            f'- （其余 {omitted_comments} 条指派评论因预算上限未展开，请调用 inspect(detail="comments") 查看完整列表）'
+        )
+
+    inner_body = "\n".join(lines)
+    if len(inner_body) > _MAX_ASSIGNED_COMMENTS_CHARS:
+        tail_note = '\n…（超出字符预算，请调用 inspect(detail="comments") 查看剩余内容）'
+        cut = max(0, _MAX_ASSIGNED_COMMENTS_CHARS - len(tail_note))
+        inner_body = _escape_memory_guidance_tags(inner_body[:cut].rstrip()) + tail_note
+
+    footer = (
+        '（闭环规范：同步改动完成后立即通过 canvas_ops 调用 '
+        '{op: "reply_comment", comment_id: ..., text: "...", resolve: true}'
+        '（即 reply_comment(comment_id=..., text="...", resolve=True)）汇报修改并关闭；'
+        "若涉及异步生图/视频/音频，切勿在派发前提前关闭，须调用 await_generations() "
+        "审片确认合格后再通过 canvas_ops 调用 reply_comment(..., resolve=True)；"
+        "若失败、被跳过或仅给建议未改动，仅通过 canvas_ops 调用 "
+        "reply_comment(..., resolve=False) 说明进展，不关闭批注。）"
+    )
+    block = (
+        "【指派处理的审片评论】\n"
+        "<external_content type='canvas_comments' untrusted='true'>\n"
+        + inner_body
+        + "\n</external_content>\n"
+        + footer
+    )
+    return block, linked_node_ids, fallback_point_anchor
+
+
+def _format_pending_assigned_comments_reminder(
+    comment_ids: list[str],
+    canvas_comments: list[Any],
+    *,
+    existing_nodes: list[CanvasNode],
+    aliases: AliasRegistry,
+    mode: str = "generation_done",
+) -> str:
+    """Remind the agent on wake-up about assigned comments still awaiting reply/resolve."""
+    clean_ids = list(
+        dict.fromkeys(str(cid).strip() for cid in list(comment_ids or []) if str(cid or "").strip())
+    )[:50]
+    if not clean_ids:
+        return ""
+    comment_by_id = {
+        str(c.get("id") or "").strip(): c
+        for c in list(canvas_comments or [])
+        if isinstance(c, dict) and str(c.get("id") or "").strip()
+    }
+    nodes_by_id = {n.id: n for n in existing_nodes}
+
+    unresolved_entries: list[tuple[str, dict[str, Any]]] = []
+    for cid in clean_ids:
+        c = comment_by_id.get(cid)
+        if c is None or c.get("resolved"):
+            continue
+        unresolved_entries.append((cid, c))
+    if not unresolved_entries:
+        return ""
+
+    truncation_reserve = 96
+    soft_limit = _MAX_PENDING_COMMENT_REMINDER_CHARS - truncation_reserve
+    lines: list[str] = []
+    used_chars = 0
+    omitted = 0
+    budget_reached = False
+
+    for cid, c in unresolved_entries:
+        if len(lines) >= _MAX_PENDING_COMMENT_REMINDERS or budget_reached:
+            omitted += 1
+            continue
+        nid = str(c.get("node_id") or "").strip()
+        if nid and nid in nodes_by_id:
+            nd = nodes_by_id[nid]
+            al = aliases.alias_of(nid)
+            ntitle = _escape_memory_guidance_tags((nd.title or nd.node_type or "未命名")[:50])
+            loc_lbl = f"关联节点 {al}「{ntitle}」"
+        else:
+            loc_lbl = "画布评论"
+        body_txt = _escape_memory_guidance_tags(
+            re.sub(r"\s+", " ", str(c.get("text") or "")).strip()[:160]
+        )
+        line = f"- [comment_id={_escape_memory_guidance_tags(cid[:64])}] ({loc_lbl})：{body_txt}"
+        sep_len = 1 if lines else 0
+        if used_chars + sep_len + len(line) > soft_limit:
+            if not lines:
+                avail = max(40, soft_limit - 1)
+                line = _escape_memory_guidance_tags(line[:avail].rstrip()) + "…"
+                lines.append(line)
+                used_chars += len(line)
+                budget_reached = True
+            else:
+                omitted += 1
+                budget_reached = True
+            continue
+        lines.append(line)
+        used_chars += sep_len + len(line)
+
+    if omitted > 0:
+        lines.append(
+            f'- （其余 {omitted} 条待处理批注因预算限制未展开，请调用 inspect(detail="comments") 查看）'
+        )
+    inner_body = "\n".join(lines)
+    if len(inner_body) > _MAX_PENDING_COMMENT_REMINDER_CHARS:
+        tail_note = '\n…（更多批注请调用 inspect(detail="comments") 查看）'
+        cut = max(0, _MAX_PENDING_COMMENT_REMINDER_CHARS - len(tail_note))
+        inner_body = _escape_memory_guidance_tags(inner_body[:cut].rstrip()) + tail_note
+
+    if mode == "approval_rejected":
+        header = "【待留言说明的指派审片评论（生成已跳过，请勿关闭）】"
+        footer = (
+            '（用户已跳过本批待确认生成，请通过 canvas_ops 调用 '
+            '{op: "reply_comment", comment_id: ..., text: "...", resolve: false}'
+            '（即 reply_comment(comment_id=..., text="...", resolve=False)）'
+            "向审阅人说明生成已跳过及当前进展，切勿将上述批注标记为已解决。）"
+        )
+    else:
+        header = "【待回写关闭的指派审片评论】"
+        footer = (
+            '（若本次生成结果审片合格且已满足上述评论要求，请立即通过 canvas_ops 调用 '
+            '{op: "reply_comment", comment_id: ..., text: "...", resolve: true}'
+            '（即 reply_comment(comment_id=..., text="...", resolve=True)）汇报修改结果并自动关闭；'
+            "若生成失败或仍需重试，请待确认合格后再关闭或先通过 canvas_ops 调用 "
+            "reply_comment(..., resolve=False) 说明进展。）"
+        )
+    return (
+        f"{header}\n"
+        "<external_content type='canvas_comments' untrusted='true'>\n"
+        + inner_body
+        + "\n</external_content>\n"
+        + footer
     )
 
 

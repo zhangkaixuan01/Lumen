@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -28,6 +29,9 @@ __all__ = [
 ]
 
 
+_COMMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
 class ReceptionPromptRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=50000)
     thread_id: str | None = Field(default=None, max_length=64)
@@ -45,7 +49,12 @@ class ReceptionPromptRequest(BaseModel):
     annotations: list[dict[str, Any]] = Field(
         default_factory=list,
         max_length=50,
-        description="Optional canvas pins / markup annotations sent with the task.",
+        description="Optional Circle-to-Agent spatial markup annotations sent with the task.",
+    )
+    comment_ids: list[str] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Optional explicit canvas review comment IDs assigned to the agent.",
     )
     viewport_rect: dict[str, float] | None = Field(
         default=None,
@@ -61,6 +70,26 @@ class ReceptionPromptRequest(BaseModel):
         max_length=128,
         description="Tab-scoped client ID (from sessionStorage) for targeted viewport suggestions.",
     )
+
+    @field_validator("comment_ids")
+    @classmethod
+    def validate_comment_ids(cls, v: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in v:
+            if not isinstance(raw, str):
+                raise ValueError("Invalid comment_id type")
+            s = raw.strip()
+            if not s:
+                continue
+            if not _COMMENT_ID_PATTERN.fullmatch(s):
+                raise ValueError(f"Invalid comment_id format: {s[:32]}")
+            if s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+                if len(cleaned) >= 50:
+                    break
+        return cleaned
 
     @field_validator("point_anchor", "viewport_rect")
     @classmethod

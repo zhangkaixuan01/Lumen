@@ -72,16 +72,19 @@ import {
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
+import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
+import { useAuthStore } from '@/store/useAuthStore';
 import {
   flushPendingNodeMutations,
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, PinColor, TextCardColor } from '@/types/canvas';
 
@@ -618,8 +621,13 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     const promptText = `请基于文本节点 [@${data.title || '文本'}] 的剧本内容，在右侧自动拆解并排布相连的分镜工作流（含角色设定锚点、分镜画面/视频节点及旁白配音节点）。`;
     const receptionThread =
       canvasStore.threads.find((th) => th.role === 'reception_desk') ?? canvasStore.threads[0];
-    const targetTid = canvasStore.activeThreadId || receptionThread?.id || '';
-    const tempMsgId = `msg_sb_${Date.now()}`;
+    const hasValidActiveThread = Boolean(
+      canvasStore.activeThreadId &&
+        canvasStore.threads.some((th) => th.id === canvasStore.activeThreadId),
+    );
+    const targetTid =
+      (hasValidActiveThread ? canvasStore.activeThreadId : null) || receptionThread?.id || '';
+    const tempMsgId = `msg_sb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const threadRun = targetTid ? runtime.activeRunsByThread[targetTid] : undefined;
     const isThreadRunLive = Boolean(
       threadRun?.status &&
@@ -651,9 +659,16 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     try {
       await flushPendingNodeMutations();
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const freshCanvas = useCanvasStore.getState();
+      const generationMode = resolveEffectiveGenerationMode(
+        freshCanvas.canvasSettings.generation_mode,
+        useAuthStore.getState().user?.preferences?.generation_mode,
+        usePreferencesStore.getState().generationMode,
+      );
       const res = await triggerReceptionRun(originCanvasId, promptText, {
         threadId: targetTid || undefined,
         selectedNodeIds: [id],
+        generationMode,
         viewportRect: resolveViewportFlowRect(),
       });
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
@@ -665,6 +680,14 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         runtime.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
       if (res.status === 'queued') {
+        if (!hasLiveRunOnThread) {
+          if (targetTid) {
+            runtime.clearThreadStreaming(targetTid, 'pending');
+          }
+          if (resolvedTid && resolvedTid !== targetTid) {
+            runtime.clearThreadStreaming(resolvedTid, 'pending');
+          }
+        }
         showToast('已加入 Agent 队列，将在下一步拆解分镜工作流', 'info');
         setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步自动拆解分镜工作流' });
       } else {
@@ -679,8 +702,11 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       }
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      if (targetTid && !hasLiveRunOnThread) {
-        runtime.clearThreadStreaming(targetTid);
+      if (targetTid) {
+        runtime.removeThreadMessage(targetTid, tempMsgId);
+        if (!hasLiveRunOnThread) {
+          runtime.clearThreadStreaming(targetTid, 'pending');
+        }
       }
       const msg = err instanceof Error ? err.message : '拆解分镜工作流失败';
       showToast(msg, 'warning');
@@ -979,6 +1005,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         agentColor={data.agentColor}
         isWaitingApproval={isWaitingApproval}
         isBusy={isBusy}
+        gracefulLanding={runtime?.gracefulLanding}
         progress={progress}
         status={status}
         versions={versions}
@@ -1112,28 +1139,48 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 </div>
               )}
               <RichMarkdownView text={data.output?.text || ''} className="flex-1" />
-              {isBusy && (
-                <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-1.5 text-[11px] tabular-nums text-fg-muted">
-                  <span className="truncate">{runtime?.message || '正在生成内容'}</span>
-                  <span className="shrink-0 font-medium text-accent">
-                    生成中 {Math.max(8, progress)}%
-                  </span>
-                </div>
-              )}
+              {isBusy &&
+                (status === 'generating' && runtime?.gracefulLanding ? (
+                  <div
+                    title={runtime?.message}
+                    className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-1.5 text-[11px]"
+                  >
+                    <span className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] border border-warn/35 bg-warn/12 px-2 py-0.5 font-medium text-amber-800 dark:text-warn">
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn animate-pulse" />
+                      <span className="truncate">收尾落盘中（已停后续）</span>
+                    </span>
+                  </div>
+                ) : (
+                  <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-1.5 text-[11px] tabular-nums text-fg-muted">
+                    <span className="truncate">{runtime?.message || '正在生成内容'}</span>
+                    <span className="shrink-0 font-medium text-accent">
+                      生成中 {Math.max(8, progress)}%
+                    </span>
+                  </div>
+                ))}
             </div>
           ) : (
             <div className="flex h-full flex-col justify-between select-none">
               <span className="text-[13px] text-fg-faint">
                 {canEditActiveCanvas ? '双击进入全屏编辑器，或在下方输入提示词生成' : '暂无文本内容'}
               </span>
-              {isBusy && (
-                <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-fg-muted">
-                  <span className="truncate">{runtime?.message || '正在生成内容'}</span>
-                  <span className="shrink-0 font-medium text-accent">
-                    生成中 {Math.max(8, progress)}%
-                  </span>
-                </div>
-              )}
+              {isBusy &&
+                (status === 'generating' && runtime?.gracefulLanding ? (
+                  <div
+                    title={runtime?.message}
+                    className="inline-flex max-w-full self-start items-center gap-1.5 rounded-[6px] border border-warn/35 bg-warn/12 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-warn"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn animate-pulse" />
+                    <span className="truncate">收尾落盘中（已停后续）</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-fg-muted">
+                    <span className="truncate">{runtime?.message || '正在生成内容'}</span>
+                    <span className="shrink-0 font-medium text-accent">
+                      生成中 {Math.max(8, progress)}%
+                    </span>
+                  </div>
+                ))}
             </div>
           )}
 

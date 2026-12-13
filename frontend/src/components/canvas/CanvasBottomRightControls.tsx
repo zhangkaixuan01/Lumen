@@ -14,12 +14,17 @@ import {
   Unlock,
 } from 'lucide-react';
 import { IconButton, Kbd, SegmentedControl, Switch } from '@/components/ui';
+import { DEFAULT_GENERATION_MODE } from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
-import { updateUserPreferencesApi } from '@/lib/api';
+import {
+  resolveEffectiveGenerationMode,
+  switchGenerationMode,
+} from '@/lib/generationModeSync';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { GenerationAutonomy } from '@/types/canvas';
 
@@ -46,7 +51,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
   const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const user = useAuthStore((s) => s.user);
-  const setSession = useAuthStore((s) => s.setSession);
+  const prefGenMode = usePreferencesStore((s) => s.generationMode);
   const { t } = useI18n();
 
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -90,26 +95,28 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
     };
   }, [settingsOpen]);
 
-  const currentGenMode: GenerationAutonomy =
-    canvasSettings.generation_mode ?? user?.preferences?.generation_mode ?? 'auto';
+  const currentGenMode: GenerationAutonomy = resolveEffectiveGenerationMode(
+    canvasSettings.generation_mode,
+    user?.preferences?.generation_mode,
+    prefGenMode,
+  );
   const agentAppearance = canvasSettings.agent_appearance ?? 'character';
   const agentSound = Boolean(canvasSettings.agent_sound);
   const snapToGrid = Boolean(canvasSettings.snap_to_grid);
   const allowNodeLock = Boolean(canvasSettings.allow_node_lock);
 
   const handleSetGenMode = async (mode: GenerationAutonomy) => {
-    const curToken = useAuthStore.getState().token;
-    await updateCanvasSettings({ generation_mode: mode });
-    if (curToken && useAuthStore.getState().token === curToken) {
-      try {
-        const updatedUser = await updateUserPreferencesApi({ generation_mode: mode });
-        if (useAuthStore.getState().token === curToken) {
-          setSession(curToken, updatedUser);
-        }
-      } catch {
-        // ignore
-      }
-    }
+    if (mode === currentGenMode) return;
+    await switchGenerationMode(mode, {
+      syncCanvasFn: updateCanvasSettings,
+      prevMode: currentGenMode,
+      getFallbackMode: () =>
+        resolveEffectiveGenerationMode(
+          useCanvasStore.getState().canvasSettings.generation_mode,
+          useAuthStore.getState().user?.preferences?.generation_mode,
+          DEFAULT_GENERATION_MODE,
+        ),
+    });
   };
 
   return (
@@ -253,8 +260,8 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
                       value={currentGenMode}
                       onChange={(mode) => void handleSetGenMode(mode)}
                       options={[
+                        { value: 'smart', label: '确认' },
                         { value: 'manual', label: '手动' },
-                        { value: 'smart', label: '智能' },
                         { value: 'auto', label: '自动' },
                       ]}
                     />

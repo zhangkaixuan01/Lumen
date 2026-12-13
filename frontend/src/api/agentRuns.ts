@@ -187,6 +187,7 @@ export interface RuntimeSnapshotResponse {
     progress: number;
     error?: string | null;
     awaiting_approval?: boolean;
+    graceful_landing?: boolean;
     estimated_cny?: number;
     modality?: string;
     model_spec?: string | null;
@@ -260,6 +261,7 @@ export async function triggerReceptionRun(
     mediaTier?: MediaQualityTier;
     pointAnchor?: { x: number; y: number } | null;
     annotations?: Record<string, unknown>[];
+    commentIds?: string[];
     viewportRect?: { x: number; y: number; w: number; h: number; zoom?: number } | null;
     characterIds?: string[];
     clientId?: string;
@@ -288,6 +290,7 @@ export async function triggerReceptionRun(
       media_tier: options?.mediaTier ?? prefs.mediaQualityTier,
       point_anchor: options?.pointAnchor ?? null,
       annotations: options?.annotations ?? [],
+      comment_ids: options?.commentIds ?? [],
       viewport_rect: options?.viewportRect ?? null,
       character_ids: options?.characterIds ?? [],
       client_id: options?.clientId ?? getClientId(),
@@ -297,12 +300,32 @@ export async function triggerReceptionRun(
   return res.json();
 }
 
-export async function stopReceptionRunApi(canvasId: string, runId: string): Promise<void> {
+export async function stopReceptionRunApi(
+  canvasId: string,
+  runId: string,
+): Promise<{
+  status?: string;
+  run_id?: string;
+  landing_count?: number;
+  landing_titles?: string[];
+}> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/stop`, {
     method: 'POST',
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '停止任务失败'));
+  const text = await res.text();
+  if (!text) return { status: 'cancelled', run_id: runId, landing_count: 0, landing_titles: [] };
+  try {
+    return JSON.parse(text) as {
+      status?: string;
+      run_id?: string;
+      landing_count?: number;
+      landing_titles?: string[];
+    };
+  } catch {
+    return { status: 'cancelled', run_id: runId, landing_count: 0, landing_titles: [] };
+  }
 }
 
 export async function approveRunGenerationsApi(

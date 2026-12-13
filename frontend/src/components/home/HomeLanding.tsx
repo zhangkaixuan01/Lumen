@@ -13,13 +13,16 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  FastForward,
   Gauge,
   Globe,
+  Hand,
   Loader2,
   Music,
   Paperclip,
   Play,
   Plus,
+  ShieldCheck,
   Sparkles,
   X,
   Zap,
@@ -32,6 +35,10 @@ import { Button, Skeleton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { fetchCanvases, updateUserPreferencesApi } from '@/lib/api';
 import { formatRelativeTime, getCanvasCoverGradient } from '@/lib/formatTime';
+import {
+  resolveEffectiveGenerationMode,
+  switchGenerationMode,
+} from '@/lib/generationModeSync';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
@@ -41,6 +48,8 @@ import { useNavigationStore } from '@/store/useNavigationStore';
 import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
+  GENERATION_MODE_OPTIONS,
+  type GenerationModeSpec,
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
   usePreferencesStore,
@@ -93,6 +102,8 @@ export function HomeLanding() {
   const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
   const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
   const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
+  const prefGenerationMode = usePreferencesStore((s) => s.generationMode);
+  const generationMode = resolveEffectiveGenerationMode(undefined, undefined, prefGenerationMode);
   const { locale, t } = useI18n();
 
   const hasWarmCache = Boolean(
@@ -143,10 +154,11 @@ export function HomeLanding() {
   );
   const [recentReady, setRecentReady] = useState<boolean>(hasWarmCache);
 
-  // Agent Model & Thinking Intensity dropdown states
+  // Agent Model, Thinking Intensity, Media Tier & Generation Confirmation dropdown states
   const [modelOpen, setModelOpen] = useState(false);
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [mediaTierOpen, setMediaTierOpen] = useState(false);
+  const [genModeOpen, setGenModeOpen] = useState(false);
 
   // Typewriter state machine
   const [phraseIdx, setPhraseIdx] = useState(0);
@@ -158,6 +170,7 @@ export function HomeLanding() {
   const modelRef = useRef<HTMLDivElement | null>(null);
   const thinkingRef = useRef<HTMLDivElement | null>(null);
   const mediaTierRef = useRef<HTMLDivElement | null>(null);
+  const genModeRef = useRef<HTMLDivElement | null>(null);
 
   // Reset composer defaults on mount while preserving user's saved default thinking effort
   useEffect(() => {
@@ -234,20 +247,21 @@ export function HomeLanding() {
     }
   }, [attachedItems.length, previewIdx]);
 
-  // Escape layer & outside-click listener for model / thinking dropdowns
+  // Escape layer & outside-click listener for model / thinking / tier / generation-mode dropdowns
   useEscapeLayer(
-    modelOpen || thinkingOpen || mediaTierOpen,
+    modelOpen || thinkingOpen || mediaTierOpen || genModeOpen,
     () => {
       setModelOpen(false);
       setThinkingOpen(false);
       setMediaTierOpen(false);
+      setGenModeOpen(false);
       return true;
     },
     LAYERS.INLINE_POPOVER,
   );
 
   useEffect(() => {
-    if (!modelOpen && !thinkingOpen && !mediaTierOpen) return;
+    if (!modelOpen && !thinkingOpen && !mediaTierOpen && !genModeOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       const tgt = e.target as Node;
       if (modelOpen && modelRef.current && !modelRef.current.contains(tgt)) {
@@ -259,12 +273,15 @@ export function HomeLanding() {
       if (mediaTierOpen && mediaTierRef.current && !mediaTierRef.current.contains(tgt)) {
         setMediaTierOpen(false);
       }
+      if (genModeOpen && genModeRef.current && !genModeRef.current.contains(tgt)) {
+        setGenModeOpen(false);
+      }
     };
     window.addEventListener('pointerdown', handlePointerDown, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [modelOpen, thinkingOpen, mediaTierOpen]);
+  }, [modelOpen, thinkingOpen, mediaTierOpen, genModeOpen]);
 
   // Auto-resize hero textarea up to 168px
   useEffect(() => {
@@ -322,6 +339,8 @@ export function HomeLanding() {
   const activeMediaTierOption =
     MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
     MEDIA_QUALITY_TIER_OPTIONS[0];
+  const activeGenModeOption =
+    GENERATION_MODE_OPTIONS.find((o) => o.id === generationMode) ?? GENERATION_MODE_OPTIONS[0];
 
   const handleSelectHomeMediaTier = (tier: MediaQualityTier) => {
     setMediaQualityTier(tier);
@@ -337,6 +356,51 @@ export function HomeLanding() {
         .catch(() => {});
     }
   };
+
+  const handleSelectHomeGenMode = (mode: GenerationModeSpec) => {
+    setGenModeOpen(false);
+    if (mode === generationMode) return;
+    void switchGenerationMode(mode);
+  };
+
+  const renderGenModeIcon = (mode: GenerationModeSpec, colorize = false) => {
+    if (mode === 'manual') {
+      return (
+        <Hand
+          className={`h-3.5 w-3.5 shrink-0 ${colorize ? 'text-fg-muted' : ''}`}
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+      );
+    }
+    if (mode === 'auto') {
+      return (
+        <FastForward
+          className={`h-3.5 w-3.5 shrink-0 ${colorize ? 'text-warn' : ''}`}
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+      );
+    }
+    return (
+      <ShieldCheck
+        className={`h-3.5 w-3.5 shrink-0 ${colorize ? 'text-accent' : ''}`}
+        strokeWidth={1.75}
+        aria-hidden="true"
+      />
+    );
+  };
+
+  const activeGenModeShortText =
+    locale === 'en'
+      ? activeGenModeOption.shortLabelEn
+      : locale === 'zh-TW'
+        ? activeGenModeOption.id === 'smart'
+          ? '確認'
+          : activeGenModeOption.id === 'manual'
+            ? '手動'
+            : '自動'
+        : activeGenModeOption.shortLabel;
 
   const activeThinkingTriggerText =
     locale === 'en'
@@ -451,6 +515,7 @@ export function HomeLanding() {
           modelLabel: activeModelOption.label,
           thinkingEffort: agentThinkingEffort,
           webSearch: agentWebSearch,
+          generationMode,
         });
       } else {
         setPendingIntent({ type: 'enter_canvas' });
@@ -479,6 +544,7 @@ export function HomeLanding() {
           modelLabel: activeModelOption.label,
           thinkingEffort: agentThinkingEffort,
           webSearch: agentWebSearch,
+          generationMode,
         });
       } catch (err) {
         useRuntimeStore
@@ -807,7 +873,7 @@ export function HomeLanding() {
               </div>
 
               {/* Bottom Composer Toolbar */}
-              <div className="mt-3 flex items-center gap-1.5 cursor-default">
+              <div className="mt-3 flex flex-wrap items-center gap-x-1.5 gap-y-1.5 cursor-default">
                 <button
                   type="button"
                   onClick={() => homeUploadInputRef.current?.click()}
@@ -820,7 +886,7 @@ export function HomeLanding() {
 
                 <div className="flex-1" />
 
-                <div className="flex items-center gap-1.5">
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
                   {/* Agent Base Model Dropdown */}
                   <div ref={modelRef} className="relative">
                     <button
@@ -831,6 +897,7 @@ export function HomeLanding() {
                         setModelOpen((v) => !v);
                         setThinkingOpen(false);
                         setMediaTierOpen(false);
+                        setGenModeOpen(false);
                       }}
                       className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
                     >
@@ -917,6 +984,7 @@ export function HomeLanding() {
                         setThinkingOpen((v) => !v);
                         setModelOpen(false);
                         setMediaTierOpen(false);
+                        setGenModeOpen(false);
                       }}
                       className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
                     >
@@ -1013,6 +1081,7 @@ export function HomeLanding() {
                         setMediaTierOpen((v) => !v);
                         setModelOpen(false);
                         setThinkingOpen(false);
+                        setGenModeOpen(false);
                       }}
                       title={
                         locale === 'en'
@@ -1076,6 +1145,103 @@ export function HomeLanding() {
                                     />
                                   )}
                                   <span>{locale === 'en' ? opt.labelEn : opt.label}</span>
+                                </span>
+                                <span className="text-[11px] leading-snug text-fg-faint">
+                                  {locale === 'en' ? opt.descEn : opt.desc}
+                                </span>
+                              </span>
+                              {isSelected && (
+                                <Check
+                                  className="h-3.5 w-3.5 shrink-0 text-accent"
+                                  strokeWidth={1.75}
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Media Generation Confirmation Mode Dropdown */}
+                  <div ref={genModeRef} className="relative">
+                    <button
+                      type="button"
+                      aria-haspopup="listbox"
+                      aria-expanded={genModeOpen}
+                      onClick={() => {
+                        setGenModeOpen((v) => !v);
+                        setModelOpen(false);
+                        setThinkingOpen(false);
+                        setMediaTierOpen(false);
+                      }}
+                      title={
+                        locale === 'en'
+                          ? `Execution confirmation: ${activeGenModeOption.labelEn} (${activeGenModeOption.descEn})`
+                          : `执行确认模式：${activeGenModeOption.label}（${activeGenModeOption.desc}）`
+                      }
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        activeGenModeOption.id === 'auto'
+                          ? 'border-warn/35 bg-warn/10 text-warn hover:bg-warn/16'
+                          : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg'
+                      }`}
+                    >
+                      {renderGenModeIcon(activeGenModeOption.id, activeGenModeOption.id === 'smart')}
+                      <span className="hidden sm:inline">{activeGenModeShortText}</span>
+                    </button>
+
+                    {genModeOpen && (
+                      <div
+                        role="listbox"
+                        aria-label={
+                          locale === 'en'
+                            ? 'Media generation confirmation mode'
+                            : locale === 'zh-TW'
+                              ? '媒體生成確認模式'
+                              : '媒体生成确认模式'
+                        }
+                        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[260px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg"
+                      >
+                        <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-medium text-fg-faint">
+                          {locale === 'en'
+                            ? 'Media Generation Mode'
+                            : locale === 'zh-TW'
+                              ? '媒體生成確認模式'
+                              : '媒体生成确认模式'}
+                        </div>
+                        {GENERATION_MODE_OPTIONS.map((opt) => {
+                          const isSelected = opt.id === generationMode;
+                          const labelText =
+                            locale === 'en'
+                              ? opt.labelEn
+                              : locale === 'zh-TW'
+                                ? opt.id === 'smart'
+                                  ? '生成前確認'
+                                  : opt.id === 'manual'
+                                    ? '僅寫參數（手動）'
+                                    : '全自動生成'
+                                : opt.label;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => handleSelectHomeGenMode(opt.id)}
+                              className={`flex w-full items-center justify-between gap-3 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                                isSelected ? 'bg-control' : 'hover:bg-hover'
+                              }`}
+                            >
+                              <span className="flex flex-col items-start gap-0.5">
+                                <span
+                                  className={`inline-flex items-center gap-1.5 text-[12px] whitespace-nowrap ${
+                                    isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
+                                  }`}
+                                >
+                                  {renderGenModeIcon(opt.id, true)}
+                                  <span>{labelText}</span>
                                 </span>
                                 <span className="text-[11px] leading-snug text-fg-faint">
                                   {locale === 'en' ? opt.descEn : opt.desc}

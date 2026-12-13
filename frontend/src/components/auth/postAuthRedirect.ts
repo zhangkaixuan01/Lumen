@@ -46,6 +46,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
           modelLabel: intent.modelLabel,
           thinkingEffort: intent.thinkingEffort,
           webSearch: intent.webSearch,
+          generationMode: intent.generationMode,
         });
       };
 

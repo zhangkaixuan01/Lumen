@@ -35,6 +35,7 @@ import {
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   ClipboardPaste,
   Compass,
   Eye,
@@ -45,6 +46,7 @@ import {
   Music,
   Pencil,
   Radio,
+  RotateCcw,
   Send,
   Sparkles,
   Trash2,
@@ -74,8 +76,6 @@ import {
   fetchCanvasPresenceApi,
   replyCanvasCommentApi,
   reportCanvasPresenceApi,
-  stopReceptionRunApi,
-  triggerReceptionRun,
   uploadAssetFile,
 } from '@/lib/api';
 import { getAvatarGradient } from '@/lib/avatar';
@@ -86,6 +86,7 @@ import {
   getCompatibleDropCreateCandidates,
   validateCanvasConnection,
 } from '@/lib/connectionValidator';
+import { dispatchCommentsToAgent } from '@/lib/dispatchCommentToAgent';
 import { layoutGraphWithElk } from '@/lib/elkLayout';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
@@ -97,8 +98,6 @@ import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
   markCanvasInteraction,
-  markRunTerminated,
-  placeAgentCursorForSend,
   useRuntimeStore,
   type WireDragNodeEligibility,
   type WireDragSession,
@@ -534,6 +533,7 @@ interface FlowStageProps {
   ) => void;
   onPaneClick: (e: MouseEvent) => void;
   onPaneContextMenu: (e: MouseEvent | globalThis.MouseEvent) => void;
+  onNodeClick?: (e: MouseEvent, node: LumenNode) => void;
   onNodeDragStart: OnNodeDrag<LumenNode>;
   onNodeDragStop: OnNodeDrag<LumenNode>;
   onSelectionDragStart: SelectionDragHandler<LumenNode>;
@@ -1106,6 +1106,7 @@ const FlowStage = memo(function FlowStage({
   onReconnectEnd,
   onPaneClick,
   onPaneContextMenu,
+  onNodeClick,
   onNodeDragStart,
   onNodeDragStop,
   onSelectionDragStart,
@@ -1192,6 +1193,7 @@ const FlowStage = memo(function FlowStage({
         onReconnectEnd={onReconnectEnd}
         onPaneClick={onPaneClick}
         onPaneContextMenu={onPaneContextMenu}
+        onNodeClick={onNodeClick}
         onMoveStart={(e) => {
           // Only record genuine user pan/zoom gestures, never programmatic fitView/setViewport
           if (e) markCanvasInteraction();
@@ -1299,7 +1301,6 @@ function CanvasInner() {
   const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
-  const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
   const triggerCanvasUpload = useRuntimeStore((s) => s.triggerCanvasUpload);
   const setCollaborators = useRuntimeStore((s) => s.setCollaborators);
   const localEditingNodeId = useRuntimeStore((s) => s.localEditingNodeId);
@@ -1360,13 +1361,14 @@ function CanvasInner() {
     };
   }, []);
 
-  // Comment / Annotation draft pin & active discussion popover
+  // Comment draft pin & active discussion popover
   const [draftPin, setDraftPin] = useState<{
     flowX: number;
     flowY: number;
     screenX: number;
     screenY: number;
-    kind: 'comment' | 'annotate';
+    nodeId?: string | null;
+    nodeTitle?: string | null;
   } | null>(null);
   const [draftPinText, setDraftPinText] = useState('');
   const [submittingPinMode, setSubmittingPinMode] = useState<'comment' | 'agent' | null>(null);
@@ -1375,6 +1377,8 @@ function CanvasInner() {
   const [replyText, setReplyText] = useState('');
   const [submittingReply, setSubmittingReply] = useState(false);
   const submittingReplyRef = useRef(false);
+  const sendingCommentRef = useRef<Set<string>>(new Set());
+  const [togglingCommentResolve, setTogglingCommentResolve] = useState(false);
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [editingCommentText, setEditingCommentText] = useState('');
 
@@ -2068,10 +2072,41 @@ function CanvasInner() {
           flowY: flowPos.y,
           screenX: e.clientX,
           screenY: e.clientY,
-          kind: 'comment',
+          nodeId: null,
+          nodeTitle: null,
         });
         setDraftPinText('');
       }
+    },
+    [screenToFlowPosition],
+  );
+
+  const handleNodeClick = useCallback(
+    (e: MouseEvent, node: LumenNode) => {
+      const rt = useRuntimeStore.getState();
+      if (rt.canvasToolMode !== 'comment' || !useCanvasStore.getState().canEditActiveCanvas) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      setPaneMenu(null);
+      setActiveCommentId(null);
+      const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      const rawTitle =
+        typeof node.data?.title === 'string' && node.data.title.trim()
+          ? node.data.title.trim()
+          : node.type === 'groupNode'
+            ? '分组'
+            : '节点';
+      setDraftPin({
+        flowX: flowPos.x,
+        flowY: flowPos.y,
+        screenX: e.clientX,
+        screenY: e.clientY,
+        nodeId: node.id,
+        nodeTitle: rawTitle,
+      });
+      setDraftPinText('');
     },
     [screenToFlowPosition],
   );
@@ -2293,7 +2328,7 @@ function CanvasInner() {
     if (!draftPin || !originCanvasId) return;
     const pinSnapshot = draftPin;
     const clean = draftPinText.trim().slice(0, 200);
-    const commentText = clean || (pinSnapshot.kind === 'annotate' ? '在此处生成' : '评论标记');
+    const commentText = clean || '审片评论';
 
     submittingPinRef.current = true;
     setSubmittingPinMode(sendToAgent ? 'agent' : 'comment');
@@ -2301,21 +2336,24 @@ function CanvasInner() {
     try {
       const res = await createCanvasCommentApi(originCanvasId, {
         text: commentText,
+        node_id: pinSnapshot.nodeId ?? null,
         x: Math.round(pinSnapshot.flowX),
         y: Math.round(pinSnapshot.flowY),
       });
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       createdPin = res.comment
-        ? { ...res.comment, kind: pinSnapshot.kind }
+        ? { ...res.comment, kind: 'comment' }
         : {
             id: `cmt_${Date.now()}`,
-            x: pinSnapshot.flowX,
-            y: pinSnapshot.flowY,
+            x: Math.round(pinSnapshot.flowX),
+            y: Math.round(pinSnapshot.flowY),
             text: commentText,
+            node_id: pinSnapshot.nodeId ?? null,
             author: user?.nickname || user?.username || '我',
             author_id: user?.id,
             created_at: new Date().toISOString(),
-            kind: pinSnapshot.kind,
+            kind: 'comment',
+            resolved: false,
             replies: [],
           };
       if (Array.isArray(res.items)) {
@@ -2332,7 +2370,7 @@ function CanvasInner() {
       if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
         useRuntimeStore
           .getState()
-          .showToast(err instanceof Error ? err.message : '发布画布批注失败', 'warning');
+          .showToast(err instanceof Error ? err.message : '发布画布评论失败', 'warning');
       }
       return;
     } finally {
@@ -2341,61 +2379,11 @@ function CanvasInner() {
     }
 
     if (sendToAgent) {
-      const selIds = useCanvasStore
-        .getState()
-        .nodes.filter((n) => n.selected)
-        .map((n) => n.id);
-      const curThreadId = useCanvasStore.getState().activeThreadId || undefined;
-      const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const launchKey = curThreadId || '__default__';
-      useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
-      try {
-        placeAgentCursorForSend({
-          pointAnchor: { x: pinSnapshot.flowX, y: pinSnapshot.flowY },
-          nodeIds: selIds,
-        });
-        const res = await triggerReceptionRun(
-          originCanvasId,
-          clean || '请按照我在画布上标注的位置生成对应内容',
-          {
-            threadId: curThreadId,
-            selectedNodeIds: selIds,
-            pointAnchor: { x: pinSnapshot.flowX, y: pinSnapshot.flowY },
-            annotations: [createdPin as unknown as Record<string, unknown>],
-          },
-        );
-        const resolvedTid = res.thread_id || curThreadId;
-        const rtNow = useRuntimeStore.getState();
-        const launchCancelled =
-          rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
-          Boolean(
-            resolvedTid &&
-              resolvedTid !== launchKey &&
-              rtNow.isPendingLaunchCancelled(resolvedTid, launchId),
-          );
-        const canvasChanged = useCanvasStore.getState().activeCanvasId !== originCanvasId;
-        if (launchCancelled) {
-          if (res.run_id) {
-            markRunTerminated(res.run_id);
-            void stopReceptionRunApi(originCanvasId, res.run_id).catch(() => {});
-          }
-          return;
-        }
-        if (canvasChanged) return;
-        if (res.status === 'queued') {
-          useRuntimeStore.getState().showToast('已排队，将在下一步处理你的插话', 'info');
-          setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步处理你的插话' });
-        } else {
-          setActiveRun(res.run_id, res.status, res.thread_id);
-          setComposerBanner({ kind: 'delivered', agentText: '已将标注与备注发送给 Agent 处理' });
-        }
-      } catch (err) {
-        if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-        setComposerBanner({
-          kind: 'error',
-          text: err instanceof Error ? err.message : '发送给 Agent 失败',
-        });
-      }
+      await dispatchCommentsToAgent({
+        comments: [createdPin],
+        includeSelectedNodesWhenUnlinked: true,
+        scopeLabel: createdPin.node_id ? '节点' : '画布',
+      });
     }
   };
 
@@ -2477,6 +2465,58 @@ function CanvasInner() {
           .showToast(err instanceof Error ? err.message : '保存评论修改失败', 'warning');
       }
     }
+  };
+
+  const handleToggleCommentResolved = async (cmt: CanvasCommentItem) => {
+    const stateBefore = useCanvasStore.getState();
+    const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
+    if (!stateBefore.canEditActiveCanvas || !originCanvasId || togglingCommentResolve) return;
+    const nextResolved = !cmt.resolved;
+    setTogglingCommentResolve(true);
+    try {
+      const res = await updateCanvasCommentApi(originCanvasId, cmt.id, {
+        resolved: nextResolved,
+      });
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (Array.isArray(res.items)) {
+        setServerComments(res.items);
+      } else if (res.comment) {
+        const prev = useCanvasStore.getState().canvasSettings.comments ?? [];
+        setServerComments(prev.map((c) => (c.id === cmt.id ? res.comment! : c)));
+      } else {
+        const prev = useCanvasStore.getState().canvasSettings.comments ?? [];
+        setServerComments(
+          prev.map((c) => (c.id === cmt.id ? { ...c, resolved: nextResolved } : c)),
+        );
+      }
+      useRuntimeStore
+        .getState()
+        .showToast(nextResolved ? '评论已标记为已解决' : '评论已重新打开', 'info');
+    } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+        useRuntimeStore
+          .getState()
+          .showToast(err instanceof Error ? err.message : '更新评论状态失败', 'warning');
+      }
+    } finally {
+      setTogglingCommentResolve(false);
+    }
+  };
+
+  const handleSendCommentToAgent = (cmt: CanvasCommentItem) => {
+    if (!cmt?.id || sendingCommentRef.current.has(cmt.id)) return;
+    sendingCommentRef.current.add(cmt.id);
+    setActiveCommentId(null);
+    void dispatchCommentsToAgent({
+      comments: [cmt],
+      includeSelectedNodesWhenUnlinked: true,
+      scopeLabel: cmt.node_id ? '节点' : '画布',
+      onFinish: () => {
+        sendingCommentRef.current.delete(cmt.id);
+      },
+    }).finally(() => {
+      sendingCommentRef.current.delete(cmt.id);
+    });
   };
 
   const handleDeleteComment = async (cid: string) => {
@@ -2570,7 +2610,7 @@ function CanvasInner() {
           className="lumen-anim-popover pointer-events-auto absolute top-14 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-[8px] border border-accent/35 bg-elevated/95 px-3 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md"
         >
           <MessageCircle className="h-3.5 w-3.5 text-accent" />
-          <span>评论模式：点击画布任意位置添加批注（上限 200 字，Shift+Enter 换行）</span>
+          <span>评论模式：点击节点或画布任意位置添加审片评论（上限 200 字，Shift+Enter 换行）</span>
           <IconButton
             size="xs"
             aria-label="退出评论模式"
@@ -2623,6 +2663,7 @@ function CanvasInner() {
         onReconnectEnd={handleReconnectEnd}
         onPaneClick={handlePaneClick}
         onPaneContextMenu={handlePaneContextMenu}
+        onNodeClick={handleNodeClick}
         onNodeDragStart={handleNodeDragStart}
         onNodeDragStop={handleNodeDragStop}
         onSelectionDragStart={handleSelectionDragStart}
@@ -2640,27 +2681,47 @@ function CanvasInner() {
           style={{ zIndex: activeComment ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
           className="pointer-events-auto absolute top-14 left-16 flex max-w-[280px] flex-col gap-1.5"
         >
-          {savedComments.slice(-5).map((cmt) => (
-            <div
-              key={cmt.id}
-              onClick={() => {
-                void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: 280 });
-                setActiveCommentId((cur) => (cur === cmt.id ? null : cmt.id));
-              }}
-              className="group flex items-center justify-between gap-2 rounded-[8px] border border-line bg-elevated/95 px-2.5 py-1.5 text-[12px] text-fg shadow-lm-sm backdrop-blur-md hover:border-line-strong cursor-pointer"
-            >
-              <div className="min-w-0 truncate">
-                <span className="font-medium text-fg">{cmt.author}：</span>
-                <span className="text-fg-muted">{cmt.text}</span>
-                {(cmt.replies?.length ?? 0) > 0 && (
-                  <span className="ml-1 text-[11px] text-fg-faint tabular-nums">
-                    ({cmt.replies!.length} 回复)
-                  </span>
-                )}
+          {[
+            ...savedComments.filter((c) => !c.resolved).slice(-5),
+            ...savedComments.filter((c) => c.resolved).slice(-5),
+          ]
+            .slice(0, 5)
+            .map((cmt) => (
+              <div
+                key={cmt.id}
+                onClick={() => {
+                  if (cmt.node_id) {
+                    focusNodeSmooth(cmt.node_id);
+                  } else if (cmt.x !== 0 || cmt.y !== 0) {
+                    void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: 280 });
+                  }
+                  setActiveCommentId((cur) => (cur === cmt.id ? null : cmt.id));
+                }}
+                className={`group flex items-center justify-between gap-2 rounded-[8px] border bg-elevated/95 px-2.5 py-1.5 text-[12px] shadow-lm-sm backdrop-blur-md hover:border-line-strong cursor-pointer ${
+                  cmt.resolved
+                    ? 'border-line/70 text-fg-faint opacity-75'
+                    : 'border-line text-fg'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-1.5 truncate">
+                  {cmt.resolved && (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
+                  )}
+                  <div className="min-w-0 truncate">
+                    <span className="font-medium text-fg">{cmt.author}：</span>
+                    <span className={cmt.resolved ? 'line-through text-fg-faint' : 'text-fg-muted'}>
+                      {cmt.text}
+                    </span>
+                    {(cmt.replies?.length ?? 0) > 0 && (
+                      <span className="ml-1 text-[11px] text-fg-faint tabular-nums">
+                        ({cmt.replies!.length} 回复)
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <MoreHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
               </div>
-              <MoreHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-            </div>
-          ))}
+            ))}
 
           {activeComment && (
             <div className="lumen-anim-popover-tl mt-1 w-72 rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg">
@@ -2677,8 +2738,27 @@ function CanvasInner() {
                     size={20}
                   />
                   <span className="truncate font-medium text-fg">{activeComment.author}</span>
+                  {activeComment.resolved && (
+                    <Badge tone="ok" className="shrink-0">
+                      已解决
+                    </Badge>
+                  )}
                 </div>
                 <div className="flex items-center gap-0.5">
+                  {canEditActiveCanvas && (
+                    <IconButton
+                      size="xs"
+                      title={activeComment.resolved ? '重新打开评论' : '标记为已解决'}
+                      disabled={togglingCommentResolve}
+                      onClick={() => void handleToggleCommentResolved(activeComment)}
+                    >
+                      {activeComment.resolved ? (
+                        <RotateCcw className="h-3 w-3" />
+                      ) : (
+                        <CheckCircle2 className="h-3 w-3 text-ok" />
+                      )}
+                    </IconButton>
+                  )}
                   {canEditActiveCanvas &&
                     (!activeComment.author_id || activeComment.author_id === user?.id) && (
                       <>
@@ -2711,6 +2791,27 @@ function CanvasInner() {
                   </IconButton>
                 </div>
               </div>
+
+              {activeComment.node_id && (() => {
+                const linkedNode = useCanvasStore
+                  .getState()
+                  .nodes.find((n) => n.id === activeComment.node_id);
+                if (!linkedNode) return null;
+                const linkedTitle =
+                  typeof linkedNode.data?.title === 'string' && linkedNode.data.title.trim()
+                    ? linkedNode.data.title.trim()
+                    : '关联节点';
+                return (
+                  <button
+                    type="button"
+                    onClick={() => focusNodeSmooth(linkedNode.id)}
+                    className="mt-2 inline-flex max-w-full items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:border-accent/45 hover:text-fg cursor-pointer"
+                  >
+                    <Link2 className="h-3 w-3 shrink-0 text-accent" />
+                    <span className="truncate">{linkedTitle}</span>
+                  </button>
+                );
+              })()}
 
               {canEditActiveCanvas && editingCommentId === activeComment.id ? (
                 <div className="mt-2 space-y-1.5">
@@ -2759,33 +2860,62 @@ function CanvasInner() {
               )}
 
               {canEditActiveCanvas && (
-                <div className="mt-2.5 flex gap-1.5">
-                  <input
-                    type="text"
-                    maxLength={200}
-                    value={replyText}
-                    disabled={submittingReply}
-                    onChange={(e) => setReplyText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        if (submittingReplyRef.current) return;
-                        void handleAddCommentReply(activeComment.id);
+                <div className="mt-2.5 space-y-2">
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      maxLength={200}
+                      value={replyText}
+                      disabled={submittingReply}
+                      onChange={(e) => setReplyText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          if (submittingReplyRef.current) return;
+                          void handleAddCommentReply(activeComment.id);
+                        }
+                      }}
+                      placeholder="回复讨论（Enter 发送）…"
+                      className="h-7 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-60"
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={submittingReply}
+                      disabled={submittingReply || !replyText.trim()}
+                      onClick={() => void handleAddCommentReply(activeComment.id)}
+                    >
+                      回复
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-between gap-1.5 border-t border-line pt-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={togglingCommentResolve}
+                      icon={
+                        activeComment.resolved ? (
+                          <RotateCcw className="h-3 w-3" />
+                        ) : (
+                          <CheckCircle2 className="h-3 w-3 text-ok" />
+                        )
                       }
-                    }}
-                    placeholder="回复讨论（Enter 发送）…"
-                    className="h-7 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-60"
-                  />
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={submittingReply}
-                    disabled={submittingReply || !replyText.trim()}
-                    onClick={() => void handleAddCommentReply(activeComment.id)}
-                  >
-                    回复
-                  </Button>
+                      onClick={() => void handleToggleCommentResolved(activeComment)}
+                    >
+                      {activeComment.resolved ? '重新打开' : '标记已解决'}
+                    </Button>
+                    {!activeComment.resolved && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Sparkles className="h-3 w-3" />}
+                        onClick={() => handleSendCommentToAgent(activeComment)}
+                      >
+                        交给 Agent
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -2975,7 +3105,7 @@ function CanvasInner() {
           document.body,
         )}
 
-      {/* Draft Comment / Annotation Input Popover (portaled to document.body, clamped to stage bounds) */}
+      {/* Draft Comment Input Popover (portaled to document.body, clamped to stage bounds) */}
       {canEditActiveCanvas &&
         draftPin &&
         typeof document !== 'undefined' &&
@@ -2985,13 +3115,15 @@ function CanvasInner() {
             style={{
               zIndex: LAYERS.CONTEXT_PORTAL,
               left: clampFixedLeftToStage(draftPin.screenX, 272),
-              top: clampFixedTopToStage(draftPin.screenY, 180),
+              top: clampFixedTopToStage(draftPin.screenY, 196),
             }}
             className="lumen-anim-popover-tl fixed w-[272px] rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg"
           >
-            <div className="mb-2 flex items-center justify-between font-medium">
-              <span>{draftPin.kind === 'annotate' ? '添加画布标注' : '添加画布评论'}</span>
-              <span className="text-[11px] font-normal text-fg-faint tabular-nums">
+            <div className="mb-2 flex items-center justify-between gap-2 font-medium">
+              <span className="truncate">
+                {draftPin.nodeTitle ? `评论节点 · ${draftPin.nodeTitle}` : '添加画布评论'}
+              </span>
+              <span className="shrink-0 text-[11px] font-normal text-fg-faint tabular-nums">
                 {draftPinText.length}/200
               </span>
             </div>
@@ -3007,32 +3139,26 @@ function CanvasInner() {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   if (submittingPinRef.current) return;
-                  void handleSubmitPin(draftPin.kind === 'annotate');
+                  void handleSubmitPin(false);
                 } else if (e.key === 'Tab') {
                   e.preventDefault();
                   if (submittingPinRef.current) return;
                   void handleSubmitPin(true);
                 }
               }}
-              placeholder={
-                draftPin.kind === 'annotate'
-                  ? '输入修改说明（Enter 发送给 Agent）…'
-                  : '写下批注内容（Shift+Enter 换行，Enter 发布）…'
-              }
+              placeholder="写下审片评论（Shift+Enter 换行，Enter 发布，Tab 交给 Agent）…"
               className="w-full resize-none rounded-[8px] border border-line bg-control p-2 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-60"
             />
             <div className="mt-2.5 flex justify-end gap-1.5">
-              {draftPin.kind === 'comment' && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  loading={submittingPinMode === 'comment'}
-                  disabled={submittingPinMode !== null}
-                  onClick={() => void handleSubmitPin(false)}
-                >
-                  发布评论
-                </Button>
-              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={submittingPinMode === 'comment'}
+                disabled={submittingPinMode !== null}
+                onClick={() => void handleSubmitPin(false)}
+              >
+                发布评论
+              </Button>
               <Button
                 size="sm"
                 variant="primary"

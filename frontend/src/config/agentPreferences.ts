@@ -111,3 +111,55 @@ export function normalizeMediaQualityTier(raw: unknown): MediaQualityTier {
   if (s === 'quality' || s === 'flagship' || s === 'pro') return 'quality';
   return 'auto';
 }
+
+export type GenerationModeSpec = 'smart' | 'manual' | 'auto';
+
+export interface GenerationModeOption {
+  id: GenerationModeSpec;
+  label: string;
+  shortLabel: string;
+  labelEn: string;
+  shortLabelEn: string;
+  desc: string;
+  descEn: string;
+}
+
+export const GENERATION_MODE_OPTIONS: GenerationModeOption[] = [
+  {
+    id: 'smart',
+    label: '生成前确认',
+    shortLabel: '确认',
+    labelEn: 'Confirm First',
+    shortLabelEn: 'Confirm',
+    desc: 'Agent 搭好节点与提示词后先弹勾选确认卡，可自由全选、单选或跳过（推荐默认）',
+    descEn: 'Always ask before paid media generation with per-node checkboxes & cost estimates',
+  },
+  {
+    id: 'manual',
+    label: '仅写参数（手动）',
+    shortLabel: '手动',
+    labelEn: 'Manual Only',
+    shortLabelEn: 'Manual',
+    desc: 'Agent 只建节点并写好提示词与参数，完全由你在画布节点上按需点击生成',
+    descEn: 'Agent prepares nodes and prompts only; click Generate manually on canvas',
+  },
+  {
+    id: 'auto',
+    label: '全自动生成',
+    shortLabel: '自动',
+    labelEn: 'Full Auto',
+    shortLabelEn: 'Auto',
+    desc: '跳过确认卡，自动拆解并连续发起生图、生视频、生音频任务推进到底',
+    descEn: 'Skip approval cards and automatically execute all generated media steps',
+  },
+];
+
+export const DEFAULT_GENERATION_MODE: GenerationModeSpec = 'smart';
+
+export function normalizeGenerationMode(raw: unknown): GenerationModeSpec {
+  if (typeof raw !== 'string') return DEFAULT_GENERATION_MODE;
+  const s = raw.trim().toLowerCase();
+  if (s === 'manual') return 'manual';
+  if (s === 'auto') return 'auto';
+  return 'smart';
+}

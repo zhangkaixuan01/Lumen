@@ -7,10 +7,14 @@ import {
   DEFAULT_AGENT_MODEL,
   DEFAULT_AGENT_THINKING,
   DEFAULT_AGENT_WEB_SEARCH,
+  DEFAULT_GENERATION_MODE,
   DEFAULT_MEDIA_QUALITY_TIER,
   type DeepSeekThinkingEffort,
+  GENERATION_MODE_OPTIONS,
+  type GenerationModeSpec,
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
+  normalizeGenerationMode,
   normalizeMediaQualityTier,
 } from '@/config/agentPreferences';
 import {
@@ -27,8 +31,11 @@ export {
   DEFAULT_AGENT_MODEL,
   DEFAULT_AGENT_THINKING,
   DEFAULT_AGENT_WEB_SEARCH,
+  DEFAULT_GENERATION_MODE,
   DEFAULT_MEDIA_QUALITY_TIER,
   type DeepSeekThinkingEffort,
+  GENERATION_MODE_OPTIONS,
+  type GenerationModeSpec,
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
 };
@@ -40,6 +47,7 @@ export type ResolvedTheme = 'dark' | 'light';
 const LOCALE_STORAGE_KEY = 'lumen_locale';
 const THEME_STORAGE_KEY = 'lumen_theme_mode_v2';
 const MEDIA_TIER_STORAGE_KEY = 'lumen_media_quality_tier';
+const GENERATION_MODE_STORAGE_KEY = 'lumen_generation_mode';
 
 function readInitialMediaTier(): MediaQualityTier {
   const raw = safeStorageGet(MEDIA_TIER_STORAGE_KEY);
@@ -47,6 +55,14 @@ function readInitialMediaTier(): MediaQualityTier {
     return raw;
   }
   return DEFAULT_MEDIA_QUALITY_TIER;
+}
+
+function readInitialGenerationMode(): GenerationModeSpec {
+  const raw = safeStorageGet(GENERATION_MODE_STORAGE_KEY);
+  if (raw === 'smart' || raw === 'manual' || raw === 'auto') {
+    return raw;
+  }
+  return DEFAULT_GENERATION_MODE;
 }
 
 function readInitialLocale(): LocaleCode {
@@ -104,6 +120,7 @@ interface PreferencesState {
   agentThinkingEffort: DeepSeekThinkingEffort;
   agentWebSearch: boolean;
   mediaQualityTier: MediaQualityTier;
+  generationMode: GenerationModeSpec;
   setLocale: (locale: LocaleCode) => void;
   setThemeMode: (mode: ThemeMode) => void;
   setAgentModel: (model: AgentModelSpec) => void;
@@ -111,6 +128,8 @@ interface PreferencesState {
   setAgentWebSearch: (enabled: boolean) => void;
   setMediaQualityTier: (tier: MediaQualityTier) => void;
   hydrateUserMediaTier: (rawTier: unknown) => void;
+  setGenerationMode: (mode: GenerationModeSpec) => void;
+  hydrateUserGenerationMode: (rawMode: unknown) => void;
   resetAgentComposerDefaults: () => void;
   resetUserSessionPreferences: () => void;
 }
@@ -125,6 +144,7 @@ export const usePreferencesStore: UseBoundStore<StoreApi<PreferencesState>> =
       agentThinkingEffort: DEFAULT_AGENT_THINKING,
       agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
       mediaQualityTier: readInitialMediaTier(),
+      generationMode: readInitialGenerationMode(),
 
       setLocale: (locale) => {
         safeStorageSet(LOCALE_STORAGE_KEY, locale);
@@ -158,6 +178,19 @@ export const usePreferencesStore: UseBoundStore<StoreApi<PreferencesState>> =
         set({ mediaQualityTier: normalized });
       },
 
+      setGenerationMode: (mode) => {
+        const normalized = normalizeGenerationMode(mode);
+        safeStorageSet(GENERATION_MODE_STORAGE_KEY, normalized);
+        set({ generationMode: normalized });
+      },
+
+      hydrateUserGenerationMode: (rawMode) => {
+        if (typeof rawMode !== 'string' || !rawMode.trim()) return;
+        const normalized = normalizeGenerationMode(rawMode);
+        safeStorageSet(GENERATION_MODE_STORAGE_KEY, normalized);
+        set({ generationMode: normalized });
+      },
+
       resetAgentComposerDefaults: () =>
         set({
           agentModel: DEFAULT_AGENT_MODEL,
@@ -167,8 +200,10 @@ export const usePreferencesStore: UseBoundStore<StoreApi<PreferencesState>> =
 
       resetUserSessionPreferences: () => {
         safeStorageRemove(MEDIA_TIER_STORAGE_KEY);
+        safeStorageRemove(GENERATION_MODE_STORAGE_KEY);
         set({
           mediaQualityTier: DEFAULT_MEDIA_QUALITY_TIER,
+          generationMode: DEFAULT_GENERATION_MODE,
         });
       },
     })),

@@ -16,7 +16,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.canvas_ops import execute_confirmed_delete, revert_run_changeset
 from app.agents.character_cards import normalize_ark_asset_id
 from app.agents.context import compact_thread_history
-from app.agents.deps import RunCostTracker
+from app.agents.deps import RunCostTracker, normalize_generation_mode
 from app.agents.ops.serializers import (
     can_downgrade_audio_model,
     can_downgrade_image_model,
@@ -148,6 +148,7 @@ async def _snapshot_turn_node_refs(
         if isinstance(raw_ann, dict):
             ann_copy = dict(raw_ann)
             clean_annotations.append(ann_copy)
+            _add_ref(ann_copy.get("source_node_id"))
             _add_ref(ann_copy.get("target_node_id") or ann_copy.get("node_id"))
             raw_tids = ann_copy.get("target_node_ids")
             if isinstance(raw_tids, list):
@@ -199,6 +200,11 @@ async def _snapshot_turn_node_refs(
     for ann in clean_annotations:
         if not isinstance(ann, dict):
             continue
+        snid = str(ann.get("source_node_id") or "").strip()
+        if snid and not str(ann.get("source_node_title") or "").strip():
+            src_snap_t = selected_node_titles.get(snid)
+            if src_snap_t:
+                ann["source_node_title"] = src_snap_t
         anid = str(ann.get("target_node_id") or ann.get("node_id") or "").strip()
         if anid and not str(ann.get("target_node_title") or "").strip():
             snap_t = selected_node_titles.get(anid)
@@ -607,10 +613,36 @@ async def start_reception_run(
         for cid in list(getattr(payload, "character_ids", None) or [])
         if str(cid or "").strip()
     ][:30]
+    clean_comment_ids = list(
+        dict.fromkeys(
+            str(cid).strip()[:64]
+            for cid in list(getattr(payload, "comment_ids", None) or [])
+            if str(cid or "").strip()
+        )
+    )[:50]
+    effective_selected_node_ids = list(
+        dict.fromkeys(
+            str(sid).strip()
+            for sid in list(payload.selected_node_ids or [])
+            if str(sid or "").strip()
+        )
+    )
+    if clean_comment_ids:
+        comment_by_id = {
+            str(c.get("id") or "").strip(): c
+            for c in list((canvas.settings or {}).get("comments") or [])
+            if isinstance(c, dict) and str(c.get("id") or "").strip()
+        }
+        clean_comment_ids = [cid for cid in clean_comment_ids if cid in comment_by_id]
+        for cid in clean_comment_ids:
+            cmt = comment_by_id[cid]
+            linked_nid = str(cmt.get("node_id") or "").strip()
+            if linked_nid and linked_nid not in effective_selected_node_ids:
+                effective_selected_node_ids.append(linked_nid)
     selected_node_titles, selected_group_ids, clean_annotations = await _snapshot_turn_node_refs(
         db,
         canvas_id=canvas_id,
-        selected_node_ids=payload.selected_node_ids,
+        selected_node_ids=effective_selected_node_ids,
         annotations=payload.annotations,
         is_pg=is_pg,
     )
@@ -666,7 +698,8 @@ async def start_reception_run(
             payload.message,
             has_attachments=bool(payload.attachments),
             has_spatial_annotations=bool(clean_annotations),
-            selected_count=len(payload.selected_node_ids or []),
+            has_assigned_comments=bool(clean_comment_ids),
+            selected_count=len(effective_selected_node_ids),
         )
         if (need_canvas_title or need_thread_title)
         else None
@@ -712,10 +745,11 @@ async def start_reception_run(
         content=payload.message,
         attachments=clean_attachments,
         metadata_json={
-            "selected_node_ids": payload.selected_node_ids,
+            "selected_node_ids": effective_selected_node_ids,
             "selected_node_titles": selected_node_titles,
             "selected_group_ids": selected_group_ids,
             "character_ids": clean_character_ids,
+            "comment_ids": clean_comment_ids,
             "model": payload.model,
             "thinking_effort": payload.thinking_effort,
             "web_search": payload.web_search,
@@ -774,11 +808,12 @@ async def start_reception_run(
             if payload.web_search is not None:
                 rcfg["web_search"] = bool(payload.web_search)
             if payload.generation_mode:
-                rcfg["generation_mode"] = payload.generation_mode
+                rcfg["generation_mode"] = normalize_generation_mode(payload.generation_mode)
             if payload.media_tier:
                 rcfg["media_tier"] = payload.media_tier
-            rcfg["selected_node_ids"] = payload.selected_node_ids
+            rcfg["selected_node_ids"] = effective_selected_node_ids
             rcfg["character_ids"] = clean_character_ids
+            rcfg["comment_ids"] = clean_comment_ids
             rcfg["attachments"] = clean_attachments
             rcfg["point_anchor"] = payload.point_anchor
             if clean_viewport_rect is not None:
@@ -925,10 +960,11 @@ async def start_reception_run(
                 "message_id": user_msg.id,
                 "user_id": current_user.id,
                 "content": payload.message,
-                "selected_node_ids": list(payload.selected_node_ids or []),
+                "selected_node_ids": list(effective_selected_node_ids),
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
+                "comment_ids": clean_comment_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1009,10 +1045,11 @@ async def start_reception_run(
                 "message_id": user_msg.id,
                 "user_id": current_user.id,
                 "content": payload.message,
-                "selected_node_ids": list(payload.selected_node_ids or []),
+                "selected_node_ids": list(effective_selected_node_ids),
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
+                "comment_ids": clean_comment_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1077,17 +1114,28 @@ async def start_reception_run(
                     if payload.web_search is not None
                     else bool(user_prefs.get("agent_web_search", False))
                 ),
-                "generation_mode": payload.generation_mode
-                or (canvas.settings or {}).get("generation_mode")
-                or user_prefs.get("generation_mode")
-                or "auto",
+                "generation_mode": normalize_generation_mode(
+                    next(
+                        (
+                            v
+                            for v in (
+                                payload.generation_mode,
+                                (canvas.settings or {}).get("generation_mode"),
+                                user_prefs.get("generation_mode"),
+                            )
+                            if v is not None and (not isinstance(v, str) or bool(v.strip()))
+                        ),
+                        "smart",
+                    )
+                ),
                 "media_tier": payload.media_tier
                 or (canvas.settings or {}).get("media_tier")
                 or user_prefs.get("media_tier")
                 or "auto",
                 "budget_cny": user_prefs.get("agent_budget_cny"),
-                "selected_node_ids": payload.selected_node_ids,
+                "selected_node_ids": effective_selected_node_ids,
                 "character_ids": clean_character_ids,
+                "comment_ids": clean_comment_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "annotations": clean_annotations,
@@ -1165,7 +1213,7 @@ async def stop_reception_run(
     run_id: str,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, str]:
+) -> dict[str, Any]:
     canvas = await get_editable_canvas(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
@@ -1182,7 +1230,38 @@ async def stop_reception_run(
 
     # Never overwrite an already completed/failed/cancelled Run!
     if run.status in TERMINAL_RUN_STATUSES:
-        return {"status": run.status, "run_id": run_id}
+        landing_count = 0
+        landing_titles: list[str] = []
+        if run.status == "cancelled":
+            candidate_tasks = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(
+                            TaskItem.run_id == run.id,
+                            TaskItem.status.in_(("running", "ready")),
+                        )
+                        .order_by(TaskItem.created_at.asc())
+                    )
+                ).all()
+            )
+            landing_tasks = [
+                t
+                for t in candidate_tasks
+                if (t.result_payload or {}).get("stop_after_land")
+                and (
+                    t.status == "running"
+                    or bool((t.result_payload or {}).get("provider_task_id"))
+                )
+            ]
+            landing_count = len(landing_tasks)
+            landing_titles = [str(lt.title or "生成任务") for lt in landing_tasks[:6]]
+        return {
+            "status": run.status,
+            "run_id": run_id,
+            "landing_count": landing_count,
+            "landing_titles": landing_titles,
+        }
 
     cancel_events = await cancel_agent_run_in_tx(
         db,
@@ -1190,13 +1269,31 @@ async def stop_reception_run(
         reason="manual_stop",
         actor_user_id=current_user.id,
         task_error_message="任务已手动停止",
+        graceful_land_running=True,
+        defer_run_cancel_redis=True,
     )
     await db.commit()
+    try:
+        from app.core.redis import set_run_cancelled
+
+        await set_run_cancelled(run_id)
+    except Exception:
+        pass
     await flush_pending_user_revocations(db)
 
+    landing_count = 0
+    landing_titles: list[str] = []
     for ev in cancel_events:
+        if ev.type == "run.stopped" and isinstance(ev.data, dict):
+            landing_count = int(ev.data.get("landing_count") or 0)
+            landing_titles = list(ev.data.get("landing_titles") or [])
         await _safe_publish(ev.canvas_id, ev)
-    return {"status": "cancelled", "run_id": run_id}
+    return {
+        "status": "cancelled",
+        "run_id": run_id,
+        "landing_count": landing_count,
+        "landing_titles": landing_titles,
+    }
 
 
 @router.post("/{canvas_id}/runs/{run_id}/approve")

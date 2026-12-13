@@ -475,7 +475,7 @@ interface CanvasStoreState {
     patchOrUpdater:
       | Partial<CanvasSettingsData>
       | ((prev: CanvasSettingsData) => Partial<CanvasSettingsData>),
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   updateCanvasMemories: (
     nextOrUpdater: MemoryListUpdater,
     targetCanvasId?: string,
@@ -2161,9 +2161,10 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
       },
 
       updateCanvasSettings: async (patchOrUpdater) => {
-        if (!get().canEditActiveCanvas) return;
+        if (!get().canEditActiveCanvas) return false;
         const gen = getSessionGeneration();
         const canvasId = get().activeCanvasId;
+        if (!canvasId) return false;
         const prevSettings = normalizeCanvasSettings(get().canvasSettings);
         const patch =
           typeof patchOrUpdater === 'function' ? patchOrUpdater(prevSettings) : patchOrUpdater;
@@ -2175,8 +2176,6 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           });
         });
 
-        if (!canvasId) return;
-
         touchCanvasCacheLru(canvasId);
         const seq = (canvasSettingsSeq[canvasId] ?? 0) + 1;
         canvasSettingsSeq[canvasId] = seq;
@@ -2186,12 +2185,14 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         }
         canvasSettingsInFlight[canvasId] = (canvasSettingsInFlight[canvasId] ?? 0) + 1;
 
+        let succeeded = false;
         const prevTail = canvasSettingsQueue.get(canvasId) ?? Promise.resolve();
         const runTask = async (): Promise<void> => {
           try {
             if (gen !== getSessionGeneration()) return;
             const updated = await updateCanvasApi(canvasId, { settings: patch });
             if (gen !== getSessionGeneration()) return;
+            succeeded = true;
             if (updated?.settings) {
               const hasCommentsPatch = Object.prototype.hasOwnProperty.call(patch, 'comments');
               const hasBiblePatch = Object.prototype.hasOwnProperty.call(patch, 'production_bible');
@@ -2257,6 +2258,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           }
         });
         await nextTail;
+        return succeeded;
       },
 
       updateCanvasMemories: async (nextOrUpdater, targetCanvasId) => {

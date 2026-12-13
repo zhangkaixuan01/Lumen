@@ -15,6 +15,7 @@ import {
   Globe,
   Layers,
   Loader2,
+  MessageSquare,
   MoreHorizontal,
   RotateCcw,
   Settings,
@@ -43,6 +44,7 @@ import { LumenLogo } from '@/components/common/LumenLogo';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { type SettingsSection, useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
@@ -56,6 +58,7 @@ export interface SendPromptOptions {
   pointAnchor?: { x: number; y: number } | null;
   rawAnnotations?: Record<string, unknown>[];
   characterIds?: string[];
+  commentIds?: string[];
 }
 
 export interface ChatMessageCardProps {
@@ -352,32 +355,60 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               {cleanText}
             </div>
 
-            {inferredMarks > 0 && (
-              <span
-                onMouseEnter={() => {
-                  if (m.rawAnnotations && m.rawAnnotations.length > 0) {
-                    useRuntimeStore.getState().setHoveredAnnotations(m.rawAnnotations);
-                  }
-                }}
-                onMouseLeave={() => {
-                  if (m.rawAnnotations && m.rawAnnotations.length > 0) {
-                    useRuntimeStore.getState().setHoveredAnnotations(null);
-                  }
-                }}
-                title={
-                  m.rawAnnotations && m.rawAnnotations.length > 0
-                    ? '悬停可在画布上重放本次批注位置'
-                    : undefined
-                }
-                className={`inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-fg-muted tabular-nums ${
-                  m.rawAnnotations && m.rawAnnotations.length > 0
-                    ? 'transition-colors hover:border-accent/45 hover:text-fg'
-                    : ''
-                }`}
-              >
-                <SquareDashedMousePointer className="h-3 w-3 text-accent" strokeWidth={1.75} />
-                <span>{inferredMarks} 处标记</span>
-              </span>
+            {(inferredMarks > 0 || (m.commentIds && m.commentIds.length > 0)) && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {inferredMarks > 0 && (
+                  <span
+                    onMouseEnter={() => {
+                      if (m.rawAnnotations && m.rawAnnotations.length > 0) {
+                        useRuntimeStore.getState().setHoveredAnnotations(m.rawAnnotations);
+                      }
+                    }}
+                    onMouseLeave={() => {
+                      if (m.rawAnnotations && m.rawAnnotations.length > 0) {
+                        useRuntimeStore.getState().setHoveredAnnotations(null);
+                      }
+                    }}
+                    title={
+                      m.rawAnnotations && m.rawAnnotations.length > 0
+                        ? '悬停可在画布上重放本次批注位置'
+                        : undefined
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-fg-muted tabular-nums ${
+                      m.rawAnnotations && m.rawAnnotations.length > 0
+                        ? 'transition-colors hover:border-accent/45 hover:text-fg'
+                        : ''
+                    }`}
+                  >
+                    <SquareDashedMousePointer className="h-3 w-3 text-accent" strokeWidth={1.75} />
+                    <span>{inferredMarks} 处标记</span>
+                  </span>
+                )}
+                {m.commentIds && m.commentIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const focusNid =
+                        m.commentIds?.length === 1
+                          ? (useCanvasStore
+                              .getState()
+                              .canvasSettings.comments?.find((c) => c.id === m.commentIds?.[0])
+                              ?.node_id ?? null)
+                          : null;
+                      useRuntimeStore.getState().openCommentsModal(true, focusNid);
+                    }}
+                    title="打开审片批注面板查看详情与回写状态"
+                    className="inline-flex items-center gap-1.5 rounded-[6px] border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-fg-muted tabular-nums transition-colors hover:border-accent/45 hover:text-fg cursor-pointer"
+                  >
+                    <MessageSquare className="h-3 w-3 text-accent" strokeWidth={1.75} />
+                    <span>
+                      {m.commentIds.length === 1
+                        ? '审片评论'
+                        : `${m.commentIds.length} 条审片评论`}
+                    </span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -480,6 +511,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       pointAnchor: prevUserMsg.pointAnchor,
                       rawAnnotations: prevUserMsg.rawAnnotations,
                       characterIds: prevUserMsg.characterIds,
+                      commentIds: prevUserMsg.commentIds,
                     })
                   }
                   className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-danger/30 bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-danger/50 hover:bg-hover cursor-pointer"
@@ -966,6 +998,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         pointAnchor: prevMessage.pointAnchor,
                         rawAnnotations: prevMessage.rawAnnotations,
                         characterIds: prevMessage.characterIds,
+                        commentIds: prevMessage.commentIds,
                       });
                     }}
                     className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left transition-colors hover:bg-control cursor-pointer"

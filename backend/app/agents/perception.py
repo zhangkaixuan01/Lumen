@@ -3182,7 +3182,7 @@ def select_referenced_media_nodes(
         if not isinstance(ann, dict):
             continue
         raw_ann_ids: list[str] = []
-        for k in ("target_node_id", "node_id"):
+        for k in ("source_node_id", "target_node_id", "node_id"):
             v = str(ann.get(k) or "").strip()
             if v:
                 raw_ann_ids.append(v)

@@ -22,6 +22,7 @@ from app.core.redis import (
     is_nodes_locked_batch,
     is_run_cancelled,
     is_run_lease_held,
+    is_task_cancelled,
     run_cancel_key,
     run_lease_key,
     set_run_cancelled,
@@ -466,10 +467,23 @@ async def recover_orphaned_work() -> dict[str, int]:
         cancelled_ready_nodes: list[tuple[str, str, str, str]] = []
         for rt in stale_ready_tasks:
             parent_status = ready_parent_statuses.get(str(rt.run_id)) if rt.run_id else None
+            rt_pl = rt.result_payload if isinstance(rt.result_payload, dict) else {}
+            task_cancelled_rt = await is_task_cancelled(rt.id)
+            allow_graceful_resume_rt = (
+                parent_status is not None
+                and parent_status != "failed"
+                and not task_cancelled_rt
+                and bool(rt_pl.get("stop_after_land"))
+                and bool(str(rt_pl.get("provider_task_id") or "").strip())
+            )
             if (
                 parent_status is None
-                or parent_status in ("failed", "cancelled")
-                or await _ar.is_run_cancelled(rt.run_id)
+                or parent_status == "failed"
+                or task_cancelled_rt
+                or (
+                    (parent_status == "cancelled" or await _ar.is_run_cancelled(rt.run_id))
+                    and not allow_graceful_resume_rt
+                )
             ):
                 rt.status = "cancelled"
                 rt.error_message = "父任务已结束或取消，自动清理排队任务"

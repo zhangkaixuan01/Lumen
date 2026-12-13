@@ -11,7 +11,11 @@ import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
-import { type DeepSeekThinkingEffort, usePreferencesStore } from '@/store/usePreferencesStore';
+import {
+  type DeepSeekThinkingEffort,
+  type GenerationModeSpec,
+  usePreferencesStore,
+} from '@/store/usePreferencesStore';
 import { useRequestEditModalStore } from '@/store/useRequestEditModalStore';
 import {
   registerUserMemoryAuthAccessor,
@@ -51,6 +55,7 @@ export type PendingIntent =
       modelLabel?: string;
       thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
       webSearch?: boolean;
+      generationMode?: GenerationModeSpec;
     };
 
 function readInitialToken(): string | null {
@@ -108,6 +113,21 @@ const rawToken = readInitialToken();
 const initialUser = rawToken ? readInitialUser() : null;
 if (!rawToken) {
   safeStorageRemove(USER_STORAGE_KEY);
+} else if (initialUser?.preferences) {
+  if (
+    initialUser.preferences.generation_mode &&
+    safeStorageGet('lumen_generation_mode') === null
+  ) {
+    usePreferencesStore
+      .getState()
+      .hydrateUserGenerationMode(initialUser.preferences.generation_mode);
+  }
+  if (
+    initialUser.preferences.media_tier &&
+    safeStorageGet('lumen_media_quality_tier') === null
+  ) {
+    usePreferencesStore.getState().hydrateUserMediaTier(initialUser.preferences.media_tier);
+  }
 }
 
 export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
@@ -141,6 +161,9 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
     safeStorageSet(USER_STORAGE_KEY, JSON.stringify(user));
     if (user?.preferences?.media_tier) {
       usePreferencesStore.getState().hydrateUserMediaTier(user.preferences.media_tier);
+    }
+    if (user?.preferences?.generation_mode) {
+      usePreferencesStore.getState().hydrateUserGenerationMode(user.preferences.generation_mode);
     }
     set(isAccountSwitch ? { token, user, pendingIntent: null } : { token, user });
   },
@@ -180,6 +203,11 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
         safeStorageSet(USER_STORAGE_KEY, JSON.stringify(freshUser));
         if (freshUser?.preferences?.media_tier) {
           usePreferencesStore.getState().hydrateUserMediaTier(freshUser.preferences.media_tier);
+        }
+        if (freshUser?.preferences?.generation_mode) {
+          usePreferencesStore
+            .getState()
+            .hydrateUserGenerationMode(freshUser.preferences.generation_mode);
         }
         set(isAccountSwitch ? { user: freshUser, pendingIntent: null } : { user: freshUser });
       } catch (err) {

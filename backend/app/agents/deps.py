@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import AliasRegistry
 from app.providers import ModelRegistry
 from app.storage import StorageProvider
+
+
+def normalize_generation_mode(
+    raw: Any, *, default: str = "smart"
+) -> Literal["manual", "smart", "auto"]:
+    """Fail-closed generation_mode normalizer (`manual` | `smart` | `auto`, defaulting to `smart`)."""
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("manual", "smart", "auto"):
+            return s  # type: ignore[return-value]
+    return default if default in ("manual", "smart", "auto") else "smart"  # type: ignore[return-value]
 
 
 @dataclass
@@ -95,7 +106,7 @@ class AgentDeps:
     agent_model: str = "deepseek-flash"
     thinking_effort: str = "auto"
     web_search_enabled: bool = False
-    generation_mode: str = "auto"  # manual | smart | auto
+    generation_mode: str = "smart"  # manual | smart (confirm before generate) | auto
     media_tier: str = "auto"  # auto | economy | quality
     allow_sandbox: bool = False
     learn_from_generations: bool = True
@@ -108,6 +119,7 @@ class AgentDeps:
     character_cards: list[dict[str, Any]] = field(default_factory=list)
     point_anchor: dict[str, float] | None = None
     spatial_annotations: list[dict[str, Any]] = field(default_factory=list)
+    assigned_comment_ids: list[str] = field(default_factory=list)
     attachments: list[dict[str, Any]] = field(default_factory=list)
     viewport_rect: dict[str, float] | None = None
     active_node_ids: set[str] = field(default_factory=set)

@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import random
+import re
 import sys
 import time
 import uuid
@@ -44,7 +45,10 @@ from app.agents.character_cards import (
 )
 from app.agents.context import (
     _atomic_update_thread_summary,
+    _escape_memory_guidance_tags,
+    _format_assigned_comments_block,
     _format_folded_assistant_message,
+    _format_pending_assigned_comments_reminder,
     _format_user_history_message,
     _slice_after_covered,
     _split_by_keep_recent_tokens,
@@ -57,7 +61,7 @@ from app.agents.context import (
     resolve_compact_spec,
     schedule_background_precompact,
 )
-from app.agents.deps import AgentDeps, RunCostTracker
+from app.agents.deps import AgentDeps, RunCostTracker, normalize_generation_mode
 from app.agents.ops.serializers import append_user_turn_text
 from app.agents.perception import (
     DEFAULT_GENERIC_TITLES,
@@ -314,8 +318,9 @@ def _is_pure_structural_turn(
     *,
     has_spatial_annotations: bool = False,
     has_attachments: bool = False,
+    has_assigned_comments: bool = False,
 ) -> bool:
-    if has_attachments:
+    if has_attachments or has_assigned_comments:
         return False
     fn = getattr(_ds_llm, "is_pure_structural_canvas_goal", None)
     if callable(fn):
@@ -406,6 +411,7 @@ def _call_resolve_effort(
     has_attachments: bool = False,
     is_wrapup_step: bool = False,
     has_spatial_annotations: bool = False,
+    has_assigned_comments: bool = False,
     selected_count: int = 0,
     canvas_node_count: int = 0,
     all_generations_succeeded: bool = False,
@@ -420,7 +426,8 @@ def _call_resolve_effort(
     }
     optional_extra = {
         "has_attachments": has_attachments,
-        "has_spatial_annotations": has_spatial_annotations,
+        "has_spatial_annotations": bool(has_spatial_annotations or has_assigned_comments),
+        "has_assigned_comments": has_assigned_comments,
         "selected_count": selected_count,
         "canvas_node_count": canvas_node_count,
         "all_generations_succeeded": all_generations_succeeded,
@@ -701,28 +708,85 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
     if not raw_annotations:
         return ""
     if not isinstance(raw_annotations, list):
-        return f"画布圈画标注信息: {str(raw_annotations)[:600]}"
+        return f"画布圈画标注信息: {_escape_memory_guidance_tags(str(raw_annotations)[:600])}"
     lines: list[str] = []
     for idx, item in enumerate(raw_annotations[:8], start=1):
         if not isinstance(item, dict):
             continue
         kind = str(item.get("kind") or "loop").strip().lower()
-        cmt = str(item.get("note") or item.get("comment") or "").strip()
+        raw_cmt = re.sub(
+            r"\s+",
+            " ",
+            str(item.get("note") or item.get("comment") or item.get("text") or ""),
+        ).strip()[:600]
+        cmt = _escape_memory_guidance_tags(raw_cmt)
         cmt_suffix = f" — 备注：「{cmt}」" if cmt else ""
-        t_titles = item.get("target_node_titles") or (
+        raw_t_titles = item.get("target_node_titles") or (
             [item["target_node_title"]] if item.get("target_node_title") else []
         )
-        target_nid = str(item.get("target_node_id") or item.get("node_id") or "").strip()
+        t_titles = [
+            _escape_memory_guidance_tags(re.sub(r"\s+", " ", str(t)).strip()[:120])
+            for t in (raw_t_titles if isinstance(raw_t_titles, list) else [])
+            if str(t or "").strip()
+        ]
+        target_nid = _escape_memory_guidance_tags(
+            str(item.get("target_node_id") or item.get("node_id") or "").strip()[:64]
+        )
         reg = item.get("region_norm") or item.get("bbox_norm") or item.get("rect_norm")
-        if kind == "arrow":
-            src_t = item.get("source_node_title") or "起点空白处"
-            end_pt = item.get("end") or item.get("point_anchor") or {}
-            dst_t = (
-                "、".join(f"[{t}]" for t in t_titles)
-                if t_titles
-                else f"坐标 ({int(_safe_ann_float(end_pt.get('x', 0)))}, {int(_safe_ann_float(end_pt.get('y', 0)))})"
+        if kind == "comment":
+            # Defensive fallback for legacy cached clients that pass a canvas comment pin inside `annotations`
+            cid_lbl = _escape_memory_guidance_tags(
+                str(item.get("comment_id") or item.get("id") or "").strip()[:64]
             )
-            lines.append(f"- 标注 #{idx} (箭头指向): 从 [{src_t}] 指向 {dst_t}{cmt_suffix}")
+            cid_part = f" (批注ID: {cid_lbl})" if cid_lbl else ""
+            pt_anc = item.get("point_anchor") or item.get("center") or item.get("start")
+            if not isinstance(pt_anc, dict) or ("x" not in pt_anc and "y" not in pt_anc):
+                pt_anc = item
+            cx = int(_safe_ann_float(pt_anc.get("x", 0)))
+            cy = int(_safe_ann_float(pt_anc.get("y", 0)))
+            target_lbl = (
+                f"节点 [{t_titles[0]}]"
+                if t_titles
+                else (f"节点 ({target_nid})" if target_nid else f"画布位置 ({cx}, {cy})")
+            )
+            cmt_untrusted = (
+                f" — 备注：<external_content type='canvas_comments' untrusted='true'>{cmt}</external_content>"
+                if cmt
+                else ""
+            )
+            lines.append(f"- 标注 #{idx} (审片评论{cid_part}): {target_lbl}{cmt_untrusted}")
+        elif kind == "arrow":
+            src_t = _escape_memory_guidance_tags(
+                re.sub(r"\s+", " ", str(item.get("source_node_title") or "")).strip()[:120]
+            )
+            src_nid = _escape_memory_guidance_tags(
+                str(item.get("source_node_id") or "").strip()[:64]
+            )
+            src_lbl = (
+                f"来源节点 [{src_t}]"
+                if src_t
+                else (f"来源节点 ({src_nid})" if src_nid else "起点空白处")
+            )
+            end_pt = item.get("end") or item.get("point_anchor") or {}
+            if not isinstance(end_pt, dict):
+                end_pt = {}
+            end_x = int(_safe_ann_float(end_pt.get("x", 0)))
+            end_y = int(_safe_ann_float(end_pt.get("y", 0)))
+            dst_t = (
+                "目标节点 " + "、".join(f"[{t}]" for t in t_titles)
+                if t_titles
+                else (
+                    f"目标节点 ({target_nid})"
+                    if target_nid
+                    else f"画布空白坐标 ({end_x}, {end_y})"
+                )
+            )
+            arrow_hint = (
+                "（箭头起点通常表示参考/来源元素，终点表示要修改、应用或生成的目标对象/位置）"
+                if (src_t or src_nid)
+                else ""
+            )
+            lines.append(f"- 标注 #{idx} (箭头指向): 从 {src_lbl} 指向 {dst_t}{cmt_suffix}{arrow_hint}")
         elif kind == "point":
             pnorm_pct = _extract_point_norm_pct(item.get("point_norm"))
             pnorm_999 = _extract_point_norm_999(item.get("point_norm"))
@@ -753,8 +817,10 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
                     coord_bit = f" (画布坐标 ({cx}, {cy}))"
                 lines.append(f"- 标注 #{idx} (定点指画): 点中了 {target_lbl}{coord_bit}{cmt_suffix}")
             else:
-                cx = int(_safe_ann_float((pt_anc if isinstance(pt_anc, dict) else {}).get("x", 0)))
-                cy = int(_safe_ann_float((pt_anc if isinstance(pt_anc, dict) else {}).get("y", 0)))
+                if not isinstance(pt_anc, dict) or ("x" not in pt_anc and "y" not in pt_anc):
+                    pt_anc = item
+                cx = int(_safe_ann_float(pt_anc.get("x", 0)))
+                cy = int(_safe_ann_float(pt_anc.get("y", 0)))
                 lines.append(f"- 标注 #{idx} (空白处定点): 目标落点坐标约 ({cx}, {cy}){cmt_suffix}")
         elif isinstance(reg, dict) and (t_titles or target_nid):
             raw_rx = _safe_ann_float(reg.get("x", 0))
@@ -785,9 +851,11 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             joined_t = "、".join(f"[{t}]" for t in t_titles[:6])
             lines.append(f"- 标注 #{idx} (圈选节点): 框中了 {joined_t}{cmt_suffix}")
         else:
-            ctr = item.get("point_anchor") or item.get("center") or item.get("start") or {}
-            cx = int(float((ctr if isinstance(ctr, dict) else {}).get("x", 0) or 0))
-            cy = int(float((ctr if isinstance(ctr, dict) else {}).get("y", 0) or 0))
+            ctr = item.get("point_anchor") or item.get("center") or item.get("start")
+            if not isinstance(ctr, dict) or ("x" not in ctr and "y" not in ctr):
+                ctr = item
+            cx = int(_safe_ann_float(ctr.get("x", 0)))
+            cy = int(_safe_ann_float(ctr.get("y", 0)))
             lines.append(f"- 标注 #{idx} (空白处画圈): 目标落点中心约 ({cx}, {cy}){cmt_suffix}")
     return ("【画布空间圈画/箭头标注】\n" + "\n".join(lines)) if lines else ""
 
@@ -952,6 +1020,7 @@ def _format_queued_steers_notes(
         if s_anns:
             for ann in s_anns:
                 for raw_ann_nid in (
+                    ann.get("source_node_id"),
                     ann.get("target_node_id"),
                     ann.get("node_id"),
                     *list(ann.get("target_node_ids") or []),
@@ -975,6 +1044,17 @@ def _format_queued_steers_notes(
             cname = char_name_by_id.get(cid_s)
             char_labels.append(f"@{cname}" if cname else cid_s)
 
+        s_cids = [
+            str(cid).strip()
+            for cid in list(s.get("comment_ids") or [])[:20]
+            if str(cid or "").strip()
+        ]
+        for scid in s_cids:
+            if scid not in deps.assigned_comment_ids:
+                deps.assigned_comment_ids.append(scid)
+        if s_cids:
+            deps.assigned_comment_ids = deps.assigned_comment_ids[-50:]
+
         seg_bits: list[str] = []
         if txt:
             seg_bits.append(txt)
@@ -982,6 +1062,11 @@ def _format_queued_steers_notes(
             seg_bits.append("新选中节点: " + "、".join(sel_labels))
         if char_labels:
             seg_bits.append("指定角色: " + "、".join(char_labels))
+        if s_cids:
+            seg_bits.append(
+                "指派审片批注ID: "
+                + "、".join(_escape_memory_guidance_tags(c) for c in s_cids)
+            )
         if ann_note_str:
             seg_bits.append("画布标注: " + ann_note_str)
         if att_note_str:
@@ -1389,6 +1474,7 @@ async def _conclude_run(
                     leftover_anns: list[dict[str, Any]] = []
                     leftover_vp: dict[str, float] | None = None
                     leftover_pt: Any = None
+                    leftover_comment_ids: list[str] = []
                     for x in leftover:
                         for sid in list(x.get("selected_node_ids") or []):
                             if sid and str(sid) not in leftover_sel:
@@ -1396,6 +1482,9 @@ async def _conclude_run(
                         for cid_item in list(x.get("character_ids") or []):
                             if cid_item and str(cid_item) not in leftover_chars:
                                 leftover_chars.append(str(cid_item))
+                        for cmt_id_item in list(x.get("comment_ids") or []):
+                            if cmt_id_item and str(cmt_id_item) not in leftover_comment_ids:
+                                leftover_comment_ids.append(str(cmt_id_item))
                         for att_item in list(x.get("attachments") or []):
                             if isinstance(att_item, dict):
                                 leftover_atts.append(att_item)
@@ -1408,17 +1497,27 @@ async def _conclude_run(
                         if x.get("point_anchor") is not None:
                             leftover_pt = x.get("point_anchor")
 
-                    if combined_goal or leftover_atts or leftover_anns or leftover_chars:
+                    if (
+                        combined_goal
+                        or leftover_atts
+                        or leftover_anns
+                        or leftover_chars
+                        or leftover_comment_ids
+                    ):
                         follow_goal = combined_goal or (
-                            "请处理附带的圈选标注与上传素材"
-                            if (leftover_anns and leftover_atts)
+                            "请处理指派的审片评论"
+                            if leftover_comment_ids
                             else (
-                                "请处理附带的画布空间标注"
-                                if leftover_anns
+                                "请处理附带的圈选标注与上传素材"
+                                if (leftover_anns and leftover_atts)
                                 else (
-                                    "请查看并处理附带的上传素材"
-                                    if leftover_atts
-                                    else "请按指定的角色卡继续处理"
+                                    "请处理附带的画布空间标注"
+                                    if leftover_anns
+                                    else (
+                                        "请查看并处理附带的上传素材"
+                                        if leftover_atts
+                                        else "请按指定的角色卡继续处理"
+                                    )
                                 )
                             )
                         )
@@ -1431,6 +1530,7 @@ async def _conclude_run(
                             "steered_message_ids": steer_mids,
                             "selected_node_ids": leftover_sel or cfg.get("selected_node_ids") or [],
                             "character_ids": leftover_chars or cfg.get("character_ids") or [],
+                            "comment_ids": leftover_comment_ids,
                             "attachments": leftover_atts,
                             "annotations": leftover_anns,
                             "point_anchor": leftover_pt
@@ -1692,6 +1792,11 @@ async def run_canvas_agent_session(
                         for a in list(state.get("spatial_annotations") or [])
                         if isinstance(a, dict)
                     ],
+                    assigned_comment_ids=[
+                        str(cid).strip()
+                        for cid in list(state.get("assigned_comment_ids") or [])
+                        if str(cid or "").strip()
+                    ][-50:],
                     attachments=[
                         dict(a)
                         for a in list(state.get("attachments") or [])
@@ -1824,12 +1929,20 @@ async def run_canvas_agent_session(
         web_search_enabled = (
             bool(raw_ws) if raw_ws is not None else bool(user_prefs.get("agent_web_search", False))
         )
-        gen_mode = str(
-            run_cfg.get("generation_mode")
-            or msg_meta.get("generation_mode")
-            or canvas_settings.get("generation_mode")
-            or user_prefs.get("generation_mode")
-            or "auto"
+        gen_mode = normalize_generation_mode(
+            next(
+                (
+                    v
+                    for v in (
+                        run_cfg.get("generation_mode"),
+                        msg_meta.get("generation_mode"),
+                        canvas_settings.get("generation_mode"),
+                        user_prefs.get("generation_mode"),
+                    )
+                    if v is not None and (not isinstance(v, str) or bool(v.strip()))
+                ),
+                "smart",
+            )
         )
         media_tier = str(
             run_cfg.get("media_tier")
@@ -1927,14 +2040,44 @@ async def run_canvas_agent_session(
         ]
         latest_user_text = append_user_turn_text("", *init_user_text_parts)
 
-        init_annotations_raw = (
+        cfg_annotations_raw = (
             run_cfg.get("annotations")
-            if "annotations" in run_cfg and run_cfg.get("annotations")
-            else (msg_meta.get("annotations") or state.get("spatial_annotations") or [])
+            if "annotations" in run_cfg
+            else msg_meta.get("annotations")
         )
+        if resume_reason == "approval_replaced":
+            init_annotations_raw = cfg_annotations_raw or []
+        elif "spatial_annotations" in state:
+            init_annotations_raw = state.get("spatial_annotations") or []
+        else:
+            init_annotations_raw = cfg_annotations_raw or []
         spatial_annotations = [
             dict(a) for a in list(init_annotations_raw)[:30] if isinstance(a, dict)
         ]
+        init_comment_ids_raw = (
+            run_cfg.get("comment_ids")
+            if "comment_ids" in run_cfg
+            else (msg_meta.get("comment_ids") or [])
+        )
+        if resume_reason == "approval_replaced":
+            assigned_comment_ids = list(
+                dict.fromkeys(
+                    str(cid).strip()
+                    for cid in list(init_comment_ids_raw or [])
+                    if str(cid or "").strip()
+                )
+            )[:50]
+        else:
+            assigned_comment_ids = list(
+                dict.fromkeys(
+                    str(cid).strip()
+                    for cid in [
+                        *list(state.get("assigned_comment_ids") or []),
+                        *list(init_comment_ids_raw or []),
+                    ]
+                    if str(cid or "").strip()
+                )
+            )[-50:]
 
         deps = AgentDeps(
             canvas_id=run.canvas_id,
@@ -1958,6 +2101,7 @@ async def run_canvas_agent_session(
             explicit_character_ids=explicit_character_ids,
             point_anchor=point_anchor,
             spatial_annotations=spatial_annotations,
+            assigned_comment_ids=assigned_comment_ids,
             attachments=attachments,
             viewport_rect=viewport_rect,
             active_node_ids=active_node_ids,
@@ -2116,6 +2260,7 @@ async def run_canvas_agent_session(
             db, run_id, is_pg=is_pg, lease_epoch=lease_epoch
         )
         steer_anns_now: list[dict[str, Any]] = []
+        steer_comment_ids_now: list[str] = []
         steer_txts: list[str] = []
         if queued_steers_now:
             steer_txts = [
@@ -2133,6 +2278,15 @@ async def run_canvas_agent_session(
                         ann_copy = dict(ann_item)
                         steer_anns_now.append(ann_copy)
                         deps.spatial_annotations.append(ann_copy)
+                for scmt_id in list(qs_item.get("comment_ids") or [])[:20]:
+                    scmt_s = str(scmt_id or "").strip()
+                    if scmt_s:
+                        if scmt_s not in steer_comment_ids_now:
+                            steer_comment_ids_now.append(scmt_s)
+                        if scmt_s not in deps.assigned_comment_ids:
+                            deps.assigned_comment_ids.append(scmt_s)
+                if deps.assigned_comment_ids:
+                    deps.assigned_comment_ids = deps.assigned_comment_ids[-50:]
                 cand_svp = _sanitize_viewport_rect(qs_item.get("viewport_rect"))
                 if cand_svp is not None:
                     viewport_rect = cand_svp
@@ -2181,6 +2335,17 @@ async def run_canvas_agent_session(
                     s_nid = str(s_att["node_id"])
                     if s_nid not in bb_selected_ids:
                         bb_selected_ids.append(s_nid)
+        if deps.assigned_comment_ids:
+            _cmt_map_pre = {
+                str(c.get("id") or "").strip(): c
+                for c in list(canvas_settings.get("comments") or [])
+                if isinstance(c, dict) and str(c.get("id") or "").strip()
+            }
+            for _acid in deps.assigned_comment_ids:
+                _acmt = _cmt_map_pre.get(_acid)
+                _anid = str((_acmt or {}).get("node_id") or "").strip()
+                if _anid and _anid not in bb_selected_ids:
+                    bb_selected_ids.append(_anid)
 
         merged_char_cards = merge_character_cards(
             list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
@@ -2258,6 +2423,7 @@ async def run_canvas_agent_session(
         has_media_context = False
         all_gen_succeeded = False
         turn_has_spatial_annotations = False
+        turn_has_assigned_comments = False
         turn_new_attachments_present = False
         skip_perception_fast_path = False
         turn_intent: TurnIntent | None = None
@@ -2543,6 +2709,30 @@ async def run_canvas_agent_session(
                 )
                 if perception.context_block:
                     wake_parts.append(perception.context_block)
+                steer_cmt_set_gd = set(steer_comment_ids_now)
+                pending_cmt_reminder = _format_pending_assigned_comments_reminder(
+                    [cid for cid in deps.assigned_comment_ids if cid not in steer_cmt_set_gd],
+                    list(canvas_settings.get("comments") or []),
+                    existing_nodes=existing_nodes,
+                    aliases=deps.aliases,
+                )
+                if pending_cmt_reminder:
+                    wake_parts.append(pending_cmt_reminder)
+                if steer_comment_ids_now:
+                    gd_steer_cmt_blk, gd_cmt_nids, gd_cmt_pa = _format_assigned_comments_block(
+                        steer_comment_ids_now,
+                        list(canvas_settings.get("comments") or []),
+                        existing_nodes=existing_nodes,
+                        aliases=deps.aliases,
+                    )
+                    if gd_cmt_pa is not None and deps.point_anchor is None:
+                        deps.point_anchor = gd_cmt_pa
+                    for _gcnid in gd_cmt_nids:
+                        if _gcnid not in deps.selected_node_ids:
+                            deps.selected_node_ids.append(_gcnid)
+                    if gd_steer_cmt_blk:
+                        wake_parts.append(gd_steer_cmt_blk)
+                turn_has_assigned_comments = bool(pending_cmt_reminder or steer_comment_ids_now)
                 if steer_anns_now:
                     formatted_gd_ann = _format_spatial_annotations(steer_anns_now)
                     if formatted_gd_ann:
@@ -2582,6 +2772,31 @@ async def run_canvas_agent_session(
                     canvas_id=eff_canvas_id,
                     deps=deps,
                 )
+                steer_cmt_set_ar = set(steer_comment_ids_now)
+                rejected_cmt_reminder = _format_pending_assigned_comments_reminder(
+                    [cid for cid in deps.assigned_comment_ids if cid not in steer_cmt_set_ar],
+                    list(canvas_settings.get("comments") or []),
+                    existing_nodes=existing_nodes,
+                    aliases=deps.aliases,
+                    mode="approval_rejected",
+                )
+                if rejected_cmt_reminder:
+                    wake_parts.append(rejected_cmt_reminder)
+                if steer_comment_ids_now:
+                    ar_steer_cmt_blk, ar_cmt_nids, ar_cmt_pa = _format_assigned_comments_block(
+                        steer_comment_ids_now,
+                        list(canvas_settings.get("comments") or []),
+                        existing_nodes=existing_nodes,
+                        aliases=deps.aliases,
+                    )
+                    if ar_cmt_pa is not None and deps.point_anchor is None:
+                        deps.point_anchor = ar_cmt_pa
+                    for _acnid in ar_cmt_nids:
+                        if _acnid not in deps.selected_node_ids:
+                            deps.selected_node_ids.append(_acnid)
+                    if ar_steer_cmt_blk:
+                        wake_parts.append(ar_steer_cmt_blk)
+                turn_has_assigned_comments = bool(rejected_cmt_reminder or steer_comment_ids_now)
                 if steer_note_lines:
                     wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
                 if steer_txts:
@@ -2621,7 +2836,36 @@ async def run_canvas_agent_session(
                     aliases=deps.aliases,
                     start_index=repl_att_start_idx,
                 )
-                eff_sel_repl = list(dict.fromkeys([*selected_node_ids, *att_matched_ids]))
+                repl_comment_ids = list(
+                    dict.fromkeys(
+                        [
+                            *[
+                                str(cid).strip()
+                                for cid in list(
+                                    (
+                                        run_cfg.get("comment_ids")
+                                        if "comment_ids" in run_cfg
+                                        else msg_meta.get("comment_ids")
+                                    )
+                                    or []
+                                )
+                                if str(cid or "").strip()
+                            ],
+                            *steer_comment_ids_now,
+                        ]
+                    )
+                )
+                repl_cmt_blk, repl_cmt_nids, repl_cmt_pa = _format_assigned_comments_block(
+                    repl_comment_ids,
+                    list(canvas_settings.get("comments") or []),
+                    existing_nodes=existing_nodes,
+                    aliases=deps.aliases,
+                )
+                if repl_cmt_pa is not None and deps.point_anchor is None:
+                    deps.point_anchor = repl_cmt_pa
+                eff_sel_repl = list(
+                    dict.fromkeys([*selected_node_ids, *att_matched_ids, *repl_cmt_nids])
+                )
                 deps.selected_node_ids = eff_sel_repl
                 ref_nodes = select_referenced_media_nodes(
                     all_nodes=existing_nodes,
@@ -2640,6 +2884,7 @@ async def run_canvas_agent_session(
                     repl_intent_text,
                     has_attachments=has_new_repl_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
+                    has_assigned_comments=bool(repl_comment_ids),
                     selected_count=len(eff_sel_repl),
                     referenced_node_count=len(ref_nodes),
                     resume_reason=resume_reason,
@@ -2654,6 +2899,7 @@ async def run_canvas_agent_session(
                 )
                 if turn_intent is not None:
                     run_extra_state["turn_intent"] = turn_intent.to_dict()
+                turn_has_assigned_comments = bool(repl_comment_ids)
                 pre_repl_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=repl_prompt,
@@ -2661,6 +2907,7 @@ async def run_canvas_agent_session(
                     has_media_or_attachments=bool(has_new_repl_atts or perceive_repl),
                     has_attachments=has_new_repl_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
+                    has_assigned_comments=turn_has_assigned_comments,
                     selected_count=len(eff_sel_repl),
                     canvas_node_count=len(existing_nodes),
                 )
@@ -2670,6 +2917,7 @@ async def run_canvas_agent_session(
                     or (
                         not has_new_repl_atts
                         and not turn_has_spatial_annotations
+                        and not turn_has_assigned_comments
                         and (
                             pre_repl_effort == "none"
                             or (
@@ -2678,6 +2926,7 @@ async def run_canvas_agent_session(
                                     repl_prompt,
                                     has_spatial_annotations=turn_has_spatial_annotations,
                                     has_attachments=has_new_repl_atts,
+                                    has_assigned_comments=turn_has_assigned_comments,
                                 )
                             )
                         )
@@ -2724,6 +2973,8 @@ async def run_canvas_agent_session(
                     wake_parts.append(perception_ctx_repl)
                 if att_block:
                     wake_parts.append(att_block)
+                if repl_cmt_blk:
+                    wake_parts.append(repl_cmt_blk)
                 if raw_ann:
                     formatted_ann = _format_spatial_annotations(raw_ann)
                     if formatted_ann:
@@ -2801,6 +3052,19 @@ async def run_canvas_agent_session(
                 is_steer_review_intent = any(
                     kw in low_steer_prompt for kw in _STEER_REVIEW_KEYWORDS
                 )
+                steer_cmt_blk, steer_cmt_nids, steer_cmt_pa = _format_assigned_comments_block(
+                    steer_comment_ids_now,
+                    list(canvas_settings.get("comments") or []),
+                    existing_nodes=existing_nodes,
+                    aliases=deps.aliases,
+                )
+                if steer_cmt_pa is not None and deps.point_anchor is None:
+                    deps.point_anchor = steer_cmt_pa
+                for _scnid in steer_cmt_nids:
+                    if _scnid not in steer_focus_ids:
+                        steer_focus_ids.append(_scnid)
+                    if _scnid not in deps.selected_node_ids:
+                        deps.selected_node_ids.append(_scnid)
                 turn_has_spatial_annotations = bool(steer_anns_now)
                 has_steer_atts = any(bool(s.get("attachments")) for s in queued_steers_now)
                 turn_new_attachments_present = has_steer_atts
@@ -2859,6 +3123,7 @@ async def run_canvas_agent_session(
                     steer_prompt_joined,
                     has_attachments=has_steer_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
+                    has_assigned_comments=bool(steer_comment_ids_now),
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     referenced_node_count=len(steer_ref_nodes),
                     resume_reason=resume_reason,
@@ -2873,6 +3138,7 @@ async def run_canvas_agent_session(
                 )
                 if turn_intent is not None:
                     run_extra_state["turn_intent"] = turn_intent.to_dict()
+                turn_has_assigned_comments = bool(steer_comment_ids_now)
                 pre_steer_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=active_turn_goal,
@@ -2880,6 +3146,7 @@ async def run_canvas_agent_session(
                     has_media_or_attachments=bool(has_steer_atts or steer_ref_nodes),
                     has_attachments=has_steer_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
+                    has_assigned_comments=turn_has_assigned_comments,
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     canvas_node_count=len(existing_nodes),
                 )
@@ -2889,6 +3156,7 @@ async def run_canvas_agent_session(
                     or (
                         not has_steer_atts
                         and not turn_has_spatial_annotations
+                        and not turn_has_assigned_comments
                         and (
                             pre_steer_effort == "none"
                             or (
@@ -2897,6 +3165,7 @@ async def run_canvas_agent_session(
                                     active_turn_goal,
                                     has_spatial_annotations=turn_has_spatial_annotations,
                                     has_attachments=has_steer_atts,
+                                    has_assigned_comments=turn_has_assigned_comments,
                                 )
                             )
                         )
@@ -2924,6 +3193,8 @@ async def run_canvas_agent_session(
                         wake_parts.append(steer_perception.context_block)
                     steer_perc_imgs = list(steer_perception.binary_images or [])
                     has_media_context = bool(steer_perc_imgs or steer_perception.context_block)
+                if steer_cmt_blk:
+                    wake_parts.append(steer_cmt_blk)
                 if steer_anns_now:
                     formatted_steer_ann = _format_spatial_annotations(steer_anns_now)
                     if formatted_steer_ann:
@@ -2961,6 +3232,21 @@ async def run_canvas_agent_session(
                     canvas_id=eff_canvas_id,
                     deps=deps,
                 )
+                if steer_comment_ids_now:
+                    cr_steer_cmt_blk, cr_cmt_nids, cr_cmt_pa = _format_assigned_comments_block(
+                        steer_comment_ids_now,
+                        list(canvas_settings.get("comments") or []),
+                        existing_nodes=existing_nodes,
+                        aliases=deps.aliases,
+                    )
+                    if cr_cmt_pa is not None and deps.point_anchor is None:
+                        deps.point_anchor = cr_cmt_pa
+                    for _ccnid in cr_cmt_nids:
+                        if _ccnid not in deps.selected_node_ids:
+                            deps.selected_node_ids.append(_ccnid)
+                    if cr_steer_cmt_blk:
+                        wake_parts.append(cr_steer_cmt_blk)
+                    turn_has_assigned_comments = True
                 if steer_note_lines:
                     wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
                 if steer_txts:
@@ -2985,6 +3271,21 @@ async def run_canvas_agent_session(
                     canvas_id=eff_canvas_id,
                     deps=deps,
                 )
+                if steer_comment_ids_now:
+                    oth_steer_cmt_blk, oth_cmt_nids, oth_cmt_pa = _format_assigned_comments_block(
+                        steer_comment_ids_now,
+                        list(canvas_settings.get("comments") or []),
+                        existing_nodes=existing_nodes,
+                        aliases=deps.aliases,
+                    )
+                    if oth_cmt_pa is not None and deps.point_anchor is None:
+                        deps.point_anchor = oth_cmt_pa
+                    for _ocnid in oth_cmt_nids:
+                        if _ocnid not in deps.selected_node_ids:
+                            deps.selected_node_ids.append(_ocnid)
+                    if oth_steer_cmt_blk:
+                        wake_parts.append(oth_steer_cmt_blk)
+                    turn_has_assigned_comments = True
                 if steer_note_lines:
                     wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
                 if steer_txts:
@@ -3005,6 +3306,7 @@ async def run_canvas_agent_session(
                 str(s.get("content") or "").strip()
                 or s.get("attachments")
                 or s.get("annotations")
+                or s.get("comment_ids")
                 or s.get("character_ids")
                 or s.get("selected_node_ids")
                 for s in queued_steers_now
@@ -3059,12 +3361,49 @@ async def run_canvas_agent_session(
                 deps=deps,
             )
             init_anns_combined = [
-                *list(run_cfg.get("annotations") or msg_meta.get("annotations") or []),
+                *list(
+                    (
+                        run_cfg.get("annotations")
+                        if "annotations" in run_cfg
+                        else msg_meta.get("annotations")
+                    )
+                    or []
+                ),
                 *steer_anns_now,
             ]
             turn_has_spatial_annotations = bool(init_anns_combined)
+            init_comment_ids_combined = list(
+                dict.fromkeys(
+                    [
+                        *[
+                            str(cid).strip()
+                            for cid in list(
+                                (
+                                    run_cfg.get("comment_ids")
+                                    if "comment_ids" in run_cfg
+                                    else msg_meta.get("comment_ids")
+                                )
+                                or []
+                            )
+                            if str(cid or "").strip()
+                        ],
+                        *steer_comment_ids_now,
+                    ]
+                )
+            )
+            turn_has_assigned_comments = bool(init_comment_ids_combined)
+            init_cmt_blk, init_cmt_nids, init_cmt_pa = _format_assigned_comments_block(
+                init_comment_ids_combined,
+                list(canvas_settings.get("comments") or []),
+                existing_nodes=existing_nodes,
+                aliases=deps.aliases,
+            )
+            if init_cmt_pa is not None and deps.point_anchor is None:
+                deps.point_anchor = init_cmt_pa
             eff_sel_init = list(
-                dict.fromkeys([*selected_node_ids, *att_matched_ids, *steer_focus_init])
+                dict.fromkeys(
+                    [*selected_node_ids, *att_matched_ids, *steer_focus_init, *init_cmt_nids]
+                )
             )
             deps.selected_node_ids = eff_sel_init
             ref_nodes = select_referenced_media_nodes(
@@ -3093,6 +3432,7 @@ async def run_canvas_agent_session(
                 init_intent_text,
                 has_attachments=has_any_atts,
                 has_spatial_annotations=turn_has_spatial_annotations,
+                has_assigned_comments=bool(init_comment_ids_combined),
                 selected_count=len(eff_sel_init),
                 referenced_node_count=len(ref_nodes),
                 resume_reason=resume_reason,
@@ -3113,6 +3453,7 @@ async def run_canvas_agent_session(
                 has_media_or_attachments=bool(has_any_atts or perceive_init),
                 has_attachments=has_any_atts,
                 has_spatial_annotations=turn_has_spatial_annotations,
+                has_assigned_comments=turn_has_assigned_comments,
                 selected_count=len(eff_sel_init),
                 canvas_node_count=len(existing_nodes),
             )
@@ -3122,6 +3463,7 @@ async def run_canvas_agent_session(
                 or (
                     not has_any_atts
                     and not turn_has_spatial_annotations
+                    and not turn_has_assigned_comments
                     and (
                         pre_init_effort == "none"
                         or (
@@ -3130,6 +3472,7 @@ async def run_canvas_agent_session(
                                 active_turn_goal,
                                 has_spatial_annotations=turn_has_spatial_annotations,
                                 has_attachments=has_any_atts,
+                                has_assigned_comments=turn_has_assigned_comments,
                             )
                         )
                     )
@@ -3202,6 +3545,8 @@ async def run_canvas_agent_session(
                 entry_parts.append(init_perc_ctx)
             if att_block:
                 entry_parts.append(att_block)
+            if init_cmt_blk:
+                entry_parts.append(init_cmt_blk)
             if init_anns_combined:
                 formatted_ann = _format_spatial_annotations(init_anns_combined)
                 if formatted_ann:
@@ -3239,6 +3584,7 @@ async def run_canvas_agent_session(
                 has_media_or_attachments=bool(turn_new_attachments_present or has_media_context),
                 has_attachments=turn_new_attachments_present,
                 has_spatial_annotations=turn_has_spatial_annotations,
+                has_assigned_comments=turn_has_assigned_comments,
                 selected_count=len(deps.selected_node_ids),
                 canvas_node_count=len(existing_nodes),
                 all_generations_succeeded=all_gen_succeeded,

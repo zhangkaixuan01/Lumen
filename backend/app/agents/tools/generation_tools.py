@@ -23,7 +23,7 @@ from app.agents.canvas_ops import (
     serialize_node_for_sse,
 )
 from app.agents.character_cards import match_character_cards_in_prompt, merge_character_cards
-from app.agents.deps import AgentDeps
+from app.agents.deps import AgentDeps, normalize_generation_mode
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.connection_validator import validate_agent_connection
 from app.agents.ops.serializers import (
@@ -64,13 +64,37 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.task import TaskItem
-from app.models.thread import Message
 from app.storage.base import cleanup_orphan_storage_keys
 
 MAX_GENERATE_BATCH_ITEMS = 24
 MAX_NODE_AESTHETIC_REROLLS = 2
-SMART_BATCH_COST_THRESHOLD_CNY = 3.00
-SMART_CUMULATIVE_FREE_CNY = 5.00
+
+
+def _modality_lacks_any_provider_key(modality: str, m_settings: Any) -> bool:
+    """True only when ZERO configured providers exist for ANY model of `modality`."""
+    mod = (modality or "").strip().lower()
+    has_ark = bool(getattr(m_settings, "volcengine_ark_api_key", None))
+    has_dashscope = bool(
+        getattr(m_settings, "dashscope_api_key", None)
+        and getattr(m_settings, "dashscope_base_url", None)
+    )
+    has_speech = bool(
+        getattr(m_settings, "volcengine_speech_api_key", None)
+        or (
+            getattr(m_settings, "volcengine_speech_app_id", None)
+            and getattr(m_settings, "volcengine_speech_access_token", None)
+        )
+    )
+    has_deepseek = bool(getattr(m_settings, "deepseek_api_key", None))
+    if mod == "image":
+        return not has_ark
+    if mod == "video":
+        return not has_ark and not has_dashscope
+    if mod == "audio":
+        return not (has_ark or has_speech or has_deepseek)
+    if mod == "text":
+        return not (has_ark or has_deepseek)
+    return False
 
 _MASK_RATIO_DIMS: dict[str, tuple[int, int]] = {
     "16:9": (1280, 720),
@@ -671,10 +695,10 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 `dashscope:happywan`(百炼 2~45s 长视频) | \
 `dashscope:happywan-prime`(百炼优速)；audio 用 `volcengine:doubao-seed-audio-1-5-261128`(Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟 Key) | \
 `volcengine:seed-audio-1.0`(2min 经典纯配乐/音效/配音，走豆包语音 Key)。
-        - 手动模式：只写入提示词与参数，不执行生成；
-        - 智能模式：首波关键帧/低成本单步自动执行；单批预估 >= ¥3、含视频的多节点流水线(>=3项)、\
->=2 个视频或累计免审额超 ¥5 时挂起等待用户审批；
-        - 自动模式：校验密钥与预算后立即异步执行。
+        - 手动模式（manual）：只写入提示词与参数，不执行生成；
+        - 生成前确认模式（smart，默认）：每次付费媒体生成都会先挂起等待用户审批，\
+用户可在审批卡中自由勾选全部、部分或单个节点，或修改模型与提示词后再确认，也可跳过生成仅保留工作流；
+        - 自动模式（auto）：校验密钥与预算后立即异步执行。
         """
     import app.agents.canvas_agent as _ca
 
@@ -794,6 +818,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 nd.status == "done"
                 and (nd_out.get("url") or str(nd_out.get("text") or "").strip())
             )
+            next_reroll: int | None = None
             if has_done_output:
                 next_reroll = deps.node_aesthetic_reroll_counts.get(nd.id, 0) + 1
                 if next_reroll > MAX_NODE_AESTHETIC_REROLLS:
@@ -803,13 +828,14 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         "展示现有版本供用户比稿或先向用户请示"
                     )
                     continue
-                pending_reroll_increments[nd.id] = next_reroll
             if raw.get("model") is not None and str(raw.get("model")).strip() != "":
                 norm_req_m, req_m_err = normalize_node_model_spec(nd.node_type, raw.get("model"))
                 if req_m_err is not None:
                     errors.append(f"节点「{nd.title}」{req_m_err}")
                     continue
                 raw = {**raw, "model": norm_req_m}
+            if next_reroll is not None:
+                pending_reroll_increments[nd.id] = next_reroll
             seen_target_ids.add(nd.id)
             resolved_items.append((raw, nd))
 
@@ -1031,7 +1057,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             )
             return chosen_m, True
 
-        if deps.generation_mode == "manual":
+        eff_gen_mode = normalize_generation_mode(getattr(deps, "generation_mode", "smart"))
+        if eff_gen_mode == "manual":
             updated_nodes: list[CanvasNode] = []
             manual_changesets: list[dict[str, Any]] = []
             manual_mask_keys: list[str] = []
@@ -1210,12 +1237,20 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         # Pre-validate depends_on targets & merge node params BEFORE estimating cost!
         existing_active_by_node: dict[str, str] = {}
         completed_nodes_in_run: set[str] = set()
-        if deps.active_generation_task_ids:
+        prior_task_ids = list(
+            dict.fromkeys(
+                [
+                    *list(deps.active_generation_task_ids or []),
+                    *list(deps.waiting_approval_task_ids or []),
+                ]
+            )
+        )
+        if prior_task_ids:
             act_rows = list(
                 (
                     await db.scalars(
                         select(TaskItem)
-                        .where(TaskItem.id.in_(deps.active_generation_task_ids))
+                        .where(TaskItem.id.in_(prior_task_ids))
                         .execution_options(populate_existing=True)
                     )
                 ).all()
@@ -1347,48 +1382,82 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 per_item_est.append(est)
                 batch_est += est
 
-            video_item_count = sum(1 for _, nd in resolved_items if nd.node_type == "video")
-            needs_approval = deps.generation_mode == "smart" and (
-                batch_est >= SMART_BATCH_COST_THRESHOLD_CNY
-                or video_item_count >= 2
-                or (video_item_count >= 1 and len(resolved_items) >= 3)
-                or (deps.unapproved_spent_cny + batch_est) > SMART_CUMULATIVE_FREE_CNY
-            )
+            # Fail-closed: under default `smart` ("confirm before generate") — or any
+            # non-`auto` mode — EVERY paid generation batch pauses in `waiting_approval`
+            # so the user can inspect estimated cost, tweak models/prompts, and selectively
+            # approve all, some, or a single node (or skip generation to keep the workflow).
+            needs_approval = eff_gen_mode != "auto"
 
-            # Eliminate `ask_specs` + `smart` double confirmation when user just confirmed specs in this turn!
-            if (
-                needs_approval
-                and deps.dispatched_generation_batches == 0
-                and deps.thread_id
-                and deps.cost.can_spend(batch_est)
-            ):
-                recent_thread_msgs = list(
-                    (
-                        await db.scalars(
-                            select(Message)
-                            .where(
-                                Message.thread_id == deps.thread_id,
-                                Message.sender_role.in_(("user", "assistant")),
-                            )
-                            .order_by(Message.created_at.desc(), Message.id.desc())
-                            .limit(6)
-                        )
-                    ).all()
+            async def _abort_missing_keys(missing_msgs: list[str]) -> str:
+                await emit_step(
+                    deps,
+                    tool="generate",
+                    summary="缺少对应模态 API Key，已保留节点与提示词",
+                    node_ids=[nd.id for _, nd in resolved_items],
+                    status="error",
+                    tool_call_id=tc_id,
                 )
-                if recent_thread_msgs and recent_thread_msgs[0].sender_role == "user":
-                    prev_asst = next(
-                        (m for m in recent_thread_msgs[1:] if m.sender_role == "assistant"),
-                        None,
+                if not any(a.get("action") == "open_settings" for a in deps.client_actions):
+                    deps.client_actions.append(
+                        {
+                            "action": "open_settings",
+                            "node_ids": [],
+                            "label": "去个人设置配置 API Key",
+                        }
                     )
-                    if prev_asst is not None:
-                        prev_actions = list(
-                            (prev_asst.metadata_json or {}).get("client_actions") or []
+                    await _safe_publish(
+                        deps.canvas_id,
+                        CanvasEvent(
+                            type="agent.client_action",
+                            canvas_id=deps.canvas_id,
+                            run_id=deps.run_id or None,
+                            thread_id=deps.thread_id,
+                            data={
+                                "run_id": deps.run_id,
+                                "action": "open_settings",
+                                "label": "去个人设置配置 API Key",
+                            },
+                        ),
+                    )
+                await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+                return (
+                    "无法派发生成（缺少密钥）："
+                    + "；".join(missing_msgs)
+                    + "。画布节点与提示词均已保留，请提示用户前往个人设置配置对应 Key 后点击节点生成。"
+                )
+
+            # In `smart` confirm mode, only fast-fail when EVERY item in the batch lacks
+            # ANY configured provider key for its modality (so e.g. a DashScope-only user
+            # on a video node still gets the approval card to switch to HappyWan).
+            if needs_approval and not deps.allow_sandbox:
+                m_settings_check = getattr(getattr(deps, "models", None), "settings", None)
+                if (
+                    m_settings_check is not None
+                    and resolved_items
+                    and all(
+                        _modality_lacks_any_provider_key(nd.node_type, m_settings_check)
+                        for _, nd in resolved_items
+                    )
+                ):
+                    smart_missing_msgs: list[str] = []
+                    for (_, nd), (eff_m, _) in zip(
+                        resolved_items, resolved_models_list, strict=False
+                    ):
+                        try:
+                            assert_registry_can_generate(
+                                deps.models,
+                                modality=nd.node_type,
+                                requires_agent=False,
+                                model_spec=eff_m,
+                            )
+                        except RuntimeError as exc:
+                            if str(exc) not in smart_missing_msgs:
+                                smart_missing_msgs.append(str(exc))
+                    if not smart_missing_msgs:
+                        smart_missing_msgs.append(
+                            "未配置对应模态的模型服务 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
                         )
-                        if any(
-                            isinstance(a, dict) and a.get("action") == "ask_specs"
-                            for a in prev_actions
-                        ):
-                            needs_approval = False
+                    return await _abort_missing_keys(smart_missing_msgs)
 
             # Only enforce full-batch upfront credential & budget rejection when NOT parking in selective `waiting_approval`
             if not needs_approval:
@@ -1408,44 +1477,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             if str(exc) not in missing_msgs:
                                 missing_msgs.append(str(exc))
                     if missing_msgs:
-                        await emit_step(
-                            deps,
-                            tool="generate",
-                            summary="缺少对应模态 API Key，已保留节点与提示词",
-                            node_ids=[nd.id for _, nd in resolved_items],
-                            status="error",
-                            tool_call_id=tc_id,
-                        )
-                        if not any(
-                            a.get("action") == "open_settings" for a in deps.client_actions
-                        ):
-                            deps.client_actions.append(
-                                {
-                                    "action": "open_settings",
-                                    "node_ids": [],
-                                    "label": "去个人设置配置 API Key",
-                                }
-                            )
-                            await _safe_publish(
-                                deps.canvas_id,
-                                CanvasEvent(
-                                    type="agent.client_action",
-                                    canvas_id=deps.canvas_id,
-                                    run_id=deps.run_id or None,
-                                    thread_id=deps.thread_id,
-                                    data={
-                                        "run_id": deps.run_id,
-                                        "action": "open_settings",
-                                        "label": "去个人设置配置 API Key",
-                                    },
-                                ),
-                            )
-                        await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
-                        return (
-                            "无法派发生成（缺少密钥）："
-                            + "；".join(missing_msgs)
-                            + "。画布节点与提示词均已保留，请提示用户前往个人设置配置对应 Key 后点击节点生成。"
-                        )
+                        return await _abort_missing_keys(missing_msgs)
 
                 if not deps.cost.can_spend(batch_est):
                     await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
@@ -1544,9 +1576,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     "requester_user_id": deps.requester_user_id,
                     "allow_sandbox": deps.allow_sandbox,
                     "awaiting_approval": needs_approval,
-                    "counted_unapproved": (not needs_approval and deps.generation_mode == "smart"),
+                    "counted_unapproved": False,
                     "created_edge_ids": [],
                 }
+                if nd.id in pending_reroll_increments:
+                    task_payload["is_aesthetic_reroll"] = True
                 if ep_inpaint:
                     task_payload["ephemeral_inpaint"] = ep_inpaint
                 if item_cids:
@@ -1765,12 +1799,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             deps.cost.has_unpriced = True
         if not needs_approval:
             deps.cost.reserved_cny = round(deps.cost.reserved_cny + batch_est, 6)
-            if deps.generation_mode == "smart":
-                deps.unapproved_spent_cny = round(
-                    deps.unapproved_spent_cny + batch_est, 6
-                )
-        for r_nid, r_cnt in pending_reroll_increments.items():
-            deps.node_aesthetic_reroll_counts[r_nid] = r_cnt
+            for r_nid, r_cnt in pending_reroll_increments.items():
+                deps.node_aesthetic_reroll_counts[r_nid] = r_cnt
         deps.dispatched_generation_batches += 1
 
         for gc in new_gen_changesets:
@@ -1781,16 +1811,17 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 gc["after_version"] = int(nd_obj.version or 1)
         deps.changeset.extend(new_gen_changesets)
 
-        smart_out = (
-            f"智能模式已挂起等待用户审批这 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）。"
-            "用户确认后系统会以节点当前提示词自动派发。"
-            + overflow_notice
-        )
         task_summary = "、".join(
             f"{deps.aliases.alias_of(t.target_node_id or '')}「{t.title}」(task_id={t.id})"
             for t in created_tasks
         )
         err_note = f"；跳过：{'; '.join(errors)}" if errors else ""
+        smart_out = (
+            f"当前为「生成前确认」模式，已挂起等待用户审批这 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）{err_note}。"
+            "用户可在审批卡中自由勾选全部、部分或单个节点生成，或修改模型与提示词后再确认，也可跳过生成仅保留工作流；"
+            "请简明说明已准备好的节点并等待用户确认。"
+            + overflow_notice
+        )
         base_dispatched_out = (
             f"已异步派发 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）：{task_summary}{err_note}。"
             "如无需等待审片或下游推进，可直接回复用户结束；"
@@ -1897,7 +1928,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             await emit_step(
                 deps,
                 tool="generate",
-                summary=f"智能模式：等待确认后续 {len(created_tasks)} 项生成",
+                summary=f"生成前确认：等待确认 {len(created_tasks)} 项生成",
                 node_ids=[n.id for n in updated_nodes_sse],
                 tool_call_id=tc_id,
             )
@@ -2006,10 +2037,6 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         deps.cost.reserved_cny = round(
                             max(0.0, deps.cost.reserved_cny - failed_refund), 6
                         )
-                        if deps.generation_mode == "smart":
-                            deps.unapproved_spent_cny = round(
-                                max(0.0, deps.unapproved_spent_cny - failed_refund), 6
-                            )
                     if all_failed:
                         deps.cost.has_unpriced = prev_has_unpriced
                         deps.dispatched_generation_batches = max(

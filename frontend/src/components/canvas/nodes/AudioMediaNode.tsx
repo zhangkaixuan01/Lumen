@@ -280,12 +280,16 @@ const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
   audioUrl,
   metaDuration,
   isBusy,
+  gracefulLanding,
+  gracefulLandingMessage,
   progress,
 }: {
   nodeId: string;
   audioUrl: string;
   metaDuration: number;
   isBusy: boolean;
+  gracefulLanding?: boolean;
+  gracefulLandingMessage?: string;
   progress: number;
 }) {
   const isPlaying = useAudioPlaybackStore(
@@ -474,9 +478,19 @@ const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
 
         <div className="flex items-center gap-1">
           {isBusy ? (
-            <span className="tabular-nums text-[11px] font-medium text-accent">
-              生成中 {Math.max(8, progress)}%
-            </span>
+            gracefulLanding ? (
+              <span
+                title={gracefulLandingMessage}
+                className="inline-flex items-center gap-1 rounded-[6px] border border-warn/35 bg-warn/12 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-warn"
+              >
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn animate-pulse" />
+                <span>收尾落盘中（已停后续）</span>
+              </span>
+            ) : (
+              <span className="tabular-nums text-[11px] font-medium text-accent">
+                生成中 {Math.max(8, progress)}%
+              </span>
+            )
           ) : (
             <>
               <button
@@ -1637,6 +1651,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         agentColor={data.agentColor}
         isWaitingApproval={isWaitingApproval}
         isBusy={isBusy}
+        gracefulLanding={runtime?.gracefulLanding}
         progress={progress}
         status={status}
         versions={versions}
@@ -1795,6 +1810,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 audioUrl={audioUrl}
                 metaDuration={metaDuration}
                 isBusy={isBusy}
+                gracefulLanding={Boolean(status === 'generating' && runtime?.gracefulLanding)}
+                gracefulLandingMessage={runtime?.message}
                 progress={progress}
               />
             </div>
@@ -1814,16 +1831,25 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </div>
               )}
 
-              {isBusy && (
-                <div className="flex items-center gap-2 text-[11px] tabular-nums text-fg-muted">
-                  <span className="max-w-[180px] truncate">
-                    {runtime?.message || '正在合成音频...'}
-                  </span>
-                  <span className="shrink-0 font-medium text-accent">
-                    {Math.max(8, progress)}%
-                  </span>
-                </div>
-              )}
+              {isBusy &&
+                (status === 'generating' && runtime?.gracefulLanding ? (
+                  <div
+                    title={runtime?.message}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] border border-warn/35 bg-elevated/95 px-2 py-0.5 text-[11px] font-medium text-amber-800 shadow-lm-sm dark:text-warn"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn animate-pulse" />
+                    <span className="truncate">收尾落盘中（已停后续）</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 text-[11px] tabular-nums text-fg-muted">
+                    <span className="max-w-[180px] truncate">
+                      {runtime?.message || '正在合成音频...'}
+                    </span>
+                    <span className="shrink-0 font-medium text-accent">
+                      {Math.max(8, progress)}%
+                    </span>
+                  </div>
+                ))}
             </div>
           )}
 

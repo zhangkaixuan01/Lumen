@@ -2401,6 +2401,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         agentColor={data.agentColor}
         isWaitingApproval={isWaitingApproval}
         isBusy={isBusy}
+        gracefulLanding={runtime?.gracefulLanding}
         progress={progress}
         status={status}
         versions={versions}
@@ -2711,14 +2712,21 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
           {isBusy && (
             <div
+              title={runtime?.message}
               className={`pointer-events-none absolute right-2 bottom-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] px-2 py-1 text-[11px] font-medium tabular-nums ${
-                hasVideo
-                  ? 'border border-white/15 bg-black/75 text-white'
-                  : 'border border-line bg-elevated/95 text-accent shadow-lm-sm'
+                status === 'generating' && runtime?.gracefulLanding
+                  ? 'border border-warn/35 bg-elevated/95 text-amber-800 dark:text-warn shadow-lm-sm'
+                  : hasVideo
+                    ? 'border border-white/15 bg-black/75 text-white'
+                    : 'border border-line bg-elevated/95 text-accent shadow-lm-sm'
               }`}
             >
               <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.75} />
-              <span className="truncate">生成中 {Math.max(8, progress)}%</span>
+              <span className="truncate">
+                {status === 'generating' && runtime?.gracefulLanding
+                  ? '收尾落盘中（已停后续）'
+                  : `生成中 ${Math.max(8, progress)}%`}
+              </span>
             </div>
           )}
 

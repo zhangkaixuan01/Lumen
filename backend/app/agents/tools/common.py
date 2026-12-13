@@ -12,7 +12,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import AgentDeps
 from app.core.events import CanvasEvent
-from app.models.canvas import CanvasNode
+from app.models.canvas import Canvas, CanvasNode
 from app.models.task import AgentRun, TaskItem
 
 
@@ -240,6 +240,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             ),
         )
     extra_node_ids: set[str] = set()
+    all_steer_comment_ids: list[str] = []
+    seen_steer_cids: set[str] = set()
     for s in steers:
         for sid in list(s.get("selected_node_ids") or []):
             if sid:
@@ -249,14 +251,49 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                 extra_node_ids.add(str(a["node_id"]))
         for ann in list(s.get("annotations") or []):
             if isinstance(ann, dict):
+                ann_sid = ann.get("source_node_id")
+                if ann_sid:
+                    extra_node_ids.add(str(ann_sid))
                 ann_tid = ann.get("target_node_id") or ann.get("node_id")
                 if ann_tid:
                     extra_node_ids.add(str(ann_tid))
                 for mtid in list(ann.get("target_node_ids") or []):
                     if mtid:
                         extra_node_ids.add(str(mtid))
+        for raw_scid in list(s.get("comment_ids") or [])[:20]:
+            scid_s = str(raw_scid or "").strip()
+            if scid_s and scid_s not in seen_steer_cids:
+                seen_steer_cids.add(scid_s)
+                all_steer_comment_ids.append(scid_s)
+
+    canvas_settings: dict[str, Any] | None = None
+    canvas_comments: list[Any] = []
+    comment_linked_nids: set[str] = set()
+    if all_steer_comment_ids and deps.db is not None and deps.canvas_id:
+        try:
+            raw_cs = await deps.db.scalar(
+                select(Canvas.settings)
+                .where(Canvas.id == deps.canvas_id)
+                .execution_options(populate_existing=True)
+            )
+            if isinstance(raw_cs, dict):
+                canvas_settings = raw_cs
+                canvas_comments = list(raw_cs.get("comments") or [])
+                cid_lookup = set(all_steer_comment_ids)
+                for c in canvas_comments:
+                    if isinstance(c, dict) and str(c.get("id") or "").strip() in cid_lookup:
+                        cnid = str(c.get("node_id") or "").strip()
+                        if cnid:
+                            comment_linked_nids.add(cnid)
+                            extra_node_ids.add(cnid)
+        except Exception:
+            canvas_settings = None
+            canvas_comments = []
+
     missing_ids = [nid for nid in extra_node_ids if nid not in deps.aliases.id_to_alias]
-    if missing_ids and deps.db is not None and deps.canvas_id:
+    nodes_to_fetch = list(dict.fromkeys([*missing_ids, *comment_linked_nids]))
+    fetched_nodes_by_id: dict[str, CanvasNode] = {}
+    if nodes_to_fetch and deps.db is not None and deps.canvas_id:
         try:
             new_nds = list(
                 (
@@ -264,14 +301,16 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                         select(CanvasNode)
                         .where(
                             CanvasNode.canvas_id == deps.canvas_id,
-                            CanvasNode.id.in_(missing_ids),
+                            CanvasNode.id.in_(nodes_to_fetch),
                         )
                         .execution_options(populate_existing=True)
                     )
                 ).all()
             )
             for n in new_nds:
-                deps.aliases.register_node(n)
+                fetched_nodes_by_id[n.id] = n
+                if n.id not in deps.aliases.id_to_alias:
+                    deps.aliases.register_node(n)
         except Exception:
             pass
 
@@ -375,6 +414,20 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             deps.spatial_annotations.extend(s_anns)
             ann_descs: list[str] = []
             for a_idx, ann in enumerate(s_anns, 1):
+                ann_kind = str(ann.get("kind") or "").strip().lower()
+                ann_snid = str(ann.get("source_node_id") or "").strip()
+                src_lbl = ""
+                if ann_snid:
+                    referenced_node_ids.add(ann_snid)
+                    src_al = deps.aliases.alias_of(ann_snid)
+                    src_title = (
+                        deps.aliases.id_to_title.get(ann_snid, "")
+                        or str(ann.get("source_node_title") or "").strip()
+                    )
+                    src_lbl = f"{src_al}「{src_title}」" if src_title else src_al
+                elif str(ann.get("source_node_title") or "").strip():
+                    src_lbl = f"「{str(ann.get('source_node_title') or '').strip()}」"
+
                 ann_nid = str(ann.get("target_node_id") or ann.get("node_id") or "").strip()
                 if ann_nid:
                     referenced_node_ids.add(ann_nid)
@@ -395,6 +448,9 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                             multi_lbls.append(f"{m_al}「{m_title}」" if m_title else m_al)
                     target_lbl = "、".join(multi_lbls) if multi_lbls else "画布区域"
 
+                if src_lbl or ann_kind == "arrow":
+                    target_lbl = f"{src_lbl or '起点空白处'}→{target_lbl}"
+
                 loc_str = format_spatial_annotation_loc(ann)
 
                 note = str(
@@ -410,6 +466,27 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                     + crop_hint
                 )
             seg_bits.append(f"附带空间圈选标注 {len(s_anns)} 处（" + "；".join(ann_descs) + "）")
+        s_comment_ids = [
+            str(cid).strip()
+            for cid in list(s.get("comment_ids") or [])[:20]
+            if str(cid or "").strip()
+        ]
+        if s_comment_ids:
+            from app.agents.context import _escape_memory_guidance_tags
+
+            if hasattr(deps, "assigned_comment_ids"):
+                for scid in s_comment_ids:
+                    if scid not in deps.assigned_comment_ids:
+                        deps.assigned_comment_ids.append(scid)
+                deps.assigned_comment_ids = deps.assigned_comment_ids[-50:]
+            safe_scids = [_escape_memory_guidance_tags(scid) for scid in s_comment_ids]
+            seg_bits.append(
+                "指派审片批注ID: "
+                + "、".join(safe_scids)
+                + '（同步修改完成后通过 canvas_ops 调用 {op: "reply_comment", comment_id: ..., text: ..., resolve: true} '
+                "即 reply_comment(..., resolve=True) 回写并关闭；若涉及异步生成切勿提前关闭，"
+                "须先 await_generations() 审片确认合格后再 resolve=True，未完成或失败仅 resolve=False 说明进展）"
+            )
         if txt:
             seg_bits.append(txt)
         if sel_labels:
@@ -421,6 +498,26 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
 
     if not lines:
         return ""
+    drained_cmt_blk = ""
+    if all_steer_comment_ids and canvas_settings is not None:
+        from app.agents.context import _format_assigned_comments_block
+
+        drained_cmt_blk, drained_cmt_nids, drained_cmt_pa = _format_assigned_comments_block(
+            all_steer_comment_ids,
+            canvas_comments,
+            existing_nodes=list(fetched_nodes_by_id.values()),
+            aliases=deps.aliases,
+        )
+        if drained_cmt_pa is not None and getattr(deps, "point_anchor", None) is None:
+            deps.point_anchor = drained_cmt_pa
+        cmt_sel_changed = False
+        for c_nid in drained_cmt_nids:
+            referenced_node_ids.add(c_nid)
+            if c_nid not in deps.selected_node_ids:
+                deps.selected_node_ids.append(c_nid)
+                cmt_sel_changed = True
+        if cmt_sel_changed:
+            deps.aliases.preferred_ids = list(deps.selected_node_ids)
     if hasattr(deps, "pending_spec_confirmation"):
         deps.pending_spec_confirmation = False
     if referenced_node_ids:
@@ -439,7 +536,10 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         ):
             deps.node_aesthetic_reroll_counts.clear()
     reset_loop_breaker(deps)
-    return "\n\n【用户中途插话（请立即优先响应并在下一步调整）】\n" + "\n".join(lines)
+    suffix = "\n\n【用户中途插话（请立即优先响应并在下一步调整）】\n" + "\n".join(lines)
+    if drained_cmt_blk:
+        suffix += "\n\n" + drained_cmt_blk
+    return suffix
 
 
 TRANSPARENT_LOOP_TOOLS: frozenset[str] = frozenset({"ui_action", "save_memory"})

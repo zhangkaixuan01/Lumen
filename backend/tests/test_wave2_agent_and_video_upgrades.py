@@ -739,6 +739,7 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
                 models=reg,
                 storage=local_storage,
                 run_id=run.id,
+                generation_mode="auto",
                 aliases=aliases,
             )
 

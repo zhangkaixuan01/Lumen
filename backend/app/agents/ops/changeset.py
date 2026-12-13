@@ -61,6 +61,11 @@ def ensure_changeset_entry_id(entry: dict[str, Any]) -> dict[str, Any]:
         entry["entry_id"] = new_changeset_entry_id()
     return entry
 
+
+def _reset_cancelled_node_status(nd: CanvasNode) -> str:
+    out = dict(nd.output or {})
+    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+
 _CANVAS_LOCK_KINDS = frozenset(
     {
         "rename_canvas",
@@ -1072,6 +1077,24 @@ async def revert_run_changeset(
     changeset: list[dict[str, Any]] = list(state.get("changeset") or [])
     if not changeset:
         if cancelled_confirmations or lingering_tasks:
+            reset_empty_nodes: list[CanvasNode] = []
+            if lingering_node_ids:
+                lingering_nodes = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode)
+                            .where(
+                                CanvasNode.canvas_id == locked_run.canvas_id,
+                                CanvasNode.id.in_(list(lingering_node_ids)),
+                            )
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                for lnd in lingering_nodes:
+                    if lnd.status in ("generating", "queued", "planning", "needs_review"):
+                        lnd.status = _reset_cancelled_node_status(lnd)
+                        reset_empty_nodes.append(lnd)
             mark_empty_reverted = not has_remaining_pending_confirmations
             if mark_empty_reverted:
                 state["reverted"] = True
@@ -1095,6 +1118,17 @@ async def revert_run_changeset(
                         tm.metadata_json = mmeta
                         flag_modified(tm, "metadata_json")
             await db.commit()
+            for rnd in reset_empty_nodes:
+                await _safe_publish(
+                    locked_run.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=locked_run.canvas_id,
+                        run_id=locked_run.id,
+                        node_id=rnd.id,
+                        data={"status": rnd.status, "progress": 0, "message": "任务已随撤销取消"},
+                    ),
+                )
             for ctid, cnid in cancelled_task_notifications:
                 await _safe_publish(
                     locked_run.canvas_id,
