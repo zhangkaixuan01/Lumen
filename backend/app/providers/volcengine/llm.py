@@ -544,7 +544,7 @@ class VolcengineLLMProvider(LLMProvider):
                             else "\n".join(final_t_parts)
                         )
                     )
-                    if not text_out and incomplete_response is not None:
+                    if incomplete_response is not None:
                         inc_err = (
                             incomplete_response.get("error")
                             if isinstance(incomplete_response, dict)
@@ -564,40 +564,52 @@ class VolcengineLLMProvider(LLMProvider):
                             if inc_details is not None
                             else None
                         )
-                        detail_msg = ""
-                        inc_code: Any = None
-                        if inc_err is not None:
-                            e_code = (
-                                inc_err.get("code")
-                                if isinstance(inc_err, dict)
-                                else getattr(inc_err, "code", None)
-                            )
-                            e_msg = (
-                                inc_err.get("message")
-                                if isinstance(inc_err, dict)
-                                else getattr(inc_err, "message", None)
-                            )
-                            inc_code = e_code
-                            detail_msg = f"{e_code or ''}: {e_msg or ''}".strip(": ") or str(inc_err)
-                        elif inc_reason:
-                            inc_code = inc_reason
-                            detail_msg = str(inc_reason)
-                        elif inc_details:
-                            detail_msg = str(inc_details)
-                        if detail_msg:
+                        if (
+                            inc_err is not None
+                            or not text_out.strip()
+                            or str(inc_reason or "").strip().lower() == "content_filter"
+                        ):
+                            detail_msg = ""
+                            inc_code: Any = None
+                            if inc_err is not None:
+                                e_code = (
+                                    inc_err.get("code")
+                                    if isinstance(inc_err, dict)
+                                    else getattr(inc_err, "code", None)
+                                )
+                                e_msg = (
+                                    inc_err.get("message")
+                                    if isinstance(inc_err, dict)
+                                    else getattr(inc_err, "message", None)
+                                )
+                                inc_code = e_code
+                                detail_msg = f"{e_code or ''}: {e_msg or ''}".strip(": ") or str(
+                                    inc_err
+                                )
+                            elif inc_reason:
+                                inc_code = inc_reason
+                                detail_msg = str(inc_reason)
+                            elif inc_details:
+                                detail_msg = str(inc_details)
+                            if not detail_msg:
+                                detail_msg = "incomplete"
                             inc_rid = (
                                 _extract_vendor_request_id(incomplete_response)
                                 or stream_request_id
                                 or _extract_vendor_request_id(stream_resp)
                             )
-                            friendly = translate_volcengine_error(detail_msg, model_id=req.model_id)
+                            friendly = translate_volcengine_error(
+                                detail_msg, model_id=req.model_id
+                            )
                             if friendly is not None:
                                 already_translated = True
                                 raise _attach_stream_err_meta(
                                     friendly, request_id=inc_rid, code=inc_code
                                 )
                             raise _attach_stream_err_meta(
-                                RuntimeError(f"Volcengine Ark response incomplete: {detail_msg}"),
+                                RuntimeError(
+                                    f"Volcengine Ark response incomplete: {detail_msg}"
+                                ),
                                 request_id=inc_rid,
                                 code=inc_code,
                             )

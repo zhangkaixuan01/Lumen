@@ -1,17 +1,37 @@
-let studioPreloadPromise: Promise<unknown> | null = null;
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
+
+const preloadBag = getOrCreateDevSingleton<{
+  studioPreloadLoader: (() => Promise<unknown>) | null;
+  studioPreloadPromise: Promise<unknown> | null;
+}>('preloadStudio:bag', () => ({
+  studioPreloadLoader: null,
+  studioPreloadPromise: null,
+}));
+
+/**
+ * Registered once by `App.tsx` (which already owns the lazy `CanvasWorkspaceShell` import)
+ * so stores and helpers can trigger chunk warming without adding a reverse Vite HMR edge
+ * from UI components back into core Zustand stores.
+ */
+export function registerStudioPreloader(loader: () => Promise<unknown>): void {
+  preloadBag.studioPreloadLoader = loader;
+}
 
 /**
  * Warm the CanvasWorkspaceShell + InfiniteCanvas code-split bundle once so
  * clicking into any canvas transitions in 0ms without a lazy chunk waterfall.
  */
 export function preloadCanvasStudioChunks(): Promise<unknown> {
-  if (!studioPreloadPromise) {
-    studioPreloadPromise = import('@/components/layout/CanvasWorkspaceShell').catch((err) => {
-      studioPreloadPromise = null;
+  if (!preloadBag.studioPreloadLoader) {
+    return Promise.resolve(null);
+  }
+  if (!preloadBag.studioPreloadPromise) {
+    preloadBag.studioPreloadPromise = preloadBag.studioPreloadLoader().catch((err) => {
+      preloadBag.studioPreloadPromise = null;
       throw err;
     });
   }
-  return studioPreloadPromise;
+  return preloadBag.studioPreloadPromise;
 }
 
 /**
@@ -19,7 +39,7 @@ export function preloadCanvasStudioChunks(): Promise<unknown> {
  * while the user is browsing Home or Workspace.
  */
 export function scheduleIdleStudioPreload(): () => void {
-  if (typeof window === 'undefined' || studioPreloadPromise) {
+  if (typeof window === 'undefined' || preloadBag.studioPreloadPromise) {
     return () => {};
   }
   const win = window as Window & {

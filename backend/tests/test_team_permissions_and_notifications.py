@@ -1144,6 +1144,28 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
                 )
 
             monkeypatch.setattr("app.api.v1.events.stream_canvas_events", _fake_revoke_sse)
+            # While Carol still has live DB membership (e.g., re-invited after an old stream
+            # revocation event), P2-11 ignores the stale revocation frame instead of booting her.
+            carol_reinvited_sse = await client.get(
+                f"/api/v1/canvases/{owner_root_cid}/events", headers=h_carol
+            )
+            assert "canvas.access.revoked" not in carol_reinvited_sse.text
+            assert "撤权后绝密重命名" in carol_reinvited_sse.text
+
+            # When live DB access is actually revoked mid-stream, Carol receives the revocation
+            # frame and the stream closes BEFORE leaking subsequent frames.
+            from app.api.v1 import events as events_mod
+
+            orig_live_access = events_mod._has_live_canvas_access
+
+            async def _revoked_for_carol(db_dep, canvas_id, user_id, *, token_payload=None):
+                if user_id == carol_id and canvas_id == owner_root_cid:
+                    return False
+                return await orig_live_access(
+                    db_dep, canvas_id, user_id, token_payload=token_payload
+                )
+
+            monkeypatch.setattr(events_mod, "_has_live_canvas_access", _revoked_for_carol)
             carol_sse = await client.get(
                 f"/api/v1/canvases/{owner_root_cid}/events", headers=h_carol
             )
@@ -1155,6 +1177,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             )
             assert "canvas.access.revoked" not in owner_sse.text
             assert "撤权后绝密重命名" in owner_sse.text
+            monkeypatch.setattr(events_mod, "_has_live_canvas_access", orig_live_access)
 
             # 4. Cross-team `batch-zip`, asset listing/duplication, and `perception.py` isolation
             tiny_png_a = (

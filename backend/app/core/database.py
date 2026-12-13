@@ -122,6 +122,8 @@ async def release_readonly_tx(db: AsyncSession) -> bool:
     ):
         sync_sess = getattr(db, "sync_session", None)
         if sync_sess is not None:
+            if getattr(sync_sess, "expire_on_commit", False):
+                return False
             if getattr(sync_sess, "_trans_context_manager", None) is not None:
                 return False
             tx = sync_sess.get_transaction()

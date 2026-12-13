@@ -17,8 +17,7 @@ import {
 } from 'lucide-react';
 import {
   formatCostCny,
-  MODALITY_DOT_COLORS,
-  MODALITY_ICONS,
+  getModalityIcon,
 } from '@/components/chat/chatHelpers';
 import {
   estimateGenerationCostCny,
@@ -861,8 +860,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
             resolvedModality === 'audio'
               ? getShortNodeModelLabel(resolvedModality, effectiveModelSpec)
               : '';
-          const ModIcon = MODALITY_ICONS[resolvedModality];
-          const dotColor = MODALITY_DOT_COLORS[resolvedModality];
+          const ModIcon = getModalityIcon(resolvedModality);
           const checkboxDisabled = readOnly || isBusy || isLocked || isCascaded;
 
           return (
@@ -896,12 +894,8 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                   <Check className="h-3 w-3" strokeWidth={2.5} />
                 </button>
 
-                <span className="relative flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-control">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-control">
                   <ModIcon className="h-3 w-3 text-fg-muted" strokeWidth={1.75} />
-                  <span
-                    className="pointer-events-none absolute -right-0.5 -bottom-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-black/20"
-                    style={{ backgroundColor: dotColor }}
-                  />
                 </span>
 
                 <span

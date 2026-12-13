@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Float, ForeignKey, Index, Integer, String, Text, desc
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
 
+if TYPE_CHECKING:
+    from app.models.folder import CanvasFolder
+    from app.models.team import Team
+    from app.models.user import User
+
 
 class Canvas(TimestampMixin, Base):
     __tablename__ = "canvases"
+    __table_args__ = (
+        Index("ix_canvases_user_space_updated", "user_id", "space_type", desc("updated_at")),
+    )
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("cvs")
@@ -38,12 +46,35 @@ class Canvas(TimestampMixin, Base):
     settings: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
     nodes: Mapped[list[CanvasNode]] = relationship(
-        back_populates="canvas", cascade="all, delete-orphan"
+        back_populates="canvas",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     edges: Mapped[list[CanvasEdge]] = relationship(
         back_populates="canvas",
         cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
         order_by="CanvasEdge.created_at, CanvasEdge.id",
+    )
+    user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    team: Mapped[Team | None] = relationship(
+        "Team",
+        foreign_keys=[team_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    folder: Mapped[CanvasFolder | None] = relationship(
+        "CanvasFolder",
+        foreign_keys=[folder_id],
+        lazy="raise",
+        passive_deletes=True,
     )
 
 
@@ -76,11 +107,14 @@ class CanvasNode(TimestampMixin, Base):
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
-    canvas: Mapped[Canvas] = relationship(back_populates="nodes")
+    canvas: Mapped[Canvas] = relationship(back_populates="nodes", lazy="raise")
 
 
 class CanvasEdge(TimestampMixin, Base):
     __tablename__ = "canvas_edges"
+    __table_args__ = (
+        Index("ix_canvas_edges_canvas_created_id", "canvas_id", "created_at", "id"),
+    )
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("edg")
@@ -98,4 +132,19 @@ class CanvasEdge(TimestampMixin, Base):
     target_handle: Mapped[str | None] = mapped_column(String(64), nullable=True)
     edge_meta: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
-    canvas: Mapped[Canvas] = relationship(back_populates="edges")
+    canvas: Mapped[Canvas] = relationship(back_populates="edges", lazy="raise")
+    # Declare FK-backed relationships to `CanvasNode` (non-loading, passive on DB CASCADE)
+    # so SQLAlchemy's Unit-Of-Work topological sort ALWAYS inserts `canvas_nodes` BEFORE
+    # `canvas_edges` (and deletes `canvas_edges` BEFORE `canvas_nodes`) within a single flush/commit
+    # on strict-FK databases like PostgreSQL — even when scalar `source_node_id`/`target_node_id`
+    # are assigned without an intermediate `await db.flush()`.
+    source_node: Mapped[CanvasNode] = relationship(
+        foreign_keys=[source_node_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    target_node: Mapped[CanvasNode] = relationship(
+        foreign_keys=[target_node_id],
+        lazy="raise",
+        passive_deletes=True,
+    )

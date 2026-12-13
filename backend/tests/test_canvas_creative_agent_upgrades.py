@@ -535,6 +535,9 @@ async def test_lockfree_mixed_batch_studio_ops_vertical_rough_cut_and_lossless_r
 
     try:
         async with maker() as db:
+            usr = User(id="usr_1", username="u_stu_1", nickname="StuUser", password_hash="x")
+            db.add(usr)
+            await db.flush()
             cvs = Canvas(
                 id="c_stu",
                 user_id="usr_1",

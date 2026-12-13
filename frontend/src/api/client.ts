@@ -1,3 +1,5 @@
+import { safeStorageGet } from '@/lib/safeStorage';
+
 export { getClientId } from '@/lib/clientId';
 
 export const API_BASE = '/api/v1';
@@ -12,7 +14,7 @@ export function wsBaseUrl(): string {
 }
 
 export function authHeaders(extra?: Record<string, string>): Record<string, string> {
-  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+  const token = safeStorageGet(TOKEN_STORAGE_KEY);
   return {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...extra,
@@ -29,7 +31,7 @@ export async function parseErrorMessage(res: Response, fallback: string): Promis
   } else if (
     res.status === 401 &&
     typeof window !== 'undefined' &&
-    localStorage.getItem(TOKEN_STORAGE_KEY)
+    safeStorageGet(TOKEN_STORAGE_KEY)
   ) {
     const reqUrl = res.url || '';
     if (

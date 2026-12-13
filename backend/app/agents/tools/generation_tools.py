@@ -12,7 +12,7 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw
 from pydantic_ai import RunContext, ToolReturn
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
@@ -65,6 +65,7 @@ from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.task import TaskItem
 from app.models.thread import Message
+from app.storage.base import cleanup_orphan_storage_keys
 
 MAX_GENERATE_BATCH_ITEMS = 24
 MAX_NODE_AESTHETIC_REROLLS = 2
@@ -427,6 +428,7 @@ async def _maybe_inherit_spatial_annotation_mask(
     pending_cfg_mask_url: str | None = None,
     pending_cfg_mask_bbox: dict[str, Any] | None = None,
     pending_cfg_ephemeral: dict[str, Any] | None = None,
+    uploaded_keys_out: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Collect & union Circle-to-Agent or pending erase masks into an ephemeral payload (NEVER polluting `nd.config.params`)."""
     raw_p = raw_item.get("params") if isinstance(raw_item.get("params"), dict) else {}
@@ -633,6 +635,8 @@ async def _maybe_inherit_spatial_annotation_mask(
                         unioned_png, object_key=key, content_type="image/png"
                     )
                     final_mask_url = stored_m.public_url
+                    if uploaded_keys_out is not None and stored_m.object_key:
+                        uploaded_keys_out.append(stored_m.object_key)
                 except Exception:
                     final_mask_url = (
                         "data:image/png;base64,"
@@ -1030,114 +1034,136 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         if deps.generation_mode == "manual":
             updated_nodes: list[CanvasNode] = []
             manual_changesets: list[dict[str, Any]] = []
-            for raw, nd in resolved_items:
-                before_snap = _node_snapshot(nd)
-                cfg = dict(nd.config or {})
-                clean_cfg_p = dict(cfg.get("params") or {})
-                pending_cfg_mask_url_m = str(clean_cfg_p.pop("mask_url", None) or "").strip() or None
-                raw_cfg_bbox_m = clean_cfg_p.pop("mask_bbox_pct", None)
-                pending_cfg_mask_bbox_m = (
-                    dict(raw_cfg_bbox_m) if isinstance(raw_cfg_bbox_m, dict) else None
-                )
-                raw_cfg_ep_m = clean_cfg_p.pop("_ephemeral_inpaint", None)
-                pending_cfg_ep_m = dict(raw_cfg_ep_m) if isinstance(raw_cfg_ep_m, dict) else None
-                clean_cfg_p.pop("_explicit_character_ids", None)
-                clean_cfg_p.pop("draft_task_id", None)
-                raw_p_manual = raw.get("params")
-                merged_manual_p = {
-                    **clean_cfg_p,
-                    **(dict(raw_p_manual) if isinstance(raw_p_manual, dict) else {}),
-                }
-                if nd.node_type == "video" and isinstance(raw_p_manual, dict):
-                    sync_video_mode_params(merged_manual_p, raw_p_manual)
-                ep_manual = await _maybe_inherit_spatial_annotation_mask(
-                    nd=nd,
-                    raw_item=raw,
-                    merged_params=merged_manual_p,
-                    deps=deps,
-                    upstream_by_target=upstream_by_target,
-                    pending_cfg_mask_url=pending_cfg_mask_url_m,
-                    pending_cfg_mask_bbox=pending_cfg_mask_bbox_m,
-                    pending_cfg_ephemeral=pending_cfg_ep_m,
-                )
-                if nd.node_type == "audio":
-                    manual_m, manual_is_auto = _resolve_item_effective_model(
-                        raw,
-                        nd,
-                        merged_manual_p,
-                        ep_manual,
-                        item_has_explicit_chars=False,
-                        remaining_budget_cny=deps.cost.remaining_cny,
+            manual_mask_keys: list[str] = []
+            try:
+                for raw, nd in resolved_items:
+                    before_snap = _node_snapshot(nd)
+                    cfg = dict(nd.config or {})
+                    clean_cfg_p = dict(cfg.get("params") or {})
+                    pending_cfg_mask_url_m = (
+                        str(clean_cfg_p.pop("mask_url", None) or "").strip() or None
                     )
-                    eff_manual_prompt = _compute_effective_prompt(
-                        raw, nd, eff_model=manual_m, eff_params=merged_manual_p
+                    raw_cfg_bbox_m = clean_cfg_p.pop("mask_bbox_pct", None)
+                    pending_cfg_mask_bbox_m = (
+                        dict(raw_cfg_bbox_m) if isinstance(raw_cfg_bbox_m, dict) else None
                     )
-                    item_manual_cids = _resolve_item_character_ids(
-                        raw_item=raw,
-                        nd=nd,
-                        prompt_val=eff_manual_prompt,
-                        params_val=merged_manual_p,
-                        explicit_cids=explicit_cids,
-                        cards=eff_char_cards,
-                        batch_len=len(resolved_items),
+                    raw_cfg_ep_m = clean_cfg_p.pop("_ephemeral_inpaint", None)
+                    pending_cfg_ep_m = (
+                        dict(raw_cfg_ep_m) if isinstance(raw_cfg_ep_m, dict) else None
                     )
-                else:
-                    eff_manual_prompt = _compute_effective_prompt(
-                        raw, nd, eff_params=merged_manual_p
-                    )
-                    item_manual_cids = _resolve_item_character_ids(
-                        raw_item=raw,
-                        nd=nd,
-                        prompt_val=eff_manual_prompt,
-                        params_val=merged_manual_p,
-                        explicit_cids=explicit_cids,
-                        cards=eff_char_cards,
-                        batch_len=len(resolved_items),
-                    )
-                    manual_m, manual_is_auto = _resolve_item_effective_model(
-                        raw,
-                        nd,
-                        merged_manual_p,
-                        ep_manual,
-                        item_has_explicit_chars=bool(item_manual_cids),
-                        remaining_budget_cny=deps.cost.remaining_cny,
-                    )
-                manual_audio_task = (
-                    resolve_seed_audio_1_5_task(manual_m, merged_manual_p)
-                    if nd.node_type == "audio"
-                    else None
-                )
-                if manual_audio_task == "dubbing":
-                    cfg["prompt"] = ""
-                elif raw.get("prompt"):
-                    cfg["prompt"] = eff_manual_prompt
-                if manual_m:
-                    cfg["model"] = manual_m
-                    if manual_is_auto:
-                        cfg["model_source"] = "auto"
-                    else:
-                        cfg.pop("model_source", None)
-                if ep_manual:
-                    merged_manual_p["_ephemeral_inpaint"] = ep_manual
-                if item_manual_cids:
-                    merged_manual_p["_explicit_character_ids"] = list(item_manual_cids)
-                cfg["params"] = merged_manual_p
-                nd.config = cfg
-                nd.status = _reset_cancelled_node_status(nd)
-                nd.execution_mode = "manual"
-                flag_modified(nd, "config")
-                updated_nodes.append(nd)
-                manual_changesets.append(
-                    {
-                        "entry_id": new_changeset_entry_id(),
-                        "kind": "update_node",
-                        "node_id": nd.id,
-                        "title": nd.title,
-                        "before": before_snap,
-                        **({"tool_call_id": tc_id} if tc_id else {}),
+                    clean_cfg_p.pop("_explicit_character_ids", None)
+                    clean_cfg_p.pop("draft_task_id", None)
+                    raw_p_manual = raw.get("params")
+                    merged_manual_p = {
+                        **clean_cfg_p,
+                        **(dict(raw_p_manual) if isinstance(raw_p_manual, dict) else {}),
                     }
-                )
-            await db.commit()
+                    if nd.node_type == "video" and isinstance(raw_p_manual, dict):
+                        sync_video_mode_params(merged_manual_p, raw_p_manual)
+                    ep_manual = await _maybe_inherit_spatial_annotation_mask(
+                        nd=nd,
+                        raw_item=raw,
+                        merged_params=merged_manual_p,
+                        deps=deps,
+                        upstream_by_target=upstream_by_target,
+                        pending_cfg_mask_url=pending_cfg_mask_url_m,
+                        pending_cfg_mask_bbox=pending_cfg_mask_bbox_m,
+                        pending_cfg_ephemeral=pending_cfg_ep_m,
+                        uploaded_keys_out=manual_mask_keys,
+                    )
+                    if nd.node_type == "audio":
+                        manual_m, manual_is_auto = _resolve_item_effective_model(
+                            raw,
+                            nd,
+                            merged_manual_p,
+                            ep_manual,
+                            item_has_explicit_chars=False,
+                            remaining_budget_cny=deps.cost.remaining_cny,
+                        )
+                        eff_manual_prompt = _compute_effective_prompt(
+                            raw, nd, eff_model=manual_m, eff_params=merged_manual_p
+                        )
+                        item_manual_cids = _resolve_item_character_ids(
+                            raw_item=raw,
+                            nd=nd,
+                            prompt_val=eff_manual_prompt,
+                            params_val=merged_manual_p,
+                            explicit_cids=explicit_cids,
+                            cards=eff_char_cards,
+                            batch_len=len(resolved_items),
+                        )
+                    else:
+                        eff_manual_prompt = _compute_effective_prompt(
+                            raw, nd, eff_params=merged_manual_p
+                        )
+                        item_manual_cids = _resolve_item_character_ids(
+                            raw_item=raw,
+                            nd=nd,
+                            prompt_val=eff_manual_prompt,
+                            params_val=merged_manual_p,
+                            explicit_cids=explicit_cids,
+                            cards=eff_char_cards,
+                            batch_len=len(resolved_items),
+                        )
+                        manual_m, manual_is_auto = _resolve_item_effective_model(
+                            raw,
+                            nd,
+                            merged_manual_p,
+                            ep_manual,
+                            item_has_explicit_chars=bool(item_manual_cids),
+                            remaining_budget_cny=deps.cost.remaining_cny,
+                        )
+                    manual_audio_task = (
+                        resolve_seed_audio_1_5_task(manual_m, merged_manual_p)
+                        if nd.node_type == "audio"
+                        else None
+                    )
+                    if manual_audio_task == "dubbing":
+                        cfg["prompt"] = ""
+                    elif raw.get("prompt"):
+                        cfg["prompt"] = eff_manual_prompt
+                    if manual_m:
+                        cfg["model"] = manual_m
+                        if manual_is_auto:
+                            cfg["model_source"] = "auto"
+                        else:
+                            cfg.pop("model_source", None)
+                    if ep_manual:
+                        merged_manual_p["_ephemeral_inpaint"] = ep_manual
+                    if item_manual_cids:
+                        merged_manual_p["_explicit_character_ids"] = list(item_manual_cids)
+                    cfg["params"] = merged_manual_p
+                    nd.config = cfg
+                    nd.status = _reset_cancelled_node_status(nd)
+                    nd.execution_mode = "manual"
+                    flag_modified(nd, "config")
+                    updated_nodes.append(nd)
+                    manual_changesets.append(
+                        {
+                            "entry_id": new_changeset_entry_id(),
+                            "kind": "update_node",
+                            "node_id": nd.id,
+                            "title": nd.title,
+                            "before": before_snap,
+                            **({"tool_call_id": tc_id} if tc_id else {}),
+                        }
+                    )
+                await db.commit()
+            except BaseException as exc:
+                async def _cleanup_manual_fail() -> None:
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
+                    await cleanup_orphan_storage_keys(deps.storage, manual_mask_keys)
+
+                try:
+                    await asyncio.shield(asyncio.wait_for(_cleanup_manual_fail(), timeout=5.0))
+                except BaseException:
+                    pass
+                if isinstance(exc, Exception):
+                    return f"手动模式写入提示词与参数异常已回滚：{exc}"
+                raise
             for mc in manual_changesets:
                 mc_nd = next((u for u in updated_nodes if u.id == mc["node_id"]), None)
                 if mc_nd is not None:
@@ -1223,194 +1249,224 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         )
 
         batch_est = 0.0
+        batch_has_unpriced = False
+        inherited_mask_keys: list[str] = []
+        per_item_mask_keys: list[list[str]] = []
         per_item_est: list[float] = []
         merged_params_list: list[dict[str, Any]] = []
         ephemeral_inpaint_list: list[dict[str, Any] | None] = []
         resolved_models_list: list[tuple[str | None, bool]] = []
         item_prompts_list: list[str] = []
         item_cids_list: list[list[str]] = []
-        for raw, nd in resolved_items:
-            cfg = dict(nd.config or {})
-            clean_cfg_p = dict(cfg.get("params") or {})
-            pending_cfg_mask_url = str(clean_cfg_p.pop("mask_url", None) or "").strip() or None
-            raw_cfg_bbox = clean_cfg_p.pop("mask_bbox_pct", None)
-            pending_cfg_mask_bbox = dict(raw_cfg_bbox) if isinstance(raw_cfg_bbox, dict) else None
-            raw_cfg_ep = clean_cfg_p.pop("_ephemeral_inpaint", None)
-            pending_cfg_ep = dict(raw_cfg_ep) if isinstance(raw_cfg_ep, dict) else None
-            clean_cfg_p.pop("_explicit_character_ids", None)
-            clean_cfg_p.pop("draft_task_id", None)
-            raw_p = raw.get("params")
-            merged_p = {
-                **clean_cfg_p,
-                **(dict(raw_p) if isinstance(raw_p, dict) else {}),
-            }
-            if nd.node_type == "video" and isinstance(raw_p, dict):
-                sync_video_mode_params(merged_p, raw_p)
-            ep_inpaint = await _maybe_inherit_spatial_annotation_mask(
-                nd=nd,
-                raw_item=raw,
-                merged_params=merged_p,
-                deps=deps,
-                upstream_by_target=upstream_by_target,
-                pending_cfg_mask_url=pending_cfg_mask_url,
-                pending_cfg_mask_bbox=pending_cfg_mask_bbox,
-                pending_cfg_ephemeral=pending_cfg_ep,
-            )
-            rem_bgt = (
-                max(0.0, deps.cost.remaining_cny - batch_est)
-                if deps.cost.remaining_cny is not None
-                else None
-            )
-            if nd.node_type == "audio":
-                model_cand, model_is_auto = _resolve_item_effective_model(
-                    raw,
-                    nd,
-                    merged_p,
-                    ep_inpaint,
-                    item_has_explicit_chars=False,
-                    remaining_budget_cny=rem_bgt,
-                )
-                prompt_val_i = _compute_effective_prompt(
-                    raw, nd, eff_model=model_cand, eff_params=merged_p
-                )
-                item_cids_i = _resolve_item_character_ids(
-                    raw_item=raw,
+        try:
+            for raw, nd in resolved_items:
+                cfg = dict(nd.config or {})
+                clean_cfg_p = dict(cfg.get("params") or {})
+                pending_cfg_mask_url = str(clean_cfg_p.pop("mask_url", None) or "").strip() or None
+                raw_cfg_bbox = clean_cfg_p.pop("mask_bbox_pct", None)
+                pending_cfg_mask_bbox = dict(raw_cfg_bbox) if isinstance(raw_cfg_bbox, dict) else None
+                raw_cfg_ep = clean_cfg_p.pop("_ephemeral_inpaint", None)
+                pending_cfg_ep = dict(raw_cfg_ep) if isinstance(raw_cfg_ep, dict) else None
+                clean_cfg_p.pop("_explicit_character_ids", None)
+                clean_cfg_p.pop("draft_task_id", None)
+                raw_p = raw.get("params")
+                merged_p = {
+                    **clean_cfg_p,
+                    **(dict(raw_p) if isinstance(raw_p, dict) else {}),
+                }
+                if nd.node_type == "video" and isinstance(raw_p, dict):
+                    sync_video_mode_params(merged_p, raw_p)
+                item_mask_keys: list[str] = []
+                ep_inpaint = await _maybe_inherit_spatial_annotation_mask(
                     nd=nd,
-                    prompt_val=prompt_val_i,
-                    params_val=merged_p,
-                    explicit_cids=explicit_cids,
-                    cards=eff_char_cards,
-                    batch_len=len(resolved_items),
-                )
-            else:
-                prompt_val_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
-                item_cids_i = _resolve_item_character_ids(
                     raw_item=raw,
-                    nd=nd,
-                    prompt_val=prompt_val_i,
-                    params_val=merged_p,
-                    explicit_cids=explicit_cids,
-                    cards=eff_char_cards,
-                    batch_len=len(resolved_items),
+                    merged_params=merged_p,
+                    deps=deps,
+                    upstream_by_target=upstream_by_target,
+                    pending_cfg_mask_url=pending_cfg_mask_url,
+                    pending_cfg_mask_bbox=pending_cfg_mask_bbox,
+                    pending_cfg_ephemeral=pending_cfg_ep,
+                    uploaded_keys_out=item_mask_keys,
                 )
-                model_cand, model_is_auto = _resolve_item_effective_model(
-                    raw,
-                    nd,
-                    merged_p,
-                    ep_inpaint,
-                    item_has_explicit_chars=bool(item_cids_i),
-                    remaining_budget_cny=rem_bgt,
+                if item_mask_keys:
+                    inherited_mask_keys.extend(item_mask_keys)
+                per_item_mask_keys.append(item_mask_keys)
+                rem_bgt = (
+                    max(0.0, deps.cost.remaining_cny - batch_est)
+                    if deps.cost.remaining_cny is not None
+                    else None
                 )
-            item_prompts_list.append(prompt_val_i)
-            item_cids_list.append(item_cids_i)
-            merged_params_list.append(merged_p)
-            ephemeral_inpaint_list.append(ep_inpaint)
-            resolved_models_list.append((model_cand, model_is_auto))
-            est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, merged_p)
-            if unpriced:
-                deps.cost.has_unpriced = True
-            per_item_est.append(est)
-            batch_est += est
-
-        video_item_count = sum(1 for _, nd in resolved_items if nd.node_type == "video")
-        needs_approval = deps.generation_mode == "smart" and (
-            batch_est >= SMART_BATCH_COST_THRESHOLD_CNY
-            or video_item_count >= 2
-            or (video_item_count >= 1 and len(resolved_items) >= 3)
-            or (deps.unapproved_spent_cny + batch_est) > SMART_CUMULATIVE_FREE_CNY
-        )
-
-        # Eliminate `ask_specs` + `smart` double confirmation when user just confirmed specs in this turn!
-        if (
-            needs_approval
-            and deps.dispatched_generation_batches == 0
-            and deps.thread_id
-            and deps.cost.can_spend(batch_est)
-        ):
-            recent_thread_msgs = list(
-                (
-                    await db.scalars(
-                        select(Message)
-                        .where(
-                            Message.thread_id == deps.thread_id,
-                            Message.sender_role.in_(("user", "assistant")),
-                        )
-                        .order_by(Message.created_at.desc(), Message.id.desc())
-                        .limit(6)
+                if nd.node_type == "audio":
+                    model_cand, model_is_auto = _resolve_item_effective_model(
+                        raw,
+                        nd,
+                        merged_p,
+                        ep_inpaint,
+                        item_has_explicit_chars=False,
+                        remaining_budget_cny=rem_bgt,
                     )
-                ).all()
+                    prompt_val_i = _compute_effective_prompt(
+                        raw, nd, eff_model=model_cand, eff_params=merged_p
+                    )
+                    item_cids_i = _resolve_item_character_ids(
+                        raw_item=raw,
+                        nd=nd,
+                        prompt_val=prompt_val_i,
+                        params_val=merged_p,
+                        explicit_cids=explicit_cids,
+                        cards=eff_char_cards,
+                        batch_len=len(resolved_items),
+                    )
+                else:
+                    prompt_val_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
+                    item_cids_i = _resolve_item_character_ids(
+                        raw_item=raw,
+                        nd=nd,
+                        prompt_val=prompt_val_i,
+                        params_val=merged_p,
+                        explicit_cids=explicit_cids,
+                        cards=eff_char_cards,
+                        batch_len=len(resolved_items),
+                    )
+                    model_cand, model_is_auto = _resolve_item_effective_model(
+                        raw,
+                        nd,
+                        merged_p,
+                        ep_inpaint,
+                        item_has_explicit_chars=bool(item_cids_i),
+                        remaining_budget_cny=rem_bgt,
+                    )
+                item_prompts_list.append(prompt_val_i)
+                item_cids_list.append(item_cids_i)
+                merged_params_list.append(merged_p)
+                ephemeral_inpaint_list.append(ep_inpaint)
+                resolved_models_list.append((model_cand, model_is_auto))
+                est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, merged_p)
+                if unpriced:
+                    batch_has_unpriced = True
+                per_item_est.append(est)
+                batch_est += est
+
+            video_item_count = sum(1 for _, nd in resolved_items if nd.node_type == "video")
+            needs_approval = deps.generation_mode == "smart" and (
+                batch_est >= SMART_BATCH_COST_THRESHOLD_CNY
+                or video_item_count >= 2
+                or (video_item_count >= 1 and len(resolved_items) >= 3)
+                or (deps.unapproved_spent_cny + batch_est) > SMART_CUMULATIVE_FREE_CNY
             )
-            if recent_thread_msgs and recent_thread_msgs[0].sender_role == "user":
-                prev_asst = next(
-                    (m for m in recent_thread_msgs[1:] if m.sender_role == "assistant"),
-                    None,
+
+            # Eliminate `ask_specs` + `smart` double confirmation when user just confirmed specs in this turn!
+            if (
+                needs_approval
+                and deps.dispatched_generation_batches == 0
+                and deps.thread_id
+                and deps.cost.can_spend(batch_est)
+            ):
+                recent_thread_msgs = list(
+                    (
+                        await db.scalars(
+                            select(Message)
+                            .where(
+                                Message.thread_id == deps.thread_id,
+                                Message.sender_role.in_(("user", "assistant")),
+                            )
+                            .order_by(Message.created_at.desc(), Message.id.desc())
+                            .limit(6)
+                        )
+                    ).all()
                 )
-                if prev_asst is not None:
-                    prev_actions = list((prev_asst.metadata_json or {}).get("client_actions") or [])
-                    if any(
-                        isinstance(a, dict) and a.get("action") == "ask_specs"
-                        for a in prev_actions
+                if recent_thread_msgs and recent_thread_msgs[0].sender_role == "user":
+                    prev_asst = next(
+                        (m for m in recent_thread_msgs[1:] if m.sender_role == "assistant"),
+                        None,
+                    )
+                    if prev_asst is not None:
+                        prev_actions = list(
+                            (prev_asst.metadata_json or {}).get("client_actions") or []
+                        )
+                        if any(
+                            isinstance(a, dict) and a.get("action") == "ask_specs"
+                            for a in prev_actions
+                        ):
+                            needs_approval = False
+
+            # Only enforce full-batch upfront credential & budget rejection when NOT parking in selective `waiting_approval`
+            if not needs_approval:
+                if not deps.allow_sandbox:
+                    missing_msgs: list[str] = []
+                    for (_, nd), (eff_m, _) in zip(
+                        resolved_items, resolved_models_list, strict=False
                     ):
-                        needs_approval = False
-
-        # Only enforce full-batch upfront credential & budget rejection when NOT parking in selective `waiting_approval`
-        if not needs_approval:
-            if not deps.allow_sandbox:
-                missing_msgs: list[str] = []
-                for (_, nd), (eff_m, _) in zip(resolved_items, resolved_models_list, strict=False):
-                    try:
-                        assert_registry_can_generate(
-                            deps.models,
-                            modality=nd.node_type,
-                            requires_agent=False,
-                            model_spec=eff_m,
+                        try:
+                            assert_registry_can_generate(
+                                deps.models,
+                                modality=nd.node_type,
+                                requires_agent=False,
+                                model_spec=eff_m,
+                            )
+                        except RuntimeError as exc:
+                            if str(exc) not in missing_msgs:
+                                missing_msgs.append(str(exc))
+                    if missing_msgs:
+                        await emit_step(
+                            deps,
+                            tool="generate",
+                            summary="缺少对应模态 API Key，已保留节点与提示词",
+                            node_ids=[nd.id for _, nd in resolved_items],
+                            status="error",
+                            tool_call_id=tc_id,
                         )
-                    except RuntimeError as exc:
-                        if str(exc) not in missing_msgs:
-                            missing_msgs.append(str(exc))
-                if missing_msgs:
-                    await emit_step(
-                        deps,
-                        tool="generate",
-                        summary="缺少对应模态 API Key，已保留节点与提示词",
-                        node_ids=[nd.id for _, nd in resolved_items],
-                        status="error",
-                        tool_call_id=tc_id,
-                    )
-                    if not any(a.get("action") == "open_settings" for a in deps.client_actions):
-                        deps.client_actions.append(
-                            {
-                                "action": "open_settings",
-                                "node_ids": [],
-                                "label": "去个人设置配置 API Key",
-                            }
-                        )
-                        await _safe_publish(
-                            deps.canvas_id,
-                            CanvasEvent(
-                                type="agent.client_action",
-                                canvas_id=deps.canvas_id,
-                                run_id=deps.run_id or None,
-                                thread_id=deps.thread_id,
-                                data={
-                                    "run_id": deps.run_id,
+                        if not any(
+                            a.get("action") == "open_settings" for a in deps.client_actions
+                        ):
+                            deps.client_actions.append(
+                                {
                                     "action": "open_settings",
+                                    "node_ids": [],
                                     "label": "去个人设置配置 API Key",
-                                },
-                            ),
+                                }
+                            )
+                            await _safe_publish(
+                                deps.canvas_id,
+                                CanvasEvent(
+                                    type="agent.client_action",
+                                    canvas_id=deps.canvas_id,
+                                    run_id=deps.run_id or None,
+                                    thread_id=deps.thread_id,
+                                    data={
+                                        "run_id": deps.run_id,
+                                        "action": "open_settings",
+                                        "label": "去个人设置配置 API Key",
+                                    },
+                                ),
+                            )
+                        await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+                        return (
+                            "无法派发生成（缺少密钥）："
+                            + "；".join(missing_msgs)
+                            + "。画布节点与提示词均已保留，请提示用户前往个人设置配置对应 Key 后点击节点生成。"
                         )
-                    return (
-                        "无法派发生成（缺少密钥）："
-                        + "；".join(missing_msgs)
-                        + "。画布节点与提示词均已保留，请提示用户前往个人设置配置对应 Key 后点击节点生成。"
-                    )
 
-            if not deps.cost.can_spend(batch_est):
-                rem = deps.cost.remaining_cny or 0.0
-                return (
-                    f"预算不足，已拒绝派发本批生成（本批预估约 ¥{batch_est:.2f}，当前剩余预算约 ¥{rem:.2f}，"
-                    f"单次上限 ¥{deps.cost.budget_cny:.2f}）。请告知用户可调高预算上限或缩减生成数量。"
-                )
+                if not deps.cost.can_spend(batch_est):
+                    await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+                    rem = deps.cost.remaining_cny or 0.0
+                    return (
+                        f"预算不足，已拒绝派发本批生成（本批预估约 ¥{batch_est:.2f}，当前剩余预算约 ¥{rem:.2f}，"
+                        f"单次上限 ¥{deps.cost.budget_cny:.2f}）。请告知用户可调高预算上限或缩减生成数量。"
+                    )
+        except BaseException:
+            async def _cleanup_pre_gen_fail() -> None:
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+                await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+
+            try:
+                await asyncio.shield(asyncio.wait_for(_cleanup_pre_gen_fail(), timeout=5.0))
+            except BaseException:
+                pass
+            raise
 
         node_to_task: dict[str, TaskItem] = {}
         created_tasks: list[TaskItem] = []
@@ -1550,6 +1606,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         continue
                     if dep_nid == nd.id:
                         await db.rollback()
+                        await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
                         return f"无法派发生成：节点「{nd.title}」禁止依赖自身。"
                     if dep_nid in node_to_task:
                         dep_ids.append(node_to_task[dep_nid].id)
@@ -1649,6 +1706,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
             if _has_dag_cycle(created_tasks):
                 await db.rollback()
+                await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
                 return "无法派发生成：检测到 depends_on 循环依赖，请调整节点间的先后依赖关系。"
 
             # Re-check cross-batch dependencies right before commit!
@@ -1673,19 +1731,47 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             if not needs_approval:
                 for rt in root_tasks:
                     rt.status = "ready"
-                deps.cost.reserved_cny = round(deps.cost.reserved_cny + batch_est, 6)
-                if deps.generation_mode == "smart":
-                    deps.unapproved_spent_cny = round(
-                        deps.unapproved_spent_cny + batch_est, 6
-                    )
 
-            for r_nid, r_cnt in pending_reroll_increments.items():
-                deps.node_aesthetic_reroll_counts[r_nid] = r_cnt
-            deps.dispatched_generation_batches += 1
             await db.commit()
+        except asyncio.CancelledError:
+            async def _cleanup_gen_cancel() -> None:
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+                await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+
+            try:
+                await asyncio.shield(asyncio.wait_for(_cleanup_gen_cancel(), timeout=5.0))
+            except BaseException:
+                pass
+            raise
         except Exception as exc:
             await db.rollback()
+            await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
             return f"派发生成任务异常已回滚：{exc}"
+
+        prev_has_unpriced = bool(deps.cost.has_unpriced)
+        prev_reroll_counts = dict(deps.node_aesthetic_reroll_counts)
+        prev_changeset_len = len(deps.changeset)
+        est_by_task_id = {
+            t.id: est for t, est in zip(created_tasks, per_item_est, strict=False)
+        }
+        mask_keys_by_task_id = {
+            t.id: mkeys for t, mkeys in zip(created_tasks, per_item_mask_keys, strict=False)
+        }
+
+        if batch_has_unpriced:
+            deps.cost.has_unpriced = True
+        if not needs_approval:
+            deps.cost.reserved_cny = round(deps.cost.reserved_cny + batch_est, 6)
+            if deps.generation_mode == "smart":
+                deps.unapproved_spent_cny = round(
+                    deps.unapproved_spent_cny + batch_est, 6
+                )
+        for r_nid, r_cnt in pending_reroll_increments.items():
+            deps.node_aesthetic_reroll_counts[r_nid] = r_cnt
+        deps.dispatched_generation_batches += 1
 
         for gc in new_gen_changesets:
             gc_nid = gc.get("node_id")
@@ -1817,36 +1903,232 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             )
             return smart_out
 
+        enqueued_root_ids: list[str] = []
         try:
             pool = await get_arq_pool()
             for rt in root_tasks:
                 await pool.enqueue_job("job_execute_generation_task", rt.id, _job_id=f"gen_{rt.id}")
-        except Exception as exc:
-            if not deps.allow_sandbox:
-                for t in created_tasks:
-                    t.status = "failed"
-                    t.error_message = f"任务队列入队失败: {exc}"
-                for nd in updated_nodes_sse:
-                    nd.status = "failed"
-                deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - batch_est), 6)
-                if deps.generation_mode == "smart":
-                    deps.unapproved_spent_cny = round(
-                        max(0.0, deps.unapproved_spent_cny - batch_est), 6
-                    )
-                created_set = {t.id for t in created_tasks}
-                deps.active_generation_task_ids = [
-                    tid for tid in deps.active_generation_task_ids if tid not in created_set
-                ]
-                if tc_id:
-                    deps.executed_tool_calls.pop(tc_id, None)
-                await db.commit()
-                if deps.run_id:
-                    from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
+                enqueued_root_ids.append(rt.id)
+        except BaseException as exc:
+            is_cancelled = isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception)
+            if not is_cancelled and deps.allow_sandbox:
+                pass
+            else:
+                err_msg = (
+                    "任务队列入队已取消"
+                    if isinstance(exc, asyncio.CancelledError)
+                    else f"任务队列入队失败: {exc}"
+                )
 
-                    await _persist_run_state(
-                        deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
+                async def _rollback_enqueue_failure() -> None:
+                    for enq_tid in enqueued_root_ids:
+                        try:
+                            await set_task_cancelled(enq_tid)
+                        except Exception:
+                            pass
+
+                    created_task_meta: list[tuple[str, str | None]] = [
+                        (t.id, t.target_node_id) for t in created_tasks
+                    ]
+                    created_ids = [tid for tid, _ in created_task_meta]
+                    actually_failed_ids: set[str] = set()
+                    failed_nodes_sse: list[CanvasNode] = []
+                    failed_task_sse_targets: list[tuple[str, str | None]] = []
+                    try:
+                        if created_ids:
+                            upd_res = await db.execute(
+                                update(TaskItem)
+                                .where(
+                                    TaskItem.id.in_(created_ids),
+                                    TaskItem.status.in_(("pending", "ready")),
+                                )
+                                .values(status="failed", error_message=err_msg)
+                                .returning(TaskItem.id)
+                                .execution_options(synchronize_session=False)
+                            )
+                            actually_failed_ids = {str(row[0]) for row in upd_res.all()}
+                        failed_task_sse_targets = [
+                            (tid, nid)
+                            for tid, nid in created_task_meta
+                            if tid in actually_failed_ids
+                        ]
+                        failed_node_ids = list(
+                            dict.fromkeys(
+                                nid for _, nid in failed_task_sse_targets if nid
+                            )
+                        )
+                        if failed_node_ids:
+                            nd_upd = await db.execute(
+                                update(CanvasNode)
+                                .where(
+                                    CanvasNode.canvas_id == deps.canvas_id,
+                                    CanvasNode.id.in_(failed_node_ids),
+                                    CanvasNode.status == "queued",
+                                )
+                                .values(status="failed")
+                                .returning(CanvasNode.id)
+                                .execution_options(synchronize_session=False)
+                            )
+                            actually_failed_nids = [str(row[0]) for row in nd_upd.all()]
+                            if actually_failed_nids:
+                                failed_nodes_sse = list(
+                                    (
+                                        await db.scalars(
+                                            select(CanvasNode)
+                                            .where(
+                                                CanvasNode.canvas_id == deps.canvas_id,
+                                                CanvasNode.id.in_(actually_failed_nids),
+                                            )
+                                            .execution_options(populate_existing=True)
+                                        )
+                                    ).all()
+                                )
+                        await db.commit()
+                    except Exception:
+                        try:
+                            await db.rollback()
+                        except Exception:
+                            pass
+                        raise
+
+                    for (tid, _), t in zip(created_task_meta, created_tasks, strict=False):
+                        if tid in actually_failed_ids:
+                            try:
+                                db.expire(t)
+                            except Exception:
+                                pass
+
+                    all_failed = len(actually_failed_ids) == len(created_ids)
+                    failed_refund = round(
+                        sum(est_by_task_id.get(tid, 0.0) for tid in actually_failed_ids), 6
                     )
-                await _emit_cost(deps)
+                    if failed_refund > 0:
+                        deps.cost.reserved_cny = round(
+                            max(0.0, deps.cost.reserved_cny - failed_refund), 6
+                        )
+                        if deps.generation_mode == "smart":
+                            deps.unapproved_spent_cny = round(
+                                max(0.0, deps.unapproved_spent_cny - failed_refund), 6
+                            )
+                    if all_failed:
+                        deps.cost.has_unpriced = prev_has_unpriced
+                        deps.dispatched_generation_batches = max(
+                            0, deps.dispatched_generation_batches - 1
+                        )
+                        deps.node_aesthetic_reroll_counts = dict(prev_reroll_counts)
+                        del deps.changeset[prev_changeset_len:]
+                    else:
+                        surviving_nids = {
+                            nid
+                            for tid, nid in created_task_meta
+                            if tid not in actually_failed_ids and nid
+                        }
+                        for r_nid in pending_reroll_increments:
+                            if r_nid not in surviving_nids:
+                                if r_nid in prev_reroll_counts:
+                                    deps.node_aesthetic_reroll_counts[r_nid] = prev_reroll_counts[
+                                        r_nid
+                                    ]
+                                else:
+                                    deps.node_aesthetic_reroll_counts.pop(r_nid, None)
+                        failed_cs_eids = {
+                            cs.get("entry_id")
+                            for cs in new_gen_changesets
+                            if cs.get("task_id") in actually_failed_ids
+                        }
+                        if failed_cs_eids:
+                            deps.changeset = [
+                                cs
+                                for cs in deps.changeset
+                                if cs.get("entry_id") not in failed_cs_eids
+                            ]
+
+                    if actually_failed_ids:
+                        deps.active_generation_task_ids = [
+                            tid
+                            for tid in deps.active_generation_task_ids
+                            if tid not in actually_failed_ids
+                        ]
+                        rem_cs_ids = getattr(deps, "removed_changeset_task_ids", None)
+                        if isinstance(rem_cs_ids, set):
+                            rem_cs_ids.update(actually_failed_ids)
+                        else:
+                            deps.removed_changeset_task_ids = set(actually_failed_ids)
+                    if tc_id and all_failed:
+                        deps.executed_tool_calls.pop(tc_id, None)
+
+                    keys_to_clean = (
+                        inherited_mask_keys
+                        if all_failed
+                        else [
+                            k
+                            for tid in actually_failed_ids
+                            for k in mask_keys_by_task_id.get(tid, ())
+                        ]
+                    )
+                    await cleanup_orphan_storage_keys(deps.storage, keys_to_clean)
+
+                    if deps.run_id:
+                        from app.orchestration.lease import (
+                            _coerce_lease_epoch,
+                            _persist_run_state,
+                        )
+
+                        try:
+                            await _persist_run_state(
+                                deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
+                            )
+                        except Exception:
+                            pass
+
+                    if failed_nodes_sse:
+                        await _safe_publish(
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="canvas.patch",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                thread_id=deps.thread_id,
+                                data={
+                                    "actor": "agent",
+                                    "run_id": deps.run_id,
+                                    "nodes": [
+                                        serialize_node_for_sse(n) for n in failed_nodes_sse
+                                    ],
+                                    "edges": [],
+                                },
+                            ),
+                        )
+                    for ftid, fnid in failed_task_sse_targets:
+                        await _safe_publish(
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="task.item.updated",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                node_id=fnid,
+                                data={
+                                    "task_id": ftid,
+                                    "status": "failed",
+                                    "progress": 0,
+                                    "error": err_msg,
+                                },
+                            ),
+                        )
+                    await _emit_cost(deps)
+
+                if is_cancelled:
+                    try:
+                        await asyncio.shield(
+                            asyncio.wait_for(_rollback_enqueue_failure(), timeout=5.0)
+                        )
+                    except BaseException:
+                        pass
+                    raise
+                try:
+                    await _rollback_enqueue_failure()
+                except Exception as rb_exc:
+                    return f"派发生成任务到后台队列失败（回滚异常: {rb_exc}）：{exc}"
                 return f"派发生成任务到后台队列失败（已退回预留预算）：{exc}"
 
         await emit_step(
@@ -2041,29 +2323,6 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
         )
         if not target_ids:
             return _with_reminder("当前没有可取消的生成任务。")
-        all_run_rows = list(
-            (
-                await db.scalars(
-                    select(TaskItem)
-                    .where(
-                        TaskItem.run_id == deps.run_id,
-                        TaskItem.canvas_id == deps.canvas_id,
-                    )
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
-        cancel_set = set(target_ids)
-        changed = True
-        while changed:
-            changed = False
-            for r in all_run_rows:
-                if r.id not in cancel_set and any(
-                    d in cancel_set for d in list(r.depends_on or [])
-                ):
-                    cancel_set.add(r.id)
-                    changed = True
-
         cancelled_n = 0
         running_n = 0
         refund = 0.0
@@ -2078,119 +2337,197 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
             if cs.get("kind") == "generate" and cs.get("task_id"):
                 before_gen_by_task[str(cs["task_id"])] = cs
 
-        target_nids_to_cancel = list(
-            {
-                r.target_node_id
-                for r in all_run_rows
-                if r.id in cancel_set and r.status in ("pending", "ready") and r.target_node_id
-            }
-        )
-        cancel_nodes_by_id: dict[str, CanvasNode] = {}
-        if target_nids_to_cancel:
-            cancel_nodes_by_id = {
-                n.id: n
-                for n in (
-                    await db.scalars(
-                        select(CanvasNode).where(
-                            CanvasNode.canvas_id == deps.canvas_id,
-                            CanvasNode.id.in_(target_nids_to_cancel),
-                        )
-                    )
-                ).all()
-            }
-
-        for r in all_run_rows:
-            if r.id not in cancel_set:
-                continue
-            if r.status in ("pending", "ready"):
-                r.status = "cancelled"
-                cancelled_n += 1
-                cancelled_tids.add(r.id)
-                try:
-                    await set_task_cancelled(r.id)
-                except Exception:
-                    pass
-                pl = dict(r.result_payload or {})
-                for ceid in list(pl.get("created_edge_ids") or []):
-                    if str(ceid or "").strip():
-                        auto_edge_ids_to_rollback.add(str(ceid).strip())
-                if not pl.get("awaiting_approval") and not pl.get("refunded"):
-                    est_val = _safe_float(pl.get("estimated_cny"), 0.0)
-                    refund += est_val
-                    if bool(pl.get("counted_unapproved")):
-                        unapproved_refund += est_val
-                    pl["refunded"] = True
-                    r.result_payload = pl
-                    flag_modified(r, "result_payload")
-                if r.target_node_id:
-                    nd = cancel_nodes_by_id.get(r.target_node_id)
-                    if (
-                        nd
-                        and nd.canvas_id == deps.canvas_id
-                        and nd.status in ("queued", "needs_review")
-                    ):
-                        cs_before = before_gen_by_task.get(r.id) or {}
-                        if isinstance(cs_before.get("before_config"), dict):
-                            nd.config = copy.deepcopy(cs_before["before_config"])
-                            flag_modified(nd, "config")
-                        b_st = str(cs_before.get("before_status") or "").strip().lower()
-                        if b_st in ("idle", "done", "failed"):
-                            nd.status = b_st
-                        else:
-                            nd.status = _reset_cancelled_node_status(nd)
-                        if nd.id not in restored_node_ids_seen:
-                            restored_node_ids_seen.add(nd.id)
-                            restored_nodes_sse.append(nd)
-                        await _safe_publish(
-                            deps.canvas_id,
-                            CanvasEvent(
-                                type="node.status",
-                                canvas_id=deps.canvas_id,
-                                run_id=deps.run_id or None,
-                                node_id=nd.id,
-                                data={"status": nd.status, "progress": 0, "message": "已取消生成"},
-                            ),
-                        )
-                await _safe_publish(
-                    deps.canvas_id,
-                    CanvasEvent(
-                        type="task.item.updated",
-                        canvas_id=deps.canvas_id,
-                        run_id=deps.run_id or None,
-                        node_id=r.target_node_id,
-                        data={"task_id": r.id, "status": "cancelled", "progress": 0},
-                    ),
+        buffered_sse_events: list[CanvasEvent] = []
+        removed_auto_edge_ids: list[str] = []
+        all_run_rows: list[TaskItem] = []
+        try:
+            is_pg = bool(
+                db.bind is not None
+                and getattr(db.bind.dialect, "name", "") == "postgresql"
+            )
+            run_tasks_stmt = (
+                select(TaskItem)
+                .where(
+                    TaskItem.run_id == deps.run_id,
+                    TaskItem.canvas_id == deps.canvas_id,
                 )
-            elif r.status == "running":
-                running_n += 1
+                .order_by(TaskItem.id.asc())
+                .execution_options(populate_existing=True)
+            )
+            if is_pg:
+                run_tasks_stmt = run_tasks_stmt.with_for_update()
+            all_run_rows = list((await db.scalars(run_tasks_stmt)).all())
+            cancel_set = set(target_ids)
+            changed = True
+            while changed:
+                changed = False
+                for r in all_run_rows:
+                    if r.id not in cancel_set and any(
+                        d in cancel_set for d in list(r.depends_on or [])
+                    ):
+                        cancel_set.add(r.id)
+                        changed = True
 
-        # Collect any auto-created dependency edges also recorded in `deps.changeset`
-        if cancelled_tids and deps.changeset:
-            for cs in deps.changeset:
-                if cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids:
-                    for ceid in list(cs.get("created_edge_ids") or []):
+            target_nids_to_cancel = list(
+                {
+                    r.target_node_id
+                    for r in all_run_rows
+                    if r.id in cancel_set
+                    and r.status in ("pending", "ready")
+                    and r.target_node_id
+                }
+            )
+            cancel_nodes_by_id: dict[str, CanvasNode] = {}
+            if target_nids_to_cancel:
+                cancel_nodes_by_id = {
+                    n.id: n
+                    for n in (
+                        await db.scalars(
+                            select(CanvasNode)
+                            .where(
+                                CanvasNode.canvas_id == deps.canvas_id,
+                                CanvasNode.id.in_(target_nids_to_cancel),
+                            )
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                }
+
+            for r in all_run_rows:
+                if r.id not in cancel_set:
+                    continue
+                if r.status in ("pending", "ready"):
+                    pl = dict(r.result_payload or {})
+                    item_refund = 0.0
+                    item_unapproved_refund = 0.0
+                    if not pl.get("awaiting_approval") and not pl.get("refunded"):
+                        est_val = _safe_float(pl.get("estimated_cny"), 0.0)
+                        item_refund = est_val
+                        if bool(pl.get("counted_unapproved")):
+                            item_unapproved_refund = est_val
+                        pl["refunded"] = True
+                    upd_res = await db.execute(
+                        update(TaskItem)
+                        .where(
+                            TaskItem.id == r.id,
+                            TaskItem.status.in_(("pending", "ready")),
+                        )
+                        .values(
+                            status="cancelled",
+                            progress=0,
+                            error_message="已由 Agent 取消",
+                            result_payload=pl,
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    if (upd_res.rowcount or 0) != 1:
+                        fresh_st = await db.scalar(
+                            select(TaskItem.status).where(TaskItem.id == r.id)
+                        )
+                        if fresh_st == "running":
+                            running_n += 1
+                        continue
+                    cancelled_n += 1
+                    cancelled_tids.add(r.id)
+                    refund += item_refund
+                    unapproved_refund += item_unapproved_refund
+                    for ceid in list(pl.get("created_edge_ids") or []):
                         if str(ceid or "").strip():
                             auto_edge_ids_to_rollback.add(str(ceid).strip())
-                elif cs.get("kind") == "create_edge" and cs.get("task_id") in cancelled_tids:
-                    ceid = str(cs.get("edge_id") or "").strip()
-                    if ceid:
-                        auto_edge_ids_to_rollback.add(ceid)
-
-        removed_auto_edge_ids: list[str] = []
-        if auto_edge_ids_to_rollback:
-            rollback_edges = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(
-                            CanvasEdge.canvas_id == deps.canvas_id,
-                            CanvasEdge.id.in_(list(auto_edge_ids_to_rollback)),
+                    if r.target_node_id:
+                        nd = cancel_nodes_by_id.get(r.target_node_id)
+                        if (
+                            nd
+                            and nd.canvas_id == deps.canvas_id
+                            and nd.status in ("queued", "needs_review")
+                        ):
+                            cs_before = before_gen_by_task.get(r.id) or {}
+                            if isinstance(cs_before.get("before_config"), dict):
+                                nd.config = copy.deepcopy(cs_before["before_config"])
+                                flag_modified(nd, "config")
+                            b_st = str(cs_before.get("before_status") or "").strip().lower()
+                            if b_st in ("idle", "done", "failed"):
+                                nd.status = b_st
+                            else:
+                                nd.status = _reset_cancelled_node_status(nd)
+                            if nd.id not in restored_node_ids_seen:
+                                restored_node_ids_seen.add(nd.id)
+                                restored_nodes_sse.append(nd)
+                            buffered_sse_events.append(
+                                CanvasEvent(
+                                    type="node.status",
+                                    canvas_id=deps.canvas_id,
+                                    run_id=deps.run_id or None,
+                                    node_id=nd.id,
+                                    data={
+                                        "status": nd.status,
+                                        "progress": 0,
+                                        "message": "已取消生成",
+                                    },
+                                )
+                            )
+                    buffered_sse_events.append(
+                        CanvasEvent(
+                            type="task.item.updated",
+                            canvas_id=deps.canvas_id,
+                            run_id=deps.run_id or None,
+                            node_id=r.target_node_id,
+                            data={"task_id": r.id, "status": "cancelled", "progress": 0},
                         )
                     )
-                ).all()
-            )
-            for ed in rollback_edges:
-                await db.delete(ed)
-                removed_auto_edge_ids.append(ed.id)
+                elif r.status == "running":
+                    running_n += 1
+
+            # Collect any auto-created dependency edges also recorded in `deps.changeset`
+            if cancelled_tids and deps.changeset:
+                for cs in deps.changeset:
+                    if cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids:
+                        for ceid in list(cs.get("created_edge_ids") or []):
+                            if str(ceid or "").strip():
+                                auto_edge_ids_to_rollback.add(str(ceid).strip())
+                    elif cs.get("kind") == "create_edge" and cs.get("task_id") in cancelled_tids:
+                        ceid = str(cs.get("edge_id") or "").strip()
+                        if ceid:
+                            auto_edge_ids_to_rollback.add(ceid)
+
+            if auto_edge_ids_to_rollback:
+                rollback_edges = list(
+                    (
+                        await db.scalars(
+                            select(CanvasEdge).where(
+                                CanvasEdge.canvas_id == deps.canvas_id,
+                                CanvasEdge.id.in_(list(auto_edge_ids_to_rollback)),
+                            )
+                        )
+                    ).all()
+                )
+                for ed in rollback_edges:
+                    await db.delete(ed)
+                    removed_auto_edge_ids.append(ed.id)
+
+            await db.commit()
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(asyncio.wait_for(db.rollback(), timeout=5.0))
+            except BaseException:
+                pass
+            raise
+        except Exception as exc:
+            await db.rollback()
+            return _with_reminder(f"取消生成任务异常已回滚：{exc}")
+
+        for r in all_run_rows:
+            if r.id in cancelled_tids:
+                try:
+                    db.expire(r)
+                except Exception:
+                    pass
+
+        for ctid in cancelled_tids:
+            try:
+                await set_task_cancelled(ctid)
+            except Exception:
+                pass
 
         if cancelled_tids:
             deps.active_generation_task_ids = [
@@ -2228,8 +2565,11 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
             )
         if refund > 0:
             deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - refund), 6)
+
+        for ev in buffered_sse_events:
+            await _safe_publish(deps.canvas_id, ev)
+        if refund > 0:
             await _emit_cost(deps)
-        await db.commit()
         if restored_nodes_sse:
             await _safe_publish(
                 deps.canvas_id,

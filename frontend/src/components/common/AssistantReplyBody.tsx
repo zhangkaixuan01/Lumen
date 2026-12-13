@@ -11,7 +11,7 @@ import {
 } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Layers } from 'lucide-react';
+import { FileText, Image as ImageIcon, Layers, Music, Video } from 'lucide-react';
 import {
   MarkdownCodeBlock,
   MarkdownTableBlock,
@@ -24,11 +24,11 @@ import type { EntityLinkItem, LumenNode, NodeModality } from '@/types/canvas';
 
 const REMARK_PLUGINS = [remarkGfm];
 
-const MODALITY_DOT_COLORS: Record<NodeModality, string> = {
-  text: 'var(--lm-mod-text)',
-  image: 'var(--lm-mod-image)',
-  video: 'var(--lm-mod-video)',
-  audio: 'var(--lm-mod-audio)',
+const MODALITY_PILL_ICONS: Record<NodeModality, typeof ImageIcon> = {
+  text: FileText,
+  image: ImageIcon,
+  video: Video,
+  audio: Music,
 };
 
 const GROUP_DOT_COLORS: Record<string, string> = {
@@ -88,7 +88,7 @@ function renderNodePill(
   }
   const thumb = nd.data.output?.thumbnail_url || nd.data.output?.url || '';
   const showImg = nd.data.modality === 'image' && Boolean(thumb);
-  const dotColor = MODALITY_DOT_COLORS[nd.data.modality];
+  const ModIcon = MODALITY_PILL_ICONS[nd.data.modality] ?? FileText;
   return (
     <button
       key={key}
@@ -97,12 +97,10 @@ function renderNodePill(
       onClick={() => onFocusNode(nd.id)}
       className="mx-0.5 inline-flex h-[22px] items-center gap-1.5 rounded-[6px] border border-line bg-control px-2 align-middle text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer"
     >
-      <span
-        className="h-1.5 w-1.5 shrink-0 rounded-full"
-        style={{ backgroundColor: dotColor }}
-      />
-      {showImg && (
+      {showImg ? (
         <img src={thumb} alt="" className="h-3.5 w-3.5 shrink-0 rounded-[3px] object-cover" />
+      ) : (
+        <ModIcon className="h-3 w-3 shrink-0 text-fg-muted" strokeWidth={1.75} />
       )}
       <span className="max-w-[140px] truncate">{nd.data.title}</span>
     </button>

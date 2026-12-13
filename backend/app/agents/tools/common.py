@@ -133,30 +133,47 @@ def format_spatial_annotation_loc(ann: dict[str, Any]) -> str:
 
 
 async def _drain_steers_suffix(deps: AgentDeps) -> str:
-    """Atomically drain live mid-run user steer messages (lock-free fast path on PG; FOR UPDATE only when non-empty)."""
-    import app.agents.canvas_agent as _ca
+    """Atomically drain live mid-run user steer messages (lock-free fast path on PG; FOR UPDATE only when non-empty).
 
-    if not deps.run_id:
+    Enforces terminal-status and ``deps.lease_epoch`` fencing under ``FOR UPDATE`` so a superseded
+    zombie worker finishing a tool call can never steal steers intended for a newer epoch or terminal run.
+    """
+    from app.orchestration.lease import (
+        TERMINAL_RUN_STATUSES,
+        _coerce_lease_epoch,
+        _fresh_db_scope,
+    )
+
+    if not deps.run_id or deps.db is None:
         return ""
+    eff_epoch = _coerce_lease_epoch(deps)
+    steers: list[dict[str, Any]] = []
     try:
         is_pg = (
-            deps.db is not None
-            and deps.db.bind is not None
+            deps.db.bind is not None
             and getattr(deps.db.bind.dialect, "name", "") == "postgresql"
         )
         if is_pg:
-            # Lock-free 2-byte JSONB field check avoids redundant `AgentRun FOR UPDATE` + full JSONB read
-            # on the 99.9% of tool calls that have no pending mid-run steers.
-            try:
-                queued_probe = await deps.db.scalar(
-                    select(AgentRun.state["queued_steers"]).where(AgentRun.id == deps.run_id)
-                )
-                if not queued_probe:
-                    return ""
-            except Exception:
-                pass
-            factory = _ca.get_session_factory()
-            async with factory() as sdb:
+            async with _fresh_db_scope(deps.db) as sdb:
+                # Lock-free 2-byte JSONB field check inside isolated session avoids redundant
+                # `AgentRun FOR UPDATE` + prevents probe errors from tainting `deps.db`.
+                try:
+                    probe_row = (
+                        await sdb.execute(
+                            select(
+                                AgentRun.status,
+                                AgentRun.state["queued_steers"],
+                            ).where(AgentRun.id == deps.run_id)
+                        )
+                    ).first()
+                    if (
+                        probe_row is None
+                        or probe_row[0] in TERMINAL_RUN_STATUSES
+                        or not probe_row[1]
+                    ):
+                        return ""
+                except Exception:
+                    await sdb.rollback()
                 stmt = (
                     select(AgentRun)
                     .where(AgentRun.id == deps.run_id)
@@ -164,27 +181,35 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                     .with_for_update()
                 )
                 run = await sdb.scalar(stmt)
-                if run is None:
+                if run is None or run.status in TERMINAL_RUN_STATUSES:
+                    if sdb is not deps.db and sdb.in_transaction():
+                        await sdb.rollback()
                     return ""
                 state = dict(run.state or {})
-                steers: list[dict[str, Any]] = list(state.get("queued_steers") or [])
+                if eff_epoch is not None and int(state.get("lease_epoch") or 0) != eff_epoch:
+                    if sdb is not deps.db and sdb.in_transaction():
+                        await sdb.rollback()
+                    return ""
+                steers = list(state.get("queued_steers") or [])
                 if not steers:
+                    if sdb is not deps.db and sdb.in_transaction():
+                        await sdb.rollback()
                     return ""
                 state["queued_steers"] = []
                 run.state = state
                 flag_modified(run, "state")
                 await sdb.commit()
         else:
-            if deps.db is None:
-                return ""
             run = await deps.db.scalar(
                 select(AgentRun)
                 .where(AgentRun.id == deps.run_id)
                 .execution_options(populate_existing=True)
             )
-            if run is None:
+            if run is None or run.status in TERMINAL_RUN_STATUSES:
                 return ""
             state = dict(run.state or {})
+            if eff_epoch is not None and int(state.get("lease_epoch") or 0) != eff_epoch:
+                return ""
             steers = list(state.get("queued_steers") or [])
             if not steers:
                 return ""

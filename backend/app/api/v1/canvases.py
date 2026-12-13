@@ -1538,6 +1538,9 @@ async def get_canvas_bootstrap(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Single-roundtrip atomic bootstrap returning full canvas graph + runtime snapshot."""
+    # Capture Redis Stream cursor BEFORE loading the DB graph so `latest_stream_id`
+    # is never newer than the returned `nodes`/`edges` snapshot (P0-7).
+    pre_stream_id = await get_latest_stream_id(canvas_id)
     canvas = await get_accessible_canvas(db, canvas_id, current_user.id, load_graph=True)
     threads = list(
         (
@@ -1569,6 +1572,7 @@ async def get_canvas_bootstrap(
         graph_preloaded=True,
         as_models=True,
         messages_limit=messages_limit,
+        pre_captured_stream_id=pre_stream_id,
     )
     return {
         "canvas": out,
@@ -1611,6 +1615,13 @@ async def update_canvas(
     is_manager = await can_manage_canvas(db, canvas, current_user.id)
 
     updates = payload.model_dump(exclude_unset=True)
+    # Strip explicit `None` on non-nullable Canvas columns BEFORE relocation/setattr logic
+    # so payloads like `{"space_type": null}` never migrate a personal canvas to team space
+    # and `{"title": null}` / `{"settings": null}` never cause NotNullViolationError 500s.
+    for _non_nullable_key in ("title", "description", "space_type", "viewport", "settings"):
+        if _non_nullable_key in updates and updates[_non_nullable_key] is None:
+            updates.pop(_non_nullable_key, None)
+
     # Prevent ownership / space / folder / team hijacking by non-manager collaborators!
     if any(k in updates for k in ("space_type", "folder_id", "team_id")):
         if not is_manager:
@@ -1643,7 +1654,7 @@ async def update_canvas(
                 updates["team_id"] = eff_fld_tid
             folder.updated_at = datetime.now(UTC)
         else:
-            eff_space = updates.get("space_type", canvas.space_type)
+            eff_space = updates.get("space_type") or canvas.space_type
             if eff_space == "personal":
                 require_canvas_owner(canvas, current_user.id)
                 updates["space_type"] = "personal"
@@ -1674,40 +1685,44 @@ async def update_canvas(
                 updates["team_id"] = resolved_tid
 
     production_bible_changed = False
-    if "settings" in updates and updates["settings"] is not None:
-        raw_inc_settings = dict(updates.pop("settings"))
-        allowed_keys = (
-            _EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS | _MANAGER_ONLY_CANVAS_SETTINGS_KEYS
-            if is_manager
-            else _EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS
-        )
-        inc_settings = {
-            k: v for k, v in raw_inc_settings.items() if k in allowed_keys
-        }
-        cur_settings = dict(canvas.settings or {})
-        if "memories" in inc_settings and inc_settings["memories"] is not None:
-            inc_settings["memories"] = sanitize_memory_items(
-                inc_settings["memories"], max_items=MAX_PROJECT_MEMORIES
+    if "settings" in updates:
+        raw_settings_val = updates.pop("settings")
+        if raw_settings_val is not None:
+            raw_inc_settings = dict(raw_settings_val)
+            allowed_keys = (
+                _EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS | _MANAGER_ONLY_CANVAS_SETTINGS_KEYS
+                if is_manager
+                else _EDITOR_WRITABLE_CANVAS_SETTINGS_KEYS
             )
-        if "character_cards" in inc_settings and inc_settings["character_cards"] is not None:
-            inc_settings["character_cards"] = sanitize_character_cards(
-                inc_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
-            )
-        if "production_bible" in inc_settings:
-            inc_settings["production_bible"] = sanitize_production_bible(
-                inc_settings["production_bible"]
-            )
-            production_bible_changed = cur_settings.get("production_bible") != inc_settings.get(
-                "production_bible"
-            )
-        if inc_settings:
-            merged_settings = {**cur_settings, **inc_settings}
-            canvas.settings = merged_settings
-            flag_modified(canvas, "settings")
+            inc_settings = {
+                k: v for k, v in raw_inc_settings.items() if k in allowed_keys
+            }
+            cur_settings = dict(canvas.settings or {})
+            if "memories" in inc_settings and inc_settings["memories"] is not None:
+                inc_settings["memories"] = sanitize_memory_items(
+                    inc_settings["memories"], max_items=MAX_PROJECT_MEMORIES
+                )
+            if "character_cards" in inc_settings and inc_settings["character_cards"] is not None:
+                inc_settings["character_cards"] = sanitize_character_cards(
+                    inc_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
+                )
+            if "production_bible" in inc_settings:
+                inc_settings["production_bible"] = sanitize_production_bible(
+                    inc_settings["production_bible"]
+                )
+                production_bible_changed = cur_settings.get("production_bible") != inc_settings.get(
+                    "production_bible"
+                )
+            if inc_settings:
+                merged_settings = {**cur_settings, **inc_settings}
+                canvas.settings = merged_settings
+                flag_modified(canvas, "settings")
 
-    if "viewport" in updates and updates["viewport"] is not None:
-        canvas.viewport = dict(updates.pop("viewport"))
-        flag_modified(canvas, "viewport")
+    if "viewport" in updates:
+        raw_viewport_val = updates.pop("viewport")
+        if raw_viewport_val is not None:
+            canvas.viewport = dict(raw_viewport_val)
+            flag_modified(canvas, "viewport")
 
     for k, v in updates.items():
         setattr(canvas, k, v)
@@ -1743,7 +1758,7 @@ async def update_canvas(
     canvas.updated_at = datetime.now(UTC)
 
     await db.commit()
-    await db.refresh(canvas)
+    await db.refresh(canvas, attribute_names=["updated_at"])
     await flush_pending_user_revocations(db)
     if canvas_relocated_or_moved:
         await _safe_set_canvas_revoked(canvas.id)

@@ -53,6 +53,7 @@ import { preloadCanvasStudioChunks } from '@/lib/preloadStudio';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { addEdge, applyEdgeChanges, applyNodeChanges } from '@/lib/xyflowChanges';
 import { registerCanvasStoreAccessor } from '@/store/canvasStoreRegistry';
+import { getOrCreateDevSingleton, runDevSingletonOnce } from '@/store/devSingleton';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
@@ -261,6 +262,14 @@ function buildNewMediaNode(
   return { node, apiPayload };
 }
 
+const VALID_NODE_MODALITIES = new Set<NodeModality>(['text', 'image', 'video', 'audio']);
+
+function normalizeNodeModality(raw: unknown, fallback: NodeModality = 'text'): NodeModality {
+  return typeof raw === 'string' && VALID_NODE_MODALITIES.has(raw as NodeModality)
+    ? (raw as NodeModality)
+    : fallback;
+}
+
 function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
   const cfg = r.config ?? {};
   if (cfg.is_group) {
@@ -280,6 +289,7 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
       },
     };
   }
+  const modality = normalizeNodeModality(r.node_type, 'text');
   const rawPins = (cfg.pin_colors as Exclude<PinColor, null>[] | undefined) ?? [];
   const legacyPin = (cfg.pin_color as PinColor | undefined) ?? null;
   const mergedPins =
@@ -292,11 +302,11 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
     position: { x: r.position_x, y: r.position_y },
     draggable: isLocked ? false : undefined,
     data: {
-      modality: r.node_type,
-      title: r.title || MODALITY_LABELS[r.node_type],
+      modality,
+      title: r.title || MODALITY_LABELS[modality],
       executionMode: r.execution_mode,
       prompt: String(cfg.prompt ?? ''),
-      model: tryNormalizeNodeModel(r.node_type, cfg.model),
+      model: tryNormalizeNodeModel(modality, cfg.model),
       params: (cfg.params as Record<string, unknown> | undefined) ?? {},
       pinColor: mergedPins[0] ?? null,
       pinColors: mergedPins,
@@ -306,6 +316,7 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
       locked: isLocked,
       agentName: cfg.agent_name as string | undefined,
       agentColor: cfg.agent_color as string | undefined,
+      agentRole: cfg.agent_role as string | undefined,
       ...(typeof r.created_at === 'string' && r.created_at ? { created_at: r.created_at } : {}),
       output: r.output as MediaNodeData['output'],
     },
@@ -487,6 +498,7 @@ interface CanvasStoreState {
   setServerCharacterCards: (
     items: CharacterCardItem[],
     scope?: 'canvas' | 'folder',
+    opts?: { fromReconcile?: boolean },
   ) => void;
   setServerComments: (items: CanvasCommentItem[]) => void;
   syncUnresolvedCommentCounts: () => void;
@@ -572,7 +584,68 @@ interface CanvasStoreState {
   setGraph: (nodes: LumenNode[], edges: LumenEdge[]) => void;
 }
 
-const nodePatchQueue = new Map<string, Promise<void>>();
+const canvasModuleBag = getOrCreateDevSingleton('useCanvasStore:moduleBag', () => ({
+  nodePatchQueue: new Map<string, Promise<void>>(),
+  folderMemSeq: {} as Record<string, number>,
+  folderMemInFlight: {} as Record<string, number>,
+  folderMemBaseline: {} as Record<string, CanvasMemoryItem[]>,
+  folderMemBaselineSeq: {} as Record<string, number>,
+  folderLoadSeq: {} as Record<string, number>,
+  folderCacheLruOrder: [] as string[],
+  folderMemQueue: new Map<string, Promise<void>>(),
+  canvasSettingsSeq: {} as Record<string, number>,
+  canvasSettingsInFlight: {} as Record<string, number>,
+  canvasSettingsBaseline: {} as Record<string, CanvasSettingsData>,
+  canvasSettingsBaselineSeq: {} as Record<string, number>,
+  canvasCacheLruOrder: [] as string[],
+  canvasSettingsQueue: new Map<string, Promise<void>>(),
+  folderMemStateLruOrder: [] as string[],
+  inFlightNodeVersionLoads: new Map<string, Promise<NodeVersionItem[]>>(),
+  deletingThreadIds: new Set<string>(),
+  folderCharCardSeq: {} as Record<string, number>,
+  folderCharCardInFlight: {} as Record<string, number>,
+  folderCharCardBaseline: {} as Record<string, CharacterCardItem[]>,
+  folderCharCardBaselineSeq: {} as Record<string, number>,
+  folderCharCardQueue: new Map<string, Promise<void>>(),
+  canvasCharCardSeq: {} as Record<string, number>,
+  canvasCharCardInFlight: {} as Record<string, number>,
+  canvasCharCardBaseline: {} as Record<string, CharacterCardItem[]>,
+  canvasCharCardBaselineSeq: {} as Record<string, number>,
+  canvasCharCardQueue: new Map<string, Promise<void>>(),
+  suppressGraphMetaBump: false,
+  lastMutationErrorToastAt: 0,
+  lastMutationReconcileAt: 0,
+}));
+
+const {
+  nodePatchQueue,
+  folderMemSeq,
+  folderMemInFlight,
+  folderMemBaseline,
+  folderMemBaselineSeq,
+  folderLoadSeq,
+  folderCacheLruOrder,
+  folderMemQueue,
+  canvasSettingsSeq,
+  canvasSettingsInFlight,
+  canvasSettingsBaseline,
+  canvasSettingsBaselineSeq,
+  canvasCacheLruOrder,
+  canvasSettingsQueue,
+  folderMemStateLruOrder,
+  inFlightNodeVersionLoads,
+  deletingThreadIds,
+  folderCharCardSeq,
+  folderCharCardInFlight,
+  folderCharCardBaseline,
+  folderCharCardBaselineSeq,
+  folderCharCardQueue,
+  canvasCharCardSeq,
+  canvasCharCardInFlight,
+  canvasCharCardBaseline,
+  canvasCharCardBaselineSeq,
+  canvasCharCardQueue,
+} = canvasModuleBag;
 
 export const getCanvasSessionGeneration = getSessionGeneration;
 
@@ -585,22 +658,6 @@ function clearRecord(obj: Record<string, unknown>): void {
 }
 
 const MAX_SESSION_CACHE_ENTRIES = 20;
-
-const folderMemSeq: Record<string, number> = {};
-const folderMemInFlight: Record<string, number> = {};
-const folderMemBaseline: Record<string, CanvasMemoryItem[]> = {};
-const folderMemBaselineSeq: Record<string, number> = {};
-const folderLoadSeq: Record<string, number> = {};
-const folderCacheLruOrder: string[] = [];
-
-const canvasSettingsSeq: Record<string, number> = {};
-const canvasSettingsInFlight: Record<string, number> = {};
-const canvasSettingsBaseline: Record<string, CanvasSettingsData> = {};
-const canvasSettingsBaselineSeq: Record<string, number> = {};
-const canvasCacheLruOrder: string[] = [];
-
-const folderMemStateLruOrder: string[] = [];
-const inFlightNodeVersionLoads = new Map<string, Promise<NodeVersionItem[]>>();
 
 function touchLruOrder(
   order: string[],
@@ -633,7 +690,7 @@ function touchFolderCacheLru(folderId: string): void {
     folderCacheLruOrder,
     folderId,
     MAX_SESSION_CACHE_ENTRIES,
-    (id) => (folderMemInFlight[id] ?? 0) > 0,
+    (id) => (folderMemInFlight[id] ?? 0) > 0 || (folderCharCardInFlight[id] ?? 0) > 0,
   );
   for (const oldId of evicted) {
     delete folderMemSeq[oldId];
@@ -641,6 +698,10 @@ function touchFolderCacheLru(folderId: string): void {
     delete folderMemBaseline[oldId];
     delete folderMemBaselineSeq[oldId];
     delete folderLoadSeq[oldId];
+    delete folderCharCardSeq[oldId];
+    delete folderCharCardInFlight[oldId];
+    delete folderCharCardBaseline[oldId];
+    delete folderCharCardBaselineSeq[oldId];
   }
 }
 
@@ -650,13 +711,17 @@ function touchCanvasCacheLru(canvasId: string): void {
     canvasCacheLruOrder,
     canvasId,
     MAX_SESSION_CACHE_ENTRIES,
-    (id) => (canvasSettingsInFlight[id] ?? 0) > 0,
+    (id) => (canvasSettingsInFlight[id] ?? 0) > 0 || (canvasCharCardInFlight[id] ?? 0) > 0,
   );
   for (const oldId of evicted) {
     delete canvasSettingsSeq[oldId];
     delete canvasSettingsInFlight[oldId];
     delete canvasSettingsBaseline[oldId];
     delete canvasSettingsBaselineSeq[oldId];
+    delete canvasCharCardSeq[oldId];
+    delete canvasCharCardInFlight[oldId];
+    delete canvasCharCardBaseline[oldId];
+    delete canvasCharCardBaselineSeq[oldId];
   }
 }
 
@@ -710,6 +775,91 @@ export function bumpCanvasSettingsSeq(
     canvasSettingsBaseline[canvasId] = normalizeCanvasSettings(latestSettings);
     canvasSettingsBaselineSeq[canvasId] = seq;
   }
+}
+
+export function reconcileServerFolderMemories(
+  folderId: string,
+  mems: CanvasMemoryItem[],
+): void {
+  if (!folderId || (folderMemInFlight[folderId] ?? 0) > 0) return;
+  bumpFolderMemSeq(folderId, mems);
+  runWithoutTemporalHistory(() => {
+    useCanvasStore.setState((state) => {
+      setBoundedFolderMemories(
+        state.folderMemoriesById,
+        folderId,
+        mems,
+        state.activeFolderId,
+      );
+      if (state.activeFolderId === folderId) {
+        state.activeFolderMemories = mems;
+      }
+    });
+  });
+}
+
+export function reconcileServerCanvasMemories(
+  canvasId: string,
+  mems: CanvasMemoryItem[],
+): void {
+  if (!canvasId || (canvasSettingsInFlight[canvasId] ?? 0) > 0) return;
+  const cur = useCanvasStore.getState();
+  if (cur.activeCanvasId !== canvasId) return;
+  const nextSettings = normalizeCanvasSettings({
+    ...cur.canvasSettings,
+    memories: mems,
+  });
+  bumpCanvasSettingsSeq(canvasId, nextSettings);
+  runWithoutTemporalHistory(() => {
+    useCanvasStore.setState((state) => {
+      if (state.activeCanvasId !== canvasId) return;
+      state.canvasSettings = {
+        ...state.canvasSettings,
+        memories: mems,
+      };
+    });
+  });
+}
+
+export function reconcileServerCharacterCards(
+  scope: 'canvas' | 'folder',
+  scopeId: string,
+  cards: CharacterCardItem[],
+): void {
+  if (!scopeId) return;
+  if (scope === 'folder') {
+    if ((folderCharCardInFlight[scopeId] ?? 0) > 0) return;
+    const cur = useCanvasStore.getState();
+    if (cur.activeFolderId !== scopeId) return;
+    touchFolderCacheLru(scopeId);
+    const seq = (folderCharCardSeq[scopeId] ?? 0) + 1;
+    folderCharCardSeq[scopeId] = seq;
+    folderCharCardBaseline[scopeId] = cards;
+    folderCharCardBaselineSeq[scopeId] = seq;
+    runWithoutTemporalHistory(() => {
+      useCanvasStore.setState((state) => {
+        if (state.activeFolderId === scopeId) {
+          state.folderCharacterCards = cards;
+        }
+      });
+    });
+    return;
+  }
+  if ((canvasCharCardInFlight[scopeId] ?? 0) > 0) return;
+  const cur = useCanvasStore.getState();
+  if (cur.activeCanvasId !== scopeId) return;
+  touchCanvasCacheLru(scopeId);
+  const seq = (canvasCharCardSeq[scopeId] ?? 0) + 1;
+  canvasCharCardSeq[scopeId] = seq;
+  canvasCharCardBaseline[scopeId] = cards;
+  canvasCharCardBaselineSeq[scopeId] = seq;
+  runWithoutTemporalHistory(() => {
+    useCanvasStore.setState((state) => {
+      if (state.activeCanvasId === scopeId) {
+        state.canvasCharacterCards = cards;
+      }
+    });
+  });
 }
 
 export function computeIncomingEdgesByTarget(edges: LumenEdge[]): Record<string, LumenEdge[]> {
@@ -788,8 +938,6 @@ function areStringArraysEqual(
   return true;
 }
 
-let suppressGraphMetaBump = false;
-
 function enrichCanvasDerivedFields(
   prevState: CanvasStoreState,
   partial: CanvasStoreState | Partial<CanvasStoreState>,
@@ -827,7 +975,7 @@ function enrichCanvasDerivedFields(
       hasExtra = true;
     }
   }
-  if (!suppressGraphMetaBump && (nodesChanged || edgesChanged)) {
+  if (!canvasModuleBag.suppressGraphMetaBump && (nodesChanged || edgesChanged)) {
     extra.graphMetaVersion = prevState.graphMetaVersion + 1;
     hasExtra = true;
   }
@@ -863,40 +1011,105 @@ const withCanvasDerivedState = <
   };
 };
 
-export function enqueueNodeMutation(nodeId: string, task: () => Promise<unknown>): Promise<void> {
+export interface EnqueueMutationOptions {
+  rethrow?: boolean;
+  canvasId?: string;
+}
+
+function handleNodeMutationFailure(
+  err: unknown,
+  gen: number,
+  originCanvasId: string,
+): void {
+  if (gen !== getSessionGeneration()) return;
+  if (!originCanvasId || useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+  const status =
+    err && typeof err === 'object' && 'status' in err
+      ? (err as { status?: unknown }).status
+      : undefined;
+  if (status === 401) return;
+
+  const now = Date.now();
+  if (now - canvasModuleBag.lastMutationErrorToastAt >= 3000) {
+    canvasModuleBag.lastMutationErrorToastAt = now;
+    const msg =
+      status === 403
+        ? '当前无权修改该画布，正在同步最新状态'
+        : status === 404 || status === 409
+          ? '画布内容已变更或已被删除，正在同步最新状态'
+          : err instanceof Error && err.message
+            ? `画布保存失败：${err.message}`
+            : '画布保存失败，正在同步最新状态';
+    useRuntimeStore.getState().showToast(msg, 'warning');
+  }
+  if (typeof window !== 'undefined' && now - canvasModuleBag.lastMutationReconcileAt >= 1500) {
+    canvasModuleBag.lastMutationReconcileAt = now;
+    window.dispatchEvent(
+      new CustomEvent('lumen:canvas-reconcile', {
+        detail: { canvasId: originCanvasId },
+      }),
+    );
+  }
+}
+
+export function enqueueNodeMutation(
+  nodeId: string,
+  task: () => Promise<unknown>,
+  opts?: EnqueueMutationOptions,
+): Promise<void> {
   const gen = getSessionGeneration();
+  const originCanvasId = opts?.canvasId ?? useCanvasStore.getState().activeCanvasId;
   const prev = nodePatchQueue.get(nodeId) ?? Promise.resolve();
+  let capturedErr: unknown = null;
+  let failed = false;
   const next = prev
     .catch(() => {})
     .then(async () => {
       if (gen !== getSessionGeneration()) return;
       await task();
     })
-    .catch(() => {});
+    .catch((err) => {
+      failed = true;
+      capturedErr = err;
+      handleNodeMutationFailure(err, gen, originCanvasId);
+    });
   const tracked = next.finally(() => {
     if (nodePatchQueue.get(nodeId) === tracked) {
       nodePatchQueue.delete(nodeId);
     }
   });
   nodePatchQueue.set(nodeId, tracked);
+  if (opts?.rethrow) {
+    return tracked.then(() => {
+      if (failed) throw capturedErr;
+    });
+  }
   return tracked;
 }
 
 export function enqueueBatchNodeMutation(
   nodeIds: string[],
   task: () => Promise<unknown>,
+  opts?: EnqueueMutationOptions,
 ): Promise<void> {
   const gen = getSessionGeneration();
+  const originCanvasId = opts?.canvasId ?? useCanvasStore.getState().activeCanvasId;
   const uniqueIds = Array.from(new Set(nodeIds.filter(Boolean)));
   const prevPromises = uniqueIds
     .map((id) => nodePatchQueue.get(id))
     .filter((p): p is Promise<void> => Boolean(p));
+  let capturedErr: unknown = null;
+  let failed = false;
   const next = Promise.allSettled(prevPromises)
     .then(async () => {
       if (gen !== getSessionGeneration()) return;
       await task();
     })
-    .catch(() => {});
+    .catch((err) => {
+      failed = true;
+      capturedErr = err;
+      handleNodeMutationFailure(err, gen, originCanvasId);
+    });
   const tracked = next.finally(() => {
     for (const id of uniqueIds) {
       if (nodePatchQueue.get(id) === tracked) {
@@ -906,6 +1119,11 @@ export function enqueueBatchNodeMutation(
   });
   for (const id of uniqueIds) {
     nodePatchQueue.set(id, tracked);
+  }
+  if (opts?.rethrow) {
+    return tracked.then(() => {
+      if (failed) throw capturedErr;
+    });
   }
   return tracked;
 }
@@ -944,10 +1162,11 @@ function stopStaleAudioForNode(nodeId: string, nextUrl?: string | null): void {
 
 const initialNavSnapshot = useNavigationStore.getState();
 
-export const useCanvasStore = create<CanvasStoreState>()(
-  withCanvasDerivedState(
-    temporal(
-      immer((set, get) => ({
+export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
+  create<CanvasStoreState>()(
+    withCanvasDerivedState(
+      temporal(
+        immer((set, get) => ({
       currentView: initialNavSnapshot.currentView,
       sharedCanvasId: initialNavSnapshot.sharedCanvasId,
 
@@ -1157,21 +1376,40 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       deleteThreadInActiveCanvas: async (threadId) => {
         if (!get().canEditActiveCanvas) return;
+        const gen = getSessionGeneration();
         const cid = get().activeCanvasId;
-        if (!cid) return;
+        if (!cid || !threadId) return;
         const target = get().threads.find((t) => t.id === threadId);
         if (!target || target.role === 'reception_desk') return;
+        const inflightKey = `${cid}:${threadId}`;
+        if (deletingThreadIds.has(inflightKey)) return;
+        deletingThreadIds.add(inflightKey);
 
-        set((state) => {
-          state.threads = state.threads.filter((t) => t.id !== threadId);
-          if (state.activeThreadId === threadId) {
-            const fallback =
-              state.threads.find((t) => t.role === 'reception_desk') ?? state.threads[0];
-            state.activeThreadId = fallback?.id ?? '';
+        try {
+          await deleteCanvasThreadApi(cid, threadId);
+          if (gen !== getSessionGeneration() || get().activeCanvasId !== cid) return;
+          runWithoutTemporalHistory(() => {
+            set((state) => {
+              if (state.activeCanvasId !== cid) return;
+              state.threads = state.threads.filter((t) => t.id !== threadId);
+              if (state.activeThreadId === threadId) {
+                const fallback =
+                  state.threads.find((t) => t.role === 'reception_desk') ?? state.threads[0];
+                state.activeThreadId = fallback?.id ?? '';
+              }
+            });
+          });
+          useRuntimeStore.getState().removeThreadMessages(threadId);
+        } catch (err) {
+          if (gen !== getSessionGeneration() || get().activeCanvasId !== cid) return;
+          useRuntimeStore
+            .getState()
+            .showToast(err instanceof Error ? err.message : '删除会话失败', 'warning');
+        } finally {
+          if (gen === getSessionGeneration()) {
+            deletingThreadIds.delete(inflightKey);
           }
-        });
-        useRuntimeStore.getState().removeThreadMessages(threadId);
-        await deleteCanvasThreadApi(cid, threadId).catch(() => {});
+        }
       },
 
       loadScopedCanvases: async (spaceType, folderId) => {
@@ -1458,6 +1696,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         // Hydrate sibling canvases & any missing auxiliary metadata asynchronously without blocking entry
         if (detail.folder_id) {
           const targetFolderId = detail.folder_id;
+          const openedDetailTitle = detail.title;
           const effectiveTeamId =
             detail.space_type === 'team'
               ? (detail.team_id ?? useTeamStore.getState().activeTeamId)
@@ -1484,7 +1723,14 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   ) {
                     return;
                   }
-                  state.canvases = list;
+                  const curEntry = state.canvases.find((c) => c.id === detail.id);
+                  const concurrentTitle =
+                    curEntry && curEntry.title !== openedDetailTitle ? curEntry.title : null;
+                  state.canvases = concurrentTitle
+                    ? list.map((c) =>
+                        c.id === detail.id ? { ...c, title: concurrentTitle } : c,
+                      )
+                    : list;
                 });
               });
             })
@@ -1509,7 +1755,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         }
         const nextHashBase = `#canvas/${detail.id}`;
         const nextHashFull = rawQuery ? `${nextHashBase}?${rawQuery}` : nextHashBase;
-        if (!window.location.hash.startsWith(nextHashBase)) {
+        if (window.location.hash !== nextHashFull) {
           window.history.pushState(null, '', nextHashFull);
         }
       },
@@ -1603,7 +1849,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
             state.activeFolderMemories = created.folder_id
               ? (state.folderMemoriesById[created.folder_id] ?? [])
               : [];
-            if (!created.folder_id) {
+            if (!created.folder_id || prevFolderId !== created.folder_id) {
               state.folderCharacterCards = [];
             }
             state.canvasCharacterCards = [];
@@ -1637,6 +1883,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         useRuntimeStore.getState().resetRuntime();
         if (created.folder_id) {
           const targetFolderId = created.folder_id;
+          const createdTitle = created.title;
           void fetchCanvases({
             spaceType: created.space_type,
             teamId: created.team_id ?? activeTeamId,
@@ -1659,7 +1906,14 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   ) {
                     return;
                   }
-                  state.canvases = list;
+                  const curEntry = state.canvases.find((c) => c.id === created.id);
+                  const concurrentTitle =
+                    curEntry && curEntry.title !== createdTitle ? curEntry.title : null;
+                  state.canvases = concurrentTitle
+                    ? list.map((c) =>
+                        c.id === created.id ? { ...c, title: concurrentTitle } : c,
+                      )
+                    : list;
                 });
               });
             })
@@ -1885,6 +2139,10 @@ export const useCanvasStore = create<CanvasStoreState>()(
         delete folderMemInFlight[folderId];
         delete folderMemBaseline[folderId];
         delete folderMemBaselineSeq[folderId];
+        folderCharCardSeq[folderId] = (folderCharCardSeq[folderId] ?? 0) + 1;
+        delete folderCharCardInFlight[folderId];
+        delete folderCharCardBaseline[folderId];
+        delete folderCharCardBaselineSeq[folderId];
         runWithoutTemporalHistory(() => {
           set((state) => {
             delete state.folderMemoriesById[folderId];
@@ -1928,47 +2186,77 @@ export const useCanvasStore = create<CanvasStoreState>()(
         }
         canvasSettingsInFlight[canvasId] = (canvasSettingsInFlight[canvasId] ?? 0) + 1;
 
-        try {
-          const updated = await updateCanvasApi(canvasId, { settings: patch });
-          if (gen !== getSessionGeneration()) return;
-          if (updated?.settings && seq > (canvasSettingsBaselineSeq[canvasId] ?? 0)) {
-            canvasSettingsBaseline[canvasId] = normalizeCanvasSettings(updated.settings);
-            canvasSettingsBaselineSeq[canvasId] = seq;
-          }
-          if (canvasSettingsSeq[canvasId] !== seq) return;
-          if (updated?.settings) {
-            const normalizedUpdated = normalizeCanvasSettings(updated.settings);
-            runWithoutTemporalHistory(() => {
-              set((state) => {
-                if (state.activeCanvasId === canvasId) {
-                  state.canvasSettings = normalizedUpdated;
-                }
+        const prevTail = canvasSettingsQueue.get(canvasId) ?? Promise.resolve();
+        const runTask = async (): Promise<void> => {
+          try {
+            if (gen !== getSessionGeneration()) return;
+            const updated = await updateCanvasApi(canvasId, { settings: patch });
+            if (gen !== getSessionGeneration()) return;
+            if (updated?.settings) {
+              const hasCommentsPatch = Object.prototype.hasOwnProperty.call(patch, 'comments');
+              const hasBiblePatch = Object.prototype.hasOwnProperty.call(patch, 'production_bible');
+              const normalizedUpdated = normalizeCanvasSettings(updated.settings);
+              if (seq > (canvasSettingsBaselineSeq[canvasId] ?? 0)) {
+                const curBaseline = canvasSettingsBaseline[canvasId];
+                canvasSettingsBaseline[canvasId] = curBaseline
+                  ? {
+                      ...normalizedUpdated,
+                      ...(hasCommentsPatch ? {} : { comments: curBaseline.comments }),
+                      ...(hasBiblePatch ? {} : { production_bible: curBaseline.production_bible }),
+                    }
+                  : normalizedUpdated;
+                canvasSettingsBaselineSeq[canvasId] = seq;
+              }
+              if (canvasSettingsSeq[canvasId] !== seq) return;
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  if (state.activeCanvasId === canvasId) {
+                    state.canvasSettings = {
+                      ...normalizedUpdated,
+                      ...(hasCommentsPatch ? {} : { comments: state.canvasSettings.comments }),
+                      ...(hasBiblePatch
+                        ? {}
+                        : { production_bible: state.canvasSettings.production_bible }),
+                    };
+                  }
+                });
               });
-            });
-          }
-        } catch (err) {
-          if (gen !== getSessionGeneration()) return;
-          if (canvasSettingsSeq[canvasId] === seq) {
-            const fallback = normalizeCanvasSettings(canvasSettingsBaseline[canvasId] ?? prevSettings);
-            runWithoutTemporalHistory(() => {
-              set((state) => {
-                if (state.activeCanvasId === canvasId) {
-                  state.canvasSettings = fallback;
-                }
+            }
+          } catch (err) {
+            if (gen !== getSessionGeneration()) return;
+            if (canvasSettingsSeq[canvasId] === seq) {
+              const fallback = normalizeCanvasSettings(
+                canvasSettingsBaseline[canvasId] ?? prevSettings,
+              );
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  if (state.activeCanvasId === canvasId) {
+                    state.canvasSettings = fallback;
+                  }
+                });
               });
-            });
+            }
+            useRuntimeStore
+              .getState()
+              .showToast(err instanceof Error ? err.message : '保存画布设置失败', 'warning');
+          } finally {
+            if (gen === getSessionGeneration()) {
+              canvasSettingsInFlight[canvasId] = Math.max(
+                0,
+                (canvasSettingsInFlight[canvasId] ?? 1) - 1,
+              );
+            }
           }
-          useRuntimeStore
-            .getState()
-            .showToast(err instanceof Error ? err.message : '保存画布设置失败', 'warning');
-        } finally {
-          if (gen === getSessionGeneration()) {
-            canvasSettingsInFlight[canvasId] = Math.max(
-              0,
-              (canvasSettingsInFlight[canvasId] ?? 1) - 1,
-            );
+        };
+
+        const nextTail = prevTail.catch(() => undefined).then(runTask);
+        canvasSettingsQueue.set(canvasId, nextTail);
+        nextTail.finally(() => {
+          if (canvasSettingsQueue.get(canvasId) === nextTail) {
+            canvasSettingsQueue.delete(canvasId);
           }
-        }
+        });
+        await nextTail;
       },
 
       updateCanvasMemories: async (nextOrUpdater, targetCanvasId) => {
@@ -1978,23 +2266,50 @@ export const useCanvasStore = create<CanvasStoreState>()(
         if (!canvasId) return;
 
         if (canvasId !== activeId) {
+          touchCanvasCacheLru(canvasId);
           const seq = (canvasSettingsSeq[canvasId] ?? 0) + 1;
           canvasSettingsSeq[canvasId] = seq;
-          try {
-            const detail = await fetchCanvasDetail(canvasId);
-            if (gen !== getSessionGeneration()) return;
-            if (detail.can_edit === false) return;
-            if (canvasSettingsSeq[canvasId] !== seq) return;
-            const prevMems = detail.settings?.memories ?? [];
-            const nextMems =
-              typeof nextOrUpdater === 'function' ? nextOrUpdater(prevMems) : nextOrUpdater;
-            await updateCanvasApi(canvasId, { settings: { memories: nextMems } });
-          } catch (err) {
-            if (gen !== getSessionGeneration()) return;
-            useRuntimeStore
-              .getState()
-              .showToast(err instanceof Error ? err.message : '保存画布记忆失败', 'warning');
-          }
+          canvasSettingsInFlight[canvasId] = (canvasSettingsInFlight[canvasId] ?? 0) + 1;
+          const prevTail = canvasSettingsQueue.get(canvasId) ?? Promise.resolve();
+          const runTask = async (): Promise<void> => {
+            try {
+              if (gen !== getSessionGeneration()) return;
+              const detail = await fetchCanvasDetail(canvasId);
+              if (gen !== getSessionGeneration()) return;
+              if (detail.can_edit === false) return;
+              const prevMems = detail.settings?.memories ?? [];
+              const nextMems =
+                typeof nextOrUpdater === 'function' ? nextOrUpdater(prevMems) : nextOrUpdater;
+              const updated = await updateCanvasApi(canvasId, {
+                settings: { memories: nextMems },
+              });
+              if (gen !== getSessionGeneration()) return;
+              if (updated?.settings && seq > (canvasSettingsBaselineSeq[canvasId] ?? 0)) {
+                canvasSettingsBaseline[canvasId] = normalizeCanvasSettings(updated.settings);
+                canvasSettingsBaselineSeq[canvasId] = seq;
+              }
+            } catch (err) {
+              if (gen !== getSessionGeneration()) return;
+              useRuntimeStore
+                .getState()
+                .showToast(err instanceof Error ? err.message : '保存画布记忆失败', 'warning');
+            } finally {
+              if (gen === getSessionGeneration()) {
+                canvasSettingsInFlight[canvasId] = Math.max(
+                  0,
+                  (canvasSettingsInFlight[canvasId] ?? 1) - 1,
+                );
+              }
+            }
+          };
+          const nextTail = prevTail.catch(() => undefined).then(runTask);
+          canvasSettingsQueue.set(canvasId, nextTail);
+          nextTail.finally(() => {
+            if (canvasSettingsQueue.get(canvasId) === nextTail) {
+              canvasSettingsQueue.delete(canvasId);
+            }
+          });
+          await nextTail;
           return;
         }
 
@@ -2037,8 +2352,8 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 ? (state.folderMemoriesById[state.activeFolderId] ?? [])
                 : [];
             }
-            if (state.activeFolderId === folderId || matchesWorkspaceFolder) {
-              if (state.activeFolderId === folderId && !state.activeFolderName && detail.name) {
+            if (state.activeFolderId === folderId) {
+              if (!state.activeFolderName && detail.name) {
                 state.activeFolderName = detail.name;
               }
               state.activeFolderCanEdit = fCanEdit;
@@ -2098,41 +2413,26 @@ export const useCanvasStore = create<CanvasStoreState>()(
         });
         dispatchFolderMemoriesUpdated(folderId, nextMems);
 
-        try {
-          const updated = await updateFolderSettingsApi(folderId, { memories: nextMems });
-          if (gen !== getSessionGeneration()) return;
-          const serverMems = Array.isArray(updated.settings?.memories)
-            ? updated.settings.memories
-            : nextMems;
-          if (seq > (folderMemBaselineSeq[folderId] ?? 0)) {
-            folderMemBaseline[folderId] = serverMems;
-            folderMemBaselineSeq[folderId] = seq;
-          }
-          if (folderMemSeq[folderId] !== seq) return;
-          runWithoutTemporalHistory(() => {
-            set((state) => {
-              setBoundedFolderMemories(
-                state.folderMemoriesById,
-                folderId,
-                serverMems,
-                state.activeFolderId,
-              );
-              state.activeFolderMemories = state.activeFolderId
-                ? (state.folderMemoriesById[state.activeFolderId] ?? [])
-                : [];
-            });
-          });
-          dispatchFolderMemoriesUpdated(folderId, serverMems);
-        } catch (err) {
-          if (gen !== getSessionGeneration()) return;
-          if (folderMemSeq[folderId] === seq) {
-            const fallback = folderMemBaseline[folderId] ?? prevMems;
+        const prevTail = folderMemQueue.get(folderId) ?? Promise.resolve();
+        const runTask = async (): Promise<void> => {
+          try {
+            if (gen !== getSessionGeneration()) return;
+            const updated = await updateFolderSettingsApi(folderId, { memories: nextMems });
+            if (gen !== getSessionGeneration()) return;
+            const serverMems = Array.isArray(updated.settings?.memories)
+              ? updated.settings.memories
+              : nextMems;
+            if (seq > (folderMemBaselineSeq[folderId] ?? 0)) {
+              folderMemBaseline[folderId] = serverMems;
+              folderMemBaselineSeq[folderId] = seq;
+            }
+            if (folderMemSeq[folderId] !== seq) return;
             runWithoutTemporalHistory(() => {
               set((state) => {
                 setBoundedFolderMemories(
                   state.folderMemoriesById,
                   folderId,
-                  fallback,
+                  serverMems,
                   state.activeFolderId,
                 );
                 state.activeFolderMemories = state.activeFolderId
@@ -2140,31 +2440,74 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   : [];
               });
             });
-            dispatchFolderMemoriesUpdated(folderId, fallback);
+            dispatchFolderMemoriesUpdated(folderId, serverMems);
+          } catch (err) {
+            if (gen !== getSessionGeneration()) return;
+            if (folderMemSeq[folderId] === seq) {
+              const fallback = folderMemBaseline[folderId] ?? prevMems;
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  setBoundedFolderMemories(
+                    state.folderMemoriesById,
+                    folderId,
+                    fallback,
+                    state.activeFolderId,
+                  );
+                  state.activeFolderMemories = state.activeFolderId
+                    ? (state.folderMemoriesById[state.activeFolderId] ?? [])
+                    : [];
+                });
+              });
+              dispatchFolderMemoriesUpdated(folderId, fallback);
+            }
+            useRuntimeStore
+              .getState()
+              .showToast(err instanceof Error ? err.message : '保存项目记忆失败', 'warning');
+          } finally {
+            if (gen === getSessionGeneration()) {
+              folderMemInFlight[folderId] = Math.max(
+                0,
+                (folderMemInFlight[folderId] ?? 1) - 1,
+              );
+            }
           }
-          useRuntimeStore
-            .getState()
-            .showToast(err instanceof Error ? err.message : '保存项目记忆失败', 'warning');
-        } finally {
-          if (gen === getSessionGeneration()) {
-            folderMemInFlight[folderId] = Math.max(
-              0,
-              (folderMemInFlight[folderId] ?? 1) - 1,
-            );
+        };
+
+        const nextTail = prevTail.catch(() => undefined).then(runTask);
+        folderMemQueue.set(folderId, nextTail);
+        nextTail.finally(() => {
+          if (folderMemQueue.get(folderId) === nextTail) {
+            folderMemQueue.delete(folderId);
           }
-        }
+        });
+        await nextTail;
       },
 
       loadFolderCharacterCards: async (folderId) => {
         if (!folderId) return [];
         const gen = getSessionGeneration();
+        const hadInFlightAtStart = (folderCharCardInFlight[folderId] ?? 0) > 0;
+        const mutSeqAtStart = folderCharCardSeq[folderId] ?? 0;
         const res = await fetchFolderCharacterCards(folderId);
-        if (gen !== getSessionGeneration()) return [];
+        if (gen !== getSessionGeneration()) {
+          return get().folderCharacterCards;
+        }
         const items = Array.isArray(res.items) ? res.items : [];
+        const canOverwriteCards =
+          !hadInFlightAtStart &&
+          (folderCharCardInFlight[folderId] ?? 0) === 0 &&
+          (folderCharCardSeq[folderId] ?? 0) === mutSeqAtStart;
+        if (canOverwriteCards) {
+          touchFolderCacheLru(folderId);
+          folderCharCardBaseline[folderId] = items;
+          folderCharCardBaselineSeq[folderId] = mutSeqAtStart;
+        }
         runWithoutTemporalHistory(() => {
           set((state) => {
             if (state.activeFolderId === folderId) {
-              state.folderCharacterCards = items;
+              if (canOverwriteCards) {
+                state.folderCharacterCards = items;
+              }
               if (typeof res.can_edit === 'boolean') {
                 state.activeFolderCanEdit = res.can_edit;
               }
@@ -2174,13 +2517,22 @@ export const useCanvasStore = create<CanvasStoreState>()(
             }
           });
         });
-        return items;
+        return canOverwriteCards ? items : get().folderCharacterCards;
       },
 
       saveFolderCharacterCards: async (folderId, items) => {
         if (!folderId) return [];
         const gen = getSessionGeneration();
+        touchFolderCacheLru(folderId);
+        const seq = (folderCharCardSeq[folderId] ?? 0) + 1;
+        folderCharCardSeq[folderId] = seq;
         const prev = get().folderCharacterCards;
+        if ((folderCharCardInFlight[folderId] ?? 0) === 0) {
+          folderCharCardBaseline[folderId] = prev;
+          folderCharCardBaselineSeq[folderId] = 0;
+        }
+        folderCharCardInFlight[folderId] = (folderCharCardInFlight[folderId] ?? 0) + 1;
+
         runWithoutTemporalHistory(() => {
           set((state) => {
             if (state.activeFolderId === folderId) {
@@ -2188,39 +2540,87 @@ export const useCanvasStore = create<CanvasStoreState>()(
             }
           });
         });
-        try {
-          const res = await updateFolderCharacterCards(folderId, items);
-          const nextItems = Array.isArray(res.items) ? res.items : items;
-          if (gen !== getSessionGeneration()) return nextItems;
-          runWithoutTemporalHistory(() => {
-            set((state) => {
-              if (state.activeFolderId === folderId) {
-                state.folderCharacterCards = nextItems;
-              }
-            });
-          });
-          return nextItems;
-        } catch (err) {
-          if (gen === getSessionGeneration()) {
+
+        const prevTail = folderCharCardQueue.get(folderId) ?? Promise.resolve();
+        let resultItems: CharacterCardItem[] = items;
+        let capturedErr: unknown = null;
+        let failed = false;
+
+        const runTask = async (): Promise<void> => {
+          try {
+            if (gen !== getSessionGeneration()) return;
+            const res = await updateFolderCharacterCards(folderId, items);
+            const nextItems = Array.isArray(res.items) ? res.items : items;
+            resultItems = nextItems;
+            if (gen !== getSessionGeneration()) return;
+            if (seq > (folderCharCardBaselineSeq[folderId] ?? 0)) {
+              folderCharCardBaseline[folderId] = nextItems;
+              folderCharCardBaselineSeq[folderId] = seq;
+            }
+            if (folderCharCardSeq[folderId] !== seq) return;
             runWithoutTemporalHistory(() => {
               set((state) => {
                 if (state.activeFolderId === folderId) {
-                  state.folderCharacterCards = prev;
+                  state.folderCharacterCards = nextItems;
                 }
               });
             });
+          } catch (err) {
+            failed = true;
+            capturedErr = err;
+            if (gen === getSessionGeneration() && folderCharCardSeq[folderId] === seq) {
+              const fallback = folderCharCardBaseline[folderId] ?? prev;
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  if (state.activeFolderId === folderId) {
+                    state.folderCharacterCards = fallback;
+                  }
+                });
+              });
+            }
+          } finally {
+            if (gen === getSessionGeneration()) {
+              folderCharCardInFlight[folderId] = Math.max(
+                0,
+                (folderCharCardInFlight[folderId] ?? 1) - 1,
+              );
+            }
           }
-          throw err;
+        };
+
+        const nextTail = prevTail.catch(() => undefined).then(runTask);
+        folderCharCardQueue.set(folderId, nextTail);
+        nextTail.finally(() => {
+          if (folderCharCardQueue.get(folderId) === nextTail) {
+            folderCharCardQueue.delete(folderId);
+          }
+        });
+        await nextTail;
+        if (failed) {
+          throw capturedErr;
         }
+        return resultItems;
       },
 
       loadCanvasCharacterCards: async (canvasId) => {
         const targetId = canvasId || get().activeCanvasId;
         if (!targetId) return [];
         const gen = getSessionGeneration();
+        const hadInFlightAtStart = (canvasCharCardInFlight[targetId] ?? 0) > 0;
+        const mutSeqAtStart = canvasCharCardSeq[targetId] ?? 0;
         const res = await fetchCanvasCharacterCards(targetId);
-        if (gen !== getSessionGeneration()) return [];
+        if (
+          gen !== getSessionGeneration() ||
+          hadInFlightAtStart ||
+          (canvasCharCardInFlight[targetId] ?? 0) > 0 ||
+          (canvasCharCardSeq[targetId] ?? 0) !== mutSeqAtStart
+        ) {
+          return get().canvasCharacterCards;
+        }
         const items = Array.isArray(res.items) ? res.items : [];
+        touchCanvasCacheLru(targetId);
+        canvasCharCardBaseline[targetId] = items;
+        canvasCharCardBaselineSeq[targetId] = mutSeqAtStart;
         runWithoutTemporalHistory(() => {
           set((state) => {
             if (state.activeCanvasId === targetId) {
@@ -2235,7 +2635,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const targetId = canvasId || get().activeCanvasId;
         if (!targetId) return [];
         const gen = getSessionGeneration();
+        touchCanvasCacheLru(targetId);
+        const seq = (canvasCharCardSeq[targetId] ?? 0) + 1;
+        canvasCharCardSeq[targetId] = seq;
         const prev = get().canvasCharacterCards;
+        if ((canvasCharCardInFlight[targetId] ?? 0) === 0) {
+          canvasCharCardBaseline[targetId] = prev;
+          canvasCharCardBaselineSeq[targetId] = 0;
+        }
+        canvasCharCardInFlight[targetId] = (canvasCharCardInFlight[targetId] ?? 0) + 1;
+
         runWithoutTemporalHistory(() => {
           set((state) => {
             if (state.activeCanvasId === targetId) {
@@ -2243,33 +2652,98 @@ export const useCanvasStore = create<CanvasStoreState>()(
             }
           });
         });
-        try {
-          const res = await updateCanvasCharacterCards(targetId, items);
-          const nextItems = Array.isArray(res.items) ? res.items : items;
-          if (gen !== getSessionGeneration()) return nextItems;
-          runWithoutTemporalHistory(() => {
-            set((state) => {
-              if (state.activeCanvasId === targetId) {
-                state.canvasCharacterCards = nextItems;
-              }
-            });
-          });
-          return nextItems;
-        } catch (err) {
-          if (gen === getSessionGeneration()) {
+
+        const prevTail = canvasCharCardQueue.get(targetId) ?? Promise.resolve();
+        let resultItems: CharacterCardItem[] = items;
+        let capturedErr: unknown = null;
+        let failed = false;
+
+        const runTask = async (): Promise<void> => {
+          try {
+            if (gen !== getSessionGeneration()) return;
+            const res = await updateCanvasCharacterCards(targetId, items);
+            const nextItems = Array.isArray(res.items) ? res.items : items;
+            resultItems = nextItems;
+            if (gen !== getSessionGeneration()) return;
+            if (seq > (canvasCharCardBaselineSeq[targetId] ?? 0)) {
+              canvasCharCardBaseline[targetId] = nextItems;
+              canvasCharCardBaselineSeq[targetId] = seq;
+            }
+            if (canvasCharCardSeq[targetId] !== seq) return;
             runWithoutTemporalHistory(() => {
               set((state) => {
                 if (state.activeCanvasId === targetId) {
-                  state.canvasCharacterCards = prev;
+                  state.canvasCharacterCards = nextItems;
                 }
               });
             });
+          } catch (err) {
+            failed = true;
+            capturedErr = err;
+            if (gen === getSessionGeneration() && canvasCharCardSeq[targetId] === seq) {
+              const fallback = canvasCharCardBaseline[targetId] ?? prev;
+              runWithoutTemporalHistory(() => {
+                set((state) => {
+                  if (state.activeCanvasId === targetId) {
+                    state.canvasCharacterCards = fallback;
+                  }
+                });
+              });
+            }
+          } finally {
+            if (gen === getSessionGeneration()) {
+              canvasCharCardInFlight[targetId] = Math.max(
+                0,
+                (canvasCharCardInFlight[targetId] ?? 1) - 1,
+              );
+            }
           }
-          throw err;
+        };
+
+        const nextTail = prevTail.catch(() => undefined).then(runTask);
+        canvasCharCardQueue.set(targetId, nextTail);
+        nextTail.finally(() => {
+          if (canvasCharCardQueue.get(targetId) === nextTail) {
+            canvasCharCardQueue.delete(targetId);
+          }
+        });
+        await nextTail;
+        if (failed) {
+          throw capturedErr;
         }
+        return resultItems;
       },
 
-      setServerCharacterCards: (items, scope = 'canvas') => {
+      setServerCharacterCards: (items, scope = 'canvas', opts) => {
+        if (scope === 'folder') {
+          const fid = get().activeFolderId;
+          if (fid) {
+            if ((folderCharCardInFlight[fid] ?? 0) > 0) {
+              if (opts?.fromReconcile) return;
+              folderCharCardBaseline[fid] = items;
+              return;
+            }
+            touchFolderCacheLru(fid);
+            const seq = (folderCharCardSeq[fid] ?? 0) + 1;
+            folderCharCardSeq[fid] = seq;
+            folderCharCardBaseline[fid] = items;
+            folderCharCardBaselineSeq[fid] = seq;
+          }
+        } else {
+          const cid = get().activeCanvasId;
+          if (cid) {
+            if ((canvasCharCardInFlight[cid] ?? 0) > 0) {
+              if (opts?.fromReconcile) return;
+              canvasCharCardBaseline[cid] = items;
+              return;
+            }
+            touchCanvasCacheLru(cid);
+            const seq = (canvasCharCardSeq[cid] ?? 0) + 1;
+            canvasCharCardSeq[cid] = seq;
+            canvasCharCardBaseline[cid] = items;
+            canvasCharCardBaselineSeq[cid] = seq;
+          }
+        }
         runWithoutTemporalHistory(() => {
           set((state) => {
             if (scope === 'folder') {
@@ -2283,12 +2757,21 @@ export const useCanvasStore = create<CanvasStoreState>()(
 
       setServerComments: (items) => {
         const cid = get().activeCanvasId;
-        const nextSettings: CanvasSettingsData = {
-          ...get().canvasSettings,
-          comments: items,
-        };
         if (cid) {
-          bumpCanvasSettingsSeq(cid, nextSettings);
+          if ((canvasSettingsInFlight[cid] ?? 0) > 0) {
+            if (canvasSettingsBaseline[cid]) {
+              canvasSettingsBaseline[cid] = {
+                ...canvasSettingsBaseline[cid],
+                comments: items,
+              };
+            }
+          } else {
+            const nextSettings: CanvasSettingsData = {
+              ...get().canvasSettings,
+              comments: items,
+            };
+            bumpCanvasSettingsSeq(cid, nextSettings);
+          }
         }
         runWithoutTemporalHistory(() => {
           set((state) => {
@@ -2317,12 +2800,21 @@ export const useCanvasStore = create<CanvasStoreState>()(
       setServerProductionBible: (bible) => {
         const cid = get().activeCanvasId;
         const resolved = bible ?? undefined;
-        const nextSettings: CanvasSettingsData = {
-          ...get().canvasSettings,
-          production_bible: resolved,
-        };
         if (cid) {
-          bumpCanvasSettingsSeq(cid, nextSettings);
+          if ((canvasSettingsInFlight[cid] ?? 0) > 0) {
+            if (canvasSettingsBaseline[cid]) {
+              canvasSettingsBaseline[cid] = {
+                ...canvasSettingsBaseline[cid],
+                production_bible: resolved,
+              };
+            }
+          } else {
+            const nextSettings: CanvasSettingsData = {
+              ...get().canvasSettings,
+              production_bible: resolved,
+            };
+            bumpCanvasSettingsSeq(cid, nextSettings);
+          }
         }
         runWithoutTemporalHistory(() => {
           set((state) => {
@@ -2583,11 +3075,11 @@ export const useCanvasStore = create<CanvasStoreState>()(
         );
         const commitNodes = () => {
           if (isPureGeometryChange) {
-            suppressGraphMetaBump = true;
+            canvasModuleBag.suppressGraphMetaBump = true;
             try {
               set({ nodes: nextNodes });
             } finally {
-              suppressGraphMetaBump = false;
+              canvasModuleBag.suppressGraphMetaBump = false;
             }
           } else {
             set({ nodes: nextNodes });
@@ -2657,6 +3149,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 locked: Boolean(d.locked),
                 agent_name: d.agentName,
                 agent_color: d.agentColor,
+                agent_role: d.agentRole,
               },
             }),
           );
@@ -2826,6 +3319,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 locked: Boolean(d.locked),
                 agent_name: d.agentName,
                 agent_color: d.agentColor,
+                agent_role: d.agentRole,
               },
             }),
           );
@@ -3076,6 +3570,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 locked: Boolean(d.locked),
                 agent_name: d.agentName,
                 agent_color: d.agentColor,
+                agent_role: d.agentRole,
               },
             }),
           );
@@ -3707,6 +4202,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
               locked: Boolean(d.locked),
               agent_name: d.agentName,
               agent_color: d.agentColor,
+              agent_role: d.agentRole,
             },
             output: d.output as Record<string, unknown>,
           };
@@ -3773,6 +4269,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
               locked: Boolean(d.locked),
               agent_name: d.agentName,
               agent_color: d.agentColor,
+              agent_role: d.agentRole,
             },
             ...(patch.output ? { output: d.output as Record<string, unknown> } : {}),
           };
@@ -3819,42 +4316,45 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 if (existingIdx !== undefined) {
                   const prev = state.nodes[existingIdx];
                   if (prev.type === 'groupNode') {
-                    if (!prev.dragging) {
+                    const hasPendingGroupPatch = nodePatchQueue.has(id);
+                    if (!prev.dragging && !hasPendingGroupPatch) {
                       const nextX = hasPosX ? Number(rn.position_x) : prev.position.x;
                       const nextY = hasPosY ? Number(rn.position_y) : prev.position.y;
                       if (nextX !== prev.position.x || nextY !== prev.position.y) {
                         prev.position = { x: nextX, y: nextY };
                       }
                     }
-                    const nextWidth = hasWidth ? Number(rn.width) : prev.style?.width;
-                    const nextHeight = hasHeight ? Number(rn.height) : prev.style?.height;
-                    if (
-                      nextWidth !== prev.style?.width ||
-                      nextHeight !== prev.style?.height ||
-                      prev.style?.zIndex !== -1
-                    ) {
-                      prev.style = {
-                        ...prev.style,
-                        ...(hasWidth ? { width: Number(rn.width) } : {}),
-                        ...(hasHeight ? { height: Number(rn.height) } : {}),
-                        zIndex: -1,
-                      };
-                    }
-                    const nextTitle = hasTitle ? String(rn.title) || '新建组' : prev.data.title;
-                    const nextColor = hasColor ? String(cfg.group_color) : prev.data.color;
-                    const nextGroupMembers =
-                      nextMembers !== undefined ? nextMembers : prev.data.memberNodeIds;
-                    if (
-                      nextTitle !== prev.data.title ||
-                      nextColor !== prev.data.color ||
-                      !areStringArraysEqual(prev.data.memberNodeIds, nextGroupMembers)
-                    ) {
-                      prev.data = {
-                        ...prev.data,
-                        title: nextTitle,
-                        color: nextColor,
-                        memberNodeIds: nextGroupMembers,
-                      };
+                    if (!hasPendingGroupPatch) {
+                      const nextWidth = hasWidth ? Number(rn.width) : prev.style?.width;
+                      const nextHeight = hasHeight ? Number(rn.height) : prev.style?.height;
+                      if (
+                        nextWidth !== prev.style?.width ||
+                        nextHeight !== prev.style?.height ||
+                        prev.style?.zIndex !== -1
+                      ) {
+                        prev.style = {
+                          ...prev.style,
+                          ...(hasWidth ? { width: Number(rn.width) } : {}),
+                          ...(hasHeight ? { height: Number(rn.height) } : {}),
+                          zIndex: -1,
+                        };
+                      }
+                      const nextTitle = hasTitle ? String(rn.title) || '新建组' : prev.data.title;
+                      const nextColor = hasColor ? String(cfg.group_color) : prev.data.color;
+                      const nextGroupMembers =
+                        nextMembers !== undefined ? nextMembers : prev.data.memberNodeIds;
+                      if (
+                        nextTitle !== prev.data.title ||
+                        nextColor !== prev.data.color ||
+                        !areStringArraysEqual(prev.data.memberNodeIds, nextGroupMembers)
+                      ) {
+                        prev.data = {
+                          ...prev.data,
+                          title: nextTitle,
+                          color: nextColor,
+                          memberNodeIds: nextGroupMembers,
+                        };
+                      }
                     }
                   } else {
                     structuralChange = true;
@@ -3926,14 +4426,17 @@ export const useCanvasStore = create<CanvasStoreState>()(
               if (existingIdx !== undefined) {
                 const prev = state.nodes[existingIdx];
                 if (prev.type === 'mediaNode') {
-                  if (!prev.dragging) {
+                  const hasPendingPatch = nodePatchQueue.has(id);
+                  const isActivelyTyping =
+                    useRuntimeStore.getState().localEditingNodeId === id;
+                  if (!prev.dragging && !hasPendingPatch) {
                     const nextX = hasPosX ? Number(rn.position_x) : prev.position.x;
                     const nextY = hasPosY ? Number(rn.position_y) : prev.position.y;
                     if (nextX !== prev.position.x || nextY !== prev.position.y) {
                       prev.position = { x: nextX, y: nextY };
                     }
                   }
-                  if (hasStyleObj) {
+                  if (hasStyleObj && !hasPendingPatch) {
                     const nextStyle = {
                       ...prev.style,
                       ...(rn.style as Record<string, unknown>),
@@ -3942,45 +4445,55 @@ export const useCanvasStore = create<CanvasStoreState>()(
                       prev.style = nextStyle;
                     }
                   }
-                  const isLocallyEditing =
-                    useRuntimeStore.getState().localEditingNodeId === id ||
-                    nodePatchQueue.has(id);
                   const effModality: NodeModality =
                     typeof rn.node_type === 'string'
-                      ? (rn.node_type as NodeModality)
+                      ? normalizeNodeModality(rn.node_type, prev.data.modality)
                       : prev.data.modality;
                   const nextTitle =
-                    hasTitle && String(rn.title).length > 0 ? String(rn.title) : prev.data.title;
+                    !hasPendingPatch && hasTitle && String(rn.title).length > 0
+                      ? String(rn.title)
+                      : prev.data.title;
                   const nextExecMode =
-                    typeof rn.execution_mode === 'string'
+                    !hasPendingPatch && typeof rn.execution_mode === 'string'
                       ? (rn.execution_mode as 'manual' | 'agent')
                       : prev.data.executionMode;
                   const nextPrompt =
-                    'prompt' in cfg && !isLocallyEditing
+                    'prompt' in cfg && !hasPendingPatch && !isActivelyTyping
                       ? String(cfg.prompt ?? '')
                       : prev.data.prompt;
                   const nextModel =
-                    'model' in cfg
+                    'model' in cfg && !hasPendingPatch
                       ? tryNormalizeNodeModel(effModality, cfg.model)
                       : prev.data.model;
                   const incomingParams =
-                    'params' in cfg && cfg.params && typeof cfg.params === 'object'
+                    !hasPendingPatch &&
+                    'params' in cfg &&
+                    cfg.params &&
+                    typeof cfg.params === 'object'
                       ? (cfg.params as Record<string, unknown>)
                       : undefined;
                   const paramsChanged =
                     incomingParams !== undefined &&
                     !isJsonValueEqual(prev.data.params, incomingParams);
-                  const nextLocked = 'locked' in cfg ? Boolean(cfg.locked) : prev.data.locked;
+                  const nextLocked =
+                    !hasPendingPatch && 'locked' in cfg
+                      ? Boolean(cfg.locked)
+                      : prev.data.locked;
                   const pinsChanged =
+                    !hasPendingPatch &&
                     resolvedPins !== undefined &&
                     (!areStringArraysEqual(prev.data.pinColors, resolvedPins) ||
                       (resolvedPins[0] ?? null) !== (prev.data.pinColor ?? null));
                   const nextCardColor =
-                    'card_color' in cfg && typeof cfg.card_color === 'string'
+                    !hasPendingPatch &&
+                    'card_color' in cfg &&
+                    typeof cfg.card_color === 'string'
                       ? (cfg.card_color as TextCardColor)
                       : prev.data.cardColor;
-                  const nextCardWidth = hasWidth ? Number(rn.width) : prev.data.cardWidth;
-                  const nextCardHeight = hasHeight ? Number(rn.height) : prev.data.cardHeight;
+                  const nextCardWidth =
+                    !hasPendingPatch && hasWidth ? Number(rn.width) : prev.data.cardWidth;
+                  const nextCardHeight =
+                    !hasPendingPatch && hasHeight ? Number(rn.height) : prev.data.cardHeight;
                   const nextAgentName =
                     'agent_name' in cfg
                       ? (cfg.agent_name as string | undefined)
@@ -3989,6 +4502,10 @@ export const useCanvasStore = create<CanvasStoreState>()(
                     'agent_color' in cfg
                       ? (cfg.agent_color as string | undefined)
                       : prev.data.agentColor;
+                  const nextAgentRole =
+                    'agent_role' in cfg
+                      ? (cfg.agent_role as string | undefined)
+                      : prev.data.agentRole;
                   const nextCreatedAt =
                     typeof rn.created_at === 'string' && rn.created_at
                       ? rn.created_at
@@ -4047,6 +4564,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                     nextCardHeight !== prev.data.cardHeight ||
                     nextAgentName !== prev.data.agentName ||
                     nextAgentColor !== prev.data.agentColor ||
+                    nextAgentRole !== prev.data.agentRole ||
                     nextCreatedAt !== prev.data.created_at ||
                     outputChanged;
 
@@ -4068,6 +4586,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                       cardHeight: nextCardHeight,
                       agentName: nextAgentName,
                       agentColor: nextAgentColor,
+                      agentRole: nextAgentRole,
                       ...(nextCreatedAt !== undefined ? { created_at: nextCreatedAt } : {}),
                       ...(outputChanged ? { output: incomingOutput } : {}),
                     };
@@ -4078,7 +4597,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                   }
                 } else {
                   structuralChange = true;
-                  const modality = (rn.node_type as NodeModality) ?? 'image';
+                  const modality = normalizeNodeModality(rn.node_type, 'text');
                   const isLocked = Boolean(cfg.locked);
                   state.nodes[existingIdx] = {
                     id,
@@ -4104,6 +4623,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                       locked: isLocked,
                       agentName: cfg.agent_name as string | undefined,
                       agentColor: cfg.agent_color as string | undefined,
+                      agentRole: cfg.agent_role as string | undefined,
                       ...(typeof rn.created_at === 'string' && rn.created_at
                         ? { created_at: rn.created_at }
                         : {}),
@@ -4113,7 +4633,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                 }
               } else {
                 structuralChange = true;
-                const modality = (rn.node_type as NodeModality) ?? 'image';
+                const modality = normalizeNodeModality(rn.node_type, 'text');
                 const isLocked = Boolean(cfg.locked);
                 const mapped: LumenMediaNode = {
                   id,
@@ -4296,11 +4816,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const existingEdge = get().edges.find((e) => e.id === edgeId);
         if (!existingEdge) return;
         const existingDst = get().nodes.find((n) => n.id === existingEdge.target);
-        const dstStatus = useRuntimeStore.getState().nodeRuntime[existingEdge.target]?.status;
+        const dstRt = useRuntimeStore.getState().nodeRuntime[existingEdge.target];
+        const dstStatus = dstRt?.status;
         if (
           existingDst &&
           existingDst.type === 'mediaNode' &&
-          (existingDst.data.locked || dstStatus === 'generating')
+          (existingDst.data.locked ||
+            Boolean(dstRt?.lockedByAgent) ||
+            dstStatus === 'generating' ||
+            dstStatus === 'queued' ||
+            dstStatus === 'planning')
         ) {
           useRuntimeStore
             .getState()
@@ -4358,6 +4883,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                     locked: Boolean(d.locked),
                     agent_name: d.agentName,
                     agent_color: d.agentColor,
+                    agent_role: d.agentRole,
                   },
                 }),
               );
@@ -4371,6 +4897,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const canvasId = get().activeCanvasId;
         const deletableIds: string[] = [];
         const deletedGroupIds: string[] = [];
+        const mutatedTargetNodeIds = new Set<string>();
         let blockedByLock = false;
         const rtMap = useRuntimeStore.getState().nodeRuntime;
         set((state) => {
@@ -4404,6 +4931,41 @@ export const useCanvasStore = create<CanvasStoreState>()(
           }
           if (deletableIds.length === 0) return;
           const delSet = new Set(deletableIds);
+          // Clean stale first_frame_url / last_frame_url on surviving downstream video nodes
+          for (const edge of state.edges) {
+            if (!delSet.has(edge.source) || delSet.has(edge.target)) continue;
+            const oldSlot = edge.data?.slot;
+            if (oldSlot !== 'first_frame' && oldSlot !== 'last_frame') continue;
+            const srcNd = state.nodes.find((n) => n.id === edge.source);
+            const dstNd = state.nodes.find((n) => n.id === edge.target);
+            const dstRt = dstNd ? rtMap[dstNd.id] : undefined;
+            const dstStatus = dstRt?.status;
+            const dstBusyOrLocked =
+              Boolean(dstRt?.lockedByAgent) ||
+              dstStatus === 'generating' ||
+              dstStatus === 'queued' ||
+              dstStatus === 'planning';
+            if (
+              dstNd &&
+              dstNd.type === 'mediaNode' &&
+              dstNd.data.modality === 'video' &&
+              !dstNd.data.locked &&
+              !dstBusyOrLocked
+            ) {
+              const pKey = oldSlot === 'first_frame' ? 'first_frame_url' : 'last_frame_url';
+              const curVal = dstNd.data.params?.[pKey];
+              const srcOut = srcNd && srcNd.type === 'mediaNode' ? srcNd.data.output : undefined;
+              const candUrls = new Set(
+                [srcOut?.url, srcOut?.last_frame_url, srcOut?.thumbnail_url].filter(Boolean),
+              );
+              if (typeof curVal === 'string' && (!candUrls.size || candUrls.has(curVal))) {
+                const nextP = { ...(dstNd.data.params ?? {}) };
+                delete nextP[pKey];
+                dstNd.data.params = nextP;
+                mutatedTargetNodeIds.add(dstNd.id);
+              }
+            }
+          }
           state.nodes = state.nodes.filter((n) => !delSet.has(n.id));
           for (const nd of state.nodes) {
             if (nd.type === 'groupNode' && nd.data.memberNodeIds?.length) {
@@ -4421,10 +4983,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
           for (const nid of deletableIds) {
             audioStore.stopIfNode(nid);
           }
-        } else if (blockedByLock && nodeIds.length > 0) {
+        }
+        if (blockedByLock && nodeIds.length > 0) {
           useRuntimeStore
             .getState()
-            .showToast('节点已锁定或正在由 Agent 操作，暂不可删除', 'warning');
+            .showToast(
+              deletableIds.length > 0
+                ? '部分节点已锁定或正在由 Agent 操作，已跳过删除'
+                : '节点已锁定或正在由 Agent 操作，暂不可删除',
+              'warning',
+            );
         }
         if (canvasId) {
           const uniqueDelIds = Array.from(new Set(deletableIds));
@@ -4435,6 +5003,28 @@ export const useCanvasStore = create<CanvasStoreState>()(
             void enqueueBatchNodeMutation(uniqueDelIds, () =>
               batchDeleteCanvasNodesApi(canvasId, uniqueDelIds, true),
             );
+          }
+          for (const targetId of mutatedTargetNodeIds) {
+            const committed = get().nodes.find((n) => n.id === targetId);
+            if (committed && committed.type === 'mediaNode') {
+              const d = committed.data;
+              void enqueueNodeMutation(targetId, () =>
+                updateCanvasNodeApi(canvasId, targetId, {
+                  config: {
+                    prompt: d.prompt,
+                    model: d.model,
+                    params: d.params ?? {},
+                    pin_color: d.pinColor ?? null,
+                    pin_colors: d.pinColors ?? [],
+                    card_color: d.cardColor ?? 'default',
+                    locked: Boolean(d.locked),
+                    agent_name: d.agentName,
+                    agent_color: d.agentColor,
+                    agent_role: d.agentRole,
+                  },
+                }),
+              );
+            }
           }
         }
       },
@@ -4491,11 +5081,16 @@ export const useCanvasStore = create<CanvasStoreState>()(
             continue;
           }
           const existingDst = curNodes.find((n) => n.id === existingEdge.target);
-          const dstStatus = rtMap[existingEdge.target]?.status;
+          const dstRt = rtMap[existingEdge.target];
+          const dstStatus = dstRt?.status;
           if (
             existingDst &&
             existingDst.type === 'mediaNode' &&
-            (existingDst.data.locked || dstStatus === 'generating')
+            (existingDst.data.locked ||
+              Boolean(dstRt?.lockedByAgent) ||
+              dstStatus === 'generating' ||
+              dstStatus === 'queued' ||
+              dstStatus === 'planning')
           ) {
             blockedEdgeByLock = true;
             continue;
@@ -4520,16 +5115,36 @@ export const useCanvasStore = create<CanvasStoreState>()(
         const mutatedTargetNodeIds = new Set<string>();
 
         set((state) => {
-          for (const targetEdge of deletableEdges) {
+          const edgesRemovingFrames: LumenEdge[] = [...deletableEdges];
+          if (delNodeSet.size > 0) {
+            for (const edge of state.edges) {
+              if (
+                delNodeSet.has(edge.source) &&
+                !delNodeSet.has(edge.target) &&
+                !delEdgeSet.has(edge.id)
+              ) {
+                edgesRemovingFrames.push(edge);
+              }
+            }
+          }
+          for (const targetEdge of edgesRemovingFrames) {
             const oldSlot = targetEdge.data?.slot;
             if (oldSlot === 'first_frame' || oldSlot === 'last_frame') {
               const srcNd = state.nodes.find((n) => n.id === targetEdge.source);
               const dstNd = state.nodes.find((n) => n.id === targetEdge.target);
+              const dstRt = dstNd ? rtMap[dstNd.id] : undefined;
+              const dstStatus = dstRt?.status;
+              const dstBusyOrLocked =
+                Boolean(dstRt?.lockedByAgent) ||
+                dstStatus === 'generating' ||
+                dstStatus === 'queued' ||
+                dstStatus === 'planning';
               if (
                 dstNd &&
                 dstNd.type === 'mediaNode' &&
                 dstNd.data.modality === 'video' &&
-                !dstNd.data.locked
+                !dstNd.data.locked &&
+                !dstBusyOrLocked
               ) {
                 const pKey = oldSlot === 'first_frame' ? 'first_frame_url' : 'last_frame_url';
                 const curVal = dstNd.data.params?.[pKey];
@@ -4570,7 +5185,11 @@ export const useCanvasStore = create<CanvasStoreState>()(
             audioStore.stopIfNode(nid);
           }
         }
-        if (blockedEdgeByLock) {
+        if (blockedNodeByLock) {
+          useRuntimeStore
+            .getState()
+            .showToast('部分节点已锁定或正在由 Agent 操作，已跳过删除', 'warning');
+        } else if (blockedEdgeByLock) {
           useRuntimeStore
             .getState()
             .showToast('部分目标节点已锁定或正在生成中，无法断开输入连线', 'warning');
@@ -4603,6 +5222,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
                     locked: Boolean(d.locked),
                     agent_name: d.agentName,
                     agent_color: d.agentColor,
+                    agent_role: d.agentRole,
                   },
                 }),
               );
@@ -5704,6 +6324,7 @@ export const useCanvasStore = create<CanvasStoreState>()(
         past.nodes.some((n) => Boolean(n.dragging)),
     },
   )),
+),
 );
 
 function resetCanvasStateOnly(): void {
@@ -5711,6 +6332,11 @@ function resetCanvasStateOnly(): void {
   useAudioPlaybackStore.getState().stop();
   nodePatchQueue.clear();
   inFlightNodeVersionLoads.clear();
+  deletingThreadIds.clear();
+  folderMemQueue.clear();
+  canvasSettingsQueue.clear();
+  folderCharCardQueue.clear();
+  canvasCharCardQueue.clear();
   clearRecord(folderMemSeq);
   clearRecord(folderMemInFlight);
   clearRecord(folderMemBaseline);
@@ -5723,6 +6349,14 @@ function resetCanvasStateOnly(): void {
   clearRecord(canvasSettingsBaselineSeq);
   canvasCacheLruOrder.length = 0;
   folderMemStateLruOrder.length = 0;
+  clearRecord(folderCharCardSeq);
+  clearRecord(folderCharCardInFlight);
+  clearRecord(folderCharCardBaseline);
+  clearRecord(folderCharCardBaselineSeq);
+  clearRecord(canvasCharCardSeq);
+  clearRecord(canvasCharCardInFlight);
+  clearRecord(canvasCharCardBaseline);
+  clearRecord(canvasCharCardBaselineSeq);
   runWithoutTemporalHistory(() => {
     useCanvasStore.setState((state) => {
       state.activeSpaceType = 'personal';
@@ -5828,56 +6462,58 @@ function syncActiveFolderMemoriesView(): void {
 
 // Mirror canonical navigation fields from `useNavigationStore` into `useCanvasStore`
 // so existing canvas components reading them via `useCanvasStore` stay 100% reactive.
-useNavigationStore.subscribe((nav, prev) => {
-  if (prev.currentView === 'canvas' && nav.currentView !== 'canvas') {
-    useAudioPlaybackStore.getState().stop();
-    abortAllWavesForCanvas(useCanvasStore.getState().activeCanvasId);
-  }
-  if (
-    nav.currentView === prev.currentView &&
-    nav.sharedCanvasId === prev.sharedCanvasId &&
-    nav.workspaceSpace === prev.workspaceSpace &&
-    nav.workspaceFolder === prev.workspaceFolder &&
-    nav.openingCanvasId === prev.openingCanvasId
-  ) {
-    return;
-  }
-  runWithoutTemporalHistory(() => {
-    useCanvasStore.setState((state) => {
-      state.currentView = nav.currentView;
-      state.sharedCanvasId = nav.sharedCanvasId;
-      state.workspaceSpace = nav.workspaceSpace;
-      state.workspaceFolder = nav.workspaceFolder;
-      state.openingCanvasId = nav.openingCanvasId;
+runDevSingletonOnce('useCanvasStore:subscriptions', () => {
+  useNavigationStore.subscribe((nav, prev) => {
+    if (prev.currentView === 'canvas' && nav.currentView !== 'canvas') {
+      useAudioPlaybackStore.getState().stop();
+      abortAllWavesForCanvas(useCanvasStore.getState().activeCanvasId);
+    }
+    if (
+      nav.currentView === prev.currentView &&
+      nav.sharedCanvasId === prev.sharedCanvasId &&
+      nav.workspaceSpace === prev.workspaceSpace &&
+      nav.workspaceFolder === prev.workspaceFolder &&
+      nav.openingCanvasId === prev.openingCanvasId
+    ) {
+      return;
+    }
+    runWithoutTemporalHistory(() => {
+      useCanvasStore.setState((state) => {
+        state.currentView = nav.currentView;
+        state.sharedCanvasId = nav.sharedCanvasId;
+        state.workspaceSpace = nav.workspaceSpace;
+        state.workspaceFolder = nav.workspaceFolder;
+        state.openingCanvasId = nav.openingCanvasId;
+      });
     });
   });
-});
 
-// Mirror `activeCanvasId` back to `useNavigationStore` (including SharedCanvasView's direct setState)
-// and stop background audio whenever the active audio node is removed, hidden, or its URL changes.
-useCanvasStore.subscribe((state, prev) => {
-  if (state.activeCanvasId !== prev.activeCanvasId) {
-    const nav = useNavigationStore.getState();
-    if (nav.activeCanvasId !== state.activeCanvasId) {
-      nav.setActiveCanvasId(state.activeCanvasId);
-    }
-  }
-  if (state.nodes !== prev.nodes) {
-    const audio = useAudioPlaybackStore.getState();
-    if (audio.activeNodeId) {
-      const activeNode = state.nodes.find((n) => n.id === audio.activeNodeId);
-      const nextUrl =
-        activeNode &&
-        activeNode.type === 'mediaNode' &&
-        activeNode.data.modality === 'audio' &&
-        !activeNode.hidden
-          ? activeNode.data.output?.url || ''
-          : '';
-      if (!activeNode || !nextUrl || nextUrl !== audio.activeUrl) {
-        audio.stopIfNode(audio.activeNodeId);
+  // Mirror `activeCanvasId` back to `useNavigationStore` (including SharedCanvasView's direct setState)
+  // and stop background audio whenever the active audio node is removed, hidden, or its URL changes.
+  useCanvasStore.subscribe((state, prev) => {
+    if (state.activeCanvasId !== prev.activeCanvasId) {
+      const nav = useNavigationStore.getState();
+      if (nav.activeCanvasId !== state.activeCanvasId) {
+        nav.setActiveCanvasId(state.activeCanvasId);
       }
     }
-  }
+    if (state.nodes !== prev.nodes) {
+      const audio = useAudioPlaybackStore.getState();
+      if (audio.activeNodeId) {
+        const activeNode = state.nodes.find((n) => n.id === audio.activeNodeId);
+        const nextUrl =
+          activeNode &&
+          activeNode.type === 'mediaNode' &&
+          activeNode.data.modality === 'audio' &&
+          !activeNode.hidden
+            ? activeNode.data.output?.url || ''
+            : '';
+        if (!activeNode || !nextUrl || nextUrl !== audio.activeUrl) {
+          audio.stopIfNode(audio.activeNodeId);
+        }
+      }
+    }
+  });
 });
 
 // Register synchronous canvas-store accessor so entry-chunk stores/modals can read/update
@@ -5904,5 +6540,7 @@ registerCanvasStoreAccessor(() => {
     cleanupDeletedFolderCanvasOnly,
     loadFolderMemories: s.loadFolderMemories,
     syncActiveFolderMemoriesView,
+    openCanvasInWorkspace: s.openCanvasInWorkspace,
+    createAndOpenCanvas: s.createAndOpenCanvas,
   };
 });

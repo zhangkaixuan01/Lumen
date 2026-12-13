@@ -1,4 +1,5 @@
-import { create } from 'zustand';
+import { create, type StoreApi, type UseBoundStore } from 'zustand';
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
 
 /**
  * Shared canvas-level audio playback controller (`FE-C-P0-4`).
@@ -36,10 +37,22 @@ interface AudioPlaybackStoreState {
   setPlaybackRate: (rate: number) => void;
 }
 
-let sharedAudioEl: HTMLAudioElement | null = null;
-let probingDuration = false;
-let resumePlayAfterProbe = false;
-let pendingSeekTime: number | null = null;
+interface AudioPlaybackBag {
+  sharedAudioEl: HTMLAudioElement | null;
+  probingDuration: boolean;
+  resumePlayAfterProbe: boolean;
+  pendingSeekTime: number | null;
+}
+
+const audioBag = getOrCreateDevSingleton<AudioPlaybackBag>(
+  'useAudioPlaybackStore:audioBag',
+  () => ({
+    sharedAudioEl: null,
+    probingDuration: false,
+    resumePlayAfterProbe: false,
+    pendingSeekTime: null,
+  }),
+);
 
 function getSharedAudioEl(
   set: (
@@ -53,7 +66,7 @@ function getSharedAudioEl(
   if (typeof window === 'undefined' || typeof Audio === 'undefined') {
     return null;
   }
-  if (sharedAudioEl) return sharedAudioEl;
+  if (audioBag.sharedAudioEl) return audioBag.sharedAudioEl;
 
   const el = new Audio();
   el.preload = 'none';
@@ -76,23 +89,23 @@ function getSharedAudioEl(
         }
       }
       // Run the 1e101 Chromium Infinity-duration probe ONLY when actively playing
-      if (!probingDuration && (!el.paused || state.isPlaying)) {
-        probingDuration = true;
-        resumePlayAfterProbe = !el.paused || state.isPlaying;
+      if (!audioBag.probingDuration && (!el.paused || state.isPlaying)) {
+        audioBag.probingDuration = true;
+        audioBag.resumePlayAfterProbe = !el.paused || state.isPlaying;
         try {
           el.currentTime = 1e101;
         } catch {
-          probingDuration = false;
-          resumePlayAfterProbe = false;
+          audioBag.probingDuration = false;
+          audioBag.resumePlayAfterProbe = false;
         }
       }
     }
-    if (pendingSeekTime !== null && !probingDuration) {
+    if (audioBag.pendingSeekTime !== null && !audioBag.probingDuration) {
       const targetTime =
         resolvedDuration > 0
-          ? Math.min(resolvedDuration, Math.max(0, pendingSeekTime))
-          : Math.max(0, pendingSeekTime);
-      pendingSeekTime = null;
+          ? Math.min(resolvedDuration, Math.max(0, audioBag.pendingSeekTime))
+          : Math.max(0, audioBag.pendingSeekTime);
+      audioBag.pendingSeekTime = null;
       try {
         el.currentTime = targetTime;
         set({ currentTime: targetTime });
@@ -106,15 +119,15 @@ function getSharedAudioEl(
     if (!get().activeNodeId) return;
     if (Number.isFinite(el.duration) && el.duration > 0) {
       set({ duration: el.duration });
-      if (probingDuration) {
-        probingDuration = false;
-        const shouldResume = resumePlayAfterProbe;
-        resumePlayAfterProbe = false;
+      if (audioBag.probingDuration) {
+        audioBag.probingDuration = false;
+        const shouldResume = audioBag.resumePlayAfterProbe;
+        audioBag.resumePlayAfterProbe = false;
         const targetTime =
-          pendingSeekTime !== null
-            ? Math.min(el.duration, Math.max(0, pendingSeekTime))
+          audioBag.pendingSeekTime !== null
+            ? Math.min(el.duration, Math.max(0, audioBag.pendingSeekTime))
             : 0;
-        pendingSeekTime = null;
+        audioBag.pendingSeekTime = null;
         try {
           el.currentTime = targetTime;
         } catch {
@@ -137,10 +150,10 @@ function getSharedAudioEl(
 
   el.addEventListener('timeupdate', () => {
     if (!get().activeNodeId) return;
-    if (probingDuration) {
-      probingDuration = false;
-      const shouldResume = resumePlayAfterProbe;
-      resumePlayAfterProbe = false;
+    if (audioBag.probingDuration) {
+      audioBag.probingDuration = false;
+      const shouldResume = audioBag.resumePlayAfterProbe;
+      audioBag.resumePlayAfterProbe = false;
       let resolvedDur = get().duration;
       if (Number.isFinite(el.duration) && el.duration > 0) {
         resolvedDur = el.duration;
@@ -153,12 +166,12 @@ function getSharedAudioEl(
         }
       }
       const targetTime =
-        pendingSeekTime !== null
+        audioBag.pendingSeekTime !== null
           ? resolvedDur > 0
-            ? Math.min(resolvedDur, Math.max(0, pendingSeekTime))
-            : Math.max(0, pendingSeekTime)
+            ? Math.min(resolvedDur, Math.max(0, audioBag.pendingSeekTime))
+            : Math.max(0, audioBag.pendingSeekTime)
           : 0;
-      pendingSeekTime = null;
+      audioBag.pendingSeekTime = null;
       try {
         el.currentTime = targetTime;
       } catch {
@@ -172,7 +185,7 @@ function getSharedAudioEl(
       }
       return;
     }
-    if (pendingSeekTime !== null && el.readyState < 1) {
+    if (audioBag.pendingSeekTime !== null && el.readyState < 1) {
       return;
     }
     const ct = Number.isFinite(el.currentTime) ? el.currentTime : 0;
@@ -189,186 +202,193 @@ function getSharedAudioEl(
   });
 
   el.addEventListener('pause', () => {
-    if (!probingDuration && el.paused) {
+    if (!audioBag.probingDuration && el.paused) {
       set({ isPlaying: false });
     }
   });
 
   el.addEventListener('ended', () => {
-    if (probingDuration || !el.ended) return;
-    pendingSeekTime = null;
+    if (audioBag.probingDuration || !el.ended) return;
+    audioBag.pendingSeekTime = null;
     set({ isPlaying: false, currentTime: 0 });
   });
 
   el.addEventListener('error', () => {
     if (!el.error) return;
-    probingDuration = false;
-    resumePlayAfterProbe = false;
-    pendingSeekTime = null;
+    audioBag.probingDuration = false;
+    audioBag.resumePlayAfterProbe = false;
+    audioBag.pendingSeekTime = null;
     set({ isPlaying: false });
   });
 
-  sharedAudioEl = el;
+  audioBag.sharedAudioEl = el;
   return el;
 }
 
-export const useAudioPlaybackStore = create<AudioPlaybackStoreState>()((set, get) => ({
-  activeNodeId: null,
-  activeUrl: null,
-  isPlaying: false,
-  currentTime: 0,
-  duration: 0,
-  muted: false,
-  playbackRate: 1,
-
-  toggle: (nodeId, url, fallbackDuration, opts) => {
-    const state = get();
-    if (state.activeNodeId === nodeId && state.activeUrl === url && state.isPlaying) {
-      state.pause();
-      return;
-    }
-    state.play(nodeId, url, fallbackDuration, opts);
-  },
-
-  play: (nodeId, url, fallbackDuration, opts) => {
-    if (!nodeId || !url) return;
-    const el = getSharedAudioEl(set, get);
-    if (!el) return;
-
-    const state = get();
-    const nextMuted = opts?.muted !== undefined ? opts.muted : state.muted;
-    const nextRate = opts?.playbackRate !== undefined ? opts.playbackRate : state.playbackRate;
-    const isSameTrack = state.activeNodeId === nodeId && state.activeUrl === url;
-
-    probingDuration = false;
-    resumePlayAfterProbe = false;
-
-    if (!isSameTrack) {
-      pendingSeekTime = null;
-      try {
-        el.pause();
-      } catch {
-        // ignore
-      }
-      el.src = url;
-      el.currentTime = 0;
-      const initDur =
-        typeof fallbackDuration === 'number' && Number.isFinite(fallbackDuration) && fallbackDuration > 0
-          ? fallbackDuration
-          : 0;
-      set({
-        activeNodeId: nodeId,
-        activeUrl: url,
-        currentTime: 0,
-        duration: initDur,
-        muted: nextMuted,
-        playbackRate: nextRate,
-        isPlaying: true,
-      });
-    } else {
-      const nextDur =
-        state.duration > 0
-          ? state.duration
-          : typeof fallbackDuration === 'number' && Number.isFinite(fallbackDuration) && fallbackDuration > 0
-            ? fallbackDuration
-            : 0;
-      set({
-        duration: nextDur,
-        muted: nextMuted,
-        playbackRate: nextRate,
-        isPlaying: true,
-      });
-    }
-
-    el.muted = nextMuted;
-    el.playbackRate = nextRate;
-
-    void el.play().catch(() => {
-      if (get().activeNodeId === nodeId && get().activeUrl === url) {
-        set({ isPlaying: false });
-      }
-    });
-  },
-
-  pause: () => {
-    probingDuration = false;
-    resumePlayAfterProbe = false;
-    if (sharedAudioEl) {
-      try {
-        sharedAudioEl.pause();
-      } catch {
-        // ignore
-      }
-    }
-    set({ isPlaying: false });
-  },
-
-  seek: (nodeId, time) => {
-    const state = get();
-    if (!sharedAudioEl || state.activeNodeId !== nodeId) return;
-    const clamped = Math.max(
-      0,
-      Number.isFinite(time)
-        ? state.duration > 0
-          ? Math.min(state.duration, time)
-          : time
-        : 0,
-    );
-    if (sharedAudioEl.readyState < 1 || probingDuration) {
-      pendingSeekTime = clamped;
-      set({ currentTime: clamped });
-      return;
-    }
-    pendingSeekTime = null;
-    try {
-      sharedAudioEl.currentTime = clamped;
-      set({ currentTime: clamped });
-    } catch {
-      // Queue seek for loadedmetadata if element rejected immediate currentTime write
-      pendingSeekTime = clamped;
-    }
-  },
-
-  stop: () => {
-    probingDuration = false;
-    resumePlayAfterProbe = false;
-    pendingSeekTime = null;
-    if (sharedAudioEl) {
-      try {
-        sharedAudioEl.pause();
-        sharedAudioEl.removeAttribute('src');
-        sharedAudioEl.load();
-      } catch {
-        // ignore teardown errors
-      }
-    }
-    set({
+export const useAudioPlaybackStore: UseBoundStore<StoreApi<AudioPlaybackStoreState>> =
+  getOrCreateDevSingleton('useAudioPlaybackStore', () =>
+    create<AudioPlaybackStoreState>()((set, get) => ({
       activeNodeId: null,
       activeUrl: null,
       isPlaying: false,
       currentTime: 0,
       duration: 0,
-    });
-  },
+      muted: false,
+      playbackRate: 1,
 
-  stopIfNode: (nodeId) => {
-    if (get().activeNodeId === nodeId) {
-      get().stop();
-    }
-  },
+      toggle: (nodeId, url, fallbackDuration, opts) => {
+        const state = get();
+        if (state.activeNodeId === nodeId && state.activeUrl === url && state.isPlaying) {
+          state.pause();
+          return;
+        }
+        state.play(nodeId, url, fallbackDuration, opts);
+      },
 
-  setMuted: (muted) => {
-    if (sharedAudioEl) {
-      sharedAudioEl.muted = muted;
-    }
-    set({ muted });
-  },
+      play: (nodeId, url, fallbackDuration, opts) => {
+        if (!nodeId || !url) return;
+        const el = getSharedAudioEl(set, get);
+        if (!el) return;
 
-  setPlaybackRate: (rate) => {
-    const safeRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
-    if (sharedAudioEl) {
-      sharedAudioEl.playbackRate = safeRate;
-    }
-    set({ playbackRate: safeRate });
-  },
-}));
+        const state = get();
+        const nextMuted = opts?.muted !== undefined ? opts.muted : state.muted;
+        const nextRate = opts?.playbackRate !== undefined ? opts.playbackRate : state.playbackRate;
+        const isSameTrack = state.activeNodeId === nodeId && state.activeUrl === url;
+
+        audioBag.probingDuration = false;
+        audioBag.resumePlayAfterProbe = false;
+
+        if (!isSameTrack) {
+          audioBag.pendingSeekTime = null;
+          try {
+            el.pause();
+          } catch {
+            // ignore
+          }
+          el.src = url;
+          try {
+            el.currentTime = 0;
+          } catch {
+            // Some browsers reject currentTime writes before metadata is ready
+          }
+          const initDur =
+            typeof fallbackDuration === 'number' && Number.isFinite(fallbackDuration) && fallbackDuration > 0
+              ? fallbackDuration
+              : 0;
+          set({
+            activeNodeId: nodeId,
+            activeUrl: url,
+            currentTime: 0,
+            duration: initDur,
+            muted: nextMuted,
+            playbackRate: nextRate,
+            isPlaying: true,
+          });
+        } else {
+          const nextDur =
+            state.duration > 0
+              ? state.duration
+              : typeof fallbackDuration === 'number' && Number.isFinite(fallbackDuration) && fallbackDuration > 0
+                ? fallbackDuration
+                : 0;
+          set({
+            duration: nextDur,
+            muted: nextMuted,
+            playbackRate: nextRate,
+            isPlaying: true,
+          });
+        }
+
+        el.muted = nextMuted;
+        el.playbackRate = nextRate;
+
+        void el.play().catch(() => {
+          if (get().activeNodeId === nodeId && get().activeUrl === url) {
+            set({ isPlaying: false });
+          }
+        });
+      },
+
+      pause: () => {
+        audioBag.probingDuration = false;
+        audioBag.resumePlayAfterProbe = false;
+        if (audioBag.sharedAudioEl) {
+          try {
+            audioBag.sharedAudioEl.pause();
+          } catch {
+            // ignore
+          }
+        }
+        set({ isPlaying: false });
+      },
+
+      seek: (nodeId, time) => {
+        const state = get();
+        if (!audioBag.sharedAudioEl || state.activeNodeId !== nodeId) return;
+        const clamped = Math.max(
+          0,
+          Number.isFinite(time)
+            ? state.duration > 0
+              ? Math.min(state.duration, time)
+              : time
+            : 0,
+        );
+        if (audioBag.sharedAudioEl.readyState < 1 || audioBag.probingDuration) {
+          audioBag.pendingSeekTime = clamped;
+          set({ currentTime: clamped });
+          return;
+        }
+        audioBag.pendingSeekTime = null;
+        try {
+          audioBag.sharedAudioEl.currentTime = clamped;
+          set({ currentTime: clamped });
+        } catch {
+          // Queue seek for loadedmetadata if element rejected immediate currentTime write
+          audioBag.pendingSeekTime = clamped;
+        }
+      },
+
+      stop: () => {
+        audioBag.probingDuration = false;
+        audioBag.resumePlayAfterProbe = false;
+        audioBag.pendingSeekTime = null;
+        if (audioBag.sharedAudioEl) {
+          try {
+            audioBag.sharedAudioEl.pause();
+            audioBag.sharedAudioEl.removeAttribute('src');
+            audioBag.sharedAudioEl.load();
+          } catch {
+            // ignore teardown errors
+          }
+        }
+        set({
+          activeNodeId: null,
+          activeUrl: null,
+          isPlaying: false,
+          currentTime: 0,
+          duration: 0,
+        });
+      },
+
+      stopIfNode: (nodeId) => {
+        if (get().activeNodeId === nodeId) {
+          get().stop();
+        }
+      },
+
+      setMuted: (muted) => {
+        if (audioBag.sharedAudioEl) {
+          audioBag.sharedAudioEl.muted = muted;
+        }
+        set({ muted });
+      },
+
+      setPlaybackRate: (rate) => {
+        const safeRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+        if (audioBag.sharedAudioEl) {
+          audioBag.sharedAudioEl.playbackRate = safeRate;
+        }
+        set({ playbackRate: safeRate });
+      },
+    })),
+  );

@@ -805,6 +805,11 @@ async def test_p0_8_llm_compact_messages_handles_none_extract_and_cancellation_a
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
+    async with maker() as setup_db:
+        c1 = Canvas(id="cvs_c1", title="Compact Test Canvas")
+        t1 = Thread(id="thd_1", canvas_id="cvs_c1", title="Main")
+        setup_db.add_all([c1, t1])
+        await setup_db.commit()
     set_audit_session_factory(maker)
 
     models = get_registry_for_credentials(deepseek_api_key="sk-test")

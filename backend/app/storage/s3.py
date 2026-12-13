@@ -328,6 +328,51 @@ class S3CompatibleStorageProvider(StorageProvider):
         except Exception:
             return None
 
+    async def get_prefix_bytes(self, object_key: str, *, max_bytes: int = 512) -> bytes | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        eff_max = max(0, int(max_bytes))
+        if eff_max == 0:
+            return b"" if await self.head_object(clean_key) is not None else None
+        range_end = eff_max - 1
+        try:
+            client = await self._get_client()
+            resp = await client.get_object(
+                Bucket=self.bucket,
+                Key=clean_key,
+                Range=f"bytes=0-{range_end}",
+            )
+            body = resp.get("Body")
+            try:
+                if body is None:
+                    return None
+                buf = bytearray()
+                while len(buf) < eff_max:
+                    chunk = await body.read(eff_max - len(buf))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                return bytes(buf[:eff_max])
+            finally:
+                close_fn = getattr(body, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+        except Exception as exc:
+            err_resp = getattr(exc, "response", None)
+            if isinstance(err_resp, dict):
+                err_code = str((err_resp.get("Error") or {}).get("Code") or "")
+                http_status = (err_resp.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+                if err_code == "InvalidRange" or http_status == 416:
+                    return b""
+            if (
+                getattr(exc, "status_code", None) == 416
+                or str(getattr(exc, "code", "") or "") == "InvalidRange"
+            ):
+                return b""
+            return None
+
     async def download_to_file(
         self,
         object_key: str,
@@ -397,7 +442,8 @@ class S3CompatibleStorageProvider(StorageProvider):
         except StorageObjectTooLargeError:
             raise
         except Exception:
-            dest_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                dest_path.unlink(missing_ok=True)
             return None
 
     def get_public_url(self, object_key: str) -> str:

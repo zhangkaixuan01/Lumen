@@ -26,7 +26,7 @@ import {
   buildChangesetSummaryParts,
   formatCostCny,
   formatHm,
-  MODALITY_DOT_COLORS,
+  getModalityIcon,
   MODALITY_ICONS,
   parseIsoTimestamp,
   QUICK_REACTIONS,
@@ -265,8 +265,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     rn.data.modality === 'video' && rawThumb && rawThumb !== mediaUrl
                       ? rawThumb
                       : undefined;
-                  const RIcon = MODALITY_ICONS[rn.data.modality];
-                  const dotColor = MODALITY_DOT_COLORS[rn.data.modality];
+                  const RIcon = getModalityIcon(rn.data.modality);
                   const hasImg =
                     (rn.data.modality === 'image' || rn.data.modality === 'video') &&
                     Boolean(previewUrl);
@@ -289,10 +288,6 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       ) : (
                         <RIcon className="h-4 w-4 text-fg-muted" strokeWidth={1.75} />
                       )}
-                      <span
-                        className="pointer-events-none absolute bottom-1 left-1 h-1.5 w-1.5 rounded-full ring-1 ring-black/25"
-                        style={{ backgroundColor: dotColor }}
-                      />
                     </button>
                   );
                 })}
@@ -664,10 +659,12 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                                 {uniqueStepNodeIds.slice(0, 6).map((nid) => {
                                   const nd = nodesById.get(nid);
                                   const chipTitle = nd?.data.title?.trim() || '定位节点';
-                                  const dotColor =
+                                  const StepIcon =
                                     nd?.type === 'mediaNode'
-                                      ? MODALITY_DOT_COLORS[nd.data.modality]
-                                      : undefined;
+                                      ? getModalityIcon(nd.data.modality)
+                                      : nd?.type === 'groupNode'
+                                        ? Layers
+                                        : undefined;
                                   return (
                                     <button
                                       key={`${m.id}_st_${st.step}_${nid}`}
@@ -676,10 +673,10 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                                       onClick={() => onFocusNode(nid)}
                                       className="inline-flex max-w-[144px] items-center gap-1 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
                                     >
-                                      {dotColor && (
-                                        <span
-                                          className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                          style={{ backgroundColor: dotColor }}
+                                      {StepIcon && (
+                                        <StepIcon
+                                          className="h-3 w-3 shrink-0 opacity-75"
+                                          strokeWidth={1.75}
                                         />
                                       )}
                                       <span className="truncate">{chipTitle}</span>

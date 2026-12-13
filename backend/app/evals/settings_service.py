@@ -30,6 +30,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import Settings, get_settings
 from app.core.crypto import decrypt_secret_checked, encrypt_secret, is_masked_secret, mask_secret
+from app.core.database import release_readonly_tx
 from app.models.evals import EvalSettings
 from app.providers.dashscope import probe_dashscope_connection, resolve_dashscope_base_url
 from app.providers.volcengine.client import classify_ark_probe_response
@@ -1322,6 +1323,7 @@ async def test_eval_settings_connectivity(
     """Merge optional unsaved draft overrides, enforce anti-SSRF validation, and probe candidate & judge."""
     app_settings = settings or get_settings()
     resolved = await resolve_effective_eval_settings(db, settings=app_settings)
+    await release_readonly_tx(db)
 
     merged_secrets = dict(resolved.secrets)
     merged_endpoints = dict(resolved.endpoints)

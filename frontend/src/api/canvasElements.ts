@@ -11,6 +11,14 @@ import type {
 import type { RuntimeSnapshotResponse } from './agentRuns';
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
 
+async function throwHttpStatusError(res: Response, fallback: string): Promise<never> {
+  const err = new Error(await parseErrorMessage(res, fallback)) as Error & {
+    status?: number;
+  };
+  err.status = res.status;
+  throw err;
+}
+
 export async function createCanvasNodeApi(
   canvasId: string,
   payload: {
@@ -33,7 +41,7 @@ export async function createCanvasNodeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '创建节点失败'));
+  if (!res.ok) await throwHttpStatusError(res, '创建节点失败');
   return res.json();
 }
 
@@ -58,7 +66,7 @@ export async function updateCanvasNodeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '更新节点失败'));
+  if (!res.ok) await throwHttpStatusError(res, '更新节点失败');
   return res.json();
 }
 
@@ -72,7 +80,7 @@ export async function deleteCanvasNodeApi(
     method: 'DELETE',
     headers: authHeaders(),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '删除节点失败'));
+  if (!res.ok) await throwHttpStatusError(res, '删除节点失败');
 }
 
 export interface BatchNodeUpdateItem {
@@ -112,7 +120,7 @@ export async function batchUpdateCanvasNodesApi(
         body: JSON.stringify({ nodes: chunk }),
       },
     );
-    if (!res.ok) throw new Error(await parseErrorMessage(res, '批量更新节点失败'));
+    if (!res.ok) await throwHttpStatusError(res, '批量更新节点失败');
     const data = (await res.json()) as BatchNodeUpdateResponse;
     if (Array.isArray(data.updated)) {
       allUpdated.push(...data.updated);
@@ -148,7 +156,7 @@ export async function batchDeleteCanvasNodesApi(
         body: JSON.stringify({ node_ids: chunk, force }),
       },
     );
-    if (!res.ok) throw new Error(await parseErrorMessage(res, '批量删除节点失败'));
+    if (!res.ok) await throwHttpStatusError(res, '批量删除节点失败');
     const data = (await res.json()) as BatchNodeDeleteResponse;
     if (Array.isArray(data.deleted_ids)) {
       deletedIds.push(...data.deleted_ids);
@@ -251,7 +259,7 @@ export async function createCanvasEdgeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(bodyPayload),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '创建连线失败'));
+  if (!res.ok) await throwHttpStatusError(res, '创建连线失败');
   return res.json();
 }
 
@@ -273,7 +281,7 @@ export async function updateCanvasEdgeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(bodyPayload),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '更新连线属性失败'));
+  if (!res.ok) await throwHttpStatusError(res, '更新连线属性失败');
   return res.json();
 }
 
@@ -282,7 +290,7 @@ export async function deleteCanvasEdgeApi(canvasId: string, edgeId: string): Pro
     method: 'DELETE',
     headers: authHeaders(),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '断开连线失败'));
+  if (!res.ok) await throwHttpStatusError(res, '断开连线失败');
 }
 
 export async function createCanvasThreadApi(

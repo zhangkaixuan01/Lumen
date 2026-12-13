@@ -1,26 +1,30 @@
 import { useEffect } from 'react';
-import { bumpUserMemSeq } from '@/components/chat/CanvasMemoryPopover';
-import { formatTokens } from '@/components/chat/chatHelpers';
 import { fetchCanvasBootstrap, fetchCanvasDetail, subscribeCanvasEvents } from '@/lib/api';
 import { getClientId } from '@/lib/clientId';
+import { formatTokens } from '@/lib/formatters';
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
   bumpCanvasSettingsSeq,
   bumpFolderMemSeq,
+  reconcileServerCanvasMemories,
+  reconcileServerCharacterCards,
+  reconcileServerFolderMemories,
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
+import { bumpUserMemSeq } from '@/store/userMemorySync';
 import { useTeamStore } from '@/store/useTeamStore';
 import {
+  compareStreamIds,
   dedupeClientActions,
   getLastCanvasInteractionAt,
   getLatestStreamId,
   isRunTerminated,
   markRunTerminated,
   type NodeRuntimeInfo,
-  unmarkRunTerminated,
   parseAgentStep,
   parseChangesetSummary,
   parseClientAction,
@@ -30,6 +34,7 @@ import {
   parseEntityLinks,
   parseThreadContextUsage,
   setLatestStreamId,
+  unmarkRunTerminated,
   upsertClientActionList,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
@@ -53,30 +58,35 @@ import {
   type TaskBoardItem,
 } from '@/types/canvas';
 
-let sharedChimeAudioCtx: AudioContext | null = null;
-let chimeResumeArmed = false;
+const chimeBag = getOrCreateDevSingleton<{
+  sharedChimeAudioCtx: AudioContext | null;
+  chimeResumeArmed: boolean;
+}>('useCanvasStream:chimeBag', () => ({
+  sharedChimeAudioCtx: null,
+  chimeResumeArmed: false,
+}));
 
 function getSharedChimeAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
-  if (!sharedChimeAudioCtx || sharedChimeAudioCtx.state === 'closed') {
+  if (!chimeBag.sharedChimeAudioCtx || chimeBag.sharedChimeAudioCtx.state === 'closed') {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return null;
-    sharedChimeAudioCtx = new AudioCtx();
+    chimeBag.sharedChimeAudioCtx = new AudioCtx();
   }
-  if (sharedChimeAudioCtx.state === 'suspended' && !chimeResumeArmed) {
-    chimeResumeArmed = true;
+  if (chimeBag.sharedChimeAudioCtx.state === 'suspended' && !chimeBag.chimeResumeArmed) {
+    chimeBag.chimeResumeArmed = true;
     const unlock = () => {
-      chimeResumeArmed = false;
-      if (sharedChimeAudioCtx && sharedChimeAudioCtx.state === 'suspended') {
-        void sharedChimeAudioCtx.resume().catch(() => {});
+      chimeBag.chimeResumeArmed = false;
+      if (chimeBag.sharedChimeAudioCtx && chimeBag.sharedChimeAudioCtx.state === 'suspended') {
+        void chimeBag.sharedChimeAudioCtx.resume().catch(() => {});
       }
     };
     window.addEventListener('pointerdown', unlock, { once: true, capture: true });
     window.addEventListener('keydown', unlock, { once: true, capture: true });
   }
-  return sharedChimeAudioCtx;
+  return chimeBag.sharedChimeAudioCtx;
 }
 
 function playAgentChime(kind: 'done' | 'attention') {
@@ -130,13 +140,78 @@ function resolveEventThreadId(
   return reception?.id ?? '';
 }
 
+function isConcreteStreamId(id: string | null | undefined): id is string {
+  if (!id) return false;
+  const trimmed = id.trim();
+  return Boolean(trimmed) && trimmed !== '0-0' && trimmed !== '$';
+}
+
+function extractExplicitRunId(evt: {
+  run_id?: string | null;
+  data: Record<string, unknown>;
+}): string {
+  if (evt.run_id && String(evt.run_id) !== 'pending') return String(evt.run_id);
+  if (
+    typeof evt.data.run_id === 'string' &&
+    evt.data.run_id &&
+    evt.data.run_id !== 'pending'
+  ) {
+    return evt.data.run_id;
+  }
+  return '';
+}
+
+function doesThreadStreamMatchRun(
+  prevStream: ReturnType<typeof useChatStreamStore.getState>['streamingByThread'][string] | undefined,
+  explicitRunId: string,
+): boolean {
+  return Boolean(
+    prevStream &&
+      (!explicitRunId ||
+        !prevStream.runId ||
+        prevStream.runId === explicitRunId ||
+        (prevStream.runId === 'pending' && !isRunTerminated(explicitRunId))),
+  );
+}
+
+function threadHasDifferentActiveRun(
+  runtime: ReturnType<typeof useRuntimeStore.getState>,
+  threadId: string,
+  explicitRunId: string,
+): boolean {
+  if (!threadId || !explicitRunId) return false;
+  const activeForThread = runtime.activeRunsByThread[threadId];
+  if (
+    activeForThread &&
+    activeForThread.runId &&
+    activeForThread.runId !== 'pending' &&
+    activeForThread.runId !== explicitRunId &&
+    activeForThread.status !== 'completed' &&
+    activeForThread.status !== 'failed' &&
+    activeForThread.status !== 'cancelled' &&
+    activeForThread.status !== 'stopped'
+  ) {
+    return true;
+  }
+  const stream = useChatStreamStore.getState().streamingByThread[threadId];
+  if (stream) {
+    if (stream.runId && stream.runId !== 'pending' && stream.runId !== explicitRunId) {
+      return true;
+    }
+    if (stream.runId === 'pending' && isRunTerminated(explicitRunId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveEventRunId(
   evt: { run_id?: string | null; data: Record<string, unknown> },
   threadId: string,
   runtime: ReturnType<typeof useRuntimeStore.getState>,
 ): string {
-  if (evt.run_id) return String(evt.run_id);
-  if (typeof evt.data.run_id === 'string' && evt.data.run_id) return evt.data.run_id;
+  const explicit = extractExplicitRunId(evt);
+  if (explicit) return explicit;
   if (threadId && runtime.activeRunsByThread[threadId]?.runId) {
     return runtime.activeRunsByThread[threadId].runId;
   }
@@ -239,7 +314,11 @@ export function useCanvasStream(canvasId: string) {
     let reconcileTimer: number | null = null;
     let reconcileInFlight = false;
     let pendingReconcile = false;
+    let pendingRetryReconcile = false;
+    let reconcileRetryUsed = false;
     let lastReconcileAt = 0;
+    const sseTouchedNodeIds = new Set<string>();
+    const sseTouchedEdgeIds = new Set<string>();
 
     interface BufferedThreadDelta {
       runId: string;
@@ -266,7 +345,7 @@ export function useCanvasStream(canvasId: string) {
       }
     };
 
-    const flushBufferedDeltas = (targetThreadId?: string) => {
+    const flushBufferedDeltas = (targetThreadId?: string, expectedRunId?: string) => {
       if (!targetThreadId) {
         cancelScheduledDeltaFlush();
       }
@@ -284,6 +363,14 @@ export function useCanvasStream(canvasId: string) {
       for (const tid of keysToFlush) {
         const buf = deltaBufferByThread.get(tid);
         if (!buf) continue;
+        if (
+          expectedRunId &&
+          buf.runId &&
+          buf.runId !== 'pending' &&
+          buf.runId !== expectedRunId
+        ) {
+          continue;
+        }
         deltaBufferByThread.delete(tid);
         if (isRunTerminated(buf.runId)) continue;
         if (buf.thinking || buf.hasTextUpdate) {
@@ -402,7 +489,7 @@ export function useCanvasStream(canvasId: string) {
       }
     };
 
-    const runReconcile = async () => {
+    const runReconcile = async (isRetryAttempt = false) => {
       if (!isCanvasStillActive()) return;
       if (reconcileInFlight) {
         pendingReconcile = true;
@@ -410,7 +497,13 @@ export function useCanvasStream(canvasId: string) {
       }
       reconcileInFlight = true;
       pendingReconcile = false;
+      if (!isRetryAttempt) {
+        reconcileRetryUsed = false;
+      }
       lastReconcileAt = Date.now();
+      const streamIdBefore = getLatestStreamId();
+      sseTouchedNodeIds.clear();
+      sseTouchedEdgeIds.clear();
       try {
         const boot = await fetchCanvasBootstrap(originCanvasId, {
           messagesLimit: 50,
@@ -422,31 +515,64 @@ export function useCanvasStream(canvasId: string) {
         const snapshot = boot.runtime;
         const latestCanvas = useCanvasStore.getState();
 
-        // Remove nodes/edges deleted on server while disconnected (preserving in-flight local mutations)
-        const serverNodeIds = new Set((detail.nodes ?? []).map((n) => n.id));
-        const serverEdgeIds = new Set((detail.edges ?? []).map((e) => e.id));
-        const removedNodeIds = latestCanvas.nodes
-          .filter((n) => !serverNodeIds.has(n.id) && !latestCanvas.hasPendingNodeMutation(n.id))
-          .map((n) => n.id);
-        const removedEdgeIds = latestCanvas.edges
-          .filter(
-            (e) =>
-              !serverEdgeIds.has(e.id) &&
-              !latestCanvas.hasPendingNodeMutation(e.target) &&
-              !latestCanvas.hasPendingNodeMutation(e.source),
-          )
-          .map((e) => e.id);
-        if (removedNodeIds.length > 0 || removedEdgeIds.length > 0) {
-          latestCanvas.applyServerRemovals(removedNodeIds, removedEdgeIds);
+        const snapshotStreamId =
+          typeof snapshot?.latest_stream_id === 'string' && snapshot.latest_stream_id
+            ? snapshot.latest_stream_id
+            : null;
+        const currentStreamId = getLatestStreamId();
+        const snapshotIsStale = Boolean(
+          isConcreteStreamId(snapshotStreamId) &&
+            isConcreteStreamId(currentStreamId) &&
+            compareStreamIds(snapshotStreamId, currentStreamId) < 0,
+        );
+        if (snapshotIsStale) {
+          if (!reconcileRetryUsed) {
+            reconcileRetryUsed = true;
+            pendingRetryReconcile = true;
+          }
+          return;
+        }
+        const streamAdvancedDuringFetch = currentStreamId !== streamIdBefore;
+        const hasConcurrentSse =
+          streamAdvancedDuringFetch ||
+          sseTouchedNodeIds.size > 0 ||
+          sseTouchedEdgeIds.size > 0;
+
+        // Skip server removals completely if the snapshot predates newer SSE events or
+        // SSE patches arrived while bootstrap was in flight (prevents deleting brand-new nodes).
+        if (!hasConcurrentSse) {
+          const serverNodeIds = new Set((detail.nodes ?? []).map((n) => n.id));
+          const serverEdgeIds = new Set((detail.edges ?? []).map((e) => e.id));
+          const removedNodeIds = latestCanvas.nodes
+            .filter(
+              (n) => !serverNodeIds.has(n.id) && !latestCanvas.hasPendingNodeMutation(n.id),
+            )
+            .map((n) => n.id);
+          const removedEdgeIds = latestCanvas.edges
+            .filter(
+              (e) =>
+                !serverEdgeIds.has(e.id) &&
+                !latestCanvas.hasPendingNodeMutation(e.target) &&
+                !latestCanvas.hasPendingNodeMutation(e.source),
+            )
+            .map((e) => e.id);
+          if (removedNodeIds.length > 0 || removedEdgeIds.length > 0) {
+            latestCanvas.applyServerRemovals(removedNodeIds, removedEdgeIds);
+          }
         }
 
         const safeServerNodes = (detail.nodes ?? []).filter(
-          (n) => !latestCanvas.hasPendingNodeMutation(n.id),
+          (n) =>
+            !latestCanvas.hasPendingNodeMutation(n.id) &&
+            !sseTouchedNodeIds.has(n.id),
         );
         const safeServerEdges = (detail.edges ?? []).filter(
           (e) =>
             !latestCanvas.hasPendingNodeMutation(e.source_node_id) &&
-            !latestCanvas.hasPendingNodeMutation(e.target_node_id),
+            !latestCanvas.hasPendingNodeMutation(e.target_node_id) &&
+            !sseTouchedEdgeIds.has(e.id) &&
+            !sseTouchedNodeIds.has(e.source_node_id) &&
+            !sseTouchedNodeIds.has(e.target_node_id),
         );
         latestCanvas.upsertServerNodesAndEdges(
           safeServerNodes as unknown as Record<string, unknown>[],
@@ -467,37 +593,36 @@ export function useCanvasStream(canvasId: string) {
                   c.id === originCanvasId ? { ...c, title: detail.title } : c,
                 )
               : s.canvases;
-            const hasFolderMems = Boolean(
-              detail.folder_id && Array.isArray(snapshot?.folder_memories),
-            );
-            const nextFolderMemsById =
-              hasFolderMems && detail.folder_id && snapshot?.folder_memories
-                ? { ...s.folderMemoriesById, [detail.folder_id]: snapshot.folder_memories }
-                : s.folderMemoriesById;
             return {
               canvases: nextCanvases,
               threads: nextThreads,
               activeThreadId: activeStillExists
                 ? s.activeThreadId
                 : (fallbackThread?.id ?? ''),
-              ...(hasFolderMems && detail.folder_id && snapshot?.folder_memories
-                ? {
-                    folderMemoriesById: nextFolderMemsById,
-                    activeFolderMemories:
-                      s.activeFolderId === detail.folder_id
-                        ? snapshot.folder_memories
-                        : s.activeFolderMemories,
-                  }
-                : {}),
-              ...(detail.folder_id && Array.isArray(snapshot?.folder_character_cards)
-                ? { folderCharacterCards: snapshot.folder_character_cards }
-                : {}),
-              ...(Array.isArray(snapshot?.canvas_character_cards)
-                ? { canvasCharacterCards: snapshot.canvas_character_cards }
-                : {}),
             };
           });
         });
+
+        if (detail.folder_id && Array.isArray(snapshot?.folder_memories)) {
+          reconcileServerFolderMemories(detail.folder_id, snapshot.folder_memories);
+        }
+        if (Array.isArray(detail.settings?.memories)) {
+          reconcileServerCanvasMemories(originCanvasId, detail.settings.memories);
+        }
+        if (detail.folder_id && Array.isArray(snapshot?.folder_character_cards)) {
+          reconcileServerCharacterCards(
+            'folder',
+            detail.folder_id,
+            snapshot.folder_character_cards,
+          );
+        }
+        if (Array.isArray(snapshot?.canvas_character_cards)) {
+          reconcileServerCharacterCards(
+            'canvas',
+            originCanvasId,
+            snapshot.canvas_character_cards,
+          );
+        }
 
         const resolvedCanEdit = detail.can_edit ?? snapshot?.can_edit;
         if (resolvedCanEdit !== undefined) {
@@ -531,7 +656,8 @@ export function useCanvasStream(canvasId: string) {
           useCanvasStore.getState().setServerComments(snapshot.comments);
         }
 
-        if (snapshot) {
+        const shouldSkipRuntimeHydrate = streamAdvancedDuringFetch && !isRetryAttempt;
+        if (snapshot && !shouldSkipRuntimeHydrate) {
           flushBufferedDeltas();
           const initialStatuses: Record<string, NodeStatus> = {};
           for (const n of detail.nodes ?? []) {
@@ -540,6 +666,11 @@ export function useCanvasStream(canvasId: string) {
           useRuntimeStore
             .getState()
             .hydrateFromSnapshot(snapshot, initialStatuses, { preserveTransientUi: true });
+        }
+
+        if (streamAdvancedDuringFetch && !reconcileRetryUsed) {
+          reconcileRetryUsed = true;
+          pendingRetryReconcile = true;
         }
       } catch (err) {
         if (!isCanvasStillActive()) return;
@@ -558,20 +689,26 @@ export function useCanvasStream(canvasId: string) {
         }
       } finally {
         reconcileInFlight = false;
+        sseTouchedNodeIds.clear();
+        sseTouchedEdgeIds.clear();
         if (pendingReconcile && isCanvasStillActive()) {
           pendingReconcile = false;
+          pendingRetryReconcile = false;
           scheduleReconcile(400);
+        } else if (pendingRetryReconcile && isCanvasStillActive()) {
+          pendingRetryReconcile = false;
+          scheduleReconcile(450, true);
         }
       }
     };
 
-    const scheduleReconcile = (delayMs = 350) => {
+    const scheduleReconcile = (delayMs = 350, isRetryAttempt = false) => {
       if (!isCanvasStillActive() || typeof window === 'undefined') return;
       clearReconcileTimer();
       const cooldownRemaining = Math.max(0, 1500 - (Date.now() - lastReconcileAt));
       reconcileTimer = window.setTimeout(() => {
         reconcileTimer = null;
-        void runReconcile();
+        void runReconcile(isRetryAttempt);
       }, Math.max(delayMs, cooldownRemaining));
     };
 
@@ -589,6 +726,14 @@ export function useCanvasStream(canvasId: string) {
         if (evt.type === 'canvas.patch') {
           const rawNodes = (evt.data.nodes as Record<string, unknown>[] | undefined) ?? [];
           const rawEdges = (evt.data.edges as Record<string, unknown>[] | undefined) ?? [];
+          if (reconcileInFlight) {
+            for (const rn of rawNodes) {
+              if (rn?.id != null) sseTouchedNodeIds.add(String(rn.id));
+            }
+            for (const re of rawEdges) {
+              if (re?.id != null) sseTouchedEdgeIds.add(String(re.id));
+            }
+          }
           canvasStore.upsertServerNodesAndEdges(rawNodes, rawEdges);
 
           const touchedIds: string[] = [];
@@ -600,10 +745,19 @@ export function useCanvasStream(canvasId: string) {
             const out = rn.output as MediaNodeData['output'] | undefined;
             if (typeof rn.status === 'string' && rn.status) {
               const st = rn.status as NodeStatus;
+              const prevNodeRt = runtime.nodeRuntime[nid];
+              const isActiveSt = st === 'generating' || st === 'planning' || st === 'queued';
               runtimePatches[nid] = {
                 status: st,
-                progress: st === 'done' ? 100 : st === 'idle' || st === 'failed' ? 0 : 15,
-                lockedByAgent: st === 'generating' || st === 'planning' || st === 'queued',
+                progress:
+                  st === 'done'
+                    ? 100
+                    : st === 'idle' || st === 'failed'
+                      ? 0
+                      : prevNodeRt && isActiveSt && prevNodeRt.status === st
+                        ? Math.max(prevNodeRt.progress, 15)
+                        : 15,
+                lockedByAgent: isActiveSt,
                 ...(st === 'done' || st === 'idle' ? { message: '' } : {}),
               };
             } else if (out?.url || out?.text) {
@@ -634,6 +788,10 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'canvas.remove') {
           const nodeIds = Array.isArray(evt.data.node_ids) ? evt.data.node_ids.map(String) : [];
           const edgeIds = Array.isArray(evt.data.edge_ids) ? evt.data.edge_ids.map(String) : [];
+          if (reconcileInFlight) {
+            for (const nid of nodeIds) sseTouchedNodeIds.add(nid);
+            for (const eid of edgeIds) sseTouchedEdgeIds.add(eid);
+          }
           canvasStore.applyServerRemovals(nodeIds, edgeIds);
         } else if (evt.type === 'canvas.renamed') {
           const targetCanvasId =
@@ -848,9 +1006,19 @@ export function useCanvasStream(canvasId: string) {
             }
           }
         } else if (evt.type === 'agent.client_action') {
-          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          const explicitActionRunId = extractExplicitRunId(evt);
+          if (explicitActionRunId && isRunTerminated(explicitActionRunId)) return;
+          const threadId = resolveEventThreadId(
+            evt.thread_id,
+            canvasStore,
+            explicitActionRunId || evt.run_id,
+            runtime,
+          );
+          if (threadId && threadHasDifferentActiveRun(runtime, threadId, explicitActionRunId)) {
+            return;
+          }
           if (threadId) {
-            flushBufferedDeltas(threadId);
+            flushBufferedDeltas(threadId, explicitActionRunId || undefined);
           }
           const actionKind = String(evt.data.action ?? '');
           if (threadId && actionKind === 'suggest_replies') {
@@ -858,23 +1026,34 @@ export function useCanvasStream(canvasId: string) {
               ? evt.data.options.map(String).filter(Boolean)
               : [];
             if (options.length > 0) {
-              runtime.attachSuggestionsToThread(threadId, options);
+              runtime.attachSuggestionsToThread(
+                threadId,
+                options,
+                explicitActionRunId || undefined,
+              );
             }
           } else if (threadId) {
             const parsed = parseClientAction(evt.data);
             if (parsed) {
-              runtime.attachClientActionToThread(threadId, parsed);
+              runtime.attachClientActionToThread(
+                threadId,
+                parsed,
+                explicitActionRunId || undefined,
+              );
             }
           }
         } else if (evt.type === 'agent.confirm.request') {
           if (!isEventForCurrentUser(evt.data, currentUserId)) return;
+          const explicitConfirmRunId = extractExplicitRunId(evt);
+          if (explicitConfirmRunId && isRunTerminated(explicitConfirmRunId)) return;
           const threadId = resolveEventThreadId(
             evt.thread_id ?? (typeof evt.data.thread_id === 'string' ? evt.data.thread_id : null),
             canvasStore,
-            evt.run_id,
+            explicitConfirmRunId || evt.run_id,
             runtime,
           );
-          const runId = resolveEventRunId(evt, threadId, runtime);
+          const runId = explicitConfirmRunId || resolveEventRunId(evt, threadId, runtime);
+          if (runId && isRunTerminated(runId)) return;
           const confirmItem = parseConfirmItem(evt.data, runId, threadId || null);
           if (confirmItem) {
             runtime.upsertPendingConfirmation(confirmItem);
@@ -999,12 +1178,59 @@ export function useCanvasStream(canvasId: string) {
             }
           }
         } else if (evt.type === 'reception.message.done') {
-          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
-          if (threadId) {
-            flushBufferedDeltas(threadId);
+          const explicitRunId = extractExplicitRunId(evt);
+          const threadId = resolveEventThreadId(
+            evt.thread_id,
+            canvasStore,
+            explicitRunId || evt.run_id,
+            runtime,
+          );
+          const isInterim = Boolean(evt.data.interim);
+          const serverId = typeof evt.data.id === 'string' && evt.data.id ? evt.data.id : '';
+
+          if (explicitRunId && isRunTerminated(explicitRunId)) {
+            const existingMsgs = threadId
+              ? (useRuntimeStore.getState().messagesByThread[threadId] ?? [])
+              : [];
+            const alreadyExists = Boolean(
+              serverId && existingMsgs.some((m) => m.id === serverId),
+            );
+            if (isInterim || alreadyExists) {
+              return;
+            }
           }
+
+          const rawPrevStream = threadId
+            ? useChatStreamStore.getState().streamingByThread[threadId]
+            : undefined;
+          const streamMatchesRun = doesThreadStreamMatchRun(rawPrevStream, explicitRunId);
+          if (threadId && streamMatchesRun) {
+            flushBufferedDeltas(threadId, explicitRunId || undefined);
+          }
+
+          const prevStreamAfterFlush = threadId
+            ? useChatStreamStore.getState().streamingByThread[threadId]
+            : undefined;
+          const matchedStream = doesThreadStreamMatchRun(prevStreamAfterFlush, explicitRunId)
+            ? prevStreamAfterFlush
+            : undefined;
+
           const reply = String(evt.data.reply ?? evt.data.content ?? '');
-          const runId = resolveEventRunId(evt, threadId, runtime) || undefined;
+          const fallbackRunId = !explicitRunId
+            ? resolveEventRunId(evt, threadId, runtime)
+            : '';
+          const runId =
+            explicitRunId ||
+            (matchedStream?.runId && matchedStream.runId !== 'pending'
+              ? matchedStream.runId
+              : '') ||
+            (fallbackRunId && fallbackRunId !== 'pending' ? fallbackRunId : '') ||
+            undefined;
+          const otherRunActive = threadHasDifferentActiveRun(
+            useRuntimeStore.getState(),
+            threadId,
+            explicitRunId,
+          );
           const errorCode =
             typeof evt.data.error_code === 'string' && evt.data.error_code
               ? evt.data.error_code
@@ -1015,7 +1241,6 @@ export function useCanvasStream(canvasId: string) {
             typeof evt.data.is_error === 'boolean'
               ? evt.data.is_error
               : Boolean(evt.data.error || (errorCode && !isNonFatalStopCode));
-          const isInterim = Boolean(evt.data.interim);
 
           if (threadId && (reply || evt.data.changeset_summary || evt.data.client_actions || isError)) {
             const rawSec = evt.data.thinking_seconds;
@@ -1032,7 +1257,6 @@ export function useCanvasStream(canvasId: string) {
             const searchSources = Array.isArray(evt.data.search_sources)
               ? (evt.data.search_sources as SearchSourceItem[])
               : undefined;
-            const serverId = typeof evt.data.id === 'string' && evt.data.id ? evt.data.id : '';
             const steps = Array.isArray(evt.data.steps)
               ? evt.data.steps
                   .map((s, idx) => parseAgentStep(s, idx + 1))
@@ -1056,25 +1280,22 @@ export function useCanvasStream(canvasId: string) {
               evt.data.entity_links ?? evt.data.entityLinks,
             );
 
-            const prevStream = threadId
-              ? useChatStreamStore.getState().streamingByThread[threadId]
-              : undefined;
             const mergedSuggestions =
               suggestions && suggestions.length > 0
                 ? suggestions
-                : prevStream?.suggestions && prevStream.suggestions.length > 0
-                  ? prevStream.suggestions
+                : matchedStream?.suggestions && matchedStream.suggestions.length > 0
+                  ? matchedStream.suggestions
                   : undefined;
 
             let mergedClientActions: AgentClientAction[] | undefined;
             if (clientActions && clientActions.length > 0) {
-              let combined = dedupeClientActions(prevStream?.clientActions ?? []);
+              let combined = dedupeClientActions(matchedStream?.clientActions ?? []);
               for (const act of clientActions) {
                 combined = upsertClientActionList(combined, act);
               }
               mergedClientActions = combined;
-            } else if (prevStream?.clientActions && prevStream.clientActions.length > 0) {
-              mergedClientActions = dedupeClientActions(prevStream.clientActions);
+            } else if (matchedStream?.clientActions && matchedStream.clientActions.length > 0) {
+              mergedClientActions = dedupeClientActions(matchedStream.clientActions);
             }
 
             runtime.finalizeThreadStreamMessage(threadId, {
@@ -1106,6 +1327,7 @@ export function useCanvasStream(canvasId: string) {
 
             if (
               !isError &&
+              !otherRunActive &&
               isEventForCurrentUser(evt.data, currentUserId) &&
               (reply.trim().length > 0 ||
                 (mergedSuggestions && mergedSuggestions.length > 0) ||
@@ -1124,25 +1346,38 @@ export function useCanvasStream(canvasId: string) {
                 changesetSummary,
               });
             }
-          } else if (threadId) {
-            runtime.clearThreadStreaming(threadId);
+          } else if (threadId && matchedStream) {
+            runtime.clearThreadStreaming(threadId, explicitRunId || undefined);
           }
 
           if (isInterim && !isError) {
-            if (!runId || !isRunTerminated(runId)) {
+            if (!otherRunActive && (!runId || !isRunTerminated(runId))) {
               runtime.setActiveRun(runId || null, 'waiting_generation', threadId || undefined);
             }
           } else {
-            runtime.clearQueuedSteers(threadId || undefined);
-            runtime.clearActiveRunAnnotations(runId || undefined);
-            if (runId) {
+            if (explicitRunId) {
+              runtime.consumeQueuedSteers({ runId: explicitRunId });
+            } else if (!otherRunActive) {
+              runtime.clearQueuedSteers(threadId || undefined);
+            }
+            if (!otherRunActive) {
+              runtime.clearActiveRunAnnotations(
+                explicitRunId || runId || undefined,
+                threadId || undefined,
+              );
+            }
+            if (explicitRunId) {
+              markRunTerminated(explicitRunId);
+            } else if (runId) {
               markRunTerminated(runId);
             }
-            runtime.setActiveRun(
-              runId || null,
-              isError ? 'failed' : 'completed',
-              threadId || undefined,
-            );
+            if (!otherRunActive) {
+              runtime.setActiveRun(
+                explicitRunId || runId || null,
+                isError ? 'failed' : 'completed',
+                threadId || undefined,
+              );
+            }
           }
 
           if (threadId) {
@@ -1214,6 +1449,9 @@ export function useCanvasStream(canvasId: string) {
             lockedByAgent: st === 'generating' || st === 'planning' || st === 'queued',
           });
         } else if (evt.type === 'node.output' && evt.node_id) {
+          if (reconcileInFlight) {
+            sseTouchedNodeIds.add(evt.node_id);
+          }
           const out = evt.data.output as MediaNodeData['output'];
           const prompt = evt.data.prompt as string | undefined;
           const keepLocalPrompt =
@@ -1288,6 +1526,7 @@ export function useCanvasStream(canvasId: string) {
             runtime.setActiveRun(evt.run_id, 'waiting_generation', threadId || undefined);
           }
         } else if (evt.type === 'run.completed') {
+          const completedRunId = extractExplicitRunId(evt);
           const rawCount = evt.data.completed_count;
           const count =
             rawCount !== undefined && rawCount !== null
@@ -1295,15 +1534,19 @@ export function useCanvasStream(canvasId: string) {
               : runtime.taskBoard.filter(
                   (t) =>
                     t.status === 'completed' &&
-                    (!evt.run_id || !t.runId || t.runId === evt.run_id),
+                    (!completedRunId || !t.runId || t.runId === completedRunId),
                 ).length;
           const lastTask = runtime.taskBoard[runtime.taskBoard.length - 1];
           const lastNodeId =
             typeof evt.data.last_node_id === 'string' && evt.data.last_node_id
               ? evt.data.last_node_id
               : lastTask?.targetNodeId;
-          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
-          const completedRunId = evt.run_id ? String(evt.run_id) : '';
+          const threadId = resolveEventThreadId(
+            evt.thread_id,
+            canvasStore,
+            completedRunId || evt.run_id,
+            runtime,
+          );
           const completedEntityLinks = parseEntityLinks(
             evt.data.entity_links ?? evt.data.entityLinks,
           );
@@ -1322,38 +1565,57 @@ export function useCanvasStream(canvasId: string) {
               }
             }
           }
-          if (threadId) {
-            flushBufferedDeltas(threadId);
-            runtime.clearThreadStreaming(threadId);
+
+          const prevStream = threadId
+            ? useChatStreamStore.getState().streamingByThread[threadId]
+            : undefined;
+          const streamMatchesRun = doesThreadStreamMatchRun(prevStream, completedRunId);
+          const otherRunActive = threadHasDifferentActiveRun(runtime, threadId, completedRunId);
+          if (threadId && streamMatchesRun) {
+            flushBufferedDeltas(threadId, completedRunId || undefined);
+            runtime.clearThreadStreaming(threadId, completedRunId || undefined);
           }
           if (completedRunId) {
             markRunTerminated(completedRunId);
           }
-          runtime.clearQueuedSteers(threadId || undefined);
-          runtime.clearActiveRunAnnotations(completedRunId || undefined);
-          runtime.setActiveRun(completedRunId || null, 'completed', threadId || undefined);
+          if (completedRunId) {
+            runtime.consumeQueuedSteers({ runId: completedRunId });
+          } else if (!otherRunActive) {
+            runtime.clearQueuedSteers(threadId || undefined);
+          }
+          if (!otherRunActive) {
+            runtime.clearActiveRunAnnotations(
+              completedRunId || undefined,
+              threadId || undefined,
+            );
+          }
+          if (!otherRunActive) {
+            runtime.setActiveRun(completedRunId || null, 'completed', threadId || undefined);
+          }
 
           const isInitiator = isEventForCurrentUser(evt.data, currentUserId);
-          if (isInitiator) {
+          if (isInitiator && !otherRunActive) {
             runtime.setWaitingApprovalMinimized(false);
           }
           const curCard = useRuntimeStore.getState().floatingAgentCard;
           const hasMatchingFloatingCard = Boolean(
-            curCard && (!evt.run_id || !curCard.runId || curCard.runId === evt.run_id),
+            curCard && (!completedRunId || !curCard.runId || curCard.runId === completedRunId),
           );
 
           if (isInitiator && hasMatchingFloatingCard && curCard) {
             runtime.setFloatingAgentCard({
               ...curCard,
-              runId: evt.run_id ?? curCard.runId,
+              runId: completedRunId || curCard.runId,
               completedCount: count,
               lastNodeId: lastNodeId ?? curCard.lastNodeId,
-              canRevert: Boolean(curCard.canRevert || (count > 0 && (evt.run_id || curCard.runId))),
+              canRevert: Boolean(
+                curCard.canRevert || (count > 0 && (completedRunId || curCard.runId)),
+              ),
             });
           }
 
           const curBanner = useRuntimeStore.getState().composerBanner;
-          if (isInitiator && count > 0 && !hasMatchingFloatingCard) {
+          if (isInitiator && count > 0 && !hasMatchingFloatingCard && !otherRunActive) {
             runtime.setComposerBanner({
               kind: 'completed',
               count,
@@ -1361,6 +1623,7 @@ export function useCanvasStream(canvasId: string) {
             });
           } else if (
             isInitiator &&
+            !otherRunActive &&
             curBanner &&
             (curBanner.kind === 'delivered' ||
               curBanner.kind === 'waiting_generation' ||
@@ -1385,17 +1648,21 @@ export function useCanvasStream(canvasId: string) {
             typeof evt.data.message_id === 'string' && evt.data.message_id
               ? evt.data.message_id
               : '';
-          const evtRunId = evt.run_id ? String(evt.run_id) : '';
-          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
-          if (threadId) {
-            flushBufferedDeltas(threadId);
+          const evtRunId = extractExplicitRunId(evt);
+          const threadId = resolveEventThreadId(
+            evt.thread_id,
+            canvasStore,
+            evtRunId || evt.run_id,
+            runtime,
+          );
+          const prevStream = threadId
+            ? useChatStreamStore.getState().streamingByThread[threadId]
+            : undefined;
+          const streamMatchesRun = doesThreadStreamMatchRun(prevStream, evtRunId);
+          const otherRunActive = threadHasDifferentActiveRun(runtime, threadId, evtRunId);
+          if (threadId && streamMatchesRun) {
+            flushBufferedDeltas(threadId, evtRunId || undefined);
           }
-          if (evtRunId) {
-            markRunTerminated(evtRunId);
-          }
-          runtime.setActiveRun(evtRunId || null, 'failed', threadId || undefined);
-          runtime.clearQueuedSteers(threadId || undefined);
-          runtime.clearActiveRunAnnotations(evtRunId || undefined);
           if (threadId) {
             const existingMsgs = useRuntimeStore.getState().messagesByThread[threadId] ?? [];
             const existingErr = existingMsgs.find(
@@ -1404,7 +1671,9 @@ export function useCanvasStream(canvasId: string) {
                 (evtRunId && m.role === 'assistant' && m.runId === evtRunId && m.isError),
             );
             if (existingErr) {
-              runtime.clearThreadStreaming(threadId);
+              if (streamMatchesRun) {
+                runtime.clearThreadStreaming(threadId, evtRunId || undefined);
+              }
               runtime.patchThreadMessage(threadId, existingErr.id, {
                 isError: true,
                 ...(errorCode ? { errorCode } : {}),
@@ -1419,11 +1688,28 @@ export function useCanvasStream(canvasId: string) {
                 runId: evtRunId || undefined,
                 createdAt: evt.timestamp || new Date().toISOString(),
               });
-            } else {
-              runtime.clearThreadStreaming(threadId);
+            } else if (streamMatchesRun) {
+              runtime.clearThreadStreaming(threadId, evtRunId || undefined);
             }
           }
-          if (isEventForCurrentUser(evt.data, currentUserId)) {
+          if (evtRunId) {
+            markRunTerminated(evtRunId);
+          }
+          if (!otherRunActive) {
+            runtime.setActiveRun(evtRunId || null, 'failed', threadId || undefined);
+          }
+          if (evtRunId) {
+            runtime.consumeQueuedSteers({ runId: evtRunId });
+          } else if (!otherRunActive) {
+            runtime.clearQueuedSteers(threadId || undefined);
+          }
+          if (!otherRunActive) {
+            runtime.clearActiveRunAnnotations(
+              evtRunId || undefined,
+              threadId || undefined,
+            );
+          }
+          if (isEventForCurrentUser(evt.data, currentUserId) && !otherRunActive) {
             runtime.setWaitingApprovalMinimized(false);
             runtime.setComposerBanner({
               kind: 'error',
@@ -1433,31 +1719,50 @@ export function useCanvasStream(canvasId: string) {
             if (soundEnabled) playAgentChime('attention');
           }
         } else if (evt.type === 'run.stopped') {
-          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
-          const rawStopRunId =
-            (evt.run_id ? String(evt.run_id) : '') ||
-            (typeof evt.data.run_id === 'string' ? evt.data.run_id : '');
+          const rawStopRunId = extractExplicitRunId(evt);
+          const threadId = resolveEventThreadId(
+            evt.thread_id,
+            canvasStore,
+            rawStopRunId || evt.run_id,
+            runtime,
+          );
           const stopRunId = rawStopRunId || 'latest';
-          if (threadId) {
-            flushBufferedDeltas(threadId);
+          const prevStream = threadId
+            ? useChatStreamStore.getState().streamingByThread[threadId]
+            : undefined;
+          const streamMatchesRun = doesThreadStreamMatchRun(prevStream, rawStopRunId);
+          const otherRunActive = threadHasDifferentActiveRun(runtime, threadId, rawStopRunId);
+          if (threadId && streamMatchesRun) {
+            flushBufferedDeltas(threadId, rawStopRunId || undefined);
+            runtime.clearThreadStreaming(threadId, rawStopRunId || undefined);
           }
           if (rawStopRunId) {
             markRunTerminated(rawStopRunId);
           }
-          runtime.setActiveRun(rawStopRunId || null, 'cancelled', threadId || undefined);
-          runtime.clearQueuedSteers(threadId || undefined);
-          runtime.clearActiveRunAnnotations(rawStopRunId || undefined);
+          if (!otherRunActive) {
+            runtime.setActiveRun(rawStopRunId || null, 'cancelled', threadId || undefined);
+          }
+          if (rawStopRunId) {
+            runtime.consumeQueuedSteers({ runId: rawStopRunId });
+          } else if (!otherRunActive) {
+            runtime.clearQueuedSteers(threadId || undefined);
+          }
+          if (!otherRunActive) {
+            runtime.clearActiveRunAnnotations(
+              rawStopRunId || undefined,
+              threadId || undefined,
+            );
+          }
           if (threadId) {
-            runtime.clearThreadStreaming(threadId);
             runtime.appendThreadMessage(threadId, {
               id: `msg_stop_${stopRunId}`,
               role: 'system_stopped',
               content: '你已停止本次回复',
-              runId: evt.run_id ?? undefined,
+              runId: rawStopRunId || undefined,
               createdAt: evt.timestamp || new Date().toISOString(),
             });
           }
-          if (isEventForCurrentUser(evt.data, currentUserId)) {
+          if (isEventForCurrentUser(evt.data, currentUserId) && !otherRunActive) {
             runtime.setWaitingApprovalMinimized(false);
             runtime.setComposerBanner({
               kind: 'delivered',
@@ -1638,6 +1943,7 @@ export function useCanvasStream(canvasId: string) {
             runtime.openCharacterModal(false);
             runtime.openSaveTemplateModal(null);
             runtime.setLocalEditingNodeId(null);
+            runtime.setWireDragSession(null);
             runtime.openFullscreenNode(null);
             runtime.setAssetDrawerOpen(false);
             runtime.setShareModalOpen(false);
@@ -1712,6 +2018,10 @@ export function useCanvasStream(canvasId: string) {
                 latestRuntime.openImageStudio(null);
                 latestRuntime.openVideoStudio(null);
                 latestRuntime.openAudioStudio(null);
+                latestRuntime.openCharacterModal(false);
+                latestRuntime.setShareModalOpen(false);
+                latestRuntime.setLocalEditingNodeId(null);
+                latestRuntime.setWireDragSession(null);
                 latestRuntime.openSaveTemplateModal(null);
                 if (latestRuntime.fullscreenNodeId) {
                   latestRuntime.openFullscreenNode(latestRuntime.fullscreenNodeId, false);
@@ -1801,6 +2111,7 @@ export function useCanvasStream(canvasId: string) {
           streamDisconnected = true;
           void runReconcile();
         },
+        shouldReconnect: () => !useAuthStore.getState().user?.must_change_password,
       },
     );
 

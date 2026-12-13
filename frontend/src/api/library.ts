@@ -43,7 +43,12 @@ export async function fetchAssetFoldersApi(
   const res = await fetch(`${API_BASE}/assets/folders?${qs.toString()}`, {
     headers: authHeaders(),
   });
-  if (!res.ok) return [];
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      await parseErrorMessage(res, '加载素材目录失败');
+    }
+    return [];
+  }
   return res.json();
 }
 
@@ -95,15 +100,91 @@ type UploadPresignResponse =
       upload_token: string;
     };
 
+const DIRECT_UPLOAD_STALL_TIMEOUT_MS = 60_000;
+
+interface DirectUploadError extends Error {
+  retryable?: boolean;
+  aborted?: boolean;
+}
+
+function makeDirectUploadError(
+  message: string,
+  opts?: { retryable?: boolean; aborted?: boolean },
+): DirectUploadError {
+  const err = new Error(message) as DirectUploadError;
+  if (opts?.retryable) err.retryable = true;
+  if (opts?.aborted) err.aborted = true;
+  return err;
+}
+
 function putFileDirectWithProgress(
   uploadUrl: string,
   method: string,
   headers: Record<string, string>,
   file: File,
   onProgress?: (pct: number) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(makeDirectUploadError('文件上传已取消', { aborted: true }));
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    let stallTimer: number | null = null;
+    let stalledOut = false;
+
+    const clearStallTimer = () => {
+      if (stallTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+
+    const cleanup = () => {
+      clearStallTimer();
+      if (signal) {
+        signal.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const finishReject = (err: DirectUploadError) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const armStallTimer = () => {
+      clearStallTimer();
+      if (typeof window === 'undefined' || settled) return;
+      stallTimer = window.setTimeout(() => {
+        stallTimer = null;
+        if (settled) return;
+        stalledOut = true;
+        xhr.abort();
+      }, DIRECT_UPLOAD_STALL_TIMEOUT_MS);
+    };
+
+    const onExternalAbort = () => {
+      if (settled) return;
+      stalledOut = false;
+      xhr.abort();
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
     xhr.open(method || 'PUT', uploadUrl, true);
     xhr.timeout = 0;
 
@@ -113,9 +194,10 @@ function putFileDirectWithProgress(
       }
     }
 
-    if (onProgress && xhr.upload) {
+    if (xhr.upload) {
       xhr.upload.onprogress = (ev: ProgressEvent<EventTarget>) => {
-        if (ev.lengthComputable && ev.total > 0) {
+        armStallTimer();
+        if (onProgress && ev.lengthComputable && ev.total > 0) {
           onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
         }
       };
@@ -123,20 +205,58 @@ function putFileDirectWithProgress(
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve();
+        finishResolve();
       } else if (xhr.status === 403) {
-        reject(new Error('直传对象存储被拒绝，请重试或检查存储桶跨域(CORS)配置'));
+        finishReject(
+          makeDirectUploadError('直传对象存储被拒绝，请重试或检查存储桶跨域(CORS)配置'),
+        );
       } else {
-        reject(new Error(`直传对象存储失败 (${xhr.status})`));
+        const retryable =
+          xhr.status >= 500 || xhr.status === 408 || xhr.status === 429 || xhr.status === 0;
+        finishReject(
+          makeDirectUploadError(`直传对象存储失败 (${xhr.status})`, { retryable }),
+        );
       }
     };
     xhr.onerror = () => {
-      reject(new Error('直传对象存储网络异常，请检查网络连接或存储桶跨域(CORS)配置'));
+      finishReject(
+        makeDirectUploadError(
+          '直传对象存储网络异常，请检查网络连接或存储桶跨域(CORS)配置',
+          { retryable: true },
+        ),
+      );
     };
     xhr.onabort = () => {
-      reject(new Error('文件上传已取消'));
+      if (stalledOut) {
+        finishReject(
+          makeDirectUploadError('直传对象存储进度长时间无响应，请重试', {
+            retryable: true,
+          }),
+        );
+      } else {
+        finishReject(makeDirectUploadError('文件上传已取消', { aborted: true }));
+      }
     };
+
+    armStallTimer();
     xhr.send(file);
+  });
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(makeDirectUploadError('文件上传已取消', { aborted: true }));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(makeDirectUploadError('文件上传已取消', { aborted: true }));
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -147,6 +267,7 @@ export async function uploadAssetFile(
     folder?: string | null;
     teamId?: string | null;
     onProgress?: (pct: number) => void;
+    signal?: AbortSignal;
   },
 ): Promise<{
   id: string;
@@ -167,23 +288,38 @@ export async function uploadAssetFile(
         ...(opts?.teamId ? { team_id: opts.teamId } : {}),
         ...(opts?.folder ? { folder: opts.folder } : {}),
       }),
+      signal: opts?.signal,
     });
     if (!presignRes.ok) {
       throw new Error(await parseErrorMessage(presignRes, '申请文件直传签名失败'));
     }
     const presign: UploadPresignResponse = await presignRes.json();
     if (presign.mode === 'direct' && presign.upload_url && presign.upload_token) {
-      await putFileDirectWithProgress(
-        presign.upload_url,
-        presign.method || 'PUT',
-        presign.headers || {},
-        file,
-        opts?.onProgress,
-      );
+      const attemptDirectPut = () =>
+        putFileDirectWithProgress(
+          presign.upload_url,
+          presign.method || 'PUT',
+          presign.headers || {},
+          file,
+          opts?.onProgress,
+          opts?.signal,
+        );
+      try {
+        await attemptDirectPut();
+      } catch (err) {
+        const uploadErr = err as DirectUploadError;
+        if (uploadErr?.retryable && !uploadErr?.aborted && !opts?.signal?.aborted) {
+          await waitWithSignal(1000, opts?.signal);
+          await attemptDirectPut();
+        } else {
+          throw err;
+        }
+      }
       const completeRes = await fetch(`${API_BASE}/assets/upload-complete`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ upload_token: presign.upload_token }),
+        signal: opts?.signal,
       });
       if (!completeRes.ok) {
         throw new Error(await parseErrorMessage(completeRes, '确认文件上传失败'));
@@ -202,6 +338,7 @@ export async function uploadAssetFile(
     method: 'POST',
     headers: authHeaders(),
     body: form,
+    signal: opts?.signal,
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '上传文件失败'));
   opts?.onProgress?.(100);

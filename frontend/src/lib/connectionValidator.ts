@@ -228,50 +228,50 @@ export function getImageModelSwitchBlockReason(
         }
       }
     }
+  }
 
-    const wantsTransparent =
-      coerceFlagBool(p.transparent_bg) ||
-      String(p.background ?? '').trim().toLowerCase() === 'transparent';
-    if (wantsTransparent) {
-      if (!caps.supportsT2RGBA && effRefImageCount !== 1) {
-        return '文生透明底或多图透明抠图仅 Seedream 5.5 支持';
-      }
-      if (!caps.supportsRgbCutout && effRefImageCount === 1) {
-        const srcMime = String(
-          options?.sourceMimeType ?? p.source_mime_type ?? p.mime_type ?? '',
-        )
-          .trim()
-          .toLowerCase();
-        const studioMode = String(p.studio_mode ?? p.mode ?? '').trim().toLowerCase();
-        const promptHint = String(options?.prompt ?? p.prompt ?? '').trim();
-        const hasRgbCutoutHint =
-          coerceFlagBool(p.cutout) ||
-          studioMode === 'cutout' ||
-          p.has_alpha === false ||
-          p.source_has_alpha === false ||
-          Boolean(srcMime && srcMime !== 'image/png') ||
-          IMAGE_CUTOUT_HINT_RE.test(promptHint);
-        const confirmedRgba = p.source_has_alpha === true;
-        if (!confirmedRgba || hasRgbCutoutHint) {
-          return `${label} 仅支持单张已带透明通道 PNG，不支持普通 RGB 抠图，请保持 Seedream 5.5`;
-        }
+  const wantsTransparent =
+    coerceFlagBool(p.transparent_bg) ||
+    String(p.background ?? '').trim().toLowerCase() === 'transparent';
+  if (wantsTransparent) {
+    if (!caps.supportsT2RGBA && effRefImageCount !== 1) {
+      return '文生透明底或多图透明抠图仅 Seedream 5.5 支持';
+    }
+    if (!caps.supportsRgbCutout && effRefImageCount === 1) {
+      const srcMime = String(
+        options?.sourceMimeType ?? p.source_mime_type ?? p.mime_type ?? '',
+      )
+        .trim()
+        .toLowerCase();
+      const studioMode = String(p.studio_mode ?? p.mode ?? '').trim().toLowerCase();
+      const promptHint = String(options?.prompt ?? p.prompt ?? '').trim();
+      const hasRgbCutoutHint =
+        coerceFlagBool(p.cutout) ||
+        studioMode === 'cutout' ||
+        p.has_alpha === false ||
+        p.source_has_alpha === false ||
+        Boolean(srcMime && srcMime !== 'image/png') ||
+        IMAGE_CUTOUT_HINT_RE.test(promptHint);
+      const confirmedRgba = p.source_has_alpha === true;
+      if (!confirmedRgba || hasRgbCutoutHint) {
+        return `${label} 仅支持单张已带透明通道 PNG，不支持普通 RGB 抠图，请保持 Seedream 5.5`;
       }
     }
+  }
 
-    if (coerceFlagBool(p.layer_decomposition) && !caps.supportsLayerOptions) {
-      const layerOpts = p.layer_decomposition_options;
-      const layerOptsRec =
-        layerOpts && typeof layerOpts === 'object' && !Array.isArray(layerOpts)
-          ? (layerOpts as Record<string, unknown>)
-          : null;
-      const has55LayerOpts =
-        (layerOptsRec !== null &&
-          (layerOptsRec.max_images != null || layerOptsRec.text_recognition != null)) ||
-        p.max_images != null ||
-        p.text_recognition != null;
-      if (has55LayerOpts) {
-        return '精细图层数量控制与富文本 OCR 仅 Seedream 5.5 支持';
-      }
+  if (coerceFlagBool(p.layer_decomposition) && !caps.supportsLayerOptions) {
+    const layerOpts = p.layer_decomposition_options;
+    const layerOptsRec =
+      layerOpts && typeof layerOpts === 'object' && !Array.isArray(layerOpts)
+        ? (layerOpts as Record<string, unknown>)
+        : null;
+    const has55LayerOpts =
+      (layerOptsRec !== null &&
+        (layerOptsRec.max_images != null || layerOptsRec.text_recognition != null)) ||
+      p.max_images != null ||
+      p.text_recognition != null;
+    if (has55LayerOpts) {
+      return '精细图层数量控制与富文本 OCR 仅 Seedream 5.5 支持';
     }
   }
 

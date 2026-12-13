@@ -607,6 +607,7 @@ async def test_hybrid_direct_upload_presign_complete_and_security(tmp_path, monk
                 )
             )
             self.objects: dict[str, ObjectHead] = {}
+            self.prefixes: dict[str, bytes] = {}
             self.deleted: list[str] = []
 
         async def create_presigned_put(
@@ -630,6 +631,17 @@ async def test_hybrid_direct_upload_presign_complete_and_security(tmp_path, monk
         async def delete(self, object_key: str) -> None:
             self.deleted.append(object_key)
             self.objects.pop(object_key, None)
+            self.prefixes.pop(object_key, None)
+
+        async def get_prefix_bytes(
+            self, object_key: str, *, max_bytes: int = 512
+        ) -> bytes | None:
+            if object_key in self.prefixes:
+                return self.prefixes[object_key][:max_bytes]
+            if object_key in self.objects:
+                # Valid QuickTime/MP4 ftyp box header for .mov/.mp4 tests
+                return b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  "[:max_bytes]
+            return None
 
         def get_thumbnail_url(self, object_key: str, *, width: int = 480) -> str | None:
             return f"{self.get_public_url(object_key)}?x-tos-process=image/resize,w_{width}/format,webp"
@@ -749,7 +761,20 @@ async def test_hybrid_direct_upload_presign_complete_and_security(tmp_path, monk
             assert r_mismatch.status_code == 400
             assert obj_key in mock_tos.deleted
 
-            # 7. Valid HEAD match -> 201 creates Asset & idempotent retry returns same ID
+            # 6b. Spoofed magic bytes (HTML disguised as .mov) -> 400 and cleans up object
+            mock_tos.deleted.clear()
+            mock_tos.objects[obj_key] = ObjectHead(size=8 * 1024 * 1024, content_type="video/quicktime")
+            mock_tos.prefixes[obj_key] = b"<html><script>alert(1)</script></html>"
+            r_spoof = await client.post(
+                "/api/v1/assets/upload-complete",
+                headers=h1,
+                json={"upload_token": token},
+            )
+            assert r_spoof.status_code == 400
+            assert obj_key in mock_tos.deleted
+
+            # 7. Valid HEAD + magic-byte match -> 201 creates Asset & idempotent retry returns same ID
+            mock_tos.prefixes.pop(obj_key, None)
             mock_tos.objects[obj_key] = ObjectHead(size=8 * 1024 * 1024, content_type="video/quicktime")
             r_done = await client.post(
                 "/api/v1/assets/upload-complete",

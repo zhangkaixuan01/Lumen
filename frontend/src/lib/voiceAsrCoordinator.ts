@@ -1,8 +1,13 @@
-let activeStopFn: (() => void) | null = null;
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
+
+const voiceAsrBag = getOrCreateDevSingleton<{ activeStopFn: (() => void) | null }>(
+  'voiceAsrCoordinator:bag',
+  () => ({ activeStopFn: null }),
+);
 
 export function claimActiveVoiceAsr(stopFn: () => void): void {
-  const prev = activeStopFn;
-  activeStopFn = stopFn;
+  const prev = voiceAsrBag.activeStopFn;
+  voiceAsrBag.activeStopFn = stopFn;
   if (prev && prev !== stopFn) {
     try {
       prev();
@@ -13,14 +18,14 @@ export function claimActiveVoiceAsr(stopFn: () => void): void {
 }
 
 export function releaseActiveVoiceAsr(stopFn: () => void): void {
-  if (activeStopFn === stopFn) {
-    activeStopFn = null;
+  if (voiceAsrBag.activeStopFn === stopFn) {
+    voiceAsrBag.activeStopFn = null;
   }
 }
 
 export function stopActiveVoiceAsrSession(): void {
-  const prev = activeStopFn;
-  activeStopFn = null;
+  const prev = voiceAsrBag.activeStopFn;
+  voiceAsrBag.activeStopFn = null;
   if (prev) {
     try {
       prev();

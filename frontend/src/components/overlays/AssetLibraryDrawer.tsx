@@ -10,6 +10,7 @@ import {
   Folder,
   FolderPlus,
   History,
+  Image as ImageIcon,
   LayoutTemplate,
   Music,
   Pencil,
@@ -17,6 +18,7 @@ import {
   Trash2,
   Upload,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import {
@@ -82,11 +84,11 @@ const MODALITY_SHORT: Record<NodeModality, string> = {
   audio: '音频',
 };
 
-const MODALITY_DOT_VAR: Record<string, string> = {
-  image: 'var(--lm-mod-image)',
-  video: 'var(--lm-mod-video)',
-  audio: 'var(--lm-mod-audio)',
-  text: 'var(--lm-mod-text)',
+const MODALITY_ASSET_ICON: Record<string, typeof ImageIcon> = {
+  image: ImageIcon,
+  video: Video,
+  audio: Music,
+  text: FileText,
 };
 
 const GROUP_DOT_COLOR: Record<string, string> = {
@@ -1084,30 +1086,30 @@ export function AssetLibraryDrawer({
             </div>
           )}
 
-          {/* Modality Filter Chips with desaturated modality dots */}
+          {/* Modality Filter Chips with monochrome linear icons */}
           <div className="flex flex-wrap items-center gap-1">
             {[
-              { k: '', l: '全部', dot: '' },
-              { k: 'image', l: '图片', dot: 'var(--lm-mod-image)' },
-              { k: 'video', l: '视频', dot: 'var(--lm-mod-video)' },
-              { k: 'audio', l: '音频', dot: 'var(--lm-mod-audio)' },
-              { k: 'text', l: '文本', dot: 'var(--lm-mod-text)' },
-            ].map((tab) => (
-              <Chip
-                key={tab.k}
-                active={mediaFilter === tab.k}
-                onClick={() => setMediaFilter(tab.k)}
-                className="px-2 text-[11px]"
-              >
-                {tab.dot && (
-                  <span
-                    style={{ backgroundColor: tab.dot }}
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  />
-                )}
-                <span>{tab.l}</span>
-              </Chip>
-            ))}
+              { k: '', l: '全部', Icon: null },
+              { k: 'image', l: '图片', Icon: ImageIcon },
+              { k: 'video', l: '视频', Icon: Video },
+              { k: 'audio', l: '音频', Icon: Music },
+              { k: 'text', l: '文本', Icon: FileText },
+            ].map((tab) => {
+              const TabIcon = tab.Icon;
+              return (
+                <Chip
+                  key={tab.k}
+                  active={mediaFilter === tab.k}
+                  onClick={() => setMediaFilter(tab.k)}
+                  className="px-2 text-[11px]"
+                >
+                  {TabIcon && (
+                    <TabIcon className="h-3 w-3 shrink-0 opacity-75" strokeWidth={1.75} />
+                  )}
+                  <span>{tab.l}</span>
+                </Chip>
+              );
+            })}
           </div>
         </div>
       )}
@@ -1490,7 +1492,7 @@ export function AssetLibraryDrawer({
             {assets.map((ast) => {
               const checked = selectedAssetIds.includes(ast.id);
               const canSelectThis = true;
-              const modDot = MODALITY_DOT_VAR[ast.media_type] || 'var(--lm-mod-image)';
+              const AssetModIcon = MODALITY_ASSET_ICON[ast.media_type] || ImageIcon;
               return (
                 <div
                   key={ast.id}
@@ -1556,9 +1558,9 @@ export function AssetLibraryDrawer({
                   )}
 
                   <div className="flex items-center gap-1.5 px-2.5 py-2">
-                    <span
-                      style={{ backgroundColor: modDot }}
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    <AssetModIcon
+                      className="h-3 w-3 shrink-0 text-fg-faint"
+                      strokeWidth={1.75}
                     />
                     <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">
                       {ast.title}

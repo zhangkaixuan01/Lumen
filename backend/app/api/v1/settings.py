@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.crypto import is_masked_secret, mask_secret
-from app.core.database import get_db
+from app.core.database import get_db, release_readonly_tx
 from app.core.security import get_current_user
 from app.core.user_credentials import (
     MISSING_DEEPSEEK_KEY_DETAIL,
@@ -147,21 +148,31 @@ async def update_my_provider_settings(
             resolve_dashscope_base_url(raw_dash_ep.strip())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    apply_user_credentials_patch(current_user, patch)
+    stmt = (
+        select(User)
+        .where(User.id == current_user.id)
+        .execution_options(populate_existing=True)
+    )
+    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
+        stmt = stmt.with_for_update()
+    user = (await db.scalar(stmt)) or current_user
+    apply_user_credentials_patch(user, patch)
     await db.commit()
-    await db.refresh(current_user)
-    return _build_state(current_user)
+    await db.refresh(user)
+    return _build_state(user)
 
 
 @router.get("/providers/deepseek/balance", response_model=DeepSeekBalanceRead)
 async def get_my_deepseek_balance(
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> DeepSeekBalanceRead:
     creds = read_user_credentials(current_user)
     api_key = creds.get("deepseek_api_key", "").strip()
     if not api_key:
         raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
 
+    await release_readonly_tx(db)
     try:
         result = await fetch_deepseek_user_balance(
             api_key, base_url=get_settings().deepseek_base_url
@@ -175,6 +186,7 @@ async def get_my_deepseek_balance(
 async def query_my_deepseek_balance(
     payload: DeepSeekBalanceQuery | None = None,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> DeepSeekBalanceRead:
     raw_key = (payload.api_key or "").strip() if payload else ""
     draft_key = "" if is_masked_secret(raw_key) else raw_key
@@ -183,6 +195,7 @@ async def query_my_deepseek_balance(
     if not api_key:
         raise HTTPException(status_code=400, detail="请先填写或保存你的 DeepSeek API Key")
 
+    await release_readonly_tx(db)
     try:
         result = await fetch_deepseek_user_balance(
             api_key, base_url=get_settings().deepseek_base_url
@@ -196,6 +209,7 @@ async def query_my_deepseek_balance(
 async def check_my_volcengine_models(
     payload: VolcengineModelCheckQuery | None = None,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> VolcengineModelCheckRead:
     raw_key = (payload.api_key or "").strip() if payload else ""
     draft_key = "" if is_masked_secret(raw_key) else raw_key
@@ -204,6 +218,7 @@ async def check_my_volcengine_models(
     if not api_key:
         raise HTTPException(status_code=400, detail="请先填写或保存你的火山方舟 API Key")
 
+    await release_readonly_tx(db)
     result = await probe_volcengine_models(
         api_key,
         base_url=get_settings().volcengine_ark_base_url,
@@ -215,6 +230,7 @@ async def check_my_volcengine_models(
 async def check_my_dashscope_connection(
     payload: DashScopeCheckQuery | None = None,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> DashScopeCheckRead:
     raw_key = (payload.api_key or "").strip() if payload else ""
     draft_key = "" if is_masked_secret(raw_key) else raw_key
@@ -222,5 +238,6 @@ async def check_my_dashscope_connection(
     creds = read_user_credentials(current_user)
     api_key = draft_key or creds.get("dashscope_api_key", "").strip()
     endpoint = draft_ep or creds.get("dashscope_endpoint", "").strip()
+    await release_readonly_tx(db)
     result = await probe_dashscope_connection(api_key, endpoint)
     return DashScopeCheckRead.model_validate(result)

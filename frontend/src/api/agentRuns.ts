@@ -1,3 +1,13 @@
+import {
+  type AgentModelSpec,
+  DEFAULT_AGENT_MODEL,
+  DEFAULT_AGENT_THINKING,
+  DEFAULT_AGENT_WEB_SEARCH,
+  DEFAULT_MEDIA_QUALITY_TIER,
+  type DeepSeekThinkingEffort,
+  type MediaQualityTier,
+} from '@/config/agentPreferences';
+import { safeStorageGet } from '@/lib/safeStorage';
 import type {
   AccessRole,
   AgentChangesetSummary,
@@ -11,18 +21,58 @@ import type {
   ThreadItem,
 } from '@/types/canvas';
 import {
-  type DeepSeekThinkingEffort,
-  type MediaQualityTier,
-  usePreferencesStore,
-} from '@/store/usePreferencesStore';
-import { useAuthStore } from '@/store/useAuthStore';
-import {
   API_BASE,
   authHeaders,
   getClientId,
   parseErrorMessage,
   TOKEN_STORAGE_KEY,
 } from './client';
+
+export interface AgentRunDefaults {
+  agentModel: AgentModelSpec | string;
+  agentThinkingEffort: DeepSeekThinkingEffort;
+  agentWebSearch: boolean;
+  mediaQualityTier: MediaQualityTier;
+}
+
+type AgentRunDefaultsProvider = () => AgentRunDefaults;
+
+const FALLBACK_AGENT_RUN_DEFAULTS: AgentRunDefaults = {
+  agentModel: DEFAULT_AGENT_MODEL,
+  agentThinkingEffort: DEFAULT_AGENT_THINKING,
+  agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
+  mediaQualityTier: DEFAULT_MEDIA_QUALITY_TIER,
+};
+
+interface AgentRunDefaultsGlobal {
+  __LUMEN_AGENT_RUN_DEFAULTS_PROVIDER__?: AgentRunDefaultsProvider;
+}
+
+const defaultsGlobal = globalThis as typeof globalThis & AgentRunDefaultsGlobal;
+let agentRunDefaultsProvider: AgentRunDefaultsProvider | null = import.meta.env.DEV
+  ? (defaultsGlobal.__LUMEN_AGENT_RUN_DEFAULTS_PROVIDER__ ?? null)
+  : null;
+
+export function registerAgentRunDefaultsProvider(fn: AgentRunDefaultsProvider): void {
+  agentRunDefaultsProvider = fn;
+  if (import.meta.env.DEV) {
+    defaultsGlobal.__LUMEN_AGENT_RUN_DEFAULTS_PROVIDER__ = fn;
+  }
+}
+
+function getAgentRunDefaults(): AgentRunDefaults {
+  const provider =
+    agentRunDefaultsProvider ??
+    (import.meta.env.DEV ? defaultsGlobal.__LUMEN_AGENT_RUN_DEFAULTS_PROVIDER__ : undefined);
+  if (provider) {
+    try {
+      return provider();
+    } catch {
+      // Fallback to static defaults if provider throws
+    }
+  }
+  return FALLBACK_AGENT_RUN_DEFAULTS;
+}
 
 export interface RuntimeActiveRunSnapshot {
   id: string;
@@ -222,7 +272,7 @@ export async function triggerReceptionRun(
   message_id?: string | null;
   status: string;
 }> {
-  const prefs = usePreferencesStore.getState();
+  const prefs = getAgentRunDefaults();
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -457,6 +507,41 @@ export interface CanvasStreamLifecycleCallbacks {
   onError?: (info: { readyState: number }) => void;
   onFatalStatus?: (status: number) => void;
   onActivity?: () => void;
+  shouldReconnect?: () => boolean;
+}
+
+const CANVAS_SSE_READ_WATCHDOG_MS = 45_000;
+
+function isConcreteSseStreamId(id: string | null | undefined): id is string {
+  if (!id) return false;
+  const trimmed = id.trim();
+  return Boolean(trimmed) && trimmed !== '0-0' && trimmed !== '$';
+}
+
+function parseSseStreamIdParts(id: string): [number, number] | null {
+  const trimmed = id.trim();
+  if (!trimmed) return null;
+  const dashIdx = trimmed.indexOf('-');
+  if (dashIdx < 0) {
+    const ms = Number(trimmed);
+    return Number.isFinite(ms) ? [ms, 0] : null;
+  }
+  const ms = Number(trimmed.slice(0, dashIdx));
+  const seq = Number(trimmed.slice(dashIdx + 1));
+  if (!Number.isFinite(ms) || !Number.isFinite(seq)) return null;
+  return [ms, seq];
+}
+
+function compareSseStreamIds(a: string, b: string): number {
+  const pa = parseSseStreamIdParts(a);
+  const pb = parseSseStreamIdParts(b);
+  if (pa && pb) {
+    if (pa[0] !== pb[0]) return pa[0] - pb[0];
+    return pa[1] - pb[1];
+  }
+  if (pa) return 1;
+  if (pb) return -1;
+  return a.localeCompare(b);
 }
 
 export function subscribeCanvasEvents(
@@ -539,10 +624,14 @@ export function subscribeCanvasEvents(
     }
   };
 
+  const canAttemptConnect = (): boolean => {
+    if (lifecycle?.shouldReconnect && !lifecycle.shouldReconnect()) return false;
+    return Boolean(safeStorageGet(TOKEN_STORAGE_KEY));
+  };
+
   const scheduleReconnect = (gen: number) => {
     if (closedByCaller || gen !== connectGen || typeof window === 'undefined') return;
-    if (useAuthStore.getState().user?.must_change_password) return;
-    if (!localStorage.getItem(TOKEN_STORAGE_KEY)) return;
+    if (!canAttemptConnect()) return;
     const delayMs = Math.min(15_000, 1500 * 2 ** Math.min(retryAttempt, 4));
     retryAttempt += 1;
     retryTimer = window.setTimeout(() => {
@@ -553,8 +642,8 @@ export function subscribeCanvasEvents(
 
   const connect = async () => {
     if (closedByCaller) return;
-    if (useAuthStore.getState().user?.must_change_password) return;
-    const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    if (lifecycle?.shouldReconnect && !lifecycle.shouldReconnect()) return;
+    const token = safeStorageGet(TOKEN_STORAGE_KEY) || '';
     if (!token) return;
 
     const gen = ++connectGen;
@@ -564,6 +653,33 @@ export function subscribeCanvasEvents(
     const controller = new AbortController();
     activeController = controller;
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let watchdogTimer: number | null = null;
+    let watchdogTimedOut = false;
+
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
+
+    const armWatchdog = () => {
+      clearWatchdog();
+      if (typeof window === 'undefined' || closedByCaller || gen !== connectGen) return;
+      watchdogTimer = window.setTimeout(() => {
+        watchdogTimer = null;
+        if (closedByCaller || gen !== connectGen) return;
+        watchdogTimedOut = true;
+        const r = reader;
+        if (activeReader === r) {
+          activeReader = null;
+        }
+        if (r) {
+          void r.cancel().catch(() => {});
+        }
+        controller.abort();
+      }, CANVAS_SSE_READ_WATCHDOG_MS);
+    };
 
     try {
       const headers: Record<string, string> = {
@@ -574,6 +690,8 @@ export function subscribeCanvasEvents(
         headers['Last-Event-ID'] = lastSeenEventId;
       }
 
+      watchdogTimedOut = false;
+      armWatchdog();
       const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/events`, {
         method: 'GET',
         headers,
@@ -587,15 +705,19 @@ export function subscribeCanvasEvents(
       }
 
       if (res.status === 401) {
+        void res.body?.cancel().catch(() => {});
         sawError = true;
         lifecycle?.onError?.({ readyState: 2 });
-        void useAuthStore.getState().hydrateSession();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('lumen:auth-unauthorized'));
+        }
         return;
       }
       if (
         res.status === 403 &&
         res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED'
       ) {
+        void res.body?.cancel().catch(() => {});
         sawError = true;
         lifecycle?.onError?.({ readyState: 2 });
         if (typeof window !== 'undefined') {
@@ -604,6 +726,7 @@ export function subscribeCanvasEvents(
         return;
       }
       if (res.status === 403 || res.status === 404) {
+        void res.body?.cancel().catch(() => {});
         sawError = true;
         lifecycle?.onError?.({ readyState: 2 });
         lifecycle?.onFatalStatus?.(res.status);
@@ -643,11 +766,17 @@ export function subscribeCanvasEvents(
 
         if (frameData.length === 0) return;
 
-        if (frameEventId !== null) {
-          lastSeenEventId = frameEventId || lastSeenEventId;
-          if (frameEventId) {
-            onEventId?.(frameEventId);
+        // Deduplicate strictly when frameEventId is a concrete non-empty stream ID.
+        // Ephemeral frames without a concrete `id:` line are NEVER dropped and NEVER clobber the cursor.
+        if (isConcreteSseStreamId(frameEventId)) {
+          if (
+            isConcreteSseStreamId(lastSeenEventId) &&
+            compareSseStreamIds(frameEventId, lastSeenEventId) <= 0
+          ) {
+            return;
           }
+          lastSeenEventId = frameEventId;
+          onEventId?.(frameEventId);
         }
 
         const rawPayload = frameData.join('\n');
@@ -670,8 +799,10 @@ export function subscribeCanvasEvents(
         }
       };
 
+      armWatchdog();
       while (!closedByCaller && gen === connectGen) {
         const { value, done } = await reader.read();
+        armWatchdog();
         if (done) break;
         if (closedByCaller || gen !== connectGen) break;
 
@@ -712,19 +843,31 @@ export function subscribeCanvasEvents(
         }
       }
 
+      clearWatchdog();
       if (!closedByCaller && gen === connectGen) {
         sawError = true;
         lifecycle?.onError?.({ readyState: 2 });
         scheduleReconnect(gen);
       }
     } catch {
-      if (closedByCaller || gen !== connectGen || controller.signal.aborted) return;
+      clearWatchdog();
+      if (
+        closedByCaller ||
+        gen !== connectGen ||
+        (controller.signal.aborted && !watchdogTimedOut)
+      ) {
+        return;
+      }
       sawError = true;
       lifecycle?.onError?.({ readyState: 2 });
       scheduleReconnect(gen);
     } finally {
+      clearWatchdog();
       if (activeReader === reader) {
         activeReader = null;
+      }
+      if (reader && (closedByCaller || gen !== connectGen || watchdogTimedOut)) {
+        void reader.cancel().catch(() => {});
       }
       if (activeController === controller) {
         activeController = null;

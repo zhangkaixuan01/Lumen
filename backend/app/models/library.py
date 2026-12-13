@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import ForeignKey, String, Text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import ForeignKey, Index, String, Text, desc
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.user import User
 
 
 class WorkflowTemplate(TimestampMixin, Base):
     __tablename__ = "workflow_templates"
+    __table_args__ = (
+        Index("ix_workflow_templates_space_created", "space_type", desc("created_at")),
+    )
 
     id: Mapped[str] = mapped_column(
         String(64), primary_key=True, default=lambda: generate_id("tpl")
@@ -26,3 +32,10 @@ class WorkflowTemplate(TimestampMixin, Base):
     cover_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     # {"nodes": [...], "edges": [...]}
     graph_data: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+
+    user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )

@@ -1335,6 +1335,9 @@ async def test_agent_canvas_ops_video_breakdown_and_undo_revert(tmp_path: Path) 
 
     try:
         async with maker() as db:
+            usr = User(id="usr_avb", username="u_avb", nickname="AVB", password_hash="x")
+            db.add(usr)
+            await db.flush()
             canvas = Canvas(id="cvs_avb", user_id="usr_avb", title="Agent 拉片回滚画布")
             src_node = CanvasNode(
                 id="nod_avb_src",

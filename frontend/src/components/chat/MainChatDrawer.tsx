@@ -864,9 +864,13 @@ const DrawerComposer = memo(function DrawerComposer({
     });
   }, [input, mergedCharacterCards, receptionOpen]);
 
-  // Clear picked character IDs when switching canvases
+  // Clear picked character IDs and close inline composer menus when switching canvases
   useEffect(() => {
     setComposerCharacterIds([]);
+    setPlusMenuOpen(false);
+    setAgentModelMenuOpen(false);
+    setAgentThinkingMenuOpen(false);
+    setMediaTierMenuOpen(false);
   }, [activeCanvasId]);
 
   useEffect(() => {
@@ -995,6 +999,7 @@ const DrawerComposer = memo(function DrawerComposer({
         setPlusMenuOpen(false);
         setAgentModelMenuOpen(false);
         setAgentThinkingMenuOpen(false);
+        setMediaTierMenuOpen(false);
       },
     });
   };
@@ -1069,7 +1074,8 @@ const DrawerComposer = memo(function DrawerComposer({
   const hasComposerClearable =
     input.length > 0 ||
     attachedFiles.length > 0 ||
-    composerRefNodeIds.length > 0 ||
+    effectiveComposerRefIds.length > 0 ||
+    composerCharacterIds.length > 0 ||
     Boolean(pointAnchor);
 
   const handleClearComposer = useCallback(() => {
@@ -1087,6 +1093,7 @@ const DrawerComposer = memo(function DrawerComposer({
       setAttachedFiles([]);
     }
     clearComposerRefNodes();
+    selectedCanvasIds.forEach(excludeSelectedNodeId);
     setComposerCharacterIds([]);
     mentionedNodeIdsRef.current.clear();
     setPointAnchor(null);
@@ -1095,7 +1102,15 @@ const DrawerComposer = memo(function DrawerComposer({
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
-  }, [clearComposerRefNodes, resetPromptHistory, setInput, setPointAnchor, stopDictation]);
+  }, [
+    clearComposerRefNodes,
+    excludeSelectedNodeId,
+    resetPromptHistory,
+    selectedCanvasIds,
+    setInput,
+    setPointAnchor,
+    stopDictation,
+  ]);
 
   const startSingleFileUpload = useCallback(
     (itemId: string, file: File): Promise<UploadedAssetPayload | null> => {
@@ -1191,6 +1206,7 @@ const DrawerComposer = memo(function DrawerComposer({
       setPlusMenuOpen(false);
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
+      setMediaTierMenuOpen(false);
       setAtMatch(null);
       uploadPromisesRef.current.clear();
       if (attachedFilesRef.current.length > 0) {
@@ -1735,6 +1751,7 @@ const DrawerComposer = memo(function DrawerComposer({
                     setPlusMenuOpen((v) => !v);
                     setAgentModelMenuOpen(false);
                     setAgentThinkingMenuOpen(false);
+                    setMediaTierMenuOpen(false);
                   }}
                   title="添加参考或管理角色卡"
                   className={`flex h-[26px] w-[26px] items-center justify-center rounded-full border transition-colors cursor-pointer ${
@@ -1983,6 +2000,7 @@ const DrawerComposer = memo(function DrawerComposer({
                     setPlusMenuOpen(false);
                     setAgentModelMenuOpen(false);
                     setAgentThinkingMenuOpen(false);
+                    setMediaTierMenuOpen(false);
                     setAtMatch(null);
                     setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
                   }}
@@ -2722,6 +2740,27 @@ export function MainChatDrawer({
       // Clicking/dragging on native or overlay vertical scrollbar immediately cancels auto-follow
       const rect = el.getBoundingClientRect();
       if (e.clientX > rect.left + el.clientWidth || e.clientX >= rect.right - 14) {
+        disengageAutoFollow();
+      }
+    },
+    [disengageAutoFollow],
+  );
+
+  const handleFeedKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key !== 'PageUp' && e.key !== 'Home' && e.key !== 'ArrowUp') return;
+      const tgt = e.target as HTMLElement | null;
+      if (
+        tgt &&
+        (tgt.tagName === 'TEXTAREA' ||
+          tgt.tagName === 'INPUT' ||
+          tgt.tagName === 'SELECT' ||
+          tgt.isContentEditable)
+      ) {
+        return;
+      }
+      const el = scrollContainerRef.current;
+      if (el && el.scrollHeight > el.clientHeight + 2) {
         disengageAutoFollow();
       }
     },
@@ -3983,7 +4022,10 @@ export function MainChatDrawer({
         });
       }
     }
-    rt.clearActiveRunAnnotations(targetRid || undefined);
+    rt.clearActiveRunAnnotations(
+      targetRid || undefined,
+      targetTid && targetTid !== '__default__' ? targetTid : undefined,
+    );
     rt.setAgentCursor(null);
     setActiveRun(targetRid, 'cancelled', targetTid);
     if (!originCanvasId || !targetRid) return;
@@ -4488,12 +4530,14 @@ export function MainChatDrawer({
 
         <div
           ref={scrollContainerRef}
+          tabIndex={-1}
           onScroll={handleFeedScroll}
           onWheel={handleFeedWheel}
           onTouchStart={handleFeedTouchStart}
           onTouchMove={handleFeedTouchMove}
           onPointerDown={handleFeedPointerDown}
-          className={`min-w-0 flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] py-4 ${
+          onKeyDown={handleFeedKeyDown}
+          className={`min-w-0 flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] py-4 outline-none ${
             hasUserTurns ? 'pr-3.5 pl-2' : 'px-4'
           }`}
         >

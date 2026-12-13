@@ -28,13 +28,12 @@ interface MultiSelectToolbarProps {
 const FAN_IN_ITEMS: readonly {
   mod: NodeModality;
   label: string;
-  dotColor: string;
   icon: typeof ImageIcon;
 }[] = [
-  { mod: 'image', label: '汇总生图', dotColor: 'var(--lm-mod-image)', icon: ImageIcon },
-  { mod: 'video', label: '汇总生视频', dotColor: 'var(--lm-mod-video)', icon: Video },
-  { mod: 'audio', label: '汇总生音频', dotColor: 'var(--lm-mod-audio)', icon: Music },
-  { mod: 'text', label: '汇总生文稿', dotColor: 'var(--lm-mod-text)', icon: FileText },
+  { mod: 'image', label: '汇总生图', icon: ImageIcon },
+  { mod: 'video', label: '汇总生视频', icon: Video },
+  { mod: 'audio', label: '汇总生音频', icon: Music },
+  { mod: 'text', label: '汇总生文稿', icon: FileText },
 ];
 
 export const MultiSelectToolbar = memo(function MultiSelectToolbar({
@@ -407,11 +406,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
                       }}
                       className="flex h-8 w-full items-center gap-2 rounded-[7px] px-2.5 text-left text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                     >
-                      <span
-                        style={{ backgroundColor: it.dotColor }}
-                        className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      />
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                       <span>{it.label}</span>
                     </button>
                   );

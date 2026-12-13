@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Boolean, ForeignKey, Index, String, Text, UniqueConstraint, desc
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.user import User
 
 
 class EditPermissionGrant(TimestampMixin, Base):
@@ -34,6 +37,19 @@ class EditPermissionGrant(TimestampMixin, Base):
         String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
 
+    grantee_user: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[grantee_user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    granted_by_user: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[granted_by_user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+
 
 class EditPermissionRequest(TimestampMixin, Base):
     __tablename__ = "edit_permission_requests"
@@ -57,6 +73,19 @@ class EditPermissionRequest(TimestampMixin, Base):
     )
     resolved_scope: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
+    requester_user: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[requester_user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    owner_user: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[owner_user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+
 
 class UserNotification(TimestampMixin, Base):
     __tablename__ = "user_notifications"
@@ -65,6 +94,11 @@ class UserNotification(TimestampMixin, Base):
             "ix_user_notifications_recipient_read_created",
             "recipient_user_id",
             "is_read",
+            desc("created_at"),
+        ),
+        Index(
+            "ix_user_notifications_recipient_created",
+            "recipient_user_id",
             desc("created_at"),
         ),
     )
@@ -84,3 +118,16 @@ class UserNotification(TimestampMixin, Base):
     body: Mapped[str] = mapped_column(Text, default="", nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
+
+    recipient_user: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[recipient_user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    actor_user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[actor_user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )

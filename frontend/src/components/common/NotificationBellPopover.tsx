@@ -150,7 +150,7 @@ export function NotificationBellPopover({
     const btn = triggerRef.current;
     if (!btn || typeof window === 'undefined') return;
     const rect = btn.getBoundingClientRect();
-    const popWidth = Math.min(372, window.innerWidth - 24);
+    const popWidth = Math.min(384, window.innerWidth - 24);
     const left = Math.max(12, Math.min(rect.right - popWidth, window.innerWidth - popWidth - 12));
     const top = Math.max(12, Math.min(rect.bottom + 8, window.innerHeight - 100));
     setPos({ top, left });

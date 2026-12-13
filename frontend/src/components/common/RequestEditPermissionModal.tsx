@@ -1,37 +1,16 @@
 import { useEffect, useId, useState } from 'react';
 import { FileEdit, FolderOpen, Lock, Send } from 'lucide-react';
-import { create } from 'zustand';
 import { Button, Dialog, Input } from '@/components/ui';
 import { requestEditPermissionApi } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
+import {
+  type RequestEditModalParams,
+  useRequestEditModalStore,
+} from '@/store/useRequestEditModalStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
-export interface RequestEditModalParams {
-  resourceType: 'canvas' | 'folder';
-  resourceId: string;
-  resourceTitle?: string;
-  folderId?: string | null;
-  folderName?: string | null;
-  ownerName?: string | null;
-  onSuccess?: (result: {
-    requestId: string;
-    scope: 'canvas' | 'folder';
-    alreadyCanEdit?: boolean;
-  }) => void;
-}
-
-interface RequestEditModalStoreState {
-  target: RequestEditModalParams | null;
-  openRequestEditModal: (params: RequestEditModalParams) => void;
-  closeRequestEditModal: () => void;
-}
-
-export const useRequestEditModalStore = create<RequestEditModalStoreState>()((set) => ({
-  target: null,
-  openRequestEditModal: (params) => set({ target: params }),
-  closeRequestEditModal: () => set({ target: null }),
-}));
+export { type RequestEditModalParams, useRequestEditModalStore };
 
 export function RequestEditPermissionModal() {
   const target = useRequestEditModalStore((s) => s.target);

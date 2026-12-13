@@ -50,6 +50,7 @@ from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
 from app.models.task import AgentRun, TaskItem
+from app.models.team import Team
 from app.models.thread import Thread
 from app.models.user import User
 from app.orchestration.direct_runner import (
@@ -166,6 +167,9 @@ async def test_p0_storage_auth_fail_closed_ssrf_pinning_and_local_path(tmp_path:
             owner = User(username="u_own", nickname="Owner", password_hash="x")
             collab = User(username="u_col", nickname="Collab", password_hash="x")
             db.add_all([owner, collab])
+            await db.flush()
+            tm_1 = Team(id="tm_1", name="Team 1", owner_id=owner.id)
+            db.add(tm_1)
             await db.flush()
             team_cvs = Canvas(user_id=owner.id, space_type="team", team_id="tm_1", title="Team Cvs")
             db.add(team_cvs)

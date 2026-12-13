@@ -22,6 +22,28 @@ export function normalizeCanvasShiftWheel(e: ReactWheelEvent<HTMLElement>): void
   }
 }
 
+const CSS_NUM = '([-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?)';
+const TRANSLATE_RE = new RegExp(
+  `translate(?:3d)?\\(\\s*${CSS_NUM}px\\s*,\\s*${CSS_NUM}px`,
+);
+const SCALE_RE = new RegExp(`scale\\(\\s*${CSS_NUM}\\s*\\)`);
+
+function parseViewportTransform(styleTransform: string): {
+  tx: number;
+  ty: number;
+  zoom: number;
+} | null {
+  const translateMatch = styleTransform.match(TRANSLATE_RE);
+  const scaleMatch = styleTransform.match(SCALE_RE);
+  const tx = translateMatch ? Number(translateMatch[1]) : 0;
+  const ty = translateMatch ? Number(translateMatch[2]) : 0;
+  const parsedZoom = scaleMatch ? Number(scaleMatch[1]) : 1;
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return null;
+  const zoom =
+    Number.isFinite(parsedZoom) && parsedZoom > 0 ? Math.max(0.15, parsedZoom) : 1;
+  return { tx, ty, zoom };
+}
+
 /**
  * Resolve current React Flow viewport center in flow coordinates even outside ReactFlowProvider.
  */
@@ -33,14 +55,9 @@ export function resolveViewportFlowCenter(
     const container = document.querySelector('.react-flow') as HTMLElement | null;
     const viewportEl = document.querySelector('.react-flow__viewport') as HTMLElement | null;
     if (!container || !viewportEl) return fallback;
-    const styleTransform = viewportEl.style.transform || '';
-    const translateMatch = styleTransform.match(
-      /translate(?:3d)?\(\s*([-\d.]+)px\s*,\s*([-\d.]+)px/,
-    );
-    const scaleMatch = styleTransform.match(/scale\(\s*([-\d.]+)\s*\)/);
-    const tx = translateMatch ? Number(translateMatch[1]) : 0;
-    const ty = translateMatch ? Number(translateMatch[2]) : 0;
-    const zoom = scaleMatch ? Math.max(0.15, Number(scaleMatch[1]) || 1) : 1;
+    const parsed = parseViewportTransform(viewportEl.style.transform || '');
+    if (!parsed) return fallback;
+    const { tx, ty, zoom } = parsed;
     const cx = (container.clientWidth / 2 - tx) / zoom - 130;
     const cy = (container.clientHeight / 2 - ty) / zoom - 110;
     if (Number.isFinite(cx) && Number.isFinite(cy)) {
@@ -69,14 +86,9 @@ export function resolveViewportFlowRect(): {
     if (!container || !viewportEl || container.clientWidth <= 0 || container.clientHeight <= 0) {
       return null;
     }
-    const styleTransform = viewportEl.style.transform || '';
-    const translateMatch = styleTransform.match(
-      /translate(?:3d)?\(\s*([-\d.]+)px\s*,\s*([-\d.]+)px/,
-    );
-    const scaleMatch = styleTransform.match(/scale\(\s*([-\d.]+)\s*\)/);
-    const tx = translateMatch ? Number(translateMatch[1]) : 0;
-    const ty = translateMatch ? Number(translateMatch[2]) : 0;
-    const zoom = scaleMatch ? Math.max(0.15, Number(scaleMatch[1]) || 1) : 1;
+    const parsed = parseViewportTransform(viewportEl.style.transform || '');
+    if (!parsed) return null;
+    const { tx, ty, zoom } = parsed;
     const x = Math.round(-tx / zoom);
     const y = Math.round(-ty / zoom);
     const w = Math.round(container.clientWidth / zoom);
@@ -105,9 +117,12 @@ export function findNonOverlappingPosition(
   existingNodes: LumenNode[],
   indexOffset = 0,
 ): { x: number; y: number } {
+  const safeX = Number.isFinite(basePos.x) ? basePos.x : 0;
+  const safeY = Number.isFinite(basePos.y) ? basePos.y : 0;
+  const safeIdx = Number.isFinite(indexOffset) ? Math.max(0, Math.floor(indexOffset)) : 0;
   let candidate = {
-    x: Math.round(basePos.x + (indexOffset % 4) * 280),
-    y: Math.round(basePos.y + Math.floor(indexOffset / 4) * 260),
+    x: Math.round(safeX + (safeIdx % 4) * 280),
+    y: Math.round(safeY + Math.floor(safeIdx / 4) * 260),
   };
   const contentNodes = existingNodes.filter((n) => !n.hidden && n.type !== 'groupNode');
   for (let attempt = 0; attempt < 18; attempt += 1) {

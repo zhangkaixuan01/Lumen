@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     Boolean,
@@ -17,9 +17,12 @@ from sqlalchemy import (
     String,
     Text,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.user import User
 
 
 class AgentSpecVersion(TimestampMixin, Base):
@@ -66,6 +69,13 @@ class AgentSpecVersion(TimestampMixin, Base):
 
     is_baseline: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
+    changelog_updated_by_user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[changelog_updated_by],
+        lazy="raise",
+        passive_deletes=True,
+    )
+
 
 class EvalSettings(TimestampMixin, Base):
     """Singleton super-admin configuration for dedicated eval API keys and execution guardrails."""
@@ -88,6 +98,13 @@ class EvalSettings(TimestampMixin, Base):
 
     updated_by: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    updated_by_user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[updated_by],
+        lazy="raise",
+        passive_deletes=True,
     )
 
 
@@ -143,6 +160,13 @@ class EvalCase(TimestampMixin, Base):
 
     created_by: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    created_by_user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[created_by],
+        lazy="raise",
+        passive_deletes=True,
     )
 
 
@@ -210,6 +234,19 @@ class EvalRun(TimestampMixin, Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    spec_version: Mapped[AgentSpecVersion | None] = relationship(
+        "AgentSpecVersion",
+        foreign_keys=[spec_version_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    created_by_user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[created_by],
+        lazy="raise",
+        passive_deletes=True,
     )
 
 
@@ -287,6 +324,19 @@ class EvalTrialResult(TimestampMixin, Base):
     has_unpriced_cost: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    eval_run: Mapped[EvalRun] = relationship(
+        "EvalRun",
+        foreign_keys=[eval_run_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    case: Mapped[EvalCase | None] = relationship(
+        "EvalCase",
+        foreign_keys=[case_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+
 
 class EvalHumanReview(TimestampMixin, Base):
     """Inline or side-by-side human review verdict on an evaluation case comparison."""
@@ -311,4 +361,23 @@ class EvalHumanReview(TimestampMixin, Base):
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     reviewer_user_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    baseline_run: Mapped[EvalRun | None] = relationship(
+        "EvalRun",
+        foreign_keys=[baseline_run_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    candidate_run: Mapped[EvalRun | None] = relationship(
+        "EvalRun",
+        foreign_keys=[candidate_run_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    reviewer_user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[reviewer_user_id],
+        lazy="raise",
+        passive_deletes=True,
     )

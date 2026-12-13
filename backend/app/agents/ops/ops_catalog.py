@@ -88,6 +88,7 @@ VALID_IMAGE_PROCESS_MODES: tuple[str, ...] = (
 
 CANVAS_SETTINGS_OPS: frozenset[str] = frozenset(
     {
+        "rename_canvas",
         "add_comment",
         "resolve_comment",
         "reopen_comment",
@@ -148,8 +149,16 @@ def extract_batch_executor_op_names(executor_path: Path | None = None) -> set[st
     source = target_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(target_path))
 
-    # Index module-level constant string collections in case a branch checks `op_name in SOME_CONST`.
-    module_sets: dict[str, set[str]] = {}
+    # Index module-level constant string collections (seeded with ops_catalog constants so
+    # single-source-of-truth imports in batch_executor.py resolve cleanly via AST).
+    module_sets: dict[str, set[str]] = {
+        "MEDIA_STUDIO_OPS": set(MEDIA_STUDIO_OPS),
+        "IMAGE_STUDIO_PROMPT_MODES": set(IMAGE_STUDIO_PROMPT_MODES),
+        "VALID_IMAGE_PROCESS_MODES": set(VALID_IMAGE_PROCESS_MODES),
+        "CANVAS_SETTINGS_OPS": set(CANVAS_SETTINGS_OPS),
+        "FOLDER_SETTINGS_OPS": set(FOLDER_SETTINGS_OPS),
+        "DESTRUCTIVE_CONFIRM_OPS": set(DESTRUCTIVE_CONFIRM_OPS),
+    }
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign):
             vals = _extract_str_literals(stmt.value, module_sets)

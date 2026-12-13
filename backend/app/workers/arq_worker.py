@@ -600,6 +600,7 @@ async def job_run_eval(
 
         rc = int(rc_val or 0)
         stderr_tail = stderr_text[-1000:] if stderr_text else ""
+        final_job_status = "ok" if rc == 0 else "failed"
         if rc != 0:
             logger.warning(
                 "Eval subprocess for %s exited with rc=%d: %s",
@@ -613,7 +614,13 @@ async def job_run_eval(
                     .where(EvalRun.id == eval_run_id)
                     .execution_options(populate_existing=True)
                 )
-                if fresh is not None and fresh.status in ("queued", "running", "cancelling"):
+                if fresh is not None and fresh.status == "cancelling":
+                    fresh.status = "cancelled"
+                    fresh.error_message = "Cancelled by operator"
+                    fresh.completed_at = datetime.now(UTC)
+                    final_job_status = "cancelled"
+                    await db.commit()
+                elif fresh is not None and fresh.status in ("queued", "running"):
                     fresh.status = "failed"
                     fresh.error_message = (
                         stderr_tail or f"Eval runner subprocess exited with code {rc}"
@@ -621,7 +628,7 @@ async def job_run_eval(
                     fresh.completed_at = datetime.now(UTC)
                     await db.commit()
         return {
-            "status": "ok" if rc == 0 else "failed",
+            "status": final_job_status,
             "eval_run_id": eval_run_id,
             "returncode": rc,
             "stdout_tail": stdout_text[-300:] if stdout_text else "",

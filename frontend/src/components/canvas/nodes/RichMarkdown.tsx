@@ -15,6 +15,7 @@ import {
   Bold,
   Check,
   Copy,
+  FileText,
   Italic,
   List,
   ListOrdered,
@@ -965,7 +966,7 @@ export function FullscreenTextEditor({
           <span className="h-4 w-px shrink-0 bg-line" />
 
           <div className="flex min-w-0 items-center gap-2">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-mod-text" />
+            <FileText className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
             <span className="max-w-[200px] truncate text-[13px] font-semibold text-fg">
               {resolvedTitle}
             </span>

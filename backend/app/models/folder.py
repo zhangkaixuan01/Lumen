@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ForeignKey, String
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.team import Team
+    from app.models.user import User
 
 
 class CanvasFolder(TimestampMixin, Base):
@@ -28,3 +32,16 @@ class CanvasFolder(TimestampMixin, Base):
     )
     name: Mapped[str] = mapped_column(String(200), default="未命名文件夹", nullable=False)
     settings: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+
+    user: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    team: Mapped[Team | None] = relationship(
+        "Team",
+        foreign_keys=[team_id],
+        lazy="raise",
+        passive_deletes=True,
+    )

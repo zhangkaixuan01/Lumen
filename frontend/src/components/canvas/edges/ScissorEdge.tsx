@@ -83,8 +83,16 @@ function ScissorEdgeComponent({
     }
   }
 
-  const dstGenerating = useRuntimeStore((s) => s.nodeRuntime[target]?.status === 'generating');
-  const dstImmutable = dstLocked || dstGenerating;
+  const dstBusyOrLocked = useRuntimeStore((s) => {
+    const rt = s.nodeRuntime[target];
+    return (
+      rt?.status === 'generating' ||
+      rt?.status === 'queued' ||
+      rt?.status === 'planning' ||
+      Boolean(rt?.lockedByAgent)
+    );
+  });
+  const dstImmutable = dstLocked || dstBusyOrLocked;
 
   const slotSwitchOptions: { slot: EdgeSlotKind; label: string }[] =
     active && canEditActiveCanvas && !dstImmutable && dstMod === 'video'

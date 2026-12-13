@@ -4,25 +4,15 @@ import {
   NodeHeaderAgentBadge,
   NodeHeaderWaitingBadge,
 } from '@/components/canvas/nodes/shared/NodeStatusBadges';
-import { MODALITY_DOT_COLORS, PIN_SWATCHES } from '@/components/canvas/nodes/shared/nodeConstants';
+import { PIN_SWATCHES } from '@/components/canvas/nodes/shared/nodeConstants';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { NodeModality, NodeStatus, NodeVersionItem, PinColor } from '@/types/canvas';
 
-function inferModalityFromDefaultTitle(defaultTitle: string, explicit?: NodeModality): NodeModality {
-  if (explicit) return explicit;
-  const lower = defaultTitle.toLowerCase();
-  if (lower.includes('text') || lower.includes('文')) return 'text';
-  if (lower.includes('video') || lower.includes('视')) return 'video';
-  if (lower.includes('audio') || lower.includes('音')) return 'audio';
-  return 'image';
-}
-
 export function NodeLowDetailHeader({
-  Icon: _Icon,
-  modality,
+  Icon,
   title,
   defaultTitle,
 }: {
@@ -31,7 +21,6 @@ export function NodeLowDetailHeader({
   title?: string;
   defaultTitle: string;
 }) {
-  const resolvedModality = inferModalityFromDefaultTitle(defaultTitle, modality);
   return (
     <div
       style={{
@@ -41,10 +30,7 @@ export function NodeLowDetailHeader({
       }}
       className="pointer-events-none absolute left-0.5 flex items-center gap-1.5 whitespace-nowrap text-[12px] text-fg-muted/85 dark:text-fg-faint"
     >
-      <span
-        style={{ backgroundColor: MODALITY_DOT_COLORS[resolvedModality] }}
-        className="h-1.5 w-1.5 shrink-0 rounded-full"
-      />
+      <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
       <span className="max-w-[160px] truncate font-medium select-none">
         {title || defaultTitle}
       </span>
@@ -84,8 +70,7 @@ export function NodeHeaderBar({
   nodeId,
   title,
   defaultTitle,
-  Icon: _Icon,
-  modality,
+  Icon,
   isSingleSelected,
   pinColors,
   locked,
@@ -107,7 +92,6 @@ export function NodeHeaderBar({
   renderVersionContent,
   onContextMenu,
 }: NodeHeaderBarProps) {
-  const resolvedModality = inferModalityFromDefaultTitle(defaultTitle, modality);
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
   const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
   const splitVersionToNewNode = useCanvasStore((s) => s.splitVersionToNewNode);
@@ -199,9 +183,13 @@ export function NodeHeaderBar({
       }`}
     >
       <div className="flex min-w-0 items-center gap-1.5">
-        <span
-          style={{ backgroundColor: MODALITY_DOT_COLORS[resolvedModality] }}
-          className="h-1.5 w-1.5 shrink-0 rounded-full"
+        <Icon
+          className={
+            isSingleSelected
+              ? 'h-3.5 w-3.5 shrink-0 opacity-85 transition-opacity duration-150'
+              : 'h-3.5 w-3.5 shrink-0 transition-opacity duration-150'
+          }
+          strokeWidth={1.75}
         />
         {pinColors.map((pc) => (
           <span

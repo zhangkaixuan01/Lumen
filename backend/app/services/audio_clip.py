@@ -58,7 +58,7 @@ from app.services.image_studio import (
 )
 from app.services.usage_audit import audit_scope, begin_audit
 from app.storage import StorageProvider, get_storage_provider
-from app.storage.auth import normalize_storage_object_key
+from app.storage.auth import is_internal_storage_url, normalize_storage_object_key
 from app.storage.base import cleanup_orphan_storage_keys
 
 logger = logging.getLogger(__name__)
@@ -484,9 +484,14 @@ async def _prepare_ark_audio_inputs(
     hint_path = str(src_path_candidate or audio_url or "")
     norm_mime = _normalize_ark_audio_mime(raw_mime, hint_path)
     is_supported_fmt = _is_ark_supported_audio(raw_mime, hint_path)
+    is_protected_internal = bool(
+        _is_local_storage_backed(aout, audio_url, storage)
+        or is_internal_storage_url(audio_url, storage=storage)
+        or _extract_storage_object_key(aout, audio_url, storage)
+    )
     is_external_public = (
         _is_public_http_url(audio_url)
-        and not _is_local_storage_backed(aout, audio_url, storage)
+        and not is_protected_internal
         and await _is_safe_download_url(audio_url)
     )
 
@@ -1093,22 +1098,28 @@ async def execute_node_audio_clip(
                     src_path = tmpdir / f"source{ext}"
                     await asyncio.to_thread(src_path.write_bytes, media.data)
 
-                probed_dur = await asyncio.to_thread(probe_audio_duration_sync, ffmpeg_exe, src_path)
-                fallback_dur = max(0.5, float(aout.get("duration") or 2.4))
-                eff_probed_dur = probed_dur if probed_dur > 0 else fallback_dur
+                try:
+                    probed_dur = await asyncio.to_thread(
+                        probe_audio_duration_sync, ffmpeg_exe, src_path
+                    )
+                    fallback_dur = max(0.5, float(aout.get("duration") or 2.4))
+                    eff_probed_dur = probed_dur if probed_dur > 0 else fallback_dur
 
-                if payload.mode == "process":
-                    start_sec = max(0.0, float(payload.start_sec or 0.0))
-                    eff_end = float(payload.end_sec) if payload.end_sec is not None else eff_probed_dur
-                    if probed_dur > 0:
-                        eff_end = min(eff_end, probed_dur)
-                    if eff_end - start_sec < 0.2:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="音频裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
+                    if payload.mode == "process":
+                        start_sec = max(0.0, float(payload.start_sec or 0.0))
+                        eff_end = (
+                            float(payload.end_sec)
+                            if payload.end_sec is not None
+                            else eff_probed_dur
                         )
+                        if probed_dur > 0:
+                            eff_end = min(eff_end, probed_dur)
+                        if eff_end - start_sec < 0.2:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="音频裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
+                            )
 
-                    try:
                         out_bytes, actual_dur = await asyncio.to_thread(
                             _run_audio_process_sync,
                             ffmpeg_exe=ffmpeg_exe,
@@ -1122,37 +1133,37 @@ async def execute_node_audio_clip(
                             output_format=payload.output_format,
                             work_dir=tmpdir,
                         )
-                    except subprocess.TimeoutExpired as exc:
-                        raise HTTPException(
-                            status_code=504, detail="音频处理超时，请缩短片段后重试"
-                        ) from exc
-                    except RuntimeError as exc:
-                        raise HTTPException(status_code=400, detail=str(exc)) from exc
-                else:
-                    out_bytes = b""
-                    actual_dur = eff_probed_dur
-                    # Run Tier 1 / Tier 2 / Tier 3 subtitle extraction waterfall while `src_path` is alive in `tmpdir`!
-                    with audit_scope(
-                        user_id=requester_user_id,
-                        canvas_id=canvas_id,
-                        node_id=node_id,
-                    ):
-                        srt_md, dialogue_text = await extract_subtitles_via_ark_waterfall(
-                            models=user_models,
-                            storage=store,
-                            node=node_snapshot,
-                            audio_url=audio_url,
-                            dialogue_hint=payload.dialogue_hint or "",
-                            probed_duration=eff_probed_dur,
-                            local_fallback_path=src_path,
-                            media=media,
-                            work_dir=tmpdir,
-                        )
-                    if not srt_md:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="未检测到可切轴的配音台词，请在输入框补充台词文本后再提取 SRT 字幕",
-                        )
+                    else:
+                        out_bytes = b""
+                        actual_dur = eff_probed_dur
+                        # Run Tier 1 / Tier 2 / Tier 3 subtitle extraction waterfall while `src_path` is alive in `tmpdir`!
+                        with audit_scope(
+                            user_id=requester_user_id,
+                            canvas_id=canvas_id,
+                            node_id=node_id,
+                        ):
+                            srt_md, dialogue_text = await extract_subtitles_via_ark_waterfall(
+                                models=user_models,
+                                storage=store,
+                                node=node_snapshot,
+                                audio_url=audio_url,
+                                dialogue_hint=payload.dialogue_hint or "",
+                                probed_duration=eff_probed_dur,
+                                local_fallback_path=src_path,
+                                media=media,
+                                work_dir=tmpdir,
+                            )
+                        if not srt_md:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="未检测到可切轴的配音台词，请在输入框补充台词文本后再提取 SRT 字幕",
+                            )
+                except subprocess.TimeoutExpired as exc:
+                    raise HTTPException(
+                        status_code=504, detail="音频处理超时，请缩短片段后重试"
+                    ) from exc
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             finally:
                 if cancel_token.has_active_procs():
                     await asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)

@@ -1,4 +1,5 @@
-import { create } from 'zustand';
+import { create, type StoreApi, type UseBoundStore } from 'zustand';
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import type { AgentClientAction, AgentStepItem } from '@/types/canvas';
 
 /**
@@ -20,7 +21,10 @@ export interface ThreadStreamState {
 
 export type StreamingThreadState = ThreadStreamState;
 
-const terminatedRunIds = new Set<string>();
+const terminatedRunIds = getOrCreateDevSingleton(
+  'useChatStreamStore:terminatedRunIds',
+  () => new Set<string>(),
+);
 
 export function markRunTerminated(runId: string | null | undefined): void {
   if (!runId || runId === 'pending') return;
@@ -74,11 +78,13 @@ interface ChatStreamStoreState {
     runId: string,
     info: { pendingTaskIds: string[]; titles: string[] } | null,
   ) => void;
-  clearThreadStreaming: (threadId?: string) => void;
+  clearThreadStreaming: (threadId?: string, expectedRunId?: string) => void;
   clearAllStreaming: () => void;
 }
 
-export const useChatStreamStore = create<ChatStreamStoreState>()((set) => ({
+export const useChatStreamStore: UseBoundStore<StoreApi<ChatStreamStoreState>> =
+  getOrCreateDevSingleton('useChatStreamStore', () =>
+    create<ChatStreamStoreState>()((set) => ({
   streamingByThread: {},
 
   setThreadStreaming: (threadId, stream) =>
@@ -283,6 +289,10 @@ export const useChatStreamStore = create<ChatStreamStoreState>()((set) => ({
     set((state) => {
       if (!threadId || isRunTerminated(runId)) return state;
       const prev = state.streamingByThread[threadId];
+      if (prev && runId && prev.runId && prev.runId !== 'pending' && prev.runId !== runId) {
+        return state;
+      }
+      if (!prev && !info) return state;
       const base: ThreadStreamState = prev ?? {
         runId,
         thinking: '',
@@ -295,20 +305,28 @@ export const useChatStreamStore = create<ChatStreamStoreState>()((set) => ({
           ...state.streamingByThread,
           [threadId]: {
             ...base,
-            runId: runId || base.runId,
+            runId: runId && runId !== 'pending' ? runId : base.runId,
             waitingGeneration: info,
           },
         },
       };
     }),
 
-  clearThreadStreaming: (threadId) =>
+  clearThreadStreaming: (threadId, expectedRunId) =>
     set((state) => {
       if (!threadId) {
         if (Object.keys(state.streamingByThread).length === 0) return state;
         return { streamingByThread: {} };
       }
-      if (!(threadId in state.streamingByThread)) return state;
+      const prev = state.streamingByThread[threadId];
+      if (!prev) return state;
+      if (expectedRunId) {
+        const matches =
+          !prev.runId ||
+          prev.runId === expectedRunId ||
+          (prev.runId === 'pending' && !isRunTerminated(expectedRunId));
+        if (!matches) return state;
+      }
       const next = { ...state.streamingByThread };
       delete next[threadId];
       return { streamingByThread: next };
@@ -319,4 +337,5 @@ export const useChatStreamStore = create<ChatStreamStoreState>()((set) => ({
       if (Object.keys(state.streamingByThread).length === 0) return state;
       return { streamingByThread: {} };
     }),
-}));
+    })),
+  );

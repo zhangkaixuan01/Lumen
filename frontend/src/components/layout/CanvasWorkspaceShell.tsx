@@ -4,6 +4,7 @@ import { Check, ChevronDown, PanelLeftOpen, Plus, Search } from 'lucide-react';
 import { fetchFolders } from '@/api';
 import { InfiniteCanvas } from '@/components/canvas/InfiniteCanvas';
 import { MainChatDrawer } from '@/components/chat/MainChatDrawer';
+import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
 import { IconButton } from '@/components/ui';
@@ -331,6 +332,7 @@ function CollapsedTopNavBar() {
 }
 
 export function CanvasWorkspaceShell() {
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const receptionOpen = useCanvasStore((s) => s.receptionOpen);
   const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
 
@@ -579,7 +581,9 @@ export function CanvasWorkspaceShell() {
         ref={stageMainRef}
         className="@container/stage relative flex min-w-0 flex-1 overflow-hidden bg-canvas"
       >
-        <InfiniteCanvas />
+        <ErrorBoundary variant="panel" resetKeys={[activeCanvasId]}>
+          <InfiniteCanvas />
+        </ErrorBoundary>
       </div>
 
       {/* 5. Right 1px/4px resize splitter (shown when receptionOpen) */}
@@ -635,7 +639,9 @@ export function CanvasWorkspaceShell() {
           style={{ width: targetOpenReceptionWidth, minWidth: targetOpenReceptionWidth }}
           className="flex h-full shrink-0"
         >
-          <MainChatDrawer willCollapse={willCollapse === 'reception'} />
+          <ErrorBoundary variant="panel" resetKeys={[activeCanvasId]}>
+            <MainChatDrawer willCollapse={willCollapse === 'reception'} />
+          </ErrorBoundary>
         </div>
       </div>
     </div>

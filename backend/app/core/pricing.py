@@ -661,9 +661,9 @@ def calculate_actual_cost_cny(
     # 1. LLM / Agent / VLM / Polish — bill any consumed tokens even on partial/cancelled runs
     if cat in ("agent_chat", "text_gen", "vlm", "polish"):
         in_tok, cache_tok, out_tok, reason_tok = _extract_llm_token_counts(u)
-        is_deepseek_llm = prov == "deepseek" or "deepseek" in mid
-        is_volc_llm = prov in ("volcengine", "ark", "doubao") or any(
-            k in mid for k in ("doubao", "seed-2", "seed-1")
+        is_deepseek_llm = prov == "deepseek" or (not prov and "deepseek" in mid)
+        is_volc_llm = prov in ("volcengine", "ark", "doubao") or (
+            not prov and any(k in mid for k in ("doubao", "seed-2", "seed-1"))
         )
         if in_tok > 0 or out_tok > 0:
             if is_deepseek_llm:
@@ -1003,7 +1003,7 @@ def calculate_actual_cost_cny(
                 per_min = SEED_AUDIO_CNY_PER_MINUTE[
                     "seed_audio_1_5_dubbing" if is_dub else "seed_audio_1_5"
                 ]
-            elif prov == "deepseek" or "deepseek" in mid:
+            elif prov == "deepseek" or (not prov and "deepseek" in mid):
                 audio_tier = "deepseek_tts"
                 per_min = SEED_AUDIO_CNY_PER_MINUTE["deepseek_tts"]
             else:

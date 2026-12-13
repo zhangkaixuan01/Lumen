@@ -504,7 +504,8 @@ async def _safe_fetch_http_media(
                             total_disk += len(chunk)
                             if total_disk > max_disk_bytes:
                                 tf.close()
-                                tmp_path.unlink(missing_ok=True)
+                                with contextlib.suppress(OSError):
+                                    tmp_path.unlink(missing_ok=True)
                                 return LoadedMedia(
                                     mime_type=mime, url=current_url, size=total_disk, data=None
                                 )
@@ -519,12 +520,15 @@ async def _safe_fetch_http_media(
                             local_path=tmp_path,
                             is_temp_file=True,
                         )
-                    except Exception:
+                    except BaseException as exc:
                         try:
                             tf.close()
                         except Exception:
                             pass
-                        tmp_path.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            tmp_path.unlink(missing_ok=True)
+                        if not isinstance(exc, Exception):
+                            raise
                         return None
 
                 chunks: list[bytes] = []
@@ -543,7 +547,8 @@ async def _safe_fetch_http_media(
                                 tmp_fp.close()
                                 tmp_fp = None
                                 if tmp_path_spill is not None:
-                                    tmp_path_spill.unlink(missing_ok=True)
+                                    with contextlib.suppress(OSError):
+                                        tmp_path_spill.unlink(missing_ok=True)
                                     tmp_path_spill = None
                                 exceeded = True
                                 break
@@ -566,14 +571,15 @@ async def _safe_fetch_http_media(
                             exceeded = True
                             break
                         chunks.append(chunk)
-                except Exception:
+                except BaseException:
                     if tmp_fp is not None:
                         try:
                             tmp_fp.close()
                         except Exception:
                             pass
                     if tmp_path_spill is not None:
-                        tmp_path_spill.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            tmp_path_spill.unlink(missing_ok=True)
                     raise
 
                 if tmp_fp is not None and tmp_path_spill is not None:
@@ -856,7 +862,8 @@ async def _load_cloud_object_media(
                     keep_temp = False
         finally:
             if not keep_temp:
-                tmp_path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
         if found_in_cloud:
             return None
     else:
@@ -2816,13 +2823,23 @@ def _extract_labeled_frame_with_fallback_sync(
     *,
     is_end_label: bool = False,
 ) -> tuple[str, Image.Image] | None:
-    png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, ts)
-    if png_bytes is None and dur > 0 and is_end_label:
-        png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, dur * 0.85)
-    if png_bytes is None and dur > 0 and ts > dur * 0.80:
-        png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, dur * 0.82)
-    if png_bytes is None and dur > 0 and ts > 0:
-        png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, dur * 0.70)
+    try:
+        png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, ts)
+        if png_bytes is None and dur > 0 and is_end_label:
+            png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, dur * 0.85)
+        if png_bytes is None and dur > 0 and ts > dur * 0.80:
+            png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, dur * 0.82)
+        if png_bytes is None and dur > 0 and ts > 0:
+            png_bytes = _extract_single_png_frame_sync(ffmpeg_exe, video_path, dur * 0.70)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning(
+            "FFmpeg frame extraction aborted for %s (%s at %.2fs): %s",
+            video_path.name,
+            label,
+            ts,
+            exc,
+        )
+        return None
     if not png_bytes:
         return None
     try:

@@ -955,6 +955,9 @@ async def test_p1_9_audit_resume_preserves_success_and_sa15_pricing_aligned(
     engine, factory, _ = await _make_isolated_db(tmp_path, "p1_9.db")
     try:
         async with factory() as db:
+            usr = User(id="usr_a", username="u_audit_a", nickname="UserA", password_hash="x")
+            db.add(usr)
+            await db.flush()
             row = UsageAuditLog(
                 id="aud_settled_1",
                 user_id="usr_a",

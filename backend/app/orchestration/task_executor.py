@@ -7,6 +7,8 @@ import inspect
 import re
 import time
 import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -308,6 +310,7 @@ async def _try_wake_run_if_ready(run_id: str) -> bool:
                 return False
 
         state["pending_wake_reason"] = "generation_done"
+        state["heartbeat_at"] = datetime.now(UTC).isoformat()
         res = await db.execute(
             update(AgentRun)
             .where(AgentRun.id == run_id, AgentRun.status == "waiting_generation")
@@ -341,10 +344,41 @@ async def _cascade_cancel_dependents_and_sync_cost(
     reason_prefix: str,
     completed_node_update: tuple[str, str, int] | None = None,
     extra_node_updates: list[tuple[str, str, int]] | None = None,
+    extra_updated_nodes: Sequence[CanvasNode] | None = None,
+    deferred_sse_events: list[tuple[str, CanvasEvent]] | None = None,
     extra_changeset_entries: list[dict[str, Any]] | None = None,
     prune_cancelled_changeset: bool = False,
-) -> None:
-    """Cascade-cancel any downstream `depends_on` tasks and recompute `AgentRun.state['cost']`."""
+    guard_running_task_id: str | None = None,
+) -> bool:
+    """Cascade-cancel any downstream `depends_on` tasks and recompute `AgentRun.state['cost']`.
+
+    When `guard_running_task_id` is provided, verifies under the `AgentRun FOR UPDATE` lock
+    (and before flushing caller mutations) that neither the parent run nor the target task
+    has been concurrently cancelled/finalized in DB. Returns `False` (after rollback) if skipped.
+    """
+    # 1. Acquire `AgentRun FOR UPDATE` FIRST under `no_autoflush` (canonical PG lock order:
+    #    `AgentRun -> TaskItem/CanvasNode`) so caller's pending TaskItem/CanvasNode mutations
+    #    never flush before the parent run lock is held (prevents AB-BA deadlock with `/stop`/`/approve`).
+    stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
+        stmt = stmt.with_for_update()
+    with db.no_autoflush:
+        parent_run = await db.scalar(stmt)
+        if guard_running_task_id:
+            db_task_status = await db.scalar(
+                select(TaskItem.status).where(TaskItem.id == guard_running_task_id)
+            )
+            if (
+                (parent_run is not None and parent_run.status == "cancelled")
+                or db_task_status != "running"
+            ):
+                await db.rollback()
+                return False
+
+    # Flush caller's pending TaskItem/CanvasNode writes safely AFTER `AgentRun` lock is held,
+    # before querying `all_tasks` with `populate_existing=True` so dirty caller mutations are preserved.
+    await db.flush()
+
     all_tasks = list(
         (
             await db.scalars(
@@ -358,6 +392,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
     changed = True
     cancelled_downstream: list[TaskItem] = []
     cascade_reset_nodes: list[CanvasNode] = []
+    pending_sse: list[tuple[str, CanvasEvent]] = []
     while changed:
         changed = False
         for t in all_tasks:
@@ -374,26 +409,27 @@ async def _cascade_cancel_dependents_and_sync_cost(
                     if dnd and dnd.status in ("queued", "needs_review"):
                         dnd.status = _reset_cancelled_node_status(dnd)
                         cascade_reset_nodes.append(dnd)
-                        await _safe_publish(
-                            canvas_id,
-                            CanvasEvent(
-                                type="node.status",
-                                canvas_id=canvas_id,
-                                run_id=run_id,
-                                node_id=dnd.id,
-                                data={
-                                    "status": dnd.status,
-                                    "progress": 0,
-                                    "message": t.error_message,
-                                },
-                            ),
+                        pending_sse.append(
+                            (
+                                canvas_id,
+                                CanvasEvent(
+                                    type="node.status",
+                                    canvas_id=canvas_id,
+                                    run_id=run_id,
+                                    node_id=dnd.id,
+                                    data={
+                                        "status": dnd.status,
+                                        "progress": 0,
+                                        "message": t.error_message,
+                                    },
+                                ),
+                            )
                         )
 
+    # Flush downstream cascade TaskItem/CanvasNode mutations safely under `AgentRun` lock
+    # so post-flush `updated_at` timestamps are fresh for `_node_ts_tuple`.
     await db.flush()
-    stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
-        stmt = stmt.with_for_update()
-    parent_run = await db.scalar(stmt)
+
     cost_payload: dict[str, Any] | None = None
     parent_tid: str | None = None
     if parent_run is not None:
@@ -422,6 +458,10 @@ async def _cascade_cancel_dependents_and_sync_cost(
             node_updates.append(completed_node_update)
         if extra_node_updates:
             node_updates.extend(extra_node_updates)
+        if extra_updated_nodes:
+            for upd_nd in extra_updated_nodes:
+                if upd_nd is not None:
+                    node_updates.append(_node_ts_tuple(upd_nd))
         for dnd in cascade_reset_nodes:
             node_updates.append(_node_ts_tuple(dnd))
         if node_updates or extra_changeset_entries:
@@ -476,6 +516,12 @@ async def _cascade_cancel_dependents_and_sync_cost(
 
     await db.commit()
 
+    # Publish ALL buffered SSE events strictly AFTER `db.commit()` succeeds!
+    if deferred_sse_events:
+        for ev_cid, ev_obj in deferred_sse_events:
+            await _safe_publish(ev_cid, ev_obj)
+    for ev_cid, ev_obj in pending_sse:
+        await _safe_publish(ev_cid, ev_obj)
     for ct in cancelled_downstream:
         await _safe_set_task_cancelled(ct.id)
         await _safe_publish(
@@ -499,6 +545,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
                 data={"run_id": run_id, **cost_payload},
             ),
         )
+    return True
 
 
 async def execute_generation_task(
@@ -542,33 +589,42 @@ async def execute_generation_task(
             await _try_wake_run_if_ready(run_id)
             return {"status": "cancelled", "task_id": task_id}
 
-        if await _ar.is_run_cancelled(run_id):
+        run_cancelled_pre = await _ar.is_run_cancelled(run_id)
+        task_cancelled_pre = await is_task_cancelled(task_id)
+        if run_cancelled_pre or task_cancelled_pre:
+            cancel_pre_msg = "任务已手动停止" if run_cancelled_pre else "任务已取消"
             task.status = "cancelled"
-            pre_cancel_upds: list[tuple[str, str, int]] = []
+            task.error_message = task.error_message or cancel_pre_msg
+            pre_cancel_nodes: list[CanvasNode] = []
+            pre_cancel_sse: list[tuple[str, CanvasEvent]] = []
             if node.status in ("queued", "needs_review"):
                 node.status = _reset_cancelled_node_status(node)
-                await db.flush()
-                pre_cancel_upds.append(_node_ts_tuple(node))
-                await _safe_publish(
-                    task.canvas_id,
-                    CanvasEvent(
-                        type="node.status",
-                        canvas_id=task.canvas_id,
-                        run_id=run_id,
-                        node_id=node.id,
-                        data={"status": node.status, "progress": 0, "message": "任务已手动停止"},
-                    ),
+                pre_cancel_nodes.append(node)
+                pre_cancel_sse.append(
+                    (
+                        task.canvas_id,
+                        CanvasEvent(
+                            type="node.status",
+                            canvas_id=task.canvas_id,
+                            run_id=run_id,
+                            node_id=node.id,
+                            data={"status": node.status, "progress": 0, "message": cancel_pre_msg},
+                        ),
+                    )
                 )
             await _cascade_cancel_dependents_and_sync_cost(
                 db,
                 run_id=run_id,
                 canvas_id=task.canvas_id,
                 failed_or_cancelled_ids={task.id},
-                reason_prefix="任务已手动停止",
-                extra_node_updates=pre_cancel_upds or None,
+                reason_prefix=cancel_pre_msg,
+                extra_updated_nodes=pre_cancel_nodes or None,
+                deferred_sse_events=pre_cancel_sse or None,
                 prune_cancelled_changeset=True,
             )
             await _safe_set_task_cancelled(task.id)
+            if not run_cancelled_pre:
+                await _try_wake_run_if_ready(run_id)
             return {"status": "cancelled", "task_id": task_id}
 
         await db.refresh(node)
@@ -576,20 +632,22 @@ async def execute_generation_task(
             lock_msg = "节点在排队期间被用户锁定，已自动跳过生成"
             task.status = "cancelled"
             task.error_message = lock_msg
-            lock_node_upds: list[tuple[str, str, int]] = []
+            lock_updated_nodes: list[CanvasNode] = []
+            lock_sse: list[tuple[str, CanvasEvent]] = []
             if node.status in ("queued", "needs_review"):
                 node.status = _reset_cancelled_node_status(node)
-                await db.flush()
-                lock_node_upds.append(_node_ts_tuple(node))
-                await _safe_publish(
-                    task.canvas_id,
-                    CanvasEvent(
-                        type="node.status",
-                        canvas_id=task.canvas_id,
-                        run_id=run_id,
-                        node_id=node.id,
-                        data={"status": node.status, "progress": 0, "message": lock_msg},
-                    ),
+                lock_updated_nodes.append(node)
+                lock_sse.append(
+                    (
+                        task.canvas_id,
+                        CanvasEvent(
+                            type="node.status",
+                            canvas_id=task.canvas_id,
+                            run_id=run_id,
+                            node_id=node.id,
+                            data={"status": node.status, "progress": 0, "message": lock_msg},
+                        ),
+                    )
                 )
             await _cascade_cancel_dependents_and_sync_cost(
                 db,
@@ -597,7 +655,8 @@ async def execute_generation_task(
                 canvas_id=task.canvas_id,
                 failed_or_cancelled_ids={task.id},
                 reason_prefix=f"前置节点「{node.title or task.title}」已上锁跳过",
-                extra_node_updates=lock_node_upds or None,
+                extra_updated_nodes=lock_updated_nodes or None,
+                deferred_sse_events=lock_sse or None,
                 prune_cancelled_changeset=True,
             )
             await _safe_set_task_cancelled(task.id)
@@ -676,6 +735,8 @@ async def execute_generation_task(
         succeeded = False
         completed_upd: tuple[str, str, int] | None = None
         extra_node_upds: list[tuple[str, str, int]] = []
+        extra_updated_nodes_final: list[CanvasNode] = []
+        deferred_sse_final: list[tuple[str, CanvasEvent]] = []
         extra_sub_cs: list[dict[str, Any]] = []
         node_id_str = str(node.id)
         try:
@@ -686,20 +747,22 @@ async def execute_generation_task(
                 task.status = "cancelled"
                 task.progress = 0
                 task.error_message = lock_msg
-                post_lock_upds: list[tuple[str, str, int]] = []
+                post_lock_nodes: list[CanvasNode] = []
+                post_lock_sse: list[tuple[str, CanvasEvent]] = []
                 if node.status in ("queued", "needs_review", "generating"):
                     node.status = _reset_cancelled_node_status(node)
-                    await db.flush()
-                    post_lock_upds.append(_node_ts_tuple(node))
-                    await _safe_publish(
-                        task.canvas_id,
-                        CanvasEvent(
-                            type="node.status",
-                            canvas_id=task.canvas_id,
-                            run_id=run_id,
-                            node_id=node.id,
-                            data={"status": node.status, "progress": 0, "message": lock_msg},
-                        ),
+                    post_lock_nodes.append(node)
+                    post_lock_sse.append(
+                        (
+                            task.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=task.canvas_id,
+                                run_id=run_id,
+                                node_id=node.id,
+                                data={"status": node.status, "progress": 0, "message": lock_msg},
+                            ),
+                        )
                     )
                 await _cascade_cancel_dependents_and_sync_cost(
                     db,
@@ -707,7 +770,8 @@ async def execute_generation_task(
                     canvas_id=task.canvas_id,
                     failed_or_cancelled_ids={task.id},
                     reason_prefix=f"前置节点「{node.title or task.title}」已上锁跳过",
-                    extra_node_updates=post_lock_upds or None,
+                    extra_updated_nodes=post_lock_nodes or None,
+                    deferred_sse_events=post_lock_sse or None,
                     prune_cancelled_changeset=True,
                 )
                 await _safe_set_task_cancelled(task.id)
@@ -813,25 +877,34 @@ async def execute_generation_task(
                             node.status = "failed"
                             node.output = {**dict(node.output or {}), "error": budget_err}
                             flag_modified(node, "output")
-                            await db.flush()
-                            await _cascade_cancel_dependents_and_sync_cost(
+                            budget_applied = await _cascade_cancel_dependents_and_sync_cost(
                                 db,
                                 run_id=run_id,
                                 canvas_id=task.canvas_id,
                                 failed_or_cancelled_ids={task.id},
                                 reason_prefix=f"前置任务「{task.title}」超出预算上限",
-                                extra_node_updates=[_node_ts_tuple(node)],
+                                extra_updated_nodes=[node],
+                                deferred_sse_events=[
+                                    (
+                                        task.canvas_id,
+                                        CanvasEvent(
+                                            type="node.status",
+                                            canvas_id=task.canvas_id,
+                                            run_id=run_id,
+                                            node_id=node.id,
+                                            data={
+                                                "status": "failed",
+                                                "progress": 0,
+                                                "error": budget_err,
+                                            },
+                                        ),
+                                    )
+                                ],
+                                guard_running_task_id=task.id,
                             )
-                            await _safe_publish(
-                                task.canvas_id,
-                                CanvasEvent(
-                                    type="node.status",
-                                    canvas_id=task.canvas_id,
-                                    run_id=run_id,
-                                    node_id=node.id,
-                                    data={"status": "failed", "progress": 0, "error": budget_err},
-                                ),
-                            )
+                            if not budget_applied:
+                                await _try_wake_run_if_ready(run_id)
+                                return {"status": "cancelled", "task_id": task_id}
                             await _safe_publish(
                                 task.canvas_id,
                                 CanvasEvent(
@@ -941,52 +1014,59 @@ async def execute_generation_task(
             except (TypeError, ValueError):
                 pass
             output = await execute_node_directly(**exec_kwargs)
-            task = (
-                await db.scalar(
-                    select(TaskItem)
-                    .where(TaskItem.id == task_id)
-                    .execution_options(populate_existing=True)
-                )
-                or task
+            task = await db.scalar(
+                select(TaskItem)
+                .where(TaskItem.id == task_id)
+                .execution_options(populate_existing=True)
             )
+            if task is None:
+                return {"status": "skipped", "task_id": task_id}
             # Re-check cancellation (both Redis flag and DB status) BEFORE committing task completion/cost!
-            if await _ar.is_run_cancelled(run_id) or task.status == "cancelled":
+            if (
+                await _ar.is_run_cancelled(run_id)
+                or task.status == "cancelled"
+                or await is_task_cancelled(task_id)
+            ):
                 task.status = "cancelled"
                 task.progress = 0
                 task.error_message = task.error_message or "任务已手动停止"
                 await _safe_set_task_cancelled(task.id)
-                post_cancel_upds: list[tuple[str, str, int]] = []
-                node_post = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == node.id)
-                    .execution_options(populate_existing=True)
-                )
+                post_cancel_nodes: list[CanvasNode] = []
+                post_cancel_sse: list[tuple[str, CanvasEvent]] = []
+                with db.no_autoflush:
+                    node_post = await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == node_id_str)
+                        .execution_options(populate_existing=True)
+                    )
                 if node_post is not None:
                     if node_post.status in ("generating", "queued", "needs_review"):
                         node_post.status = _reset_cancelled_node_status(node_post)
-                        await db.flush()
-                        await _safe_publish(
-                            task.canvas_id,
-                            CanvasEvent(
-                                type="node.status",
-                                canvas_id=task.canvas_id,
-                                run_id=run_id,
-                                node_id=node_post.id,
-                                data={
-                                    "status": node_post.status,
-                                    "progress": 0,
-                                    "message": task.error_message,
-                                },
-                            ),
+                        post_cancel_sse.append(
+                            (
+                                task.canvas_id,
+                                CanvasEvent(
+                                    type="node.status",
+                                    canvas_id=task.canvas_id,
+                                    run_id=run_id,
+                                    node_id=node_post.id,
+                                    data={
+                                        "status": node_post.status,
+                                        "progress": 0,
+                                        "message": task.error_message,
+                                    },
+                                ),
+                            )
                         )
-                    post_cancel_upds.append(_node_ts_tuple(node_post))
+                    post_cancel_nodes.append(node_post)
                 await _cascade_cancel_dependents_and_sync_cost(
                     db,
                     run_id=run_id,
                     canvas_id=task.canvas_id,
                     failed_or_cancelled_ids={task.id},
                     reason_prefix=task.error_message or "任务已手动停止",
-                    extra_node_updates=post_cancel_upds or None,
+                    extra_updated_nodes=post_cancel_nodes or None,
+                    deferred_sse_events=post_cancel_sse or None,
                     prune_cancelled_changeset=True,
                 )
                 await _safe_publish(
@@ -1022,156 +1102,150 @@ async def execute_generation_task(
                 if isinstance(output, dict)
                 else None
             )
-            node = (
-                await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == node.id)
-                    .execution_options(populate_existing=True)
-                )
-                or node
+            fresh_node_done = await db.scalar(
+                select(CanvasNode)
+                .where(CanvasNode.id == node_id_str)
+                .execution_options(populate_existing=True)
             )
             task.status = "completed"
             task.progress = 100
             task.result_payload = {**payload, "output": output}
             flag_modified(task, "result_payload")
             succeeded = True
-            completed_upd = (
-                node.id,
-                node.updated_at.isoformat() if node.updated_at else "",
-                int(node.version or 1),
-            )
-            if isinstance(output, dict) and output.get("spawned_subtitle_node_id"):
-                sub_nd = await db.get(CanvasNode, str(output["spawned_subtitle_node_id"]))
-                sub_ts = (
-                    sub_nd.updated_at.isoformat() if sub_nd and sub_nd.updated_at else ""
-                )
-                sub_ver = int(sub_nd.version or 1) if sub_nd else 1
-                if output.get("spawned_subtitle_edge_id") or sub_ver <= 1:
-                    extra_sub_cs.append(
-                        {
-                            "kind": "create_node",
-                            "node_id": str(output["spawned_subtitle_node_id"]),
-                            "title": sub_nd.title if sub_nd else "音频字幕",
-                            "after_updated_at": sub_ts,
-                            "after_version": sub_ver,
-                        }
+            completed_upd = _node_ts_tuple(fresh_node_done) if fresh_node_done is not None else None
+            with db.no_autoflush:
+                if isinstance(output, dict) and output.get("spawned_subtitle_node_id"):
+                    sub_nd = await db.get(CanvasNode, str(output["spawned_subtitle_node_id"]))
+                    sub_ts = (
+                        sub_nd.updated_at.isoformat() if sub_nd and sub_nd.updated_at else ""
                     )
-                    if output.get("spawned_subtitle_edge_id"):
+                    sub_ver = int(sub_nd.version or 1) if sub_nd else 1
+                    if output.get("spawned_subtitle_edge_id") or sub_ver <= 1:
                         extra_sub_cs.append(
                             {
-                                "kind": "create_edge",
-                                "edge_id": str(output["spawned_subtitle_edge_id"]),
+                                "kind": "create_node",
+                                "node_id": str(output["spawned_subtitle_node_id"]),
+                                "title": sub_nd.title if sub_nd else "音频字幕",
+                                "after_updated_at": sub_ts,
+                                "after_version": sub_ver,
                             }
                         )
-                elif sub_nd is not None:
-                    extra_node_upds.append((sub_nd.id, sub_ts, sub_ver))
-                    extra_sub_cs.append(
-                        {
-                            "kind": "generate",
-                            "node_id": sub_nd.id,
-                            "title": sub_nd.title,
-                            "before_version": sub_ver - 1,
-                            "before_status": "done",
-                            "after_updated_at": sub_ts,
-                            "after_version": sub_ver,
-                        }
-                    )
-            if isinstance(output, dict) and output.get("updated_subtitle_group_id"):
-                grp_nd = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == str(output["updated_subtitle_group_id"]))
-                    .execution_options(populate_existing=True)
-                )
-                if grp_nd is not None:
-                    grp_ts = grp_nd.updated_at.isoformat() if grp_nd.updated_at else ""
-                    grp_ver = int(grp_nd.version or 1)
-                    extra_node_upds.append((grp_nd.id, grp_ts, grp_ver))
-                    if isinstance(sub_grp_before, dict):
+                        if output.get("spawned_subtitle_edge_id"):
+                            extra_sub_cs.append(
+                                {
+                                    "kind": "create_edge",
+                                    "edge_id": str(output["spawned_subtitle_edge_id"]),
+                                }
+                            )
+                    elif sub_nd is not None:
+                        extra_node_upds.append((sub_nd.id, sub_ts, sub_ver))
                         extra_sub_cs.append(
                             {
-                                "kind": "update_group",
-                                "node_id": grp_nd.id,
-                                "title": grp_nd.title,
-                                "before": sub_grp_before,
-                                "before_config": dict(sub_grp_before.get("config") or {}),
-                                "after_updated_at": grp_ts,
-                                "after_version": grp_ver,
+                                "kind": "generate",
+                                "node_id": sub_nd.id,
+                                "title": sub_nd.title,
+                                "before_version": sub_ver - 1,
+                                "before_status": "done",
+                                "after_updated_at": sub_ts,
+                                "after_version": sub_ver,
                             }
                         )
-            if isinstance(output, dict) and output.get("spawned_layer_node_ids"):
-                for l_nid in list(output.get("spawned_layer_node_ids") or []):
-                    l_nd = await db.get(CanvasNode, str(l_nid))
-                    l_ts = l_nd.updated_at.isoformat() if l_nd and l_nd.updated_at else ""
-                    extra_sub_cs.append(
-                        {
-                            "kind": "create_node",
-                            "node_id": str(l_nid),
-                            "title": l_nd.title if l_nd else "派生分镜",
-                            "after_updated_at": l_ts,
-                            "after_version": int(l_nd.version or 1) if l_nd else 1,
-                        }
+                if isinstance(output, dict) and output.get("updated_subtitle_group_id"):
+                    grp_nd = await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == str(output["updated_subtitle_group_id"]))
+                        .execution_options(populate_existing=True)
                     )
-                for l_eid in list(output.get("spawned_layer_edge_ids") or []):
-                    extra_sub_cs.append({"kind": "create_edge", "edge_id": str(l_eid)})
-            if isinstance(output, dict) and output.get("updated_layer_group_id"):
-                lgrp_nd = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == str(output["updated_layer_group_id"]))
-                    .execution_options(populate_existing=True)
-                )
-                if lgrp_nd is not None:
-                    lgrp_ts = lgrp_nd.updated_at.isoformat() if lgrp_nd.updated_at else ""
-                    lgrp_ver = int(lgrp_nd.version or 1)
-                    extra_node_upds.append((lgrp_nd.id, lgrp_ts, lgrp_ver))
-                    if isinstance(layer_grp_before, dict):
+                    if grp_nd is not None:
+                        grp_ts = grp_nd.updated_at.isoformat() if grp_nd.updated_at else ""
+                        grp_ver = int(grp_nd.version or 1)
+                        extra_node_upds.append((grp_nd.id, grp_ts, grp_ver))
+                        if isinstance(sub_grp_before, dict):
+                            extra_sub_cs.append(
+                                {
+                                    "kind": "update_group",
+                                    "node_id": grp_nd.id,
+                                    "title": grp_nd.title,
+                                    "before": sub_grp_before,
+                                    "before_config": dict(sub_grp_before.get("config") or {}),
+                                    "after_updated_at": grp_ts,
+                                    "after_version": grp_ver,
+                                }
+                            )
+                if isinstance(output, dict) and output.get("spawned_layer_node_ids"):
+                    for l_nid in list(output.get("spawned_layer_node_ids") or []):
+                        l_nd = await db.get(CanvasNode, str(l_nid))
+                        l_ts = l_nd.updated_at.isoformat() if l_nd and l_nd.updated_at else ""
                         extra_sub_cs.append(
                             {
-                                "kind": "update_group",
-                                "node_id": lgrp_nd.id,
-                                "title": lgrp_nd.title,
-                                "before": layer_grp_before,
-                                "before_config": dict(layer_grp_before.get("config") or {}),
-                                "after_updated_at": lgrp_ts,
-                                "after_version": lgrp_ver,
+                                "kind": "create_node",
+                                "node_id": str(l_nid),
+                                "title": l_nd.title if l_nd else "派生分镜",
+                                "after_updated_at": l_ts,
+                                "after_version": int(l_nd.version or 1) if l_nd else 1,
                             }
                         )
-            if isinstance(output, dict) and output.get("spawned_audio_derived_node_ids"):
-                for a_nid in list(output.get("spawned_audio_derived_node_ids") or []):
-                    a_nd = await db.get(CanvasNode, str(a_nid))
-                    a_ts = a_nd.updated_at.isoformat() if a_nd and a_nd.updated_at else ""
-                    extra_sub_cs.append(
-                        {
-                            "kind": "create_node",
-                            "node_id": str(a_nid),
-                            "title": a_nd.title if a_nd else "派生音频/视频",
-                            "after_updated_at": a_ts,
-                            "after_version": int(a_nd.version or 1) if a_nd else 1,
-                        }
+                    for l_eid in list(output.get("spawned_layer_edge_ids") or []):
+                        extra_sub_cs.append({"kind": "create_edge", "edge_id": str(l_eid)})
+                if isinstance(output, dict) and output.get("updated_layer_group_id"):
+                    lgrp_nd = await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == str(output["updated_layer_group_id"]))
+                        .execution_options(populate_existing=True)
                     )
-                for a_eid in list(output.get("spawned_audio_derived_edge_ids") or []):
-                    extra_sub_cs.append({"kind": "create_edge", "edge_id": str(a_eid)})
-            if isinstance(output, dict) and output.get("updated_audio_derived_group_id"):
-                agrp_nd = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == str(output["updated_audio_derived_group_id"]))
-                    .execution_options(populate_existing=True)
-                )
-                if agrp_nd is not None:
-                    agrp_ts = agrp_nd.updated_at.isoformat() if agrp_nd.updated_at else ""
-                    agrp_ver = int(agrp_nd.version or 1)
-                    extra_node_upds.append((agrp_nd.id, agrp_ts, agrp_ver))
-                    if isinstance(audio_derived_grp_before, dict):
+                    if lgrp_nd is not None:
+                        lgrp_ts = lgrp_nd.updated_at.isoformat() if lgrp_nd.updated_at else ""
+                        lgrp_ver = int(lgrp_nd.version or 1)
+                        extra_node_upds.append((lgrp_nd.id, lgrp_ts, lgrp_ver))
+                        if isinstance(layer_grp_before, dict):
+                            extra_sub_cs.append(
+                                {
+                                    "kind": "update_group",
+                                    "node_id": lgrp_nd.id,
+                                    "title": lgrp_nd.title,
+                                    "before": layer_grp_before,
+                                    "before_config": dict(layer_grp_before.get("config") or {}),
+                                    "after_updated_at": lgrp_ts,
+                                    "after_version": lgrp_ver,
+                                }
+                            )
+                if isinstance(output, dict) and output.get("spawned_audio_derived_node_ids"):
+                    for a_nid in list(output.get("spawned_audio_derived_node_ids") or []):
+                        a_nd = await db.get(CanvasNode, str(a_nid))
+                        a_ts = a_nd.updated_at.isoformat() if a_nd and a_nd.updated_at else ""
                         extra_sub_cs.append(
                             {
-                                "kind": "update_group",
-                                "node_id": agrp_nd.id,
-                                "title": agrp_nd.title,
-                                "before": audio_derived_grp_before,
-                                "before_config": dict(audio_derived_grp_before.get("config") or {}),
-                                "after_updated_at": agrp_ts,
-                                "after_version": agrp_ver,
+                                "kind": "create_node",
+                                "node_id": str(a_nid),
+                                "title": a_nd.title if a_nd else "派生音频/视频",
+                                "after_updated_at": a_ts,
+                                "after_version": int(a_nd.version or 1) if a_nd else 1,
                             }
                         )
+                    for a_eid in list(output.get("spawned_audio_derived_edge_ids") or []):
+                        extra_sub_cs.append({"kind": "create_edge", "edge_id": str(a_eid)})
+                if isinstance(output, dict) and output.get("updated_audio_derived_group_id"):
+                    agrp_nd = await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == str(output["updated_audio_derived_group_id"]))
+                        .execution_options(populate_existing=True)
+                    )
+                    if agrp_nd is not None:
+                        agrp_ts = agrp_nd.updated_at.isoformat() if agrp_nd.updated_at else ""
+                        agrp_ver = int(agrp_nd.version or 1)
+                        extra_node_upds.append((agrp_nd.id, agrp_ts, agrp_ver))
+                        if isinstance(audio_derived_grp_before, dict):
+                            extra_sub_cs.append(
+                                {
+                                    "kind": "update_group",
+                                    "node_id": agrp_nd.id,
+                                    "title": agrp_nd.title,
+                                    "before": audio_derived_grp_before,
+                                    "before_config": dict(audio_derived_grp_before.get("config") or {}),
+                                    "after_updated_at": agrp_ts,
+                                    "after_version": agrp_ver,
+                                }
+                            )
         except asyncio.CancelledError:
             await db.rollback()
             task_c = await db.scalar(
@@ -1179,13 +1253,54 @@ async def execute_generation_task(
                 .where(TaskItem.id == task_id)
                 .execution_options(populate_existing=True)
             )
-            if task_c is not None:
+            if task_c is not None and task_c.status == "running":
+                timeout_err = "生成任务执行超时被系统取消"
                 task_c.status = "failed"
-                task_c.error_message = "生成任务执行超时被系统取消"
-                node_timeout = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == node_id_str)
-                    .execution_options(populate_existing=True)
+                task_c.progress = 0
+                task_c.error_message = timeout_err
+                with db.no_autoflush:
+                    node_timeout = await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == node_id_str)
+                        .execution_options(populate_existing=True)
+                    )
+                timeout_sse: list[tuple[str, CanvasEvent]] = []
+                if node_timeout is not None and node_timeout.status in ("queued", "generating"):
+                    node_timeout.status = "failed"
+                    node_timeout.output = {
+                        **dict(node_timeout.output or {}),
+                        "error": timeout_err,
+                    }
+                    flag_modified(node_timeout, "output")
+                    timeout_sse.append(
+                        (
+                            task_c.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=task_c.canvas_id,
+                                run_id=run_id,
+                                node_id=node_timeout.id,
+                                data={"status": "failed", "progress": 0, "error": timeout_err},
+                            ),
+                        )
+                    )
+                timeout_sse.append(
+                    (
+                        task_c.canvas_id,
+                        CanvasEvent(
+                            type="task.item.updated",
+                            canvas_id=task_c.canvas_id,
+                            run_id=run_id,
+                            node_id=task_c.target_node_id,
+                            data={
+                                "task_id": task_c.id,
+                                "status": "failed",
+                                "progress": 0,
+                                "error": timeout_err,
+                                "agent_name": payload.get("agent_name", "Agent"),
+                            },
+                        ),
+                    )
                 )
                 await _cascade_cancel_dependents_and_sync_cost(
                     db,
@@ -1193,55 +1308,62 @@ async def execute_generation_task(
                     canvas_id=task_c.canvas_id,
                     failed_or_cancelled_ids={task_c.id},
                     reason_prefix=f"前置任务「{task_c.title}」超时取消",
-                    extra_node_updates=[_node_ts_tuple(node_timeout)] if node_timeout is not None else None,
+                    extra_updated_nodes=[node_timeout] if node_timeout is not None else None,
+                    deferred_sse_events=timeout_sse,
+                    guard_running_task_id=task_c.id,
                 )
             await _try_wake_run_if_ready(run_id)
             raise
         except ExecutionCancelledError as exc:
             await db.rollback()
-            task = (
-                await db.scalar(
-                    select(TaskItem)
-                    .where(TaskItem.id == task_id)
-                    .execution_options(populate_existing=True)
-                )
-                or task
+            task = await db.scalar(
+                select(TaskItem)
+                .where(TaskItem.id == task_id)
+                .execution_options(populate_existing=True)
             )
+            if task is None:
+                await _safe_set_task_cancelled(task_id)
+                await _try_wake_run_if_ready(run_id)
+                return {"status": "cancelled", "task_id": task_id}
             task.status = "cancelled"
             task.progress = 0
             task.error_message = task.error_message or str(exc) or "任务已取消"
-            cancel_node_upds: list[tuple[str, str, int]] = []
-            node_c = await db.scalar(
-                select(CanvasNode)
-                .where(CanvasNode.id == node_id_str)
-                .execution_options(populate_existing=True)
-            )
+            cancel_nodes: list[CanvasNode] = []
+            cancel_sse: list[tuple[str, CanvasEvent]] = []
+            with db.no_autoflush:
+                node_c = await db.scalar(
+                    select(CanvasNode)
+                    .where(CanvasNode.id == node_id_str)
+                    .execution_options(populate_existing=True)
+                )
             if node_c is not None:
                 if node_c.status in ("generating", "queued", "needs_review"):
                     node_c.status = _reset_cancelled_node_status(node_c)
-                    await db.flush()
-                    await _safe_publish(
-                        task.canvas_id,
-                        CanvasEvent(
-                            type="node.status",
-                            canvas_id=task.canvas_id,
-                            run_id=run_id,
-                            node_id=node_c.id,
-                            data={
-                                "status": node_c.status,
-                                "progress": 0,
-                                "message": task.error_message,
-                            },
-                        ),
+                    cancel_sse.append(
+                        (
+                            task.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=task.canvas_id,
+                                run_id=run_id,
+                                node_id=node_c.id,
+                                data={
+                                    "status": node_c.status,
+                                    "progress": 0,
+                                    "message": task.error_message,
+                                },
+                            ),
+                        )
                     )
-                cancel_node_upds.append(_node_ts_tuple(node_c))
+                cancel_nodes.append(node_c)
             await _cascade_cancel_dependents_and_sync_cost(
                 db,
                 run_id=run_id,
                 canvas_id=task.canvas_id,
                 failed_or_cancelled_ids={task.id},
                 reason_prefix=task.error_message,
-                extra_node_updates=cancel_node_upds or None,
+                extra_updated_nodes=cancel_nodes or None,
+                deferred_sse_events=cancel_sse or None,
                 prune_cancelled_changeset=True,
             )
             await _safe_set_task_cancelled(task.id)
@@ -1267,14 +1389,81 @@ async def execute_generation_task(
             raise
         except Exception as exc:
             await db.rollback()
-            task = (
-                await db.scalar(
-                    select(TaskItem)
-                    .where(TaskItem.id == task_id)
-                    .execution_options(populate_existing=True)
-                )
-                or task
+            task = await db.scalar(
+                select(TaskItem)
+                .where(TaskItem.id == task_id)
+                .execution_options(populate_existing=True)
             )
+            if task is None or task.status in ("cancelled", "completed"):
+                return {
+                    "status": task.status if task is not None else "skipped",
+                    "task_id": task_id,
+                }
+            if await is_task_cancelled(task_id) or await _ar.is_run_cancelled(run_id):
+                if task.status == "running":
+                    task.status = "cancelled"
+                    task.progress = 0
+                    task.error_message = task.error_message or "任务已取消"
+                    cancel_exc_nodes: list[CanvasNode] = []
+                    cancel_exc_sse: list[tuple[str, CanvasEvent]] = []
+                    with db.no_autoflush:
+                        node_ce = await db.scalar(
+                            select(CanvasNode)
+                            .where(CanvasNode.id == node_id_str)
+                            .execution_options(populate_existing=True)
+                        )
+                    if node_ce is not None:
+                        if node_ce.status in ("generating", "queued", "needs_review"):
+                            node_ce.status = _reset_cancelled_node_status(node_ce)
+                            cancel_exc_sse.append(
+                                (
+                                    task.canvas_id,
+                                    CanvasEvent(
+                                        type="node.status",
+                                        canvas_id=task.canvas_id,
+                                        run_id=run_id,
+                                        node_id=node_ce.id,
+                                        data={
+                                            "status": node_ce.status,
+                                            "progress": 0,
+                                            "message": task.error_message,
+                                        },
+                                    ),
+                                )
+                            )
+                        cancel_exc_nodes.append(node_ce)
+                    await _cascade_cancel_dependents_and_sync_cost(
+                        db,
+                        run_id=run_id,
+                        canvas_id=task.canvas_id,
+                        failed_or_cancelled_ids={task.id},
+                        reason_prefix=task.error_message,
+                        extra_updated_nodes=cancel_exc_nodes or None,
+                        deferred_sse_events=cancel_exc_sse or None,
+                        prune_cancelled_changeset=True,
+                    )
+                    await _safe_set_task_cancelled(task.id)
+                    await _safe_publish(
+                        task.canvas_id,
+                        CanvasEvent(
+                            type="task.item.updated",
+                            canvas_id=task.canvas_id,
+                            run_id=run_id,
+                            node_id=task.target_node_id,
+                            data={
+                                "task_id": task.id,
+                                "status": "cancelled",
+                                "progress": 0,
+                                "error": task.error_message,
+                                "agent_name": payload.get("agent_name", "Agent"),
+                            },
+                        ),
+                    )
+                    await _try_wake_run_if_ready(run_id)
+                return {"status": "cancelled", "task_id": task_id}
+            if task.status != "running":
+                return {"status": task.status, "task_id": task_id}
+
             db_pl = dict(task.result_payload or {})
             saved_ptid = db_pl.get("provider_task_id") or payload.get("provider_task_id")
             payload = {**db_pl, **payload}
@@ -1286,10 +1475,14 @@ async def execute_generation_task(
                 or "currently locked by another running task" in str(exc)
             ) and lock_retries < 5:
                 payload["lock_retries"] = lock_retries + 1
-                task.status = "ready"
-                task.progress = 0
-                task.result_payload = payload
-                flag_modified(task, "result_payload")
+                lock_upd = await db.execute(
+                    update(TaskItem)
+                    .where(TaskItem.id == task_id, TaskItem.status == "running")
+                    .values(status="ready", progress=0, result_payload=payload)
+                )
+                if (lock_upd.rowcount or 0) != 1:
+                    await db.rollback()
+                    return {"status": "skipped", "task_id": task_id}
                 await db.commit()
                 raise Retry(defer=4) from exc
 
@@ -1299,6 +1492,7 @@ async def execute_generation_task(
                 and _is_transient_generation_error(exc)
                 and transient_retries < MAX_TRANSIENT_GENERATION_RETRIES
                 and not await _ar.is_run_cancelled(run_id)
+                and not await is_task_cancelled(task_id)
             ):
                 defer_sec = 3 * (2**transient_retries)
                 payload["transient_retries"] = transient_retries + 1
@@ -1306,11 +1500,14 @@ async def execute_generation_task(
                     getattr(exc, "__cause__", None), "_vendor_task_terminal", False
                 ):
                     payload.pop("provider_task_id", None)
-                task.status = "ready"
-                task.progress = 0
-                task.error_message = None
-                task.result_payload = payload
-                flag_modified(task, "result_payload")
+                tr_upd = await db.execute(
+                    update(TaskItem)
+                    .where(TaskItem.id == task_id, TaskItem.status == "running")
+                    .values(status="ready", progress=0, error_message=None, result_payload=payload)
+                )
+                if (tr_upd.rowcount or 0) != 1:
+                    await db.rollback()
+                    return {"status": "skipped", "task_id": task_id}
                 node_retry = await db.get(CanvasNode, node_id_str)
                 if node_retry is not None and node_retry.status in ("failed", "generating"):
                     node_retry.status = "queued"
@@ -1356,11 +1553,12 @@ async def execute_generation_task(
 
             task.status = "failed"
             task.error_message = str(exc)
-            node_fresh = await db.scalar(
-                select(CanvasNode)
-                .where(CanvasNode.id == node_id_str)
-                .execution_options(populate_existing=True)
-            )
+            with db.no_autoflush:
+                node_fresh = await db.scalar(
+                    select(CanvasNode)
+                    .where(CanvasNode.id == node_id_str)
+                    .execution_options(populate_existing=True)
+                )
             if node_fresh is not None:
                 if node_fresh.status != "failed" and not isinstance(
                     exc, (NodeLockBusyError, NodeLockLostError)
@@ -1368,20 +1566,21 @@ async def execute_generation_task(
                     node_fresh.status = "failed"
                     node_fresh.output = {**dict(node_fresh.output or {}), "error": str(exc)}
                     flag_modified(node_fresh, "output")
-                    await db.flush()
-                    await _safe_publish(
-                        task.canvas_id,
-                        CanvasEvent(
-                            type="node.status",
-                            canvas_id=task.canvas_id,
-                            run_id=run_id,
-                            node_id=node_fresh.id,
-                            data={"status": "failed", "error": str(exc)},
-                        ),
+                    deferred_sse_final.append(
+                        (
+                            task.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=task.canvas_id,
+                                run_id=run_id,
+                                node_id=node_fresh.id,
+                                data={"status": "failed", "error": str(exc)},
+                            ),
+                        )
                     )
-                extra_node_upds.append(_node_ts_tuple(node_fresh))
+                extra_updated_nodes_final.append(node_fresh)
 
-        await _cascade_cancel_dependents_and_sync_cost(
+        applied = await _cascade_cancel_dependents_and_sync_cost(
             db,
             run_id=run_id,
             canvas_id=task.canvas_id,
@@ -1389,8 +1588,14 @@ async def execute_generation_task(
             reason_prefix=f"前置任务「{task.title}」失败",
             completed_node_update=completed_upd,
             extra_node_updates=extra_node_upds or None,
+            extra_updated_nodes=extra_updated_nodes_final or None,
+            deferred_sse_events=deferred_sse_final or None,
             extra_changeset_entries=extra_sub_cs or None,
+            guard_running_task_id=task.id,
         )
+        if not applied:
+            await _try_wake_run_if_ready(run_id)
+            return {"status": "cancelled", "task_id": task_id}
 
         await _safe_publish(
             task.canvas_id,

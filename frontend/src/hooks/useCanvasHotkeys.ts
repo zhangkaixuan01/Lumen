@@ -1,5 +1,4 @@
 import { useEffect } from 'react';
-import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import {
   batchDeleteCanvasNodesApi,
   batchUpdateCanvasNodesApi,
@@ -12,16 +11,23 @@ import {
   uploadAssetFile,
 } from '@/lib/api';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
+import { abortGroupWave } from '@/lib/groupWaveManager';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
   enqueueBatchNodeMutation,
   getCanvasSessionGeneration,
   useCanvasStore,
 } from '@/store/useCanvasStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
+import { useRequestEditModalStore } from '@/store/useRequestEditModalStore';
+import { type NodeRuntimeInfo, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenNode, NodeModality } from '@/types/canvas';
 
-let temporalGraphSyncChain: Promise<void> = Promise.resolve();
+const temporalGraphSyncChains = getOrCreateDevSingleton(
+  'useCanvasHotkeys:temporalGraphSyncChains',
+  () => new Map<string, Promise<void>>(),
+);
 
 function isCanvasModalOpen(runtime: ReturnType<typeof useRuntimeStore.getState>): boolean {
   return (
@@ -98,6 +104,7 @@ function snapshotPersistedNode(n: LumenNode): PersistedNodeSnapshot {
       locked: Boolean(d.locked),
       agent_name: d.agentName,
       agent_color: d.agentColor,
+      agent_role: d.agentRole,
     }),
     outputJson: JSON.stringify(d.output ?? null),
   };
@@ -147,6 +154,7 @@ function buildNodeCreatePayloadFromLumen(n: LumenNode) {
       locked: Boolean(d.locked),
       agent_name: d.agentName,
       agent_color: d.agentColor,
+      agent_role: d.agentRole,
     },
     output: (d.output as Record<string, unknown> | undefined) ?? {},
   };
@@ -237,6 +245,9 @@ export function useCanvasHotkeys(opts: {
         }
       }
 
+      // Ref-pick mode owns all canvas shortcuts (including modifier shortcuts) until exited
+      if (runtime.refPickSession) return;
+
       // Modifier shortcuts work globally on canvas
       if (mod && e.key === '\\') {
         e.preventDefault();
@@ -248,19 +259,26 @@ export function useCanvasHotkeys(opts: {
         canvas.setReceptionOpen(!canvas.receptionOpen);
         return;
       }
-      if (mod && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'k')) {
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        runtime.setSearchModalOpen(true);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'f' && !isEditableElement(e.target)) {
         e.preventDefault();
         runtime.setSearchModalOpen(true);
         return;
       }
 
-      // Guard all single-key & edit shortcuts when typing inside inputs/modals or picking references
-      if (runtime.refPickSession) return;
+      // Guard all single-key & edit shortcuts when typing inside inputs/modals
       if (isEditableElement(e.target)) return;
 
       const runTemporalHistoryStep = (mode: 'undo' | 'redo') => {
         const beforeCanvas = useCanvasStore.getState();
         if (beforeCanvas.nodes.some((n) => n.dragging)) return;
+        const prevGroupIds = new Set<string>(
+          beforeCanvas.nodes.filter((n) => n.type === 'groupNode').map((n) => n.id),
+        );
         const prevNodes = new Map<string, PersistedNodeSnapshot>(
           beforeCanvas.nodes.map((n) => [n.id, snapshotPersistedNode(n)]),
         );
@@ -372,6 +390,7 @@ export function useCanvasHotkeys(opts: {
                           locked: Boolean(d.locked),
                           agent_name: d.agentName,
                           agent_color: d.agentColor,
+                          agent_role: d.agentRole,
                         },
                       }
                     : {}),
@@ -432,6 +451,31 @@ export function useCanvasHotkeys(opts: {
           return;
         }
 
+        if (removedNodeIds.length > 0) {
+          useRuntimeStore.getState().pruneDeletedNodes(removedNodeIds);
+          const audioStore = useAudioPlaybackStore.getState();
+          for (const oldNid of removedNodeIds) {
+            audioStore.stopIfNode(oldNid);
+            if (prevGroupIds.has(oldNid)) {
+              abortGroupWave(cid, oldNid);
+            }
+          }
+        }
+        if (createdNodesSnapshot.length > 0) {
+          const restoredPatches: Record<string, Partial<NodeRuntimeInfo>> = {};
+          for (const restoredNd of createdNodesSnapshot) {
+            if (restoredNd.type !== 'mediaNode') continue;
+            const out = restoredNd.data.output;
+            const hasOutput = Boolean(out && (out.url || out.thumbnail_url || out.text));
+            restoredPatches[restoredNd.id] = hasOutput
+              ? { status: 'done', progress: 100, lockedByAgent: false }
+              : { status: 'idle', progress: 0, lockedByAgent: false };
+          }
+          if (Object.keys(restoredPatches).length > 0) {
+            useRuntimeStore.getState().setNodeRuntimesBatch(restoredPatches);
+          }
+        }
+
         const affectedNodeIds: string[] = [
           ...removedNodeIds,
           ...createdNodesSnapshot.map((n) => n.id),
@@ -445,96 +489,83 @@ export function useCanvasHotkeys(opts: {
         }
 
         const gen = getCanvasSessionGeneration();
-        const prevChain = temporalGraphSyncChain;
+        const prevChain = temporalGraphSyncChains.get(cid) ?? Promise.resolve();
         let hadSyncError = false;
         let firstErrorMsg = '';
-        const isStale = () =>
-          gen !== getCanvasSessionGeneration() || useCanvasStore.getState().activeCanvasId !== cid;
+        // Split session-level staleness (stops backend persistence on logout/account switch)
+        // from active-canvas check (keeps persistence finishing for Canvas A even after switching to Canvas B,
+        // while only showing toast/reconcile if Canvas A is still active).
+        const isSessionStale = () => gen !== getCanvasSessionGeneration();
+        const isActiveCanvas = () =>
+          !isSessionStale() && useCanvasStore.getState().activeCanvasId === cid;
         const runSyncStep = async (fn: () => Promise<unknown>): Promise<boolean> => {
-          if (isStale()) return false;
+          if (isSessionStale()) return false;
           try {
             await fn();
           } catch (err) {
-            if (isStale()) return false;
+            if (isSessionStale()) return false;
             hadSyncError = true;
             if (!firstErrorMsg && err instanceof Error && err.message) {
               firstErrorMsg = err.message;
             }
           }
-          return !isStale();
+          return !isSessionStale();
         };
 
-        const syncPromise = enqueueBatchNodeMutation(affectedNodeIds, async () => {
-          await prevChain.catch(() => {});
-          if (isStale()) return;
-          // 1. Delete removed edges first
-          for (const oldEdge of removedEdges) {
-            if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, oldEdge.id)))) return;
-          }
-          // 2. Delete removed nodes (`force=true`), using batch endpoint when multiple nodes are removed
-          if (removedNodeIds.length === 1) {
-            if (!(await runSyncStep(() => deleteCanvasNodeApi(cid, removedNodeIds[0], true)))) {
-              return;
+        const syncPromise = enqueueBatchNodeMutation(
+          affectedNodeIds,
+          async () => {
+            await prevChain.catch(() => {});
+            if (isSessionStale()) return;
+            // 1. Delete removed edges first
+            for (const oldEdge of removedEdges) {
+              if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, oldEdge.id)))) return;
             }
-          } else if (removedNodeIds.length > 1) {
-            if (
-              !(await runSyncStep(() => batchDeleteCanvasNodesApi(cid, removedNodeIds, true)))
-            ) {
-              return;
+            // 2. Delete removed nodes (`force=true`), using batch endpoint when multiple nodes are removed
+            if (removedNodeIds.length === 1) {
+              if (!(await runSyncStep(() => deleteCanvasNodeApi(cid, removedNodeIds[0], true)))) {
+                return;
+              }
+            } else if (removedNodeIds.length > 1) {
+              if (
+                !(await runSyncStep(() => batchDeleteCanvasNodesApi(cid, removedNodeIds, true)))
+              ) {
+                return;
+              }
             }
-          }
-          // 3. Recreate restored nodes BEFORE restoring edges referencing them
-          for (const newNd of createdNodesSnapshot) {
-            if (
-              !(await runSyncStep(() =>
-                createCanvasNodeApi(cid, buildNodeCreatePayloadFromLumen(newNd)),
-              ))
-            ) {
-              return;
-            }
-          }
-          // 4. Persist all modified persisted fields using batch endpoint when multiple nodes changed
-          if (modifiedNodePatches.length === 1) {
-            const modItem = modifiedNodePatches[0];
-            if (
-              !(await runSyncStep(() => updateCanvasNodeApi(cid, modItem.id, modItem.payload)))
-            ) {
-              return;
-            }
-          } else if (modifiedNodePatches.length > 1) {
-            if (
-              !(await runSyncStep(() =>
-                batchUpdateCanvasNodesApi(
-                  cid,
-                  modifiedNodePatches.map((m) => ({ id: m.id, ...m.payload })),
-                ),
-              ))
-            ) {
-              return;
-            }
-          }
-          // 5. Create / update restored or modified edges
-          for (const item of changedEdges) {
-            if (!item.prevEd) {
+            // 3. Recreate restored nodes BEFORE restoring edges referencing them
+            for (const newNd of createdNodesSnapshot) {
               if (
                 !(await runSyncStep(() =>
-                  createCanvasEdgeApi(cid, {
-                    id: item.id,
-                    source_node_id: item.source,
-                    target_node_id: item.target,
-                    source_handle: item.sourceHandle,
-                    target_handle: item.targetHandle,
-                    ...(Object.keys(item.curMeta).length > 0 ? { edge_meta: item.curMeta } : {}),
-                  }),
+                  createCanvasNodeApi(cid, buildNodeCreatePayloadFromLumen(newNd)),
                 ))
               ) {
                 return;
               }
-            } else {
-              const endpointDiff =
-                item.prevEd.source !== item.source || item.prevEd.target !== item.target;
-              if (endpointDiff) {
-                if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, item.id)))) return;
+            }
+            // 4. Persist all modified persisted fields using batch endpoint when multiple nodes changed
+            if (modifiedNodePatches.length === 1) {
+              const modItem = modifiedNodePatches[0];
+              if (
+                !(await runSyncStep(() => updateCanvasNodeApi(cid, modItem.id, modItem.payload)))
+              ) {
+                return;
+              }
+            } else if (modifiedNodePatches.length > 1) {
+              if (
+                !(await runSyncStep(() =>
+                  batchUpdateCanvasNodesApi(
+                    cid,
+                    modifiedNodePatches.map((m) => ({ id: m.id, ...m.payload })),
+                  ),
+                ))
+              ) {
+                return;
+              }
+            }
+            // 5. Create / update restored or modified edges
+            for (const item of changedEdges) {
+              if (!item.prevEd) {
                 if (
                   !(await runSyncStep(() =>
                     createCanvasEdgeApi(cid, {
@@ -550,22 +581,45 @@ export function useCanvasHotkeys(opts: {
                   return;
                 }
               } else {
-                if (
-                  !(await runSyncStep(() =>
-                    updateCanvasEdgeApi(cid, item.id, {
-                      source_handle: item.sourceHandle,
-                      target_handle: item.targetHandle,
-                      edge_meta: { ...item.curMeta, slot: item.slot },
-                    }),
-                  ))
-                ) {
-                  return;
+                const endpointDiff =
+                  item.prevEd.source !== item.source || item.prevEd.target !== item.target;
+                if (endpointDiff) {
+                  if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, item.id)))) return;
+                  if (
+                    !(await runSyncStep(() =>
+                      createCanvasEdgeApi(cid, {
+                        id: item.id,
+                        source_node_id: item.source,
+                        target_node_id: item.target,
+                        source_handle: item.sourceHandle,
+                        target_handle: item.targetHandle,
+                        ...(Object.keys(item.curMeta).length > 0
+                          ? { edge_meta: item.curMeta }
+                          : {}),
+                      }),
+                    ))
+                  ) {
+                    return;
+                  }
+                } else {
+                  if (
+                    !(await runSyncStep(() =>
+                      updateCanvasEdgeApi(cid, item.id, {
+                        source_handle: item.sourceHandle,
+                        target_handle: item.targetHandle,
+                        edge_meta: { ...item.curMeta, slot: item.slot },
+                      }),
+                    ))
+                  ) {
+                    return;
+                  }
                 }
               }
             }
-          }
-        }).then(() => {
-          if (hadSyncError && !isStale()) {
+          },
+          { canvasId: cid },
+        ).then(() => {
+          if (hadSyncError && isActiveCanvas()) {
             useRuntimeStore
               .getState()
               .showToast(
@@ -581,7 +635,12 @@ export function useCanvasHotkeys(opts: {
             }
           }
         });
-        temporalGraphSyncChain = syncPromise;
+        temporalGraphSyncChains.set(cid, syncPromise);
+        void syncPromise.finally(() => {
+          if (temporalGraphSyncChains.get(cid) === syncPromise) {
+            temporalGraphSyncChains.delete(cid);
+          }
+        });
       };
 
       // Undo / Redo via zundo temporal store

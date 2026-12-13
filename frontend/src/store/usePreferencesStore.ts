@@ -1,4 +1,5 @@
-import { create } from 'zustand';
+import { create, type StoreApi, type UseBoundStore } from 'zustand';
+import { registerAgentRunDefaultsProvider } from '@/api/agentRuns';
 import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
@@ -12,6 +13,12 @@ import {
   type MediaQualityTier,
   normalizeMediaQualityTier,
 } from '@/config/agentPreferences';
+import {
+  safeStorageGet,
+  safeStorageRemove,
+  safeStorageSet,
+} from '@/lib/safeStorage';
+import { getOrCreateDevSingleton, runDevSingletonOnce } from '@/store/devSingleton';
 
 export {
   AGENT_MODEL_OPTIONS,
@@ -35,38 +42,26 @@ const THEME_STORAGE_KEY = 'lumen_theme_mode_v2';
 const MEDIA_TIER_STORAGE_KEY = 'lumen_media_quality_tier';
 
 function readInitialMediaTier(): MediaQualityTier {
-  try {
-    const raw = localStorage.getItem(MEDIA_TIER_STORAGE_KEY);
-    if (raw === 'auto' || raw === 'economy' || raw === 'quality') {
-      return raw;
-    }
-  } catch {
-    // ignore storage errors
+  const raw = safeStorageGet(MEDIA_TIER_STORAGE_KEY);
+  if (raw === 'auto' || raw === 'economy' || raw === 'quality') {
+    return raw;
   }
   return DEFAULT_MEDIA_QUALITY_TIER;
 }
 
 function readInitialLocale(): LocaleCode {
-  try {
-    const raw = localStorage.getItem(LOCALE_STORAGE_KEY);
-    if (raw === 'zh-CN' || raw === 'zh-TW' || raw === 'en') {
-      return raw;
-    }
-  } catch {
-    // ignore storage errors
+  const raw = safeStorageGet(LOCALE_STORAGE_KEY);
+  if (raw === 'zh-CN' || raw === 'zh-TW' || raw === 'en') {
+    return raw;
   }
   return 'zh-CN';
 }
 
 function readInitialThemeMode(): ThemeMode {
-  try {
-    localStorage.removeItem('lumen_theme_mode');
-    const raw = localStorage.getItem(THEME_STORAGE_KEY);
-    if (raw === 'dark' || raw === 'light' || raw === 'system') {
-      return raw;
-    }
-  } catch {
-    // ignore storage errors
+  safeStorageRemove('lumen_theme_mode');
+  const raw = safeStorageGet(THEME_STORAGE_KEY);
+  if (raw === 'dark' || raw === 'light' || raw === 'system') {
+    return raw;
   }
   // Default appearance: Crisp Porcelain Light
   return 'light';
@@ -97,15 +92,9 @@ const initialResolvedTheme = resolveTheme(initialThemeMode);
 applyDomPreferences(initialResolvedTheme, initialLocale);
 
 // Clean up any legacy persisted Agent composer keys so new conversations always start clean
-try {
-  if (typeof localStorage !== 'undefined') {
-    localStorage.removeItem('lumen_agent_model');
-    localStorage.removeItem('lumen_agent_thinking_effort');
-    localStorage.removeItem('lumen_agent_web_search');
-  }
-} catch {
-  // ignore
-}
+safeStorageRemove('lumen_agent_model');
+safeStorageRemove('lumen_agent_thinking_effort');
+safeStorageRemove('lumen_agent_web_search');
 
 interface PreferencesState {
   locale: LocaleCode;
@@ -126,92 +115,88 @@ interface PreferencesState {
   resetUserSessionPreferences: () => void;
 }
 
-export const usePreferencesStore = create<PreferencesState>()((set, get) => ({
-  locale: initialLocale,
-  themeMode: initialThemeMode,
-  resolvedTheme: initialResolvedTheme,
-  agentModel: DEFAULT_AGENT_MODEL,
-  agentThinkingEffort: DEFAULT_AGENT_THINKING,
-  agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
-  mediaQualityTier: readInitialMediaTier(),
-
-  setLocale: (locale) => {
-    try {
-      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
-    } catch {
-      // ignore
-    }
-    applyDomPreferences(get().resolvedTheme, locale);
-    set({ locale });
-  },
-
-  setThemeMode: (themeMode) => {
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
-    } catch {
-      // ignore
-    }
-    const resolvedTheme = resolveTheme(themeMode);
-    applyDomPreferences(resolvedTheme, get().locale);
-    set({ themeMode, resolvedTheme });
-  },
-
-  setAgentModel: (agentModel) => set({ agentModel }),
-
-  setAgentThinkingEffort: (agentThinkingEffort) => set({ agentThinkingEffort }),
-
-  setAgentWebSearch: (agentWebSearch) => set({ agentWebSearch }),
-
-  setMediaQualityTier: (tier) => {
-    const normalized = normalizeMediaQualityTier(tier);
-    try {
-      localStorage.setItem(MEDIA_TIER_STORAGE_KEY, normalized);
-    } catch {
-      // ignore
-    }
-    set({ mediaQualityTier: normalized });
-  },
-
-  hydrateUserMediaTier: (rawTier) => {
-    if (typeof rawTier !== 'string' || !rawTier.trim()) return;
-    const normalized = normalizeMediaQualityTier(rawTier);
-    try {
-      localStorage.setItem(MEDIA_TIER_STORAGE_KEY, normalized);
-    } catch {
-      // ignore
-    }
-    set({ mediaQualityTier: normalized });
-  },
-
-  resetAgentComposerDefaults: () =>
-    set({
+export const usePreferencesStore: UseBoundStore<StoreApi<PreferencesState>> =
+  getOrCreateDevSingleton('usePreferencesStore', () =>
+    create<PreferencesState>()((set, get) => ({
+      locale: initialLocale,
+      themeMode: initialThemeMode,
+      resolvedTheme: initialResolvedTheme,
       agentModel: DEFAULT_AGENT_MODEL,
       agentThinkingEffort: DEFAULT_AGENT_THINKING,
       agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
-    }),
+      mediaQualityTier: readInitialMediaTier(),
 
-  resetUserSessionPreferences: () => {
-    try {
-      localStorage.removeItem(MEDIA_TIER_STORAGE_KEY);
-    } catch {
-      // ignore storage errors
-    }
-    set({
-      mediaQualityTier: DEFAULT_MEDIA_QUALITY_TIER,
-    });
-  },
-}));
+      setLocale: (locale) => {
+        safeStorageSet(LOCALE_STORAGE_KEY, locale);
+        applyDomPreferences(get().resolvedTheme, locale);
+        set({ locale });
+      },
+
+      setThemeMode: (themeMode) => {
+        safeStorageSet(THEME_STORAGE_KEY, themeMode);
+        const resolvedTheme = resolveTheme(themeMode);
+        applyDomPreferences(resolvedTheme, get().locale);
+        set({ themeMode, resolvedTheme });
+      },
+
+      setAgentModel: (agentModel) => set({ agentModel }),
+
+      setAgentThinkingEffort: (agentThinkingEffort) => set({ agentThinkingEffort }),
+
+      setAgentWebSearch: (agentWebSearch) => set({ agentWebSearch }),
+
+      setMediaQualityTier: (tier) => {
+        const normalized = normalizeMediaQualityTier(tier);
+        safeStorageSet(MEDIA_TIER_STORAGE_KEY, normalized);
+        set({ mediaQualityTier: normalized });
+      },
+
+      hydrateUserMediaTier: (rawTier) => {
+        if (typeof rawTier !== 'string' || !rawTier.trim()) return;
+        const normalized = normalizeMediaQualityTier(rawTier);
+        safeStorageSet(MEDIA_TIER_STORAGE_KEY, normalized);
+        set({ mediaQualityTier: normalized });
+      },
+
+      resetAgentComposerDefaults: () =>
+        set({
+          agentModel: DEFAULT_AGENT_MODEL,
+          agentThinkingEffort: DEFAULT_AGENT_THINKING,
+          agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
+        }),
+
+      resetUserSessionPreferences: () => {
+        safeStorageRemove(MEDIA_TIER_STORAGE_KEY);
+        set({
+          mediaQualityTier: DEFAULT_MEDIA_QUALITY_TIER,
+        });
+      },
+    })),
+  );
+
+// One-way registration so `@/api/agentRuns` reads live preferences without a store <-> api cycle
+registerAgentRunDefaultsProvider(() => {
+  const s = usePreferencesStore.getState();
+  return {
+    agentModel: s.agentModel,
+    agentThinkingEffort: s.agentThinkingEffort,
+    agentWebSearch: s.agentWebSearch,
+    mediaQualityTier: s.mediaQualityTier,
+  };
+});
 
 // Live listener for OS color scheme changes when themeMode === 'system'
-if (typeof window !== 'undefined' && window.matchMedia) {
-  const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-  const handleChange = () => {
-    const state = usePreferencesStore.getState();
-    if (state.themeMode === 'system') {
-      const nextResolved: ResolvedTheme = mediaQuery.matches ? 'dark' : 'light';
-      applyDomPreferences(nextResolved, state.locale);
-      usePreferencesStore.setState({ resolvedTheme: nextResolved });
-    }
-  };
-  mediaQuery.addEventListener('change', handleChange);
-}
+runDevSingletonOnce('usePreferencesStore:colorSchemeListener', () => {
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleChange = () => {
+      const state = usePreferencesStore.getState();
+      if (state.themeMode === 'system') {
+        const nextResolved: ResolvedTheme = mediaQuery.matches ? 'dark' : 'light';
+        applyDomPreferences(nextResolved, state.locale);
+        usePreferencesStore.setState({ resolvedTheme: nextResolved });
+      }
+    };
+    mediaQuery.addEventListener('change', handleChange);
+  }
+});

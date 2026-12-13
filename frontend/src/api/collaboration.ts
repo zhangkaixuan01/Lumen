@@ -1,3 +1,4 @@
+import { safeStorageGet } from '@/lib/safeStorage';
 import type {
   CollaboratorGrantItem,
   NotificationItem,
@@ -268,20 +269,44 @@ export interface NotificationStreamEvent {
   reason?: string;
 }
 
+const NOTIFICATION_SSE_READ_WATCHDOG_MS = 55_000;
+
 export function subscribeNotificationStream(
   onEvent: (event: NotificationStreamEvent) => void,
   onError?: (err: unknown) => void,
 ): () => void {
   let closed = false;
   let activeController: AbortController | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let retryTimer: number | null = null;
+  let retryAttempt = 0;
+  let connectGen = 0;
 
-  const scheduleReconnect = (delayMs = 3000) => {
-    if (closed || typeof window === 'undefined') return;
-    if (!localStorage.getItem(TOKEN_STORAGE_KEY)) return;
-    if (retryTimer !== null) {
+  const clearRetryTimer = () => {
+    if (retryTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(retryTimer);
+      retryTimer = null;
     }
+  };
+
+  const cleanupActiveTransport = () => {
+    const readerToCancel = activeReader;
+    activeReader = null;
+    if (readerToCancel) {
+      void readerToCancel.cancel().catch(() => {});
+    }
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+  };
+
+  const scheduleReconnect = (gen: number) => {
+    if (closed || gen !== connectGen || typeof window === 'undefined') return;
+    if (!safeStorageGet(TOKEN_STORAGE_KEY)) return;
+    clearRetryTimer();
+    const delayMs = Math.min(15_000, 1500 * 2 ** Math.min(retryAttempt, 4));
+    retryAttempt += 1;
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
       void connect();
@@ -290,104 +315,192 @@ export function subscribeNotificationStream(
 
   const connect = async () => {
     if (closed) return;
-    if (!localStorage.getItem(TOKEN_STORAGE_KEY)) return;
+    if (!safeStorageGet(TOKEN_STORAGE_KEY)) return;
+
+    const gen = ++connectGen;
+    clearRetryTimer();
+    cleanupActiveTransport();
 
     const controller = new AbortController();
     activeController = controller;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let watchdogTimer: number | null = null;
+    let watchdogTimedOut = false;
+
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
+
+    const armWatchdog = () => {
+      clearWatchdog();
+      if (typeof window === 'undefined' || closed || gen !== connectGen) return;
+      watchdogTimer = window.setTimeout(() => {
+        watchdogTimer = null;
+        if (closed || gen !== connectGen) return;
+        watchdogTimedOut = true;
+        const r = reader;
+        if (activeReader === r) {
+          activeReader = null;
+        }
+        if (r) {
+          void r.cancel().catch(() => {});
+        }
+        controller.abort();
+      }, NOTIFICATION_SSE_READ_WATCHDOG_MS);
+    };
 
     try {
+      watchdogTimedOut = false;
+      armWatchdog();
       const res = await fetch(`${API_BASE}/notifications/stream`, {
         method: 'GET',
         headers: authHeaders({ Accept: 'text/event-stream' }),
+        cache: 'no-store',
         signal: controller.signal,
       });
 
-      if (!res.ok || !res.body) {
-        if (res.status === 401) {
-          if (!closed && typeof window !== 'undefined' && localStorage.getItem(TOKEN_STORAGE_KEY)) {
-            window.dispatchEvent(new CustomEvent('lumen:auth-unauthorized'));
-          }
-          return;
+      if (closed || gen !== connectGen) {
+        void res.body?.cancel().catch(() => {});
+        return;
+      }
+
+      if (res.status === 401) {
+        void res.body?.cancel().catch(() => {});
+        if (!closed && typeof window !== 'undefined' && safeStorageGet(TOKEN_STORAGE_KEY)) {
+          window.dispatchEvent(new CustomEvent('lumen:auth-unauthorized'));
         }
-        if (res.status === 403) {
-          if (
-            !closed &&
-            res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED' &&
-            typeof window !== 'undefined'
-          ) {
-            window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
-          }
-          return;
+        return;
+      }
+      if (res.status === 403) {
+        void res.body?.cancel().catch(() => {});
+        if (
+          !closed &&
+          res.headers.get('X-Lumen-Error-Code') === 'PASSWORD_CHANGE_REQUIRED' &&
+          typeof window !== 'undefined'
+        ) {
+          window.dispatchEvent(new CustomEvent('lumen:password-change-required'));
         }
+        return;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+        void res.body?.cancel().catch(() => {});
         throw new Error(`Notification SSE status ${res.status}`);
       }
 
-      const reader = res.body.getReader();
+      retryAttempt = 0;
+      reader = res.body.getReader();
+      activeReader = reader;
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let currentEventName = '';
+      let dataLines: string[] = [];
 
-      while (!closed) {
+      const dispatchFrame = () => {
+        const frameEventName = currentEventName;
+        const frameData = dataLines;
+        currentEventName = '';
+        dataLines = [];
+
+        if (frameData.length === 0) return;
+        const rawJson = frameData.join('\n').trim();
+        if (!rawJson) return;
+        try {
+          const parsed = JSON.parse(rawJson) as Partial<NotificationStreamEvent>;
+          const resolvedType =
+            parsed.type ??
+            (frameEventName === 'notification.sync' ||
+            frameEventName === 'notification.updated' ||
+            frameEventName === 'notification.new'
+              ? frameEventName
+              : undefined);
+          if (
+            resolvedType === 'notification.sync' ||
+            resolvedType === 'notification.updated' ||
+            resolvedType === 'notification.new'
+          ) {
+            if (closed || gen !== connectGen) return;
+            onEvent({
+              type: resolvedType,
+              unread_count:
+                typeof parsed.unread_count === 'number' ? parsed.unread_count : undefined,
+              reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+            });
+          }
+        } catch {
+          // ignore malformed SSE data frame
+        }
+      };
+
+      armWatchdog();
+      while (!closed && gen === connectGen) {
         const { value, done } = await reader.read();
+        armWatchdog();
         if (done) break;
+        if (closed || gen !== connectGen) break;
+
         buffer += decoder.decode(value, { stream: true });
-
-        let newlineIdx = buffer.indexOf('\n');
+        let cursor = 0;
+        let newlineIdx = buffer.indexOf('\n', cursor);
         while (newlineIdx !== -1) {
-          const rawLine = buffer.slice(0, newlineIdx);
-          buffer = buffer.slice(newlineIdx + 1);
-          newlineIdx = buffer.indexOf('\n');
+          const rawLine = buffer.slice(cursor, newlineIdx);
+          cursor = newlineIdx + 1;
+          newlineIdx = buffer.indexOf('\n', cursor);
 
-          const line = rawLine.replace(/\r$/, '');
-          if (!line) {
-            currentEventName = '';
+          const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+          if (line === '') {
+            dispatchFrame();
             continue;
           }
           if (line.startsWith(':')) {
             continue;
           }
-          if (line.startsWith('event:')) {
-            currentEventName = line.slice(6).trim();
-            continue;
+          const colonIdx = line.indexOf(':');
+          const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+          const rawVal = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+          const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
+
+          if (field === 'event') {
+            currentEventName = val.trim();
+          } else if (field === 'data') {
+            dataLines.push(val);
           }
-          if (line.startsWith('data:')) {
-            const rawJson = line.slice(5).trim();
-            if (!rawJson) continue;
-            try {
-              const parsed = JSON.parse(rawJson) as Partial<NotificationStreamEvent>;
-              const resolvedType =
-                parsed.type ??
-                (currentEventName === 'notification.sync' ||
-                currentEventName === 'notification.updated' ||
-                currentEventName === 'notification.new'
-                  ? currentEventName
-                  : undefined);
-              if (
-                resolvedType === 'notification.sync' ||
-                resolvedType === 'notification.updated' ||
-                resolvedType === 'notification.new'
-              ) {
-                onEvent({
-                  type: resolvedType,
-                  unread_count:
-                    typeof parsed.unread_count === 'number' ? parsed.unread_count : undefined,
-                  reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
-                });
-              }
-            } catch {
-              // ignore malformed SSE data frame
-            }
-          }
+        }
+        if (cursor > 0) {
+          buffer = buffer.slice(cursor);
         }
       }
 
-      if (!closed) {
-        scheduleReconnect(2500);
+      clearWatchdog();
+      if (!closed && gen === connectGen) {
+        scheduleReconnect(gen);
       }
     } catch (err) {
-      if (closed || controller.signal.aborted) return;
+      clearWatchdog();
+      if (
+        closed ||
+        gen !== connectGen ||
+        (controller.signal.aborted && !watchdogTimedOut)
+      ) {
+        return;
+      }
       onError?.(err);
-      scheduleReconnect(4000);
+      scheduleReconnect(gen);
+    } finally {
+      clearWatchdog();
+      if (activeReader === reader) {
+        activeReader = null;
+      }
+      if (reader && (closed || gen !== connectGen || watchdogTimedOut)) {
+        void reader.cancel().catch(() => {});
+      }
+      if (activeController === controller) {
+        activeController = null;
+      }
     }
   };
 
@@ -395,13 +508,8 @@ export function subscribeNotificationStream(
 
   return () => {
     closed = true;
-    if (retryTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    if (activeController) {
-      activeController.abort();
-      activeController = null;
-    }
+    connectGen += 1;
+    clearRetryTimer();
+    cleanupActiveTransport();
   };
 }

@@ -239,6 +239,43 @@ class AliyunOSSProvider(StorageProvider):
         except Exception:
             return None
 
+    async def get_prefix_bytes(self, object_key: str, *, max_bytes: int = 512) -> bytes | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        eff_max = max(0, int(max_bytes))
+        if eff_max == 0:
+            return b"" if await self.head_object(clean_key) is not None else None
+        range_end = eff_max - 1
+        try:
+            bucket = self._get_bucket()
+
+            def _read_prefix_sync() -> bytes | None:
+                out = bucket.get_object(clean_key, byte_range=(0, range_end))
+                try:
+                    buf = bytearray()
+                    while len(buf) < eff_max:
+                        chunk = out.read(eff_max - len(buf))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    return bytes(buf[:eff_max])
+                finally:
+                    close_fn = getattr(out, "close", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            close_fn()
+
+            return await asyncio.to_thread(_read_prefix_sync)
+        except Exception as exc:
+            if (
+                getattr(exc, "status", None) == 416
+                or getattr(exc, "status_code", None) == 416
+                or str(getattr(exc, "code", "") or "") == "InvalidRange"
+            ):
+                return b""
+            return None
+
     async def download_to_file(
         self,
         object_key: str,
@@ -281,7 +318,8 @@ class AliyunOSSProvider(StorageProvider):
                             fp.write(chunk)
                     return total
                 except Exception:
-                    dest_path.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        dest_path.unlink(missing_ok=True)
                     raise
                 finally:
                     close_fn = getattr(out, "close", None)

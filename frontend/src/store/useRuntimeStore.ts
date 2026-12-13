@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { RuntimeActiveRunSnapshot, RuntimeSnapshotResponse } from '@/lib/api';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import {
   clearTerminatedRunIds,
   isRunTerminated,
@@ -1030,11 +1031,19 @@ interface RuntimeStoreState {
     runId: string,
     info: { pendingTaskIds: string[]; titles: string[] } | null,
   ) => void;
-  attachSuggestionsToThread: (threadId: string, options: string[]) => void;
-  attachClientActionToThread: (threadId: string, action: AgentClientAction) => void;
+  attachSuggestionsToThread: (
+    threadId: string,
+    options: string[],
+    expectedRunId?: string,
+  ) => void;
+  attachClientActionToThread: (
+    threadId: string,
+    action: AgentClientAction,
+    expectedRunId?: string,
+  ) => void;
   clearThreadSuggestions: (threadId: string) => void;
   finalizeThreadStreamMessage: (threadId: string, msg: ReceptionMessage) => void;
-  clearThreadStreaming: (threadId?: string) => void;
+  clearThreadStreaming: (threadId?: string, expectedRunId?: string) => void;
   markRunMessagesReverted: (runId: string) => void;
   patchRunChangesetSummary: (runId: string, summary: AgentChangesetSummary) => void;
   bumpLibraryRefresh: (kind: 'assets' | 'templates' | 'all') => void;
@@ -1062,7 +1071,7 @@ interface RuntimeStoreState {
   pulseFlashingNodes: (nodeIds: string[]) => void;
   setAgentCursor: (cursor: AgentCursorState | null) => void;
   setActiveRunAnnotations: (payload: ActiveRunAnnotationsState | null) => void;
-  clearActiveRunAnnotations: (runId?: string | null) => void;
+  clearActiveRunAnnotations: (runId?: string | null, threadId?: string | null) => void;
   setHoveredAnnotations: (items: Record<string, unknown>[] | null) => void;
   setViewportSuggestion: (suggestion: ViewportSuggestion | null) => void;
   requestViewportFocus: (req: ViewportFocusRequest | null) => void;
@@ -1211,8 +1220,43 @@ function readInitialPanelWidths(): { sidebarWidth: number; receptionWidth: numbe
   }
 }
 
-let panelWidthPersistTimer: number | null = null;
-let pendingPanelWidths: { sidebarWidth: number; receptionWidth: number } | null = null;
+interface PendingLaunchCancelEntry {
+  wildcard: boolean;
+  launchIds: Set<string>;
+}
+
+interface RuntimeStoreSingletonBag {
+  panelWidthPersistTimer: number | null;
+  pendingPanelWidths: { sidebarWidth: number; receptionWidth: number } | null;
+  lastCanvasInteractionAt: number;
+  latestStreamId: string | null;
+  cursorFadeTimer: number | null;
+  toastClearTimer: number | null;
+  memoryBannerTimer: number | null;
+  highlightClearTimer: number | null;
+  collabExpiryTimer: number | null;
+  lastCollaboratorCurrentUserId: string | null;
+  flashTimers: Set<number>;
+  pendingLaunchCancellations: Map<string, PendingLaunchCancelEntry>;
+}
+
+const runtimeBag = getOrCreateDevSingleton<RuntimeStoreSingletonBag>(
+  'useRuntimeStore:runtimeBag',
+  () => ({
+    panelWidthPersistTimer: null,
+    pendingPanelWidths: null,
+    lastCanvasInteractionAt: 0,
+    latestStreamId: null,
+    cursorFadeTimer: null,
+    toastClearTimer: null,
+    memoryBannerTimer: null,
+    highlightClearTimer: null,
+    collabExpiryTimer: null,
+    lastCollaboratorCurrentUserId: null,
+    flashTimers: new Set<number>(),
+    pendingLaunchCancellations: new Map<string, PendingLaunchCancelEntry>(),
+  }),
+);
 
 function writePanelWidthsNow(sidebarWidth: number, receptionWidth: number): void {
   if (typeof window === 'undefined') return;
@@ -1228,76 +1272,79 @@ function writePanelWidthsNow(sidebarWidth: number, receptionWidth: number): void
 
 function persistPanelWidths(sidebarWidth: number, receptionWidth: number): void {
   if (typeof window === 'undefined') return;
-  pendingPanelWidths = { sidebarWidth, receptionWidth };
-  if (panelWidthPersistTimer !== null) {
-    window.clearTimeout(panelWidthPersistTimer);
+  runtimeBag.pendingPanelWidths = { sidebarWidth, receptionWidth };
+  if (runtimeBag.panelWidthPersistTimer !== null) {
+    window.clearTimeout(runtimeBag.panelWidthPersistTimer);
   }
-  panelWidthPersistTimer = window.setTimeout(() => {
-    panelWidthPersistTimer = null;
-    if (pendingPanelWidths) {
-      const { sidebarWidth: sw, receptionWidth: rw } = pendingPanelWidths;
-      pendingPanelWidths = null;
+  runtimeBag.panelWidthPersistTimer = window.setTimeout(() => {
+    runtimeBag.panelWidthPersistTimer = null;
+    if (runtimeBag.pendingPanelWidths) {
+      const { sidebarWidth: sw, receptionWidth: rw } = runtimeBag.pendingPanelWidths;
+      runtimeBag.pendingPanelWidths = null;
       writePanelWidthsNow(sw, rw);
     }
   }, 200);
 }
 
 export function flushPersistPanelWidths(): void {
-  if (panelWidthPersistTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(panelWidthPersistTimer);
-    panelWidthPersistTimer = null;
+  if (runtimeBag.panelWidthPersistTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(runtimeBag.panelWidthPersistTimer);
+    runtimeBag.panelWidthPersistTimer = null;
   }
-  if (pendingPanelWidths) {
-    const { sidebarWidth, receptionWidth } = pendingPanelWidths;
-    pendingPanelWidths = null;
+  if (runtimeBag.pendingPanelWidths) {
+    const { sidebarWidth, receptionWidth } = runtimeBag.pendingPanelWidths;
+    runtimeBag.pendingPanelWidths = null;
     writePanelWidthsNow(sidebarWidth, receptionWidth);
   }
 }
 
 const initialPanelWidths = readInitialPanelWidths();
 
-let _lastCanvasInteractionAt = 0;
-let _latestStreamId: string | null = null;
-
 export function markCanvasInteraction(): void {
-  _lastCanvasInteractionAt = Date.now();
+  runtimeBag.lastCanvasInteractionAt = Date.now();
 }
 
 export function getLastCanvasInteractionAt(): number {
-  return _lastCanvasInteractionAt;
+  return runtimeBag.lastCanvasInteractionAt;
 }
 
 export function getLatestStreamId(): string | null {
-  return _latestStreamId;
+  return runtimeBag.latestStreamId;
 }
 
 export function setLatestStreamId(streamId: string | null): void {
-  _latestStreamId = streamId;
+  if (streamId === null) {
+    runtimeBag.latestStreamId = null;
+    return;
+  }
+  const trimmed = streamId.trim();
+  if (!trimmed) {
+    runtimeBag.latestStreamId = null;
+    return;
+  }
+  if (trimmed === '$') {
+    return;
+  }
+  if (!runtimeBag.latestStreamId || compareStreamIds(trimmed, runtimeBag.latestStreamId) > 0) {
+    runtimeBag.latestStreamId = trimmed;
+  }
 }
-
-let cursorFadeTimer: number | null = null;
-let toastClearTimer: number | null = null;
-let memoryBannerTimer: number | null = null;
-let highlightClearTimer: number | null = null;
-let collabExpiryTimer: number | null = null;
-let lastCollaboratorCurrentUserId: string | null = null;
-const flashTimers = new Set<number>();
 
 function clearAllFlashTimers(): void {
   if (typeof window === 'undefined') {
-    flashTimers.clear();
+    runtimeBag.flashTimers.clear();
     return;
   }
-  for (const tid of flashTimers) {
+  for (const tid of runtimeBag.flashTimers) {
     window.clearTimeout(tid);
   }
-  flashTimers.clear();
+  runtimeBag.flashTimers.clear();
 }
 
 function clearCollabExpiryTimer(): void {
-  if (collabExpiryTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(collabExpiryTimer);
-    collabExpiryTimer = null;
+  if (runtimeBag.collabExpiryTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(runtimeBag.collabExpiryTimer);
+    runtimeBag.collabExpiryTimer = null;
   }
 }
 
@@ -1413,13 +1460,13 @@ function scheduleCollabExpiry(
   clearCollabExpiryTimer();
   if (earliestExpiryMs === null || typeof window === 'undefined') return;
   const delayMs = Math.max(50, Math.ceil(earliestExpiryMs - Date.now()) + 50);
-  collabExpiryTimer = window.setTimeout(() => {
-    collabExpiryTimer = null;
+  runtimeBag.collabExpiryTimer = window.setTimeout(() => {
+    runtimeBag.collabExpiryTimer = null;
     let nextExpiryMs: number | null = null;
     set((state) => {
       const { labels, earliestExpiryMs: followingExpiry } = computeEditingCollabLabels(
         state.collaborators,
-        lastCollaboratorCurrentUserId,
+        runtimeBag.lastCollaboratorCurrentUserId,
         state.editingCollabLabelByNodeId,
       );
       nextExpiryMs = followingExpiry;
@@ -1442,6 +1489,31 @@ function isNodeRuntimeEqual(a: NodeRuntimeInfo | undefined, b: NodeRuntimeInfo):
   );
 }
 
+function deepValueEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth > 8) return false;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepValueEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!(k in recB)) return false;
+    if (!deepValueEqual(recA[k], recB[k], depth + 1)) return false;
+  }
+  return true;
+}
+
 function isReceptionMessageStructurallySame(
   prev: ReceptionMessage,
   next: ReceptionMessage,
@@ -1450,6 +1522,7 @@ function isReceptionMessageStructurallySame(
     prev.id !== next.id ||
     prev.role !== next.role ||
     prev.content !== next.content ||
+    prev.displayText !== next.displayText ||
     prev.reverted !== next.reverted ||
     prev.isError !== next.isError ||
     prev.errorCode !== next.errorCode ||
@@ -1466,30 +1539,17 @@ function isReceptionMessageStructurallySame(
   ) {
     return false;
   }
-  const prevStepsLen = prev.steps?.length ?? 0;
-  const nextStepsLen = next.steps?.length ?? 0;
-  if (prevStepsLen !== nextStepsLen) return false;
-  if (prevStepsLen > 0 && prev.steps && next.steps) {
-    const pLast = prev.steps[prevStepsLen - 1];
-    const nLast = next.steps[nextStepsLen - 1];
-    if (pLast.status !== nLast.status || pLast.summary !== nLast.summary) return false;
-  }
-  if ((prev.changesetSummary?.total ?? -1) !== (next.changesetSummary?.total ?? -1)) {
+  if (!deepValueEqual(prev.steps ?? [], next.steps ?? [])) return false;
+  if (!deepValueEqual(prev.changesetSummary ?? null, next.changesetSummary ?? null)) {
     return false;
   }
-  const prevSugLen = prev.suggestions?.length ?? 0;
-  const nextSugLen = next.suggestions?.length ?? 0;
-  if (prevSugLen !== nextSugLen) return false;
-  if (prevSugLen > 0 && prev.suggestions && next.suggestions) {
-    for (let i = 0; i < prevSugLen; i += 1) {
-      if (prev.suggestions[i] !== next.suggestions[i]) return false;
-    }
-  }
-  if ((prev.clientActions?.length ?? 0) !== (next.clientActions?.length ?? 0)) return false;
-  if ((prev.entityLinks?.length ?? 0) !== (next.entityLinks?.length ?? 0)) return false;
-  if ((prev.selectedNodeIds?.length ?? 0) !== (next.selectedNodeIds?.length ?? 0)) return false;
-  if ((prev.attachments?.length ?? 0) !== (next.attachments?.length ?? 0)) return false;
-  if ((prev.searchSources?.length ?? 0) !== (next.searchSources?.length ?? 0)) return false;
+  if (!deepValueEqual(prev.suggestions ?? [], next.suggestions ?? [])) return false;
+  if (!deepValueEqual(prev.clientActions ?? [], next.clientActions ?? [])) return false;
+  if (!deepValueEqual(prev.entityLinks ?? [], next.entityLinks ?? [])) return false;
+  if (!deepValueEqual(prev.selectedNodeIds ?? [], next.selectedNodeIds ?? [])) return false;
+  if (!deepValueEqual(prev.attachments ?? [], next.attachments ?? [])) return false;
+  if (!deepValueEqual(prev.searchSources ?? [], next.searchSources ?? [])) return false;
+  if (!deepValueEqual(prev.costBreakdown ?? null, next.costBreakdown ?? null)) return false;
   return true;
 }
 
@@ -1525,16 +1585,9 @@ export function compareStreamIds(
   return a.localeCompare(b);
 }
 
-interface PendingLaunchCancelEntry {
-  wildcard: boolean;
-  launchIds: Set<string>;
-}
-
-const pendingLaunchCancellations = new Map<string, PendingLaunchCancelEntry>();
-
 export function markPendingLaunchCancelled(threadId: string, launchId?: string): void {
   if (!threadId) return;
-  const entry = pendingLaunchCancellations.get(threadId) ?? {
+  const entry = runtimeBag.pendingLaunchCancellations.get(threadId) ?? {
     wildcard: false,
     launchIds: new Set<string>(),
   };
@@ -1547,12 +1600,12 @@ export function markPendingLaunchCancelled(threadId: string, launchId?: string):
   } else {
     entry.wildcard = true;
   }
-  pendingLaunchCancellations.set(threadId, entry);
+  runtimeBag.pendingLaunchCancellations.set(threadId, entry);
 }
 
 export function isPendingLaunchCancelled(threadId: string, launchId?: string): boolean {
   if (!threadId) return false;
-  const entry = pendingLaunchCancellations.get(threadId);
+  const entry = runtimeBag.pendingLaunchCancellations.get(threadId);
   if (!entry) return false;
   if (entry.wildcard) return true;
   if (launchId) {
@@ -1563,7 +1616,7 @@ export function isPendingLaunchCancelled(threadId: string, launchId?: string): b
 
 export function clearPendingLaunchCancelled(threadId: string): void {
   if (!threadId) return;
-  pendingLaunchCancellations.delete(threadId);
+  runtimeBag.pendingLaunchCancellations.delete(threadId);
 }
 
 export function resolveThreadIdForRun(
@@ -1631,9 +1684,9 @@ export function placeAgentCursorForSend(opts: {
 }
 
 function clearCursorFadeTimer(): void {
-  if (cursorFadeTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(cursorFadeTimer);
-    cursorFadeTimer = null;
+  if (runtimeBag.cursorFadeTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(runtimeBag.cursorFadeTimer);
+    runtimeBag.cursorFadeTimer = null;
   }
 }
 
@@ -1649,8 +1702,8 @@ function scheduleCursorFadeOut(
 ): void {
   clearCursorFadeTimer();
   if (typeof window === 'undefined') return;
-  cursorFadeTimer = window.setTimeout(() => {
-    cursorFadeTimer = null;
+  runtimeBag.cursorFadeTimer = window.setTimeout(() => {
+    runtimeBag.cursorFadeTimer = null;
     set((state) => {
       if (
         isAgentActivelyWorking(
@@ -1681,7 +1734,8 @@ function mergeDefinedTaskBoardItem(
   return merged;
 }
 
-export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
+export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
+  create<RuntimeStoreState>()((set, get) => ({
   nodeRuntime: {},
   messagesByThread: {},
   messagesHasMoreByThread: {},
@@ -2172,15 +2226,15 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   setComposerBanner: (banner) => set({ composerBanner: banner }),
   setMemorySavedBanner: (banner) => {
-    if (memoryBannerTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(memoryBannerTimer);
-      memoryBannerTimer = null;
+    if (runtimeBag.memoryBannerTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.memoryBannerTimer);
+      runtimeBag.memoryBannerTimer = null;
     }
     set({ memorySavedBanner: banner });
     if (banner && typeof window !== 'undefined') {
       const savedId = banner.memory.id;
-      memoryBannerTimer = window.setTimeout(() => {
-        memoryBannerTimer = null;
+      runtimeBag.memoryBannerTimer = window.setTimeout(() => {
+        runtimeBag.memoryBannerTimer = null;
         set((state) =>
           state.memorySavedBanner?.memory.id === savedId
             ? { memorySavedBanner: null }
@@ -2277,12 +2331,23 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     }
   },
 
-  attachSuggestionsToThread: (threadId, options) => {
+  attachSuggestionsToThread: (threadId, options, expectedRunId) => {
     const clean = options.map((o) => o.trim()).filter(Boolean).slice(0, 4);
     if (clean.length === 0) return;
     const chatStream = useChatStreamStore.getState();
     const curStream = chatStream.streamingByThread[threadId];
     if (curStream) {
+      if (
+        expectedRunId &&
+        curStream.runId &&
+        curStream.runId !== 'pending' &&
+        curStream.runId !== expectedRunId
+      ) {
+        return;
+      }
+      if (expectedRunId && curStream.runId === 'pending' && isRunTerminated(expectedRunId)) {
+        return;
+      }
       chatStream.setThreadStreaming(threadId, {
         ...curStream,
         suggestions: clean,
@@ -2293,11 +2358,27 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       const list = state.messagesByThread[threadId];
       if (!list || list.length === 0) return state;
       const lastIdx = list.length - 1;
-      if (list[lastIdx].role !== 'assistant') return state;
+      const lastMsg = list[lastIdx];
+      if (lastMsg.role !== 'assistant') return state;
+      if (
+        expectedRunId &&
+        lastMsg.runId &&
+        lastMsg.runId !== 'pending' &&
+        lastMsg.runId !== expectedRunId
+      ) {
+        return state;
+      }
       const nextList = [...list];
-      nextList[lastIdx] = { ...nextList[lastIdx], suggestions: clean };
+      nextList[lastIdx] = { ...lastMsg, suggestions: clean };
+      const cardMatchesRun = Boolean(
+        state.floatingAgentCard &&
+          state.floatingAgentCard.threadId === threadId &&
+          (!expectedRunId ||
+            !state.floatingAgentCard.runId ||
+            state.floatingAgentCard.runId === expectedRunId),
+      );
       return {
-        ...(state.floatingAgentCard && state.floatingAgentCard.threadId === threadId
+        ...(cardMatchesRun && state.floatingAgentCard
           ? { floatingAgentCard: { ...state.floatingAgentCard, suggestions: clean } }
           : {}),
         messagesByThread: {
@@ -2308,12 +2389,23 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     });
   },
 
-  attachClientActionToThread: (threadId, action) => {
+  attachClientActionToThread: (threadId, action, expectedRunId) => {
     const isPureCanvas = !(getCanvasStoreState()?.receptionOpen ?? true);
     const isInteractiveCard = hasPendingInteractiveAction([action]);
     const chatStream = useChatStreamStore.getState();
     const curStream = chatStream.streamingByThread[threadId];
     if (curStream) {
+      if (
+        expectedRunId &&
+        curStream.runId &&
+        curStream.runId !== 'pending' &&
+        curStream.runId !== expectedRunId
+      ) {
+        return;
+      }
+      if (expectedRunId && curStream.runId === 'pending' && isRunTerminated(expectedRunId)) {
+        return;
+      }
       const existing = curStream.clientActions ?? [];
       const nextStreamActions = upsertClientActionList(existing, action);
       chatStream.setThreadStreaming(threadId, {
@@ -2321,30 +2413,44 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         clientActions: nextStreamActions,
       });
       set((state) => {
+        const cardMatchesRun = Boolean(
+          state.floatingAgentCard &&
+            state.floatingAgentCard.threadId === threadId &&
+            (!expectedRunId ||
+              !state.floatingAgentCard.runId ||
+              state.floatingAgentCard.runId === expectedRunId),
+        );
+        const resolvedRunId =
+          (curStream.runId && curStream.runId !== 'pending' ? curStream.runId : undefined) ??
+          expectedRunId ??
+          (cardMatchesRun ? state.floatingAgentCard?.runId : undefined);
         const nextFloating =
           isPureCanvas && isInteractiveCard
             ? {
-                ...(state.floatingAgentCard && state.floatingAgentCard.threadId === threadId
+                ...(cardMatchesRun && state.floatingAgentCard
                   ? state.floatingAgentCard
                   : {
-                      runId: curStream.runId && curStream.runId !== 'pending' ? curStream.runId : undefined,
+                      runId: resolvedRunId,
                       threadId,
                       content: curStream.text || '',
                     }),
-                runId:
-                  (curStream.runId && curStream.runId !== 'pending' ? curStream.runId : undefined) ??
-                  state.floatingAgentCard?.runId,
+                runId: resolvedRunId,
                 threadId,
-                content: curStream.text || state.floatingAgentCard?.content || '',
-                suggestions: curStream.suggestions ?? state.floatingAgentCard?.suggestions,
+                content:
+                  curStream.text ||
+                  (cardMatchesRun ? state.floatingAgentCard?.content : undefined) ||
+                  '',
+                suggestions:
+                  curStream.suggestions ??
+                  (cardMatchesRun ? state.floatingAgentCard?.suggestions : undefined),
                 clientActions: upsertClientActionList(
-                  state.floatingAgentCard && state.floatingAgentCard.threadId === threadId
+                  cardMatchesRun && state.floatingAgentCard
                     ? (state.floatingAgentCard.clientActions ?? [])
                     : nextStreamActions,
                   action,
                 ),
               }
-            : state.floatingAgentCard && state.floatingAgentCard.threadId === threadId
+            : cardMatchesRun && state.floatingAgentCard
               ? {
                   ...state.floatingAgentCard,
                   clientActions: upsertClientActionList(
@@ -2361,18 +2467,34 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       const list = state.messagesByThread[threadId];
       if (!list || list.length === 0) return state;
       const lastIdx = list.length - 1;
-      if (list[lastIdx].role !== 'assistant') return state;
+      const lastMsg = list[lastIdx];
+      if (lastMsg.role !== 'assistant') return state;
+      if (
+        expectedRunId &&
+        lastMsg.runId &&
+        lastMsg.runId !== 'pending' &&
+        lastMsg.runId !== expectedRunId
+      ) {
+        return state;
+      }
       const nextList = [...list];
-      const existing = nextList[lastIdx].clientActions ?? [];
+      const existing = lastMsg.clientActions ?? [];
       const nextMsgActions = upsertClientActionList(existing, action);
       const updatedMsg = {
-        ...nextList[lastIdx],
+        ...lastMsg,
         clientActions: nextMsgActions,
       };
       nextList[lastIdx] = updatedMsg;
 
+      const cardMatchesRun = Boolean(
+        state.floatingAgentCard &&
+          state.floatingAgentCard.threadId === threadId &&
+          (!expectedRunId ||
+            !state.floatingAgentCard.runId ||
+            state.floatingAgentCard.runId === expectedRunId),
+      );
       let nextFloating: FloatingAgentReplyState | undefined;
-      if (state.floatingAgentCard && state.floatingAgentCard.threadId === threadId) {
+      if (cardMatchesRun && state.floatingAgentCard) {
         nextFloating = {
           ...state.floatingAgentCard,
           clientActions: upsertClientActionList(
@@ -2382,7 +2504,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         };
       } else if (isPureCanvas && isInteractiveCard && !updatedMsg.isError) {
         nextFloating = {
-          runId: updatedMsg.runId,
+          runId: updatedMsg.runId ?? expectedRunId,
           threadId,
           content: updatedMsg.content || '',
           suggestions: updatedMsg.suggestions,
@@ -2429,12 +2551,24 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   finalizeThreadStreamMessage: (threadId, msg) => {
     const chatStream = useChatStreamStore.getState();
-    const stream = chatStream.streamingByThread[threadId];
+    const rawStream = chatStream.streamingByThread[threadId];
+    const explicitRunId =
+      msg.runId && msg.runId !== 'pending' ? msg.runId : undefined;
+    const streamMatchesRun = Boolean(
+      rawStream &&
+        (!explicitRunId ||
+          !rawStream.runId ||
+          rawStream.runId === explicitRunId ||
+          (rawStream.runId === 'pending' && !isRunTerminated(explicitRunId))),
+    );
+    const stream = streamMatchesRun ? rawStream : undefined;
     if (stream) {
-      chatStream.clearThreadStreaming(threadId);
+      chatStream.clearThreadStreaming(threadId, explicitRunId);
     }
     set((state) => {
-      const runId = msg.runId || stream?.runId || undefined;
+      const streamRunId =
+        stream?.runId && stream.runId !== 'pending' ? stream.runId : undefined;
+      const runId = explicitRunId || streamRunId || undefined;
       const costFromRun = runId ? state.runCostByRunId[runId] : undefined;
 
       const resolvedSteps: AgentStepItem[] | undefined =
@@ -2496,8 +2630,8 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     });
   },
 
-  clearThreadStreaming: (threadId) => {
-    useChatStreamStore.getState().clearThreadStreaming(threadId);
+  clearThreadStreaming: (threadId, expectedRunId) => {
+    useChatStreamStore.getState().clearThreadStreaming(threadId, expectedRunId);
     const after = get();
     if (
       after.agentCursor &&
@@ -2863,6 +2997,52 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
               }
             : state.refPickSession
         : null;
+      const nextLocalEditing =
+        state.localEditingNodeId && delSet.has(state.localEditingNodeId)
+          ? null
+          : state.localEditingNodeId;
+      let nextWireDrag = state.wireDragSession;
+      if (nextWireDrag) {
+        if (delSet.has(nextWireDrag.anchorNodeId)) {
+          nextWireDrag = null;
+        } else {
+          let eligChanged = false;
+          const nextElig = { ...nextWireDrag.eligibilityByNodeId };
+          for (const nid of delSet) {
+            if (nid in nextElig) {
+              delete nextElig[nid];
+              eligChanged = true;
+            }
+          }
+          if (eligChanged) {
+            nextWireDrag = { ...nextWireDrag, eligibilityByNodeId: nextElig };
+          }
+        }
+      }
+      let nextSaveTemplateIds = state.saveTemplateModalNodeIds;
+      let nextSaveTemplateName = state.saveTemplateDefaultName;
+      if (nextSaveTemplateIds && nextSaveTemplateIds.some((id) => delSet.has(id))) {
+        const filtered = nextSaveTemplateIds.filter((id) => !delSet.has(id));
+        nextSaveTemplateIds = filtered.length > 0 ? filtered : null;
+        if (!nextSaveTemplateIds) {
+          nextSaveTemplateName = '';
+        }
+      }
+      const nextCharacterDraftFrom =
+        state.characterModalDraftFromNodeId && delSet.has(state.characterModalDraftFromNodeId)
+          ? null
+          : state.characterModalDraftFromNodeId;
+      const nextStoryboardInitialIds = state.storyboardInitialNodeIds.some((id) => delSet.has(id))
+        ? state.storyboardInitialNodeIds.filter((id) => !delSet.has(id))
+        : state.storyboardInitialNodeIds;
+      let flashingChanged = false;
+      const nextFlashing = { ...state.flashingNodeIds };
+      for (const nid of delSet) {
+        if (nid in nextFlashing) {
+          delete nextFlashing[nid];
+          flashingChanged = true;
+        }
+      }
 
       return {
         composerRefNodeIds: nextRefs,
@@ -2877,6 +3057,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         highlightedNodeId: nextHighlighted,
         ...(runtimeChanged ? { nodeRuntime: nextNodeRuntime } : {}),
         refPickSession: nextRefPick,
+        localEditingNodeId: nextLocalEditing,
+        wireDragSession: nextWireDrag,
+        saveTemplateModalNodeIds: nextSaveTemplateIds,
+        saveTemplateDefaultName: nextSaveTemplateName,
+        characterModalDraftFromNodeId: nextCharacterDraftFrom,
+        storyboardInitialNodeIds: nextStoryboardInitialIds,
+        ...(flashingChanged ? { flashingNodeIds: nextFlashing } : {}),
       };
     }),
 
@@ -2893,7 +3080,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     });
     if (typeof window !== 'undefined') {
       const timerId = window.setTimeout(() => {
-        flashTimers.delete(timerId);
+        runtimeBag.flashTimers.delete(timerId);
         set((state) => {
           let changed = false;
           const next = { ...state.flashingNodeIds };
@@ -2906,7 +3093,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           return changed ? { flashingNodeIds: next } : state;
         });
       }, 1550);
-      flashTimers.add(timerId);
+      runtimeBag.flashTimers.add(timerId);
     }
   },
 
@@ -2928,15 +3115,22 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   setActiveRunAnnotations: (activeRunAnnotations) => set({ activeRunAnnotations }),
 
-  clearActiveRunAnnotations: (runId) =>
+  clearActiveRunAnnotations: (runId, threadId) =>
     set((state) => {
-      if (!state.activeRunAnnotations) return state;
-      if (
-        !runId ||
-        state.activeRunAnnotations.runId === null ||
-        state.activeRunAnnotations.runId === 'pending' ||
-        state.activeRunAnnotations.runId === runId
-      ) {
+      const ann = state.activeRunAnnotations;
+      if (!ann) return state;
+      if (runId) {
+        if (ann.runId === runId) {
+          return { activeRunAnnotations: null };
+        }
+        if (ann.runId === 'pending' || ann.runId === null) {
+          if (!threadId || ann.threadId === threadId) {
+            return { activeRunAnnotations: null };
+          }
+        }
+        return state;
+      }
+      if (!threadId || !ann.threadId || ann.threadId === threadId) {
         return { activeRunAnnotations: null };
       }
       return state;
@@ -2952,24 +3146,24 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   },
 
   showToast: (text, kind = 'info') => {
-    if (toastClearTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(toastClearTimer);
-      toastClearTimer = null;
+    if (runtimeBag.toastClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.toastClearTimer);
+      runtimeBag.toastClearTimer = null;
     }
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     set({ toastMessage: { id, text, kind } });
     if (typeof window !== 'undefined') {
-      toastClearTimer = window.setTimeout(() => {
-        toastClearTimer = null;
+      runtimeBag.toastClearTimer = window.setTimeout(() => {
+        runtimeBag.toastClearTimer = null;
         set((state) => (state.toastMessage?.id === id ? { toastMessage: null } : state));
       }, 4200);
     }
   },
 
   clearToast: () => {
-    if (toastClearTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(toastClearTimer);
-      toastClearTimer = null;
+    if (runtimeBag.toastClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.toastClearTimer);
+      runtimeBag.toastClearTimer = null;
     }
     set({ toastMessage: null });
   },
@@ -3098,14 +3292,14 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
   },
 
   pulseHighlightNode: (nodeId) => {
-    if (highlightClearTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(highlightClearTimer);
-      highlightClearTimer = null;
+    if (runtimeBag.highlightClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.highlightClearTimer);
+      runtimeBag.highlightClearTimer = null;
     }
     set({ highlightedNodeId: nodeId });
     if (typeof window !== 'undefined') {
-      highlightClearTimer = window.setTimeout(() => {
-        highlightClearTimer = null;
+      runtimeBag.highlightClearTimer = window.setTimeout(() => {
+        runtimeBag.highlightClearTimer = null;
         set((s) => (s.highlightedNodeId === nodeId ? { highlightedNodeId: null } : s));
       }, 2000);
     }
@@ -3113,10 +3307,10 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   setCollaborators: (items, currentUserId) => {
     if (currentUserId !== undefined) {
-      lastCollaboratorCurrentUserId = currentUserId;
+      runtimeBag.lastCollaboratorCurrentUserId = currentUserId;
     }
     const effUserId =
-      currentUserId !== undefined ? currentUserId : lastCollaboratorCurrentUserId;
+      currentUserId !== undefined ? currentUserId : runtimeBag.lastCollaboratorCurrentUserId;
     let nextExpiryMs: number | null = null;
     set((state) => {
       const { labels, earliestExpiryMs } = computeEditingCollabLabels(
@@ -3141,10 +3335,10 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   upsertCollaborator: (item, currentUserId) => {
     if (currentUserId !== undefined) {
-      lastCollaboratorCurrentUserId = currentUserId;
+      runtimeBag.lastCollaboratorCurrentUserId = currentUserId;
     }
     const effUserId =
-      currentUserId !== undefined ? currentUserId : lastCollaboratorCurrentUserId;
+      currentUserId !== undefined ? currentUserId : runtimeBag.lastCollaboratorCurrentUserId;
     let nextExpiryMs: number | null = null;
     set((state) => {
       const existing = state.collaborators.find((c) => c.user_id === item.user_id);
@@ -3297,7 +3491,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
     const preserveTransientUi = Boolean(opts?.preserveTransientUi);
     if (!preserveTransientUi) {
       clearTerminatedRunIds();
-      pendingLaunchCancellations.clear();
+      runtimeBag.pendingLaunchCancellations.clear();
       clearCollabExpiryTimer();
       clearAllFlashTimers();
     }
@@ -3695,6 +3889,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
           const sameActiveStatus = Boolean(
             preserveTransientUi && prevNode && isActiveStatus && prevNode.status === st,
           );
+          const preserveFailedMessage = Boolean(
+            preserveTransientUi &&
+              prevNode &&
+              st === 'failed' &&
+              prevNode.status === 'failed' &&
+              prevNode.message,
+          );
           const candidate: NodeRuntimeInfo = {
             status: st,
             progress:
@@ -3706,7 +3907,11 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
                     ? Math.max(prevNode.progress, 15)
                     : 15,
             lockedByAgent: isActiveStatus,
-            ...(sameActiveStatus && prevNode?.message ? { message: prevNode.message } : {}),
+            ...(sameActiveStatus && prevNode?.message
+              ? { message: prevNode.message }
+              : preserveFailedMessage && prevNode?.message
+                ? { message: prevNode.message }
+                : {}),
           };
           if (prevNode && isNodeRuntimeEqual(prevNode, candidate)) {
             draftNodeRuntime[nid] = prevNode;
@@ -3823,13 +4028,13 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       }
 
       if (!preserveTransientUi) {
-        if (memoryBannerTimer !== null && typeof window !== 'undefined') {
-          window.clearTimeout(memoryBannerTimer);
-          memoryBannerTimer = null;
+        if (runtimeBag.memoryBannerTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(runtimeBag.memoryBannerTimer);
+          runtimeBag.memoryBannerTimer = null;
         }
-        if (highlightClearTimer !== null && typeof window !== 'undefined') {
-          window.clearTimeout(highlightClearTimer);
-          highlightClearTimer = null;
+        if (runtimeBag.highlightClearTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(runtimeBag.highlightClearTimer);
+          runtimeBag.highlightClearTimer = null;
         }
         clearCursorFadeTimer();
       }
@@ -3914,9 +4119,9 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
         typeof snapshot.latest_stream_id === 'string' && snapshot.latest_stream_id
           ? snapshot.latest_stream_id
           : null;
-      _latestStreamId = preserveTransientUi
-        ? compareStreamIds(_latestStreamId, snapshotStreamId) >= 0
-          ? _latestStreamId
+      runtimeBag.latestStreamId = preserveTransientUi
+        ? compareStreamIds(runtimeBag.latestStreamId, snapshotStreamId) >= 0
+          ? runtimeBag.latestStreamId
           : snapshotStreamId
         : snapshotStreamId;
 
@@ -3999,23 +4204,23 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   resetRuntime: () => {
     clearTerminatedRunIds();
-    pendingLaunchCancellations.clear();
+    runtimeBag.pendingLaunchCancellations.clear();
     clearCursorFadeTimer();
     clearCollabExpiryTimer();
     clearAllFlashTimers();
-    lastCollaboratorCurrentUserId = null;
-    _latestStreamId = null;
-    if (memoryBannerTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(memoryBannerTimer);
-      memoryBannerTimer = null;
+    runtimeBag.lastCollaboratorCurrentUserId = null;
+    runtimeBag.latestStreamId = null;
+    if (runtimeBag.memoryBannerTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.memoryBannerTimer);
+      runtimeBag.memoryBannerTimer = null;
     }
-    if (highlightClearTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(highlightClearTimer);
-      highlightClearTimer = null;
+    if (runtimeBag.highlightClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.highlightClearTimer);
+      runtimeBag.highlightClearTimer = null;
     }
-    if (toastClearTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(toastClearTimer);
-      toastClearTimer = null;
+    if (runtimeBag.toastClearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.toastClearTimer);
+      runtimeBag.toastClearTimer = null;
     }
     useChatStreamStore.getState().clearAllStreaming();
     set({
@@ -4087,7 +4292,7 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
 
   resetRuntimeSession: () => {
     clearTerminatedRunIds();
-    pendingLaunchCancellations.clear();
+    runtimeBag.pendingLaunchCancellations.clear();
     get().resetRuntime();
     set({
       providerStatus: {
@@ -4122,4 +4327,5 @@ export const useRuntimeStore = create<RuntimeStoreState>()((set, get) => ({
       highlightedNodeId: null,
     });
   },
-}));
+})),
+);

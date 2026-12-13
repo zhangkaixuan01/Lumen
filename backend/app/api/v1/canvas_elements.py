@@ -901,21 +901,23 @@ async def update_edge(
         raise HTTPException(status_code=404, detail="Edge not found")
 
     updates = payload.model_dump(exclude_unset=True)
-    if "edge_meta" in updates and updates["edge_meta"] is not None:
-        merged_meta = {**dict(edge.edge_meta or {}), **dict(updates.pop("edge_meta"))}
-        if "slot" in merged_meta:
-            raw_slot = merged_meta.get("slot")
-            if raw_slot is None or str(raw_slot).strip() == "":
-                merged_meta.pop("slot", None)
-            else:
-                norm_slot, slot_err = normalize_edge_slot(raw_slot)
-                if slot_err is not None or norm_slot is None:
-                    raise HTTPException(
-                        status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}"
-                    )
-                merged_meta["slot"] = norm_slot
-        edge.edge_meta = merged_meta
-        flag_modified(edge, "edge_meta")
+    if "edge_meta" in updates:
+        raw_meta = updates.pop("edge_meta")
+        if raw_meta is not None:
+            merged_meta = {**dict(edge.edge_meta or {}), **dict(raw_meta)}
+            if "slot" in merged_meta:
+                raw_slot = merged_meta.get("slot")
+                if raw_slot is None or str(raw_slot).strip() == "":
+                    merged_meta.pop("slot", None)
+                else:
+                    norm_slot, slot_err = normalize_edge_slot(raw_slot)
+                    if slot_err is not None or norm_slot is None:
+                        raise HTTPException(
+                            status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}"
+                        )
+                    merged_meta["slot"] = norm_slot
+            edge.edge_meta = merged_meta
+            flag_modified(edge, "edge_meta")
 
     for field_name, value in updates.items():
         setattr(edge, field_name, value)

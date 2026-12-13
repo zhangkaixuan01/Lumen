@@ -500,12 +500,14 @@ function ChangePasswordCard() {
       return;
     }
 
+    const curToken = useAuthStore.getState().token;
     setSubmitting(true);
     try {
       const res = await changePasswordApi({
         current_password: currentPassword,
         new_password: newPassword,
       });
+      if (!curToken || useAuthStore.getState().token !== curToken) return;
       setSession(res.access_token, res.user);
       setCurrentPassword('');
       setNewPassword('');

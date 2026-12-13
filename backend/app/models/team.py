@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import secrets
+from typing import TYPE_CHECKING
 
 from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.user import User
 
 
 def generate_team_invite_code() -> str:
@@ -34,6 +38,13 @@ class Team(TimestampMixin, Base):
         default=generate_team_invite_code,
     )
 
+    owner: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[owner_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+
 
 class TeamMember(TimestampMixin, Base):
     __tablename__ = "team_members"
@@ -51,3 +62,16 @@ class TeamMember(TimestampMixin, Base):
         String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
     role: Mapped[str] = mapped_column(String(32), default="member", nullable=False)
+
+    team: Mapped[Team] = relationship(
+        "Team",
+        foreign_keys=[team_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    user: Mapped[User] = relationship(
+        "User",
+        foreign_keys=[user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )

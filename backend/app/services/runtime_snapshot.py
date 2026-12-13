@@ -64,6 +64,7 @@ async def build_canvas_runtime_snapshot(
     graph_preloaded: bool = False,
     as_models: bool = False,
     messages_limit: int | None = None,
+    pre_captured_stream_id: str | None = None,
 ) -> dict[str, Any]:
     """Hydrate threads, messages, active/recent AgentRuns, pending confirmations & stream cursor atomically."""
     import app.api.v1.canvases as _canvases_api
@@ -77,7 +78,11 @@ async def build_canvas_runtime_snapshot(
     canvas_id = canvas.id
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     # Capture Redis Stream cursor BEFORE querying DB so zero events published mid-query are missed!
-    latest_stream_id = await _canvases_api.get_latest_stream_id(canvas_id)
+    latest_stream_id = (
+        pre_captured_stream_id
+        if pre_captured_stream_id
+        else await _canvases_api.get_latest_stream_id(canvas_id)
+    )
 
     threads = (
         list(preloaded_threads)

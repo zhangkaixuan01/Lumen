@@ -16,7 +16,8 @@ import math
 import re
 import sys
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -99,12 +100,28 @@ current_audit_handle_var: ContextVar[AuditHandle | None] = ContextVar(
 )
 
 _custom_session_factory: async_sessionmaker[AsyncSession] | None = None
+_VERIFIED_SPEC_VERSION_CACHE: set[tuple[int, str]] = set()
+_SPEC_CACHE_FINALIZED_BINDS: set[int] = set()
+_MAX_VERIFIED_SPEC_VERSION_CACHE = 256
+
+
+def _evict_bind_from_spec_cache(bind_id: int) -> None:
+    _SPEC_CACHE_FINALIZED_BINDS.discard(bind_id)
+    stale = [k for k in _VERIFIED_SPEC_VERSION_CACHE if k[0] == bind_id]
+    for k in stale:
+        _VERIFIED_SPEC_VERSION_CACHE.discard(k)
+
+
+def clear_spec_version_existence_cache() -> None:
+    """Clear cached verified `(bind_id, agent_spec_version_id)` pairs."""
+    _VERIFIED_SPEC_VERSION_CACHE.clear()
 
 
 def set_audit_session_factory(factory: async_sessionmaker[AsyncSession] | None) -> None:
     """Override session factory (primarily for isolated SQLite unit tests)."""
     global _custom_session_factory
     _custom_session_factory = factory
+    clear_spec_version_existence_cache()
 
 
 def _get_active_spec_version_id() -> str | None:
@@ -112,6 +129,42 @@ def _get_active_spec_version_id() -> str | None:
     if sb_mod is not None:
         return sb_mod.get_active_spec_version_id()
     return None
+
+
+async def _resolve_valid_spec_version_id(
+    db: AsyncSession, spec_ver_id: str | None
+) -> str | None:
+    if not spec_ver_id or getattr(UsageAuditLog, "agent_spec_version_id", None) is None:
+        return None
+    clean_id = str(spec_ver_id)
+    bind: Any = None
+    bind_id: int | None = None
+    try:
+        bind = db.get_bind()
+        if bind is not None:
+            bind_id = id(bind)
+    except Exception:
+        bind = None
+        bind_id = None
+    if bind_id is not None and (bind_id, clean_id) in _VERIFIED_SPEC_VERSION_CACHE:
+        return clean_id
+    from app.models.evals import AgentSpecVersion
+
+    exists = await db.scalar(
+        select(AgentSpecVersion.id).where(AgentSpecVersion.id == clean_id)
+    )
+    if not exists:
+        return None
+    resolved = str(exists)
+    if bind_id is not None:
+        if len(_VERIFIED_SPEC_VERSION_CACHE) >= _MAX_VERIFIED_SPEC_VERSION_CACHE:
+            _VERIFIED_SPEC_VERSION_CACHE.clear()
+        _VERIFIED_SPEC_VERSION_CACHE.add((bind_id, resolved))
+        if bind_id not in _SPEC_CACHE_FINALIZED_BINDS:
+            _SPEC_CACHE_FINALIZED_BINDS.add(bind_id)
+            with suppress(TypeError):
+                weakref.finalize(bind, _evict_bind_from_spec_cache, bind_id)
+    return resolved
 
 
 def _get_session_factory() -> async_sessionmaker[AsyncSession]:
@@ -1027,11 +1080,7 @@ async def begin_audit(
     started_mono = time.monotonic()
     clean_parent = str(parent_vendor_task_id).strip()[:128] if parent_vendor_task_id else None
     spec_ver_id = _get_active_spec_version_id()
-    extra_audit_cols: dict[str, Any] = (
-        {"agent_spec_version_id": spec_ver_id}
-        if getattr(UsageAuditLog, "agent_spec_version_id", None) is not None
-        else {}
-    )
+    has_spec_ver_col = getattr(UsageAuditLog, "agent_spec_version_id", None) is not None
 
     audit_id: str | None = None
     try:
@@ -1074,6 +1123,11 @@ async def begin_audit(
                 eff_creds = ctx_creds if ctx_creds is not None else snap.get("user_creds")
                 eff_key_source = key_source or resolve_key_source(
                     prov, category=category, model_id=mid, user_credentials=eff_creds
+                )
+                extra_audit_cols: dict[str, Any] = (
+                    {"agent_spec_version_id": await _resolve_valid_spec_version_id(db, spec_ver_id)}
+                    if has_spec_ver_col
+                    else {}
                 )
                 row = UsageAuditLog(
                     status="running",
@@ -1335,11 +1389,7 @@ async def record_completed_audit(
 
     prov, mid = _split_model_spec(provider, model_id)
     spec_ver_id = _get_active_spec_version_id()
-    extra_audit_cols: dict[str, Any] = (
-        {"agent_spec_version_id": spec_ver_id}
-        if getattr(UsageAuditLog, "agent_spec_version_id", None) is not None
-        else {}
-    )
+    has_spec_ver_col = getattr(UsageAuditLog, "agent_spec_version_id", None) is not None
     try:
         preloaded_snap = _extract_preloaded_snapshots(
             user_id=eff_uid,
@@ -1434,6 +1484,11 @@ async def record_completed_audit(
             eff_creds = ctx_creds if ctx_creds is not None else snap.get("user_creds")
             eff_key_source = key_source or resolve_key_source(
                 prov, category=category, model_id=mid, user_credentials=eff_creds
+            )
+            extra_audit_cols: dict[str, Any] = (
+                {"agent_spec_version_id": await _resolve_valid_spec_version_id(db, spec_ver_id)}
+                if has_spec_ver_col
+                else {}
             )
             row = UsageAuditLog(
                 status=status[:24],

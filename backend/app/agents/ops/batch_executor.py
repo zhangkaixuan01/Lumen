@@ -48,6 +48,13 @@ from app.agents.ops.library_handlers import (
     handle_update_template,
     handle_upsert_character_card,
 )
+from app.agents.ops.ops_catalog import (
+    CANVAS_SETTINGS_OPS,
+    FOLDER_SETTINGS_OPS,
+    IMAGE_STUDIO_PROMPT_MODES,
+    MEDIA_STUDIO_OPS,
+    VALID_IMAGE_PROCESS_MODES,
+)
 from app.agents.ops.serializers import (
     MODALITY_BADGES,
     VALID_GROUP_COLORS,
@@ -166,40 +173,6 @@ def _infer_video_mime_type(
                 return guessed
     return "video/mp4"
 
-MEDIA_STUDIO_OPS = frozenset(
-    {
-        "video_clip",
-        "video_breakdown",
-        "extract_video_frame",
-        "extend_video",
-        "audio_clip",
-        "image_process",
-        "export_rough_cut",
-    }
-)
-IMAGE_STUDIO_PROMPT_MODES = frozenset({"multi_angle", "relight", "erase", "cutout"})
-VALID_IMAGE_PROCESS_MODES = ("split_grid", "crop", "resize", "relight", "multi_angle", "erase", "cutout")
-CANVAS_SETTINGS_OPS = frozenset(
-    {
-        "rename_canvas",
-        "add_comment",
-        "resolve_comment",
-        "reopen_comment",
-        "reply_comment",
-        "upsert_character_card",
-        "delete_character_card",
-        "upsert_production_bible",
-        "apply_template",
-    }
-)
-FOLDER_SETTINGS_OPS = frozenset(
-    {
-        "upsert_character_card",
-        "delete_character_card",
-        "upsert_production_bible",
-        "save_template",
-    }
-)
 EPHEMERAL_TEMPLATE_PARAM_KEYS = (
     "first_frame_url",
     "last_frame_url",
@@ -3243,10 +3216,27 @@ async def _stage_a_and_b_prepare_media(
                 finally:
                     # Kill & reap any timed-out child `ffmpeg` processes BEFORE `TemporaryDirectory` cleanup!
                     if cancel_token.has_active_procs():
-                        await asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)
+                        try:
+                            await asyncio.shield(
+                                asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)
+                            )
+                        except BaseException:
+                            cancel_token.cancel_and_kill_all(0.2)
                     else:
                         cancel_token.cancel_and_kill_all(0.2)
 
+        except asyncio.CancelledError:
+            cancel_token.cancel_and_kill_all(0.2)
+            try:
+                await asyncio.shield(
+                    asyncio.wait_for(
+                        _cleanup_uploaded_keys(deps, [*all_uploaded_keys, *op_uploaded_keys]),
+                        timeout=5.0,
+                    )
+                )
+            except BaseException:
+                pass
+            raise
         except (TimeoutError, subprocess.TimeoutExpired):
             await _cleanup_uploaded_keys(deps, op_uploaded_keys)
             staged_media[idx] = {
@@ -3327,314 +3317,318 @@ async def execute_canvas_ops_batch(
             executable_ops=executable_ops,
             was_in_tx_at_entry=was_in_tx_at_entry,
         )
-        await _refresh_active_node_ids(deps)
 
-    # ---------------- STAGE C: Fast Single Atomic Commit ----------------
-    # Enforce canonical PG lock order: Canvas -> CanvasFolder -> User -> Asset
-    canvas_stmt = (
-        select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
-    )
-    if is_pg and (has_settings_ops or has_folder_settings_ops or has_user_folder_ops):
-        canvas_stmt = canvas_stmt.with_for_update()
-    canvas = await db.scalar(canvas_stmt)
-    if canvas is None:
-        await _cleanup_uploaded_keys(deps, stage_b_uploaded_keys)
-        return {"ok": False, "error": "画布不存在"}
-
-    if is_pg:
-        if canvas.folder_id and has_folder_settings_ops:
-            from app.models.folder import CanvasFolder
-
-            await db.scalar(
-                select(CanvasFolder)
-                .where(CanvasFolder.id == canvas.folder_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        if deps.requester_user_id and has_user_folder_ops:
-            from app.models.user import User
-
-            await db.scalar(
-                select(User)
-                .where(User.id == deps.requester_user_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-
-    all_nodes = list(
-        (
-            await db.scalars(
-                select(CanvasNode)
-                .where(CanvasNode.canvas_id == deps.canvas_id)
-                .order_by(CanvasNode.created_at.asc(), CanvasNode.id.asc())
-                .execution_options(populate_existing=True)
-            )
-        ).all()
-    )
-    all_edges = list(
-        (
-            await db.scalars(
-                select(CanvasEdge)
-                .where(CanvasEdge.canvas_id == deps.canvas_id)
-                .execution_options(populate_existing=True)
-            )
-        ).all()
-    )
-
-    by_id: dict[str, CanvasNode] = {n.id: n for n in all_nodes}
-    edge_by_id: dict[str, CanvasEdge] = {e.id: e for e in all_edges}
-    for nd in all_nodes:
-        deps.aliases.register_node(nd)
     alias_snap = deps.aliases.snapshot()
+    try:
+        if has_media_ops:
+            await _refresh_active_node_ids(deps)
 
-    upserted_nodes: dict[str, CanvasNode] = {}
-    upserted_edges: dict[str, CanvasEdge] = {}
-    removed_node_ids: set[str] = set()
-    removed_edge_ids: set[str] = set()
-    touched_node_ids: list[str] = []
-    results_lines: list[str] = []
-    new_confirmations: list[dict[str, Any]] = []
-    new_changeset_entries: list[dict[str, Any]] = []
-    recorded_group_snapshots: set[str] = set()
-    recorded_push_node_snapshots: set[str] = set()
-    summary_tags: list[str] = []
-    renamed_canvas_title: str | None = None
-    deferred_sse_events: list[tuple[str, CanvasEvent]] = []
-    unused_stage_b_keys: list[str] = []
-    stage_c_created_ids_by_op: dict[int, list[str]] = defaultdict(list)
-    touched_character_cards = False
-    folder_bible_ratio_loaded = False
-    folder_bible_ratio_cache: str | None = None
+        # ---------------- STAGE C: Fast Single Atomic Commit ----------------
+        # Enforce canonical PG lock order: Canvas -> CanvasFolder -> User -> Asset
+        canvas_stmt = (
+            select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
+        )
+        if is_pg and (has_settings_ops or has_folder_settings_ops or has_user_folder_ops):
+            canvas_stmt = canvas_stmt.with_for_update()
+        canvas = await db.scalar(canvas_stmt)
+        if canvas is None:
+            await db.rollback()
+            await _cleanup_uploaded_keys(deps, stage_b_uploaded_keys)
+            return {"ok": False, "error": "画布不存在"}
 
-    def _record_op_node(op_idx: int, nid: str) -> None:
-        if nid not in stage_c_created_ids_by_op[op_idx]:
-            stage_c_created_ids_by_op[op_idx].append(nid)
-
-    async def _get_bible_default_ratio() -> str | None:
-        nonlocal folder_bible_ratio_loaded, folder_bible_ratio_cache
-        c_pb = (canvas.settings or {}).get("production_bible")
-        if isinstance(c_pb, dict):
-            r_c = str(c_pb.get("default_ratio") or "").strip()
-            if r_c:
-                return r_c
-        if canvas.folder_id:
-            if not folder_bible_ratio_loaded:
-                folder_bible_ratio_loaded = True
+        if is_pg:
+            if canvas.folder_id and has_folder_settings_ops:
                 from app.models.folder import CanvasFolder
 
-                fld_pb = await db.get(CanvasFolder, canvas.folder_id)
-                if fld_pb is not None:
-                    f_pb = (fld_pb.settings or {}).get("production_bible")
-                    if isinstance(f_pb, dict):
-                        r_f = str(f_pb.get("default_ratio") or "").strip()
-                        folder_bible_ratio_cache = r_f or None
-            return folder_bible_ratio_cache
-        return None
-
-    def _touch(nid: str) -> None:
-        if nid not in touched_node_ids:
-            touched_node_ids.append(nid)
-
-    def _resolve_node(token: str | None) -> CanvasNode | None:
-        nid = deps.aliases.resolve(token, preferred_ids=deps.selected_node_ids or None)
-        if not nid or nid in removed_node_ids:
-            return None
-        return by_id.get(nid)
-
-    def _record_group_before_once(grp: CanvasNode) -> None:
-        if grp.id not in recorded_group_snapshots:
-            recorded_group_snapshots.add(grp.id)
-            new_changeset_entries.append(
-                {
-                    "kind": "update_group",
-                    "node_id": grp.id,
-                    "title": grp.title,
-                    "before": _node_snapshot(grp),
-                }
-            )
-
-    def _record_pushed_entity_before_once(pnd: CanvasNode) -> None:
-        if is_group_node(pnd):
-            _record_group_before_once(pnd)
-        elif pnd.id not in recorded_push_node_snapshots:
-            recorded_push_node_snapshots.add(pnd.id)
-            new_changeset_entries.append(
-                {
-                    "kind": "move_node",
-                    "node_id": pnd.id,
-                    "title": pnd.title,
-                    "before": _node_snapshot(pnd),
-                }
-            )
-
-    def _sync_group_bounds(grp: CanvasNode, *, push_apart: bool = True) -> None:
-        _record_group_before_once(grp)
-        pushed = _recompute_group_bounds(
-            grp,
-            by_id,
-            push_apart=push_apart,
-            removed_ids=removed_node_ids,
-            on_before_push=_record_pushed_entity_before_once,
-        )
-        upserted_nodes[grp.id] = grp
-        for pnd in pushed:
-            upserted_nodes[pnd.id] = pnd
-
-    def _auto_enroll_derived_node(
-        anchor_src: CanvasNode | None,
-        derived_nd: CanvasNode,
-        placement: str | None,
-    ) -> None:
-        """Auto-enroll branched/derived node into `anchor_src`'s group unless `placement == 'outside_group'`."""
-        pl = (placement or "").strip().lower()
-        if pl == "outside_group" or anchor_src is None or is_group_node(derived_nd):
-            return
-        parent_grp: CanvasNode | None = None
-        if is_group_node(anchor_src):
-            if pl in ("in_group", ""):
-                parent_grp = anchor_src
-        elif pl in ("", "right_of", "below", "left_of", "above"):
-            parent_grp = _find_containing_group(anchor_src.id, all_nodes, removed_node_ids)
-
-        if parent_grp is not None and parent_grp.id not in removed_node_ids:
-            if (parent_grp.config or {}).get("locked"):
-                return
-            _record_group_before_once(parent_grp)
-            gcfg = dict(parent_grp.config or {})
-            mids = list(gcfg.get("member_node_ids") or [])
-            if derived_nd.id not in mids:
-                mids.append(derived_nd.id)
-                gcfg["member_node_ids"] = mids
-                parent_grp.config = gcfg
-                flag_modified(parent_grp, "config")
-                _sync_group_bounds(parent_grp, push_apart=True)
-
-    def _enqueue_comments_sse(comments: list[dict[str, Any]]) -> None:
-        nonlocal deferred_sse_events
-        deferred_sse_events = [
-            ev_pair
-            for ev_pair in deferred_sse_events
-            if ev_pair[1].type != "canvas.comments.updated"
-        ]
-        deferred_sse_events.append(
-            (
-                deps.canvas_id,
-                CanvasEvent(
-                    type="canvas.comments.updated",
-                    canvas_id=deps.canvas_id,
-                    run_id=deps.run_id or None,
-                    thread_id=deps.thread_id,
-                    data={"items": comments},
-                ),
-            )
-        )
-
-    def _create_edge_internal(
-        src_id: str,
-        dst_id: str,
-        *,
-        edge_meta: dict[str, Any] | None = None,
-    ) -> CanvasEdge | None:
-        if src_id == dst_id:
-            return None
-        dup = next(
-            (
-                e
-                for e in all_edges
-                if e.id not in removed_edge_ids
-                and e.source_node_id == src_id
-                and e.target_node_id == dst_id
-            ),
-            None,
-        )
-        if dup is not None:
-            return dup
-        ed = CanvasEdge(
-            id=generate_id("edg"),
-            canvas_id=deps.canvas_id,
-            source_node_id=src_id,
-            target_node_id=dst_id,
-            edge_meta=dict(edge_meta or {}),
-        )
-        db.add(ed)
-        all_edges.append(ed)
-        edge_by_id[ed.id] = ed
-        upserted_edges[ed.id] = ed
-        new_changeset_entries.append({"kind": "create_edge", "edge_id": ed.id})
-        return ed
-
-    stage_c_accessible_tids: set[str] | None = None
-    stage_c_loaded_tids = False
-
-    async def _get_stage_c_accessible_tids() -> set[str] | None:
-        nonlocal stage_c_accessible_tids, stage_c_loaded_tids
-        if not stage_c_loaded_tids:
-            stage_c_loaded_tids = True
-            if deps.requester_user_id:
-                from app.api.v1.teams import get_user_accessible_team_ids
-
-                stage_c_accessible_tids = await get_user_accessible_team_ids(
-                    db, deps.requester_user_id
+                await db.scalar(
+                    select(CanvasFolder)
+                    .where(CanvasFolder.id == canvas.folder_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-        return stage_c_accessible_tids
+            if deps.requester_user_id and has_user_folder_ops:
+                from app.models.user import User
 
-    async def _clear_stale_slot_frame_url_if_matching(
-        src_nd: CanvasNode,
-        dst_nd: CanvasNode,
-        removed_slot: str | None,
-    ) -> None:
-        if removed_slot not in ("first_frame", "last_frame"):
-            return
-        if await _check_node_writable(dst_nd, deps) is not None:
-            return
-        src_out = dict(src_nd.output or {})
-        cand_urls: set[str] = set()
-        for k_u in ("url", "last_frame_url", "thumbnail_url"):
-            u_val = str(src_out.get(k_u) or "").strip()
-            if u_val:
-                cand_urls.add(u_val)
-        for v_item in list(src_out.get("versions") or []):
-            if isinstance(v_item, dict):
-                for k_u in ("url", "last_frame_url", "thumbnail_url"):
-                    u_val = str(v_item.get(k_u) or "").strip()
-                    if u_val:
-                        cand_urls.add(u_val)
-        if not cand_urls:
-            return
-        dcfg = dict(dst_nd.config or {})
-        dparams = dict(dcfg.get("params") or {})
-        pkey = "first_frame_url" if removed_slot == "first_frame" else "last_frame_url"
-        cur_val = str(dparams.get(pkey) or "").strip()
-        if not cur_val or cur_val not in cand_urls:
-            return
-        dst_before = _node_snapshot(dst_nd)
-        dparams.pop(pkey, None)
-        dcfg["params"] = dparams
-        dst_nd.config = dcfg
-        flag_modified(dst_nd, "config")
-        upserted_nodes[dst_nd.id] = dst_nd
-        _touch(dst_nd.id)
-        new_changeset_entries.append(
-            {
-                "kind": "update_node",
-                "node_id": dst_nd.id,
-                "title": dst_nd.title,
-                "before": dst_before,
-            }
+                await db.scalar(
+                    select(User)
+                    .where(User.id == deps.requester_user_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+
+        all_nodes = list(
+            (
+                await db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.canvas_id == deps.canvas_id)
+                    .order_by(CanvasNode.created_at.asc(), CanvasNode.id.asc())
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        all_edges = list(
+            (
+                await db.scalars(
+                    select(CanvasEdge)
+                    .where(CanvasEdge.canvas_id == deps.canvas_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
         )
 
-    batch_create_counts: dict[str, int] = defaultdict(int)
-    for pre_op in executable_ops:
-        if not isinstance(pre_op, dict):
-            continue
-        pre_name = str(pre_op.get("op") or pre_op.get("type") or "").strip().lower()
-        if pre_name == "create_node" and pre_op.get("attachment_index") is None:
-            pre_mod = str(pre_op.get("node_type") or pre_op.get("modality") or "text").strip().lower()
-            if pre_mod in VALID_MODALITIES:
-                batch_create_counts[pre_mod] += 1
-    batch_create_has_video = batch_create_counts.get("video", 0) > 0
+        by_id: dict[str, CanvasNode] = {n.id: n for n in all_nodes}
+        edge_by_id: dict[str, CanvasEdge] = {e.id: e for e in all_edges}
+        for nd in all_nodes:
+            deps.aliases.register_node(nd)
+        alias_snap = deps.aliases.snapshot()
 
-    try:
+        upserted_nodes: dict[str, CanvasNode] = {}
+        upserted_edges: dict[str, CanvasEdge] = {}
+        removed_node_ids: set[str] = set()
+        removed_edge_ids: set[str] = set()
+        touched_node_ids: list[str] = []
+        results_lines: list[str] = []
+        new_confirmations: list[dict[str, Any]] = []
+        new_changeset_entries: list[dict[str, Any]] = []
+        recorded_group_snapshots: set[str] = set()
+        recorded_push_node_snapshots: set[str] = set()
+        summary_tags: list[str] = []
+        renamed_canvas_title: str | None = None
+        deferred_sse_events: list[tuple[str, CanvasEvent]] = []
+        unused_stage_b_keys: list[str] = []
+        stage_c_created_ids_by_op: dict[int, list[str]] = defaultdict(list)
+        touched_character_cards = False
+        folder_bible_ratio_loaded = False
+        folder_bible_ratio_cache: str | None = None
+
+        def _record_op_node(op_idx: int, nid: str) -> None:
+            if nid not in stage_c_created_ids_by_op[op_idx]:
+                stage_c_created_ids_by_op[op_idx].append(nid)
+
+        async def _get_bible_default_ratio() -> str | None:
+            nonlocal folder_bible_ratio_loaded, folder_bible_ratio_cache
+            c_pb = (canvas.settings or {}).get("production_bible")
+            if isinstance(c_pb, dict):
+                r_c = str(c_pb.get("default_ratio") or "").strip()
+                if r_c:
+                    return r_c
+            if canvas.folder_id:
+                if not folder_bible_ratio_loaded:
+                    folder_bible_ratio_loaded = True
+                    from app.models.folder import CanvasFolder
+
+                    fld_pb = await db.get(CanvasFolder, canvas.folder_id)
+                    if fld_pb is not None:
+                        f_pb = (fld_pb.settings or {}).get("production_bible")
+                        if isinstance(f_pb, dict):
+                            r_f = str(f_pb.get("default_ratio") or "").strip()
+                            folder_bible_ratio_cache = r_f or None
+                return folder_bible_ratio_cache
+            return None
+
+        def _touch(nid: str) -> None:
+            if nid not in touched_node_ids:
+                touched_node_ids.append(nid)
+
+        def _resolve_node(token: str | None) -> CanvasNode | None:
+            nid = deps.aliases.resolve(token, preferred_ids=deps.selected_node_ids or None)
+            if not nid or nid in removed_node_ids:
+                return None
+            return by_id.get(nid)
+
+        def _record_group_before_once(grp: CanvasNode) -> None:
+            if grp.id not in recorded_group_snapshots:
+                recorded_group_snapshots.add(grp.id)
+                new_changeset_entries.append(
+                    {
+                        "kind": "update_group",
+                        "node_id": grp.id,
+                        "title": grp.title,
+                        "before": _node_snapshot(grp),
+                    }
+                )
+
+        def _record_pushed_entity_before_once(pnd: CanvasNode) -> None:
+            if is_group_node(pnd):
+                _record_group_before_once(pnd)
+            elif pnd.id not in recorded_push_node_snapshots:
+                recorded_push_node_snapshots.add(pnd.id)
+                new_changeset_entries.append(
+                    {
+                        "kind": "move_node",
+                        "node_id": pnd.id,
+                        "title": pnd.title,
+                        "before": _node_snapshot(pnd),
+                    }
+                )
+
+        def _sync_group_bounds(grp: CanvasNode, *, push_apart: bool = True) -> None:
+            _record_group_before_once(grp)
+            pushed = _recompute_group_bounds(
+                grp,
+                by_id,
+                push_apart=push_apart,
+                removed_ids=removed_node_ids,
+                on_before_push=_record_pushed_entity_before_once,
+            )
+            upserted_nodes[grp.id] = grp
+            for pnd in pushed:
+                upserted_nodes[pnd.id] = pnd
+
+        def _auto_enroll_derived_node(
+            anchor_src: CanvasNode | None,
+            derived_nd: CanvasNode,
+            placement: str | None,
+        ) -> None:
+            """Auto-enroll branched/derived node into `anchor_src`'s group unless `placement == 'outside_group'`."""
+            pl = (placement or "").strip().lower()
+            if pl == "outside_group" or anchor_src is None or is_group_node(derived_nd):
+                return
+            parent_grp: CanvasNode | None = None
+            if is_group_node(anchor_src):
+                if pl in ("in_group", ""):
+                    parent_grp = anchor_src
+            elif pl in ("", "right_of", "below", "left_of", "above"):
+                parent_grp = _find_containing_group(anchor_src.id, all_nodes, removed_node_ids)
+
+            if parent_grp is not None and parent_grp.id not in removed_node_ids:
+                if (parent_grp.config or {}).get("locked"):
+                    return
+                _record_group_before_once(parent_grp)
+                gcfg = dict(parent_grp.config or {})
+                mids = list(gcfg.get("member_node_ids") or [])
+                if derived_nd.id not in mids:
+                    mids.append(derived_nd.id)
+                    gcfg["member_node_ids"] = mids
+                    parent_grp.config = gcfg
+                    flag_modified(parent_grp, "config")
+                    _sync_group_bounds(parent_grp, push_apart=True)
+
+        def _enqueue_comments_sse(comments: list[dict[str, Any]]) -> None:
+            nonlocal deferred_sse_events
+            deferred_sse_events = [
+                ev_pair
+                for ev_pair in deferred_sse_events
+                if ev_pair[1].type != "canvas.comments.updated"
+            ]
+            deferred_sse_events.append(
+                (
+                    deps.canvas_id,
+                    CanvasEvent(
+                        type="canvas.comments.updated",
+                        canvas_id=deps.canvas_id,
+                        run_id=deps.run_id or None,
+                        thread_id=deps.thread_id,
+                        data={"items": comments},
+                    ),
+                )
+            )
+
+        def _create_edge_internal(
+            src_id: str,
+            dst_id: str,
+            *,
+            edge_meta: dict[str, Any] | None = None,
+        ) -> CanvasEdge | None:
+            if src_id == dst_id:
+                return None
+            dup = next(
+                (
+                    e
+                    for e in all_edges
+                    if e.id not in removed_edge_ids
+                    and e.source_node_id == src_id
+                    and e.target_node_id == dst_id
+                ),
+                None,
+            )
+            if dup is not None:
+                return dup
+            ed = CanvasEdge(
+                id=generate_id("edg"),
+                canvas_id=deps.canvas_id,
+                source_node_id=src_id,
+                target_node_id=dst_id,
+                edge_meta=dict(edge_meta or {}),
+            )
+            db.add(ed)
+            all_edges.append(ed)
+            edge_by_id[ed.id] = ed
+            upserted_edges[ed.id] = ed
+            new_changeset_entries.append({"kind": "create_edge", "edge_id": ed.id})
+            return ed
+
+        stage_c_accessible_tids: set[str] | None = None
+        stage_c_loaded_tids = False
+
+        async def _get_stage_c_accessible_tids() -> set[str] | None:
+            nonlocal stage_c_accessible_tids, stage_c_loaded_tids
+            if not stage_c_loaded_tids:
+                stage_c_loaded_tids = True
+                if deps.requester_user_id:
+                    from app.api.v1.teams import get_user_accessible_team_ids
+
+                    stage_c_accessible_tids = await get_user_accessible_team_ids(
+                        db, deps.requester_user_id
+                    )
+            return stage_c_accessible_tids
+
+        async def _clear_stale_slot_frame_url_if_matching(
+            src_nd: CanvasNode,
+            dst_nd: CanvasNode,
+            removed_slot: str | None,
+        ) -> None:
+            if removed_slot not in ("first_frame", "last_frame"):
+                return
+            if await _check_node_writable(dst_nd, deps) is not None:
+                return
+            src_out = dict(src_nd.output or {})
+            cand_urls: set[str] = set()
+            for k_u in ("url", "last_frame_url", "thumbnail_url"):
+                u_val = str(src_out.get(k_u) or "").strip()
+                if u_val:
+                    cand_urls.add(u_val)
+            for v_item in list(src_out.get("versions") or []):
+                if isinstance(v_item, dict):
+                    for k_u in ("url", "last_frame_url", "thumbnail_url"):
+                        u_val = str(v_item.get(k_u) or "").strip()
+                        if u_val:
+                            cand_urls.add(u_val)
+            if not cand_urls:
+                return
+            dcfg = dict(dst_nd.config or {})
+            dparams = dict(dcfg.get("params") or {})
+            pkey = "first_frame_url" if removed_slot == "first_frame" else "last_frame_url"
+            cur_val = str(dparams.get(pkey) or "").strip()
+            if not cur_val or cur_val not in cand_urls:
+                return
+            dst_before = _node_snapshot(dst_nd)
+            dparams.pop(pkey, None)
+            dcfg["params"] = dparams
+            dst_nd.config = dcfg
+            flag_modified(dst_nd, "config")
+            upserted_nodes[dst_nd.id] = dst_nd
+            _touch(dst_nd.id)
+            new_changeset_entries.append(
+                {
+                    "kind": "update_node",
+                    "node_id": dst_nd.id,
+                    "title": dst_nd.title,
+                    "before": dst_before,
+                }
+            )
+
+        batch_create_counts: dict[str, int] = defaultdict(int)
+        for pre_op in executable_ops:
+            if not isinstance(pre_op, dict):
+                continue
+            pre_name = str(pre_op.get("op") or pre_op.get("type") or "").strip().lower()
+            if pre_name == "create_node" and pre_op.get("attachment_index") is None:
+                pre_mod = str(pre_op.get("node_type") or pre_op.get("modality") or "text").strip().lower()
+                if pre_mod in VALID_MODALITIES:
+                    batch_create_counts[pre_mod] += 1
+        batch_create_has_video = batch_create_counts.get("video", 0) > 0
+
         for idx, raw_op in enumerate(executable_ops):
             if not isinstance(raw_op, dict):
                 results_lines.append(f"#{idx + 1} 失败: 操作必须是对象")
@@ -4985,6 +4979,9 @@ async def execute_canvas_ops_batch(
                         "group_color": g_color,
                         "member_node_ids": [m.id for m in member_nodes],
                     },
+                    output={},
+                    summary="",
+                    version=1,
                 )
                 db.add(grp)
                 all_nodes.append(grp)
@@ -5725,6 +5722,7 @@ async def execute_canvas_ops_batch(
                     summary_tags=summary_tags,
                     new_changeset_entries=new_changeset_entries,
                     deferred_sse_events=deferred_sse_events,
+                    stage_b_uploaded_keys=stage_b_uploaded_keys,
                 )
 
             elif op_name == "update_asset":
@@ -6597,6 +6595,7 @@ async def execute_canvas_ops_batch(
                         config=nd_cfg,
                         output=nd_out,
                         summary=nd_summary,
+                        version=1,
                     )
                     db.add(nd)
                     all_nodes.append(nd)
@@ -6666,6 +6665,9 @@ async def execute_canvas_ops_batch(
                             "group_color": g_color,
                             "member_node_ids": [m.id for m in created_media_nodes],
                         },
+                        output={},
+                        summary="",
+                        version=1,
                     )
                     db.add(wrap_grp)
                     all_nodes.append(wrap_grp)
@@ -8633,6 +8635,9 @@ async def execute_canvas_ops_batch(
                             "group_color": "blue",
                             "member_node_ids": [tn.id for tn in tile_nodes],
                         },
+                        output={},
+                        summary="",
+                        version=1,
                     )
                     db.add(sg_grp)
                     all_nodes.append(sg_grp)
@@ -9363,6 +9368,23 @@ async def execute_canvas_ops_batch(
 
         canvas.updated_at = datetime.now(UTC)
         await db.commit()
+    except asyncio.CancelledError:
+        deps.aliases.restore(alias_snap)
+
+        async def _rollback_and_cleanup_on_cancel() -> None:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            await _cleanup_uploaded_keys(deps, stage_b_uploaded_keys)
+
+        try:
+            await asyncio.shield(
+                asyncio.wait_for(_rollback_and_cleanup_on_cancel(), timeout=5.0)
+            )
+        except BaseException:
+            pass
+        raise
     except Exception as exc:
         await db.rollback()
         deps.aliases.restore(alias_snap)

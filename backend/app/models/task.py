@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ForeignKey, Index, Integer, String, Text, desc
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.canvas import Canvas, CanvasNode
+    from app.models.evals import AgentSpecVersion
+    from app.models.thread import Thread
 
 
 class AgentRun(TimestampMixin, Base):
@@ -39,7 +44,28 @@ class AgentRun(TimestampMixin, Base):
     state: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
     tasks: Mapped[list[TaskItem]] = relationship(
-        back_populates="run", cascade="all, delete-orphan"
+        back_populates="run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    canvas: Mapped[Canvas] = relationship(
+        "Canvas",
+        foreign_keys=[canvas_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    thread: Mapped[Thread | None] = relationship(
+        "Thread",
+        foreign_keys=[thread_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    agent_spec_version: Mapped[AgentSpecVersion | None] = relationship(
+        "AgentSpecVersion",
+        foreign_keys=[agent_spec_version_id],
+        lazy="raise",
+        passive_deletes=True,
     )
 
 
@@ -71,4 +97,16 @@ class TaskItem(TimestampMixin, Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
-    run: Mapped[AgentRun] = relationship(back_populates="tasks")
+    run: Mapped[AgentRun] = relationship(back_populates="tasks", lazy="raise")
+    canvas: Mapped[Canvas] = relationship(
+        "Canvas",
+        foreign_keys=[canvas_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    target_node: Mapped[CanvasNode | None] = relationship(
+        "CanvasNode",
+        foreign_keys=[target_node_id],
+        lazy="raise",
+        passive_deletes=True,
+    )

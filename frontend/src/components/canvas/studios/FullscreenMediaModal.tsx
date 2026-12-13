@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { FullscreenTextEditor } from '@/components/canvas/nodes/RichMarkdown';
+import { getModalityIcon } from '@/components/canvas/nodes/shared/nodeConstants';
 import {
   Badge,
   Button,
@@ -45,20 +46,13 @@ import { LAYERS } from '@/lib/layers';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenMediaNode, LumenNode, NodeModality, NodeVersionItem } from '@/types/canvas';
+import type { LumenMediaNode, LumenNode, NodeVersionItem } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
 const EMPTY_VERSIONS: NodeVersionItem[] = [];
 
 type ImageCompareViewMode = 'slider' | 'side_by_side';
 type LoupeViewMode = 'single' | 'slider' | 'side_by_side';
-
-const MODALITY_DOT_COLOR: Record<NodeModality, string> = {
-  text: 'var(--lm-mod-text)',
-  image: 'var(--lm-mod-image)',
-  video: 'var(--lm-mod-video)',
-  audio: 'var(--lm-mod-audio)',
-};
 
 function resolveVersionUrl(ver?: NodeVersionItem | null, fallbackUrl = ''): string {
   return ver?.url || ver?.thumbnail_url || fallbackUrl;
@@ -619,7 +613,7 @@ export function FullscreenMediaModal() {
     >
       {/* Top Bar */}
       <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line bg-shell/95 px-6 py-2.5">
-        {/* Left: Back + Modality Dot + Title + Version Badge */}
+        {/* Left: Back + Modality Icon + Title + Version Badge */}
         <div className="flex min-w-0 items-center gap-2.5">
           <Button
             variant="secondary"
@@ -631,10 +625,15 @@ export function FullscreenMediaModal() {
             <Kbd>Esc</Kbd>
           </Button>
 
-          <span
-            style={{ backgroundColor: MODALITY_DOT_COLOR[node.data.modality] }}
-            className="h-1.5 w-1.5 shrink-0 rounded-full"
-          />
+          {(() => {
+            const HeaderModIcon = getModalityIcon(node.data.modality);
+            return (
+              <HeaderModIcon
+                className="h-3.5 w-3.5 shrink-0 text-fg-muted"
+                strokeWidth={1.75}
+              />
+            );
+          })()}
 
           <span className="max-w-[220px] truncate text-[13px] font-semibold text-fg">
             {node.data.title}

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.canvas import Canvas, CanvasNode
 
 
 class Thread(TimestampMixin, Base):
@@ -27,7 +30,22 @@ class Thread(TimestampMixin, Base):
     )
 
     messages: Mapped[list[Message]] = relationship(
-        back_populates="thread", cascade="all, delete-orphan"
+        back_populates="thread",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    canvas: Mapped[Canvas] = relationship(
+        "Canvas",
+        foreign_keys=[canvas_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    bound_node: Mapped[CanvasNode | None] = relationship(
+        "CanvasNode",
+        foreign_keys=[bound_node_id],
+        lazy="raise",
+        passive_deletes=True,
     )
 
 
@@ -47,4 +65,4 @@ class Message(TimestampMixin, Base):
     attachments: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list, nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
-    thread: Mapped[Thread] = relationship(back_populates="messages")
+    thread: Mapped[Thread] = relationship(back_populates="messages", lazy="raise")

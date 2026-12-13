@@ -40,6 +40,29 @@ export interface CanvasStoreAccessor {
   cleanupDeletedFolderCanvasOnly: (folderId: string) => void;
   loadFolderMemories: (folderId: string) => Promise<unknown>;
   syncActiveFolderMemoriesView: () => void;
+  openCanvasInWorkspace: (
+    canvasId: string,
+    folderContextOrOpts?:
+      | { id: string; name: string }
+      | { redirectOnDenied?: boolean; folderContext?: { id: string; name: string } | null }
+      | null,
+    opts?: { redirectOnDenied?: boolean },
+  ) => Promise<void>;
+  createAndOpenCanvas: (opts?: {
+    title?: string;
+    spaceType?: SpaceType;
+    folderId?: string | null;
+    folderName?: string | null;
+    seedStarterNode?: boolean;
+  }) => Promise<CanvasSummary>;
+}
+
+const REGISTRY_KEY = '__LUMEN_CANVAS_STORE_GETTER__';
+
+function getRegistryHost(): Record<string, unknown> | null {
+  return typeof globalThis !== 'undefined'
+    ? (globalThis as unknown as Record<string, unknown>)
+    : null;
 }
 
 let canvasStoreGetter: (() => CanvasStoreAccessor) | null = null;
@@ -53,8 +76,18 @@ let canvasStoreGetter: (() => CanvasStoreAccessor) | null = null;
  */
 export function registerCanvasStoreAccessor(fn: () => CanvasStoreAccessor): void {
   canvasStoreGetter = fn;
+  if (import.meta.env.DEV) {
+    const host = getRegistryHost();
+    if (host) host[REGISTRY_KEY] = fn;
+  }
 }
 
 export function getCanvasStoreState(): CanvasStoreAccessor | null {
-  return canvasStoreGetter ? canvasStoreGetter() : null;
+  if (canvasStoreGetter) return canvasStoreGetter();
+  if (import.meta.env.DEV) {
+    const host = getRegistryHost();
+    const fallback = host?.[REGISTRY_KEY] as (() => CanvasStoreAccessor) | undefined;
+    if (typeof fallback === 'function') return fallback();
+  }
+  return null;
 }

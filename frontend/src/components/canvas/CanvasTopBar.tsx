@@ -118,6 +118,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
             ? [n.data.pinColor]
             : [];
       for (const c of colors) {
+        if (!Object.prototype.hasOwnProperty.call(PIN_META, c)) continue;
         const list = map.get(c) ?? [];
         list.push(n);
         map.set(c, list);
@@ -573,7 +574,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                       pinBtnRefs.current[color] = el;
                     }}
                     type="button"
-                    title={`${PIN_META[color].label} (${list.length} 个节点)`}
+                    title={`${PIN_META[color]?.label ?? '标记'} (${list.length} 个节点)`}
                     onClick={() => {
                       setCollabOpen(false);
                       setOpenPinGroup((cur) => (cur === color ? null : color));
@@ -584,7 +585,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                         : 'text-fg-muted hover:bg-control hover:text-fg'
                     }`}
                   >
-                    <span className={`h-2 w-2 rounded-full ${PIN_META[color].dot}`} />
+                    <span className={`h-2 w-2 rounded-full ${PIN_META[color]?.dot ?? 'bg-fg-faint'}`} />
                     <span>{list.length}</span>
                   </button>
                 </div>
@@ -783,7 +784,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
             className="lumen-anim-popover-tl fixed w-56 max-w-[calc(100vw-24px)] rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[12px] text-fg shadow-lm-lg select-none"
           >
             <div className="px-2.5 py-1.5 text-[11px] font-semibold text-fg-faint">
-              {PIN_META[openPinGroup].label} ({activePinList.length})
+              {PIN_META[openPinGroup]?.label ?? '标记'} ({activePinList.length})
             </div>
             <div className="max-h-48 space-y-0.5 overflow-y-auto">
               {activePinList.map((nd) => (

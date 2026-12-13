@@ -193,6 +193,35 @@ def _is_disallowed_ip(ip_str: str) -> bool:
     )
 
 
+def _append_endpoint_storage_origins(
+    raw_values: list[str], raw_endpoint: str, bucket: str
+) -> None:
+    clean_bucket = str(bucket or "").strip().strip("/")
+    ep = str(raw_endpoint or "").strip().rstrip("/")
+    if not clean_bucket or not ep:
+        return
+    ep_url = ep if ep.startswith(("http://", "https://")) else f"https://{ep}"
+    try:
+        ep_p = urlparse(ep_url)
+    except ValueError:
+        return
+    host = (ep_p.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return
+    scheme = (ep_p.scheme or "https").lower()
+    if scheme not in ("http", "https"):
+        scheme = "https"
+    ep_path = (ep_p.path or "").rstrip("/")
+    raw_values.append(f"{scheme}://{ep_p.netloc}{ep_path}/{clean_bucket}")
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if not is_ip:
+        raw_values.append(f"{scheme}://{clean_bucket}.{ep_p.netloc}")
+
+
 def _configured_public_storage_origins(storage: StorageProvider | None = None) -> list[str]:
     """Collect configured external object-storage base URLs allowed for internal bucket fetches."""
     raw_values: list[str] = []
@@ -201,6 +230,13 @@ def _configured_public_storage_origins(storage: StorageProvider | None = None) -
             val = str(getattr(storage, attr, "") or "").strip()
             if val:
                 raw_values.append(val)
+        inst_bucket = str(
+            getattr(storage, "bucket", "") or getattr(storage, "bucket_name", "") or ""
+        ).strip()
+        for ep_attr in ("endpoint_url", "endpoint"):
+            ep_val = str(getattr(storage, ep_attr, "") or "").strip()
+            if ep_val and inst_bucket:
+                _append_endpoint_storage_origins(raw_values, ep_val, inst_bucket)
         try:
             probe = storage.get_public_url("__lumen_probe__")
             if probe and probe.endswith("/__lumen_probe__"):
@@ -214,30 +250,31 @@ def _configured_public_storage_origins(storage: StorageProvider | None = None) -
     if s is not None:
         for raw in (
             getattr(s, "storage_public_base_url", ""),
+            getattr(s, "s3_public_base_url", ""),
             getattr(s, "tos_cdn_domain", ""),
-            getattr(s, "tos_endpoint", ""),
             getattr(s, "s3_cdn_domain", ""),
             getattr(s, "oss_cdn_domain", ""),
-            getattr(s, "s3_endpoint_url", ""),
-            getattr(s, "oss_endpoint", ""),
         ):
             raw_values.append(str(raw or ""))
-        tos_bucket = str(getattr(s, "tos_bucket", "") or "").strip()
-        tos_ep = str(getattr(s, "tos_endpoint", "") or "").strip()
-        if tos_bucket and tos_ep:
-            ep_p = urlparse(
-                tos_ep if tos_ep.startswith(("http://", "https://")) else f"https://{tos_ep}"
-            )
-            if ep_p.hostname:
-                raw_values.append(f"{ep_p.scheme or 'https'}://{tos_bucket}.{ep_p.netloc}")
-        oss_bucket = str(getattr(s, "oss_bucket", "") or "").strip()
-        oss_ep = str(getattr(s, "oss_endpoint", "") or "").strip()
-        if oss_bucket and oss_ep:
-            ep_p = urlparse(
-                oss_ep if oss_ep.startswith(("http://", "https://")) else f"https://{oss_ep}"
-            )
-            if ep_p.hostname:
-                raw_values.append(f"{ep_p.scheme or 'https'}://{oss_bucket}.{ep_p.netloc}")
+        _append_endpoint_storage_origins(
+            raw_values,
+            str(getattr(s, "tos_endpoint", "") or ""),
+            str(getattr(s, "tos_bucket", "") or ""),
+        )
+        _append_endpoint_storage_origins(
+            raw_values,
+            str(getattr(s, "oss_endpoint", "") or ""),
+            str(getattr(s, "oss_bucket", "") or ""),
+        )
+        s3_bucket = str(getattr(s, "s3_bucket", "") or "").strip().strip("/")
+        _append_endpoint_storage_origins(
+            raw_values,
+            str(getattr(s, "s3_endpoint_url", "") or ""),
+            s3_bucket,
+        )
+        s3_region = str(getattr(s, "s3_region", "") or "").strip()
+        if s3_bucket and s3_region:
+            raw_values.append(f"https://{s3_bucket}.s3.{s3_region}.amazonaws.com")
 
     candidates: list[str] = []
     for raw in raw_values:

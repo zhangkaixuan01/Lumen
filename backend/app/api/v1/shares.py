@@ -18,7 +18,7 @@ from app.api.deps import (
     has_canvas_access,
     user_display_name,
 )
-from app.core.database import get_db
+from app.core.database import get_db, release_readonly_tx
 from app.core.security import get_current_user
 from app.models.asset import Asset
 from app.models.base import generate_id
@@ -32,7 +32,7 @@ from app.storage.auth import (
     is_internal_storage_url,
     is_storage_object_key_authorized,
 )
-from app.storage.base import StorageObjectTooLargeError
+from app.storage.base import StorageObjectTooLargeError, cleanup_orphan_storage_keys
 
 router = APIRouter(prefix="/canvases", tags=["canvas-shares"])
 
@@ -117,95 +117,35 @@ async def clone_canvas_to_personal(
         cloned_settings.pop("memories", None)
         cloned_settings.pop("comments", None)
 
-    new_canvas = Canvas(
-        user_id=current_user.id,
-        title=f"{src.title} (副本)",
-        description=src.description,
-        space_type="personal",
-        folder_id=None,
-        cover_url=src.cover_url,
-        viewport=dict(src.viewport or {}),
-        settings=cloned_settings,
-    )
-    db.add(new_canvas)
-    await db.flush()
-
-    reception = Thread(canvas_id=new_canvas.id, role="reception_desk", title="主对话")
-    db.add(reception)
-
+    # Pre-allocate target canvas ID upfront so Pass 2 storage copies require ZERO open DB tx!
+    new_canvas_id = generate_id("cvs")
     storage = get_storage_provider()
-    cloned_objects: dict[str, StoredObject] = {}
-    cloned_assets: dict[str, Asset] = {}
 
-    async def _can_clone_storage_key(src_key: str) -> bool:
-        # 1. Caller themselves is authorized to read this storage key
-        if await is_storage_object_key_authorized(
-            src_key,
-            db=db,
-            requester_user_id=current_user.id,
-            canvas_id=src.id,
-            allow_unauthenticated_same_canvas=False,
-        ):
-            return True
+    src_id = src.id
+    src_title = src.title
+    src_description = src.description
+    src_cover_url = src.cover_url
+    src_viewport = dict(src.viewport or {})
+    src_user_id = src.user_id
+    src_space_type = src.space_type
+    src_team_id = src.team_id
+    src_nodes = list(src.nodes)
+    src_edges = list(src.edges)
 
-        # 2. Only publicly shared canvases grant cross-user media cloning beyond caller's own ACL
-        if not is_shared:
-            return False
+    _PARAM_URL_KEYS = (
+        "first_frame_url",
+        "last_frame_url",
+        "reference_image_url",
+        "reference_audio_url",
+        "reference_video_url",
+        "mask_url",
+    )
 
-        key_lower = src_key.lower()
-        # 2a. Media strictly scoped to the shared canvas itself (`canvas/{src.id}/...`)
-        if key_lower.startswith(f"canvas/{src.id.lower()}/"):
-            return True
-
-        # 2b. Personal public canvas: only `src.user_id` could edit it, so owner-scoped uploads
-        #     placed on `src` (`users/{src.user_id}/...`) were legitimately shared by `src.user_id`.
-        if src.space_type == "personal":
-            return bool(src.user_id and key_lower.startswith(f"users/{src.user_id.lower()}/"))
-
-        # 2c. Team public canvas: NEVER impersonate `src.user_id` (other team editors can PATCH
-        #     nodes on `src`). Allow only Assets explicitly bound to `src.id` or saved to `src.team_id`.
-        if src.space_type == "team":
-            matching_assets = (
-                await db.scalars(
-                    select(Asset).where(
-                        or_(
-                            Asset.object_key == src_key,
-                            func.lower(Asset.object_key) == key_lower,
-                        )
-                    )
-                )
-            ).all()
-            for ast in matching_assets:
-                if ast.canvas_id == src.id:
-                    return True
-                ast_meta = dict(ast.meta or {})
-                if (
-                    src.team_id
-                    and ast_meta.get("space_type") == "team"
-                    and bool(ast_meta.get("saved"))
-                    and not ast_meta.get("deleted_from_library")
-                ):
-                    ast_team_id = str(ast_meta.get("team_id") or "").strip() or None
-                    if not ast_team_id and ast.canvas_id:
-                        ast_cvs = await db.get(Canvas, ast.canvas_id)
-                        if (
-                            ast_cvs is not None
-                            and ast_cvs.space_type == "team"
-                            and ast_cvs.team_id
-                        ):
-                            ast_team_id = ast_cvs.team_id
-                    if ast_team_id == src.team_id:
-                        return True
-        return False
-
-    async def _clone_internal_media(
+    def _resolve_internal_src_key(
         raw_url: str | None,
         *,
         object_key: str | None = None,
-        media_type: str = "image",
-        mime_hint: str | None = None,
-        title: str = "",
-    ) -> tuple[StoredObject, Asset] | None:
+    ) -> str | None:
         url_str = str(raw_url or "").strip()
         raw_ok = str(object_key or "").strip()
         url_is_internal = is_internal_storage_url(url_str, storage=storage)
@@ -228,245 +168,446 @@ async def clone_canvas_to_personal(
             return None
         if url_key is not None and ok_key is not None and url_key != ok_key:
             return None
-        src_key = url_key or ok_key
-        if src_key is None:
-            return None
-        if src_key in cloned_objects:
-            return cloned_objects[src_key], cloned_assets[src_key]
+        return url_key or ok_key
 
-        if not await _can_clone_storage_key(src_key):
-            return None
+    # Collect all deduplicated candidate internal media copy specs: src_key -> (media_type, mime_hint, title)
+    candidate_media: dict[str, tuple[str, str | None, str]] = {}
 
-        try:
-            raw_bytes = await storage.get_bytes(src_key, max_bytes=150 * 1024 * 1024)
-        except (StorageObjectTooLargeError, Exception):
-            return None
-        if raw_bytes is None:
-            return None
+    def _register_candidate(
+        raw_url: str | None,
+        *,
+        object_key: str | None = None,
+        media_type: str = "image",
+        mime_hint: str | None = None,
+        title: str = "",
+    ) -> None:
+        sk = _resolve_internal_src_key(raw_url, object_key=object_key)
+        if sk and sk not in candidate_media:
+            candidate_media[sk] = (media_type, mime_hint, title)
 
-        eff_ct = (
-            (mime_hint or "").split(";", 1)[0].strip().lower()
-            or mimetypes.guess_type(src_key)[0]
-            or "application/octet-stream"
-        )
-        dst_key = storage.build_object_key(
-            category=f"canvas/{new_canvas.id}/cloned",
-            filename=Path(src_key).name,
-            content_type=eff_ct,
-        )
-        stored = await storage.put_bytes(raw_bytes, object_key=dst_key, content_type=eff_ct)
-        cloned_asset = Asset(
-            canvas_id=new_canvas.id,
-            media_type=media_type if media_type in ("image", "video", "audio", "text") else "image",
-            storage_provider=stored.provider,
-            object_key=stored.object_key,
-            public_url=stored.public_url,
-            thumbnail_url=stored.thumbnail_url,
-            mime_type=stored.content_type,
-            file_size=stored.size,
-            meta={
-                "user_id": current_user.id,
-                "title": title or Path(src_key).name,
-                "space_type": "personal",
-                "saved": False,
-            },
-        )
-        db.add(cloned_asset)
-        await db.flush()
-        cloned_objects[src_key] = stored
-        cloned_assets[src_key] = cloned_asset
-        return stored, cloned_asset
-
-    if new_canvas.cover_url:
-        cloned_cover = await _clone_internal_media(
-            new_canvas.cover_url, media_type="image", title=f"{src.title} 封面"
-        )
-        if cloned_cover is not None:
-            new_canvas.cover_url = cloned_cover[0].public_url
+    if src_cover_url:
+        _register_candidate(src_cover_url, media_type="image", title=f"{src_title} 封面")
 
     if isinstance(cloned_settings.get("character_cards"), list):
-        remapped_cards = []
         for card in cloned_settings["character_cards"]:
             if not isinstance(card, dict):
-                remapped_cards.append(card)
                 continue
-            card_copy = dict(card)
-            if isinstance(card_copy.get("reference_image_urls"), list):
-                new_ref_urls: list[str] = []
-                for ref_u in card_copy["reference_image_urls"]:
+            if isinstance(card.get("reference_image_urls"), list):
+                for ref_u in card["reference_image_urls"]:
                     if isinstance(ref_u, str) and ref_u.strip():
-                        cl_ref = await _clone_internal_media(
-                            ref_u, media_type="image", title=str(card_copy.get("name") or "角色参考图")
+                        _register_candidate(
+                            ref_u,
+                            media_type="image",
+                            title=str(card.get("name") or "角色参考图"),
                         )
-                        new_ref_urls.append(cl_ref[0].public_url if cl_ref is not None else ref_u)
-                card_copy["reference_image_urls"] = new_ref_urls
-            remapped_cards.append(card_copy)
-        cloned_settings["character_cards"] = remapped_cards
-        new_canvas.settings = cloned_settings
-        flag_modified(new_canvas, "settings")
 
-    id_map: dict[str, str] = {}
-    for sn in src.nodes:
-        prefix = "nod_grp" if (sn.config or {}).get("is_group") else "nod"
-        id_map[sn.id] = generate_id(prefix)
-
-    _PARAM_URL_KEYS = (
-        "first_frame_url",
-        "last_frame_url",
-        "reference_image_url",
-        "reference_audio_url",
-        "reference_video_url",
-        "mask_url",
-    )
-
-    new_nodes: list[CanvasNode] = []
-    for sn in src.nodes:
-        cfg = dict(sn.config or {})
-        if isinstance(cfg.get("member_node_ids"), list):
-            cfg["member_node_ids"] = [
-                id_map[str(x)] for x in cfg["member_node_ids"] if str(x) in id_map
-            ]
-        if isinstance(cfg.get("stacked_node_ids"), list):
-            cfg["stacked_node_ids"] = [id_map.get(str(x), str(x)) for x in cfg["stacked_node_ids"]]
+    for sn in src_nodes:
+        cfg = sn.config if isinstance(sn.config, dict) else {}
         if isinstance(cfg.get("playlist_clips"), list):
-            remapped_clips = []
             for clip in cfg["playlist_clips"]:
-                if isinstance(clip, dict):
-                    c_copy = dict(clip)
-                    if c_copy.get("source_node_id") in id_map:
-                        c_copy["source_node_id"] = id_map[c_copy["source_node_id"]]
-                    if isinstance(c_copy.get("url"), str) and c_copy["url"].strip():
-                        cl_clip = await _clone_internal_media(
-                            c_copy["url"],
-                            media_type="video",
-                            title=str(c_copy.get("title") or sn.title or "片段"),
-                        )
-                        if cl_clip is not None:
-                            c_copy["url"] = cl_clip[0].public_url
-                            if c_copy.get("thumbnail_url") == clip.get("url"):
-                                c_copy["thumbnail_url"] = cl_clip[0].thumbnail_url or cl_clip[0].public_url
-                    if isinstance(c_copy.get("thumbnail_url"), str) and c_copy["thumbnail_url"].strip():
-                        cl_cthumb = await _clone_internal_media(
-                            c_copy["thumbnail_url"], media_type="image", title=f"{sn.title} 缩略图"
-                        )
-                        if cl_cthumb is not None:
-                            c_copy["thumbnail_url"] = cl_cthumb[0].public_url
-                    remapped_clips.append(c_copy)
-            cfg["playlist_clips"] = remapped_clips
+                if not isinstance(clip, dict):
+                    continue
+                orig_clip_url = str(clip.get("url") or "").strip()
+                orig_clip_thumb = str(clip.get("thumbnail_url") or "").strip()
+                if orig_clip_url:
+                    _register_candidate(
+                        orig_clip_url,
+                        media_type="video",
+                        title=str(clip.get("title") or sn.title or "片段"),
+                    )
+                if orig_clip_thumb and orig_clip_thumb != orig_clip_url:
+                    _register_candidate(
+                        orig_clip_thumb,
+                        media_type="image",
+                        title=f"{sn.title} 缩略图",
+                    )
 
         if isinstance(cfg.get("params"), dict):
-            params_copy = dict(cfg["params"])
             for pkey in _PARAM_URL_KEYS:
-                pval = params_copy.get(pkey)
+                pval = cfg["params"].get(pkey)
                 if isinstance(pval, str) and pval.strip():
-                    cl_p = await _clone_internal_media(
-                        pval, media_type="image", title=sn.title or pkey
-                    )
-                    if cl_p is not None:
-                        params_copy[pkey] = cl_p[0].public_url
-            cfg["params"] = params_copy
+                    _register_candidate(pval, media_type="image", title=sn.title or pkey)
 
-        out_copy = dict(sn.output or {})
-        raw_out_url = str(out_copy.get("url") or "").strip()
-        raw_out_key = str(out_copy.get("object_key") or "").strip() or None
-        raw_out_mime = str(out_copy.get("mime_type") or "").strip() or None
+        out_src = sn.output if isinstance(sn.output, dict) else {}
+        raw_out_url = str(out_src.get("url") or "").strip()
+        raw_out_key = str(out_src.get("object_key") or "").strip() or None
+        raw_out_mime = str(out_src.get("mime_type") or "").strip() or None
         if raw_out_url or raw_out_key:
-            cl_main = await _clone_internal_media(
+            _register_candidate(
                 raw_out_url,
                 object_key=raw_out_key,
                 media_type=sn.node_type,
                 mime_hint=raw_out_mime,
                 title=sn.title or sn.node_type,
             )
-            if cl_main is not None:
-                stored_main, asset_main = cl_main
-                out_copy["url"] = stored_main.public_url
-                out_copy["object_key"] = stored_main.object_key
-                out_copy["storage_provider"] = stored_main.provider
-                if "asset_id" in out_copy:
-                    out_copy["asset_id"] = asset_main.id
-                if not out_copy.get("thumbnail_url") or out_copy.get("thumbnail_url") == raw_out_url:
-                    out_copy["thumbnail_url"] = stored_main.thumbnail_url or stored_main.public_url
-        raw_thumb_url = str(out_copy.get("thumbnail_url") or "").strip()
-        if raw_thumb_url and raw_thumb_url != out_copy.get("url"):
-            cl_thumb = await _clone_internal_media(
-                raw_thumb_url, media_type="image", title=f"{sn.title or sn.node_type} 缩略图"
+        raw_thumb_url = str(out_src.get("thumbnail_url") or "").strip()
+        if raw_thumb_url and raw_thumb_url != raw_out_url:
+            _register_candidate(
+                raw_thumb_url,
+                media_type="image",
+                title=f"{sn.title or sn.node_type} 缩略图",
             )
-            if cl_thumb is not None:
-                out_copy["thumbnail_url"] = cl_thumb[0].public_url
-
-        if isinstance(out_copy.get("versions"), list):
-            new_versions = []
-            for ver in out_copy["versions"]:
+        if isinstance(out_src.get("versions"), list):
+            for ver in out_src["versions"]:
                 if not isinstance(ver, dict):
-                    new_versions.append(ver)
                     continue
-                v_copy = dict(ver)
-                v_url = str(v_copy.get("url") or "").strip()
-                v_key = str(v_copy.get("object_key") or "").strip() or None
-                v_mime = str(v_copy.get("mime_type") or raw_out_mime or "").strip() or None
+                v_url = str(ver.get("url") or "").strip()
+                v_key = str(ver.get("object_key") or "").strip() or None
+                v_mime = str(ver.get("mime_type") or raw_out_mime or "").strip() or None
                 if v_url or v_key:
-                    cl_v = await _clone_internal_media(
+                    _register_candidate(
                         v_url,
                         object_key=v_key,
                         media_type=sn.node_type,
                         mime_hint=v_mime,
                         title=sn.title or sn.node_type,
                     )
-                    if cl_v is not None:
-                        v_stored, v_asset = cl_v
-                        v_copy["url"] = v_stored.public_url
-                        v_copy["object_key"] = v_stored.object_key
-                        if "asset_id" in v_copy:
-                            v_copy["asset_id"] = v_asset.id
-                        if not v_copy.get("thumbnail_url") or v_copy.get("thumbnail_url") == v_url:
-                            v_copy["thumbnail_url"] = v_stored.thumbnail_url or v_stored.public_url
-                v_thumb = str(v_copy.get("thumbnail_url") or "").strip()
-                if v_thumb and v_thumb != v_copy.get("url"):
-                    cl_vt = await _clone_internal_media(
-                        v_thumb, media_type="image", title=f"{sn.title or sn.node_type} 缩略图"
+                v_thumb = str(ver.get("thumbnail_url") or "").strip()
+                if v_thumb and v_thumb != v_url:
+                    _register_candidate(
+                        v_thumb,
+                        media_type="image",
+                        title=f"{sn.title or sn.node_type} 缩略图",
                     )
-                    if cl_vt is not None:
-                        v_copy["thumbnail_url"] = cl_vt[0].public_url
-                new_versions.append(v_copy)
-            out_copy["versions"] = new_versions
 
-        nn = CanvasNode(
-            id=id_map[sn.id],
-            canvas_id=new_canvas.id,
-            node_type=sn.node_type,
-            title=sn.title,
-            status=sn.status if sn.status == "done" else "idle",
-            execution_mode=sn.execution_mode,
-            position_x=sn.position_x,
-            position_y=sn.position_y,
-            width=sn.width,
-            height=sn.height,
-            config=cfg,
-            output=out_copy,
-            summary=sn.summary,
-            version=sn.version,
-        )
-        db.add(nn)
-        new_nodes.append(nn)
+    # ── Pass 1 (Read / Authorize): authorize every unique source key before releasing DB tx ──
+    asset_canvas_cache: dict[str, Canvas | None] = {}
 
-    new_edges: list[CanvasEdge] = []
-    for se in src.edges:
-        if se.source_node_id in id_map and se.target_node_id in id_map:
-            ne = CanvasEdge(
-                id=generate_id("edg"),
-                canvas_id=new_canvas.id,
-                source_node_id=id_map[se.source_node_id],
-                target_node_id=id_map[se.target_node_id],
-                source_handle=se.source_handle,
-                target_handle=se.target_handle,
-                edge_meta=dict(se.edge_meta or {}),
+    async def _can_clone_storage_key(src_key: str) -> bool:
+        # 1. Caller themselves is authorized to read this storage key
+        if await is_storage_object_key_authorized(
+            src_key,
+            db=db,
+            requester_user_id=current_user.id,
+            canvas_id=src_id,
+            allow_unauthenticated_same_canvas=False,
+        ):
+            return True
+
+        # 2. Only publicly shared canvases grant cross-user media cloning beyond caller's own ACL
+        if not is_shared:
+            return False
+
+        key_lower = src_key.lower()
+        # 2a. Media strictly scoped to the shared canvas itself (`canvas/{src_id}/...`)
+        if key_lower.startswith(f"canvas/{src_id.lower()}/"):
+            return True
+
+        # 2b. Personal public canvas: only `src_user_id` could edit it, so owner-scoped uploads
+        #     placed on `src` (`users/{src_user_id}/...`) were legitimately shared by `src_user_id`.
+        if src_space_type == "personal":
+            return bool(src_user_id and key_lower.startswith(f"users/{src_user_id.lower()}/"))
+
+        # 2c. Team public canvas: NEVER impersonate `src_user_id` (other team editors can PATCH
+        #     nodes on `src`). Allow only Assets explicitly bound to `src_id` or saved to `src_team_id`.
+        if src_space_type == "team":
+            matching_assets = (
+                await db.scalars(
+                    select(Asset).where(
+                        or_(
+                            Asset.object_key == src_key,
+                            func.lower(Asset.object_key) == key_lower,
+                        )
+                    )
+                )
+            ).all()
+            for ast in matching_assets:
+                if ast.canvas_id == src_id:
+                    return True
+                ast_meta = dict(ast.meta or {})
+                if (
+                    src_team_id
+                    and ast_meta.get("space_type") == "team"
+                    and bool(ast_meta.get("saved"))
+                    and not ast_meta.get("deleted_from_library")
+                ):
+                    ast_team_id = str(ast_meta.get("team_id") or "").strip() or None
+                    if not ast_team_id and ast.canvas_id:
+                        if ast.canvas_id not in asset_canvas_cache:
+                            asset_canvas_cache[ast.canvas_id] = await db.get(Canvas, ast.canvas_id)
+                        ast_cvs = asset_canvas_cache[ast.canvas_id]
+                        if (
+                            ast_cvs is not None
+                            and ast_cvs.space_type == "team"
+                            and ast_cvs.team_id
+                        ):
+                            ast_team_id = ast_cvs.team_id
+                    if ast_team_id == src_team_id:
+                        return True
+        return False
+
+    key_auth_map: dict[str, bool] = {}
+    for src_key in candidate_media:
+        key_auth_map[src_key] = await _can_clone_storage_key(src_key)
+
+    # Release idle read-only DB transaction BEFORE any multi-file storage I/O (P1-11).
+    await release_readonly_tx(db)
+
+    # ── Pass 2 (Tx-Free Storage Copy) + Pass 3 (Short Atomic Write Tx) ──
+    uploaded_dst_keys: list[str] = []
+    # src_key -> (StoredObject, pre_allocated_asset_id, normalized_media_type, title)
+    cloned_media_map: dict[str, tuple[StoredObject, str, str, str]] = {}
+
+    def _lookup_cloned(
+        raw_url: str | None,
+        *,
+        object_key: str | None = None,
+    ) -> tuple[StoredObject, str] | None:
+        sk = _resolve_internal_src_key(raw_url, object_key=object_key)
+        if sk is None or sk not in cloned_media_map:
+            return None
+        stored_obj, asset_id, _mtype, _mtitle = cloned_media_map[sk]
+        return stored_obj, asset_id
+
+    try:
+        # Pass 2: strictly tx-free storage copies
+        for src_key, (mtype, mime_hint, mtitle) in candidate_media.items():
+            if not key_auth_map.get(src_key, False):
+                continue
+            try:
+                raw_bytes = await storage.get_bytes(src_key, max_bytes=150 * 1024 * 1024)
+            except (StorageObjectTooLargeError, Exception):
+                continue
+            if raw_bytes is None:
+                continue
+
+            eff_ct = (
+                (mime_hint or "").split(";", 1)[0].strip().lower()
+                or mimetypes.guess_type(src_key)[0]
+                or "application/octet-stream"
             )
-            db.add(ne)
-            new_edges.append(ne)
+            dst_key = storage.build_object_key(
+                category=f"canvas/{new_canvas_id}/cloned",
+                filename=Path(src_key).name,
+                content_type=eff_ct,
+            )
+            stored = await storage.put_bytes(raw_bytes, object_key=dst_key, content_type=eff_ct)
+            uploaded_dst_keys.append(stored.object_key)
+            cloned_media_map[src_key] = (
+                stored,
+                generate_id("ast"),
+                mtype if mtype in ("image", "video", "audio", "text") else "image",
+                mtitle or Path(src_key).name,
+            )
 
-    await db.commit()
-    await db.refresh(new_canvas)
+        # Build cloned Canvas, settings, Nodes & Edges in memory using Pass 2 results
+        new_cover_url = src_cover_url
+        if new_cover_url:
+            cloned_cover = _lookup_cloned(new_cover_url)
+            if cloned_cover is not None:
+                new_cover_url = cloned_cover[0].public_url
+
+        if isinstance(cloned_settings.get("character_cards"), list):
+            remapped_cards = []
+            for card in cloned_settings["character_cards"]:
+                if not isinstance(card, dict):
+                    remapped_cards.append(card)
+                    continue
+                card_copy = dict(card)
+                if isinstance(card_copy.get("reference_image_urls"), list):
+                    new_ref_urls: list[str] = []
+                    for ref_u in card_copy["reference_image_urls"]:
+                        if isinstance(ref_u, str) and ref_u.strip():
+                            cl_ref = _lookup_cloned(ref_u)
+                            new_ref_urls.append(cl_ref[0].public_url if cl_ref is not None else ref_u)
+                    card_copy["reference_image_urls"] = new_ref_urls
+                remapped_cards.append(card_copy)
+            cloned_settings["character_cards"] = remapped_cards
+
+        id_map: dict[str, str] = {}
+        for sn in src_nodes:
+            prefix = "nod_grp" if (sn.config or {}).get("is_group") else "nod"
+            id_map[sn.id] = generate_id(prefix)
+
+        new_nodes: list[CanvasNode] = []
+        for sn in src_nodes:
+            cfg = dict(sn.config or {})
+            if isinstance(cfg.get("member_node_ids"), list):
+                cfg["member_node_ids"] = [
+                    id_map[str(x)] for x in cfg["member_node_ids"] if str(x) in id_map
+                ]
+            if isinstance(cfg.get("stacked_node_ids"), list):
+                cfg["stacked_node_ids"] = [
+                    id_map.get(str(x), str(x)) for x in cfg["stacked_node_ids"]
+                ]
+            if isinstance(cfg.get("playlist_clips"), list):
+                remapped_clips = []
+                for clip in cfg["playlist_clips"]:
+                    if isinstance(clip, dict):
+                        c_copy = dict(clip)
+                        if c_copy.get("source_node_id") in id_map:
+                            c_copy["source_node_id"] = id_map[c_copy["source_node_id"]]
+                        orig_clip_url = str(clip.get("url") or "").strip()
+                        orig_clip_thumb = str(clip.get("thumbnail_url") or "").strip()
+                        if orig_clip_url:
+                            cl_clip = _lookup_cloned(orig_clip_url)
+                            if cl_clip is not None:
+                                c_copy["url"] = cl_clip[0].public_url
+                                if orig_clip_thumb == orig_clip_url:
+                                    c_copy["thumbnail_url"] = (
+                                        cl_clip[0].thumbnail_url or cl_clip[0].public_url
+                                    )
+                        if orig_clip_thumb and orig_clip_thumb != orig_clip_url:
+                            cl_cthumb = _lookup_cloned(orig_clip_thumb)
+                            if cl_cthumb is not None:
+                                c_copy["thumbnail_url"] = cl_cthumb[0].public_url
+                        remapped_clips.append(c_copy)
+                cfg["playlist_clips"] = remapped_clips
+
+            if isinstance(cfg.get("params"), dict):
+                params_copy = dict(cfg["params"])
+                for pkey in _PARAM_URL_KEYS:
+                    pval = params_copy.get(pkey)
+                    if isinstance(pval, str) and pval.strip():
+                        cl_p = _lookup_cloned(pval)
+                        if cl_p is not None:
+                            params_copy[pkey] = cl_p[0].public_url
+                cfg["params"] = params_copy
+
+            out_copy = dict(sn.output or {})
+            raw_out_url = str(out_copy.get("url") or "").strip()
+            raw_out_key = str(out_copy.get("object_key") or "").strip() or None
+            if raw_out_url or raw_out_key:
+                cl_main = _lookup_cloned(raw_out_url, object_key=raw_out_key)
+                if cl_main is not None:
+                    stored_main, asset_main_id = cl_main
+                    out_copy["url"] = stored_main.public_url
+                    out_copy["object_key"] = stored_main.object_key
+                    out_copy["storage_provider"] = stored_main.provider
+                    if "asset_id" in out_copy:
+                        out_copy["asset_id"] = asset_main_id
+                    if (
+                        not out_copy.get("thumbnail_url")
+                        or out_copy.get("thumbnail_url") == raw_out_url
+                    ):
+                        out_copy["thumbnail_url"] = (
+                            stored_main.thumbnail_url or stored_main.public_url
+                        )
+            raw_thumb_url = str(out_copy.get("thumbnail_url") or "").strip()
+            if raw_thumb_url and raw_thumb_url != out_copy.get("url"):
+                cl_thumb = _lookup_cloned(raw_thumb_url)
+                if cl_thumb is not None:
+                    out_copy["thumbnail_url"] = cl_thumb[0].public_url
+
+            if isinstance(out_copy.get("versions"), list):
+                new_versions = []
+                for ver in out_copy["versions"]:
+                    if not isinstance(ver, dict):
+                        new_versions.append(ver)
+                        continue
+                    v_copy = dict(ver)
+                    v_url = str(v_copy.get("url") or "").strip()
+                    v_key = str(v_copy.get("object_key") or "").strip() or None
+                    if v_url or v_key:
+                        cl_v = _lookup_cloned(v_url, object_key=v_key)
+                        if cl_v is not None:
+                            v_stored, v_asset_id = cl_v
+                            v_copy["url"] = v_stored.public_url
+                            v_copy["object_key"] = v_stored.object_key
+                            if "asset_id" in v_copy:
+                                v_copy["asset_id"] = v_asset_id
+                            if (
+                                not v_copy.get("thumbnail_url")
+                                or v_copy.get("thumbnail_url") == v_url
+                            ):
+                                v_copy["thumbnail_url"] = (
+                                    v_stored.thumbnail_url or v_stored.public_url
+                                )
+                    v_thumb = str(v_copy.get("thumbnail_url") or "").strip()
+                    if v_thumb and v_thumb != v_copy.get("url"):
+                        cl_vt = _lookup_cloned(v_thumb)
+                        if cl_vt is not None:
+                            v_copy["thumbnail_url"] = cl_vt[0].public_url
+                    new_versions.append(v_copy)
+                out_copy["versions"] = new_versions
+
+            nn = CanvasNode(
+                id=id_map[sn.id],
+                canvas_id=new_canvas_id,
+                node_type=sn.node_type,
+                title=sn.title,
+                status=sn.status if sn.status == "done" else "idle",
+                execution_mode=sn.execution_mode,
+                position_x=sn.position_x,
+                position_y=sn.position_y,
+                width=sn.width,
+                height=sn.height,
+                config=cfg,
+                output=out_copy,
+                summary=sn.summary,
+                version=sn.version,
+            )
+            new_nodes.append(nn)
+
+        new_edges: list[CanvasEdge] = []
+        for se in src_edges:
+            if se.source_node_id in id_map and se.target_node_id in id_map:
+                ne = CanvasEdge(
+                    id=generate_id("edg"),
+                    canvas_id=new_canvas_id,
+                    source_node_id=id_map[se.source_node_id],
+                    target_node_id=id_map[se.target_node_id],
+                    source_handle=se.source_handle,
+                    target_handle=se.target_handle,
+                    edge_meta=dict(se.edge_meta or {}),
+                )
+                new_edges.append(ne)
+
+        # Pass 3: Short Atomic Write Tx inserting Canvas -> Thread/Assets/Nodes -> Edges
+        new_canvas = Canvas(
+            id=new_canvas_id,
+            user_id=current_user.id,
+            title=f"{src_title} (副本)",
+            description=src_description,
+            space_type="personal",
+            folder_id=None,
+            cover_url=new_cover_url,
+            viewport=src_viewport,
+            settings=cloned_settings,
+        )
+        db.add(new_canvas)
+        await db.flush()
+
+        reception = Thread(canvas_id=new_canvas_id, role="reception_desk", title="主对话")
+        db.add(reception)
+
+        for stored_obj, asset_id, mtype, mtitle in cloned_media_map.values():
+            db.add(
+                Asset(
+                    id=asset_id,
+                    canvas_id=new_canvas_id,
+                    media_type=mtype,
+                    storage_provider=stored_obj.provider,
+                    object_key=stored_obj.object_key,
+                    public_url=stored_obj.public_url,
+                    thumbnail_url=stored_obj.thumbnail_url,
+                    mime_type=stored_obj.content_type,
+                    file_size=stored_obj.size,
+                    meta={
+                        "user_id": current_user.id,
+                        "title": mtitle,
+                        "space_type": "personal",
+                        "saved": False,
+                    },
+                )
+            )
+        for nn in new_nodes:
+            db.add(nn)
+        await db.flush()
+        for ne in new_edges:
+            db.add(ne)
+
+        await db.commit()
+    except BaseException:
+        try:
+            await db.rollback()
+        except BaseException:
+            pass
+        if uploaded_dst_keys:
+            await cleanup_orphan_storage_keys(storage, uploaded_dst_keys)
+        raise
+
+    await db.refresh(new_canvas, attribute_names=["created_at", "updated_at"])
 
     return CanvasRead(
         id=new_canvas.id,

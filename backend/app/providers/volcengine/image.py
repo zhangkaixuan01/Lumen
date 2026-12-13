@@ -391,7 +391,7 @@ class VolcengineImageProvider(ImageGenProvider):
 
         # --- Branch 1: Layer Decomposition Mode ---
         if req.layer_decomposition:
-            ref_urls = [u for u in req.reference_image_urls if str(u or "").strip()]
+            ref_urls = [str(u).strip() for u in req.reference_image_urls if str(u or "").strip()]
             if len(ref_urls) != 1:
                 raise ValueError(
                     f"图层拆解模式（layer_decomposition）需要且仅支持 1 张 PNG/JPEG 参考图，当前传入了 {len(ref_urls)} 张。"
@@ -438,15 +438,18 @@ class VolcengineImageProvider(ImageGenProvider):
             req.ratio,
             model_id=req.model_id,
         )
-        ref_urls = [u for u in req.reference_image_urls if str(u or "").strip()]
-        if req.mask_image_url:
-            if req.mask_image_url in ref_urls:
-                ref_urls.remove(req.mask_image_url)
-            if len(ref_urls) < 10:
-                if ref_urls:
-                    ref_urls.insert(1, req.mask_image_url)
-                else:
-                    ref_urls.append(req.mask_image_url)
+        ref_urls = [str(u).strip() for u in req.reference_image_urls if str(u or "").strip()]
+        clean_mask_url = str(req.mask_image_url or "").strip()
+        if clean_mask_url:
+            ref_urls = [u for u in ref_urls if u != clean_mask_url]
+            if len(ref_urls) >= 10:
+                raise ValueError(
+                    "Seedream supports at most 10 reference images (including mask image)."
+                )
+            if ref_urls:
+                ref_urls.insert(1, clean_mask_url)
+            else:
+                ref_urls.append(clean_mask_url)
         if len(ref_urls) > 10:
             raise ValueError("Seedream supports at most 10 reference images.")
 

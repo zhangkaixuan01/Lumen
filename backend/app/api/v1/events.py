@@ -225,6 +225,16 @@ async def subscribe_canvas_events(
                 continue
             if ptype == "canvas.access.revoked":
                 if _is_access_revoked_for_user(payload.get("data"), user_id):
+                    # Verify live DB access before honoring `canvas.access.revoked` so historical
+                    # 24h stream replays never kick re-invited / re-authorized users (P2-11).
+                    try:
+                        still_ok = await _has_live_canvas_access(
+                            db_dep, canvas_id, user_id, token_payload=token_payload
+                        )
+                    except Exception:
+                        still_ok = False
+                    if still_ok:
+                        continue
                     data_str = json.dumps(payload, ensure_ascii=False)
                     clean_eid = str(event_id or "").replace("\r", "").replace("\n", "").strip()
                     if clean_eid:

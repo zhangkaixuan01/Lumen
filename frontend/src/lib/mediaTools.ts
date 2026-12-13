@@ -4,6 +4,7 @@
  * Brush Mask Composite, and Video Frame Capture even in offline/local sandbox mode.
  */
 
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import type { LumenMediaNode, LumenNode, NodeModality } from '@/types/canvas';
 
 const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'svg', 'gif']);
@@ -82,13 +83,20 @@ export async function cropImageToFile(
   filename = 'cropped.png',
 ): Promise<File> {
   const img = await loadImageElement(url);
-  const natW = img.naturalWidth || img.width || 1024;
-  const natH = img.naturalHeight || img.height || 1024;
+  const natW = Math.max(1, img.naturalWidth || img.width || 1024);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1024);
 
-  const sx = Math.max(0, Math.round(normRect.x * natW));
-  const sy = Math.max(0, Math.round(normRect.y * natH));
-  const sw = Math.max(16, Math.min(natW - sx, Math.round(normRect.w * natW)));
-  const sh = Math.max(16, Math.min(natH - sy, Math.round(normRect.h * natH)));
+  const nx = Number.isFinite(normRect.x) ? Math.max(0, Math.min(1, normRect.x)) : 0;
+  const ny = Number.isFinite(normRect.y) ? Math.max(0, Math.min(1, normRect.y)) : 0;
+  const nw = Number.isFinite(normRect.w) ? Math.max(0, Math.min(1, normRect.w)) : 1;
+  const nh = Number.isFinite(normRect.h) ? Math.max(0, Math.min(1, normRect.h)) : 1;
+
+  const sx = Math.max(0, Math.min(natW - 1, Math.round(nx * natW)));
+  const sy = Math.max(0, Math.min(natH - 1, Math.round(ny * natH)));
+  const maxW = Math.max(1, natW - sx);
+  const maxH = Math.max(1, natH - sy);
+  const sw = Math.min(maxW, Math.max(Math.min(16, maxW), Math.round(nw * natW)));
+  const sh = Math.min(maxH, Math.max(Math.min(16, maxH), Math.round(nh * natH)));
 
   const cvs = document.createElement('canvas');
   cvs.width = sw;
@@ -108,24 +116,26 @@ export async function splitGridImageToFiles(
   cols: number,
   baseTitle = '宫格切片',
 ): Promise<{ file: File; row: number; col: number; label: string }[]> {
+  const safeRows = Number.isFinite(rows) && rows >= 1 ? Math.min(16, Math.floor(rows)) : 1;
+  const safeCols = Number.isFinite(cols) && cols >= 1 ? Math.min(16, Math.floor(cols)) : 1;
   const img = await loadImageElement(url);
-  const natW = img.naturalWidth || img.width || 1080;
-  const natH = img.naturalHeight || img.height || 1080;
-  const cellW = Math.floor(natW / cols);
-  const cellH = Math.floor(natH / rows);
+  const natW = Math.max(1, img.naturalWidth || img.width || 1080);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1080);
+  const cellW = Math.max(1, Math.floor(natW / safeCols));
+  const cellH = Math.max(1, Math.floor(natH / safeRows));
 
   const out: { file: File; row: number; col: number; label: string }[] = [];
-  for (let r = 0; r < rows; r += 1) {
-    for (let c = 0; c < cols; c += 1) {
+  for (let r = 0; r < safeRows; r += 1) {
+    for (let c = 0; c < safeCols; c += 1) {
       const cvs = document.createElement('canvas');
-      cvs.width = Math.max(16, cellW);
-      cvs.height = Math.max(16, cellH);
+      cvs.width = Math.max(1, cellW);
+      cvs.height = Math.max(1, cellH);
       const ctx = cvs.getContext('2d');
       if (!ctx) continue;
-      ctx.drawImage(img, c * cellW, r * cellH, cellW, cellH, 0, 0, cellW, cellH);
-      const idx = r * cols + c + 1;
+      ctx.drawImage(img, c * cellW, r * cellH, cellW, cellH, 0, 0, cvs.width, cvs.height);
+      const idx = r * safeCols + c + 1;
       const label = `${baseTitle} #${String(idx).padStart(2, '0')}`;
-      const file = await canvasToPngFile(cvs, `grid_${rows}x${cols}_${idx}.png`);
+      const file = await canvasToPngFile(cvs, `grid_${safeRows}x${safeCols}_${idx}.png`);
       out.push({ file, row: r, col: c, label });
     }
   }
@@ -147,8 +157,20 @@ export async function relightImageToFile(
   filename = 'relit.png',
 ): Promise<File> {
   const img = await loadImageElement(url);
-  const w = img.naturalWidth || img.width || 1024;
-  const h = img.naturalHeight || img.height || 1024;
+  const w = Math.max(1, img.naturalWidth || img.width || 1024);
+  const h = Math.max(1, img.naturalHeight || img.height || 1024);
+
+  const safeLightX = Number.isFinite(opts.lightX) ? Math.max(0, Math.min(1, opts.lightX)) : 0.5;
+  const safeLightY = Number.isFinite(opts.lightY) ? Math.max(0, Math.min(1, opts.lightY)) : 0.5;
+  const safeBrightness = Number.isFinite(opts.brightness)
+    ? Math.max(0.1, Math.min(3, opts.brightness))
+    : 1;
+  const safeWarmth = Number.isFinite(opts.warmth)
+    ? Math.max(-100, Math.min(100, opts.warmth))
+    : 0;
+  const safeRimLight = Number.isFinite(opts.rimLight)
+    ? Math.max(0, Math.min(100, opts.rimLight))
+    : 0;
 
   const cvs = document.createElement('canvas');
   cvs.width = w;
@@ -156,18 +178,21 @@ export async function relightImageToFile(
   const ctx = cvs.getContext('2d');
   if (!ctx) throw new Error('浏览器不支持 2D Canvas');
 
-  ctx.filter = `brightness(${opts.brightness}) contrast(${1 + opts.rimLight * 0.0018})`;
+  ctx.filter = `brightness(${safeBrightness}) contrast(${1 + safeRimLight * 0.0018})`;
   ctx.drawImage(img, 0, 0, w, h);
   ctx.filter = 'none';
 
   // Directional spotlight + shadow falloff
-  const lx = opts.lightX * w;
-  const ly = opts.lightY * h;
-  const radius = Math.hypot(w, h) * 0.88;
+  const lx = safeLightX * w;
+  const ly = safeLightY * h;
+  const radius = Math.max(1, Math.hypot(w, h) * 0.88);
 
-  const warmR = opts.warmth >= 0 ? 255 : Math.round(255 + opts.warmth * 0.6);
-  const warmG = opts.warmth >= 0 ? Math.round(240 - opts.warmth * 0.25) : Math.round(245 + opts.warmth * 0.15);
-  const warmB = opts.warmth >= 0 ? Math.round(210 - opts.warmth * 0.9) : 255;
+  const warmR = safeWarmth >= 0 ? 255 : Math.round(255 + safeWarmth * 0.6);
+  const warmG =
+    safeWarmth >= 0
+      ? Math.round(240 - safeWarmth * 0.25)
+      : Math.round(245 + safeWarmth * 0.15);
+  const warmB = safeWarmth >= 0 ? Math.round(210 - safeWarmth * 0.9) : 255;
 
   const spot = ctx.createRadialGradient(lx, ly, radius * 0.04, lx, ly, radius);
   spot.addColorStop(0, `rgba(${warmR}, ${warmG}, ${warmB}, 0.42)`);
@@ -178,8 +203,8 @@ export async function relightImageToFile(
   ctx.fillStyle = spot;
   ctx.fillRect(0, 0, w, h);
 
-  if (opts.rimLight > 5) {
-    const rimAlpha = (opts.rimLight / 100) * 0.35;
+  if (safeRimLight > 5) {
+    const rimAlpha = (safeRimLight / 100) * 0.35;
     const rim = ctx.createRadialGradient(w * 0.5, h * 0.5, radius * 0.25, w * 0.5, h * 0.5, radius * 0.72);
     rim.addColorStop(0, 'rgba(255,255,255,0)');
     rim.addColorStop(1, `rgba(${warmR}, ${warmG}, ${warmB}, ${rimAlpha.toFixed(2)})`);
@@ -202,8 +227,12 @@ export async function resizeImageToFile(
   filename = 'resized.png',
 ): Promise<File> {
   const img = await loadImageElement(url);
-  const w = Math.max(16, Math.min(4096, Math.round(targetW)));
-  const h = Math.max(16, Math.min(4096, Math.round(targetH)));
+  const fallbackW = img.naturalWidth || img.width || 1024;
+  const fallbackH = img.naturalHeight || img.height || 1024;
+  const rawW = Number.isFinite(targetW) && targetW > 0 ? targetW : fallbackW;
+  const rawH = Number.isFinite(targetH) && targetH > 0 ? targetH : fallbackH;
+  const w = Math.max(16, Math.min(4096, Math.round(rawW)));
+  const h = Math.max(16, Math.min(4096, Math.round(rawH)));
   const cvs = document.createElement('canvas');
   cvs.width = w;
   cvs.height = h;
@@ -330,10 +359,15 @@ export async function exportRegionBinaryMaskFile(
   const clampInt = (min: number, max: number, val: number) =>
     Math.max(min, Math.min(max, val));
 
-  const x0 = clampInt(0, 100, Math.round(regionNorm.x * 100));
-  const y0 = clampInt(0, 100, Math.round(regionNorm.y * 100));
-  const x1 = clampInt(x0, 100, Math.round((regionNorm.x + regionNorm.w) * 100));
-  const y1 = clampInt(y0, 100, Math.round((regionNorm.y + regionNorm.h) * 100));
+  const safeRx = Number.isFinite(regionNorm.x) ? Math.max(0, Math.min(1, regionNorm.x)) : 0;
+  const safeRy = Number.isFinite(regionNorm.y) ? Math.max(0, Math.min(1, regionNorm.y)) : 0;
+  const safeRw = Number.isFinite(regionNorm.w) ? Math.max(0, Math.min(1, regionNorm.w)) : 1;
+  const safeRh = Number.isFinite(regionNorm.h) ? Math.max(0, Math.min(1, regionNorm.h)) : 1;
+
+  const x0 = clampInt(0, 100, Math.round(safeRx * 100));
+  const y0 = clampInt(0, 100, Math.round(safeRy * 100));
+  const x1 = clampInt(x0, 100, Math.round((safeRx + safeRw) * 100));
+  const y1 = clampInt(y0, 100, Math.round((safeRy + safeRh) * 100));
   const bboxPct = { x0, y0, x1, y1 };
 
   let w = 1024;
@@ -397,10 +431,10 @@ export async function exportRegionBinaryMaskFile(
     ctx.lineCap = 'round';
     ctx.stroke();
   } else {
-    const rx = Math.max(0, Math.min(w - 1, Math.round(regionNorm.x * w)));
-    const ry = Math.max(0, Math.min(h - 1, Math.round(regionNorm.y * h)));
-    const rw = Math.max(1, Math.min(w - rx, Math.round(regionNorm.w * w)));
-    const rh = Math.max(1, Math.min(h - ry, Math.round(regionNorm.h * h)));
+    const rx = Math.max(0, Math.min(w - 1, Math.round(safeRx * w)));
+    const ry = Math.max(0, Math.min(h - 1, Math.round(safeRy * h)));
+    const rw = Math.max(1, Math.min(w - rx, Math.round(safeRw * w)));
+    const rh = Math.max(1, Math.min(h - ry, Math.round(safeRh * h)));
     ctx.fillRect(rx, ry, rw, rh);
   }
 
@@ -579,42 +613,67 @@ export function hasRealVideoPosterUrl(
 const MAX_POSTER_CACHE_ENTRIES = 120;
 const MAX_CONCURRENT_POSTER_EXTRACTIONS = 2;
 
-const videoPosterLruCache = new Map<string, string | null>();
-const inFlightPosterRequests = new Map<string, Promise<string | null>>();
-
 interface PosterQueueJob {
   videoUrl: string;
+  epoch: number;
   resolve: (url: string | null) => void;
 }
 
-const posterExtractionQueue: PosterQueueJob[] = [];
-let activePosterExtractions = 0;
+interface PosterCacheBag {
+  videoPosterLruCache: Map<string, string | null>;
+  inFlightPosterRequests: Map<string, Promise<string | null>>;
+  posterExtractionQueue: PosterQueueJob[];
+  activePosterExtractions: number;
+  cacheEpoch: number;
+}
+
+const posterBag = getOrCreateDevSingleton<PosterCacheBag>('mediaTools:videoPosterCache', () => ({
+  videoPosterLruCache: new Map<string, string | null>(),
+  inFlightPosterRequests: new Map<string, Promise<string | null>>(),
+  posterExtractionQueue: [],
+  activePosterExtractions: 0,
+  cacheEpoch: 0,
+}));
+
+function revokeBlobUrlSafely(url: string | null | undefined): void {
+  if (url && url.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function clearVideoPosterLruCache(): void {
+  posterBag.cacheEpoch += 1;
+  for (const val of posterBag.videoPosterLruCache.values()) {
+    revokeBlobUrlSafely(val);
+  }
+  posterBag.videoPosterLruCache.clear();
+  posterBag.inFlightPosterRequests.clear();
+  while (posterBag.posterExtractionQueue.length > 0) {
+    const job = posterBag.posterExtractionQueue.shift();
+    job?.resolve(null);
+  }
+}
 
 function setPosterCacheEntry(videoUrl: string, posterUrl: string | null): void {
-  if (videoPosterLruCache.has(videoUrl)) {
-    const prev = videoPosterLruCache.get(videoUrl);
-    if (prev && prev !== posterUrl && prev.startsWith('blob:')) {
-      try {
-        URL.revokeObjectURL(prev);
-      } catch {
-        // ignore
-      }
+  const cache = posterBag.videoPosterLruCache;
+  if (cache.has(videoUrl)) {
+    const prev = cache.get(videoUrl);
+    if (prev && prev !== posterUrl) {
+      revokeBlobUrlSafely(prev);
     }
-    videoPosterLruCache.delete(videoUrl);
+    cache.delete(videoUrl);
   }
-  videoPosterLruCache.set(videoUrl, posterUrl);
-  while (videoPosterLruCache.size > MAX_POSTER_CACHE_ENTRIES) {
-    const oldest = videoPosterLruCache.entries().next().value as [string, string | null] | undefined;
+  cache.set(videoUrl, posterUrl);
+  while (cache.size > MAX_POSTER_CACHE_ENTRIES) {
+    const oldest = cache.entries().next().value as [string, string | null] | undefined;
     if (!oldest) break;
     const [oldestKey, oldestVal] = oldest;
-    videoPosterLruCache.delete(oldestKey);
-    if (oldestVal && oldestVal.startsWith('blob:')) {
-      try {
-        URL.revokeObjectURL(oldestVal);
-      } catch {
-        // ignore
-      }
-    }
+    cache.delete(oldestKey);
+    revokeBlobUrlSafely(oldestVal);
   }
 }
 
@@ -738,22 +797,33 @@ function extractSingleVideoPosterFrame(videoUrl: string): Promise<string | null>
 
 function pumpPosterExtractionQueue(): void {
   while (
-    activePosterExtractions < MAX_CONCURRENT_POSTER_EXTRACTIONS &&
-    posterExtractionQueue.length > 0
+    posterBag.activePosterExtractions < MAX_CONCURRENT_POSTER_EXTRACTIONS &&
+    posterBag.posterExtractionQueue.length > 0
   ) {
-    const job = posterExtractionQueue.shift()!;
-    activePosterExtractions += 1;
+    const job = posterBag.posterExtractionQueue.shift()!;
+    if (job.epoch !== posterBag.cacheEpoch) {
+      job.resolve(null);
+      continue;
+    }
+    posterBag.activePosterExtractions += 1;
     void extractSingleVideoPosterFrame(job.videoUrl)
       .then((posterUrl) => {
+        if (job.epoch !== posterBag.cacheEpoch) {
+          revokeBlobUrlSafely(posterUrl);
+          job.resolve(null);
+          return;
+        }
         setPosterCacheEntry(job.videoUrl, posterUrl);
         job.resolve(posterUrl);
       })
       .catch(() => {
-        setPosterCacheEntry(job.videoUrl, null);
+        if (job.epoch === posterBag.cacheEpoch) {
+          setPosterCacheEntry(job.videoUrl, null);
+        }
         job.resolve(null);
       })
       .finally(() => {
-        activePosterExtractions = Math.max(0, activePosterExtractions - 1);
+        posterBag.activePosterExtractions = Math.max(0, posterBag.activePosterExtractions - 1);
         pumpPosterExtractionQueue();
       });
   }
@@ -765,10 +835,11 @@ function pumpPosterExtractionQueue(): void {
  */
 export function getCachedVideoPosterSnapshot(videoUrl: string): string | null | undefined {
   const cleanUrl = (videoUrl || '').trim();
-  if (!cleanUrl || !videoPosterLruCache.has(cleanUrl)) return undefined;
-  const hit = videoPosterLruCache.get(cleanUrl) ?? null;
-  videoPosterLruCache.delete(cleanUrl);
-  videoPosterLruCache.set(cleanUrl, hit);
+  const cache = posterBag.videoPosterLruCache;
+  if (!cleanUrl || !cache.has(cleanUrl)) return undefined;
+  const hit = cache.get(cleanUrl) ?? null;
+  cache.delete(cleanUrl);
+  cache.set(cleanUrl, hit);
   return hit;
 }
 
@@ -786,18 +857,21 @@ export function requestVideoPosterSnapshot(videoUrl: string): Promise<string | n
     return Promise.resolve(cached);
   }
 
-  const existing = inFlightPosterRequests.get(cleanUrl);
+  const existing = posterBag.inFlightPosterRequests.get(cleanUrl);
   if (existing) {
     return existing;
   }
 
+  const epoch = posterBag.cacheEpoch;
   const promise = new Promise<string | null>((resolve) => {
-    posterExtractionQueue.push({ videoUrl: cleanUrl, resolve });
+    posterBag.posterExtractionQueue.push({ videoUrl: cleanUrl, epoch, resolve });
     pumpPosterExtractionQueue();
   }).finally(() => {
-    inFlightPosterRequests.delete(cleanUrl);
+    if (posterBag.inFlightPosterRequests.get(cleanUrl) === promise) {
+      posterBag.inFlightPosterRequests.delete(cleanUrl);
+    }
   });
 
-  inFlightPosterRequests.set(cleanUrl, promise);
+  posterBag.inFlightPosterRequests.set(cleanUrl, promise);
   return promise;
 }

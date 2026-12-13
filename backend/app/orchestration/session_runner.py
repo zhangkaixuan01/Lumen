@@ -1179,6 +1179,14 @@ async def _finalize_thread_context_meter(
     return ctx_usage, should_bg, compacted_cnt
 
 
+def _set_run_status_clean(run: Any, status: str) -> None:
+    """Sync in-memory `run.status` without marking the SQLAlchemy ORM row dirty on `db`."""
+    if hasattr(run, "_sa_instance_state"):
+        set_committed_value(run, "status", status)
+    else:
+        run.status = status
+
+
 async def _conclude_run(
     *,
     db: AsyncSession,
@@ -1224,14 +1232,17 @@ async def _conclude_run(
     refreshed_run = await db.scalar(
         select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
     )
-    if refreshed_run is not None:
-        run = refreshed_run
+    if refreshed_run is None:
+        return False
+    run = refreshed_run
+    conclude_canvas_id = str(deps.canvas_id or refreshed_run.canvas_id)
+    conclude_thread_id = deps.thread_id or refreshed_run.thread_id
 
     cur_node_ids = list(
         (
             await db.scalars(
                 select(CanvasNode.id)
-                .where(CanvasNode.canvas_id == run.canvas_id)
+                .where(CanvasNode.canvas_id == conclude_canvas_id)
                 .execution_options(populate_existing=True)
             )
         ).all()
@@ -1239,16 +1250,16 @@ async def _conclude_run(
 
     msg_id = ""
     cost_dict = deps.cost.to_dict()
-    thread_alive = bool(run.thread_id and clean_reply) and await _thread_still_exists(
-        db, run.thread_id
+    thread_alive = bool(conclude_thread_id and clean_reply) and await _thread_still_exists(
+        db, conclude_thread_id
     )
-    if thread_alive and run.thread_id and clean_reply:
+    if thread_alive and conclude_thread_id and clean_reply:
         msg = Message(
-            thread_id=run.thread_id,
+            thread_id=conclude_thread_id,
             sender_role="assistant",
             content=clean_reply,
             metadata_json={
-                "run_id": run.id,
+                "run_id": target_run_id,
                 "is_error": is_err,
                 "error_code": error_code,
                 "thinking_seconds": thinking_seconds,
@@ -1281,17 +1292,17 @@ async def _conclude_run(
         await db.commit()
         msg_id = msg.id
 
-    if thread_alive and run.thread_id and clean_reply:
+    if thread_alive and conclude_thread_id and clean_reply:
         await _safe_publish(
-            run.canvas_id,
+            conclude_canvas_id,
             CanvasEvent(
                 type="reception.message.done",
-                canvas_id=run.canvas_id,
-                run_id=run.id,
-                thread_id=run.thread_id,
+                canvas_id=conclude_canvas_id,
+                run_id=target_run_id,
+                thread_id=conclude_thread_id,
                 data={
                     "id": msg_id,
-                    "run_id": run.id,
+                    "run_id": target_run_id,
                     "requester_user_id": deps.requester_user_id,
                     "reply": clean_reply,
                     "entity_links": entity_links,
@@ -1324,12 +1335,12 @@ async def _conclude_run(
         else "run.completed"
     )
     await _safe_publish(
-        run.canvas_id,
+        conclude_canvas_id,
         CanvasEvent(
             type=term_event,
-            canvas_id=run.canvas_id,
-            run_id=run.id,
-            thread_id=run.thread_id,
+            canvas_id=conclude_canvas_id,
+            run_id=target_run_id,
+            thread_id=conclude_thread_id,
             data={
                 "status": status,
                 "requester_user_id": deps.requester_user_id,
@@ -1342,11 +1353,11 @@ async def _conclude_run(
         ),
     )
 
-    if should_bg_compact and run.thread_id:
+    if should_bg_compact and conclude_thread_id:
         schedule_background_precompact(
             session_factory=_ar.get_session_factory(),
-            canvas_id=run.canvas_id,
-            thread_id=run.thread_id,
+            canvas_id=conclude_canvas_id,
+            thread_id=conclude_thread_id,
             models=deps.models,
             model_spec=bg_compact_model_spec or deps.agent_model,
             user_cache_key=user_cache_key,
@@ -1355,7 +1366,7 @@ async def _conclude_run(
     # If steers arrived right as this Run completed or failed (not explicit cancel), drain & spawn a follow-up Run!
     if status in ("completed", "failed"):
         async with _fresh_db_scope(db) as sdb:
-            stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
+            stmt = select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
             if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":
                 stmt = stmt.with_for_update()
             fresh_r = await sdb.scalar(stmt)
@@ -1432,58 +1443,71 @@ async def _conclude_run(
                         follow_state: dict[str, Any] = {"run_config": next_cfg}
                         if st.get("client_ip"):
                             follow_state["client_ip"] = st["client_ip"]
+                        follow_canvas_id = str(fresh_r.canvas_id or conclude_canvas_id)
+                        follow_thread_id = fresh_r.thread_id or conclude_thread_id
                         follow_run_kwargs: dict[str, Any] = {
-                            "canvas_id": run.canvas_id,
-                            "thread_id": run.thread_id,
+                            "canvas_id": follow_canvas_id,
+                            "thread_id": follow_thread_id,
                             "goal": follow_goal,
                             "status": "planning",
                             "state": follow_state,
                         }
                         if hasattr(AgentRun, "agent_spec_version_id"):
-                            follow_run_kwargs["agent_spec_version_id"] = (
-                                _get_active_spec_version_id()
-                            )
+                            cand_spec_ver_id = _get_active_spec_version_id()
+                            if cand_spec_ver_id:
+                                from app.models.evals import AgentSpecVersion
+
+                                spec_exists = await sdb.scalar(
+                                    select(AgentSpecVersion.id).where(
+                                        AgentSpecVersion.id == cand_spec_ver_id
+                                    )
+                                )
+                                follow_run_kwargs["agent_spec_version_id"] = (
+                                    str(spec_exists) if spec_exists else None
+                                )
+                            else:
+                                follow_run_kwargs["agent_spec_version_id"] = None
                         follow_run = AgentRun(**follow_run_kwargs)
                         sdb.add(follow_run)
                         await sdb.commit()
                         await _safe_publish(
-                            run.canvas_id,
+                            follow_canvas_id,
                             _build_canvas_event(
                                 type="run.steer.consumed",
-                                canvas_id=run.canvas_id,
-                                run_id=run.id,
-                                thread_id=run.thread_id,
+                                canvas_id=follow_canvas_id,
+                                run_id=target_run_id,
+                                thread_id=follow_thread_id,
                                 data={
-                                    "run_id": run.id,
-                                    "thread_id": run.thread_id,
+                                    "run_id": target_run_id,
+                                    "thread_id": follow_thread_id,
                                     "message_ids": steer_mids,
                                 },
                             ),
                         )
                         await _safe_publish(
-                            run.canvas_id,
+                            follow_canvas_id,
                             _build_canvas_event(
                                 type="run.started",
-                                canvas_id=run.canvas_id,
+                                canvas_id=follow_canvas_id,
                                 run_id=follow_run.id,
-                                thread_id=run.thread_id,
+                                thread_id=follow_thread_id,
                                 data={
                                     "run_id": follow_run.id,
-                                    "thread_id": run.thread_id,
+                                    "thread_id": follow_thread_id,
                                     "status": "planning",
                                     "requester_user_id": steer_uid,
                                     "goal": follow_goal,
-                                    "from_run_id": run.id,
+                                    "from_run_id": target_run_id,
                                 },
                             ),
                         )
                         await _safe_publish(
-                            run.canvas_id,
+                            follow_canvas_id,
                             CanvasEvent(
                                 type="agent.step",
-                                canvas_id=run.canvas_id,
+                                canvas_id=follow_canvas_id,
                                 run_id=follow_run.id,
-                                thread_id=run.thread_id,
+                                thread_id=follow_thread_id,
                                 data={
                                     "step": 0,
                                     "tool": "steer",
@@ -1591,13 +1615,14 @@ async def run_canvas_agent_session(
                 set_committed_value(run, "canvas_id", locked_canvas_id)
                 set_committed_value(run, "thread_id", locked_thread_id)
             except Exception:
-                run = (
-                    await db.scalar(
-                        select(AgentRun)
-                        .where(AgentRun.id == run_id)
-                        .execution_options(populate_existing=True)
-                    )
-                ) or run
+                re_run = await db.scalar(
+                    select(AgentRun)
+                    .where(AgentRun.id == run_id)
+                    .execution_options(populate_existing=True)
+                )
+                if re_run is None:
+                    return {"status": "not_found", "run_id": run_id}
+                run = re_run
 
         run_cfg = dict(state.get("run_config") or {})
         req_uid = requester_user_id or run_cfg.get("requester_user_id")
@@ -1645,12 +1670,56 @@ async def run_canvas_agent_session(
                             run_id,
                             trace_exc,
                         )
+                err_cost = RunCostTracker.from_dict(state.get("cost"))
+                err_gen_ssot, err_res_ssot = await _recompute_task_costs_ssot(db, run_id)
+                err_cost.generation_cny = err_gen_ssot
+                err_cost.reserved_cny = err_res_ssot
                 err_deps = AgentDeps(
-                    canvas_id=run.canvas_id,
+                    canvas_id=locked_canvas_id,
                     db=db,
                     models=models,
                     storage=storage,
                     run_id=run_id,
+                    thread_id=locked_thread_id,
+                    requester_user_id=req_uid,
+                    agent_model=configured_agent_model or str(run_cfg.get("model") or "") or "deepseek-flash",
+                    goal=locked_goal,
+                    latest_user_text=str(state.get("latest_user_text") or locked_goal or ""),
+                    selected_node_ids=list(state.get("selected_node_ids") or []),
+                    explicit_character_ids=list(state.get("explicit_character_ids") or []),
+                    spatial_annotations=[
+                        dict(a)
+                        for a in list(state.get("spatial_annotations") or [])
+                        if isinstance(a, dict)
+                    ],
+                    attachments=[
+                        dict(a)
+                        for a in list(state.get("attachments") or [])
+                        if isinstance(a, dict)
+                    ],
+                    changeset=list(state.get("changeset") or []),
+                    executed_tool_calls=dict(state.get("executed_tool_calls") or {}),
+                    steps=list(state.get("steps") or []),
+                    pending_confirmations=list(state.get("pending_confirmations") or []),
+                    search_sources=list(state.get("search_sources") or []),
+                    suggestions=list(state.get("suggestions") or []),
+                    client_actions=list(state.get("client_actions") or []),
+                    cost=err_cost,
+                    dispatched_generation_batches=int(
+                        state.get("dispatched_generation_batches") or 0
+                    ),
+                    unapproved_spent_cny=float(state.get("unapproved_spent_cny") or 0.0),
+                    active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
+                    waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
+                    node_retry_counts=dict(state.get("node_retry_counts") or {}),
+                    node_aesthetic_reroll_counts=dict(
+                        state.get("node_aesthetic_reroll_counts") or {}
+                    ),
+                    pending_spec_confirmation=bool(state.get("pending_spec_confirmation", False)),
+                    recent_op_signatures=list(state.get("recent_op_signatures") or [])[-24:],
+                    step_counter=int(state.get("step_counter") or 0),
+                    repeat_tool_key=str(state.get("repeat_tool_key") or ""),
+                    repeat_tool_count=int(state.get("repeat_tool_count") or 0),
                 )
                 err_deps.lease_epoch = lease_epoch  # type: ignore[attr-defined]
                 await _conclude_run(
@@ -1955,7 +2024,7 @@ async def run_canvas_agent_session(
             )
             if not still_owner:
                 return {"status": "lease_superseded", "run_id": run_id}
-            run.status = restore_status
+            _set_run_status_clean(run, restore_status)
 
             stop_hb.set()
             if hb_task is not None:
@@ -2039,7 +2108,13 @@ async def run_canvas_agent_session(
             "compacted_count": 0,
         }
 
-        queued_steers_now = await drain_queued_steers(db, run_id, is_pg=is_pg)
+        if lease_lost.is_set():
+            turn_audit_status = "cancelled"
+            turn_audit_outcome = "lease_superseded"
+            return {"status": "lease_superseded", "run_id": run_id}
+        queued_steers_now = await drain_queued_steers(
+            db, run_id, is_pg=is_pg, lease_epoch=lease_epoch
+        )
         steer_anns_now: list[dict[str, Any]] = []
         steer_txts: list[str] = []
         if queued_steers_now:
@@ -3198,10 +3273,15 @@ async def run_canvas_agent_session(
                 else None
             )
         )
+        # Snapshot immutable run identifiers as plain scalars so any tool-level `db.rollback()`
+        # inside `agent.iter()` (which expires ORM objects on `db`) can never trigger a lazy
+        # attribute refresh (`MissingGreenlet`) on `run.canvas_id` / `run.thread_id`.
+        run_canvas_id = str(run.canvas_id)
+        run_thread_id = run.thread_id
         if turn_intent is not None:
             log_turn_intent(
                 run_id=run_id,
-                canvas_id=run.canvas_id,
+                canvas_id=run_canvas_id,
                 intent=turn_intent,
                 routed={
                     "effort": resolved_effort,
@@ -3220,7 +3300,7 @@ async def run_canvas_agent_session(
         else:
             # Clear any stale `turn_intent` from a previous turn in this Run (e.g. `generation_done`)
             run_extra_state["turn_intent"] = None
-        cache_user_tag = f"lumen_{req_uid or 'anon'}_{run.thread_id or run.canvas_id}"
+        cache_user_tag = f"lumen_{req_uid or 'anon'}_{run_thread_id or run_canvas_id}"
         agent = build_unified_canvas_agent(
             models,
             model_spec=resolved_model_spec,
@@ -3277,9 +3357,9 @@ async def run_canvas_agent_session(
         init_text = "" if is_replaced_turn else str(state.get("partial_text") or "")
         init_thinking = "" if is_replaced_turn else str(state.get("partial_thinking") or "")
         throttler = _AuditedDeltaStreamThrottler(
-            canvas_id=run.canvas_id,
+            canvas_id=run_canvas_id,
             run_id=run_id,
-            thread_id=run.thread_id,
+            thread_id=run_thread_id,
             aliases=deps.aliases,
             initial_step=int(state.get("throttler_step") or 0),
             emitted_any_text=(
@@ -3397,12 +3477,12 @@ async def run_canvas_agent_session(
                 base_llm_cny = round(base_llm_cny + step_cost, 6)
                 deps.cost.llm_cny = base_llm_cny
             await _safe_publish(
-                run.canvas_id,
+                run_canvas_id,
                 CanvasEvent(
                     type="run.cost",
-                    canvas_id=run.canvas_id,
+                    canvas_id=run_canvas_id,
                     run_id=run_id,
-                    thread_id=run.thread_id,
+                    thread_id=run_thread_id,
                     data={"run_id": run_id, **deps.cost.to_dict()},
                 ),
             )
@@ -3560,6 +3640,7 @@ async def run_canvas_agent_session(
                                             isinstance(p, ToolCallPart) for p in all_msgs[-1].parts
                                         )
                                     ):
+                                        run_extra_state["crash_recovery_count"] = 0
                                         still_owner, _ = await _persist_run_state(
                                             run_id,
                                             deps,
@@ -3581,7 +3662,7 @@ async def run_canvas_agent_session(
                                 wrapup_state["downgrade_next"] = False
                                 try:
                                     fresh_active_ids, _ = await _refresh_presence_and_viewport(
-                                        run.canvas_id, req_uid, client_id
+                                        run_canvas_id, req_uid, client_id
                                     )
                                     deps.active_node_ids = fresh_active_ids
                                 except Exception:
@@ -3603,6 +3684,7 @@ async def run_canvas_agent_session(
                                             isinstance(p, ToolCallPart) for p in all_msgs[-1].parts
                                         )
                                     ):
+                                        run_extra_state["crash_recovery_count"] = 0
                                         still_owner, _ = await _persist_run_state(
                                             run_id,
                                             deps,
@@ -3696,6 +3778,7 @@ async def run_canvas_agent_session(
                                 else:
                                     wrapup_state["downgrade_next"] = False
 
+                                run_extra_state["crash_recovery_count"] = 0
                                 still_owner, _ = await _persist_run_state(
                                     run_id,
                                     deps,
@@ -3726,6 +3809,7 @@ async def run_canvas_agent_session(
                                 final_output_text = str(node.data.output or "")
                                 if final_output_text and turn_audit is not None:
                                     turn_audit.mark_first_token()
+                                run_extra_state["crash_recovery_count"] = 0
                                 all_msgs = list(agent_run.all_messages())
 
                         if not final_output_text and agent_run.result is not None:
@@ -3750,6 +3834,7 @@ async def run_canvas_agent_session(
                     and not wall_clock_timed_out
                 ):
                     empty_output_retried = True
+                    all_msgs = list(restored_history)
                     await throttler.reset_for_retry()
                     await asyncio.sleep(0.4 * random.uniform(0.85, 1.15))
                     continue
@@ -3809,8 +3894,8 @@ async def run_canvas_agent_session(
                         break
                     ctx_u, _, compacted_count = await _finalize_thread_context_meter(
                         db,
-                        canvas_id=run.canvas_id,
-                        thread_id=run.thread_id,
+                        canvas_id=run_canvas_id,
+                        thread_id=run_thread_id,
                         agent_model=agent_model,
                         models=models,
                         latest_input_tokens=latest_input_tokens,
@@ -3878,8 +3963,8 @@ async def run_canvas_agent_session(
                 )
                 ctx_u, _, compacted_count = await _finalize_thread_context_meter(
                     db,
-                    canvas_id=run.canvas_id,
-                    thread_id=run.thread_id,
+                    canvas_id=run_canvas_id,
+                    thread_id=run_thread_id,
                     agent_model=agent_model,
                     models=models,
                     latest_input_tokens=latest_input_tokens,
@@ -3914,108 +3999,126 @@ async def run_canvas_agent_session(
                 turn_audit_output_text = step_cap_reply
                 return {"status": "completed", "run_id": run_id, "step_limit_reached": True}
             except Exception as exc:
+                async def _cleanup_dangling_tool_steps(*, emit_error: bool = False) -> None:
+                    if not deps.active_tool_step_ids:
+                        return
+                    dangling_sids = set(deps.active_tool_step_ids.values())
+                    if emit_error:
+                        for leftover_sid in list(deps.active_tool_step_ids.values()):
+                            existing_step = next(
+                                (
+                                    st_item
+                                    for st_item in deps.steps
+                                    if int(st_item.get("step") or -1) == leftover_sid
+                                ),
+                                None,
+                            )
+                            if existing_step and existing_step.get("status") == "running":
+                                clean_sum = str(
+                                    existing_step.get("summary") or "执行中断"
+                                ).removesuffix("...")
+                                await _emit_step(
+                                    deps,
+                                    tool=str(existing_step.get("tool") or "tool"),
+                                    summary=clean_sum,
+                                    node_ids=list(existing_step.get("node_ids") or []),
+                                    status="error",
+                                    step_id=leftover_sid,
+                                )
+                    else:
+                        deps.steps = [
+                            st_item
+                            for st_item in deps.steps
+                            if int(st_item.get("step") or -1) not in dangling_sids
+                        ]
+                    deps.active_tool_step_ids.clear()
+
                 if (
                     _is_context_overflow_error(exc)
                     and overflow_retried < 1
                     and canvas is not None
-                    and run.thread_id
+                    and run_thread_id
                 ):
-                    overflow_retried += 1
-                    base_llm_cny = deps.cost.llm_cny
-                    await throttler.reset_for_retry()
-                    comp_res = await compact_thread_history(
-                        db=db,
-                        canvas=canvas,
-                        thread_id=run.thread_id,
-                        models=models,
-                        keep_recent_tokens=compact_spec["keep_recent_tokens"],
-                        force=True,
-                        exclude_message_ids=excl_msg_ids or None,
-                        exclude_run_id=run_id,
-                        model_spec=agent_model,
-                        user_cache_key=cache_user_tag,
+                    refreshed_canvas = await db.scalar(
+                        select(Canvas)
+                        .where(Canvas.id == run_canvas_id)
+                        .execution_options(populate_existing=True)
                     )
-                    compacted_count = int(comp_res.get("compacted_count") or compacted_count)
-                    canvas = (
-                        await db.scalar(
+                    canvas = refreshed_canvas
+                    if canvas is not None:
+                        overflow_retried += 1
+                        base_llm_cny = deps.cost.llm_cny
+                        await _cleanup_dangling_tool_steps(emit_error=False)
+                        await throttler.reset_for_retry()
+                        comp_res = await compact_thread_history(
+                            db=db,
+                            canvas=canvas,
+                            thread_id=run_thread_id,
+                            models=models,
+                            keep_recent_tokens=compact_spec["keep_recent_tokens"],
+                            force=True,
+                            exclude_message_ids=excl_msg_ids or None,
+                            exclude_run_id=run_id,
+                            model_spec=agent_model,
+                            user_cache_key=cache_user_tag,
+                        )
+                        compacted_count = int(comp_res.get("compacted_count") or compacted_count)
+                        canvas = await db.scalar(
                             select(Canvas)
-                            .where(Canvas.id == run.canvas_id)
+                            .where(Canvas.id == run_canvas_id)
                             .execution_options(populate_existing=True)
                         )
-                        or canvas
-                    )
-                    compacted_prefix, usage_meta = await build_thread_history_messages(
-                        db=db,
-                        canvas=canvas,
-                        thread_id=run.thread_id,
-                        exclude_message_ids=excl_msg_ids or None,
-                        exclude_run_id=run_id,
-                        models=models,
-                        model_spec=agent_model,
-                        user_cache_key=cache_user_tag,
-                        precompact_tokens=compact_spec["precompact_tokens"],
-                        hard_compact_tokens=compact_spec["hard_tokens"],
-                        keep_recent_tokens=compact_spec["keep_recent_tokens"],
-                    )
-                    compacted_count = int(
-                        usage_meta.get("compacted_count") or compacted_count
-                    )
-                    progressed_in_turn = len(all_msgs) > attempt_start_hist_len
-                    if progressed_in_turn:
-                        intra_msgs = list(all_msgs)
-                        if intra_msgs and isinstance(intra_msgs[-1], ModelResponse):
-                            dangling_ovf = [
-                                p for p in intra_msgs[-1].parts if isinstance(p, ToolCallPart)
-                            ]
-                            if dangling_ovf:
-                                intra_msgs.append(
-                                    ModelRequest(
-                                        parts=[
-                                            ToolReturnPart(
-                                                tool_name=tc.tool_name,
-                                                content=_build_dangling_tool_return_text(
-                                                    tc, deps.executed_tool_calls, resume_reason
-                                                ),
-                                                tool_call_id=tc.tool_call_id,
-                                            )
-                                            for tc in dangling_ovf
-                                        ]
+                        compacted_prefix, usage_meta = await build_thread_history_messages(
+                            db=db,
+                            canvas=canvas,
+                            thread_id=run_thread_id,
+                            exclude_message_ids=excl_msg_ids or None,
+                            exclude_run_id=run_id,
+                            models=models,
+                            model_spec=agent_model,
+                            user_cache_key=cache_user_tag,
+                            precompact_tokens=compact_spec["precompact_tokens"],
+                            hard_compact_tokens=compact_spec["hard_tokens"],
+                            keep_recent_tokens=compact_spec["keep_recent_tokens"],
+                        )
+                        compacted_count = int(
+                            usage_meta.get("compacted_count") or compacted_count
+                        )
+                        progressed_in_turn = any(
+                            isinstance(m, ModelResponse)
+                            for m in all_msgs[attempt_start_hist_len:]
+                        )
+                        if progressed_in_turn:
+                            intra_msgs = list(all_msgs)
+                            if intra_msgs and isinstance(intra_msgs[-1], ModelResponse):
+                                dangling_ovf = [
+                                    p for p in intra_msgs[-1].parts if isinstance(p, ToolCallPart)
+                                ]
+                                if dangling_ovf:
+                                    intra_msgs.append(
+                                        ModelRequest(
+                                            parts=[
+                                                ToolReturnPart(
+                                                    tool_name=tc.tool_name,
+                                                    content=_build_dangling_tool_return_text(
+                                                        tc, deps.executed_tool_calls, resume_reason
+                                                    ),
+                                                    tool_call_id=tc.tool_call_id,
+                                                )
+                                                for tc in dangling_ovf
+                                            ]
+                                        )
                                     )
+                            if not saved_messages_json:
+                                run_suffix = intra_msgs[attempt_start_hist_len:]
+                                prior_run_suffix_len = 0
+                            else:
+                                split_idx = _find_current_run_suffix_start(
+                                    intra_msgs, history_prefix_len
                                 )
-                        if not saved_messages_json:
-                            run_suffix = intra_msgs[attempt_start_hist_len:]
-                            prior_run_suffix_len = 0
-                        else:
-                            split_idx = _find_current_run_suffix_start(
-                                intra_msgs, history_prefix_len
-                            )
-                            run_suffix = intra_msgs[split_idx:]
-                            prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
-                        combined_msgs = [*compacted_prefix, *run_suffix]
-                        history_prefix_len = len(compacted_prefix)
-                        run_extra_state["history_prefix_len"] = history_prefix_len
-                        restored_history = _call_prune_observations(
-                            combined_msgs, max_obs_tokens=16_000, deps=deps
-                        )
-                        turn_msg_offset = min(
-                            len(restored_history),
-                            history_prefix_len + prior_run_suffix_len,
-                        )
-                        all_msgs = list(restored_history)
-                        saved_messages_json = True
-                        user_prompt_input = (
-                            "（上下文已自动压缩精简，请基于上方已完成的工具结果继续推进，切勿重复已执行的操作）"
-                        )
-                    else:
-                        if saved_messages_json:
-                            split_idx = _find_current_run_suffix_start(
-                                restored_history, history_prefix_len
-                            )
-                            prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
-                            combined_msgs = [
-                                *compacted_prefix,
-                                *restored_history[split_idx:],
-                            ]
+                                run_suffix = intra_msgs[split_idx:]
+                                prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
+                            combined_msgs = [*compacted_prefix, *run_suffix]
                             history_prefix_len = len(compacted_prefix)
                             run_extra_state["history_prefix_len"] = history_prefix_len
                             restored_history = _call_prune_observations(
@@ -4025,18 +4128,47 @@ async def run_canvas_agent_session(
                                 len(restored_history),
                                 history_prefix_len + prior_run_suffix_len,
                             )
+                            all_msgs = list(restored_history)
+                            saved_messages_json = True
+                            user_prompt_input = (
+                                "（上下文已自动压缩精简，请基于上方已完成的工具结果继续推进，切勿重复已执行的操作）"
+                            )
                         else:
-                            restored_history = compacted_prefix
-                            history_prefix_len = len(compacted_prefix)
-                            run_extra_state["history_prefix_len"] = history_prefix_len
-                            turn_msg_offset = history_prefix_len
-                        all_msgs = list(restored_history)
-                    continue
+                            if saved_messages_json:
+                                split_idx = _find_current_run_suffix_start(
+                                    restored_history, history_prefix_len
+                                )
+                                prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
+                                combined_msgs = [
+                                    *compacted_prefix,
+                                    *restored_history[split_idx:],
+                                ]
+                                history_prefix_len = len(compacted_prefix)
+                                run_extra_state["history_prefix_len"] = history_prefix_len
+                                restored_history = _call_prune_observations(
+                                    combined_msgs, max_obs_tokens=16_000, deps=deps
+                                )
+                                turn_msg_offset = min(
+                                    len(restored_history),
+                                    history_prefix_len + prior_run_suffix_len,
+                                )
+                            else:
+                                restored_history = compacted_prefix
+                                history_prefix_len = len(compacted_prefix)
+                                run_extra_state["history_prefix_len"] = history_prefix_len
+                                turn_msg_offset = history_prefix_len
+                            all_msgs = list(restored_history)
+                        continue
 
                 if _is_retryable_llm_error(exc) and attempt < 3:
                     base_llm_cny = deps.cost.llm_cny
+                    await _cleanup_dangling_tool_steps(emit_error=False)
                     await throttler.reset_for_retry()
-                    if len(all_msgs) > attempt_start_hist_len:
+                    progressed_in_turn = any(
+                        isinstance(m, ModelResponse)
+                        for m in all_msgs[attempt_start_hist_len:]
+                    )
+                    if progressed_in_turn:
                         intra_retry = list(all_msgs)
                         if intra_retry and isinstance(intra_retry[-1], ModelResponse):
                             dangling_retry = [
@@ -4064,8 +4196,11 @@ async def run_canvas_agent_session(
                             "（网络瞬态波动已恢复，请基于上方已完成的工具结果继续收尾，"
                             "切勿重复已执行的操作）"
                         )
+                    else:
+                        all_msgs = list(restored_history)
                     await asyncio.sleep(_compute_retry_delay_sec(exc, attempt))
                     continue
+                await _cleanup_dangling_tool_steps(emit_error=True)
                 err_code, friendly = _classify_llm_error(exc)
                 _record_eval_turn(
                     raw_reply_text=friendly,
@@ -4096,11 +4231,12 @@ async def run_canvas_agent_session(
         await throttler.flush()
 
         # Re-hydrate `run` in case any tool call executed `db.rollback()`
-        run = (
-            await db.scalar(
-                select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-            )
-        ) or run
+        refreshed_run_post = await db.scalar(
+            select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+        )
+        if refreshed_run_post is None:
+            return {"status": "not_found", "run_id": run_id}
+        run = refreshed_run_post
 
         if deps.suspend_reason == "cancelled":
             turn_audit_status = "cancelled"
@@ -4314,7 +4450,7 @@ async def run_canvas_agent_session(
                 turn_audit_outcome = "lease_superseded"
                 turn_audit_output_text = wg_raw_reply
                 return {"status": "lease_superseded", "run_id": run_id}
-            run.status = "waiting_generation"
+            _set_run_status_clean(run, "waiting_generation")
 
             if pending_interim_clean and run.thread_id:
                 interim_msg = Message(
@@ -4410,13 +4546,14 @@ async def run_canvas_agent_session(
                 ):
                     wg_st = dict(wg_run.state or {})
                     wg_st["pending_wake_reason"] = "user_steer"
+                    wg_st["heartbeat_at"] = datetime.now(UTC).isoformat()
                     wg_run.status = "running"
                     wg_run.state = wg_st
                     flag_modified(wg_run, "state")
                     await sdb.commit()
                     woke_steer = True
             if woke_steer:
-                run.status = "running"
+                _set_run_status_clean(run, "running")
                 try:
                     pool = await get_arq_pool()
                     await pool.enqueue_job(
@@ -4461,7 +4598,7 @@ async def run_canvas_agent_session(
                 turn_audit_outcome = "lease_superseded"
                 turn_audit_output_text = final_output_text or throttler.accumulated_text
                 return {"status": "lease_superseded", "run_id": run_id}
-            run.status = "waiting_approval"
+            _set_run_status_clean(run, "waiting_approval")
 
             stop_hb.set()
             if hb_task is not None:
@@ -4542,6 +4679,7 @@ async def run_canvas_agent_session(
                     wa_st["waiting_approval_task_ids"] = []
                     wa_st["unapproved_spent_cny"] = 0.0
                     wa_st["pending_wake_reason"] = "user_steer"
+                    wa_st["heartbeat_at"] = datetime.now(UTC).isoformat()
                     c_tids = {pt.id for pt in wa_cancelled_tasks}
                     c_nids = {
                         str(pt.target_node_id)
@@ -4588,7 +4726,7 @@ async def run_canvas_agent_session(
                     await sdb.commit()
                     woke_wa_steer = True
             if woke_wa_steer:
-                run.status = "running"
+                _set_run_status_clean(run, "running")
                 if wa_removed_auto_edge_ids:
                     await _safe_publish(
                         run.canvas_id,

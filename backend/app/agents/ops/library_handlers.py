@@ -400,6 +400,7 @@ async def handle_save_to_assets(
     summary_tags: list[str],
     new_changeset_entries: list[dict[str, Any]],
     deferred_sse_events: list[tuple[str, CanvasEvent]],
+    stage_b_uploaded_keys: list[str] | None = None,
 ) -> None:
     """Save a canvas node OR chat attachment to Asset Library (promoting uploaded Assets in-place)."""
     raw_title = str(raw_op.get("title") or raw_op.get("name") or "").strip()[:200]
@@ -689,7 +690,9 @@ async def handle_save_to_assets(
         results_lines.append(f"#{idx + 1} save_to_assets 失败: 节点暂无可保存的内容")
         return
 
-    storage_provider_name = "local"
+    storage_provider_name = str(
+        out.get("storage_provider") or getattr(deps.storage, "name", "local") or "local"
+    )
     raw_out_obj_key = str(out.get("object_key") or "").strip()
     mime_val = str(
         out.get("mime_type")
@@ -974,6 +977,8 @@ async def handle_save_to_assets(
         pub_url = stored.public_url
         file_sz = stored.size
         created_storage_obj_sta = True
+        if stage_b_uploaded_keys is not None and stored.object_key:
+            stage_b_uploaded_keys.append(stored.object_key)
 
     # Cross-space isolation: detach `canvas_id` when target space/team differs from current canvas
     same_space_canvas = eff_space_type == canvas.space_type and (

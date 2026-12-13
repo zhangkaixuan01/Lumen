@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { Layers, Loader2, MapPin, RotateCcw, X } from 'lucide-react';
-import { MODALITY_DOT_COLORS, MODALITY_ICONS } from '@/components/chat/chatHelpers';
+import { getModalityIcon } from '@/components/chat/chatHelpers';
 import type { LumenNode, NodeModality } from '@/types/canvas';
 
 export interface UploadedAssetPayload {
@@ -115,8 +115,7 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
         }
 
         const thumb = rn.data.output?.thumbnail_url || rn.data.output?.url || '';
-        const RIcon = MODALITY_ICONS[rn.data.modality];
-        const dotColor = MODALITY_DOT_COLORS[rn.data.modality];
+        const RIcon = getModalityIcon(rn.data.modality);
         const hasImg =
           (rn.data.modality === 'image' || rn.data.modality === 'video') && Boolean(thumb);
 
@@ -154,10 +153,6 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
               ) : (
                 <RIcon className="h-4 w-4 text-fg-muted" strokeWidth={1.75} />
               )}
-              <span
-                className="pointer-events-none absolute bottom-1 left-1 h-1.5 w-1.5 rounded-full ring-1 ring-black/25"
-                style={{ backgroundColor: dotColor }}
-              />
             </div>
             <button
               type="button"
@@ -173,7 +168,7 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
 
       {/* Local Upload-on-Add File Thumbnails */}
       {attachedFiles.map((item) => {
-        const FIcon = MODALITY_ICONS[item.modality];
+        const FIcon = getModalityIcon(item.modality);
         const isVisual = item.modality === 'image' || item.modality === 'video';
 
         return (

@@ -149,7 +149,7 @@ export const ContextMeter = memo(function ContextMeter({
     const btn = triggerRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const popWidth = 288;
+    const popWidth = Math.min(300, window.innerWidth - 24);
     const maxLeft = Math.max(12, window.innerWidth - popWidth - 12);
     const left = Math.min(Math.max(12, rect.right - popWidth), maxLeft);
     const top = Math.max(12, Math.min(window.innerHeight - 60, rect.bottom + 6));
@@ -264,7 +264,7 @@ export const ContextMeter = memo(function ContextMeter({
               e.stopPropagation();
             }}
             style={{ top: popoverPos.top, left: popoverPos.left, zIndex: LAYERS.SETTINGS }}
-            className="lumen-anim-popover-tr fixed max-h-[calc(100dvh-64px)] w-[300px] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg"
+            className="lumen-anim-popover-tr fixed max-h-[calc(100dvh-64px)] w-[300px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg"
           >
             {/* Header */}
             <div className="flex items-baseline justify-between gap-2">

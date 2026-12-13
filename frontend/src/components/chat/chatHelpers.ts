@@ -1,10 +1,19 @@
 import { createElement, useSyncExternalStore } from 'react';
-import { FileText, Image as ImageIcon, Music, TimerOff, Video } from 'lucide-react';
+import {
+  FileText,
+  Image as ImageIcon,
+  type LucideIcon,
+  Music,
+  TimerOff,
+  Video,
+} from 'lucide-react';
 import type {
   AgentChangesetSummary,
   NodeModality,
   ReceptionMessage,
 } from '@/types/canvas';
+
+export { formatTokens } from '@/lib/formatters';
 
 export function AgentSignalBars({ bars }: { bars: 0 | 1 | 2 | 3 }) {
   if (bars === 0) {
@@ -54,19 +63,16 @@ export function AgentSignalBars({ bars }: { bars: 0 | 1 | 2 | 3 }) {
   );
 }
 
-export const MODALITY_ICONS: Record<NodeModality, typeof ImageIcon> = {
+export const MODALITY_ICONS: Record<NodeModality, LucideIcon> = {
   text: FileText,
   image: ImageIcon,
   video: Video,
   audio: Music,
 };
 
-export const MODALITY_DOT_COLORS: Record<NodeModality, string> = {
-  text: 'var(--lm-mod-text)',
-  image: 'var(--lm-mod-image)',
-  video: 'var(--lm-mod-video)',
-  audio: 'var(--lm-mod-audio)',
-};
+export function getModalityIcon(modality?: string): LucideIcon {
+  return MODALITY_ICONS[modality as NodeModality] ?? FileText;
+}
 
 export const QUICK_REACTIONS = ['👍', '❤️', '🔥', '✨'];
 
@@ -185,13 +191,6 @@ export function RelativeMessageTime({
     },
     label,
   );
-}
-
-export function formatTokens(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '0';
-  if (n >= 10000) return `${Math.round(n / 1000)}K`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
-  return String(Math.round(n));
 }
 
 export function formatCostCny(cny: number): string {

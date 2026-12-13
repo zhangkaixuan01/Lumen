@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import shutil
 from pathlib import Path
+from typing import Any
 
 from app.core.config import Settings
 from app.storage.auth import normalize_storage_object_key
@@ -22,17 +25,8 @@ def resolve_local_storage_root(raw_root: str | None) -> Path:
 
 
 def resolve_safe_local_path(root: Path, object_key: str) -> Path:
-    if (
-        not object_key
-        or "\\" in object_key
-        or "\x00" in object_key
-        or ":" in object_key
-        or object_key.startswith("//")
-    ):
-        raise ValueError("Invalid storage object key")
-    clean_key = object_key[1:] if object_key.startswith("/") else object_key
-    parts = clean_key.split("/")
-    if not clean_key or any(p in ("", ".", "..") for p in parts):
+    clean_key = normalize_storage_object_key(object_key)
+    if clean_key is None:
         raise ValueError("Invalid storage object key")
     root_resolved = root.resolve()
     target = (root_resolved / clean_key).resolve()
@@ -70,6 +64,35 @@ async def read_legacy_local_bytes(
     return await asyncio.to_thread(target.read_bytes)
 
 
+async def read_legacy_local_prefix_bytes(
+    root: Path | None,
+    object_key: str,
+    *,
+    max_bytes: int = 512,
+) -> bytes | None:
+    """Read-only prefix fallback into `storage_local_root` for pre-migration files."""
+    if root is None or not root.is_dir():
+        return None
+    eff_max = max(0, int(max_bytes))
+    try:
+        target = resolve_safe_local_path(root, object_key)
+    except ValueError:
+        return None
+
+    def _read_prefix() -> bytes | None:
+        if not target.is_file():
+            return None
+        if eff_max == 0:
+            return b""
+        try:
+            with open(target, "rb") as fp:
+                return fp.read(eff_max)
+        except (FileNotFoundError, IsADirectoryError):
+            return None
+
+    return await asyncio.to_thread(_read_prefix)
+
+
 class LocalStorageProvider(StorageProvider):
     name = "local"
 
@@ -88,18 +111,66 @@ class LocalStorageProvider(StorageProvider):
         object_key: str,
         content_type: str = "application/octet-stream",
     ) -> StoredObject:
-        target = self._resolve_safe_path(object_key)
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
+        target = self._resolve_safe_path(clean_key)
         target.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(target.write_bytes, data)
-        public_url = self.get_public_url(object_key)
-        thumb = self.get_thumbnail_url(object_key) if content_type.startswith("image/") else None
+        public_url = self.get_public_url(clean_key)
+        thumb = self.get_thumbnail_url(clean_key) if content_type.startswith("image/") else None
         return StoredObject(
             provider=self.name,
-            object_key=object_key,
+            object_key=clean_key,
             public_url=public_url,
             thumbnail_url=thumb,
             content_type=content_type,
             size=len(data),
+        )
+
+    async def put_file(
+        self,
+        file_obj: Any,
+        *,
+        object_key: str,
+        content_type: str = "application/octet-stream",
+        size: int | None = None,
+    ) -> StoredObject:
+        """Stream a file-like object directly to local disk in chunks without RAM buffering."""
+        _ = size
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
+        target = self._resolve_safe_path(clean_key)
+
+        def _write_stream_sync() -> int:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            file_obj.seek(0)
+            written = 0
+            try:
+                with open(target, "wb") as dst:
+                    while True:
+                        chunk = file_obj.read(65536)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        written += len(chunk)
+                return written
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+                raise
+
+        written = await asyncio.to_thread(_write_stream_sync)
+        public_url = self.get_public_url(clean_key)
+        thumb = self.get_thumbnail_url(clean_key) if content_type.startswith("image/") else None
+        return StoredObject(
+            provider=self.name,
+            object_key=clean_key,
+            public_url=public_url,
+            thumbnail_url=thumb,
+            content_type=content_type,
+            size=written,
         )
 
     async def delete(self, object_key: str) -> None:
@@ -122,6 +193,62 @@ class LocalStorageProvider(StorageProvider):
                     actual_size=size,
                 )
         return await asyncio.to_thread(target.read_bytes)
+
+    async def get_prefix_bytes(self, object_key: str, *, max_bytes: int = 512) -> bytes | None:
+        eff_max = max(0, int(max_bytes))
+        try:
+            target = self._resolve_safe_path(object_key)
+        except ValueError:
+            return None
+
+        def _read_prefix() -> bytes | None:
+            if not target.is_file():
+                return None
+            if eff_max == 0:
+                return b""
+            try:
+                with open(target, "rb") as fp:
+                    return fp.read(eff_max)
+            except (FileNotFoundError, IsADirectoryError):
+                return None
+
+        return await asyncio.to_thread(_read_prefix)
+
+    async def download_to_file(
+        self,
+        object_key: str,
+        dest_path: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> int | None:
+        try:
+            target = self._resolve_safe_path(object_key)
+        except ValueError:
+            return None
+
+        def _copy_sync() -> int | None:
+            if not target.is_file():
+                return None
+            try:
+                size = target.stat().st_size
+            except FileNotFoundError:
+                return None
+            if max_bytes is not None and size > max_bytes:
+                raise StorageObjectTooLargeError(
+                    f"Local object {object_key} ({size} bytes) exceeds limit ({max_bytes} bytes).",
+                    actual_size=size,
+                )
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            if target.resolve() != dest_path.resolve():
+                try:
+                    shutil.copyfile(target, dest_path)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        dest_path.unlink(missing_ok=True)
+                    raise
+            return size
+
+        return await asyncio.to_thread(_copy_sync)
 
     def get_public_url(self, object_key: str) -> str:
         clean_key = normalize_storage_object_key(object_key)

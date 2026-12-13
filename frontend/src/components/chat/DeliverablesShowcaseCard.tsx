@@ -12,7 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { downloadBatchZipApi } from '@/api';
-import { MODALITY_DOT_COLORS } from '@/components/chat/chatHelpers';
+import { getModalityIcon } from '@/components/chat/chatHelpers';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -206,7 +206,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
       >
         {visibleNodes.map((nd) => {
           const modality = nd.data.modality;
-          const dotColor = MODALITY_DOT_COLORS[modality];
+          const ModIcon = getModalityIcon(modality);
           const mediaUrl = nd.data.output?.url || '';
           const rawThumb = nd.data.output?.thumbnail_url || '';
           const previewUrl =
@@ -273,11 +273,8 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
 
                 {/* Modality Badge */}
                 <span className="pointer-events-none absolute top-2 left-2 inline-flex items-center gap-1.5 rounded-[6px] border border-white/12 bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: dotColor }}
-                  />
-                  <span>{MODALITY_LABELS[modality]}</span>
+                  <ModIcon className="h-3 w-3 shrink-0 opacity-85" strokeWidth={1.75} />
+                  <span>{MODALITY_LABELS[modality] ?? '节点'}</span>
                 </span>
               </div>
 

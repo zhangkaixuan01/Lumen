@@ -61,6 +61,7 @@ import { ScissorEdge } from '@/components/canvas/edges/ScissorEdge';
 import { MultiSelectToolbar } from '@/components/canvas/MultiSelectToolbar';
 import { GroupNode } from '@/components/canvas/nodes/GroupNode';
 import { MediaNode } from '@/components/canvas/nodes/MediaNode';
+import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { Avatar, Badge, Button, IconButton, Kbd } from '@/components/ui';
 import { useCanvasHotkeys } from '@/hooks/useCanvasHotkeys';
 import { useCanvasStream } from '@/hooks/useCanvasStream';
@@ -182,6 +183,23 @@ function useEverOpened(open: boolean): boolean {
     if (open) setEver(true);
   }, [open]);
   return ever || open;
+}
+
+function closeAllCanvasModals(): void {
+  const rt = useRuntimeStore.getState();
+  if (rt.canvasToolMode === 'annotate') rt.setCanvasToolMode('select');
+  rt.setAssetDrawerOpen(false);
+  rt.setShareModalOpen(false);
+  rt.setSearchModalOpen(false);
+  rt.setShortcutsModalOpen(false);
+  rt.openCharacterModal(false);
+  rt.openSaveTemplateModal(null);
+  rt.openCommentsModal(false, null);
+  rt.openFullscreenNode(null);
+  rt.openImageStudio(null);
+  rt.openVideoStudio(null);
+  rt.openAudioStudio(null);
+  rt.closeStoryboardPlayer();
 }
 
 const DeferredCanvasModals = memo(function DeferredCanvasModals({
@@ -1351,8 +1369,12 @@ function CanvasInner() {
     kind: 'comment' | 'annotate';
   } | null>(null);
   const [draftPinText, setDraftPinText] = useState('');
+  const [submittingPinMode, setSubmittingPinMode] = useState<'comment' | 'agent' | null>(null);
+  const submittingPinRef = useRef(false);
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
+  const [submittingReply, setSubmittingReply] = useState(false);
+  const submittingReplyRef = useRef(false);
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [editingCommentText, setEditingCommentText] = useState('');
 
@@ -2260,6 +2282,7 @@ function CanvasInner() {
   };
 
   const handleSubmitPin = async (sendToAgent: boolean) => {
+    if (submittingPinRef.current) return;
     const stateBefore = useCanvasStore.getState();
     if (!stateBefore.canEditActiveCanvas) {
       setDraftPin(null);
@@ -2272,6 +2295,8 @@ function CanvasInner() {
     const clean = draftPinText.trim().slice(0, 200);
     const commentText = clean || (pinSnapshot.kind === 'annotate' ? '在此处生成' : '评论标记');
 
+    submittingPinRef.current = true;
+    setSubmittingPinMode(sendToAgent ? 'agent' : 'comment');
     let createdPin: CanvasCommentItem;
     try {
       const res = await createCanvasCommentApi(originCanvasId, {
@@ -2299,6 +2324,10 @@ function CanvasInner() {
         const prevComments = useCanvasStore.getState().canvasSettings.comments ?? [];
         setServerComments([...prevComments, createdPin]);
       }
+
+      setDraftPin(null);
+      setDraftPinText('');
+      setCanvasToolMode('select');
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
         useRuntimeStore
@@ -2306,11 +2335,10 @@ function CanvasInner() {
           .showToast(err instanceof Error ? err.message : '发布画布批注失败', 'warning');
       }
       return;
+    } finally {
+      submittingPinRef.current = false;
+      setSubmittingPinMode(null);
     }
-
-    setDraftPin(null);
-    setDraftPinText('');
-    setCanvasToolMode('select');
 
     if (sendToAgent) {
       const selIds = useCanvasStore
@@ -2372,11 +2400,14 @@ function CanvasInner() {
   };
 
   const handleAddCommentReply = async (cmtId: string) => {
+    if (submittingReplyRef.current) return;
     const stateBefore = useCanvasStore.getState();
     const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
     if (!stateBefore.canEditActiveCanvas || !originCanvasId) return;
     const clean = replyText.trim().slice(0, 200);
     if (!clean) return;
+    submittingReplyRef.current = true;
+    setSubmittingReply(true);
     try {
       const res = await replyCanvasCommentApi(originCanvasId, cmtId, clean);
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
@@ -2411,6 +2442,9 @@ function CanvasInner() {
           .getState()
           .showToast(err instanceof Error ? err.message : '回复评论失败', 'warning');
       }
+    } finally {
+      submittingReplyRef.current = false;
+      setSubmittingReply(false);
     }
   };
 
@@ -2730,20 +2764,24 @@ function CanvasInner() {
                     type="text"
                     maxLength={200}
                     value={replyText}
+                    disabled={submittingReply}
                     onChange={(e) => setReplyText(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === 'Enter') {
                         e.preventDefault();
+                        if (submittingReplyRef.current) return;
                         void handleAddCommentReply(activeComment.id);
                       }
                     }}
                     placeholder="回复讨论（Enter 发送）…"
-                    className="h-7 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
+                    className="h-7 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-60"
                   />
                   <Button
                     size="sm"
                     variant="primary"
+                    loading={submittingReply}
+                    disabled={submittingReply || !replyText.trim()}
                     onClick={() => void handleAddCommentReply(activeComment.id)}
                   >
                     回复
@@ -2792,14 +2830,6 @@ function CanvasInner() {
                       : cand.modality === 'video'
                         ? Video
                         : Music;
-                const dotColor =
-                  cand.modality === 'text'
-                    ? 'var(--lm-mod-text)'
-                    : cand.modality === 'image'
-                      ? 'var(--lm-mod-image)'
-                      : cand.modality === 'video'
-                        ? 'var(--lm-mod-video)'
-                        : 'var(--lm-mod-audio)';
                 return (
                   <button
                     key={`${cand.modality}_${cand.edgeSlot ?? idx}`}
@@ -2838,12 +2868,8 @@ function CanvasInner() {
                     }}
                     className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-hover cursor-pointer"
                   >
-                    <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
                       <CandIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      <span
-                        style={{ backgroundColor: dotColor }}
-                        className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
-                      />
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block text-[12px] font-medium leading-snug text-fg">
@@ -2880,10 +2906,10 @@ function CanvasInner() {
             </div>
             {(
               [
-                { mod: 'text', label: t.canvas.nodeText, dot: 'var(--lm-mod-text)', icon: Type, kbd: 'T' },
-                { mod: 'image', label: t.canvas.nodeImage, dot: 'var(--lm-mod-image)', icon: ImageIcon, kbd: 'I' },
-                { mod: 'video', label: t.canvas.nodeVideo, dot: 'var(--lm-mod-video)', icon: Video, kbd: 'V' },
-                { mod: 'audio', label: t.canvas.nodeAudio, dot: 'var(--lm-mod-audio)', icon: Music, kbd: undefined },
+                { mod: 'text', label: t.canvas.nodeText, icon: Type, kbd: 'T' },
+                { mod: 'image', label: t.canvas.nodeImage, icon: ImageIcon, kbd: 'I' },
+                { mod: 'video', label: t.canvas.nodeVideo, icon: Video, kbd: 'V' },
+                { mod: 'audio', label: t.canvas.nodeAudio, icon: Music, kbd: undefined },
               ] as const
             ).map((it) => {
               const Icon = it.icon;
@@ -2898,11 +2924,7 @@ function CanvasInner() {
                   className="flex h-8 w-full items-center justify-between gap-2 rounded-[8px] px-2.5 text-left text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
-                    <span
-                      style={{ backgroundColor: it.dot }}
-                      className="h-1.5 w-1.5 rounded-full"
-                    />
-                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                     <span>{it.label}</span>
                   </span>
                   {it.kbd && <Kbd>{it.kbd}</Kbd>}
@@ -2977,15 +2999,18 @@ function CanvasInner() {
               rows={2}
               maxLength={200}
               autoFocus
+              disabled={submittingPinMode !== null}
               value={draftPinText}
               onChange={(e) => setDraftPinText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
+                  if (submittingPinRef.current) return;
                   void handleSubmitPin(draftPin.kind === 'annotate');
                 } else if (e.key === 'Tab') {
                   e.preventDefault();
+                  if (submittingPinRef.current) return;
                   void handleSubmitPin(true);
                 }
               }}
@@ -2994,13 +3019,15 @@ function CanvasInner() {
                   ? '输入修改说明（Enter 发送给 Agent）…'
                   : '写下批注内容（Shift+Enter 换行，Enter 发布）…'
               }
-              className="w-full resize-none rounded-[8px] border border-line bg-control p-2 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
+              className="w-full resize-none rounded-[8px] border border-line bg-control p-2 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-60"
             />
             <div className="mt-2.5 flex justify-end gap-1.5">
               {draftPin.kind === 'comment' && (
                 <Button
                   size="sm"
                   variant="secondary"
+                  loading={submittingPinMode === 'comment'}
+                  disabled={submittingPinMode !== null}
                   onClick={() => void handleSubmitPin(false)}
                 >
                   发布评论
@@ -3009,6 +3036,8 @@ function CanvasInner() {
               <Button
                 size="sm"
                 variant="primary"
+                loading={submittingPinMode === 'agent'}
+                disabled={submittingPinMode !== null}
                 icon={<Send className="h-3 w-3" />}
                 onClick={() => void handleSubmitPin(true)}
               >
@@ -3126,10 +3155,16 @@ function CanvasInner() {
 
       {/* Bottom-Right View Status Bar + On-Demand Deferred Modals & Studios */}
       <CanvasBottomRightControls onAutoLayout={onAutoLayout} />
-      <DeferredCanvasModals
-        getViewportCenter={getViewportCenter}
-        onFocusNode={focusNodeSmooth}
-      />
+      <ErrorBoundary
+        variant="modal"
+        resetKeys={[activeCanvasId]}
+        onReset={closeAllCanvasModals}
+      >
+        <DeferredCanvasModals
+          getViewportCenter={getViewportCenter}
+          onFocusNode={focusNodeSmooth}
+        />
+      </ErrorBoundary>
     </main>
   );
 }

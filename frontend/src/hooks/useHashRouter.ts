@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -31,32 +31,58 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
   const isAdmin = Boolean(useAuthStore((s) => s.user?.is_admin));
   const setAuthMode = useAuthStore((s) => s.setAuthMode);
   const setPendingIntent = useAuthStore((s) => s.setPendingIntent);
+  const lastAppliedDeepLinkHashRef = useRef<string>('');
 
   // Hydrate direct deep link `#canvas/<id>?node=<nid>&thread=<tid>` once authenticated
   useEffect(() => {
     if (!isAuthenticated || mustChangePassword) return;
     const hash = window.location.hash;
+    if (hash === '#canvas' || hash === '#canvas/') {
+      lastAppliedDeepLinkHashRef.current = '';
+      if (activeCanvasId) {
+        window.history.replaceState(null, '', `#canvas/${activeCanvasId}`);
+      } else {
+        enterWorkspace();
+      }
+      return;
+    }
     if (hash.startsWith('#canvas/')) {
       const rawTarget = hash.slice('#canvas/'.length);
       const qIdx = rawTarget.indexOf('?');
       const cleanId = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
       const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
-      if (cleanId && cleanId !== activeCanvasId) {
+      if (!cleanId) {
+        lastAppliedDeepLinkHashRef.current = '';
+        if (activeCanvasId) {
+          window.history.replaceState(null, '', `#canvas/${activeCanvasId}`);
+        } else {
+          enterWorkspace();
+        }
+        return;
+      }
+      if (cleanId !== activeCanvasId) {
         if (cleanId !== useNavigationStore.getState().openingCanvasId) {
+          lastAppliedDeepLinkHashRef.current = rawQuery ? hash : '';
           void openCanvasInWorkspace(rawTarget).catch((err) => {
             useRuntimeStore
               .getState()
               .showToast(err instanceof Error ? err.message : '打开画布失败', 'warning');
           });
         }
-      } else if (cleanId && cleanId === activeCanvasId && rawQuery) {
+      } else if (rawQuery && lastAppliedDeepLinkHashRef.current !== hash) {
+        lastAppliedDeepLinkHashRef.current = hash;
         applyCanvasDeepLinkParams(rawQuery);
+      } else if (!rawQuery) {
+        lastAppliedDeepLinkHashRef.current = '';
       }
+    } else {
+      lastAppliedDeepLinkHashRef.current = '';
     }
   }, [
     isAuthenticated,
     mustChangePassword,
     activeCanvasId,
+    enterWorkspace,
     openCanvasInWorkspace,
     applyCanvasDeepLinkParams,
   ]);
@@ -71,22 +97,53 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
       }
       const hash = window.location.hash;
       if (hash.startsWith('#share/')) {
+        lastAppliedDeepLinkHashRef.current = '';
         const sid = hash.slice('#share/'.length).split('?')[0];
         if (sid) enterSharedCanvas(sid);
-      } else if (hash.startsWith('#canvas/')) {
-        const rawTarget = hash.slice('#canvas/'.length);
-        if (!rawTarget) return;
-        const qIdx = rawTarget.indexOf('?');
-        const cleanId = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
-        const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
+      } else if (hash === '#canvas' || hash === '#canvas/') {
+        lastAppliedDeepLinkHashRef.current = '';
         const auth = useAuthStore.getState();
         if (auth.token && auth.user) {
           const navState = useNavigationStore.getState();
-          if (cleanId && cleanId === navState.activeCanvasId && navState.currentView === 'canvas') {
-            if (rawQuery) {
-              applyCanvasDeepLinkParams(rawQuery);
+          if (navState.activeCanvasId) {
+            window.history.replaceState(null, '', `#canvas/${navState.activeCanvasId}`);
+            if (navState.currentView !== 'canvas') {
+              void openCanvasInWorkspace(navState.activeCanvasId).catch((err) => {
+                useRuntimeStore
+                  .getState()
+                  .showToast(err instanceof Error ? err.message : '打开画布失败', 'warning');
+              });
             }
-          } else if (cleanId && cleanId !== navState.openingCanvasId) {
+          } else {
+            enterWorkspace();
+          }
+        } else {
+          setPendingIntent({ type: 'enter_canvas' });
+          setAuthMode('login');
+          enterAuth('login');
+        }
+      } else if (hash.startsWith('#canvas/')) {
+        const rawTarget = hash.slice('#canvas/'.length);
+        const qIdx = rawTarget.indexOf('?');
+        const cleanId = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
+        const rawQuery = qIdx >= 0 ? rawTarget.slice(qIdx + 1) : '';
+        if (!cleanId) {
+          lastAppliedDeepLinkHashRef.current = '';
+          enterWorkspace();
+          return;
+        }
+        const auth = useAuthStore.getState();
+        if (auth.token && auth.user) {
+          const navState = useNavigationStore.getState();
+          if (cleanId === navState.activeCanvasId && navState.currentView === 'canvas') {
+            if (rawQuery && lastAppliedDeepLinkHashRef.current !== hash) {
+              lastAppliedDeepLinkHashRef.current = hash;
+              applyCanvasDeepLinkParams(rawQuery);
+            } else if (!rawQuery) {
+              lastAppliedDeepLinkHashRef.current = '';
+            }
+          } else if (cleanId !== navState.openingCanvasId) {
+            lastAppliedDeepLinkHashRef.current = rawQuery ? hash : '';
             void openCanvasInWorkspace(rawTarget).catch((err) => {
               useRuntimeStore
                 .getState()
@@ -94,6 +151,7 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
             });
           }
         } else {
+          lastAppliedDeepLinkHashRef.current = '';
           setPendingIntent({
             type: 'enter_canvas',
             ...(rawTarget ? { canvasId: rawTarget } : {}),
@@ -102,6 +160,7 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
           enterAuth('login');
         }
       } else if (hash === '#workspace') {
+        lastAppliedDeepLinkHashRef.current = '';
         enterWorkspace();
       } else if (
         hash === '#/audit' ||
@@ -109,8 +168,10 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
         hash === '#audit' ||
         hash.startsWith('#audit?')
       ) {
+        lastAppliedDeepLinkHashRef.current = '';
         enterAudit();
       } else if (isAdminEvalsHash(hash)) {
+        lastAppliedDeepLinkHashRef.current = '';
         const auth = useAuthStore.getState();
         if (!auth.token || !auth.user) {
           setPendingIntent({ type: 'enter_admin_evals', hash });
@@ -124,12 +185,15 @@ export function useHashRouter(isAuthenticated: boolean, mustChangePassword = fal
           enterAdminEvals();
         }
       } else if (hash === '#login') {
+        lastAppliedDeepLinkHashRef.current = '';
         setAuthMode('login');
         enterAuth('login');
       } else if (hash === '#register') {
+        lastAppliedDeepLinkHashRef.current = '';
         setAuthMode('register');
         enterAuth('register');
       } else {
+        lastAppliedDeepLinkHashRef.current = '';
         goHome();
       }
     };

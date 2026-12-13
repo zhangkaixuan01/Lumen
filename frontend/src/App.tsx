@@ -1,22 +1,27 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { fetchProviderSettingsApi } from '@/api';
 import { ForceChangePasswordModal } from '@/components/auth/ForceChangePasswordModal';
+import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { RequestEditPermissionModal } from '@/components/common/RequestEditPermissionModal';
 import { HomeLanding } from '@/components/home/HomeLanding';
 import { GlobalToast } from '@/components/ui/GlobalToast';
 import { useHashRouter } from '@/hooks/useHashRouter';
 import { useI18n } from '@/lib/i18n';
+import { registerStudioPreloader } from '@/lib/preloadStudio';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
+const loadCanvasWorkspaceShell = () => import('@/components/layout/CanvasWorkspaceShell');
+registerStudioPreloader(loadCanvasWorkspaceShell);
+
 const AuthPage = lazy(() =>
   import('@/components/auth/AuthPage').then((m) => ({ default: m.AuthPage })),
 );
 const CanvasWorkspaceShell = lazy(() =>
-  import('@/components/layout/CanvasWorkspaceShell').then((m) => ({
+  loadCanvasWorkspaceShell().then((m) => ({
     default: m.CanvasWorkspaceShell,
   })),
 );
@@ -44,9 +49,18 @@ function DeferredSettingsModal() {
 
   if (!everOpened && !settingsModalOpen) return null;
   return (
-    <Suspense fallback={null}>
-      <SettingsModal />
-    </Suspense>
+    <ErrorBoundary
+      variant="modal"
+      resetKeys={[settingsModalOpen]}
+      onReset={() => {
+        setEverOpened(false);
+        useRuntimeStore.getState().openSettingsModal(false);
+      }}
+    >
+      <Suspense fallback={null}>
+        <SettingsModal />
+      </Suspense>
+    </ErrorBoundary>
   );
 }
 
@@ -150,9 +164,11 @@ export function App() {
   if (currentView === 'shared') {
     return (
       <>
-        <Suspense fallback={null}>
-          <SharedCanvasView />
-        </Suspense>
+        <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
+          <Suspense fallback={null}>
+            <SharedCanvasView />
+          </Suspense>
+        </ErrorBoundary>
         <GlobalToast />
       </>
     );
@@ -161,7 +177,9 @@ export function App() {
   if (currentView === 'home') {
     return (
       <>
-        <HomeLanding />
+        <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
+          <HomeLanding />
+        </ErrorBoundary>
         {isAuthenticated && (
           <>
             <DeferredSettingsModal />
@@ -176,9 +194,11 @@ export function App() {
   if (currentView === 'auth' || !isAuthenticated) {
     return (
       <>
-        <Suspense fallback={null}>
-          <AuthPage />
-        </Suspense>
+        <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
+          <Suspense fallback={null}>
+            <AuthPage />
+          </Suspense>
+        </ErrorBoundary>
         <GlobalToast />
       </>
     );
@@ -187,9 +207,11 @@ export function App() {
   if (currentView === 'workspace') {
     return (
       <>
-        <Suspense fallback={null}>
-          <WorkspacePage />
-        </Suspense>
+        <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
+          <Suspense fallback={null}>
+            <WorkspacePage />
+          </Suspense>
+        </ErrorBoundary>
         <DeferredSettingsModal />
         <RequestEditPermissionModal />
         <GlobalToast />
@@ -200,9 +222,11 @@ export function App() {
   if (currentView === 'audit') {
     return (
       <>
-        <Suspense fallback={null}>
-          <AuditPage />
-        </Suspense>
+        <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
+          <Suspense fallback={null}>
+            <AuditPage />
+          </Suspense>
+        </ErrorBoundary>
         <DeferredSettingsModal />
         <RequestEditPermissionModal />
         <GlobalToast />
@@ -211,12 +235,14 @@ export function App() {
   }
 
   if (currentView === 'admin_evals') {
-    if (!user?.is_admin) return null;
+    if (!user?.is_admin) return <GlobalToast />;
     return (
       <>
-        <Suspense fallback={null}>
-          <AdminEvalsPage />
-        </Suspense>
+        <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
+          <Suspense fallback={null}>
+            <AdminEvalsPage />
+          </Suspense>
+        </ErrorBoundary>
         <DeferredSettingsModal />
         <RequestEditPermissionModal />
         <GlobalToast />
@@ -226,9 +252,11 @@ export function App() {
 
   return (
     <>
-      <Suspense fallback={null}>
-        <CanvasWorkspaceShell />
-      </Suspense>
+      <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
+        <Suspense fallback={null}>
+          <CanvasWorkspaceShell />
+        </Suspense>
+      </ErrorBoundary>
       <DeferredSettingsModal />
       <RequestEditPermissionModal />
       <GlobalToast />

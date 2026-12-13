@@ -54,7 +54,7 @@ import {
   getMemoryScopeBannerLabel,
   undoSavedMemory,
 } from '@/components/chat/CanvasMemoryPopover';
-import { MODALITY_ICONS } from '@/components/chat/chatHelpers';
+import { getModalityIcon } from '@/components/chat/chatHelpers';
 import {
   FloatingAgentReplyCard,
   FloatingRunProgressPill,
@@ -276,7 +276,7 @@ function RefThumbCard({
   sizeClass: string;
   onRemove: (id: string) => void;
 }) {
-  const RIcon = item.isGroup ? Layers : MODALITY_ICONS[item.modality];
+  const RIcon = item.isGroup ? Layers : getModalityIcon(item.modality);
   const hasVisualThumb =
     !item.isGroup &&
     (item.modality === 'image' || item.modality === 'video') &&
@@ -708,6 +708,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     mentionLinkedNodesRef.current.clear();
     mentionedCharacterIdsRef.current.clear();
     setDismissedLiveKeys({});
+    setModelPopoverOpen(false);
+    setThinkingPopoverOpen(false);
+    setMediaTierPopoverOpen(false);
   }, [activeCanvasId]);
 
   const setText = useCallback(
@@ -981,6 +984,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       setExpanded(false);
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
+      setMediaTierPopoverOpen(false);
       setAtMatch(null);
     }
   }, [canEditActiveCanvas, stopDictation]);
@@ -1056,13 +1060,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     });
 
   const hasComposerClearable =
-    composerDraft.length > 0 || composerRefNodeIds.length > 0 || Boolean(pointAnchor);
+    composerDraft.length > 0 || refItems.length > 0 || Boolean(pointAnchor);
 
   const handleClearComposer = useCallback(() => {
     stopDictation({ discardPending: true });
     resetPromptHistory();
     setText('');
     clearComposerRefNodes();
+    selectedCanvasIds.forEach(excludeSelectedNodeId);
     setPointAnchor(null);
     setAtMatch(null);
     setSlashDismissedForDraft(null);
@@ -1072,7 +1077,15 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-  }, [clearComposerRefNodes, resetPromptHistory, setPointAnchor, setText, stopDictation]);
+  }, [
+    clearComposerRefNodes,
+    excludeSelectedNodeId,
+    resetPromptHistory,
+    selectedCanvasIds,
+    setPointAnchor,
+    setText,
+    stopDictation,
+  ]);
 
   // Subscribe strictly to the single effective thread's stream state (never the whole map)
   const activeStream = useChatStreamStore((s) =>
@@ -1094,6 +1107,21 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           effectiveRunStatus === 'waiting_generation')),
   );
   const showFloatingProgressPill = hasActualLiveRun && !dismissedLiveKeys[liveDismissKey];
+
+  useEffect(() => {
+    if (liveDismissKey === 'pending' && hasActualLiveRun) return;
+    setDismissedLiveKeys((prev) => {
+      if (!prev.pending && (!hasActualLiveRun ? !prev.__live__ : true)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next.pending;
+      if (!hasActualLiveRun) {
+        delete next.__live__;
+      }
+      return next;
+    });
+  }, [liveDismissKey, hasActualLiveRun]);
 
   const pendingDeleteConfirms = useMemo(
     () => pendingConfirmations.filter((c) => c.status === 'pending'),
@@ -1320,6 +1348,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           }
         },
         onCloseComposerIfTool: () => {
+          setModelPopoverOpen(false);
+          setThinkingPopoverOpen(false);
+          setMediaTierPopoverOpen(false);
           setExpanded(false);
         },
       });
@@ -1335,6 +1366,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         return;
       }
       setAtMatch(null);
+      setModelPopoverOpen(false);
+      setThinkingPopoverOpen(false);
+      setMediaTierPopoverOpen(false);
       setExpanded(false);
       setCanvasToolMode('annotate');
     },
@@ -1409,7 +1443,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           }
         }
       }
-      rt.clearActiveRunAnnotations(targetRid || undefined);
+      rt.clearActiveRunAnnotations(
+        targetRid || undefined,
+        stopTid && stopTid !== '__default__' ? stopTid : undefined,
+      );
       rt.setAgentCursor(null);
       setActiveRun(targetRid, 'cancelled', stopTid);
       if (targetRid) {
@@ -1491,6 +1528,17 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const launchKey = targetThreadId || '__default__';
     pendingLaunchByThreadRef.current.set(launchKey, launchId);
     useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
+
+    setDismissedLiveKeys((prev) => {
+      if (!prev.pending && !prev.__live__ && (!targetThreadId || !prev[targetThreadId])) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next.pending;
+      delete next.__live__;
+      if (targetThreadId) delete next[targetThreadId];
+      return next;
+    });
 
     const tempMsgId = `msg_u_${Date.now()}`;
     if (targetThreadId) {
@@ -1825,7 +1873,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     } else {
       rt.markPendingLaunchCancelled(launchKey);
     }
-    setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }));
+    if (targetRid && liveDismissKey && liveDismissKey !== 'pending') {
+      setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }));
+    }
     if (targetTid) {
       clearThreadStreaming(targetTid);
       rt.clearQueuedSteers(targetTid);
@@ -1849,7 +1899,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         }
       }
     }
-    rt.clearActiveRunAnnotations(targetRid || undefined);
+    rt.clearActiveRunAnnotations(
+      targetRid || undefined,
+      targetTid && targetTid !== '__default__' ? targetTid : undefined,
+    );
     rt.setAgentCursor(null);
     setActiveRun(targetRid, 'cancelled', targetTid);
     if (!originCanvasId || !targetRid || stoppingRun) return;
@@ -2209,9 +2262,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                 setReceptionOpen(true);
               }}
               onStopRun={() => void handleStopRun()}
-              onDismiss={() =>
-                setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }))
-              }
+              onDismiss={() => {
+                if (!liveDismissKey) return;
+                setDismissedLiveKeys((prev) => ({ ...prev, [liveDismissKey]: true }));
+              }}
             />
           )}
 
@@ -2653,6 +2707,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
+                      if (uploadingCount > 0) {
+                        showToast('素材正在上传中，请稍候片刻再发送', 'info');
+                        return;
+                      }
+                      if (!canSend) return;
                       void submitTaskToReception(composerDraft);
                     }
                   }}
@@ -2910,7 +2969,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       </button>
                     </Tooltip>
 
-                    {hasActualLiveRun && effectiveRunId && effectiveRunId !== 'pending' && (
+                    {hasActualLiveRun && (
                       <Tooltip label="停止">
                         <button
                           type="button"

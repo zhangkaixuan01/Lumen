@@ -33,6 +33,7 @@ from app.schemas.auth import (
 )
 from app.storage import get_storage_provider
 from app.storage.auth import extract_storage_object_key, normalize_storage_object_key
+from app.storage.base import cleanup_orphan_storage_keys
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -102,16 +103,16 @@ async def register_user(
         phone=payload.phone,
         is_admin=False,
     )
-    db.add(user)
-    await db.flush()
-    db.add(
-        Team(
-            owner_id=user.id,
-            name=f"{(user.nickname or user.username).strip()}的团队",
-            is_default=True,
-        )
-    )
     try:
+        db.add(user)
+        await db.flush()
+        db.add(
+            Team(
+                owner_id=user.id,
+                name=f"{(user.nickname or user.username).strip()}的团队",
+                is_default=True,
+            )
+        )
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -286,10 +287,18 @@ async def upload_user_avatar(
     )
     stored = await storage.put_bytes(raw, object_key=object_key, content_type=mime_type)
 
-    user = await _load_user_for_preferences_update(db, current_user)
-    old_url = user.avatar_url
-    user.avatar_url = stored.public_url
-    await db.commit()
+    try:
+        user = await _load_user_for_preferences_update(db, current_user)
+        old_url = user.avatar_url
+        user.avatar_url = stored.public_url
+        await db.commit()
+    except BaseException:
+        try:
+            await db.rollback()
+        except BaseException:
+            pass
+        await cleanup_orphan_storage_keys(storage, [stored.object_key])
+        raise
     await db.refresh(user)
 
     if old_url and old_url != stored.public_url:

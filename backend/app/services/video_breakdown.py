@@ -79,7 +79,7 @@ from app.services.video_clip import (
     probe_video_stream_sync,
 )
 from app.storage import StorageProvider, get_storage_provider
-from app.storage.auth import normalize_storage_object_key
+from app.storage.auth import is_internal_storage_url, normalize_storage_object_key
 from app.storage.base import StorageObjectTooLargeError, cleanup_orphan_storage_keys
 from app.storage.local import resolve_safe_local_path
 
@@ -948,11 +948,16 @@ async def run_video_breakdown_pipeline_lockfree(
                     )
                 file_size = src_video_path.stat().st_size
 
+                is_protected_internal = bool(
+                    _is_local_storage_backed(vout, raw_url, store)
+                    or is_internal_storage_url(raw_url, storage=store)
+                    or _extract_storage_object_key(vout, raw_url, store)
+                )
                 if (
                     is_ark_supported_fmt
                     and file_size <= ARK_VIDEO_PUBLIC_URL_MAX_BYTES
                     and raw_url.startswith(("http://", "https://"))
-                    and not _is_local_storage_backed(vout, raw_url, store)
+                    and not is_protected_internal
                     and await _is_safe_download_url(raw_url)
                 ):
                     video_urls_arg = [raw_url]
@@ -1329,20 +1334,37 @@ async def analyze_node_video_breakdown(
         vout.get("ratio") or ((node.config or {}).get("params") or {}).get("ratio") or "16:9"
     )
 
+    preauth_keys: set[str] = set()
+    if not raw_url.startswith("data:"):
+        for cand_out in ({}, vout):
+            obj_key = _extract_storage_object_key(cand_out, raw_url, store)
+            norm_key = normalize_storage_object_key(obj_key) if obj_key else None
+            if (
+                norm_key
+                and norm_key not in preauth_keys
+                and await _is_local_object_key_authorized(
+                    norm_key,
+                    node=node,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                )
+            ):
+                preauth_keys.add(norm_key)
+
+    # Release idle read-only DB transaction BEFORE media download, FFmpeg subprocess & cloud VLM calls!
+    await release_readonly_tx(db)
+
     loaded = await load_node_media(
         node,
         store,
         target_url=raw_url,
         max_inline_bytes=VIDEO_CLIP_MAX_BYTES,
-        db=db,
+        db=None,
         requester_user_id=requester_user_id,
+        preauthorized_keys=preauth_keys,
     )
     if loaded is None or (not loaded.data and loaded.local_path is None):
         raise HTTPException(status_code=400, detail="无法读取视频文件内容（文件不存在或超过 150MB 上限）")
-
-    # Release DB read transaction BEFORE running FFmpeg subprocess & cloud VLM calls!
-    if db.in_transaction():
-        await db.rollback()
 
     uploaded_keys: list[str] = []
     cancel_token = SubprocessCancelToken()
@@ -1378,21 +1400,32 @@ async def analyze_node_video_breakdown(
                     canvas_id=canvas_id,
                     node_id=node_id,
                 ):
-                    res = await run_video_breakdown_pipeline_lockfree(
-                        canvas_id=canvas_id,
-                        raw_url=raw_url,
-                        vout=vout,
-                        fallback_ratio=fallback_ratio,
-                        src_video_path=src_video_path,
-                        src_mime_type=loaded.mime_type or "",
-                        src_video_bytes=loaded.data,
-                        payload=payload,
-                        models=models,
-                        store=store,
-                        work_dir=work_dir,
-                        uploaded_keys_out=uploaded_keys,
-                        total_budget_sec=105.0,
-                    )
+                    try:
+                        res = await run_video_breakdown_pipeline_lockfree(
+                            canvas_id=canvas_id,
+                            raw_url=raw_url,
+                            vout=vout,
+                            fallback_ratio=fallback_ratio,
+                            src_video_path=src_video_path,
+                            src_mime_type=loaded.mime_type or "",
+                            src_video_bytes=loaded.data,
+                            payload=payload,
+                            models=models,
+                            store=store,
+                            work_dir=work_dir,
+                            uploaded_keys_out=uploaded_keys,
+                            total_budget_sec=105.0,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        raise HTTPException(
+                            status_code=504,
+                            detail="视频拉片 FFmpeg 扫描或抽帧超时，请缩短视频长度后重试",
+                        ) from exc
+                    except RuntimeError as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"视频拉片处理失败：{exc}",
+                        ) from exc
             finally:
                 await asyncio.to_thread(
                     cancel_token.cancel_and_kill_all,
@@ -1491,6 +1524,79 @@ def _normalize_canvas_breakdown_key(raw_key: str | None, canvas_id: str) -> str 
     return canonical
 
 
+async def _probe_case2_shot_frame(norm_key: str, store: StorageProvider) -> int:
+    """Verify staged breakdown frame existence & size in storage without holding any DB write tx."""
+    local_root: Path | None = getattr(store, "root", None)
+    file_sz = 0
+    if local_root is not None:
+        try:
+            resolved_p = resolve_safe_local_path(local_root, norm_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="拒绝越界存储路径访问") from exc
+        if not resolved_p.is_file():
+            raise HTTPException(status_code=400, detail="首帧图像文件不存在或已过期，请重新拉片")
+        return resolved_p.stat().st_size
+
+    head = await store.head_object(norm_key)
+    exists = head is not None
+    if head is not None:
+        file_sz = max(0, int(head.size or 0))
+    elif type(store).head_object is StorageProvider.head_object:
+        try:
+            raw = await store.get_bytes(norm_key, max_bytes=VIDEO_CLIP_MAX_BYTES)
+        except StorageObjectTooLargeError as exc:
+            exists = True
+            file_sz = max(0, int(exc.actual_size or 0))
+        else:
+            if raw is not None:
+                exists = True
+                file_sz = len(raw)
+    if not exists:
+        legacy_root = getattr(store, "_legacy_local_root", None)
+        legacy_ok = False
+        if isinstance(legacy_root, Path) and legacy_root.is_dir():
+            try:
+                legacy_p = resolve_safe_local_path(legacy_root, norm_key)
+                if legacy_p.is_file():
+                    file_sz = legacy_p.stat().st_size
+                    legacy_ok = True
+            except ValueError:
+                pass
+        if not legacy_ok:
+            raise HTTPException(
+                status_code=400,
+                detail="首帧图像文件不存在或已过期，请重新拉片",
+            )
+    return file_sz
+
+
+async def _validate_case3_shot_frame_urls(
+    shot: VideoBreakdownShotApplyItem, store: StorageProvider
+) -> tuple[str, str]:
+    """Validate pure external HTTP/HTTPS shot frame URLs (blocking internal TOS/S3/OSS & unsafe IPs)."""
+    raw_u = str(shot.first_frame_url or "").strip()
+    if (
+        not raw_u.startswith(("http://", "https://"))
+        or is_internal_storage_url(raw_u, storage=store)
+        or bool(_extract_storage_object_key({}, raw_u, store))
+        or not await _is_safe_download_url(raw_u)
+    ):
+        raise HTTPException(status_code=400, detail="首帧图像地址不合法或受安全策略限制")
+
+    raw_th = str(shot.thumbnail_url or "").strip()
+    if raw_th and raw_th != raw_u:
+        if (
+            not raw_th.startswith(("http://", "https://"))
+            or is_internal_storage_url(raw_th, storage=store)
+            or bool(_extract_storage_object_key({}, raw_th, store))
+            or not await _is_safe_download_url(raw_th)
+        ):
+            raw_th = raw_u
+    else:
+        raw_th = raw_u
+    return raw_u, raw_th
+
+
 async def _authorize_and_resolve_shot_frame(
     db: AsyncSession,
     *,
@@ -1503,6 +1609,8 @@ async def _authorize_and_resolve_shot_frame(
     tag_num: str,
     time_label: str,
     store: StorageProvider,
+    prevalidated_case2_sizes: dict[str, int] | None = None,
+    prevalidated_case3: tuple[str, str] | None = None,
 ) -> tuple[str, str, str | None, str | None]:
     """Server-side authorize & canonicalize `(url, thumb_url, object_key, asset_id)` for an applied shot."""
     # Case 1: Existing `Asset` ID supplied (e.g. from Stage C batch_executor or authorized asset)
@@ -1539,47 +1647,10 @@ async def _authorize_and_resolve_shot_frame(
     # Case 2: Breakdown-staged `first_frame_object_key` under `canvas/{canvas_id}/video_breakdown/`
     norm_key = _normalize_canvas_breakdown_key(shot.first_frame_object_key, canvas_id)
     if norm_key is not None:
-        local_root: Path | None = getattr(store, "root", None)
-        file_sz = 0
-        if local_root is not None:
-            try:
-                resolved_p = resolve_safe_local_path(local_root, norm_key)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail="拒绝越界存储路径访问") from exc
-            if not resolved_p.is_file():
-                raise HTTPException(status_code=400, detail="首帧图像文件不存在或已过期，请重新拉片")
-            file_sz = resolved_p.stat().st_size
+        if prevalidated_case2_sizes is not None and norm_key in prevalidated_case2_sizes:
+            file_sz = prevalidated_case2_sizes[norm_key]
         else:
-            head = await store.head_object(norm_key)
-            exists = head is not None
-            if head is not None:
-                file_sz = max(0, int(head.size or 0))
-            elif type(store).head_object is StorageProvider.head_object:
-                try:
-                    raw = await store.get_bytes(norm_key, max_bytes=VIDEO_CLIP_MAX_BYTES)
-                except StorageObjectTooLargeError as exc:
-                    exists = True
-                    file_sz = max(0, int(exc.actual_size or 0))
-                else:
-                    if raw is not None:
-                        exists = True
-                        file_sz = len(raw)
-            if not exists:
-                legacy_root = getattr(store, "_legacy_local_root", None)
-                legacy_ok = False
-                if isinstance(legacy_root, Path) and legacy_root.is_dir():
-                    try:
-                        legacy_p = resolve_safe_local_path(legacy_root, norm_key)
-                        if legacy_p.is_file():
-                            file_sz = legacy_p.stat().st_size
-                            legacy_ok = True
-                    except ValueError:
-                        pass
-                if not legacy_ok:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="首帧图像文件不存在或已过期，请重新拉片",
-                    )
+            file_sz = await _probe_case2_shot_frame(norm_key, store)
 
         pub_u = store.get_public_url(norm_key)
         norm_th_key = _normalize_canvas_breakdown_key(shot.thumbnail_object_key, canvas_id)
@@ -1606,25 +1677,11 @@ async def _authorize_and_resolve_shot_frame(
         await db.flush()
         return pub_u, th_u, norm_key, new_ast.id
 
-    # Case 3: Pure external HTTPS/HTTP URL (must NOT point to local storage, private IP, or non-HTTP scheme!)
-    raw_u = str(shot.first_frame_url or "").strip()
-    if (
-        not raw_u.startswith(("http://", "https://"))
-        or _is_local_storage_backed({}, raw_u, store)
-        or not await _is_safe_download_url(raw_u)
-    ):
-        raise HTTPException(status_code=400, detail="首帧图像地址不合法或受安全策略限制")
-
-    raw_th = str(shot.thumbnail_url or "").strip()
-    if raw_th and raw_th != raw_u:
-        if (
-            not raw_th.startswith(("http://", "https://"))
-            or _is_local_storage_backed({}, raw_th, store)
-            or not await _is_safe_download_url(raw_th)
-        ):
-            raw_th = raw_u
+    # Case 3: Pure external HTTPS/HTTP URL (must NOT point to internal storage, private IP, or non-HTTP scheme!)
+    if prevalidated_case3 is not None:
+        raw_u, raw_th = prevalidated_case3
     else:
-        raw_th = raw_u
+        raw_u, raw_th = await _validate_case3_shot_frame_urls(shot, store)
     return raw_u, raw_th, None, None
 
 
@@ -1773,6 +1830,28 @@ async def apply_video_breakdown_to_canvas(
                     finally:
                         reset_subprocess_cancel_token(clip_ctx_tok)
 
+        # Pre-validate Case-2 storage `head_object` & Case-3 external URL SSRF checks BEFORE
+        # opening any DB read/write transaction so no PG write tx is held across external I/O.
+        if commit:
+            await release_readonly_tx(db)
+        prevalidated_case2_sizes: dict[str, int] = {}
+        prevalidated_case3_map: dict[int, tuple[str, str]] = {}
+        for pre_idx, pre_shot in enumerate(payload.shots):
+            if pre_shot.first_frame_asset_id and str(pre_shot.first_frame_asset_id).strip():
+                continue
+            pre_norm_key = _normalize_canvas_breakdown_key(
+                pre_shot.first_frame_object_key, canvas_id
+            )
+            if pre_norm_key is not None:
+                if pre_norm_key not in prevalidated_case2_sizes:
+                    prevalidated_case2_sizes[pre_norm_key] = await _probe_case2_shot_frame(
+                        pre_norm_key, store
+                    )
+            else:
+                prevalidated_case3_map[pre_idx] = await _validate_case3_shot_frame_urls(
+                    pre_shot, store
+                )
+
         # Re-fetch live nodes in fresh transaction to compute clean non-overlapping placement
         existing_nodes = (
             list(existing_nodes_override)
@@ -1909,6 +1988,8 @@ async def apply_video_breakdown_to_canvas(
                 tag_num=tag_num,
                 time_label=time_label,
                 store=store,
+                prevalidated_case2_sizes=prevalidated_case2_sizes,
+                prevalidated_case3=prevalidated_case3_map.get(row_idx),
             )
             ff_base = {
                 "url": eff_ff_url,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
@@ -172,9 +173,51 @@ async def approve_run_pending_generations(
     ]
 
     if not approval_tasks:
-        locked_run.status = "running"
+        live_active_tasks = list(
+            (
+                await db.scalars(
+                    select(TaskItem)
+                    .where(
+                        TaskItem.run_id == locked_run.id,
+                        TaskItem.status.in_(("pending", "ready", "running")),
+                    )
+                    .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
         state["waiting_approval_task_ids"] = []
         state["unapproved_spent_cny"] = 0.0
+        state["heartbeat_at"] = datetime.now(UTC).isoformat()
+        if live_active_tasks:
+            live_ids = [t.id for t in live_active_tasks]
+            state["active_generation_task_ids"] = list(
+                dict.fromkeys([*list(state.get("active_generation_task_ids") or []), *live_ids])
+            )
+            locked_run.status = "waiting_generation"
+            locked_run.state = state
+            run.status = "waiting_generation"
+            run.state = state
+            flag_modified(locked_run, "state")
+            await db.commit()
+            await _safe_publish(
+                locked_run.canvas_id,
+                CanvasEvent(
+                    type="run.waiting_generation",
+                    canvas_id=locked_run.canvas_id,
+                    run_id=locked_run.id,
+                    thread_id=locked_run.thread_id,
+                    data={
+                        "run_id": locked_run.id,
+                        "thread_id": locked_run.thread_id,
+                        "pending_task_ids": live_ids,
+                        "titles": [t.title for t in live_active_tasks],
+                    },
+                ),
+            )
+            return []
+        locked_run.status = "running"
+        state["pending_wake_reason"] = "generation_done"
         locked_run.state = state
         run.status = "running"
         run.state = state
@@ -418,6 +461,7 @@ async def approve_run_pending_generations(
             f"请直接基于现有画布状态向用户总结交付或询问下一步调整需求。{b1_note}"
         )
         state["pending_wake_reason"] = "approval_rejected"
+        state["heartbeat_at"] = datetime.now(UTC).isoformat()
         locked_run.state = state
         locked_run.status = "running"
         run.status = "running"
@@ -819,6 +863,7 @@ async def reject_run_pending_generations(
         f"用户选择跳过本批生图/生视频，请直接基于现有画布总结交付或询问下一步需求。{b1_suffix}"
     )
     st["pending_wake_reason"] = "approval_rejected"
+    st["heartbeat_at"] = datetime.now(UTC).isoformat()
     locked_run.state = st
     locked_run.status = "running"
     run.status = "running"

@@ -1,7 +1,8 @@
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import { preloadCanvasStudioChunks } from '@/lib/preloadStudio';
-import type { CanvasSummary, SpaceType } from '@/types/canvas';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
+import type { CanvasSummary, SpaceType } from '@/types/canvas';
 
 export type AppView =
   | 'home'
@@ -57,25 +58,27 @@ function resolveInitialView(): { view: AppView; sharedId: string } {
   return { view: 'home', sharedId: '' };
 }
 
-let navigationSeq = 0;
-let sessionGeneration = 0;
+const navCounters = getOrCreateDevSingleton('useNavigationStore:counters', () => ({
+  navigationSeq: 0,
+  sessionGeneration: 0,
+}));
 
 export function getNavigationSeq(): number {
-  return navigationSeq;
+  return navCounters.navigationSeq;
 }
 
 export function bumpNavigationSeq(): number {
-  navigationSeq += 1;
-  return navigationSeq;
+  navCounters.navigationSeq += 1;
+  return navCounters.navigationSeq;
 }
 
 export function getSessionGeneration(): number {
-  return sessionGeneration;
+  return navCounters.sessionGeneration;
 }
 
 export function bumpSessionGeneration(): number {
-  sessionGeneration += 1;
-  return sessionGeneration;
+  navCounters.sessionGeneration += 1;
+  return navCounters.sessionGeneration;
 }
 
 export interface NavigationStoreState {
@@ -118,6 +121,14 @@ async function loadCanvasStoreActions(): Promise<{
   openCanvasInWorkspace: NavigationStoreState['openCanvasInWorkspace'];
   createAndOpenCanvas: (opts?: CreateAndOpenCanvasOpts) => Promise<CanvasSummary>;
 }> {
+  const loaded = getCanvasStoreState();
+  if (loaded) {
+    void preloadCanvasStudioChunks().catch(() => null);
+    return {
+      openCanvasInWorkspace: loaded.openCanvasInWorkspace,
+      createAndOpenCanvas: loaded.createAndOpenCanvas,
+    };
+  }
   const [{ useCanvasStore }] = await Promise.all([
     import('@/store/useCanvasStore'),
     preloadCanvasStudioChunks().catch(() => null),
@@ -130,7 +141,8 @@ async function loadCanvasStoreActions(): Promise<{
 }
 
 export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
-  create<NavigationStoreState>()((set, get) => ({
+  getOrCreateDevSingleton('useNavigationStore', () =>
+    create<NavigationStoreState>()((set, get) => ({
   currentView: initialRoute.view,
   sharedCanvasId: initialRoute.sharedId,
   workspaceSpace: 'personal',
@@ -253,7 +265,11 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
       currentView: 'home',
     });
     if (typeof window !== 'undefined' && window.location.hash !== '') {
-      window.history.pushState(null, '', window.location.pathname);
+      window.history.pushState(
+        null,
+        '',
+        window.location.pathname + window.location.search,
+      );
     }
   },
 
@@ -376,4 +392,5 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
     }));
     getCanvasStoreState()?.resetCanvasStateOnly();
   },
-}));
+})),
+  );

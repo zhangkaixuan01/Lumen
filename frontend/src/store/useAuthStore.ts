@@ -1,10 +1,22 @@
 import { create } from 'zustand';
-import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
 import { type AuthUser, fetchCurrentUser, TOKEN_STORAGE_KEY } from '@/lib/api';
+import { clearVideoPosterLruCache } from '@/lib/mediaTools';
+import {
+  safeStorageGet,
+  safeStorageRemove,
+  safeStorageSet,
+} from '@/lib/safeStorage';
 import { stopActiveVoiceAsrSession } from '@/lib/voiceAsrCoordinator';
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { type DeepSeekThinkingEffort, usePreferencesStore } from '@/store/usePreferencesStore';
+import { useRequestEditModalStore } from '@/store/useRequestEditModalStore';
+import {
+  registerUserMemoryAuthAccessor,
+  resetUserMemorySync,
+} from '@/store/userMemorySync';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 
@@ -12,6 +24,8 @@ const USER_STORAGE_KEY = 'lumen_auth_user';
 
 function resetAllUserSessionStores(opts?: { preserveView?: boolean }): void {
   stopActiveVoiceAsrSession();
+  useAudioPlaybackStore.getState().stop();
+  clearVideoPosterLruCache();
   useRequestEditModalStore.getState().closeRequestEditModal();
   useNotificationStore.getState().resetNotifications();
   useRuntimeStore.getState().resetRuntimeSession();
@@ -19,6 +33,7 @@ function resetAllUserSessionStores(opts?: { preserveView?: boolean }): void {
   useTeamStore.getState().resetTeams();
   usePreferencesStore.getState().resetAgentComposerDefaults();
   usePreferencesStore.getState().resetUserSessionPreferences();
+  resetUserMemorySync();
 }
 
 export type PendingIntent =
@@ -39,31 +54,27 @@ export type PendingIntent =
     };
 
 function readInitialToken(): string | null {
-  try {
-    const raw = localStorage.getItem(TOKEN_STORAGE_KEY);
-    return raw && raw.trim() ? raw : null;
-  } catch {
-    return null;
-  }
+  const raw = safeStorageGet(TOKEN_STORAGE_KEY);
+  return raw && raw.trim() ? raw : null;
 }
 
 function readInitialUser(): AuthUser | null {
   try {
-    const raw = localStorage.getItem(USER_STORAGE_KEY);
+    const raw = safeStorageGet(USER_STORAGE_KEY);
     if (!raw) {
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      safeStorageRemove(TOKEN_STORAGE_KEY);
       return null;
     }
     const parsed = JSON.parse(raw) as Partial<AuthUser>;
     if (!parsed.id || !parsed.username || !parsed.nickname) {
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
-      localStorage.removeItem(USER_STORAGE_KEY);
+      safeStorageRemove(TOKEN_STORAGE_KEY);
+      safeStorageRemove(USER_STORAGE_KEY);
       return null;
     }
     return parsed as AuthUser;
   } catch {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    localStorage.removeItem(USER_STORAGE_KEY);
+    safeStorageRemove(TOKEN_STORAGE_KEY);
+    safeStorageRemove(USER_STORAGE_KEY);
     return null;
   }
 }
@@ -85,20 +96,22 @@ interface AuthStoreState {
   hydrateSession: () => Promise<void>;
 }
 
-let inflightHydratePromise: Promise<void> | null = null;
-let inflightHydrateToken: string | null = null;
+const hydrateBag = getOrCreateDevSingleton<{
+  inflightHydratePromise: Promise<void> | null;
+  inflightHydrateToken: string | null;
+}>('useAuthStore:hydrateBag', () => ({
+  inflightHydratePromise: null,
+  inflightHydrateToken: null,
+}));
 
 const rawToken = readInitialToken();
 const initialUser = rawToken ? readInitialUser() : null;
 if (!rawToken) {
-  try {
-    localStorage.removeItem(USER_STORAGE_KEY);
-  } catch {
-    // ignore storage errors
-  }
+  safeStorageRemove(USER_STORAGE_KEY);
 }
 
-export const useAuthStore = create<AuthStoreState>()((set, get) => ({
+export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
+  create<AuthStoreState>()((set, get) => ({
   token: initialUser ? rawToken : null,
   user: initialUser,
   authMode:
@@ -124,8 +137,8 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
     if (isAccountSwitch) {
       resetAllUserSessionStores({ preserveView: true });
     }
-    localStorage.setItem(TOKEN_STORAGE_KEY, token);
-    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
+    safeStorageSet(TOKEN_STORAGE_KEY, token);
+    safeStorageSet(USER_STORAGE_KEY, JSON.stringify(user));
     if (user?.preferences?.media_tier) {
       usePreferencesStore.getState().hydrateUserMediaTier(user.preferences.media_tier);
     }
@@ -136,17 +149,13 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
     const current = get().user;
     if (!current || current.must_change_password) return;
     const updated: AuthUser = { ...current, must_change_password: true };
-    try {
-      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(updated));
-    } catch {
-      // ignore storage errors
-    }
+    safeStorageSet(USER_STORAGE_KEY, JSON.stringify(updated));
     set({ user: updated });
   },
 
   logout: () => {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    localStorage.removeItem(USER_STORAGE_KEY);
+    safeStorageRemove(TOKEN_STORAGE_KEY);
+    safeStorageRemove(USER_STORAGE_KEY);
     resetAllUserSessionStores();
     set({ token: null, user: null, pendingIntent: null, completingPostAuth: false });
   },
@@ -154,26 +163,21 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
   hydrateSession: async () => {
     const token = get().token;
     if (!token) return;
-    if (inflightHydratePromise && inflightHydrateToken === token) {
-      return inflightHydratePromise;
+    if (hydrateBag.inflightHydratePromise && hydrateBag.inflightHydrateToken === token) {
+      return hydrateBag.inflightHydratePromise;
     }
 
     const run = (async () => {
       try {
         const freshUser = await fetchCurrentUser();
-        let storedToken: string | null = null;
-        try {
-          storedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
-        } catch {
-          storedToken = null;
-        }
+        const storedToken = safeStorageGet(TOKEN_STORAGE_KEY);
         if (get().token !== token || storedToken !== token) return;
         const prevUser = get().user;
         const isAccountSwitch = Boolean(prevUser && prevUser.id !== freshUser.id);
         if (isAccountSwitch) {
           resetAllUserSessionStores();
         }
-        localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(freshUser));
+        safeStorageSet(USER_STORAGE_KEY, JSON.stringify(freshUser));
         if (freshUser?.preferences?.media_tier) {
           usePreferencesStore.getState().hydrateUserMediaTier(freshUser.preferences.media_tier);
         }
@@ -188,8 +192,8 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
         if (status !== 401) {
           return;
         }
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-        localStorage.removeItem(USER_STORAGE_KEY);
+        safeStorageRemove(TOKEN_STORAGE_KEY);
+        safeStorageRemove(USER_STORAGE_KEY);
         resetAllUserSessionStores();
 
         const hash = typeof window !== 'undefined' ? window.location.hash : '';
@@ -267,14 +271,17 @@ export const useAuthStore = create<AuthStoreState>()((set, get) => ({
         }
       }
     })().finally(() => {
-      if (inflightHydratePromise === run) {
-        inflightHydratePromise = null;
-        inflightHydrateToken = null;
+      if (hydrateBag.inflightHydratePromise === run) {
+        hydrateBag.inflightHydratePromise = null;
+        hydrateBag.inflightHydrateToken = null;
       }
     });
 
-    inflightHydratePromise = run;
-    inflightHydrateToken = token;
+    hydrateBag.inflightHydratePromise = run;
+    hydrateBag.inflightHydrateToken = token;
     return run;
   },
-}));
+})),
+);
+
+registerUserMemoryAuthAccessor(() => useAuthStore.getState());

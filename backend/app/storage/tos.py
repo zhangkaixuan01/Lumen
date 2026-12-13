@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from app.core.config import Settings
 from app.storage.auth import normalize_storage_object_key
@@ -18,7 +19,42 @@ from app.storage.base import (
     StoredObject,
     normalize_cdn_domain,
 )
-from app.storage.local import read_legacy_local_bytes, resolve_local_storage_root
+from app.storage.local import (
+    read_legacy_local_bytes,
+    read_legacy_local_prefix_bytes,
+    resolve_local_storage_root,
+)
+
+
+def _close_tos_output(out: Any) -> None:
+    """Close a TOS `GetObjectOutput` and release its underlying `requests.Response` stream."""
+    if out is None:
+        return
+    seen: set[int] = set()
+
+    def _close_one(obj: Any) -> None:
+        if obj is None or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        close_fn = getattr(obj, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+    _close_one(out)
+    cur = getattr(out, "content", None)
+    for _ in range(5):
+        if cur is None:
+            break
+        _close_one(cur)
+        resp = getattr(cur, "resp", None)
+        if resp is not None:
+            _close_one(resp)
+            break
+        nxt = getattr(cur, "data", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
 
 
 class VolcengineTOSProvider(StorageProvider):
@@ -86,6 +122,58 @@ class VolcengineTOSProvider(StorageProvider):
             size=len(data),
         )
 
+    async def put_file(
+        self,
+        file_obj: BinaryIO,
+        *,
+        object_key: str,
+        content_type: str = "application/octet-stream",
+        size: int | None = None,
+    ) -> StoredObject:
+        """Stream a file-like object directly to Volcengine TOS without full-file RAM buffering."""
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            raise ValueError(f"Invalid storage object key: {object_key!r}")
+        client = self._get_client()
+
+        def _upload_sync() -> int:
+            if size is None:
+                file_obj.seek(0, 2)
+                eff_size = int(file_obj.tell())
+                file_obj.seek(0)
+            else:
+                file_obj.seek(0)
+                eff_size = int(size)
+            client.put_object(
+                self.bucket,
+                clean_key,
+                content=file_obj,
+                content_length=eff_size,
+                content_type=content_type,
+            )
+            return eff_size
+
+        eff_size = await asyncio.to_thread(_upload_sync)
+        public_url = self.get_public_url(clean_key)
+        thumb = self.get_thumbnail_url(clean_key) if content_type.startswith("image/") else None
+        return StoredObject(
+            provider=self.name,
+            object_key=clean_key,
+            public_url=public_url,
+            thumbnail_url=thumb,
+            content_type=content_type,
+            size=eff_size,
+        )
+
+    async def aclose(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(close_fn)
+
     async def delete(self, object_key: str) -> None:
         clean_key = normalize_storage_object_key(object_key)
         if clean_key is None:
@@ -133,6 +221,28 @@ class VolcengineTOSProvider(StorageProvider):
                 headers={"Content-Type": clean_ct},
                 expires_seconds=int(expires_seconds),
             )
+
+        return await asyncio.to_thread(_sign_sync)
+
+    async def create_presigned_get(
+        self, object_key: str, *, expires_seconds: int = 900
+    ) -> str | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        client = self._get_client()
+        eff_expires = max(60, int(expires_seconds))
+
+        def _sign_sync() -> str:
+            import tos  # type: ignore[import-not-found]
+
+            out = client.pre_signed_url(
+                tos.HttpMethodType.Http_Method_Get,
+                self.bucket,
+                clean_key,
+                expires=eff_expires,
+            )
+            return str(out.signed_url)
 
         return await asyncio.to_thread(_sign_sync)
 
@@ -198,9 +308,7 @@ class VolcengineTOSProvider(StorageProvider):
                         buf.extend(chunk)
                     return bytes(buf)
                 finally:
-                    close_fn = getattr(out, "close", None)
-                    if callable(close_fn):
-                        close_fn()
+                    _close_tos_output(out)
 
             return await asyncio.to_thread(_read_sync)
         except StorageObjectTooLargeError:
@@ -208,6 +316,50 @@ class VolcengineTOSProvider(StorageProvider):
         except Exception:
             return await read_legacy_local_bytes(
                 self._legacy_local_root, clean_key, max_bytes=max_bytes
+            )
+
+    async def get_prefix_bytes(self, object_key: str, *, max_bytes: int = 512) -> bytes | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        eff_max = max(0, int(max_bytes))
+        if eff_max == 0:
+            if await self.head_object(clean_key) is not None:
+                return b""
+            return await read_legacy_local_prefix_bytes(
+                self._legacy_local_root, clean_key, max_bytes=0
+            )
+        range_end = eff_max - 1
+        try:
+            client = self._get_client()
+
+            def _read_prefix_sync() -> bytes | None:
+                out = client.get_object(
+                    self.bucket,
+                    clean_key,
+                    range_start=0,
+                    range_end=range_end,
+                )
+                try:
+                    buf = bytearray()
+                    while len(buf) < eff_max:
+                        chunk = out.read(eff_max - len(buf))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    return bytes(buf[:eff_max])
+                finally:
+                    _close_tos_output(out)
+
+            return await asyncio.to_thread(_read_prefix_sync)
+        except Exception as exc:
+            if (
+                getattr(exc, "status_code", None) == 416
+                or str(getattr(exc, "code", "") or "") == "InvalidRange"
+            ):
+                return b""
+            return await read_legacy_local_prefix_bytes(
+                self._legacy_local_root, clean_key, max_bytes=eff_max
             )
 
     async def download_to_file(
@@ -252,12 +404,11 @@ class VolcengineTOSProvider(StorageProvider):
                             fp.write(chunk)
                     return total
                 except Exception:
-                    dest_path.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        dest_path.unlink(missing_ok=True)
                     raise
                 finally:
-                    close_fn = getattr(out, "close", None)
-                    if callable(close_fn):
-                        close_fn()
+                    _close_tos_output(out)
 
             return await asyncio.to_thread(_stream_sync)
         except StorageObjectTooLargeError:
@@ -281,7 +432,12 @@ class VolcengineTOSProvider(StorageProvider):
                         f"Legacy local object {clean_key} ({size} bytes) exceeds limit ({max_bytes} bytes).",
                         actual_size=size,
                     )
-                shutil.copyfile(cand, dest_path)
+                try:
+                    shutil.copyfile(cand, dest_path)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        dest_path.unlink(missing_ok=True)
+                    raise
                 return size
 
             return await asyncio.to_thread(_copy_legacy_sync)

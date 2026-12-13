@@ -549,61 +549,63 @@ async def execute_node_video_clip(
                     src_path = tmpdir / f"source{ext}"
                     await asyncio.to_thread(src_path.write_bytes, media.data)
 
-                has_audio, probed_total_dur = await asyncio.to_thread(
-                    probe_video_stream_sync, ffmpeg_exe, src_path
-                )
-                total_dur = (
-                    probed_total_dur
-                    if probed_total_dur > 0
-                    else max(1.0, float(vout.get("duration") or 5.0))
-                )
+                try:
+                    has_audio, probed_total_dur = await asyncio.to_thread(
+                        probe_video_stream_sync, ffmpeg_exe, src_path
+                    )
+                    total_dur = (
+                        probed_total_dur
+                        if probed_total_dur > 0
+                        else max(1.0, float(vout.get("duration") or 5.0))
+                    )
 
-                clip_specs: list[tuple[float, float, str]] = []
-                if payload.mode in ("trim", "burn_subtitles"):
-                    st = max(0.0, float(payload.start_sec or 0.0))
-                    ed = float(payload.end_sec) if payload.end_sec is not None else total_dur
-                    if probed_total_dur > 0:
-                        ed = min(ed, probed_total_dur)
-                    if ed - st < 0.2:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
-                        )
-                    suffix = "字幕成片" if payload.mode == "burn_subtitles" else "截取片段"
-                    clip_specs.append((st, ed, f"{base_node_title} · {suffix}"[:200]))
-                else:
-                    if payload.segments:
-                        for idx, seg in enumerate(payload.segments):
-                            st = max(0.0, float(seg.start_sec))
-                            ed = float(seg.end_sec)
-                            if probed_total_dur > 0:
-                                ed = min(ed, probed_total_dur)
-                            if ed - st < 0.2:
-                                raise HTTPException(
-                                    status_code=400,
-                                    detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
-                                )
-                            seg_t = (
-                                (seg.title or "").strip()[:200]
-                                or f"{base_node_title} · 片段 {idx + 1}"
-                            )
-                            clip_specs.append((st, ed, seg_t[:200]))
-                    else:
-                        n_parts = int(payload.split_count)
-                        if total_dur < n_parts * 0.2:
+                    clip_specs: list[tuple[float, float, str]] = []
+                    if payload.mode in ("trim", "burn_subtitles"):
+                        st = max(0.0, float(payload.start_sec or 0.0))
+                        ed = float(payload.end_sec) if payload.end_sec is not None else total_dur
+                        if probed_total_dur > 0:
+                            ed = min(ed, probed_total_dur)
+                        if ed - st < 0.2:
                             raise HTTPException(
                                 status_code=400,
-                                detail="原视频时长过短，无法拆分为指定段数",
+                                detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
                             )
-                        step = total_dur / n_parts
-                        for idx in range(n_parts):
-                            st = round(idx * step, 3)
-                            ed = round(total_dur if idx == n_parts - 1 else (idx + 1) * step, 3)
-                            clip_specs.append(
-                                (st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200])
-                            )
+                        suffix = "字幕成片" if payload.mode == "burn_subtitles" else "截取片段"
+                        clip_specs.append((st, ed, f"{base_node_title} · {suffix}"[:200]))
+                    else:
+                        if payload.segments:
+                            for idx, seg in enumerate(payload.segments):
+                                st = max(0.0, float(seg.start_sec))
+                                ed = float(seg.end_sec)
+                                if probed_total_dur > 0:
+                                    ed = min(ed, probed_total_dur)
+                                if ed - st < 0.2:
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
+                                    )
+                                seg_t = (
+                                    (seg.title or "").strip()[:200]
+                                    or f"{base_node_title} · 片段 {idx + 1}"
+                                )
+                                clip_specs.append((st, ed, seg_t[:200]))
+                        else:
+                            n_parts = int(payload.split_count)
+                            if total_dur < n_parts * 0.2:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail="原视频时长过短，无法拆分为指定段数",
+                                )
+                            step = total_dur / n_parts
+                            for idx in range(n_parts):
+                                st = round(idx * step, 3)
+                                ed = round(
+                                    total_dur if idx == n_parts - 1 else (idx + 1) * step, 3
+                                )
+                                clip_specs.append(
+                                    (st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200])
+                                )
 
-                try:
                     rendered_clips = await asyncio.to_thread(
                         _run_video_clips_pipeline_sync,
                         ffmpeg_exe=ffmpeg_exe,

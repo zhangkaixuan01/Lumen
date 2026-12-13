@@ -1,8 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Plus, X } from 'lucide-react';
 import {
-  MODALITY_DOT_COLORS,
-  MODALITY_ICONS,
+  getModalityIcon,
   type UpstreamNodeRefItem,
 } from '@/components/canvas/nodes/shared/nodeConstants';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
@@ -193,10 +192,15 @@ export function NodeUpstreamRefStrip({
                 )
               ) : (
                 <div className="inline-flex h-7 max-w-[184px] items-center gap-1.5 rounded-[6px] border border-line bg-control px-2 text-[12px] text-fg">
-                  <span
-                    style={{ backgroundColor: MODALITY_DOT_COLORS[refItem.modality] }}
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  />
+                  {(() => {
+                    const RefIcon = getModalityIcon(refItem.modality);
+                    return (
+                      <RefIcon
+                        className="h-3.5 w-3.5 shrink-0 text-fg-muted"
+                        strokeWidth={1.75}
+                      />
+                    );
+                  })()}
                   {indexBadge ? (
                     <span className="shrink-0 rounded-[4px] border border-accent/25 bg-accent-soft px-1 py-0.5 font-mono text-[10px] leading-none font-semibold text-accent select-none">
                       {indexBadge}
@@ -276,7 +280,7 @@ export function NodeUpstreamRefStrip({
             </div>
           ) : (
             (() => {
-              const RIcon = MODALITY_ICONS[hoveredDecorated.item.modality];
+              const RIcon = getModalityIcon(hoveredDecorated.item.modality);
               return (
                 <div className="w-[204px] rounded-[10px] border border-line-strong bg-elevated p-2.5 shadow-lm-md">
                   <div className="mb-1 flex items-center justify-between gap-1.5 text-[12px] font-semibold text-fg">

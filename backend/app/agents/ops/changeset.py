@@ -25,6 +25,7 @@ from app.agents.ops.serializers import (
 )
 from app.agents.ops.spatial import _recompute_group_bounds
 from app.api.deps import has_canvas_access, is_team_member_or_owner, resolve_folder_access
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -1735,13 +1736,16 @@ async def revert_run_changeset(
                         else ""
                     )
                     if expected_after_ts and cur_f_ts and cur_f_ts != expected_after_ts:
-                        skipped.append(
-                            {
-                                "node_id": f"production_bible:{fld.id}",
-                                "title": "项目创作圣经 ProductionBible",
-                                "reason": "之后被手动修改过，已跳过",
-                            }
-                        )
+                        skip_key = f"production_bible:{fld.id}"
+                        if skip_key not in skipped_recorded:
+                            skipped_recorded.add(skip_key)
+                            skipped.append(
+                                {
+                                    "node_id": skip_key,
+                                    "title": "项目创作圣经 ProductionBible",
+                                    "reason": "之后被手动修改过，已跳过",
+                                }
+                            )
                         continue
                     if isinstance(before_bible, dict):
                         restored_f_bible = copy.deepcopy(before_bible)
@@ -1762,13 +1766,16 @@ async def revert_run_changeset(
                     else ""
                 )
                 if expected_after_ts and cur_c_ts and cur_c_ts != expected_after_ts:
-                    skipped.append(
-                        {
-                            "node_id": f"production_bible:{canvas.id}",
-                            "title": "创作圣经 ProductionBible",
-                            "reason": "之后被手动修改过，已跳过",
-                        }
-                    )
+                    skip_key = f"production_bible:{canvas.id}"
+                    if skip_key not in skipped_recorded:
+                        skipped_recorded.add(skip_key)
+                        skipped.append(
+                            {
+                                "node_id": skip_key,
+                                "title": "创作圣经 ProductionBible",
+                                "reason": "之后被手动修改过，已跳过",
+                            }
+                        )
                     continue
                 if isinstance(before_bible, dict):
                     restored_bible = copy.deepcopy(before_bible)
@@ -2540,6 +2547,7 @@ async def revert_run_changeset(
         except Exception:
             storage = None
         if storage is not None:
+            # Pass 1: Run all DB reference-check SELECTs first, then release read-only tx BEFORE storage.delete I/O
             remaining_canvas_nodes = list(
                 (
                     await db.scalars(
@@ -2566,6 +2574,8 @@ async def revert_run_changeset(
                             )
                             if th_vk:
                                 referenced_keys.add(th_vk)
+
+            safe_delete_keys: list[str] = []
             for del_key in dict.fromkeys(pending_storage_deletes):
                 norm_del_key = (
                     extract_storage_object_key(object_key=del_key, storage=storage) or del_key
@@ -2603,6 +2613,12 @@ async def revert_run_changeset(
                     if cand_url
                 ):
                     continue
+                safe_delete_keys.append(del_key)
+
+            await release_readonly_tx(db)
+
+            # Pass 2: Execute external object-storage deletes outside any DB transaction
+            for del_key in safe_delete_keys:
                 try:
                     await storage.delete(del_key)
                 except Exception:

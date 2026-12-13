@@ -4,12 +4,19 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, Numeric, String, Text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
+
+if TYPE_CHECKING:
+    from app.models.canvas import Canvas
+    from app.models.evals import AgentSpecVersion
+    from app.models.folder import CanvasFolder
+    from app.models.team import Team
+    from app.models.user import User
 
 
 class UsageAuditLog(TimestampMixin, Base):
@@ -19,6 +26,8 @@ class UsageAuditLog(TimestampMixin, Base):
         Index("ix_audit_team_started", "team_id", "started_at"),
         Index("ix_audit_canvas_started", "canvas_id", "started_at"),
         Index("ix_audit_cat_started", "category", "started_at"),
+        # Historical note: despite the "_desc" name, this index was created ASC in migration 0005
+        # and is intentionally kept ASC here to preserve Alembic migration compatibility.
         Index("ix_audit_started_desc", "started_at"),
         Index("ix_audit_vendor_task_id", "vendor_task_id"),
         Index("ix_audit_vendor_req_id", "vendor_request_id"),
@@ -113,3 +122,34 @@ class UsageAuditLog(TimestampMixin, Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     first_token_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    user: Mapped[User | None] = relationship(
+        "User",
+        foreign_keys=[user_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    team: Mapped[Team | None] = relationship(
+        "Team",
+        foreign_keys=[team_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    folder: Mapped[CanvasFolder | None] = relationship(
+        "CanvasFolder",
+        foreign_keys=[folder_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    canvas: Mapped[Canvas | None] = relationship(
+        "Canvas",
+        foreign_keys=[canvas_id],
+        lazy="raise",
+        passive_deletes=True,
+    )
+    agent_spec_version: Mapped[AgentSpecVersion | None] = relationship(
+        "AgentSpecVersion",
+        foreign_keys=[agent_spec_version_id],
+        lazy="raise",
+        passive_deletes=True,
+    )

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   AudioLines,
   Captions,
+  Music,
   Pause,
   Play,
   Scissors,
@@ -355,9 +356,9 @@ export function AudioStudioModal() {
       >
         {/* Top Header Bar */}
         <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
-          {/* Left: Modality Dot + Source Node Title + Duration Spec */}
+          {/* Left: Modality Icon + Source Node Title + Duration Spec */}
           <div className="flex min-w-0 items-center gap-2">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--lm-mod-audio)]" />
+            <Music className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
             <span className="max-w-[180px] truncate text-[13px] font-semibold text-fg">
               {activeNode.data.title || '音频节点'}
             </span>

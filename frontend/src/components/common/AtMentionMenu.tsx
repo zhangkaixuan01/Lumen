@@ -29,13 +29,6 @@ const MODALITY_BADGE_LABELS: Record<NodeModality, string> = {
   audio: '音频',
 };
 
-const MODALITY_DOT_VAR: Record<NodeModality, string> = {
-  text: 'var(--lm-mod-text)',
-  image: 'var(--lm-mod-image)',
-  video: 'var(--lm-mod-video)',
-  audio: 'var(--lm-mod-audio)',
-};
-
 export interface DetectAtMentionOptions {
   nodes?: LumenNode[];
   characterCards?: CharacterCardItem[];
@@ -178,7 +171,7 @@ export function filterMentionCandidates(
       const typeLabel =
         n.type === 'groupNode'
           ? '分组 group'
-          : `${MODALITY_BADGE_LABELS[n.data.modality]} ${n.data.modality}`;
+          : `${MODALITY_BADGE_LABELS[n.data.modality] ?? '节点'} ${n.data.modality ?? ''}`;
       return { node: n, score: fuzzyMatchScore(title, typeLabel.toLowerCase(), q) };
     })
     .filter((item) => item.score > 0)
@@ -270,7 +263,7 @@ export function buildAtMentionCandidates(
     const typeLabel =
       n.type === 'groupNode'
         ? '分组 group'
-        : `${MODALITY_BADGE_LABELS[n.data.modality]} ${n.data.modality}`;
+        : `${MODALITY_BADGE_LABELS[n.data.modality] ?? '节点'} ${n.data.modality ?? ''}`;
     const score = hasSpace
       ? spaceAwareMatchScore(rawTitle, normSpaceQuery)
       : fuzzyMatchScore(rawTitle.toLowerCase(), typeLabel.toLowerCase(), q);
@@ -389,8 +382,9 @@ export function AtMentionMenu({
   for (const c of candidates) {
     if (c.kind === 'node') {
       const nd = c.node;
-      const badgeLabel = nd.type === 'groupNode' ? '分组' : MODALITY_BADGE_LABELS[nd.data.modality];
-      const normTitle = (nd.data.title || badgeLabel).trim();
+      const badgeLabel =
+        nd.type === 'groupNode' ? '分组' : (MODALITY_BADGE_LABELS[nd.data.modality] ?? '节点');
+      const normTitle = (nd.data.title || badgeLabel || '未命名节点').trim();
       nodeTitleCounts.set(normTitle, (nodeTitleCounts.get(normTitle) ?? 0) + 1);
     }
   }
@@ -484,10 +478,9 @@ export function AtMentionMenu({
             !isGroup &&
             (nd.data.modality === 'image' || nd.data.modality === 'video') &&
             Boolean(thumb);
-          const MIcon = !isGroup ? MODALITY_ICONS[nd.data.modality] : Layers;
-          const badgeLabel = isGroup ? '分组' : MODALITY_BADGE_LABELS[nd.data.modality];
-          const modDot = !isGroup ? MODALITY_DOT_VAR[nd.data.modality] : '';
-          const displayTitle = (nd.data.title || badgeLabel).trim();
+          const MIcon = !isGroup ? (MODALITY_ICONS[nd.data.modality] ?? FileText) : Layers;
+          const badgeLabel = isGroup ? '分组' : (MODALITY_BADGE_LABELS[nd.data.modality] ?? '节点');
+          const displayTitle = (nd.data.title || badgeLabel || '未命名节点').trim();
           const isDuplicateTitle = (nodeTitleCounts.get(displayTitle) ?? 0) > 1;
           let disambigHint = '';
           if (isDuplicateTitle) {
@@ -537,20 +530,11 @@ export function AtMentionMenu({
                     />
                   )
                 ) : (
-                  <MIcon
-                    style={modDot ? { color: modDot } : undefined}
-                    className="h-3.5 w-3.5 text-fg-muted"
-                  />
+                  <MIcon className="h-3.5 w-3.5 text-fg-muted" strokeWidth={1.75} />
                 )}
               </div>
 
               <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                {modDot && (
-                  <span
-                    style={{ backgroundColor: modDot }}
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  />
-                )}
                 <span className="truncate font-medium text-fg">
                   {renderHighlightedMatch(displayTitle, normQuery)}
                 </span>

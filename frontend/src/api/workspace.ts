@@ -218,7 +218,12 @@ export async function reportCanvasPresenceApi(
         client_id: payload.client_id ?? getClientId(),
       }),
     });
-    if (!res.ok) return {};
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        await parseErrorMessage(res, '上报协作者状态失败');
+      }
+      return {};
+    }
     return (await res.json()) as { ok?: boolean; collaborators?: CollaboratorPresence[] };
   } catch {
     return {};
@@ -229,7 +234,12 @@ export async function fetchCanvasPresenceApi(canvasId: string): Promise<Collabor
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/presence`, {
     headers: authHeaders(),
   });
-  if (!res.ok) return [];
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      await parseErrorMessage(res, '获取协作者状态失败');
+    }
+    return [];
+  }
   return res.json();
 }
 

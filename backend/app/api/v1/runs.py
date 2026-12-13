@@ -52,6 +52,7 @@ from app.core.user_credentials import (
 )
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.collaboration import EditPermissionGrant
+from app.models.evals import AgentSpecVersion
 from app.models.task import AgentRun, TaskItem
 from app.models.team import Team, TeamMember
 from app.models.thread import Message, Thread
@@ -731,10 +732,11 @@ async def start_reception_run(
 
     if active_run is not None and active_run.status == "waiting_approval":
         # Atomic transition preventing race with concurrent `/approve`!
+        now_wake = datetime.now(UTC)
         upd = await db.execute(
             update(AgentRun)
             .where(AgentRun.id == active_run.id, AgentRun.status == "waiting_approval")
-            .values(status="running", goal=payload.message)
+            .values(status="running", goal=payload.message, updated_at=now_wake)
         )
         if (upd.rowcount or 0) == 1:
             pending_tasks = list(
@@ -790,6 +792,7 @@ async def start_reception_run(
             st["unapproved_spent_cny"] = 0.0
             st["waiting_approval_task_ids"] = []
             st["pending_wake_reason"] = "approval_replaced"
+            st["heartbeat_at"] = datetime.now(UTC).isoformat()
             st.pop("resume_prompt", None)
             cancelled_task_ids = {pt.id for pt in cancelled_tasks_sse}
             if st.get("active_generation_task_ids") and cancelled_task_ids:
@@ -933,14 +936,16 @@ async def start_reception_run(
                 "created_at": datetime.now(UTC).isoformat(),
             }
         )
+        now_wg = datetime.now(UTC)
         st_wg["queued_steers"] = steers_wg
         st_wg["pending_wake_reason"] = "user_steer"
+        st_wg["heartbeat_at"] = now_wg.isoformat()
         if client_ip:
             st_wg["client_ip"] = client_ip
         upd_wg = await db.execute(
             update(AgentRun)
             .where(AgentRun.id == active_run.id, AgentRun.status == "waiting_generation")
-            .values(status="running", state=st_wg)
+            .values(status="running", state=st_wg, updated_at=now_wg)
         )
         if (upd_wg.rowcount or 0) == 1:
             canvas.updated_at = datetime.now(UTC)
@@ -1093,9 +1098,14 @@ async def start_reception_run(
     }
     if hasattr(AgentRun, "agent_spec_version_id"):
         sb_mod = sys.modules.get("app.evals.sandbox_context")
-        run_kwargs["agent_spec_version_id"] = (
-            sb_mod.get_active_spec_version_id() if sb_mod is not None else None
-        )
+        cand_spec_id = sb_mod.get_active_spec_version_id() if sb_mod is not None else None
+        if cand_spec_id:
+            spec_exists = await db.scalar(
+                select(AgentSpecVersion.id).where(AgentSpecVersion.id == cand_spec_id)
+            )
+            run_kwargs["agent_spec_version_id"] = spec_exists
+        else:
+            run_kwargs["agent_spec_version_id"] = None
     run = AgentRun(**run_kwargs)
     db.add(run)
     canvas.updated_at = datetime.now(UTC)

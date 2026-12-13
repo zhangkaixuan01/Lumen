@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import copy
 import ctypes
 import logging
 import os
@@ -497,6 +498,7 @@ async def execute_eval_run(
                             if budget_state["exceeded"]:
                                 return
                         try:
+                            # Phase 1: short read session — copy inputs to plain dicts & release DB conn
                             async with control_session_factory() as db:
                                 t_row = await db.get(EvalTrialResult, trial_id)
                                 if t_row is None:
@@ -508,40 +510,57 @@ async def execute_eval_run(
                                     return
                                 traj = dict(t_row.trajectory_json or {})
                                 trial_bundle = {
-                                    "turns": list(traj.get("turns") or []),
-                                    "turn_intent": dict(t_row.turn_intent_json or {}),
+                                    "turns": copy.deepcopy(list(traj.get("turns") or [])),
+                                    "turn_intent": copy.deepcopy(dict(t_row.turn_intent_json or {})),
                                     "final_run_status": t_row.final_run_status or "completed",
                                     "raw_reply": t_row.raw_reply or "",
                                     "final_reply": t_row.final_reply or "",
-                                    "outcome_canvas": dict(t_row.outcome_canvas_json or {}),
+                                    "outcome_canvas": copy.deepcopy(
+                                        dict(t_row.outcome_canvas_json or {})
+                                    ),
                                 }
-                                j_res = await evaluate_with_llm_judge(
-                                    case_meta={
-                                        "case_key": case_obj.case_key,
-                                        "suite": case_obj.suite,
-                                        "title": case_obj.title,
-                                        "description": case_obj.description,
-                                        "turns": list(case_obj.turns_json or []),
-                                    },
-                                    judge_rubric=dict(case_obj.judge_rubric_json or {}),
-                                    trial_bundle=trial_bundle,
-                                    judge_model_spec=judge_model_spec,
-                                    models=judge_registry,
-                                    override_model=override_judge_model,
-                                    timeout_sec=judge_timeout_sec,
-                                    candidate_model_spec=candidate_model_spec,
+                                case_meta = {
+                                    "case_key": case_obj.case_key,
+                                    "suite": case_obj.suite,
+                                    "title": case_obj.title,
+                                    "description": case_obj.description,
+                                    "turns": copy.deepcopy(list(case_obj.turns_json or [])),
+                                }
+                                judge_rubric = copy.deepcopy(
+                                    dict(case_obj.judge_rubric_json or {})
                                 )
+
+                            # Phase 2: execute LLM Judge HTTP call with ZERO DB connection held
+                            j_res = await evaluate_with_llm_judge(
+                                case_meta=case_meta,
+                                judge_rubric=judge_rubric,
+                                trial_bundle=trial_bundle,
+                                judge_model_spec=judge_model_spec,
+                                models=judge_registry,
+                                override_model=override_judge_model,
+                                timeout_sec=judge_timeout_sec,
+                                candidate_model_spec=candidate_model_spec,
+                            )
+
+                            add_in = int(j_res.get("judge_input_tokens") or 0)
+                            add_out = int(j_res.get("judge_output_tokens") or 0)
+                            add_cost = float(j_res.get("judge_cost_cny") or 0.0)
+
+                            # Phase 3: short write session — reload trial row, persist judge result & commit
+                            async with control_session_factory() as db:
+                                t_row = await db.get(EvalTrialResult, trial_id)
+                                if t_row is None:
+                                    return
                                 t_row.judge_status = str(j_res["judge_status"])
                                 t_row.judge_score = j_res["judge_score"]
                                 t_row.judge_passed = j_res["judge_passed"]
                                 t_row.judge_detail_json = dict(j_res.get("judge_detail") or {})
                                 flag_modified(t_row, "judge_detail_json")
 
-                                add_in = int(j_res.get("judge_input_tokens") or 0)
-                                add_out = int(j_res.get("judge_output_tokens") or 0)
-                                add_cost = float(j_res.get("judge_cost_cny") or 0.0)
                                 t_row.judge_input_tokens = int(t_row.judge_input_tokens or 0) + add_in
-                                t_row.judge_output_tokens = int(t_row.judge_output_tokens or 0) + add_out
+                                t_row.judge_output_tokens = (
+                                    int(t_row.judge_output_tokens or 0) + add_out
+                                )
                                 t_row.judge_cost_cny = _to_decimal6(
                                     float(t_row.judge_cost_cny or 0.0) + add_cost
                                 )

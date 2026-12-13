@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     storage_provider: Literal["local", "tos", "s3", "oss"] = "local"
     storage_local_root: str = "./data/storage"
     storage_public_base_url: str = "http://localhost:8000/static/storage"
+    # Set True only when TOS/S3/OSS objects are private-read and require presigned GET / server-side relay for external AI providers
+    storage_private_bucket: bool = False
 
     # Volcengine TOS
     tos_access_key: str = ""

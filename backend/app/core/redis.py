@@ -95,6 +95,7 @@ _REGISTERED_SCRIPTS: dict[tuple[int, str], Any] = {}
 
 _LOCAL_USER_NOTIFICATION_FALLBACK: dict[str, list[tuple[str, dict[str, Any]]]] = {}
 _LOCAL_USER_NOTIFICATION_SEQ = 0
+_LOCAL_USER_NOTIFICATION_LAST_MS = 0
 _LOCAL_USER_NOTIFICATION_WAITERS: dict[tuple[int | None, str], set[asyncio.Event]] = {}
 
 _HUB_QUEUE_MAXSIZE = 256
@@ -343,7 +344,9 @@ class _RedisPubSubFanOutHub:
                             channels_to_sub = list(self._subscribers.keys())
                             try:
                                 async with self._write_lock:
-                                    await ps.subscribe(*channels_to_sub)
+                                    await asyncio.wait_for(
+                                        ps.subscribe(*channels_to_sub), timeout=5.0
+                                    )
                             except BaseException:
                                 ps_to_close.append(ps)
                                 raise
@@ -378,7 +381,9 @@ class _RedisPubSubFanOutHub:
                                 self._inflight_sub_acks[channel] = (
                                     self._inflight_sub_acks.get(channel, 0) + 1
                                 )
-                                await self._pubsub.subscribe(channel)
+                                await asyncio.wait_for(
+                                    self._pubsub.subscribe(channel), timeout=5.0
+                                )
                             except BaseException as exc:
                                 _rollback_queue_unlocked()
                                 broken_ps = self._pubsub
@@ -469,7 +474,9 @@ class _RedisPubSubFanOutHub:
                     if self._pubsub is not None:
                         with contextlib.suppress(Exception):
                             async with self._write_lock:
-                                await self._pubsub.unsubscribe(channel)
+                                await asyncio.wait_for(
+                                    self._pubsub.unsubscribe(channel), timeout=5.0
+                                )
             if not self._subscribers:
                 task_to_stop = self._reader_task
                 ps_to_close = self._pubsub
@@ -555,7 +562,9 @@ class _RedisPubSubFanOutHub:
                                     should_break = True
                                 else:
                                     async with self._write_lock:
-                                        await new_ps.subscribe(*channels)
+                                        await asyncio.wait_for(
+                                            new_ps.subscribe(*channels), timeout=5.0
+                                        )
                                     for ch in channels:
                                         prev_ack = self._sub_ack.get(ch)
                                         if prev_ack is not None:
@@ -635,7 +644,7 @@ class _RedisPubSubFanOutHub:
                     elif (now - last_activity) >= 25.0:
                         try:
                             async with self._write_lock:
-                                await ps.ping()
+                                await asyncio.wait_for(ps.ping(), timeout=5.0)
                             ping_sent_at = time.monotonic()
                         except asyncio.CancelledError:
                             raise
@@ -810,12 +819,17 @@ async def publish_user_notification_event(user_id: str, payload: dict[str, Any])
         )
         return
 
-    global _LOCAL_USER_NOTIFICATION_SEQ
+    global _LOCAL_USER_NOTIFICATION_SEQ, _LOCAL_USER_NOTIFICATION_LAST_MS
     if not user_id:
         return
 
+    now_ms = int(time.time() * 1000)
+    if now_ms < _LOCAL_USER_NOTIFICATION_LAST_MS:
+        now_ms = _LOCAL_USER_NOTIFICATION_LAST_MS
+    else:
+        _LOCAL_USER_NOTIFICATION_LAST_MS = now_ms
     _LOCAL_USER_NOTIFICATION_SEQ += 1
-    local_id = f"{int(time.time() * 1000)}-{_LOCAL_USER_NOTIFICATION_SEQ}"
+    local_id = f"{now_ms}-{_LOCAL_USER_NOTIFICATION_SEQ}"
     event_copy = dict(payload)
 
     bucket = _LOCAL_USER_NOTIFICATION_FALLBACK.setdefault(user_id, [])
@@ -838,10 +852,9 @@ async def publish_user_notification_event(user_id: str, payload: dict[str, Any])
         payload_json = json.dumps(event_copy, ensure_ascii=False)
         eff_ttl = 86400
         needs_refresh = _needs_expire_refresh(skey, ttl_seconds=eff_ttl)
-        redis_id: Any = None
         try:
             script = _get_registered_script(redis, "user_notif_xadd_pub", _USER_NOTIF_XADD_PUB_LUA)
-            redis_id = await script(
+            await script(
                 keys=[skey, channel],
                 args=[100, eff_ttl, payload_json, "1" if needs_refresh else "0"],
             )
@@ -860,14 +873,6 @@ async def publish_user_notification_event(user_id: str, payload: dict[str, Any])
                     channel,
                     f'{{"id":"{rid_tmp}","ephemeral":false,"payload":{payload_json}}}',
                 )
-        if redis_id:
-            rid = _decode_str(redis_id)
-            cur_bucket = _LOCAL_USER_NOTIFICATION_FALLBACK.get(user_id)
-            if cur_bucket and rid:
-                for idx in range(len(cur_bucket) - 1, -1, -1):
-                    if cur_bucket[idx][0] == local_id and cur_bucket[idx][1] is event_copy:
-                        cur_bucket[idx] = (rid, event_copy)
-                        break
     except Exception:
         pass
 
@@ -951,6 +956,7 @@ async def stream_user_notifications(
                     except Exception:
                         continue
 
+    connect_ts_ms = int(time.time() * 1000)
     hub = _get_user_notif_hub()
     queue: asyncio.Queue[Any] | None = None
     redis_available = False
@@ -970,6 +976,11 @@ async def stream_user_notifications(
                 high_water_tuple = _parse_stream_id_tuple(high_water_id)
                 redis_cursor_initialized = True
             except Exception:
+                # Anchor at connect_ts_ms so events published after connection time
+                # are replayed when Redis recovers instead of being skipped by a late xrevrange.
+                high_water_id = f"{connect_ts_ms}-0"
+                high_water_tuple = _parse_stream_id_tuple(high_water_id)
+                redis_cursor_initialized = True
                 redis_available = False
                 redis_retry_after = time.monotonic() + 30.0
                 return []
@@ -1105,6 +1116,8 @@ def get_redis() -> Redis:
             settings.redis_url,
             decode_responses=True,
             socket_connect_timeout=2.0,
+            socket_timeout=5.0,
+            socket_keepalive=True,
             health_check_interval=30,
             max_connections=200,
         )
@@ -1128,6 +1141,8 @@ def get_sse_redis() -> Redis:
             settings.redis_url,
             decode_responses=True,
             socket_connect_timeout=2.0,
+            socket_timeout=10.0,
+            socket_keepalive=True,
             health_check_interval=0,
             max_connections=64,
         )
@@ -1719,6 +1734,7 @@ async def stream_canvas_events(
                     except Exception:
                         continue
 
+    connect_ts_ms = int(time.time() * 1000)
     hub = _get_canvas_hub()
     queue: asyncio.Queue[Any] | None = None
     high_water_id = "0-0" if req_cursor == "$" else req_cursor
@@ -1736,6 +1752,11 @@ async def stream_canvas_events(
                 high_water_tuple = _parse_stream_id_tuple(high_water_id)
                 cursor_initialized = True
             except Exception:
+                # Anchor at connect_ts_ms so events published after connection time
+                # are replayed when Redis recovers instead of being skipped by a late xrevrange.
+                high_water_id = f"{connect_ts_ms}-0"
+                high_water_tuple = _parse_stream_id_tuple(high_water_id)
+                cursor_initialized = True
                 return False, []
 
         # Register subscriber queue FIRST so no events published during catch-up are lost

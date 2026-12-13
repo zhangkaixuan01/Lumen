@@ -29,13 +29,6 @@ const MODALITY_LABELS: Record<string, string> = {
   group: '分组',
 };
 
-const MODALITY_DOT_VAR: Record<string, string> = {
-  text: 'var(--lm-mod-text)',
-  image: 'var(--lm-mod-image)',
-  video: 'var(--lm-mod-video)',
-  audio: 'var(--lm-mod-audio)',
-};
-
 export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string) => void }) {
   const open = useRuntimeStore((s) => s.searchModalOpen);
   const setOpen = useRuntimeStore((s) => s.setSearchModalOpen);
@@ -107,7 +100,6 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
         ? nd.data.output?.url || nd.data.output?.thumbnail_url
         : nd.data.output?.thumbnail_url || nd.data.output?.url;
       const poster = nd.data.output?.thumbnail_url || undefined;
-      const modColor = MODALITY_DOT_VAR[nd.data.modality] || 'var(--lm-fg-muted)';
       if ((nd.data.modality === 'image' || nd.data.modality === 'video') && thumb) {
         return (
           <div className="relative h-9 w-9 shrink-0">
@@ -117,10 +109,6 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
               modality={nd.data.modality}
               alt={nd.data.title}
               className="h-9 w-9 rounded-[8px] border border-line object-cover"
-            />
-            <span
-              style={{ backgroundColor: modColor }}
-              className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-shell"
             />
           </div>
         );
@@ -134,8 +122,8 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
               ? Music
               : FileText;
       return (
-        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-line bg-control">
-          <Icon style={{ color: modColor }} className="h-4 w-4" />
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-line bg-control text-fg-muted">
+          <Icon className="h-4 w-4" strokeWidth={1.75} />
         </span>
       );
     }
@@ -243,30 +231,30 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
         <div className="flex shrink-0 items-center justify-between gap-2 px-6 pt-4 pb-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
-              { k: 'all', l: '全部', dot: '' },
-              { k: 'image', l: '图片', dot: 'var(--lm-mod-image)' },
-              { k: 'video', l: '视频', dot: 'var(--lm-mod-video)' },
-              { k: 'text', l: '文本', dot: 'var(--lm-mod-text)' },
-              { k: 'audio', l: '音频', dot: 'var(--lm-mod-audio)' },
-              { k: 'group', l: '分组', dot: '' },
-            ].map((f) => (
-              <Chip
-                key={f.k}
-                active={typeFilter === f.k}
-                onClick={() => {
-                  setTypeFilter(f.k);
-                  setCursor(0);
-                }}
-              >
-                {f.dot && (
-                  <span
-                    style={{ backgroundColor: f.dot }}
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  />
-                )}
-                <span>{f.l}</span>
-              </Chip>
-            ))}
+              { k: 'all', l: '全部', Icon: null },
+              { k: 'image', l: '图片', Icon: ImageIcon },
+              { k: 'video', l: '视频', Icon: Video },
+              { k: 'text', l: '文本', Icon: FileText },
+              { k: 'audio', l: '音频', Icon: Music },
+              { k: 'group', l: '分组', Icon: Folder },
+            ].map((f) => {
+              const FilterIcon = f.Icon;
+              return (
+                <Chip
+                  key={f.k}
+                  active={typeFilter === f.k}
+                  onClick={() => {
+                    setTypeFilter(f.k);
+                    setCursor(0);
+                  }}
+                >
+                  {FilterIcon && (
+                    <FilterIcon className="h-3 w-3 shrink-0 opacity-75" strokeWidth={1.75} />
+                  )}
+                  <span>{f.l}</span>
+                </Chip>
+              );
+            })}
           </div>
           {matches.length > 0 && (
             <span className="shrink-0 text-[11px] text-fg-faint tabular-nums">
@@ -288,7 +276,6 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
             matches.map((m, idx) => {
               const active = idx === safeCursor;
               const modKey = m.type === 'mediaNode' ? m.data.modality : 'group';
-              const modDot = m.type === 'mediaNode' ? MODALITY_DOT_VAR[m.data.modality] : '';
               const snippet =
                 m.type === 'mediaNode'
                   ? m.data.prompt || m.data.output?.text || ''
@@ -309,12 +296,6 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
                   {renderNodeLeadingIcon(m)}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      {modDot && (
-                        <span
-                          style={{ backgroundColor: modDot }}
-                          className="h-1.5 w-1.5 shrink-0 rounded-full"
-                        />
-                      )}
                       <span className="truncate text-[13px] font-medium text-fg">
                         {m.data.title || '未命名节点'}
                       </span>

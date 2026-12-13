@@ -32,34 +32,29 @@ const CREATE_ITEMS: readonly {
   modality: NodeModality;
   labelKey: 'nodeText' | 'nodeImage' | 'nodeVideo' | 'nodeAudio';
   shortcut?: string;
-  dotColor: string;
   Icon: typeof ImageIcon;
 }[] = [
   {
     modality: 'text',
     labelKey: 'nodeText',
     shortcut: 'T',
-    dotColor: 'var(--lm-mod-text)',
     Icon: Type,
   },
   {
     modality: 'image',
     labelKey: 'nodeImage',
     shortcut: 'I',
-    dotColor: 'var(--lm-mod-image)',
     Icon: ImageIcon,
   },
   {
     modality: 'video',
     labelKey: 'nodeVideo',
     shortcut: 'V',
-    dotColor: 'var(--lm-mod-video)',
     Icon: Video,
   },
   {
     modality: 'audio',
     labelKey: 'nodeAudio',
-    dotColor: 'var(--lm-mod-audio)',
     Icon: Music,
   },
 ];
@@ -362,11 +357,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
                 className="flex h-8 w-full items-center justify-between gap-2 rounded-[7px] px-2 text-[13px] text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
               >
                 <span className="inline-flex items-center gap-2">
-                  <span
-                    style={{ backgroundColor: item.dotColor }}
-                    className="h-1.5 w-1.5 rounded-full"
-                  />
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                   <span>{t.canvas[item.labelKey]}</span>
                 </span>
                 {item.shortcut && <Kbd>{item.shortcut}</Kbd>}

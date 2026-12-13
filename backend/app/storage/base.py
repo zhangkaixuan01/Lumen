@@ -83,23 +83,42 @@ def _configured_storage_hosts() -> set[str]:
         return set()
 
     hosts: set[str] = set()
+    active_provider = str(getattr(s, "storage_provider", "") or "").strip().lower()
     raw_values: list[str] = [
         getattr(s, "storage_public_base_url", ""),
         getattr(s, "tos_cdn_domain", ""),
-        getattr(s, "tos_endpoint", ""),
         getattr(s, "s3_cdn_domain", ""),
-        getattr(s, "s3_endpoint_url", ""),
         getattr(s, "oss_cdn_domain", ""),
-        getattr(s, "oss_endpoint", ""),
     ]
     tos_bucket = str(getattr(s, "tos_bucket", "") or "").strip()
-    tos_ep_host = _strip_url_scheme_host(str(getattr(s, "tos_endpoint", "") or ""))
-    if tos_bucket and tos_ep_host:
-        raw_values.append(f"{tos_bucket}.{tos_ep_host}")
+    tos_ep_raw = str(getattr(s, "tos_endpoint", "") or "").strip()
+    tos_ep_host = _strip_url_scheme_host(tos_ep_raw)
+    if tos_ep_host and (
+        tos_bucket
+        or (active_provider == "tos" and tos_ep_host != "tos-cn-beijing.volces.com")
+    ):
+        raw_values.append(tos_ep_raw)
+        if tos_bucket:
+            raw_values.append(f"{tos_bucket}.{tos_ep_host}")
+
+    s3_bucket = str(getattr(s, "s3_bucket", "") or "").strip()
+    s3_ep_raw = str(getattr(s, "s3_endpoint_url", "") or "").strip()
+    s3_ep_host = _strip_url_scheme_host(s3_ep_raw)
+    if s3_ep_host and (s3_bucket or active_provider == "s3"):
+        raw_values.append(s3_ep_raw)
+        if s3_bucket:
+            try:
+                ipaddress.ip_address(s3_ep_host.split("%", 1)[0])
+            except ValueError:
+                raw_values.append(f"{s3_bucket}.{s3_ep_host}")
+
     oss_bucket = str(getattr(s, "oss_bucket", "") or "").strip()
-    oss_ep_host = _strip_url_scheme_host(str(getattr(s, "oss_endpoint", "") or ""))
-    if oss_bucket and oss_ep_host:
-        raw_values.append(f"{oss_bucket}.{oss_ep_host}")
+    oss_ep_raw = str(getattr(s, "oss_endpoint", "") or "").strip()
+    oss_ep_host = _strip_url_scheme_host(oss_ep_raw)
+    if oss_ep_host and (oss_bucket or active_provider == "oss"):
+        raw_values.append(oss_ep_raw)
+        if oss_bucket:
+            raw_values.append(f"{oss_bucket}.{oss_ep_host}")
 
     blocked_literals = {"localhost", "localhost.localdomain", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"}
     for raw in raw_values:
@@ -805,6 +824,14 @@ class StorageProvider(ABC):
         """
         return None
 
+    async def get_prefix_bytes(self, object_key: str, *, max_bytes: int = 512) -> bytes | None:
+        """Read up to the first `max_bytes` bytes of an object (e.g. magic-byte sniffing).
+
+        Returns at most `max_bytes` bytes (`b""` for a 0-byte object), or `None` if missing
+        or unsupported. Never raises `StorageObjectTooLargeError` for larger objects.
+        """
+        return None
+
     async def download_to_file(
         self,
         object_key: str,
@@ -835,6 +862,12 @@ class StorageProvider(ABC):
 
         Returns `None` when the backend does not support direct browser upload (caller falls back to proxy).
         """
+        return None
+
+    async def create_presigned_get(
+        self, object_key: str, *, expires_seconds: int = 900
+    ) -> str | None:
+        """Issue a short-lived presigned GET URL for private-read object storage, or `None` if unsupported."""
         return None
 
     async def head_object(self, object_key: str) -> ObjectHead | None:

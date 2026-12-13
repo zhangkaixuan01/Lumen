@@ -46,7 +46,6 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
   const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const user = useAuthStore((s) => s.user);
-  const token = useAuthStore((s) => s.token);
   const setSession = useAuthStore((s) => s.setSession);
   const { t } = useI18n();
 
@@ -99,11 +98,14 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
   const allowNodeLock = Boolean(canvasSettings.allow_node_lock);
 
   const handleSetGenMode = async (mode: GenerationAutonomy) => {
+    const curToken = useAuthStore.getState().token;
     await updateCanvasSettings({ generation_mode: mode });
-    if (token) {
+    if (curToken && useAuthStore.getState().token === curToken) {
       try {
         const updatedUser = await updateUserPreferencesApi({ generation_mode: mode });
-        setSession(token, updatedUser);
+        if (useAuthStore.getState().token === curToken) {
+          setSession(curToken, updatedUser);
+        }
       } catch {
         // ignore
       }

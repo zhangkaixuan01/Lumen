@@ -5,6 +5,7 @@ import {
   AudioLines,
   FileText,
   Image as ImageIcon,
+  type LucideIcon,
   Music,
   SquarePlay,
   Video,
@@ -21,19 +22,16 @@ export const PIN_SWATCHES: { color: Exclude<PinColor, null>; cls: string; label:
   { color: 'rose', cls: 'bg-rose-500', label: '需修改' },
 ];
 
-export const MODALITY_ICONS: Record<NodeModality, typeof ImageIcon> = {
+export const MODALITY_ICONS: Record<NodeModality, LucideIcon> = {
   text: FileText,
   image: ImageIcon,
   video: Video,
   audio: Music,
 };
 
-export const MODALITY_DOT_COLORS: Record<NodeModality, string> = {
-  text: 'var(--lm-mod-text)',
-  image: 'var(--lm-mod-image)',
-  video: 'var(--lm-mod-video)',
-  audio: 'var(--lm-mod-audio)',
-};
+export function getModalityIcon(modality?: string): LucideIcon {
+  return MODALITY_ICONS[modality as NodeModality] ?? FileText;
+}
 
 export interface BranchMenuItem {
   modality: NodeModality;

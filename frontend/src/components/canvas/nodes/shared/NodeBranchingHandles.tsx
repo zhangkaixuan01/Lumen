@@ -3,7 +3,6 @@ import { Handle, NodeToolbar, Position } from '@xyflow/react';
 import { Plus } from 'lucide-react';
 import {
   type BranchMenuItem,
-  MODALITY_DOT_COLORS,
 } from '@/components/canvas/nodes/shared/nodeConstants';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -64,12 +63,8 @@ export function NodeBranchMenus({
                   }}
                   className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
                 >
-                  <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
                     <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    <span
-                      style={{ backgroundColor: MODALITY_DOT_COLORS[modality] }}
-                      className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
-                    />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block text-[12px] font-medium leading-snug text-fg">
@@ -117,12 +112,8 @@ export function NodeBranchMenus({
                   }}
                   className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
                 >
-                  <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
                     <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    <span
-                      style={{ backgroundColor: MODALITY_DOT_COLORS[modality] }}
-                      className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full"
-                    />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block text-[12px] font-medium leading-snug text-fg">

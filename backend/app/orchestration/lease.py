@@ -19,6 +19,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.canvas_ops import summarize_changeset
 from app.agents.context import prune_large_run_observations
 from app.agents.deps import AgentDeps
+from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.redis import delete_run_messages_checkpoint, save_run_messages_checkpoint
 from app.models.task import AgentRun, TaskItem
@@ -174,6 +175,7 @@ async def _fresh_db_scope(db: AsyncSession) -> AsyncIterator[AsyncSession]:
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     if is_pg:
+        await release_readonly_tx(db)
         factory = _ar.get_session_factory()
         async with factory() as sdb:
             yield sdb
@@ -248,33 +250,77 @@ def start_lease_heartbeat_task(
 
 
 async def drain_queued_steers(
-    db: AsyncSession, run_id: str, *, is_pg: bool
+    db: AsyncSession,
+    run_id: str,
+    *,
+    is_pg: bool,
+    lease_epoch: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Atomically drain any steers queued while in `planning` / `waiting_generation` / `crash_recovery`."""
+    """Atomically drain any steers queued while in `planning` / `waiting_generation` / `crash_recovery`.
+
+    Preserves drained steers in `state["in_flight_steers"]` until `_persist_run_state` commits the first
+    checkpoint so a worker crash before Step 1 never drops user steers.
+    Enforces terminal-status and optional `lease_epoch` fencing under `FOR UPDATE` so a stale zombie
+    worker can never steal steers intended for a newer epoch or terminal run.
+    """
     queued_steers_now: list[dict[str, Any]] = []
     canvas_id: str | None = None
     thread_id: str | None = None
-    if is_pg:
-        try:
-            probe = await db.scalar(
-                select(AgentRun.state["queued_steers"]).where(AgentRun.id == run_id)
-            )
-            if not probe:
-                return []
-        except Exception:
-            pass
     async with _fresh_db_scope(db) as sdb:
+        if is_pg:
+            try:
+                probe_row = (
+                    await sdb.execute(
+                        select(
+                            AgentRun.status,
+                            AgentRun.state["queued_steers"],
+                            AgentRun.state["in_flight_steers"],
+                        ).where(AgentRun.id == run_id)
+                    )
+                ).first()
+                if (
+                    probe_row is None
+                    or probe_row[0] in TERMINAL_RUN_STATUSES
+                    or (not probe_row[1] and not probe_row[2])
+                ):
+                    return []
+            except Exception:
+                await sdb.rollback()
         sr_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
         if is_pg:
             sr_stmt = sr_stmt.with_for_update()
         sr = await sdb.scalar(sr_stmt)
-        if sr is not None:
-            sst = dict(sr.state or {})
-            if sst.get("queued_steers"):
-                queued_steers_now = list(sst.get("queued_steers") or [])
-                canvas_id = sr.canvas_id
-                thread_id = sr.thread_id
+        if sr is None or sr.status in TERMINAL_RUN_STATUSES:
+            if sdb is not db and sdb.in_transaction():
+                await sdb.rollback()
+            return []
+        sst = dict(sr.state or {})
+        if lease_epoch is not None and int(sst.get("lease_epoch") or 0) != lease_epoch:
+            if sdb is not db and sdb.in_transaction():
+                await sdb.rollback()
+            return []
+        prior_in_flight = [
+            dict(s) for s in list(sst.get("in_flight_steers") or []) if isinstance(s, dict)
+        ]
+        fresh_queued = [
+            dict(s) for s in list(sst.get("queued_steers") or []) if isinstance(s, dict)
+        ]
+        if prior_in_flight or fresh_queued:
+            seen_mids: set[str] = set()
+            merged_steers: list[dict[str, Any]] = []
+            for item in [*prior_in_flight, *fresh_queued]:
+                mid = str(item.get("message_id") or "").strip()
+                if mid:
+                    if mid in seen_mids:
+                        continue
+                    seen_mids.add(mid)
+                merged_steers.append(item)
+            queued_steers_now = merged_steers
+            canvas_id = sr.canvas_id
+            thread_id = sr.thread_id
+            if fresh_queued or sst.get("in_flight_steers") != merged_steers:
                 sst["queued_steers"] = []
+                sst["in_flight_steers"] = merged_steers
                 sr.state = sst
                 flag_modified(sr, "state")
                 await sdb.commit()
@@ -720,6 +766,7 @@ async def _persist_run_state(
             state["latest_user_text"] = (deps.latest_user_text or "")[-4000:]
             state["pending_wake_reason"] = None
             state.pop("resume_prompt", None)
+            state.pop("in_flight_steers", None)
             if extra_state:
                 for k, v in extra_state.items():
                     if k != "queued_steers":

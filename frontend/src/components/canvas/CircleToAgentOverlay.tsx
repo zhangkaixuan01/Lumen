@@ -1233,7 +1233,9 @@ export function CircleToAgentOverlay({
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const errMsg = err instanceof Error ? err.message : '发送批注失败';
-      useRuntimeStore.getState().clearActiveRunAnnotations();
+      useRuntimeStore
+        .getState()
+        .clearActiveRunAnnotations('pending', targetThread?.id ?? undefined);
       if (targetThread && !hasLiveRunOnThread) {
         clearThreadStreaming(targetThread.id);
       }

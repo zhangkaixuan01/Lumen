@@ -1,3 +1,4 @@
+import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenEdge, LumenMediaNode, LumenNode } from '@/types/canvas';
 
@@ -5,26 +6,35 @@ const DEFAULT_WIDTH = 260;
 const DEFAULT_HEIGHT = 240;
 
 type ElkConstructor = typeof import('elkjs/lib/elk.bundled.js').default;
-let elkInstance: InstanceType<ElkConstructor> | null = null;
+const elkBag = getOrCreateDevSingleton<{ instance: InstanceType<ElkConstructor> | null }>(
+  'elkLayout:bag',
+  () => ({ instance: null }),
+);
 
 async function getElk() {
-  if (!elkInstance) {
+  if (!elkBag.instance) {
     const mod = await import('elkjs/lib/elk.bundled.js');
     const ELK = mod.default;
-    elkInstance = new ELK();
+    elkBag.instance = new ELK();
   }
-  return elkInstance;
+  return elkBag.instance;
+}
+
+function safeFinite(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
 }
 
 function getMediaNodeDims(node: LumenNode): { w: number; h: number } {
-  const w =
+  const rawW =
     node.measured?.width ??
     (node.type === 'mediaNode' ? node.data.cardWidth : undefined) ??
     DEFAULT_WIDTH;
-  const h =
+  const rawH =
     node.measured?.height ??
     (node.type === 'mediaNode' ? node.data.cardHeight : undefined) ??
     DEFAULT_HEIGHT;
+  const w = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : DEFAULT_WIDTH;
+  const h = typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : DEFAULT_HEIGHT;
   return { w, h };
 }
 
@@ -87,29 +97,35 @@ export async function layoutGraphWithElk(
     };
 
     const laidOut = await elk.layout(graph);
-    const anchorX = Math.min(...mediaNodes.map((n) => n.position.x));
-    const anchorY = Math.min(...mediaNodes.map((n) => n.position.y));
+    const finiteXs = mediaNodes
+      .map((n) => n.position.x)
+      .filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const finiteYs = mediaNodes
+      .map((n) => n.position.y)
+      .filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const anchorX = finiteXs.length > 0 ? Math.min(...finiteXs) : 0;
+    const anchorY = finiteYs.length > 0 ? Math.min(...finiteYs) : 0;
     const elkChildren = laidOut.children ?? [];
-    const elkMinX =
-      elkChildren.length > 0 ? Math.min(...elkChildren.map((c) => c.x ?? 0)) : 0;
-    const elkMinY =
-      elkChildren.length > 0 ? Math.min(...elkChildren.map((c) => c.y ?? 0)) : 0;
-    const offsetX = Number.isFinite(anchorX) ? anchorX - elkMinX : 0;
-    const offsetY = Number.isFinite(anchorY) ? anchorY - elkMinY : 0;
+    const elkXs = elkChildren.map((c) => safeFinite(c.x, 0));
+    const elkYs = elkChildren.map((c) => safeFinite(c.y, 0));
+    const elkMinX = elkXs.length > 0 ? Math.min(...elkXs) : 0;
+    const elkMinY = elkYs.length > 0 ? Math.min(...elkYs) : 0;
+    const offsetX = Number.isFinite(anchorX - elkMinX) ? anchorX - elkMinX : 0;
+    const offsetY = Number.isFinite(anchorY - elkMinY) ? anchorY - elkMinY : 0;
 
     const stationaryBoxes = mediaNodes
       .filter((n) => lockedIds.has(n.id))
       .map((n) => {
         const { w, h } = getMediaNodeDims(n);
-        return { x: n.position.x, y: n.position.y, w, h };
+        return { x: safeFinite(n.position.x, 0), y: safeFinite(n.position.y, 0), w, h };
       });
 
     for (const child of elkChildren) {
       if (lockedIds.has(child.id)) continue;
-      let nx = Math.round((child.x ?? 0) + offsetX);
-      let ny = Math.round((child.y ?? 0) + offsetY);
-      const cw = child.width ?? DEFAULT_WIDTH;
-      const ch = child.height ?? DEFAULT_HEIGHT;
+      let nx = Math.round(safeFinite(child.x, 0) + offsetX);
+      let ny = Math.round(safeFinite(child.y, 0) + offsetY);
+      const cw = safeFinite(child.width, DEFAULT_WIDTH);
+      const ch = safeFinite(child.height, DEFAULT_HEIGHT);
 
       // Nudge unlocked node clear of any stationary locked node bounding box
       for (let guard = 0; guard < stationaryBoxes.length + 2; guard += 1) {
@@ -128,7 +144,10 @@ export async function layoutGraphWithElk(
         }
       }
 
-      posMap.set(child.id, { x: nx, y: ny });
+      posMap.set(child.id, {
+        x: Number.isFinite(nx) ? nx : 0,
+        y: Number.isFinite(ny) ? ny : 0,
+      });
     }
   }
 
@@ -154,22 +173,25 @@ export async function layoutGraphWithElk(
     const PAD_X = 20;
     const PAD_TOP = 18;
     const PAD_BOTTOM = 20;
-    const minX = Math.min(...members.map((m) => m.position.x)) - PAD_X;
-    const minY = Math.min(...members.map((m) => m.position.y)) - PAD_TOP;
+    const minX = Math.min(...members.map((m) => safeFinite(m.position.x, 0))) - PAD_X;
+    const minY = Math.min(...members.map((m) => safeFinite(m.position.y, 0))) - PAD_TOP;
     const maxX =
       Math.max(
-        ...members.map((m) => m.position.x + getMediaNodeDims(m).w),
+        ...members.map((m) => safeFinite(m.position.x, 0) + getMediaNodeDims(m).w),
       ) + PAD_X;
     const maxY =
       Math.max(
-        ...members.map((m) => m.position.y + getMediaNodeDims(m).h),
+        ...members.map((m) => safeFinite(m.position.y, 0) + getMediaNodeDims(m).h),
       ) + PAD_BOTTOM;
-    const width = Math.max(360, Math.round(maxX - minX));
-    const height = Math.max(290, Math.round(maxY - minY));
+    const width = Math.max(360, Math.round(safeFinite(maxX - minX, 360)));
+    const height = Math.max(290, Math.round(safeFinite(maxY - minY, 290)));
 
     return {
       ...node,
-      position: { x: Math.round(minX), y: Math.round(minY) },
+      position: {
+        x: Math.round(safeFinite(minX, 0)),
+        y: Math.round(safeFinite(minY, 0)),
+      },
       style: {
         ...node.style,
         width,

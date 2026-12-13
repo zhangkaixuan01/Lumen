@@ -22,6 +22,21 @@ __all__ = [
 ]
 
 _STATIC_STORAGE_MARKER = "/static/storage/"
+_DEFAULT_TOS_ENDPOINT_HOST = "tos-cn-beijing.volces.com"
+
+
+def _is_default_tos_endpoint(raw_endpoint: str) -> bool:
+    ep = str(raw_endpoint or "").strip().rstrip("/")
+    if not ep:
+        return False
+    ep_url = ep if "://" in ep else f"https://{ep}"
+    try:
+        parsed = urlparse(ep_url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    ep_path = (parsed.path or "").rstrip("/")
+    return host == _DEFAULT_TOS_ENDPOINT_HOST and not ep_path
 
 
 def normalize_storage_object_key(raw: str | None) -> str | None:
@@ -111,7 +126,8 @@ def _append_endpoint_bases(bases: list[str], raw_endpoint: str, bucket: str = ""
                 else f"{clean_bucket}.{host}"
             )
             _append_base(bases, f"{scheme}://{vhost_netloc}")
-    _append_base(bases, canonical_ep)
+    else:
+        _append_base(bases, canonical_ep)
 
     # Also recognize non-loopback internal endpoints on standard HTTP/HTTPS ports so a URL
     # targeting the same internal S3/OSS/TOS host without its custom port is still internal.
@@ -121,7 +137,8 @@ def _append_endpoint_bases(bases: list[str], raw_endpoint: str, bucket: str = ""
             _append_base(bases, f"https://{host_fmt}{ep_path}/{clean_bucket}")
             if not _is_ip_literal(host):
                 _append_base(bases, f"https://{clean_bucket}.{host}")
-        _append_base(bases, f"https://{host_fmt}{ep_path}")
+        else:
+            _append_base(bases, f"https://{host_fmt}{ep_path}")
 
 
 def _collect_storage_base_urls(storage: StorageProvider | None) -> list[str]:
@@ -134,7 +151,7 @@ def _collect_storage_base_urls(storage: StorageProvider | None) -> list[str]:
         ).strip()
         for ep_attr in ("endpoint_url", "endpoint"):
             ep_val = str(getattr(storage, ep_attr, "") or "").strip()
-            if ep_val:
+            if ep_val and (inst_bucket or not _is_default_tos_endpoint(ep_val)):
                 _append_endpoint_bases(bases, ep_val, inst_bucket)
         try:
             probe = storage.get_public_url("__lumen_probe__")
@@ -146,6 +163,7 @@ def _collect_storage_base_urls(storage: StorageProvider | None) -> list[str]:
         from app.core.config import get_settings
 
         s = get_settings()
+        active_provider = str(getattr(s, "storage_provider", "") or "").strip().lower()
         for attr in (
             "storage_public_base_url",
             "s3_public_base_url",
@@ -157,7 +175,7 @@ def _collect_storage_base_urls(storage: StorageProvider | None) -> list[str]:
 
         s3_bucket = str(getattr(s, "s3_bucket", "") or "").strip()
         s3_ep = str(getattr(s, "s3_endpoint_url", "") or "").strip()
-        if s3_ep:
+        if s3_ep and (s3_bucket or active_provider == "s3"):
             _append_endpoint_bases(bases, s3_ep, s3_bucket)
         s3_region = str(getattr(s, "s3_region", "") or "").strip()
         if s3_bucket and s3_region:
@@ -165,12 +183,15 @@ def _collect_storage_base_urls(storage: StorageProvider | None) -> list[str]:
 
         oss_bucket = str(getattr(s, "oss_bucket", "") or "").strip()
         oss_ep = str(getattr(s, "oss_endpoint", "") or "").strip()
-        if oss_ep:
+        if oss_ep and (oss_bucket or active_provider == "oss"):
             _append_endpoint_bases(bases, oss_ep, oss_bucket)
 
         tos_bucket = str(getattr(s, "tos_bucket", "") or "").strip()
         tos_ep = str(getattr(s, "tos_endpoint", "") or "").strip()
-        if tos_ep:
+        if tos_ep and (
+            tos_bucket
+            or (active_provider == "tos" and not _is_default_tos_endpoint(tos_ep))
+        ):
             _append_endpoint_bases(bases, tos_ep, tos_bucket)
     except Exception:
         pass

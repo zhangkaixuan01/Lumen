@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from PIL import Image, ImageChops, ImageFilter
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 from sqlalchemy.orm.attributes import flag_modified
@@ -43,10 +43,13 @@ from app.agents.character_cards import (
 from app.agents.ops.serializers import normalize_edge_slot
 from app.agents.perception import (
     MAX_MEDIA_INLINE_BYTES,
+    _extract_storage_object_key,
+    _is_local_object_key_authorized,
     _is_local_storage_backed,
     _is_public_http_url,
     load_node_media,
 )
+from app.core import config as core_config
 from app.core.client_ip import get_current_client_ip
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
@@ -86,7 +89,7 @@ from app.services.usage_audit import (
     resume_audit_by_vendor_task,
 )
 from app.storage import StorageProvider
-from app.storage.auth import is_internal_storage_url
+from app.storage.auth import is_internal_storage_url, normalize_storage_object_key
 
 logger = logging.getLogger(__name__)
 
@@ -1711,12 +1714,24 @@ async def _encode_url_for_cloud_provider(
     if s.startswith("asset://"):
         return s if allow_ark_asset else None
     if s.startswith("tos://"):
-        if allow_tos_uri:
-            return s
-        raise ValueError(
-            "tos:// 私有桶链接仅支持 Seed Audio 1.5 的参考视频 (video_url) 与自定义字幕 (custom_subtitle)，"
-            "Seedream / Seedance 及其他音频/图片槽位请使用公网 HTTP(S) 链接或本地上传"
-        )
+        if not allow_tos_uri:
+            raise ValueError(
+                "tos:// 私有桶链接仅支持 Seed Audio 1.5 的参考视频 (video_url) 与自定义字幕 (custom_subtitle)，"
+                "Seedream / Seedance 及其他音频/图片槽位请使用公网 HTTP(S) 链接或本地上传"
+            )
+        own_bucket = str(getattr(storage, "bucket", "") or "").strip()
+        if own_bucket and s.startswith(f"tos://{own_bucket}/"):
+            tos_rel = normalize_storage_object_key(s[len(f"tos://{own_bucket}/") :])
+            if not tos_rel or not await _is_local_object_key_authorized(
+                tos_rel,
+                node=node,
+                db=db,
+                requester_user_id=requester_user_id,
+            ):
+                await release_readonly_tx(db)
+                return None
+            await release_readonly_tx(db)
+        return s
     if s.startswith(("speaker://", "file://")):
         return s
     if s.startswith("data:"):
@@ -1725,22 +1740,86 @@ async def _encode_url_for_cloud_provider(
         if inline_budget is not None:
             inline_budget.consume_data_uri(s)
         return s
-    if not allow_base64:
-        return s if _is_public_http_url(s) else None
-    is_local = _is_local_storage_backed({}, s, storage)
-    if not is_local and _is_public_http_url(s):
-        return s
+
+    obj_key = _extract_storage_object_key({}, s, storage)
+    is_local_backed = _is_local_storage_backed({}, s, storage)
+    is_internal = (
+        is_local_backed
+        or is_internal_storage_url(s, storage=storage)
+        or bool(obj_key)
+    )
+    preauth_keys: set[str] | None = None
+    if is_internal:
+        # 1. Strict cross-tenant ownership authorization on BOTH `allow_base64=True` and `False`.
+        norm_key = normalize_storage_object_key(obj_key) if obj_key else None
+        if not norm_key or not await _is_local_object_key_authorized(
+            norm_key,
+            node=node,
+            db=db,
+            requester_user_id=requester_user_id,
+        ):
+            await release_readonly_tx(db)
+            return None
+        await release_readonly_tx(db)
+        preauth_keys = {norm_key}
+
+        # 2. Choose delivery mode for the authorized internal object.
+        if is_local_backed:
+            if not allow_base64:
+                return None
+        else:
+            is_private_bucket = bool(
+                getattr(core_config.get_settings(), "storage_private_bucket", False)
+            )
+            if not is_private_bucket and _is_public_http_url(s):
+                return s
+            if is_private_bucket:
+                if (
+                    allow_tos_uri
+                    and getattr(storage, "name", "") == "tos"
+                    and getattr(storage, "bucket", "")
+                ):
+                    return f"tos://{storage.bucket}/{norm_key}"
+                presign_fn = getattr(storage, "create_presigned_get", None)
+                if callable(presign_fn):
+                    try:
+                        signed = await presign_fn(norm_key, expires_seconds=1800)
+                    except Exception as presign_exc:
+                        logger.warning(
+                            "Failed to create presigned GET URL for %s: %s",
+                            norm_key,
+                            presign_exc,
+                        )
+                        signed = None
+                    if isinstance(signed, str):
+                        clean_signed = signed.strip()
+                        if clean_signed and _is_public_http_url(clean_signed):
+                            return clean_signed
+                if not allow_base64:
+                    return None
+            else:
+                if not allow_base64:
+                    return None
+    else:
+        if _is_public_http_url(s):
+            return s
+        if not allow_base64:
+            return None
+        await release_readonly_tx(db)
+
     eff_max_bytes = max_inline_bytes if max_inline_bytes is not None else MAX_MEDIA_INLINE_BYTES
     media = await load_node_media(
         node,
         storage,
         target_url=s,
         max_inline_bytes=eff_max_bytes,
-        db=db,
+        db=None if preauth_keys is not None else db,
         requester_user_id=requester_user_id,
+        preauthorized_keys=preauth_keys,
     )
     if media and media.data:
-        data_uri = media.to_data_uri()
+        to_uri_async = getattr(media, "to_data_uri_async", None)
+        data_uri = await to_uri_async() if callable(to_uri_async) else media.to_data_uri()
         if inline_budget is not None:
             inline_budget.consume_data_uri(data_uri)
         return data_uri
@@ -2054,6 +2133,7 @@ async def _collect_slotted_upstream_context(
     )
     by_id = {n.id: n for n in rows}
     edges = sort_incoming_edges_deterministically(raw_edges, by_id)
+    await release_readonly_tx(db)
 
     texts: list[str] = []
     media_captions: list[str] = []
@@ -2982,6 +3062,7 @@ async def execute_node_directly(
             or (not settings.volcengine_ark_api_key and bool(settings.deepseek_api_key))
         )
 
+        await release_readonly_tx(db)
         slotted_ctx = (
             _SlottedUpstreamContext()
             if draft_task_id_param
@@ -5661,6 +5742,7 @@ async def execute_node_directly(
                 elif is_sa15 and audio_task_type == "separate":
                     deduped_audio_ref_entries = deduped_audio_ref_entries[:1]
                 if is_sa15 and deduped_audio_ref_entries:
+                    await release_readonly_tx(db)
                     converted_aud_entries: list[tuple[str, list[str], list[str]]] = []
                     for raw_au, ntitles, cnames in deduped_audio_ref_entries:
                         norm_au = await _ensure_sa15_supported_audio_url(
@@ -6046,6 +6128,7 @@ async def execute_node_directly(
                         if result_entry.get("object_key")
                         else None
                     )
+                    await release_readonly_tx(db)
                     aud_dur_sec, aud_dur_source = await _resolve_audio_duration_with_source(
                         vendor_audio_duration,
                         audio_bytes=res.media_bytes,
@@ -6078,6 +6161,7 @@ async def execute_node_directly(
                             pass
 
                     # Mirror extra separated audio stems (#2..#6) from Seed Audio 1.5
+                    await release_readonly_tx(db)
                     stem_purpose_map = {
                         "speaker": "voice",
                         "bgm": "music",
@@ -6119,6 +6203,8 @@ async def execute_node_directly(
                             if s_persisted_url and (
                                 s_persisted_url.startswith("data:")
                                 or _is_local_storage_backed(s_entry, s_persisted_url, storage)
+                                or is_internal_storage_url(s_persisted_url, storage=storage)
+                                or bool(s_entry.get("object_key"))
                             ):
                                 s_preauth = (
                                     {str(s_entry["object_key"])}
@@ -6335,8 +6421,16 @@ async def execute_node_directly(
         node.version = next_ver
         flag_modified(node, "output")
 
-        if canvas and not canvas.cover_url and node.node_type == "image" and result_entry.get("url"):
-            canvas.cover_url = str(result_entry["url"])
+        candidate_cover_url: str | None = (
+            str(result_entry["url"])
+            if (
+                canvas is not None
+                and not canvas.cover_url
+                and node.node_type == "image"
+                and result_entry.get("url")
+            )
+            else None
+        )
 
         # When Seed Audio 1.0 has subtitles=True, update existing or create connected '音频字幕' Text node!
         spawned_sub_node: CanvasNode | None = None
@@ -6480,13 +6574,12 @@ async def execute_node_directly(
 
                 parent_grp = _find_containing_group(node_id, all_cvs_nodes)
                 if parent_grp is not None:
-                    parent_grp = (
-                        await db.scalar(
-                            select(CanvasNode)
-                            .where(CanvasNode.id == parent_grp.id)
-                            .execution_options(populate_existing=True)
-                        )
-                    ) or parent_grp
+                    parent_grp = await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == parent_grp.id)
+                        .execution_options(populate_existing=True)
+                    )
+                if parent_grp is not None:
                     before_sub_grp = {
                         "id": parent_grp.id,
                         "title": parent_grp.title,
@@ -6503,17 +6596,59 @@ async def execute_node_directly(
                     gcfg = dict(parent_grp.config or {})
                     mids = list(gcfg.get("member_node_ids") or [])
                     if sub_id not in mids:
-                        mids.append(sub_id)
-                        gcfg["member_node_ids"] = mids
-                        parent_grp.config = gcfg
-                        flag_modified(parent_grp, "config")
-                        by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, spawned_sub_node]}
-                        pushed_nodes_for_sub = _recompute_group_bounds(parent_grp, by_id_map)
-                        updated_group_for_sub = parent_grp
-                        updated_subtitle_group_before = before_sub_grp
-                        merged_output["updated_subtitle_group_id"] = updated_group_for_sub.id
-                        node.output = merged_output
-                        flag_modified(node, "output")
+                        await db.flush()
+                        rehydrate_sub_ids = list(dict.fromkeys([node_id, sub_id]))
+                        sub_edge_id = spawned_sub_edge.id if spawned_sub_edge is not None else None
+                        cand_pushed_sub: list[CanvasNode] = []
+                        sub_grp_ok = False
+                        try:
+                            async with db.begin_nested():
+                                mids.append(sub_id)
+                                gcfg["member_node_ids"] = mids
+                                parent_grp.config = gcfg
+                                flag_modified(parent_grp, "config")
+                                by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, spawned_sub_node]}
+                                cand_pushed_sub = _recompute_group_bounds(parent_grp, by_id_map)
+                                await db.flush()
+                                sub_grp_ok = True
+                        except StaleDataError as grp_stale_exc:
+                            logger.warning(
+                                "Subtitle group bounds push hit StaleDataError on canvas %s; preserving primary node output: %s",
+                                canvas_id,
+                                grp_stale_exc,
+                            )
+                            pushed_nodes_for_sub = []
+                            updated_group_for_sub = None
+                            updated_subtitle_group_before = None
+                            rehydrated_sub = {
+                                cn.id: cn
+                                for cn in (
+                                    await db.scalars(
+                                        select(CanvasNode)
+                                        .where(CanvasNode.id.in_(rehydrate_sub_ids))
+                                        .execution_options(populate_existing=True)
+                                    )
+                                ).all()
+                            }
+                            if node_id in rehydrated_sub:
+                                node = rehydrated_sub[node_id]
+                            if sub_id in rehydrated_sub:
+                                spawned_sub_node = rehydrated_sub[sub_id]
+                            if sub_edge_id is not None:
+                                rehydrated_sub_edge = await db.scalar(
+                                    select(CanvasEdge)
+                                    .where(CanvasEdge.id == sub_edge_id)
+                                    .execution_options(populate_existing=True)
+                                )
+                                if rehydrated_sub_edge is not None:
+                                    spawned_sub_edge = rehydrated_sub_edge
+                        if sub_grp_ok:
+                            pushed_nodes_for_sub = cand_pushed_sub
+                            updated_group_for_sub = parent_grp
+                            updated_subtitle_group_before = before_sub_grp
+                            merged_output["updated_subtitle_group_id"] = updated_group_for_sub.id
+                            node.output = merged_output
+                            flag_modified(node, "output")
 
         spawned_layer_nodes: list[CanvasNode] = []
         spawned_layer_edges: list[CanvasEdge] = []
@@ -6704,13 +6839,12 @@ async def execute_node_directly(
 
             parent_grp_layers = _find_containing_group(node_id, all_cvs_nodes_for_layers)
             if parent_grp_layers is not None:
-                parent_grp_layers = (
-                    await db.scalar(
-                        select(CanvasNode)
-                        .where(CanvasNode.id == parent_grp_layers.id)
-                        .execution_options(populate_existing=True)
-                    )
-                ) or parent_grp_layers
+                parent_grp_layers = await db.scalar(
+                    select(CanvasNode)
+                    .where(CanvasNode.id == parent_grp_layers.id)
+                    .execution_options(populate_existing=True)
+                )
+            if parent_grp_layers is not None:
                 before_layer_grp = {
                     "id": parent_grp_layers.id,
                     "title": parent_grp_layers.title,
@@ -6740,19 +6874,76 @@ async def execute_node_directly(
                         mids.append(ln.id)
                         added_any = True
                 if added_any:
-                    gcfg["member_node_ids"] = mids
-                    parent_grp_layers.config = gcfg
-                    flag_modified(parent_grp_layers, "config")
-                    by_id_map = {
-                        cn.id: cn
-                        for cn in [*all_cvs_nodes_for_layers, *spawned_layer_nodes]
-                    }
-                    pushed_nodes_for_layers = _recompute_group_bounds(parent_grp_layers, by_id_map)
-                    updated_group_for_layers = parent_grp_layers
-                    updated_layer_group_before = before_layer_grp
-                    merged_output["updated_layer_group_id"] = updated_group_for_layers.id
-                    node.output = merged_output
-                    flag_modified(node, "output")
+                    await db.flush()
+                    spawned_layer_node_ids = [ln.id for ln in spawned_layer_nodes]
+                    spawned_layer_edge_ids = [le.id for le in spawned_layer_edges]
+                    rehydrate_layer_ids = list(dict.fromkeys([node_id, *spawned_layer_node_ids]))
+                    cand_pushed_layers: list[CanvasNode] = []
+                    layer_grp_ok = False
+                    try:
+                        async with db.begin_nested():
+                            gcfg["member_node_ids"] = mids
+                            parent_grp_layers.config = gcfg
+                            flag_modified(parent_grp_layers, "config")
+                            by_id_map = {
+                                cn.id: cn
+                                for cn in [*all_cvs_nodes_for_layers, *spawned_layer_nodes]
+                            }
+                            cand_pushed_layers = _recompute_group_bounds(
+                                parent_grp_layers, by_id_map
+                            )
+                            await db.flush()
+                            layer_grp_ok = True
+                    except StaleDataError as grp_stale_exc:
+                        logger.warning(
+                            "Layer group bounds push hit StaleDataError on canvas %s; preserving primary node output: %s",
+                            canvas_id,
+                            grp_stale_exc,
+                        )
+                        pushed_nodes_for_layers = []
+                        updated_group_for_layers = None
+                        updated_layer_group_before = None
+                        rehydrated_layers = {
+                            cn.id: cn
+                            for cn in (
+                                await db.scalars(
+                                    select(CanvasNode)
+                                    .where(CanvasNode.id.in_(rehydrate_layer_ids))
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).all()
+                        }
+                        if node_id in rehydrated_layers:
+                            node = rehydrated_layers[node_id]
+                        if spawned_layer_node_ids:
+                            spawned_layer_nodes = [
+                                rehydrated_layers[nid]
+                                for nid in spawned_layer_node_ids
+                                if nid in rehydrated_layers
+                            ]
+                        if spawned_layer_edge_ids:
+                            rehydrated_ledges = {
+                                ce.id: ce
+                                for ce in (
+                                    await db.scalars(
+                                        select(CanvasEdge)
+                                        .where(CanvasEdge.id.in_(spawned_layer_edge_ids))
+                                        .execution_options(populate_existing=True)
+                                    )
+                                ).all()
+                            }
+                            spawned_layer_edges = [
+                                rehydrated_ledges[eid]
+                                for eid in spawned_layer_edge_ids
+                                if eid in rehydrated_ledges
+                            ]
+                    if layer_grp_ok:
+                        pushed_nodes_for_layers = cand_pushed_layers
+                        updated_group_for_layers = parent_grp_layers
+                        updated_layer_group_before = before_layer_grp
+                        merged_output["updated_layer_group_id"] = updated_group_for_layers.id
+                        node.output = merged_output
+                        flag_modified(node, "output")
 
         # Spawn extra audio stem nodes (Seed Audio 1.5 separation) & dubbed video node (dubbing / TV2A / TAV2A)
         spawned_audio_derived_nodes: list[CanvasNode] = []
@@ -6937,13 +7128,12 @@ async def execute_node_directly(
 
             parent_grp_aud = _find_containing_group(node_id, all_cvs_aud)
             if parent_grp_aud is not None:
-                parent_grp_aud = (
-                    await db.scalar(
-                        select(CanvasNode)
-                        .where(CanvasNode.id == parent_grp_aud.id)
-                        .execution_options(populate_existing=True)
-                    )
-                ) or parent_grp_aud
+                parent_grp_aud = await db.scalar(
+                    select(CanvasNode)
+                    .where(CanvasNode.id == parent_grp_aud.id)
+                    .execution_options(populate_existing=True)
+                )
+            if parent_grp_aud is not None:
                 before_aud_grp = {
                     "id": parent_grp_aud.id,
                     "title": parent_grp_aud.title,
@@ -6969,23 +7159,118 @@ async def execute_node_directly(
                         mids.append(adn.id)
                         added_any_aud = True
                 if added_any_aud:
-                    gcfg["member_node_ids"] = mids
-                    parent_grp_aud.config = gcfg
-                    flag_modified(parent_grp_aud, "config")
-                    by_id_map = {
-                        cn.id: cn for cn in [*all_cvs_aud, *spawned_audio_derived_nodes]
-                    }
-                    pushed_nodes_for_audio_derived = _recompute_group_bounds(
-                        parent_grp_aud, by_id_map
+                    await db.flush()
+                    spawned_aud_node_ids = [adn.id for adn in spawned_audio_derived_nodes]
+                    spawned_aud_edge_ids = [ade.id for ade in spawned_audio_derived_edges]
+                    existing_sub_node_id = (
+                        spawned_sub_node.id if spawned_sub_node is not None else None
                     )
-                    updated_group_for_audio_derived = parent_grp_aud
-                    updated_audio_derived_group_before = before_aud_grp
-                    merged_output["updated_audio_derived_group_id"] = (
-                        updated_group_for_audio_derived.id
+                    existing_sub_edge_id = (
+                        spawned_sub_edge.id if spawned_sub_edge is not None else None
                     )
-                    node.output = merged_output
-                    flag_modified(node, "output")
+                    existing_sub_grp_id = (
+                        updated_group_for_sub.id if updated_group_for_sub is not None else None
+                    )
+                    existing_pushed_sub_ids = [pn.id for pn in pushed_nodes_for_sub]
+                    rehydrate_aud_ids = list(
+                        dict.fromkeys(
+                            [
+                                node_id,
+                                *spawned_aud_node_ids,
+                                *([existing_sub_node_id] if existing_sub_node_id else []),
+                                *([existing_sub_grp_id] if existing_sub_grp_id else []),
+                                *existing_pushed_sub_ids,
+                            ]
+                        )
+                    )
+                    rehydrate_aud_edge_ids = list(
+                        dict.fromkeys(
+                            [
+                                *spawned_aud_edge_ids,
+                                *([existing_sub_edge_id] if existing_sub_edge_id else []),
+                            ]
+                        )
+                    )
+                    cand_pushed_aud: list[CanvasNode] = []
+                    aud_grp_ok = False
+                    try:
+                        async with db.begin_nested():
+                            gcfg["member_node_ids"] = mids
+                            parent_grp_aud.config = gcfg
+                            flag_modified(parent_grp_aud, "config")
+                            by_id_map = {
+                                cn.id: cn for cn in [*all_cvs_aud, *spawned_audio_derived_nodes]
+                            }
+                            cand_pushed_aud = _recompute_group_bounds(parent_grp_aud, by_id_map)
+                            await db.flush()
+                            aud_grp_ok = True
+                    except StaleDataError as grp_stale_exc:
+                        logger.warning(
+                            "Audio derived group bounds push hit StaleDataError on canvas %s; preserving primary node output: %s",
+                            canvas_id,
+                            grp_stale_exc,
+                        )
+                        pushed_nodes_for_audio_derived = []
+                        updated_group_for_audio_derived = None
+                        updated_audio_derived_group_before = None
+                        rehydrated_aud = {
+                            cn.id: cn
+                            for cn in (
+                                await db.scalars(
+                                    select(CanvasNode)
+                                    .where(CanvasNode.id.in_(rehydrate_aud_ids))
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).all()
+                        }
+                        if node_id in rehydrated_aud:
+                            node = rehydrated_aud[node_id]
+                        if spawned_aud_node_ids:
+                            spawned_audio_derived_nodes = [
+                                rehydrated_aud[nid]
+                                for nid in spawned_aud_node_ids
+                                if nid in rehydrated_aud
+                            ]
+                        if existing_sub_node_id and existing_sub_node_id in rehydrated_aud:
+                            spawned_sub_node = rehydrated_aud[existing_sub_node_id]
+                        if existing_sub_grp_id and existing_sub_grp_id in rehydrated_aud:
+                            updated_group_for_sub = rehydrated_aud[existing_sub_grp_id]
+                        if existing_pushed_sub_ids:
+                            pushed_nodes_for_sub = [
+                                rehydrated_aud[nid]
+                                for nid in existing_pushed_sub_ids
+                                if nid in rehydrated_aud
+                            ]
+                        if rehydrate_aud_edge_ids:
+                            rehydrated_aedges = {
+                                ce.id: ce
+                                for ce in (
+                                    await db.scalars(
+                                        select(CanvasEdge)
+                                        .where(CanvasEdge.id.in_(rehydrate_aud_edge_ids))
+                                        .execution_options(populate_existing=True)
+                                    )
+                                ).all()
+                            }
+                            if spawned_aud_edge_ids:
+                                spawned_audio_derived_edges = [
+                                    rehydrated_aedges[eid]
+                                    for eid in spawned_aud_edge_ids
+                                    if eid in rehydrated_aedges
+                                ]
+                            if existing_sub_edge_id and existing_sub_edge_id in rehydrated_aedges:
+                                spawned_sub_edge = rehydrated_aedges[existing_sub_edge_id]
+                    if aud_grp_ok:
+                        pushed_nodes_for_audio_derived = cand_pushed_aud
+                        updated_group_for_audio_derived = parent_grp_aud
+                        updated_audio_derived_group_before = before_aud_grp
+                        merged_output["updated_audio_derived_group_id"] = (
+                            updated_group_for_audio_derived.id
+                        )
+                        node.output = merged_output
+                        flag_modified(node, "output")
 
+        node_summary = str(node.summary or "")
         try:
             await db.commit()
         except StaleDataError as stale_exc:
@@ -7004,7 +7289,7 @@ async def execute_node_directly(
                     "status": "done",
                     "progress": 100,
                     "output": merged_output,
-                    "summary": node.summary,
+                    "summary": node_summary,
                     "version": next_ver,
                     "prompt": prompt,
                 },
@@ -7104,6 +7389,50 @@ async def execute_node_directly(
                 ),
             )
 
+        if candidate_cover_url:
+            is_pg_cov = (
+                db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+            )
+            try:
+                if is_pg_cov:
+                    import app.orchestration.agent_runner as _ar
+
+                    async with _ar.get_session_factory()() as cov_db:
+                        await cov_db.execute(
+                            update(Canvas)
+                            .where(
+                                Canvas.id == canvas_id,
+                                or_(Canvas.cover_url.is_(None), Canvas.cover_url == ""),
+                            )
+                            .values(cover_url=candidate_cover_url)
+                        )
+                        await cov_db.commit()
+                else:
+                    await db.execute(
+                        update(Canvas)
+                        .where(
+                            Canvas.id == canvas_id,
+                            or_(Canvas.cover_url.is_(None), Canvas.cover_url == ""),
+                        )
+                        .values(cover_url=candidate_cover_url)
+                    )
+                    await db.commit()
+            except Exception as cov_exc:
+                logger.debug(
+                    "Best-effort canvas cover_url update skipped for canvas %s: %s",
+                    canvas_id,
+                    cov_exc,
+                )
+                if not is_pg_cov:
+                    with contextlib.suppress(Exception):
+                        await db.rollback()
+                    with contextlib.suppress(Exception):
+                        await db.scalar(
+                            select(CanvasNode)
+                            .where(CanvasNode.id == node_id)
+                            .execution_options(populate_existing=True)
+                        )
+
         if (
             updated_layer_group_before is not None
             or updated_subtitle_group_before is not None
@@ -7175,51 +7504,67 @@ async def execute_node_directly(
         if active_audit_handle is not None:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await active_audit_handle.finish(status="cancelled", error=c_exc)
+        updated_failed_cancel = False
         try:
             await db.rollback()
-            fresh_node = await db.get(CanvasNode, node_id)
-            if fresh_node is not None and fresh_node.status == "generating":
+            fresh_node = await db.scalar(
+                select(CanvasNode)
+                .where(CanvasNode.id == node_id)
+                .execution_options(populate_existing=True)
+            )
+            if fresh_node is not None and fresh_node.status in ("generating", "queued"):
                 fresh_node.status = "failed"
                 fresh_node.output = {**dict(fresh_node.output or {}), "error": "任务执行超时或被系统取消"}
                 flag_modified(fresh_node, "output")
                 await db.commit()
+                updated_failed_cancel = True
         except Exception:
             pass
-        await _safe_publish(
-            canvas_id,
-            CanvasEvent(
-                type="node.status",
-                canvas_id=canvas_id,
-                node_id=node_id,
-                data={"status": "failed", "error": "任务执行超时或被系统取消"},
-            ),
-        )
+        if updated_failed_cancel:
+            await _safe_publish(
+                canvas_id,
+                CanvasEvent(
+                    type="node.status",
+                    canvas_id=canvas_id,
+                    run_id=run_id,
+                    node_id=node_id,
+                    data={"status": "failed", "error": "任务执行超时或被系统取消"},
+                ),
+            )
         raise
 
     except Exception as exc:
         if active_audit_handle is not None:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await active_audit_handle.finish(status="failed", error=exc)
+        updated_failed_exc = False
         try:
             await db.rollback()
-            fresh_node = await db.get(CanvasNode, node_id)
-            if fresh_node is not None:
+            fresh_node = await db.scalar(
+                select(CanvasNode)
+                .where(CanvasNode.id == node_id)
+                .execution_options(populate_existing=True)
+            )
+            if fresh_node is not None and fresh_node.status in ("generating", "queued"):
                 fresh_node.status = "failed"
                 err_out = {**dict(fresh_node.output or {}), "error": str(exc)}
                 fresh_node.output = err_out
                 flag_modified(fresh_node, "output")
                 await db.commit()
+                updated_failed_exc = True
         except Exception:
             pass
-        await _safe_publish(
-            canvas_id,
-            CanvasEvent(
-                type="node.status",
-                canvas_id=canvas_id,
-                node_id=node_id,
-                data={"status": "failed", "error": str(exc)},
-            ),
-        )
+        if updated_failed_exc:
+            await _safe_publish(
+                canvas_id,
+                CanvasEvent(
+                    type="node.status",
+                    canvas_id=canvas_id,
+                    run_id=run_id,
+                    node_id=node_id,
+                    data={"status": "failed", "error": str(exc)},
+                ),
+            )
         raise
     finally:
         unwinding_exc = sys.exc_info()[0] is not None

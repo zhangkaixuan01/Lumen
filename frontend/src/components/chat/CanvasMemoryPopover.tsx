@@ -20,19 +20,26 @@ import {
   X,
 } from 'lucide-react';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
-import { fetchFolderDetailApi, updateUserPreferencesApi } from '@/lib/api';
+import { fetchFolderDetailApi } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
-import { type MemoryListUpdater, useCanvasStore } from '@/store/useCanvasStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import {
   type MemorySavedBannerState,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
+import {
+  applyUserMemoriesUpdate,
+  bumpUserMemSeq,
+  type MemoryListUpdater,
+} from '@/store/userMemorySync';
 import type {
   CanvasMemoryItem,
   MemoryCategory,
   MemoryScope,
 } from '@/types/canvas';
+
+export { applyUserMemoriesUpdate, bumpUserMemSeq, type MemoryListUpdater };
 
 export interface MemoryCategoryMeta {
   id: MemoryCategory;
@@ -109,79 +116,6 @@ export function getMemoryScopeBannerLabel(scope?: MemoryScope): string {
   if (scope === 'user') return '已记入个人长期记忆';
   if (scope === 'project') return '已记入项目共享记忆';
   return '已记入本画布记忆';
-}
-
-let userMemSeq = 0;
-let userMemInFlight = 0;
-let userMemBaseline: CanvasMemoryItem[] = [];
-let userMemBaselineSeq = 0;
-
-export function bumpUserMemSeq(latestMems?: CanvasMemoryItem[]): void {
-  const seq = ++userMemSeq;
-  if (latestMems) {
-    userMemBaseline = latestMems;
-    userMemBaselineSeq = seq;
-  }
-}
-
-export async function applyUserMemoriesUpdate(
-  nextOrUpdater: MemoryListUpdater,
-  errorFallbackMsg = '保存个人记忆失败',
-): Promise<void> {
-  const auth = useAuthStore.getState();
-  const curUser = auth.user;
-  const curToken = auth.token;
-  if (!curUser || !curToken) return;
-
-  const prevMems = curUser.preferences?.memories ?? [];
-  const next =
-    typeof nextOrUpdater === 'function' ? nextOrUpdater(prevMems) : nextOrUpdater;
-
-  const seq = ++userMemSeq;
-  if (userMemInFlight === 0) {
-    userMemBaseline = prevMems;
-    userMemBaselineSeq = 0;
-  }
-  userMemInFlight += 1;
-
-  auth.setSession(curToken, {
-    ...curUser,
-    preferences: {
-      ...curUser.preferences,
-      memories: next,
-    },
-  });
-
-  try {
-    const updated = await updateUserPreferencesApi({ memories: next });
-    if (useAuthStore.getState().token !== curToken) return;
-    const serverMems = updated.preferences?.memories ?? next;
-    if (seq > userMemBaselineSeq) {
-      userMemBaseline = serverMems;
-      userMemBaselineSeq = seq;
-    }
-    if (seq !== userMemSeq) return;
-    useAuthStore.getState().setSession(curToken, updated);
-  } catch (err) {
-    if (useAuthStore.getState().token !== curToken) return;
-    if (seq === userMemSeq) {
-      const latestUser = useAuthStore.getState().user;
-      if (latestUser) {
-        useAuthStore.getState().setSession(curToken, {
-          ...latestUser,
-          preferences: {
-            ...latestUser.preferences,
-            memories: userMemBaseline,
-          },
-        });
-      }
-    }
-    useRuntimeStore
-      .getState()
-      .showToast(err instanceof Error ? err.message : errorFallbackMsg, 'warning');
-  } finally {
-    userMemInFlight = Math.max(0, userMemInFlight - 1);
-  }
 }
 
 function spliceOutSavedMemory(
@@ -869,7 +803,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
     const btn = triggerRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const popWidth = Math.min(384, window.innerWidth - 24);
+    const popWidth = Math.min(396, window.innerWidth - 24);
     const maxLeft = Math.max(12, window.innerWidth - popWidth - 12);
     const left = Math.min(Math.max(12, rect.right - popWidth), maxLeft);
     const top = Math.max(12, Math.min(window.innerHeight - 80, rect.bottom + 6));

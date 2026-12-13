@@ -3,26 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import mimetypes
 import re
 import shutil
 import subprocess
 import tempfile
+import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urljoin
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select, union_all
+from sqlalchemy import and_, or_, select, text, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import get_accessible_node, has_canvas_access
 from app.core.config import get_settings
 from app.core.database import get_db, release_readonly_tx
+from app.core.redis import get_redis
 from app.core.security import create_scoped_token, decode_scoped_token, get_current_user
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
@@ -50,6 +55,7 @@ from app.storage.auth import (
 )
 from app.storage.base import (
     StorageObjectTooLargeError,
+    cleanup_orphan_storage_keys,
     create_ssrf_safe_async_client,
     is_safe_remote_http_url,
 )
@@ -171,10 +177,50 @@ ALLOWED_EXT_BY_TYPE: dict[str, set[str]] = {
     "audio": {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a"},
     "text": {".txt", ".md", ".csv", ".json"},
 }
+_LIMIT_BY_TYPE: dict[str, int] = {
+    "image": MAX_IMAGE_BYTES,
+    "video": MAX_VIDEO_BYTES,
+    "audio": MAX_AUDIO_BYTES,
+    "text": MAX_DOC_BYTES,
+}
+_EXT_TO_MODALITY: dict[str, str] = {
+    ext: modality
+    for modality, exts in ALLOWED_EXT_BY_TYPE.items()
+    for ext in exts
+}
 _DISALLOWED_UPLOAD_MIME_TYPES = frozenset(
-    {"image/svg+xml", "text/html", "application/xhtml+xml"}
+    {
+        "image/svg+xml",
+        "text/html",
+        "application/xhtml+xml",
+        "text/xml",
+        "application/xml",
+        "text/xsl",
+        "application/xslt+xml",
+        "text/javascript",
+        "application/javascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "application/ecmascript",
+        "text/css",
+    }
 )
-_DISALLOWED_UPLOAD_EXTS = frozenset({".svg", ".html", ".htm", ".xhtml"})
+_DISALLOWED_UPLOAD_EXTS = frozenset(
+    {
+        ".svg",
+        ".svgz",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".xml",
+        ".xsl",
+        ".xslt",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".css",
+    }
+)
 _EXT_TO_MIME: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -195,18 +241,114 @@ _EXT_TO_MIME: dict[str, str] = {
     ".csv": "text/csv",
     ".json": "application/json",
 }
+# Strict MIME allowlist derived from `_EXT_TO_MIME` plus safe browser aliases:
+# maps normalized MIME -> (modality, canonical_mime). Active/executable MIMEs are excluded.
+_ALLOWED_UPLOAD_MIME_MAP: dict[str, tuple[str, str]] = {
+    "image/jpeg": ("image", "image/jpeg"),
+    "image/jpg": ("image", "image/jpeg"),
+    "image/pjpeg": ("image", "image/jpeg"),
+    "image/png": ("image", "image/png"),
+    "image/webp": ("image", "image/webp"),
+    "image/gif": ("image", "image/gif"),
+    "video/mp4": ("video", "video/mp4"),
+    "video/quicktime": ("video", "video/quicktime"),
+    "video/webm": ("video", "video/webm"),
+    "audio/mpeg": ("audio", "audio/mpeg"),
+    "audio/mp3": ("audio", "audio/mpeg"),
+    "audio/wav": ("audio", "audio/wav"),
+    "audio/x-wav": ("audio", "audio/wav"),
+    "audio/wave": ("audio", "audio/wav"),
+    "audio/vnd.wave": ("audio", "audio/wav"),
+    "audio/flac": ("audio", "audio/flac"),
+    "audio/x-flac": ("audio", "audio/flac"),
+    "audio/aac": ("audio", "audio/aac"),
+    "audio/x-aac": ("audio", "audio/aac"),
+    "audio/vnd.dlna.adts": ("audio", "audio/aac"),
+    "audio/aacp": ("audio", "audio/aac"),
+    "audio/ogg": ("audio", "audio/ogg"),
+    "application/ogg": ("audio", "audio/ogg"),
+    "audio/webm": ("audio", "audio/webm"),
+    "audio/mp4": ("audio", "audio/mp4"),
+    "audio/x-m4a": ("audio", "audio/mp4"),
+    "audio/m4a": ("audio", "audio/mp4"),
+    "text/plain": ("text", "text/plain"),
+    "text/markdown": ("text", "text/markdown"),
+    "text/x-markdown": ("text", "text/markdown"),
+    "text/csv": ("text", "text/csv"),
+    "application/json": ("text", "application/json"),
+}
 DIRECT_UPLOAD_PRESIGN_EXPIRES_SEC = 600
 DIRECT_UPLOAD_TOKEN_EXPIRES_SEC = 900
 _DIRECT_UPLOAD_TOKEN_PURPOSE = "asset_direct_upload"
+_UPLOAD_COMPLETE_LOCAL_LOCKS: WeakValueDictionary[tuple[int, str], asyncio.Lock] = (
+    WeakValueDictionary()
+)
+
+
+def _get_local_upload_complete_lock(object_key: str) -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    k = (loop_id, object_key)
+    lock = _UPLOAD_COMPLETE_LOCAL_LOCKS.get(k)
+    if lock is None:
+        lock = asyncio.Lock()
+        _UPLOAD_COMPLETE_LOCAL_LOCKS[k] = lock
+    return lock
+
+
+async def _acquire_upload_complete_redis_lock(
+    object_key: str, *, ttl_seconds: int = 15, wait_seconds: float = 2.5
+) -> tuple[str, str] | None:
+    """Best-effort short distributed lock deduplicating concurrent `/upload-complete` calls."""
+    digest = hashlib.sha256(object_key.encode("utf-8")).hexdigest()[:32]
+    lock_key = f"lumen:lock:upload_complete:{digest}"
+    token = str(uuid.uuid4())
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            acquired = await get_redis().set(lock_key, token, nx=True, ex=ttl_seconds)
+        except Exception:
+            return None
+        if acquired:
+            return lock_key, token
+        if time.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(0.05)
+
+
+async def _release_upload_complete_redis_lock(lock_info: tuple[str, str] | None) -> None:
+    if lock_info is None:
+        return
+    lock_key, token = lock_info
+    try:
+        r = get_redis()
+        if hasattr(r, "eval"):
+            script = """
+            if redis.call("get", KEYS[1]) == ARGV[1] then
+                return redis.call("del", KEYS[1])
+            else
+                return 0
+            end
+            """
+            await r.eval(script, 1, lock_key, token)
+        else:
+            cur = await r.get(lock_key)
+            if cur is not None and str(cur) == token:
+                await r.delete(lock_key)
+    except Exception:
+        pass
 
 
 def _resolve_upload_content_type(filename: str | None, raw_content_type: str | None) -> str:
-    clean_ct = (raw_content_type or "").split(";", 1)[0].strip().lower()
-    if clean_ct and clean_ct != "application/octet-stream":
-        return clean_ct
     ext = Path(Path((filename or "").replace("\\", "/")).name).suffix.lower()
+    clean_ct = (raw_content_type or "").split(";", 1)[0].strip().lower()
+    if ext == ".webm" and clean_ct == "audio/webm":
+        return "audio/webm"
     if ext in _EXT_TO_MIME:
         return _EXT_TO_MIME[ext]
+    if clean_ct in _ALLOWED_UPLOAD_MIME_MAP:
+        return _ALLOWED_UPLOAD_MIME_MAP[clean_ct][1]
+    if clean_ct and clean_ct != "application/octet-stream":
+        return clean_ct
     guessed = mimetypes.guess_type(filename or "")[0]
     return (guessed or "application/octet-stream").strip().lower()
 
@@ -224,7 +366,10 @@ class UploadCompleteRequest(BaseModel):
     upload_token: str = Field(..., min_length=16, max_length=4096)
 
 
-def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]:
+def _classify_upload_strict(
+    filename: str | None, content_type: str | None
+) -> tuple[str, int, str]:
+    """Strictly validate filename + MIME against allowlist and return `(media_type, max_bytes, canonical_mime)`."""
     raw_name = filename or ""
     if "\x00" in raw_name or ".." in raw_name.replace("\\", "/").split("/"):
         raise HTTPException(status_code=400, detail="文件名包含非法路径字符")
@@ -234,28 +379,45 @@ def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]
         raise HTTPException(
             status_code=400,
             detail=(
-                "不支持的文件格式（禁止上传 SVG/HTML；支持 JPG/PNG/WEBP/GIF、"
-                "MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A）"
+                "不支持的文件格式（禁止上传 SVG/HTML/XML/脚本；支持 JPG/PNG/WEBP/GIF、"
+                "MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A、TXT/MD/CSV/JSON）"
             ),
         )
-    major = clean_ct.split("/", 1)[0] if "/" in clean_ct else ""
 
-    modality_limits = (
-        ("image", MAX_IMAGE_BYTES),
-        ("video", MAX_VIDEO_BYTES),
-        ("audio", MAX_AUDIO_BYTES),
-        ("text", MAX_DOC_BYTES),
-    )
-    for modality, limit in modality_limits:
-        if major == modality or ext in ALLOWED_EXT_BY_TYPE[modality]:
-            if ext and ext not in ALLOWED_EXT_BY_TYPE[modality]:
-                break
-            return modality, limit
+    if ext:
+        if ext == ".webm" and clean_ct == "audio/webm":
+            return "audio", _LIMIT_BY_TYPE["audio"], "audio/webm"
+        ext_modality = _EXT_TO_MODALITY.get(ext)
+        if ext_modality is None:
+            raise HTTPException(
+                status_code=400,
+                detail="不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A、TXT/MD/CSV/JSON）",
+            )
+        if clean_ct and clean_ct not in ("application/octet-stream", "binary/octet-stream"):
+            # Windows browsers occasionally tag `.csv` uploads as `application/vnd.ms-excel`.
+            if not (ext == ".csv" and clean_ct == "application/vnd.ms-excel"):
+                mime_info = _ALLOWED_UPLOAD_MIME_MAP.get(clean_ct)
+                if mime_info is None or mime_info[0] != ext_modality:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="文件 MIME 类型与扩展名不匹配或不受支持",
+                    )
+        return ext_modality, _LIMIT_BY_TYPE[ext_modality], _EXT_TO_MIME[ext]
+
+    mime_info = _ALLOWED_UPLOAD_MIME_MAP.get(clean_ct)
+    if mime_info is not None:
+        modality, canonical_ct = mime_info
+        return modality, _LIMIT_BY_TYPE[modality], canonical_ct
 
     raise HTTPException(
         status_code=400,
-        detail="不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A）",
+        detail="不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A、TXT/MD/CSV/JSON）",
     )
+
+
+def _classify_upload(filename: str | None, content_type: str) -> tuple[str, int]:
+    media_type, max_bytes, _ = _classify_upload_strict(filename, content_type)
+    return media_type, max_bytes
 
 
 _ISOBMFF_BOX_TYPES = (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
@@ -270,8 +432,17 @@ def _is_valid_isobmff_header(raw: bytes) -> bool:
     return box_size in (0, 1) or 8 <= box_size <= MAX_VIDEO_BYTES
 
 
-def _validate_upload_magic_bytes(raw: bytes, media_type: str) -> None:
+def _validate_upload_magic_bytes(
+    raw: bytes,
+    media_type: str,
+    ext: str | None = None,
+) -> None:
     """Sniff binary magic bytes for image/video/audio uploads and reject disguised HTML/SVG/scripts."""
+    if ext and ext.lower() in _DISALLOWED_UPLOAD_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail="不支持的文件格式，禁止上传 SVG/HTML/XML 或可执行脚本文件",
+        )
     if media_type not in ("image", "video", "audio"):
         return
 
@@ -755,8 +926,8 @@ async def upload_asset_file(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    content_type = file.content_type or "application/octet-stream"
-    media_type, max_bytes = _classify_upload(file.filename, content_type)
+    media_type, max_bytes, content_type = _classify_upload_strict(file.filename, file.content_type)
+    file_ext = Path(Path((file.filename or "").replace("\\", "/")).name).suffix.lower() or None
 
     eff_space = space_type if space_type in ("personal", "team") else "personal"
     eff_team_id: str | None = None
@@ -779,101 +950,113 @@ async def upload_asset_file(
     video_width: int | None = None
     video_height: int | None = None
     video_duration: float | None = None
+    uploaded_keys: list[str] = []
 
-    with tempfile.SpooledTemporaryFile(max_size=UPLOAD_SPOOL_MAX_BYTES) as spool:
-        head_buf = bytearray()
-        total_size = 0
-        while True:
-            to_read = min(UPLOAD_READ_CHUNK_BYTES, max_bytes - total_size + 1)
-            chunk = await file.read(to_read)
-            if not chunk:
-                break
-            total_size += len(chunk)
-            if total_size > max_bytes:
-                max_mb = max_bytes // (1024 * 1024)
-                raise HTTPException(
-                    status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB"
+    try:
+        with tempfile.SpooledTemporaryFile(max_size=UPLOAD_SPOOL_MAX_BYTES) as spool:
+            head_buf = bytearray()
+            total_size = 0
+            while True:
+                to_read = min(UPLOAD_READ_CHUNK_BYTES, max_bytes - total_size + 1)
+                chunk = await file.read(to_read)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > max_bytes:
+                    max_mb = max_bytes // (1024 * 1024)
+                    raise HTTPException(
+                        status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB"
+                    )
+                if len(head_buf) < 512:
+                    head_buf.extend(chunk[: 512 - len(head_buf)])
+                await asyncio.to_thread(spool.write, chunk)
+
+            if total_size <= 0:
+                raise HTTPException(status_code=400, detail="上传文件为空")
+            _validate_upload_magic_bytes(bytes(head_buf), media_type=media_type, ext=file_ext)
+
+            if hasattr(storage, "put_file"):
+                await asyncio.to_thread(spool.seek, 0)
+                stored = await storage.put_file(
+                    spool,
+                    object_key=object_key,
+                    content_type=content_type,
+                    size=total_size,
                 )
-            if len(head_buf) < 512:
-                head_buf.extend(chunk[: 512 - len(head_buf)])
-            await asyncio.to_thread(spool.write, chunk)
+            else:
+                def _read_spool() -> bytes:
+                    spool.seek(0)
+                    return bytes(spool.read())
 
-        if total_size <= 0:
-            raise HTTPException(status_code=400, detail="上传文件为空")
-        _validate_upload_magic_bytes(bytes(head_buf), media_type)
+                raw_bytes = await asyncio.to_thread(_read_spool)
+                stored = await storage.put_bytes(
+                    raw_bytes, object_key=object_key, content_type=content_type
+                )
+            uploaded_keys.append(stored.object_key)
 
-        if hasattr(storage, "put_file"):
-            await asyncio.to_thread(spool.seek, 0)
-            stored = await storage.put_file(
-                spool,
-                object_key=object_key,
-                content_type=content_type,
-                size=total_size,
-            )
-        else:
-            def _read_spool() -> bytes:
-                spool.seek(0)
-                return bytes(spool.read())
+            if media_type == "video" or content_type.lower().startswith("video/"):
+                poster_bytes, video_width, video_height, video_duration = await asyncio.to_thread(
+                    _extract_video_poster_and_meta_sync,
+                    spool,
+                    filename=file.filename,
+                    timeout_sec=8.0,
+                )
+                if poster_bytes:
+                    try:
+                        poster_key = storage.build_object_key(
+                            category=f"users/{current_user.id}/posters",
+                            filename="poster.jpg",
+                            content_type="image/jpeg",
+                        )
+                        poster_stored = await storage.put_bytes(
+                            poster_bytes,
+                            object_key=poster_key,
+                            content_type="image/jpeg",
+                        )
+                        uploaded_keys.append(poster_stored.object_key)
+                        video_poster_url = poster_stored.public_url
+                    except Exception:
+                        video_poster_url = None
 
-            raw_bytes = await asyncio.to_thread(_read_spool)
-            stored = await storage.put_bytes(
-                raw_bytes, object_key=object_key, content_type=content_type
-            )
+        effective_thumb_url = video_poster_url or stored.thumbnail_url
 
-        if media_type == "video" or content_type.lower().startswith("video/"):
-            poster_bytes, video_width, video_height, video_duration = await asyncio.to_thread(
-                _extract_video_poster_and_meta_sync,
-                spool,
-                filename=file.filename,
-                timeout_sec=8.0,
-            )
-            if poster_bytes:
-                try:
-                    poster_key = storage.build_object_key(
-                        category=f"users/{current_user.id}/posters",
-                        filename="poster.jpg",
-                        content_type="image/jpeg",
-                    )
-                    poster_stored = await storage.put_bytes(
-                        poster_bytes,
-                        object_key=poster_key,
-                        content_type="image/jpeg",
-                    )
-                    video_poster_url = poster_stored.public_url
-                except Exception:
-                    video_poster_url = None
+        clean_folder = (folder or "").strip() or None
+        meta_dict: dict[str, Any] = {
+            "user_id": current_user.id,
+            "title": file.filename or "上传素材",
+            "space_type": eff_space,
+            "folder": clean_folder,
+            "saved": True,
+        }
+        if eff_team_id:
+            meta_dict["team_id"] = eff_team_id
+        if video_width is not None and video_height is not None:
+            meta_dict["width"] = video_width
+            meta_dict["height"] = video_height
+        if video_duration is not None:
+            meta_dict["duration"] = video_duration
 
-    effective_thumb_url = video_poster_url or stored.thumbnail_url
-
-    clean_folder = (folder or "").strip() or None
-    meta_dict: dict[str, Any] = {
-        "user_id": current_user.id,
-        "title": file.filename or "上传素材",
-        "space_type": eff_space,
-        "folder": clean_folder,
-        "saved": True,
-    }
-    if eff_team_id:
-        meta_dict["team_id"] = eff_team_id
-    if video_width is not None and video_height is not None:
-        meta_dict["width"] = video_width
-        meta_dict["height"] = video_height
-    if video_duration is not None:
-        meta_dict["duration"] = video_duration
-
-    asset = Asset(
-        canvas_id=None,
-        media_type=media_type,
-        storage_provider=stored.provider,
-        object_key=stored.object_key,
-        public_url=stored.public_url,
-        thumbnail_url=effective_thumb_url,
-        mime_type=stored.content_type,
-        file_size=stored.size,
-        meta=meta_dict,
-    )
-    db.add(asset)
-    await db.commit()
+        asset = Asset(
+            canvas_id=None,
+            media_type=media_type,
+            storage_provider=stored.provider,
+            object_key=stored.object_key,
+            public_url=stored.public_url,
+            thumbnail_url=effective_thumb_url,
+            mime_type=stored.content_type,
+            file_size=stored.size,
+            meta=meta_dict,
+        )
+        db.add(asset)
+        await db.commit()
+    except BaseException:
+        try:
+            await db.rollback()
+        except BaseException:
+            pass
+        if uploaded_keys:
+            await cleanup_orphan_storage_keys(storage, uploaded_keys)
+        raise
     await db.refresh(asset)
 
     resp: dict[str, Any] = {
@@ -898,8 +1081,9 @@ async def create_asset_upload_presign(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Issue a short-lived direct browser PUT URL (e.g. TOS) or signal `mode='proxy'` fallback."""
-    effective_ct = _resolve_upload_content_type(payload.filename, payload.content_type)
-    media_type, max_bytes = _classify_upload(payload.filename, effective_ct)
+    media_type, max_bytes, effective_ct = _classify_upload_strict(
+        payload.filename, payload.content_type
+    )
 
     if payload.file_size <= 0:
         raise HTTPException(status_code=400, detail="上传文件为空")
@@ -994,93 +1178,147 @@ async def complete_asset_direct_upload(
     if media_type not in ("image", "video", "audio", "text") or max_bytes <= 0:
         raise HTTPException(status_code=400, detail="上传凭证元数据异常")
 
-    # Idempotent retry support: if this exact object_key was already registered by the user, return it
-    existing = await db.scalar(select(Asset).where(Asset.object_key == object_key))
-    if existing is not None:
-        existing_meta = dict(existing.meta or {})
+    def _existing_asset_response(existing_asset: Asset) -> dict[str, str | None]:
+        existing_meta = dict(existing_asset.meta or {})
         if existing_meta.get("user_id") != current_user.id:
             raise HTTPException(status_code=403, detail="该对象已归属其他用户")
         return {
-            "id": existing.id,
-            "media_type": existing.media_type,
+            "id": existing_asset.id,
+            "media_type": existing_asset.media_type,
             "title": str(existing_meta.get("title") or clean_title),
-            "url": existing.public_url,
-            "thumbnail_url": existing.thumbnail_url or existing.public_url,
+            "url": existing_asset.public_url,
+            "thumbnail_url": existing_asset.thumbnail_url or existing_asset.public_url,
         }
 
-    eff_space = eff_space if eff_space in ("personal", "team") else "personal"
-    if eff_space == "team":
-        eff_team_id = await resolve_team_id_for_asset_write(
-            db, current_user.id, str(eff_team_id) if eff_team_id else None, raise_http=True
-        )
-    else:
-        eff_team_id = None
-
-    storage = get_storage_provider()
+    # Release any auth read-only tx BEFORE waiting on per-object_key deduplication locks.
     await release_readonly_tx(db)
-    head = await storage.head_object(object_key)
-    if head is None:
-        raise HTTPException(status_code=400, detail="文件尚未上传完成或已失效，请重新上传")
-
-    async def _cleanup_bad_upload() -> None:
+    local_lock = _get_local_upload_complete_lock(object_key)
+    async with local_lock:
+        redis_lock = await _acquire_upload_complete_redis_lock(object_key)
         try:
-            await storage.delete(object_key)
-        except Exception:
-            pass
+            # Idempotent retry support: if this exact object_key was already registered by the user, return it
+            existing = await db.scalar(select(Asset).where(Asset.object_key == object_key))
+            if existing is not None:
+                return _existing_asset_response(existing)
 
-    if head.size <= 0:
-        await _cleanup_bad_upload()
-        raise HTTPException(status_code=400, detail="上传文件为空")
-    if head.size > max_bytes:
-        await _cleanup_bad_upload()
-        max_mb = max_bytes // (1024 * 1024)
-        raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
-    if expected_size > 0 and head.size != expected_size:
-        await _cleanup_bad_upload()
-        raise HTTPException(status_code=400, detail="上传文件大小与签名信息不一致，请重新上传")
+            eff_space = eff_space if eff_space in ("personal", "team") else "personal"
+            if eff_space == "team":
+                eff_team_id = await resolve_team_id_for_asset_write(
+                    db, current_user.id, str(eff_team_id) if eff_team_id else None, raise_http=True
+                )
+            else:
+                eff_team_id = None
 
-    actual_ct = (head.content_type or effective_ct).split(";", 1)[0].strip().lower()
-    if actual_ct in _DISALLOWED_UPLOAD_MIME_TYPES:
-        await _cleanup_bad_upload()
-        raise HTTPException(status_code=400, detail="不支持的文件格式")
+            storage = get_storage_provider()
+            await release_readonly_tx(db)
+            head = await storage.head_object(object_key)
+            if head is None:
+                raise HTTPException(status_code=400, detail="文件尚未上传完成或已失效，请重新上传")
 
-    public_url = storage.get_public_url(object_key)
-    thumbnail_url = (
-        storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
-    )
+            async def _cleanup_bad_upload() -> None:
+                try:
+                    await storage.delete(object_key)
+                except Exception:
+                    pass
 
-    meta_dict: dict[str, Any] = {
-        "user_id": current_user.id,
-        "title": clean_title,
-        "space_type": eff_space,
-        "folder": clean_folder,
-        "saved": True,
-    }
-    if eff_team_id:
-        meta_dict["team_id"] = eff_team_id
+            if head.size <= 0:
+                await _cleanup_bad_upload()
+                raise HTTPException(status_code=400, detail="上传文件为空")
+            if head.size > max_bytes:
+                await _cleanup_bad_upload()
+                max_mb = max_bytes // (1024 * 1024)
+                raise HTTPException(
+                    status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB"
+                )
+            if expected_size > 0 and head.size != expected_size:
+                await _cleanup_bad_upload()
+                raise HTTPException(
+                    status_code=400, detail="上传文件大小与签名信息不一致，请重新上传"
+                )
 
-    asset = Asset(
-        canvas_id=None,
-        media_type=media_type,
-        storage_provider=storage.name,
-        object_key=object_key,
-        public_url=public_url,
-        thumbnail_url=thumbnail_url,
-        mime_type=effective_ct,
-        file_size=head.size,
-        meta=meta_dict,
-    )
-    db.add(asset)
-    await db.commit()
-    await db.refresh(asset)
+            actual_ct = (head.content_type or effective_ct).split(";", 1)[0].strip().lower()
+            if actual_ct in _DISALLOWED_UPLOAD_MIME_TYPES:
+                await _cleanup_bad_upload()
+                raise HTTPException(status_code=400, detail="不支持的文件格式")
+            if actual_ct and actual_ct not in ("application/octet-stream", "binary/octet-stream"):
+                actual_info = _ALLOWED_UPLOAD_MIME_MAP.get(actual_ct)
+                if actual_info is None or actual_info[0] != media_type:
+                    await _cleanup_bad_upload()
+                    raise HTTPException(status_code=400, detail="不支持的文件格式")
 
-    return {
-        "id": asset.id,
-        "media_type": media_type,
-        "title": clean_title,
-        "url": public_url,
-        "thumbnail_url": thumbnail_url or public_url,
-    }
+            # Verify binary magic bytes for direct-uploaded media via range-GET (P1-8 / Contract 1).
+            if media_type in ("image", "video", "audio") and hasattr(storage, "get_prefix_bytes"):
+                ext = Path(object_key).suffix.lower() or Path(clean_title).suffix.lower() or None
+                prefix = await storage.get_prefix_bytes(object_key, max_bytes=512)
+                if prefix is None:
+                    supports_prefix = (
+                        getattr(type(storage), "get_prefix_bytes", None)
+                        is not StorageProvider.get_prefix_bytes
+                        or "get_prefix_bytes" in getattr(storage, "__dict__", {})
+                    )
+                    if supports_prefix:
+                        raise HTTPException(
+                            status_code=503,
+                            detail="存储读取暂时不可用，无法校验文件头，请稍后重试",
+                        )
+                else:
+                    try:
+                        _validate_upload_magic_bytes(prefix, media_type=media_type, ext=ext)
+                    except HTTPException:
+                        await _cleanup_bad_upload()
+                        raise
+
+            public_url = storage.get_public_url(object_key)
+            thumbnail_url = (
+                storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
+            )
+
+            meta_dict: dict[str, Any] = {
+                "user_id": current_user.id,
+                "title": clean_title,
+                "space_type": eff_space,
+                "folder": clean_folder,
+                "saved": True,
+            }
+            if eff_team_id:
+                meta_dict["team_id"] = eff_team_id
+
+            # Serialize concurrent DB registration on PostgreSQL without a UNIQUE constraint on object_key.
+            if _is_postgres(db):
+                await db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                    {"k": f"upload_complete:{object_key}"},
+                )
+            existing_after = await db.scalar(select(Asset).where(Asset.object_key == object_key))
+            if existing_after is not None:
+                resp_existing = _existing_asset_response(existing_after)
+                await db.rollback()
+                return resp_existing
+
+            asset = Asset(
+                canvas_id=None,
+                media_type=media_type,
+                storage_provider=storage.name,
+                object_key=object_key,
+                public_url=public_url,
+                thumbnail_url=thumbnail_url,
+                mime_type=effective_ct,
+                file_size=head.size,
+                meta=meta_dict,
+            )
+            db.add(asset)
+            await db.commit()
+            await db.refresh(asset)
+
+            return {
+                "id": asset.id,
+                "media_type": media_type,
+                "title": clean_title,
+                "url": public_url,
+                "thumbnail_url": thumbnail_url or public_url,
+            }
+        finally:
+            await _release_upload_complete_redis_lock(redis_lock)
 
 
 @router.post("/from-node/{node_id}", status_code=status.HTTP_201_CREATED)
