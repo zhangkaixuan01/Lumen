@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import io
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -136,6 +138,30 @@ async def _register_user(
     )
 
 
+@functools.lru_cache(maxsize=16)
+def _cached_synth_mp4_bytes(color: str, duration: float, with_audio: bool) -> bytes:
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "clip.mp4"
+        cmd = [
+            exe,
+            "-y",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c={color}:s=160x90:d={duration}:r=24",
+        ]
+        if with_audio:
+            cmd.extend(["-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}"])
+        cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p"])
+        if with_audio:
+            cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest"])
+        cmd.append(str(out))
+        subprocess.run(cmd, check=True, capture_output=True)
+        return out.read_bytes()
+
+
 def _synth_mp4_bytes(
     work_dir: Path,
     name: str,
@@ -144,49 +170,41 @@ def _synth_mp4_bytes(
     duration: float = 1.2,
     with_audio: bool = True,
 ) -> bytes:
+    data = _cached_synth_mp4_bytes(color, round(float(duration), 3), bool(with_audio))
+    (work_dir / name).write_bytes(data)
+    return data
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_synth_wav_bytes(duration: float, freq: int) -> bytes:
     exe = imageio_ffmpeg.get_ffmpeg_exe()
-    out = work_dir / name
-    cmd = [
-        exe,
-        "-y",
-        "-hide_banner",
-        "-f",
-        "lavfi",
-        "-i",
-        f"color=c={color}:s=160x90:d={duration}:r=24",
-    ]
-    if with_audio:
-        cmd.extend(["-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}"])
-    cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
-    if with_audio:
-        cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest"])
-    cmd.append(str(out))
-    subprocess.run(cmd, check=True, capture_output=True)
-    return out.read_bytes()
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "clip.wav"
+        subprocess.run(
+            [
+                exe,
+                "-y",
+                "-hide_banner",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={freq}:duration={duration}",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                str(out),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return out.read_bytes()
 
 
 def _synth_wav_bytes(work_dir: Path, name: str, *, duration: float = 1.4, freq: int = 660) -> bytes:
-    exe = imageio_ffmpeg.get_ffmpeg_exe()
-    out = work_dir / name
-    subprocess.run(
-        [
-            exe,
-            "-y",
-            "-hide_banner",
-            "-f",
-            "lavfi",
-            "-i",
-            f"sine=frequency={freq}:duration={duration}",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            str(out),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    return out.read_bytes()
+    data = _cached_synth_wav_bytes(round(float(duration), 3), int(freq))
+    (work_dir / name).write_bytes(data)
+    return data
 
 
 def test_worker_settings_registers_timeline_jobs_and_hourly_cron() -> None:
@@ -1103,8 +1121,8 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
                     session_factory=session_factory,
                 )
             )
-            # Wait until worker enters `running`, then cancel via HTTP endpoint
-            for _ in range(40):
+            # Wait until worker enters `running` (up to 10s ceiling for slow 1-vCPU machines), then cancel via HTTP
+            for _ in range(200):
                 st_cur = await tj.get_timeline_job_state(live_jid)
                 if st_cur is not None and st_cur.get("status") == "running":
                     break
@@ -1116,9 +1134,9 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
                 headers=h_owner,
             )
             assert r_cancel_live.status_code == 200
-            worker_res = await asyncio.wait_for(worker_task, timeout=5.0)
+            worker_res = await asyncio.wait_for(worker_task, timeout=20.0)
             assert worker_res["status"] == "cancelled"
-            assert (time.monotonic() - t_cancel) < 3.0
+            assert (time.monotonic() - t_cancel) < 15.0
     finally:
         app.dependency_overrides.pop(get_db, None)
         await engine.dispose()

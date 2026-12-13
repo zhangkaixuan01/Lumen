@@ -22,8 +22,10 @@
 
 from __future__ import annotations
 
+import functools
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -99,70 +101,89 @@ async def _make_db(tmp_path: Path, name: str = "agent_tl.db"):
     return engine, factory
 
 
-def _synth_mp4_with_scene_cut(out_path: Path, *, duration_sec: float = 3.0) -> bytes:
-    """Generate a real MP4 with a sharp red->blue scene cut at 1.5s and a tone pulse."""
+@functools.lru_cache(maxsize=16)
+def _cached_mp4_with_scene_cut_bytes(duration_sec: float) -> bytes:
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     d1 = round(duration_sec / 2.0, 2)
     d2 = round(max(0.5, duration_sec - d1), 2)
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-hide_banner",
-        "-f",
-        "lavfi",
-        "-i",
-        f"color=c=0xEE1111:s=320x180:d={d1}:r=24",
-        "-f",
-        "lavfi",
-        "-i",
-        f"color=c=0x1144EE:s=320x180:d={d2}:r=24",
-        "-f",
-        "lavfi",
-        "-i",
-        f"sine=frequency=440:duration={duration_sec}",
-        "-filter_complex",
-        "[0:v][1:v]concat=n=2:v=1:a=0[vout]",
-        "-map",
-        "[vout]",
-        "-map",
-        "2:a:0",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "24",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "96k",
-        str(out_path),
-    ]
-    subprocess.run(cmd, capture_output=True, text=True, check=True)
-    return out_path.read_bytes()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_out = Path(td) / "scene_cut.mp4"
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0xEE1111:s=320x180:d={d1}:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x1144EE:s=320x180:d={d2}:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={duration_sec}",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[vout]",
+            "-map",
+            "[vout]",
+            "-map",
+            "2:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "2",
+            "-crf",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            str(tmp_out),
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return tmp_out.read_bytes()
+
+
+def _synth_mp4_with_scene_cut(out_path: Path, *, duration_sec: float = 3.0) -> bytes:
+    """Generate (or reuse cached) real MP4 with a sharp red->blue scene cut and tone."""
+    data = _cached_mp4_with_scene_cut_bytes(round(float(duration_sec), 3))
+    out_path.write_bytes(data)
+    return data
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_pulsed_wav_bytes(duration_sec: float) -> bytes:
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    expr = "0.85*sin(2*PI*110*t)*gt(mod(t\\,1.0)\\,0.85)"
+    with tempfile.TemporaryDirectory() as td:
+        tmp_out = Path(td) / "pulsed.wav"
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            f"aevalsrc='{expr}':s=16000:d={duration_sec}",
+            "-c:a",
+            "pcm_s16le",
+            str(tmp_out),
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return tmp_out.read_bytes()
 
 
 def _synth_pulsed_wav(out_path: Path, *, duration_sec: float = 4.0) -> bytes:
-    """Generate a WAV with clear rhythmic 120Hz pulses every 1.0s so beat/onset anchors fire."""
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    # Modulate amplitude with a sharp periodic pulse every 1.0s (`gt(mod(t,1.0),0.88)`)
-    expr = "0.85*sin(2*PI*110*t)*gt(mod(t\\,1.0)\\,0.85)"
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-hide_banner",
-        "-f",
-        "lavfi",
-        "-i",
-        f"aevalsrc='{expr}':s=16000:d={duration_sec}",
-        "-c:a",
-        "pcm_s16le",
-        str(out_path),
-    ]
-    subprocess.run(cmd, capture_output=True, text=True, check=True)
-    return out_path.read_bytes()
+    """Generate (or reuse cached) WAV with clear rhythmic pulses every 1.0s."""
+    data = _cached_pulsed_wav_bytes(round(float(duration_sec), 3))
+    out_path.write_bytes(data)
+    return data
 
 
 def _install_fake_timeline_renderer(
@@ -1542,6 +1563,7 @@ async def test_unmocked_real_ffmpeg_timeline_render_e2e(
                         "render": True,
                         "quality": "final",
                         "timeline_ops": [
+                            {"type": "set_canvas_format", "resolution": "720p", "fps": 24},
                             {
                                 "type": "add_sfx",
                                 "sfx_id": "sfx://boom_low_01",

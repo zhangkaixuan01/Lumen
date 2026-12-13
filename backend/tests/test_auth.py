@@ -143,3 +143,54 @@ async def test_register_username_rules_login_and_protected_canvas(tmp_path) -> N
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+@pytest.mark.production_scrypt
+def test_production_scrypt_hash_and_verify_roundtrip() -> None:
+    from app.core import security
+
+    assert security._SCRYPT_N == 16384
+    hashed = security.hash_password("ProdStrongPass#2026")
+    assert hashed.startswith("scrypt$")
+    assert security.verify_password("ProdStrongPass#2026", hashed) is True
+    assert security.verify_password("WrongPass", hashed) is False
+
+
+def test_adaptive_xdist_worker_scaling_across_machine_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import tests.conftest as tc
+
+    suite_cfg = SimpleNamespace(args=["tests"])
+    single_file_cfg = SimpleNamespace(args=["tests/test_auth.py::test_production_scrypt_hash_and_verify_roundtrip"])
+
+    monkeypatch.delenv("LUMEN_PYTEST_WORKERS", raising=False)
+
+    # Single-file invocation bypasses xdist subprocess spawning (returns 0)
+    assert tc.pytest_xdist_auto_num_workers(single_file_cfg) == 0  # type: ignore[arg-type]
+
+    # 1-vCPU container -> serial in-process (0)
+    monkeypatch.setattr(tc.os, "cpu_count", lambda: 1)
+    monkeypatch.setattr(tc, "_detect_available_memory_mb", lambda: 4096)
+    assert tc.pytest_xdist_auto_num_workers(suite_cfg) == 0  # type: ignore[arg-type]
+
+    # 16-core machine with low available RAM (900 MiB) -> serial in-process (0) to prevent OOM
+    monkeypatch.setattr(tc.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(tc, "_detect_available_memory_mb", lambda: 900)
+    assert tc.pytest_xdist_auto_num_workers(suite_cfg) == 0  # type: ignore[arg-type]
+
+    # 2-vCPU VPS with 2 GiB available RAM -> 2 workers
+    monkeypatch.setattr(tc.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(tc, "_detect_available_memory_mb", lambda: 2048)
+    assert tc.pytest_xdist_auto_num_workers(suite_cfg) == 2  # type: ignore[arg-type]
+
+    # 16-core workstation with 16 GiB available RAM -> capped at 6 workers (leaves physical cores for FFmpeg)
+    monkeypatch.setattr(tc.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(tc, "_detect_available_memory_mb", lambda: 16384)
+    assert tc.pytest_xdist_auto_num_workers(suite_cfg) == 6  # type: ignore[arg-type]
+
+    # Explicit environment override (`1` -> serial 0; `4` -> 4 workers)
+    monkeypatch.setenv("LUMEN_PYTEST_WORKERS", "1")
+    assert tc.pytest_xdist_auto_num_workers(suite_cfg) == 0  # type: ignore[arg-type]
+    monkeypatch.setenv("LUMEN_PYTEST_WORKERS", "4")
+    assert tc.pytest_xdist_auto_num_workers(suite_cfg) == 4  # type: ignore[arg-type]

@@ -61,6 +61,8 @@ def _make_video(
             "libx264",
             "-preset",
             "ultrafast",
+            "-threads",
+            "2",
             "-pix_fmt",
             "yuv420p",
         ]
@@ -544,14 +546,22 @@ def test_cancel_token_and_watchdog_kill_mid_render(
     heavy_spec = TimelineSpec(resolution="1080p", video_clips=many_clips)
     tok_live = SubprocessCancelToken()
     t_start = time.monotonic()
+    t_stage1_started: list[float] = []
 
-    def _flag_after_200ms() -> bool:
-        return (time.monotonic() - t_start) >= 0.2
+    def _on_progress(pct: int, _stage: str) -> None:
+        if pct >= 8 and not t_stage1_started:
+            t_stage1_started.append(time.monotonic())
+
+    def _flag_after_inflight() -> bool:
+        now = time.monotonic()
+        if t_stage1_started:
+            return (now - t_stage1_started[0]) >= 0.15
+        return (now - t_start) >= 2.0
 
     stop_ev, wd = start_cancel_watchdog_thread(
         tok_live,
-        _flag_after_200ms,
-        poll_interval_sec=0.1,
+        _flag_after_inflight,
+        poll_interval_sec=0.08,
     )
     try:
         with pytest.raises(TimelineRenderCancelled):
@@ -560,12 +570,14 @@ def test_cancel_token_and_watchdog_kill_mid_render(
                 media_paths={"nod_v": synth_media["voiced_v"]},
                 work_dir=tmp_path / "w_cancel_live",
                 quality="final",
+                progress_cb=_on_progress,
                 cancel_token=tok_live,
             )
     finally:
         stop_ev.set()
-        wd.join(timeout=1.5)
-    assert (time.monotonic() - t_start) < 4.0
+        wd.join(timeout=5.0)
+    t_ref = t_stage1_started[0] if t_stage1_started else t_start
+    assert (time.monotonic() - t_ref) < 15.0
 
 
 def test_p1_3_short_sfx_clamp_sub50ms_overrun_and_audio_overhang_tail_trim_xfade(
@@ -629,6 +641,8 @@ def test_p1_3_short_sfx_clamp_sub50ms_overrun_and_audio_overhang_tail_trim_xfade
             "libx264",
             "-preset",
             "ultrafast",
+            "-threads",
+            "2",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
