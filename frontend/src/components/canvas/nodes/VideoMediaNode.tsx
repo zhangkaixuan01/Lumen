@@ -426,6 +426,25 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         activeVerItem?.prompt &&
           /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
       ));
+  const rawTimelineSpec = useMemo<Record<string, unknown> | null>(() => {
+    if (data.timelineSpec && typeof data.timelineSpec === 'object') return data.timelineSpec;
+    const pSpec = data.params?.timeline_spec;
+    if (pSpec && typeof pSpec === 'object') return pSpec as Record<string, unknown>;
+    const cfg = (data as Record<string, unknown>).config;
+    if (cfg && typeof cfg === 'object') {
+      const cSpec = (cfg as Record<string, unknown>).timeline_spec;
+      if (cSpec && typeof cSpec === 'object') return cSpec as Record<string, unknown>;
+    }
+    return null;
+  }, [data]);
+  const hasTimelineSpec = Boolean(rawTimelineSpec && Array.isArray(rawTimelineSpec.video_clips));
+  const timelineVideoCount = Array.isArray(rawTimelineSpec?.video_clips)
+    ? rawTimelineSpec.video_clips.length
+    : 0;
+  const timelineRevision =
+    typeof rawTimelineSpec?.revision === 'number' && Number.isFinite(rawTimelineSpec.revision)
+      ? Math.max(0, Math.round(rawTimelineSpec.revision))
+      : 0;
   const refPick = useNodeRefPickState(id, 'video', hasVideo);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
 
@@ -434,7 +453,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const canMutateNode = canEditActiveCanvas && !data.locked && !lockedByAgent;
 
   const toolbarPresence = usePresence(
-    hasVideo &&
+    (hasVideo || hasTimelineSpec) &&
       isSingleSelected &&
       !leftBranchOpen &&
       !rightBranchOpen &&
@@ -449,6 +468,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !leftBranchOpen &&
     !rightBranchOpen &&
     !isUploadedVideo &&
+    !hasTimelineSpec &&
     !refPick.active;
   const bottomComposerPresence = usePresence(canEditVideoDictation, 160);
   const isHighlighted = useRuntimeStore((s) => s.highlightedNodeId === id);
@@ -456,6 +476,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
   const openVideoStudio = useRuntimeStore((s) => s.openVideoStudio);
+  const openStoryboardPlayer = useRuntimeStore((s) => s.openStoryboardPlayer);
   const setLocalEditingNodeId = useRuntimeStore((s) => s.setLocalEditingNodeId);
   const showToast = useRuntimeStore((s) => s.showToast);
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
@@ -1681,6 +1702,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleUploadVideoFile = async (file: File | undefined) => {
     if (!file || !canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
+    if (hasTimelineSpec) {
+      showToast('时间轴工程节点请在分镜剪辑台中编辑素材', 'info');
+      return;
+    }
     const check = validateMediaUploadFile(file);
     if (!check.ok || check.modality !== 'video') {
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见视频格式 (MP4/MOV/WEBM)' });
@@ -1759,6 +1784,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (check.modality !== 'video') return;
     e.preventDefault();
     e.stopPropagation();
+    if (hasTimelineSpec) {
+      showToast('时间轴工程节点请在分镜剪辑台中编辑素材', 'info');
+      return;
+    }
     await handleUploadVideoFile(file);
   };
 
@@ -2121,7 +2150,30 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       locked={data.locked}
       lockedByAgent={lockedByAgent}
       onSaveAsset={() => void handleSaveAsset()}
-      maxBottomReserve={hasVideo ? 500 : 240}
+      maxBottomReserve={hasVideo ? 520 : 280}
+      alwaysTopActions={
+        hasTimelineSpec ? (
+          <button
+            type="button"
+            disabled={lockedByAgent}
+            onClick={() => {
+              setCtxMenuPos(null);
+              openStoryboardPlayer({ timelineNodeId: id });
+            }}
+            className="flex w-full items-center justify-between gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium text-accent transition-colors duration-100 hover:bg-accent-soft/65 disabled:opacity-40 cursor-pointer"
+          >
+            <span className="flex items-center gap-2.5">
+              <Clapperboard className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
+              <span>时间轴精修</span>
+            </span>
+            {timelineRevision > 0 && (
+              <span className="font-mono text-[11px] font-normal text-fg-faint tabular-nums">
+                r{timelineRevision}
+              </span>
+            )}
+          </button>
+        ) : undefined
+      }
       customContentActions={
         canEditActiveCanvas ? (
           <>
@@ -2244,6 +2296,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             draggable={false}
             className="h-full w-full rounded-[11px] object-cover select-none"
           />
+        ) : hasTimelineSpec ? (
+          <Clapperboard className="h-6 w-6 text-accent" strokeWidth={1.75} />
         ) : (
           <Video className="h-6 w-6 text-fg-faint" strokeWidth={1.75} />
         )}
@@ -2299,7 +2353,27 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               : 'pointer-events-none translate-y-1 scale-[0.98] opacity-0 duration-120'
           }`}
         >
-          {canEditActiveCanvas && (
+          {hasTimelineSpec && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openStoryboardPlayer({ timelineNodeId: id });
+                }}
+                title="打开多轨分镜剪辑台精修此成片工程"
+                className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-accent-soft px-2.5 text-[11px] font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-fg cursor-pointer"
+              >
+                <Clapperboard className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>时间轴精修</span>
+              </button>
+              {(hasVideo || (canEditActiveCanvas && !lockedByAgent)) && (
+                <span className="mx-0.5 h-4 w-px bg-line" />
+              )}
+            </>
+          )}
+
+          {canEditActiveCanvas && hasVideo && (
             <>
               <TopBarIconBtn
                 label="以尾帧续拍下一镜"
@@ -2344,7 +2418,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </>
               )}
 
-              {canMutateNode && !isBusy && (
+              {canMutateNode && !isBusy && !hasTimelineSpec && (
                 <TopBarIconBtn
                   label="替换视频"
                   onClick={() => fileUploadInputRef.current?.click()}
@@ -2354,34 +2428,35 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               )}
 
               <span className="mx-0.5 h-4 w-px bg-line" />
-
-              {!lockedByAgent && (
-                <>
-                  <NodePinColorMenu
-                    pinColors={pinColors}
-                    pinMenuOpen={pinMenuOpen}
-                    onToggleMenu={() => setPinMenuOpen((v) => !v)}
-                    onToggleColor={handleTogglePinColor}
-                    onClearColors={() => {
-                      updateNodeData(id, { pinColors: [] });
-                      setPinMenuOpen(false);
-                    }}
-                  />
-
-                  <span className="mx-0.5 h-4 w-px bg-line" />
-                </>
-              )}
             </>
           )}
 
-          <NodeToolbarCommonActions
-            savedFlag={savedFlag}
-            onSaveAsset={() => void handleSaveAsset()}
-            onDownload={handleDownload}
-            downloadLabel="下载视频"
-            onFullscreen={() => openFullscreenNode(id, false)}
-            fullscreenLabel="全屏播放"
-          />
+          {canEditActiveCanvas && !lockedByAgent && (
+            <>
+              <NodePinColorMenu
+                pinColors={pinColors}
+                pinMenuOpen={pinMenuOpen}
+                onToggleMenu={() => setPinMenuOpen((v) => !v)}
+                onToggleColor={handleTogglePinColor}
+                onClearColors={() => {
+                  updateNodeData(id, { pinColors: [] });
+                  setPinMenuOpen(false);
+                }}
+              />
+              {hasVideo && <span className="mx-0.5 h-4 w-px bg-line" />}
+            </>
+          )}
+
+          {hasVideo && (
+            <NodeToolbarCommonActions
+              savedFlag={savedFlag}
+              onSaveAsset={() => void handleSaveAsset()}
+              onDownload={handleDownload}
+              downloadLabel="下载视频"
+              onFullscreen={() => openFullscreenNode(id, false)}
+              fullscreenLabel="全屏播放"
+            />
+          )}
         </div>
       </NodeToolbar>
       )}
@@ -2418,7 +2493,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           setCtxMenuPos({ x: e.clientX, y: e.clientY });
         }}
         extraBadge={
-          activeIsDraft && hasVideo ? (
+          hasTimelineSpec ? (
+            <Badge tone="accent">
+              {hasVideo ? '成片工程' : '时间轴草稿'}
+              {timelineRevision > 0 ? ` r${timelineRevision}` : ''}
+            </Badge>
+          ) : activeIsDraft && hasVideo ? (
             <Badge tone="warn">样片 480P</Badge>
           ) : null
         }
@@ -2480,6 +2560,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           }}
           onDragOver={(e) => {
             if (
+              !hasTimelineSpec &&
               canEditActiveCanvas &&
               !data.locked &&
               !lockedByAgent &&
@@ -2489,6 +2570,17 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               e.preventDefault();
               e.dataTransfer.dropEffect = 'copy';
               if (!isDragOver) setIsDragOver(true);
+            } else if (
+              hasTimelineSpec &&
+              canEditActiveCanvas &&
+              !data.locked &&
+              !lockedByAgent &&
+              !isBusy &&
+              isEligibleVideoDrag(e.dataTransfer)
+            ) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (isDragOver) setIsDragOver(false);
             } else if (isDragOver) {
               setIsDragOver(false);
             }
@@ -2504,6 +2596,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             e.stopPropagation();
             if (hasVideo) {
               openFullscreenNode(id, false);
+            } else if (hasTimelineSpec) {
+              openStoryboardPlayer({ timelineNodeId: id });
             } else if (canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy) {
               fileUploadInputRef.current?.click();
             }
@@ -2600,7 +2694,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 />
               )}
 
-              {canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy && (
+              {canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy && !hasTimelineSpec && (
                 <button
                   type="button"
                   onPointerDown={(e) => e.stopPropagation()}
@@ -2617,6 +2711,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
               <span className="pointer-events-none absolute bottom-2 left-2 z-10 rounded-[6px] border border-white/15 bg-black/75 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white">
                 ▶ {data.output?.resolution || resolution} · {displayDurationLabel}
+                {hasTimelineSpec && timelineVideoCount > 0 ? ` · ${timelineVideoCount}镜` : ''}
               </span>
 
               {canTwoStepDraftUpscale ? (
@@ -2691,6 +2786,28 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 )
               )}
             </>
+          ) : hasTimelineSpec ? (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!refPick.active) {
+                  openStoryboardPlayer({ timelineNodeId: id });
+                }
+              }}
+              className="nodrag flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-accent-soft/45 via-panel to-control/55 px-4 text-center transition-colors hover:from-accent-soft/75 select-none cursor-pointer"
+            >
+              <div className="flex h-10 w-10 items-center justify-center rounded-[12px] border border-accent/30 bg-panel/90 text-accent shadow-lm-sm">
+                <Clapperboard className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <span className="text-[12px] font-medium text-fg">
+                时间轴草稿 · 点击进入剪辑台渲染
+              </span>
+              <span className="text-[11px] text-fg-muted tabular-nums">
+                {timelineVideoCount} 个镜头{timelineRevision > 0 ? ` · r${timelineRevision}` : ''}
+              </span>
+            </button>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
               <span className="text-[12px] text-fg-faint">

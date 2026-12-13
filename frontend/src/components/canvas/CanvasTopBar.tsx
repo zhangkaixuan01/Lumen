@@ -102,14 +102,22 @@ export const CanvasTopBar = memo(function CanvasTopBar({
   // Subscribe to graphMetaVersion (O(1), unchanged on 60-120Hz pure node drag!)
   const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
 
-  const { playableVideoCount, pinGroups } = useMemo(() => {
+  const { playableVideoCount, hasTimelineNode, pinGroups } = useMemo(() => {
     void graphMetaVersion;
     let videoCount = 0;
+    let timelineFound = false;
     const map = new Map<Exclude<PinColor, null>, LumenMediaNode[]>();
     for (const n of useCanvasStore.getState().nodes) {
       if (n.type !== 'mediaNode' || n.hidden) continue;
       if (isPlayableCanvasVideoNode(n)) {
         videoCount += 1;
+      }
+      if (
+        n.data.modality === 'video' &&
+        ((n.data.timelineSpec && typeof n.data.timelineSpec === 'object') ||
+          (n.data.params?.timeline_spec && typeof n.data.params.timeline_spec === 'object'))
+      ) {
+        timelineFound = true;
       }
       const colors =
         n.data.pinColors && n.data.pinColors.length > 0
@@ -124,7 +132,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         map.set(c, list);
       }
     }
-    return { playableVideoCount: videoCount, pinGroups: map };
+    return { playableVideoCount: videoCount, hasTimelineNode: timelineFound, pinGroups: map };
   }, [graphMetaVersion]);
 
   const hasBlockingOverlay = useRuntimeStore((s) =>
@@ -649,19 +657,21 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           </>
         )}
 
-        {/* Storyboard Rough-Cut */}
-        {playableVideoCount >= 2 && (
+        {/* Timeline Studio */}
+        {(playableVideoCount >= 2 || hasTimelineNode) && (
           <button
             type="button"
             onClick={() => openStoryboardPlayer()}
-            title="分镜连播预览与一键导出粗剪 MP4"
+            title="分镜剪辑台 · 多轨精剪、配音配乐音效与导出成片 MP4"
             className={secondaryBtnCls}
           >
             <Clapperboard className="h-4 w-4 shrink-0" />
-            <span className="@[920px]/stage:inline hidden">连播粗剪</span>
-            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-control px-1 text-[11px] leading-none font-medium text-fg tabular-nums">
-              {playableVideoCount}
-            </span>
+            <span className="@[920px]/stage:inline hidden">分镜剪辑台</span>
+            {playableVideoCount > 0 && (
+              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-control px-1 text-[11px] leading-none font-medium text-fg tabular-nums">
+                {playableVideoCount}
+              </span>
+            )}
           </button>
         )}
 

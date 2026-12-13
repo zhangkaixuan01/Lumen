@@ -105,6 +105,9 @@ function snapshotPersistedNode(n: LumenNode): PersistedNodeSnapshot {
       agent_name: d.agentName,
       agent_color: d.agentColor,
       agent_role: d.agentRole,
+      ...(d.timelineSpec && typeof d.timelineSpec === 'object'
+        ? { timeline_spec: d.timelineSpec }
+        : {}),
     }),
     outputJson: JSON.stringify(d.output ?? null),
   };
@@ -155,6 +158,9 @@ function buildNodeCreatePayloadFromLumen(n: LumenNode) {
       agent_name: d.agentName,
       agent_color: d.agentColor,
       agent_role: d.agentRole,
+      ...(d.timelineSpec && typeof d.timelineSpec === 'object'
+        ? { timeline_spec: d.timelineSpec }
+        : {}),
     },
     output: (d.output as Record<string, unknown> | undefined) ?? {},
   };
@@ -391,6 +397,9 @@ export function useCanvasHotkeys(opts: {
                           agent_name: d.agentName,
                           agent_color: d.agentColor,
                           agent_role: d.agentRole,
+                          ...(d.timelineSpec && typeof d.timelineSpec === 'object'
+                            ? { timeline_spec: d.timelineSpec }
+                            : {}),
                         },
                       }
                     : {}),

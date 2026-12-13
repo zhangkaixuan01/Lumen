@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { RuntimeActiveRunSnapshot, RuntimeSnapshotResponse } from '@/lib/api';
+import type { TimelineRenderJob } from '@/api/timeline';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import {
@@ -944,6 +945,10 @@ interface RuntimeStoreState {
   commentsTargetNodeId: string | null;
   storyboardOpen: boolean;
   storyboardInitialNodeIds: string[];
+  /** Timeline Studio: video node carrying `config.timeline_spec` to edit (null = build from canvas nodes) */
+  storyboardTimelineNodeId: string | null;
+  /** Timeline Studio render / bundle jobs keyed by job_id (SSE `timeline.render_progress` + polling) */
+  timelineRenderJobs: Record<string, TimelineRenderJob>;
   characterModalOpen: boolean;
   characterModalDraftFromNodeId: string | null;
   saveTemplateModalNodeIds: string[] | null;
@@ -1111,8 +1116,12 @@ interface RuntimeStoreState {
   openVideoStudio: (nodeId: string | null, tool?: VideoStudioTool) => void;
   openAudioStudio: (nodeId: string | null, tool?: AudioStudioTool) => void;
   openCommentsModal: (open: boolean, targetNodeId?: string | null) => void;
-  openStoryboardPlayer: (nodeIds?: string[] | null) => void;
+  openStoryboardPlayer: (
+    arg?: string[] | { nodeIds?: string[] | null; timelineNodeId?: string | null } | null,
+  ) => void;
   closeStoryboardPlayer: () => void;
+  setStoryboardTimelineNodeId: (nodeId: string | null) => void;
+  upsertTimelineRenderJob: (job: TimelineRenderJob) => void;
   openCharacterModal: (open: boolean, fromNodeId?: string | null) => void;
   openSaveTemplateModal: (nodeIds: string[] | null, defaultName?: string) => void;
   setLocalEditingNodeId: (id: string | null) => void;
@@ -1831,6 +1840,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   commentsTargetNodeId: null,
   storyboardOpen: false,
   storyboardInitialNodeIds: [],
+  storyboardTimelineNodeId: null,
+  timelineRenderJobs: {},
   characterModalOpen: false,
   characterModalDraftFromNodeId: null,
   saveTemplateModalNodeIds: null,
@@ -3128,6 +3139,9 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         saveTemplateDefaultName: nextSaveTemplateName,
         characterModalDraftFromNodeId: nextCharacterDraftFrom,
         storyboardInitialNodeIds: nextStoryboardInitialIds,
+        ...(state.storyboardTimelineNodeId && delSet.has(state.storyboardTimelineNodeId)
+          ? { storyboardTimelineNodeId: null }
+          : {}),
         ...(flashingChanged ? { flashingNodeIds: nextFlashing } : {}),
       };
     }),
@@ -3315,17 +3329,66 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       commentsTargetNodeId: open ? (targetNodeId ?? null) : null,
     }),
 
-  openStoryboardPlayer: (nodeIds) =>
+  openStoryboardPlayer: (arg) => {
+    if (Array.isArray(arg) || arg == null) {
+      set({
+        storyboardOpen: true,
+        storyboardInitialNodeIds: Array.isArray(arg) ? [...arg] : [],
+        storyboardTimelineNodeId: null,
+      });
+      return;
+    }
     set({
       storyboardOpen: true,
-      storyboardInitialNodeIds: Array.isArray(nodeIds) ? [...nodeIds] : [],
-    }),
+      storyboardInitialNodeIds: Array.isArray(arg.nodeIds) ? [...arg.nodeIds] : [],
+      storyboardTimelineNodeId:
+        typeof arg.timelineNodeId === 'string' && arg.timelineNodeId ? arg.timelineNodeId : null,
+    });
+  },
 
   closeStoryboardPlayer: () =>
     set({
       storyboardOpen: false,
       storyboardInitialNodeIds: [],
+      storyboardTimelineNodeId: null,
     }),
+
+  setStoryboardTimelineNodeId: (nodeId) => set({ storyboardTimelineNodeId: nodeId || null }),
+
+  upsertTimelineRenderJob: (job) => {
+    if (!job || typeof job.job_id !== 'string' || !job.job_id) return;
+    const prev = get().timelineRenderJobs[job.job_id];
+    const merged: TimelineRenderJob = {
+      ...(prev ?? {}),
+      ...job,
+      client_timeline_node_id: job.client_timeline_node_id ?? prev?.client_timeline_node_id ?? null,
+    };
+    // Never regress a terminal job back to running (late/out-of-order SSE frames)
+    const prevTerminal =
+      prev && (prev.status === 'done' || prev.status === 'failed' || prev.status === 'cancelled');
+    if (prevTerminal && merged.status !== prev.status && !(merged.status === 'done' || merged.status === 'failed' || merged.status === 'cancelled')) {
+      return;
+    }
+    if (prev && !prevTerminal && merged.status === prev.status && merged.progress < prev.progress) {
+      merged.progress = prev.progress;
+    }
+    set((s) => ({ timelineRenderJobs: { ...s.timelineRenderJobs, [job.job_id]: merged } }));
+    // Toast only for jobs this client is tracking (started here) when they settle
+    if (prev && !prevTerminal && merged.quality !== 'proxy') {
+      if (merged.status === 'done') {
+        get().showToast(
+          merged.kind === 'bundle'
+            ? '工程包已打包完成，可在剪辑台下载'
+            : merged.result?.node_id
+              ? '成片渲染完成，已写入画布节点'
+              : '成片渲染完成，可下载 MP4',
+          'success',
+        );
+      } else if (merged.status === 'failed') {
+        get().showToast(merged.error || (merged.kind === 'bundle' ? '工程包导出失败' : '成片渲染失败'), 'warning');
+      }
+    }
+  },
 
   openCharacterModal: (open, fromNodeId) =>
     set({
@@ -4263,6 +4326,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
               commentsTargetNodeId: null,
               storyboardOpen: false,
               storyboardInitialNodeIds: [],
+              storyboardTimelineNodeId: null,
+              timelineRenderJobs: {},
               characterModalOpen: false,
               characterModalDraftFromNodeId: null,
               saveTemplateModalNodeIds: null,
@@ -4368,6 +4433,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       wireDragSession: null,
       storyboardOpen: false,
       storyboardInitialNodeIds: [],
+      storyboardTimelineNodeId: null,
+      timelineRenderJobs: {},
       commentsModalOpen: false,
       commentsTargetNodeId: null,
       characterModalOpen: false,
@@ -4408,6 +4475,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       commentsTargetNodeId: null,
       storyboardOpen: false,
       storyboardInitialNodeIds: [],
+      storyboardTimelineNodeId: null,
+      timelineRenderJobs: {},
       characterModalOpen: false,
       characterModalDraftFromNodeId: null,
       saveTemplateModalNodeIds: null,

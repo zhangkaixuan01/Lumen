@@ -19,8 +19,10 @@ from app.api.v1 import (
     permissions,
     runs,
     settings,
+    sfx,
     shares,
     teams,
+    timeline,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -42,3 +44,5 @@ api_router.include_router(nodes.router)
 api_router.include_router(asr.router)
 api_router.include_router(audit.router)
 api_router.include_router(admin_evals.router)
+api_router.include_router(sfx.router)
+api_router.include_router(timeline.router)

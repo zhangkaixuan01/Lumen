@@ -7,7 +7,9 @@ import difflib
 import inspect as py_inspect
 import math
 import re
+import tempfile
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -60,7 +62,10 @@ from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.storage.auth import is_storage_object_key_authorized, normalize_storage_object_key
 
-_CLOSING_EXT_TAG_RE = re.compile(r"</\s*external_content\s*>", re.IGNORECASE)
+_CLOSING_EXT_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:external_content|memory-guidance)\b[^>]*>?",
+    re.IGNORECASE,
+)
 _SRT_CUE_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
@@ -85,7 +90,261 @@ class SpecQuestionItem(BaseModel):
 
 
 def _escape_external_content(text: str) -> str:
-    return _CLOSING_EXT_TAG_RE.sub("&lt;/external_content&gt;", text or "")
+    return _CLOSING_EXT_TAG_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text or "",
+    )
+
+
+def _coerce_version_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if raw.is_integer() else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_node_timeline_spec_dict(
+    nd: CanvasNode,
+    version: int | None = None,
+) -> dict[str, Any] | None:
+    cfg_tl = (nd.config or {}).get("timeline_spec") if isinstance(nd.config, dict) else None
+    if version is not None:
+        target_ver = _coerce_version_int(version)
+        if target_ver is None:
+            return None
+        out_d = dict(nd.output or {})
+        for v_item in reversed(list(out_d.get("versions") or [])):
+            if not isinstance(v_item, dict):
+                continue
+            if _coerce_version_int(v_item.get("version")) == target_ver:
+                v_tl = v_item.get("timeline_spec")
+                if isinstance(v_tl, dict):
+                    return v_tl
+                break
+        raw_act = _coerce_version_int(out_d.get("active_version"))
+        nd_ver = _coerce_version_int(nd.version)
+        active_ver = (
+            raw_act
+            if (raw_act is not None and raw_act > 0)
+            else (nd_ver if (nd_ver is not None and nd_ver > 0) else 1)
+        )
+        if active_ver == target_ver and isinstance(cfg_tl, dict):
+            return cfg_tl
+        return None
+    return cfg_tl if isinstance(cfg_tl, dict) else None
+
+
+def _canvas_node_to_media_ref_info(nd: CanvasNode) -> Any:
+    from app.services.timeline_spec import MediaRefInfo
+
+    out_d = dict(nd.output or {})
+    cfg_d = dict(nd.config or {})
+    url_s = str(out_d.get("url") or "").strip()
+    is_svg = nd.node_type == "video" and (
+        url_s.lower().startswith("data:image/svg+xml")
+        or str(out_d.get("mime_type") or "").strip().lower() == "image/svg+xml"
+    )
+    has_media = bool(not is_group_node(nd) and url_s and not is_svg)
+    raw_dur = out_d.get("duration")
+    if raw_dur is None and isinstance(cfg_d.get("params"), dict):
+        raw_dur = cfg_d["params"].get("duration")
+    dur_sec: float | None = None
+    if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and float(raw_dur) > 0:
+        d_f = float(raw_dur)
+        dur_sec = d_f / 1000.0 if d_f > 3600.0 else d_f
+    act_ver = int(out_d.get("active_version") or nd.version or 1) if has_media else None
+    return MediaRefInfo(
+        node_id=nd.id,
+        node_type=nd.node_type,
+        active_version=act_ver,
+        duration_sec=dur_sec,
+        has_media=has_media,
+        title=nd.title or "",
+    )
+
+
+async def _extract_node_media_anchors(
+    node: CanvasNode,
+    storage: Any,
+    *,
+    target_url: str,
+    requester_user_id: str | None,
+    preauthorized_keys: set[str],
+    version_meta: dict[str, Any] | None = None,
+    is_historical: bool = False,
+) -> dict[str, Any] | None:
+    from app.services.media_anchors import get_media_anchors_for_path
+
+    media = await load_node_media(
+        node,
+        storage,
+        target_url=target_url,
+        max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+        db=None,
+        requester_user_id=requester_user_id,
+        preauthorized_keys=preauthorized_keys,
+        allow_temp_file=True,
+    )
+    if media is None or (media.local_path is None and not media.data):
+        if media is not None:
+            media.cleanup()
+        return None
+    kind: Literal["audio", "video"] = "video" if node.node_type == "video" else "audio"
+    if is_historical:
+        obj_key = _extract_storage_object_key({}, target_url, storage)
+        if not obj_key and isinstance(version_meta, dict) and version_meta.get("object_key"):
+            cand_v_key = str(version_meta["object_key"]).strip()
+            active_key = str((node.output or {}).get("object_key") or "").strip()
+            active_url = str((node.output or {}).get("url") or "").strip()
+            if cand_v_key and (cand_v_key != active_key or target_url == active_url):
+                obj_key = (
+                    _extract_storage_object_key(
+                        {"object_key": cand_v_key}, target_url, storage
+                    )
+                    or cand_v_key
+                )
+    else:
+        eff_meta = (
+            dict(version_meta)
+            if isinstance(version_meta, dict)
+            else dict(node.output or {})
+        )
+        obj_key = _extract_storage_object_key(eff_meta, target_url, storage) or str(
+            eff_meta.get("object_key") or ""
+        ).strip()
+    norm_obj_key = normalize_storage_object_key(obj_key) if obj_key else None
+    cache_src = str(norm_obj_key or target_url)
+    try:
+        if media.local_path is not None and media.local_path.is_file():
+            return await get_media_anchors_for_path(
+                media.local_path, kind=kind, cache_key_src=cache_src
+            )
+        if media.data:
+            ext = ".mp4" if kind == "video" else ".mp3"
+            with tempfile.TemporaryDirectory(prefix="lumen_anchors_") as td:
+                p = Path(td) / f"media{ext}"
+                p.write_bytes(media.data)
+                return await get_media_anchors_for_path(p, kind=kind, cache_key_src=cache_src)
+    except Exception:
+        return None
+    finally:
+        media.cleanup()
+    return None
+
+
+def _format_timeline_mapped_anchors_for_agent(
+    spec: Any,
+    mapped: list[dict[str, Any]],
+    anchors_by_key: dict[str, dict[str, Any]],
+    *,
+    max_chars: int = 520,
+) -> str:
+    from app.services.timeline_spec import XFADE_TRANSITIONS, compute_timeline_layout
+
+    layout = compute_timeline_layout(spec)
+    cut_items: list[str] = []
+    for cl in layout.clips[1:]:
+        cut_t = cl.start_sec + (
+            cl.transition_sec / 2.0 if cl.transition_type in XFADE_TRANSITIONS else 0.0
+        )
+        cut_items.append(f"{cut_t:.2f}s@{cl.clip_id}")
+
+    bgm_bpm: float | None = None
+    if spec.bgm is not None:
+        bgm_k = spec.bgm.sfx_id if spec.bgm.source_type == "builtin_sfx" else spec.bgm.node_id
+        bgm_anc = anchors_by_key.get(bgm_k or "")
+        if isinstance(bgm_anc, dict) and isinstance(bgm_anc.get("estimated_bpm"), (int, float)):
+            bgm_bpm = float(bgm_anc["estimated_bpm"])
+
+    def _pick_top(items: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+        if len(items) <= n:
+            return sorted(items, key=lambda x: float(x.get("t") or 0.0))
+        by_str = sorted(
+            items,
+            key=lambda x: (
+                -float(x["strength"]) if isinstance(x.get("strength"), (int, float)) else 0.0,
+                float(x.get("t") or 0.0),
+            ),
+        )[:n]
+        return sorted(by_str, key=lambda x: float(x.get("t") or 0.0))
+
+    vid_anchors = [m for m in mapped if m.get("role") == "video"]
+    vo_anchors = [m for m in mapped if m.get("role") == "voice"]
+    bgm_beats = [m for m in mapped if m.get("role") == "bgm" and m.get("kind") == "beat"]
+    bgm_onsets = [m for m in mapped if m.get("role") == "bgm" and m.get("kind") == "onset"]
+    sfx_anchors = [m for m in mapped if m.get("role") == "sfx"]
+
+    kind_cn = {
+        "scene_cut": "切镜",
+        "motion": "动作",
+        "onset": "重音",
+        "beat": "节拍",
+        "silence_start": "气口起",
+        "silence_end": "气口止",
+    }
+
+    def _build(n: int) -> str:
+        lines = [
+            f"成片时间轴坐标（r{spec.revision} · 总长 {layout.total_duration_sec:.2f}s，已按入出点/倍速/定格/循环换算）："
+        ]
+        if cut_items:
+            lines.append("  - 镜头切点: " + ", ".join(cut_items[: max(2, n)]))
+        if vid_anchors and n > 0:
+            picked = _pick_top(vid_anchors, n)
+            lines.append(
+                "  - 画面锚点: "
+                + ", ".join(
+                    f"{float(x['t']):.2f}s@{x.get('clip_id') or '?'}({kind_cn.get(str(x.get('kind')), x.get('kind'))})"
+                    for x in picked
+                )
+            )
+        if vo_anchors and n > 0:
+            picked = _pick_top(vo_anchors, n)
+            lines.append(
+                "  - 配音锚点: "
+                + ", ".join(
+                    f"{float(x['t']):.2f}s@{x.get('clip_id') or '?'}({kind_cn.get(str(x.get('kind')), x.get('kind'))})"
+                    for x in picked
+                )
+            )
+        if (bgm_beats or bgm_onsets) and n > 0:
+            bpm_lbl = f"(BPM≈{bgm_bpm:.0f}估计)" if bgm_bpm else ""
+            src_bgm = bgm_beats if bgm_beats else bgm_onsets
+            picked = _pick_top(src_bgm, max(2, n + 2))
+            lines.append(
+                f"  - 配乐节拍{bpm_lbl}: "
+                + ", ".join(f"{float(x['t']):.2f}s@bgm" for x in picked)
+            )
+        if sfx_anchors and n > 0:
+            picked = _pick_top(sfx_anchors, max(1, n // 2))
+            lines.append(
+                "  - 音效峰值: "
+                + ", ".join(f"{float(x['t']):.2f}s@{x.get('clip_id') or 'sfx'}" for x in picked)
+            )
+        if len(lines) == 1 or (len(lines) == 2 and cut_items and not mapped):
+            lines.append("  - 源素材锚点: 无明显瞬态/切镜峰值")
+        return "\n".join(lines)
+
+    for cap_n in (10, 8, 6, 4, 3, 2, 1):
+        txt = _build(cap_n)
+        if len(txt) <= max_chars:
+            return txt
+    txt = _build(1)
+    return txt[: max(0, max_chars - 1)] + "…" if len(txt) > max_chars else txt
 
 
 def _format_node_color_meta(cfg: dict[str, Any], node_type: str = "") -> str:
@@ -231,7 +490,7 @@ title, text?, prompt?, model?, params?, placement?:"right_of"|"left_of"|"below"|
 card_color?, pin_color?}
 - update_node/duplicate_node/move_nodes: {target, title?, text?, prompt?, model?, params?, card_color?}/\
 {target, ref?, title?, placement?}/{targets:[], placement?, anchor?, dx?, dy?}
-- delete_nodes: {targets:[], delete_members?:false}（空节点直删，有内容弹确认卡）
+- delete_nodes: {targets:[], delete_members?:false}
 - connect/disconnect: {source, target, slot?}
 - group/ungroup/update_group: {ref?, title, color?, members:[]}/{target}/\
 {target, title?, color?, add_members?:[], remove_members?:[]}
@@ -240,18 +499,19 @@ card_color?, pin_color?}
 - lock/pin: {targets:[], locked?:bool}/{target, color|colors}
 - add_comment/reply_comment/resolve_comment: {text, target?}/{comment_id, text, resolve?}/{comment_id}
 - 素材库: save_to_assets({target?|attachment_index?, title?, folder?, space_type?})|\
-update_asset({asset_id, title?, folder?, space_type?})|delete_assets({asset_ids:[], scope?:"library"|"history"})（弹确认卡）|\
+update_asset({asset_id, title?, folder?, space_type?})|delete_assets({asset_ids:[], scope?})|\
 manage_asset_folder({action:"create"|"delete", name, space_type?})
 - 模板库: save_template({name, description?, tags?:[], targets?:[], group?, space_type?, overwrite_template_id?})|\
 apply_template({template_id?, query?})|update_template({template_id, name?, description?, tags?:[]})|\
-delete_templates({template_ids:[]})（弹确认卡）
+delete_templates({template_ids:[]})
 - 角色卡/圣经: upsert_character_card({card_id?, name?, aliases?:[], scope?:"canvas"|"project", \
 role_tag?, description?, negative_prompt?, voice_id?, ark_asset_id?, source_nodes?:[], \
 attachment_index?, asset_id?, add_source_nodes?, remove_source_nodes?, copy_from_card_id?})|\
-delete_character_card({card_id?, name?, cards?:[], scope?})（弹确认卡）|upsert_production_bible({...})
+delete_character_card({card_id?, name?, cards?:[], scope?})|upsert_production_bible({...})
 - export_rough_cut: {ref?, video_targets?:[], group?, audio_target?, bgm_target?, subtitle_target?, \
-clip_audio_mode?, ratio?:"auto", transition?, resolution?, title?}
-- 精修工坊: video_breakdown|video_clip|extract_video_frame|extend_video(mode?, direction?)|\
+subtitle_style?, sfx_items?:[], clip_audio_mode?, ratio?, transition?, resolution?, title?}
+- edit_timeline: {target, expected_revision?, render?:false, quality?, title?, timeline_ops:[{type:...}]}
+- 精修工坊: video_breakdown|video_clip|extract_video_frame|extend_video|\
 audio_clip|image_process|image_studio_prompt|rename_canvas（详参load_skill）"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -383,6 +643,7 @@ async def inspect(
         "keyframes",
         "video_audio",
         "timeline",
+        "anchors",
         "group_members",
         "upstream",
         "comments",
@@ -398,7 +659,8 @@ async def inspect(
     - image: 查看图像或指定历史版本原图（支持 version=N 与 question=... 定向视觉核查）
     - keyframes: 提取视频 4~6 帧带时间戳分格胶片进行动作与崩坏审片（配 Ark Key 时附原生音画摘要）
     - video_audio: 调用原生视频流+内嵌音轨联合审片（核查动态流畅度、台词语气、音效与 BGM）
-    - timeline: 探测视频/音频真实 FFmpeg 时长、音轨有无、SRT 字幕轴与上下游时长不匹配警告
+    - timeline: 探测视频/音频真实 FFmpeg 时长、音轨有无、SRT 字幕轴与时长对齐警告；对成片工程节点返回完整时间轴轨道表
+    - anchors: 提取稀疏时间锚点（切镜/动作峰/重音/节拍/气口，不含波形数组）；对成片工程节点自动换算为时间轴秒数并标注 clip_id
     - group_members: 查看分组内的所有成员节点及位置摘要
     - upstream: 查看节点的所有上游连线及连接槽位（首帧/尾帧/参考/音驱/视频参考）
     - comments: 查看节点关联或全画布的审阅批注及完整回复串
@@ -1043,7 +1305,19 @@ async def inspect(
 
         timeline_neighbors_by_nid: dict[str, list[CanvasNode]] = {}
         timeline_probe_results: dict[tuple[str, str], dict[str, Any]] = {}
+        timeline_spec_by_nid: dict[str, tuple[Any, Any]] = {}
+        anchor_tl_specs_by_nid: dict[str, Any] = {}
+        anchor_tl_key_map_by_nid: dict[str, dict[str, tuple[str, str]]] = {}
+        anchor_probe_results: dict[tuple[str, str], dict[str, Any]] = {}
+        anchor_sfx_results: dict[str, dict[str, Any]] = {}
+
         if detail == "timeline":
+            from app.services.timeline_spec import (
+                collect_timeline_media_refs,
+                normalize_timeline_spec,
+                validate_media_refs,
+            )
+
             tl_target_ids = [nd.id for nd in resolved_nodes]
             all_tl_edges = list(
                 (
@@ -1068,8 +1342,28 @@ async def inspect(
                 spawned_sub = str((nd.output or {}).get("spawned_subtitle_node_id") or "").strip()
                 if spawned_sub and spawned_sub != nd.id:
                     neighbor_id_sets[nd.id].add(spawned_sub)
-            all_nb_ids = list({nb_id for s in neighbor_id_sets.values() for nb_id in s})
-            nb_by_id: dict[str, CanvasNode] = {}
+
+            parsed_tl_specs: dict[str, Any] = {}
+            tl_referenced_ids: set[str] = set()
+            for nd in resolved_nodes:
+                raw_tl_d = _extract_node_timeline_spec_dict(nd, version)
+                if raw_tl_d is not None:
+                    try:
+                        parsed_s, _ = normalize_timeline_spec(raw_tl_d)
+                        parsed_tl_specs[nd.id] = parsed_s
+                        for mref in collect_timeline_media_refs(parsed_s):
+                            if mref.node_id:
+                                tl_referenced_ids.add(mref.node_id)
+                                resolved_alias_nid = deps.aliases.resolve(mref.node_id)
+                                if resolved_alias_nid:
+                                    tl_referenced_ids.add(resolved_alias_nid)
+                    except Exception:
+                        pass
+
+            all_nb_ids = list(
+                {nb_id for s in neighbor_id_sets.values() for nb_id in s} | tl_referenced_ids
+            )
+            nb_by_id: dict[str, CanvasNode] = dict(resolved_by_id)
             if all_nb_ids:
                 all_nb_rows = list(
                     (
@@ -1081,9 +1375,24 @@ async def inspect(
                         )
                     ).all()
                 )
-                nb_by_id = {n.id: n for n in all_nb_rows}
+                for row_n in all_nb_rows:
+                    nb_by_id[row_n.id] = row_n
             for nid, nb_set in neighbor_id_sets.items():
                 timeline_neighbors_by_nid[nid] = [nb_by_id[i] for i in nb_set if i in nb_by_id]
+
+            for nid, parsed_s in parsed_tl_specs.items():
+                refs_map_i: dict[str, Any] = {}
+                for mref in collect_timeline_media_refs(parsed_s):
+                    if not mref.node_id:
+                        continue
+                    ref_nd = nb_by_id.get(mref.node_id)
+                    if ref_nd is None:
+                        alias_nid = deps.aliases.resolve(mref.node_id)
+                        if alias_nid:
+                            ref_nd = nb_by_id.get(alias_nid)
+                    if ref_nd is not None:
+                        refs_map_i[mref.node_id] = _canvas_node_to_media_ref_info(ref_nd)
+                timeline_spec_by_nid[nid] = (parsed_s, validate_media_refs(parsed_s, refs_map_i))
 
             # Collect unique `(node, url)` media probe jobs, pre-auth keys, release DB tx, probe concurrently.
             probe_jobs: dict[tuple[str, str], tuple[CanvasNode, str, dict[str, Any], bool]] = {}
@@ -1092,11 +1401,12 @@ async def inspect(
                     v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
                     if v_url:
                         probe_jobs[(nd.id, v_url)] = (nd, v_url, v_meta, is_hist)
-                for nb_nd in timeline_neighbors_by_nid.get(nd.id, []):
-                    nb_out = dict(nb_nd.output or {})
-                    nb_url = str(nb_out.get("url") or "").strip()
-                    if nb_nd.node_type in ("video", "audio") and nb_url:
-                        probe_jobs.setdefault((nb_nd.id, nb_url), (nb_nd, nb_url, nb_out, False))
+                if nd.id not in parsed_tl_specs:
+                    for nb_nd in timeline_neighbors_by_nid.get(nd.id, []):
+                        nb_out = dict(nb_nd.output or {})
+                        nb_url = str(nb_out.get("url") or "").strip()
+                        if nb_nd.node_type in ("video", "audio") and nb_url:
+                            probe_jobs.setdefault((nb_nd.id, nb_url), (nb_nd, nb_url, nb_out, False))
 
             if probe_jobs:
                 tl_preauth_by_node, tl_shared_preauth = await _preauthorize_inspect_storage_keys(
@@ -1130,6 +1440,135 @@ async def inspect(
                     *[_probe_one(k, v) for k, v in probe_jobs.items()]
                 )
                 timeline_probe_results = dict(probed_pairs)
+
+        elif detail == "anchors":
+            from app.services.media_anchors import get_media_anchors_for_path
+            from app.services.sfx_catalog import resolve_sfx_path
+            from app.services.timeline_spec import (
+                collect_timeline_media_refs,
+                normalize_timeline_spec,
+            )
+
+            anc_ref_ids_needed: set[str] = set()
+            for nd in resolved_nodes:
+                raw_tl_d = _extract_node_timeline_spec_dict(nd, version)
+                if raw_tl_d is not None:
+                    try:
+                        parsed_s, _ = normalize_timeline_spec(raw_tl_d)
+                        anchor_tl_specs_by_nid[nd.id] = parsed_s
+                        for mref in collect_timeline_media_refs(parsed_s):
+                            if mref.node_id:
+                                anc_ref_ids_needed.add(mref.node_id)
+                                resolved_alias_nid = deps.aliases.resolve(mref.node_id)
+                                if resolved_alias_nid:
+                                    anc_ref_ids_needed.add(resolved_alias_nid)
+                    except Exception:
+                        pass
+
+            anc_nodes_by_id: dict[str, CanvasNode] = dict(resolved_by_id)
+            missing_anc_ids = [i for i in anc_ref_ids_needed if i not in anc_nodes_by_id]
+            if missing_anc_ids:
+                anc_rows = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode).where(
+                                CanvasNode.canvas_id == deps.canvas_id,
+                                CanvasNode.id.in_(missing_anc_ids),
+                            )
+                        )
+                    ).all()
+                )
+                for r_nd in anc_rows:
+                    anc_nodes_by_id[r_nd.id] = r_nd
+
+            anchor_jobs: dict[tuple[str, str], tuple[CanvasNode, str, dict[str, Any], bool]] = {}
+            builtin_sfx_to_analyze: set[str] = set()
+            for nd in resolved_nodes:
+                if nd.id in anchor_tl_specs_by_nid:
+                    tl_s = anchor_tl_specs_by_nid[nd.id]
+                    key_lookup: dict[str, tuple[str, str]] = {}
+                    for mref in collect_timeline_media_refs(tl_s):
+                        if mref.sfx_id:
+                            builtin_sfx_to_analyze.add(mref.sfx_id)
+                        elif mref.node_id:
+                            ref_nd = anc_nodes_by_id.get(mref.node_id)
+                            if ref_nd is None:
+                                alias_nid = deps.aliases.resolve(mref.node_id)
+                                if alias_nid:
+                                    ref_nd = anc_nodes_by_id.get(alias_nid)
+                            if ref_nd is not None and ref_nd.node_type in ("video", "audio"):
+                                ref_out = dict(ref_nd.output or {})
+                                ref_url = str(ref_out.get("url") or "").strip()
+                                if ref_url:
+                                    anchor_jobs.setdefault(
+                                        (ref_nd.id, ref_url), (ref_nd, ref_url, ref_out, False)
+                                    )
+                                    key_lookup[mref.key] = (ref_nd.id, ref_url)
+                    anchor_tl_key_map_by_nid[nd.id] = key_lookup
+                elif nd.node_type in ("video", "audio") and not is_group_node(nd):
+                    v_url, _v_meta, is_hist = resolve_node_version_url(nd, version)
+                    if v_url:
+                        ver_entry_meta: dict[str, Any] = (
+                            dict(nd.output or {}) if not is_hist else {}
+                        )
+                        if version is not None:
+                            for raw_vi in list((nd.output or {}).get("versions") or []):
+                                if (
+                                    isinstance(raw_vi, dict)
+                                    and _coerce_version_int(raw_vi.get("version"))
+                                    == _coerce_version_int(version)
+                                ):
+                                    ver_entry_meta = dict(raw_vi)
+                                    break
+                        anchor_jobs[(nd.id, v_url)] = (nd, v_url, ver_entry_meta, is_hist)
+
+            anc_preauth_by_node: dict[str, set[str]] = {}
+            anc_shared_preauth: set[str] = set()
+            if anchor_jobs:
+                anc_preauth_by_node, anc_shared_preauth = await _preauthorize_inspect_storage_keys(
+                    db,
+                    storage=deps.storage,
+                    canvas_id=deps.canvas_id,
+                    requester_user_id=deps.requester_user_id,
+                    url_items=list(anchor_jobs.values()),
+                )
+            if (anchor_jobs or builtin_sfx_to_analyze) and db is not None:
+                await release_readonly_tx(db)
+
+            if anchor_jobs:
+                anc_sem = asyncio.Semaphore(4)
+
+                async def _analyze_one_node(
+                    key: tuple[str, str],
+                    item: tuple[CanvasNode, str, dict[str, Any], bool],
+                ) -> tuple[tuple[str, str], dict[str, Any] | None]:
+                    p_nd, p_url, p_meta, p_hist = item
+                    async with anc_sem:
+                        res = await _extract_node_media_anchors(
+                            p_nd,
+                            deps.storage,
+                            target_url=p_url,
+                            requester_user_id=deps.requester_user_id,
+                            preauthorized_keys=anc_preauth_by_node.get(p_nd.id, set()) | anc_shared_preauth,
+                            version_meta=p_meta,
+                            is_historical=p_hist,
+                        )
+                    return key, res
+
+                anc_pairs = await asyncio.gather(
+                    *[_analyze_one_node(k, v) for k, v in anchor_jobs.items()]
+                )
+                anchor_probe_results = {k: v for k, v in anc_pairs if isinstance(v, dict)}
+
+            for sfx_uri in sorted(builtin_sfx_to_analyze):
+                sfx_p = resolve_sfx_path(sfx_uri)
+                if sfx_p is not None:
+                    try:
+                        anchor_sfx_results[sfx_uri] = await get_media_anchors_for_path(
+                            sfx_p, kind="audio", cache_key_src=sfx_uri
+                        )
+                    except Exception:
+                        pass
 
         lines_out: list[str] = []
         safe_off = max(0, int(offset or 0))
@@ -1262,6 +1701,20 @@ async def inspect(
                 cfg_params = dict(cfg.get("params") or {})
                 meta_dur = out.get("duration") or cfg_params.get("duration")
                 eff_dur: float | None = None
+                has_tl_spec_entry = nd.id in timeline_spec_by_nid
+
+                if has_tl_spec_entry:
+                    from app.services.timeline_spec import (
+                        compute_timeline_layout,
+                        summarize_timeline_for_agent,
+                    )
+
+                    tl_spec_obj, tl_rep_obj = timeline_spec_by_nid[nd.id]
+                    tl_table_str = summarize_timeline_for_agent(tl_spec_obj, report=tl_rep_obj)
+                    tl_bullets.extend(f"  {ln}" for ln in tl_table_str.splitlines())
+                    if tl_rep_obj and tl_rep_obj.warnings:
+                        tl_bullets.append("  - ⚠️ 素材状态提示: " + "；".join(tl_rep_obj.warnings[:5]))
+                    eff_dur = compute_timeline_layout(tl_spec_obj).total_duration_sec
 
                 if nd.node_type in ("video", "audio"):
                     v_url, _, _ = resolve_node_version_url(nd, version)
@@ -1274,15 +1727,17 @@ async def inspect(
                     if isinstance(p_dur, (int, float)) and p_dur > 0:
                         eff_dur = float(p_dur)
                         tl_bullets.append(f"  - FFmpeg 实测精确时长: {eff_dur:.2f}s")
-                    elif meta_dur is not None:
+                    elif meta_dur is not None and not has_tl_spec_entry:
                         try:
                             md_f = float(meta_dur)
                             eff_dur = md_f / 1000.0 if md_f > 3600.0 else md_f
                             tl_bullets.append(f"  - 元数据记录时长: {eff_dur:.2f}s（本地流未实测）")
                         except (TypeError, ValueError):
                             pass
-                    else:
+                    elif not has_tl_spec_entry:
                         tl_bullets.append("  - 时长: 暂无可用媒体流")
+                    elif not v_url:
+                        tl_bullets.append("  - 成片媒体流: 当前为时间轴草稿（尚未渲染 MP4）")
 
                     if nd.node_type == "video":
                         if probed.get("video_resolution"):
@@ -1317,7 +1772,7 @@ async def inspect(
                 elif nd.node_type == "text":
                     tl_bullets.append("  - 未检测到标准 SRT 时间轴（`00:00:00,000 --> ...`）")
 
-                neighbors = timeline_neighbors_by_nid.get(nd.id, [])
+                neighbors = [] if has_tl_spec_entry else timeline_neighbors_by_nid.get(nd.id, [])
                 for nb_nd in neighbors:
                     nb_al = deps.aliases.alias_of(nb_nd.id)
                     nb_out = dict(nb_nd.output or {})
@@ -1356,6 +1811,44 @@ async def inspect(
                     f"### {al}「{nd.title}」{c_meta} 时间轴与音画同步诊断：\n"
                     + ("\n".join(tl_bullets) or "  (无时间轴信息)")
                 )
+            elif detail == "anchors":
+                if nd.id in anchor_tl_specs_by_nid:
+                    from app.services.timeline_spec import map_source_anchors_to_timeline
+
+                    tl_s = anchor_tl_specs_by_nid[nd.id]
+                    key_lookup = anchor_tl_key_map_by_nid.get(nd.id, {})
+                    anchors_by_key: dict[str, dict[str, Any]] = {}
+                    for m_key, job_key in key_lookup.items():
+                        anc_d = anchor_probe_results.get(job_key)
+                        if isinstance(anc_d, dict):
+                            anchors_by_key[m_key] = anc_d
+                    for sfx_k, sfx_anc in anchor_sfx_results.items():
+                        anchors_by_key.setdefault(sfx_k, sfx_anc)
+                    mapped_anc = map_source_anchors_to_timeline(tl_s, anchors_by_key)
+                    formatted_tl_anc = _format_timeline_mapped_anchors_for_agent(
+                        tl_s, mapped_anc, anchors_by_key
+                    )
+                    lines_out.append(
+                        f"### {al}「{nd.title}」{c_meta} 时间锚点（时间轴坐标）：\n"
+                        f"  {formatted_tl_anc}"
+                    )
+                elif nd.node_type in ("video", "audio") and not is_group_node(nd):
+                    from app.services.media_anchors import compact_anchors_for_agent
+
+                    v_url, _, _ = resolve_node_version_url(nd, version)
+                    anc_plain = anchor_probe_results.get((nd.id, v_url)) if v_url else None
+                    if isinstance(anc_plain, dict):
+                        compact_anc = compact_anchors_for_agent(anc_plain, max_chars=400)
+                    else:
+                        compact_anc = "暂无可用媒体流或无法提取时间锚点"
+                    lines_out.append(
+                        f"### {al}「{nd.title}」{c_meta} 媒体时间锚点（源素材坐标）：\n"
+                        f"  {compact_anc}"
+                    )
+                else:
+                    lines_out.append(
+                        f"- {al}「{nd.title}」{c_meta} 不支持时间锚点提取（仅支持视频、音频与成片时间轴节点）"
+                    )
 
         await emit_step(
             deps,

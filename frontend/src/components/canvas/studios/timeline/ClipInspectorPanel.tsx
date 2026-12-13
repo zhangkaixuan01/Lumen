@@ -1,0 +1,1893 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  Captions,
+  CheckCircle2,
+  Crosshair,
+  Download,
+  FileText,
+  Film,
+  Link2,
+  Loader2,
+  Mic,
+  Music,
+  Plus,
+  Printer,
+  RefreshCw,
+  Scissors,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  cancelTimelineRenderJobApi,
+  exportTimelineBundleApi,
+  exportTimelineSrtApi,
+  fetchTimelineRenderJobApi,
+  isTerminalTimelineJobStatus,
+  type TimelineClipAudioMode,
+  type TimelineRenderJob,
+  type TimelineResolution,
+  type TimelineSaveMode,
+} from '@/api/timeline';
+import {
+  Badge,
+  Button,
+  Input,
+  SegmentedControl,
+  Slider,
+  Switch,
+  Textarea,
+} from '@/components/ui';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { LumenMediaNode } from '@/types/canvas';
+import { downloadTextFile, sanitizeFileBase } from './canvasMedia';
+import {
+  downloadStoryboardMarkdown,
+  openStoryboardPdfSheet,
+  type StoryboardExportInput,
+  type StoryboardShot,
+} from './storyboardExport';
+import {
+  addCueAt,
+  removeOfflineItems,
+  removeSelected,
+  setTransition,
+  updateAudioClip,
+  updateCue,
+  updateVideoClip,
+} from './timelineActions';
+import {
+  audioClipDuration,
+  autoAnchorAt,
+  clamp,
+  collectAllIds,
+  formatSec,
+  formatTimecode,
+  normalizeSpecClient,
+  parseSrtToCues,
+  realignUpdatedRefs,
+  round2,
+  round3,
+  serializeCuesToSrt,
+  splitVideoClip,
+  validateSpecForRender,
+} from './timelineMath';
+import { useTimelineStudio } from './TimelineStudioContext';
+import {
+  CANVAS_RATIO_OPTIONS,
+  SUBTITLE_PRESET_OPTIONS,
+  TIMELINE_LIMITS,
+  type TimelineSubtitlePreset,
+  type TimelineTransitionType,
+  TRANSITION_OPTIONS,
+} from './types';
+
+export type InspectorTab = 'clip' | 'export';
+
+export interface ClipInspectorPanelProps {
+  tab: InspectorTab;
+  onTabChange: (tab: InspectorTab) => void;
+  saveMode: TimelineSaveMode;
+  onSaveModeChange: (mode: TimelineSaveMode) => void;
+  renderJob: TimelineRenderJob | undefined;
+  renderStarting: boolean;
+  onStartRender: () => void;
+  onCancelRender: () => void;
+  onLocateNodeOnCanvas?: (nodeId: string) => void;
+  canvasTitle: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pro NLE NumericField (never fights mid-typing decimals or '-')      */
+/* ------------------------------------------------------------------ */
+
+interface NumericFieldProps {
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  decimals?: number;
+  unit?: string;
+  disabled?: boolean;
+  ariaLabel: string;
+  onCommit: (next: number) => void;
+}
+
+function formatNum(v: number, decimals: number): string {
+  const factor = Math.pow(10, decimals);
+  const r = Math.round(v * factor) / factor;
+  return String(r);
+}
+
+function NumericField({
+  value,
+  min = -Infinity,
+  max = Infinity,
+  step = 0.1,
+  decimals = 2,
+  unit,
+  disabled = false,
+  ariaLabel,
+  onCommit,
+}: NumericFieldProps) {
+  const [draft, setDraft] = useState(() => formatNum(value, decimals));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(formatNum(value, decimals));
+    }
+  }, [value, decimals, focused]);
+
+  const commitRaw = (raw: string) => {
+    const parsed = Number(raw.trim());
+    if (!Number.isFinite(parsed)) {
+      setDraft(formatNum(value, decimals));
+      return;
+    }
+    const clamped = clamp(parsed, min, max);
+    const factor = Math.pow(10, decimals);
+    const rounded = Math.round(clamped * factor) / factor;
+    setDraft(String(rounded));
+    if (Math.abs(rounded - value) > 1e-6) {
+      onCommit(rounded);
+    }
+  };
+
+  return (
+    <div className="relative flex items-center">
+      <input
+        type="text"
+        inputMode="decimal"
+        value={draft}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        onFocus={() => setFocused(true)}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => {
+          setFocused(false);
+          commitRaw(e.target.value);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            commitRaw(draft);
+            (e.currentTarget as HTMLInputElement).blur();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setDraft(formatNum(value, decimals));
+            (e.currentTarget as HTMLInputElement).blur();
+          } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            const dir = e.key === 'ArrowUp' ? 1 : -1;
+            const mult = e.shiftKey ? 10 : 1;
+            const base = Number.isFinite(Number(draft)) ? Number(draft) : value;
+            const next = clamp(base + dir * step * mult, min, max);
+            const factor = Math.pow(10, decimals);
+            const rounded = Math.round(next * factor) / factor;
+            setDraft(String(rounded));
+            onCommit(rounded);
+          }
+        }}
+        className={`h-7 w-full rounded-[8px] border border-line bg-control/65 px-2 font-mono text-[12px] text-fg tabular-nums outline-none transition-colors focus:border-accent/65 focus:bg-panel disabled:opacity-45 ${
+          unit ? 'pr-7' : ''
+        }`}
+      />
+      {unit && (
+        <span className="pointer-events-none absolute right-2 text-[11px] text-fg-faint">
+          {unit}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function FieldLabel({ label, hint }: { label: string; hint?: string }) {
+  return (
+    <div className="mb-1 flex items-center justify-between text-[11px] text-fg-muted">
+      <span className="font-medium">{label}</span>
+      {hint && <span className="font-mono text-[10px] text-fg-faint tabular-nums">{hint}</span>}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* ClipInspectorPanel                                                  */
+/* ------------------------------------------------------------------ */
+
+export function ClipInspectorPanel({
+  tab,
+  onTabChange,
+  saveMode,
+  onSaveModeChange,
+  renderJob,
+  renderStarting,
+  onStartRender,
+  onCancelRender,
+  onLocateNodeOnCanvas,
+  canvasTitle,
+}: ClipInspectorPanelProps) {
+  const studio = useTimelineStudio();
+  const {
+    state,
+    playback,
+    resolveMedia,
+    mediaStatus,
+    timelineTitle,
+    setTimelineTitle,
+    canEdit,
+    isAuthenticated,
+    canvasId,
+    runAction,
+    notify,
+  } = studio;
+  const { spec, layout, selection } = state;
+
+  const upsertJob = useRuntimeStore((s) => s.upsertTimelineRenderJob);
+  const [srtImportOpen, setSrtImportOpen] = useState(false);
+  const [srtDraft, setSrtDraft] = useState('');
+  const [exportingSrt, setExportingSrt] = useState(false);
+  const [preparingPdf, setPreparingPdf] = useState(false);
+  const [bundleJobId, setBundleJobId] = useState<string | null>(null);
+  const [bundleStarting, setBundleStarting] = useState(false);
+  const bundleJob = useRuntimeStore((s) =>
+    bundleJobId ? s.timelineRenderJobs[bundleJobId] : undefined,
+  );
+
+  // Polling fallback for bundle export job (2.5s interval while non-terminal)
+  useEffect(() => {
+    if (!canvasId || !bundleJobId) return;
+    if (bundleJob && isTerminalTimelineJobStatus(bundleJob.status)) return;
+    const timer = window.setInterval(() => {
+      void fetchTimelineRenderJobApi(canvasId, bundleJobId)
+        .then((fresh) => upsertJob(fresh))
+        .catch(() => {});
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [canvasId, bundleJobId, bundleJob, upsertJob]);
+
+  const { offlineList, updatedList } = useMemo(() => {
+    const off: { key: string; label: string }[] = [];
+    const upd: { key: string; label: string }[] = [];
+    const check = (key: string, label: string) => {
+      const st = mediaStatus[key];
+      if (st === 'offline') off.push({ key, label });
+      else if (st === 'updated') upd.push({ key, label });
+    };
+    spec.video_clips.forEach((c, i) => check(c.clip_id, c.title || `镜头 ${i + 1}`));
+    spec.voice_clips.forEach((c, i) => check(c.clip_id, c.title || `配音 ${i + 1}`));
+    spec.sfx_clips.forEach((c, i) => check(c.clip_id, c.title || `音效 ${i + 1}`));
+    if (spec.bgm) check('bgm', spec.bgm.title || '背景配乐');
+    return { offlineList: off, updatedList: upd };
+  }, [mediaStatus, spec.bgm, spec.sfx_clips, spec.video_clips, spec.voice_clips]);
+
+  /* -------------------------- Selected Item Lookup -------------------------- */
+
+  const selectedVideoIdx =
+    selection?.kind === 'video'
+      ? spec.video_clips.findIndex((c) => c.clip_id === selection.id)
+      : -1;
+  const selectedVideo = selectedVideoIdx >= 0 ? spec.video_clips[selectedVideoIdx] : null;
+  const selectedVoice =
+    selection?.kind === 'voice'
+      ? spec.voice_clips.find((c) => c.clip_id === selection.id) ?? null
+      : null;
+  const selectedSfx =
+    selection?.kind === 'sfx'
+      ? spec.sfx_clips.find((c) => c.clip_id === selection.id) ?? null
+      : null;
+  const selectedCue =
+    selection?.kind === 'cue'
+      ? spec.subtitle?.cues.find((c) => c.id === selection.id) ?? null
+      : null;
+  const selectedBgm = selection?.kind === 'bgm' ? spec.bgm : null;
+
+  /* -------------------------- Export Handlers -------------------------- */
+
+  const handleExportSrt = async () => {
+    const cues = spec.subtitle?.cues ?? [];
+    if (cues.length === 0) {
+      notify('当前时间轴没有字幕条可导出', 'warning');
+      return;
+    }
+    if (!canvasId || !isAuthenticated) {
+      const localSrt = serializeCuesToSrt(cues);
+      downloadTextFile(`${sanitizeFileBase(timelineTitle || canvasTitle, 'subtitles')}.srt`, localSrt);
+      notify('已导出 SRT 字幕文件', 'success');
+      return;
+    }
+    setExportingSrt(true);
+    try {
+      const res = await exportTimelineSrtApi(canvasId, spec, timelineTitle.trim() || undefined);
+      downloadTextFile(res.filename || 'subtitles.srt', res.text);
+      notify('已导出 SRT 字幕文件', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '导出字幕失败', 'warning');
+    } finally {
+      setExportingSrt(false);
+    }
+  };
+
+  const bundleBusy =
+    bundleStarting || Boolean(bundleJob && !isTerminalTimelineJobStatus(bundleJob.status));
+
+  const handleExportBundle = async () => {
+    if (!canvasId || !isAuthenticated || bundleBusy) return;
+    const issues = validateSpecForRender(spec, layout);
+    if (issues.length > 0) {
+      notify(issues[0], 'warning');
+      return;
+    }
+    if (offlineList.length > 0) {
+      notify('存在离线片段，将在 FCPXML 中以 <gap> 空隙占位导出', 'info');
+    }
+    setBundleStarting(true);
+    try {
+      const res = await exportTimelineBundleApi(
+        canvasId,
+        normalizeSpecClient(spec),
+        timelineTitle.trim() || undefined,
+      );
+      upsertJob({
+        job_id: res.job_id,
+        canvas_id: canvasId,
+        kind: 'bundle',
+        status: 'queued',
+        progress: 0,
+        stage: '打包媒体与 FCPXML…',
+        result: null,
+        error: null,
+        client_timeline_node_id: state.nodeId,
+      });
+      setBundleJobId(res.job_id);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '提交工程包导出失败', 'warning');
+    } finally {
+      setBundleStarting(false);
+    }
+  };
+
+  const handleCancelBundle = async () => {
+    if (!canvasId || !bundleJobId) return;
+    try {
+      await cancelTimelineRenderJobApi(canvasId, bundleJobId);
+      upsertJob({
+        ...(bundleJob ?? {
+          job_id: bundleJobId,
+          canvas_id: canvasId,
+          kind: 'bundle',
+          progress: 0,
+          result: null,
+          error: null,
+        }),
+        status: 'cancelled',
+        stage: '已取消',
+      });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '取消失败', 'warning');
+    }
+  };
+
+  const buildStoryboardInput = (): StoryboardExportInput | null => {
+    const nodesById = new Map(
+      useCanvasStore
+        .getState()
+        .nodes.filter((n): n is LumenMediaNode => n.type === 'mediaNode')
+        .map((n) => [n.id, n]),
+    );
+    const shots: StoryboardShot[] = [];
+    spec.video_clips.forEach((clip, idx) => {
+      const lay = layout.by_id[clip.clip_id];
+      const node = nodesById.get(clip.node_id);
+      if (!node || !lay) return;
+      shots.push({
+        node,
+        title: clip.title || node.data.title || `镜头 ${idx + 1}`,
+        startSec: lay.start_sec,
+        durationSec: lay.effective_duration_sec,
+      });
+    });
+    if (shots.length === 0) {
+      notify('没有可导出的画布镜头节点', 'warning');
+      return null;
+    }
+    const audioTitles: string[] = [];
+    if (spec.bgm?.title) audioTitles.push(`配乐：${spec.bgm.title}`);
+    spec.voice_clips.forEach((v) => {
+      if (v.title) audioTitles.push(`配音：${v.title}`);
+    });
+    const subtitleText =
+      spec.subtitle && spec.subtitle.cues.length > 0
+        ? serializeCuesToSrt(spec.subtitle.cues)
+        : '';
+    return {
+      canvasTitle: canvasTitle || '当前画布',
+      sheetTitle: timelineTitle.trim() || `${canvasTitle || '分镜'} · 分镜脚本`,
+      shots,
+      totalDurationSec: layout.total_duration_sec,
+      audioTitles,
+      subtitleText,
+      subtitleTitle: spec.subtitle?.cues.length ? `共 ${spec.subtitle.cues.length} 条字幕` : undefined,
+    };
+  };
+
+  const handleExportPdf = async () => {
+    if (preparingPdf) return;
+    const input = buildStoryboardInput();
+    if (!input) return;
+    setPreparingPdf(true);
+    try {
+      const ok = await openStoryboardPdfSheet(input);
+      if (!ok) {
+        notify('浏览器拦截了打印窗口，请允许弹窗后重试', 'warning');
+      }
+    } finally {
+      setPreparingPdf(false);
+    }
+  };
+
+  const handleExportMarkdown = () => {
+    const input = buildStoryboardInput();
+    if (!input) return;
+    downloadStoryboardMarkdown(input);
+    notify('已导出 Markdown 分镜单', 'success');
+  };
+
+  /* -------------------------- Clip Tab Renderers -------------------------- */
+
+  const renderStatusBanner = (statusKey: string) => {
+    const st = mediaStatus[statusKey];
+    if (st === 'offline') {
+      return (
+        <div className="flex items-center justify-between gap-2 rounded-[8px] border border-danger/35 bg-danger/12 px-2.5 py-1.5 text-[11px] text-danger">
+          <span className="inline-flex items-center gap-1 font-medium">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            源节点已删除或无可用媒体
+          </span>
+          {selection && (
+            <button
+              type="button"
+              onClick={() => runAction((s) => removeSelected(s, selection))}
+              className="shrink-0 font-semibold underline cursor-pointer"
+            >
+              移除此段
+            </button>
+          )}
+        </div>
+      );
+    }
+    if (st === 'updated') {
+      return (
+        <div className="flex items-center justify-between gap-2 rounded-[8px] border border-warn/35 bg-warn/12 px-2.5 py-1.5 text-[11px] text-warn">
+          <span>源节点已生成新版本</span>
+          <button
+            type="button"
+            onClick={() =>
+              runAction((s) => ({
+                spec: realignUpdatedRefs(s, resolveMedia, statusKey),
+                message: '已刷新素材版本并对齐时长',
+              }))
+            }
+            className="inline-flex shrink-0 items-center gap-1 font-semibold underline cursor-pointer"
+          >
+            <RefreshCw className="h-3 w-3" />
+            重新对齐
+          </button>
+        </div>
+      );
+    }
+    return null;
+  };
+
+  const renderAnchorSection = (
+    item: { start_sec: number; anchor_clip_id: string | null; anchor_offset_sec: number },
+    onUpdateAnchor: (patch: {
+      start_sec?: number;
+      anchor_clip_id: string | null;
+      anchor_offset_sec: number;
+    }) => void,
+  ) => {
+    const isAnchored = Boolean(item.anchor_clip_id);
+    return (
+      <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[12px] font-medium text-fg">
+            <Link2 className="h-3.5 w-3.5 text-accent" />
+            <span>磁性锚定到镜头</span>
+          </div>
+          <Switch
+            size="sm"
+            checked={isAnchored}
+            ariaLabel="磁性锚定到镜头"
+            onChange={(on) => {
+              if (!on) {
+                onUpdateAnchor({ anchor_clip_id: null, anchor_offset_sec: 0 });
+              } else {
+                const auto = autoAnchorAt(layout, item.start_sec);
+                onUpdateAnchor(auto);
+              }
+            }}
+          />
+        </div>
+        {isAnchored && (
+          <div className="grid grid-cols-2 gap-2 pt-0.5">
+            <div>
+              <FieldLabel label="目标镜头" />
+              <select
+                value={item.anchor_clip_id ?? ''}
+                onChange={(e) => {
+                  const targetId = e.target.value || null;
+                  if (!targetId) {
+                    onUpdateAnchor({ anchor_clip_id: null, anchor_offset_sec: 0 });
+                    return;
+                  }
+                  const targetLay = layout.by_id[targetId];
+                  const nextOffset = targetLay ? round3(item.start_sec - targetLay.start_sec) : 0;
+                  onUpdateAnchor({ anchor_clip_id: targetId, anchor_offset_sec: nextOffset });
+                }}
+                aria-label="锚定目标镜头"
+                className="h-7 w-full rounded-[8px] border border-line bg-control/65 px-2 text-[12px] text-fg outline-none focus:border-accent/65"
+              >
+                {spec.video_clips.map((vc, idx) => (
+                  <option key={vc.clip_id} value={vc.clip_id}>
+                    #{String(idx + 1).padStart(2, '0')} · {vc.title || `镜头 ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <FieldLabel label="相对偏移" hint="支持负值抢拍" />
+              <NumericField
+                value={item.anchor_offset_sec}
+                min={-60}
+                max={300}
+                step={0.05}
+                decimals={2}
+                unit="s"
+                ariaLabel="锚定相对偏移秒数"
+                onCommit={(nextOffset) => {
+                  const targetLay = item.anchor_clip_id ? layout.by_id[item.anchor_clip_id] : null;
+                  const nextStart = targetLay
+                    ? round3(Math.max(0, targetLay.start_sec + nextOffset))
+                    : item.start_sec;
+                  onUpdateAnchor({
+                    start_sec: nextStart,
+                    anchor_clip_id: item.anchor_clip_id,
+                    anchor_offset_sec: round3(nextOffset),
+                  });
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderVideoInspector = () => {
+    if (!selectedVideo) return null;
+    const clip = selectedVideo;
+    const idx = selectedVideoIdx;
+    const lay = layout.by_id[clip.clip_id];
+    const info = resolveMedia(clip.node_id);
+    const srcDur = clip.source_duration_sec ?? info?.durationSec ?? null;
+    const playhead = playback.getTime();
+    const canSplitHere =
+      Boolean(lay) &&
+      playhead > lay.start_sec + TIMELINE_LIMITS.MIN_SOURCE_SPAN &&
+      playhead < lay.start_sec + lay.play_duration_sec - TIMELINE_LIMITS.MIN_SOURCE_SPAN;
+
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Badge tone="accent">
+              <Film className="h-3 w-3" />
+              镜头 #{String(idx + 1).padStart(2, '0')}
+            </Badge>
+            {lay && (
+              <span className="font-mono text-[11px] text-fg-faint tabular-nums">
+                {formatTimecode(lay.start_sec)} – {formatTimecode(lay.end_sec)}
+              </span>
+            )}
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={spec.video_clips.length <= 1}
+            onClick={() => runAction((s) => removeSelected(s, { kind: 'video', id: clip.clip_id }))}
+            icon={<Trash2 className="h-3.5 w-3.5 text-danger" />}
+            title={spec.video_clips.length <= 1 ? '至少保留 1 个镜头' : '移除此镜头'}
+            className="!h-6 !px-2 !text-[11px] text-danger"
+          >
+            移除
+          </Button>
+        </div>
+
+        {renderStatusBanner(clip.clip_id)}
+
+        <div>
+          <FieldLabel label="镜头标题" />
+          <Input
+            value={clip.title}
+            onChange={(e) =>
+              runAction(
+                (s) => ({ spec: updateVideoClip(s, clip.clip_id, { title: e.target.value }) }),
+                { coalesceKey: `vtitle:${clip.clip_id}` },
+              )
+            }
+            placeholder={`镜头 ${idx + 1}`}
+            className="!h-7 !text-[12px]"
+          />
+        </div>
+
+        <div className="grid grid-cols-3 gap-2">
+          <div>
+            <FieldLabel label="入点 in" />
+            <NumericField
+              value={clip.in_sec}
+              min={0}
+              max={Math.max(0, clip.out_sec - TIMELINE_LIMITS.MIN_SOURCE_SPAN)}
+              step={0.1}
+              unit="s"
+              ariaLabel="视频入点秒数"
+              onCommit={(v) =>
+                runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { in_sec: v }) }))
+              }
+            />
+          </div>
+          <div>
+            <FieldLabel label="出点 out" hint={srcDur ? `/${formatSec(srcDur)}` : undefined} />
+            <NumericField
+              value={clip.out_sec}
+              min={clip.in_sec + TIMELINE_LIMITS.MIN_SOURCE_SPAN}
+              max={srcDur && srcDur > 0 ? srcDur : 600}
+              step={0.1}
+              unit="s"
+              ariaLabel="视频出点秒数"
+              onCommit={(v) =>
+                runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { out_sec: v }) }))
+              }
+            />
+          </div>
+          <div>
+            <FieldLabel label="尾帧定格" hint="0-10s" />
+            <NumericField
+              value={clip.hold_sec}
+              min={TIMELINE_LIMITS.HOLD[0]}
+              max={TIMELINE_LIMITS.HOLD[1]}
+              step={0.1}
+              unit="s"
+              ariaLabel="尾帧定格秒数"
+              onCommit={(v) =>
+                runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { hold_sec: v }) }))
+              }
+            />
+          </div>
+        </div>
+
+        <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-medium text-fg-muted">播放倍速</span>
+            <span className="font-mono text-fg tabular-nums">
+              {round2(clip.speed)}x · 有效 {formatSec(lay?.effective_duration_sec ?? 0)}
+            </span>
+          </div>
+          <Slider
+            min={TIMELINE_LIMITS.SPEED[0]}
+            max={TIMELINE_LIMITS.SPEED[1]}
+            step={0.05}
+            value={clip.speed}
+            ariaLabel="镜头倍速"
+            onChange={(v) =>
+              runAction(
+                (s) => ({ spec: updateVideoClip(s, clip.clip_id, { speed: round2(v) }) }),
+                { coalesceKey: `vspeed:${clip.clip_id}` },
+              )
+            }
+          />
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            {[0.5, 0.75, 1, 1.25, 1.5, 2].map((sp) => (
+              <button
+                key={sp}
+                type="button"
+                onClick={() =>
+                  runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { speed: sp }) }))
+                }
+                className={`rounded-[6px] border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors cursor-pointer ${
+                  Math.abs(clip.speed - sp) < 0.02
+                    ? 'border-accent/45 bg-accent-soft text-accent'
+                    : 'border-line bg-panel text-fg-muted hover:text-fg'
+                }`}
+              >
+                {sp}x
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Original Clip Audio */}
+        <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-fg">
+              {clip.muted ? (
+                <VolumeX className="h-3.5 w-3.5 text-fg-faint" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 text-accent" />
+              )}
+              镜头原声
+            </span>
+            <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+              <span>静音</span>
+              <Switch
+                size="sm"
+                checked={clip.muted}
+                ariaLabel="静音镜头原声"
+                onChange={(muted) =>
+                  runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { muted }) }))
+                }
+              />
+            </div>
+          </div>
+          {!clip.muted && (
+            <div className="grid grid-cols-[1fr_76px] items-center gap-2 pt-0.5">
+              <Slider
+                min={TIMELINE_LIMITS.VOLUME_DB[0]}
+                max={TIMELINE_LIMITS.VOLUME_DB[1]}
+                step={0.5}
+                value={clip.volume_db}
+                ariaLabel="镜头原声音量 dB"
+                onChange={(v) =>
+                  runAction(
+                    (s) => ({ spec: updateVideoClip(s, clip.clip_id, { volume_db: v }) }),
+                    { coalesceKey: `vvol:${clip.clip_id}` },
+                  )
+                }
+              />
+              <NumericField
+                value={clip.volume_db}
+                min={TIMELINE_LIMITS.VOLUME_DB[0]}
+                max={TIMELINE_LIMITS.VOLUME_DB[1]}
+                step={0.5}
+                decimals={1}
+                unit="dB"
+                ariaLabel="镜头音量 dB"
+                onCommit={(v) =>
+                  runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { volume_db: v }) }))
+                }
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Incoming Transition */}
+        <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <FieldLabel
+            label="入场转场"
+            hint={idx === 0 ? '首镜固定无转场' : lay?.transition_sec ? `实际 ${round2(lay.transition_sec)}s` : undefined}
+          />
+          {idx === 0 ? (
+            <div className="text-[11px] text-fg-faint">首镜位于片头，无需入场转场</div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-1">
+                {TRANSITION_OPTIONS.map((opt) => {
+                  const sel = clip.transition_in.type === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      title={opt.hint}
+                      onClick={() =>
+                        runAction((s) => ({
+                          spec: setTransition(
+                            s,
+                            clip.clip_id,
+                            opt.value as TimelineTransitionType,
+                          ),
+                        }))
+                      }
+                      className={`rounded-[7px] border px-2 py-1 text-left text-[11px] font-medium transition-colors cursor-pointer ${
+                        sel
+                          ? 'border-accent/50 bg-accent-soft text-accent'
+                          : 'border-line bg-panel text-fg-muted hover:text-fg'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {clip.transition_in.type !== 'none' && (
+                <div>
+                  <FieldLabel label="转场时长" hint="0.1–1.5s" />
+                  <div className="grid grid-cols-[1fr_72px] items-center gap-2">
+                    <Slider
+                      min={0.1}
+                      max={1.5}
+                      step={0.05}
+                      value={clamp(clip.transition_in.duration_sec || 0.5, 0.1, 1.5)}
+                      ariaLabel="转场时长"
+                      onChange={(v) =>
+                        runAction(
+                          (s) => ({
+                            spec: setTransition(s, clip.clip_id, clip.transition_in.type, v),
+                          }),
+                          { coalesceKey: `vtr:${clip.clip_id}` },
+                        )
+                      }
+                    />
+                    <NumericField
+                      value={clip.transition_in.duration_sec || 0.5}
+                      min={0.1}
+                      max={1.5}
+                      step={0.05}
+                      unit="s"
+                      ariaLabel="转场秒数"
+                      onCommit={(v) =>
+                        runAction((s) => ({
+                          spec: setTransition(s, clip.clip_id, clip.transition_in.type, v),
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <Button
+          size="sm"
+          className="w-full"
+          disabled={!canSplitHere}
+          onClick={() =>
+            runAction((s) => {
+              const res = splitVideoClip(s, clip.clip_id, playback.getTime());
+              if ('error' in res) return res;
+              return { spec: res.spec };
+            })
+          }
+          icon={<Scissors className="h-3.5 w-3.5" />}
+          title={canSplitHere ? '在当前播放头处将此镜头一分为二' : '请先将播放头移入本镜画面区间内'}
+        >
+          在播放头处切分此镜头 (S)
+        </Button>
+      </div>
+    );
+  };
+
+  const renderAudioInspector = (kind: 'voice' | 'sfx') => {
+    const clip = kind === 'voice' ? selectedVoice : selectedSfx;
+    if (!clip) return null;
+    const info = clip.node_id ? resolveMedia(clip.node_id) : null;
+    const srcDur = clip.source_duration_sec ?? info?.durationSec ?? null;
+    const dur = audioClipDuration(clip);
+
+    const patchClip = (patch: Record<string, unknown>, coalesceKey?: string) => {
+      runAction(
+        (s) => ({ spec: updateAudioClip(s, kind, clip.clip_id, patch) }),
+        coalesceKey ? { coalesceKey } : undefined,
+      );
+    };
+
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <Badge tone={kind === 'voice' ? 'ok' : 'warn'}>
+            {kind === 'voice' ? <Mic className="h-3 w-3" /> : <Sparkles className="h-3 w-3" />}
+            {kind === 'voice' ? 'A1 配音片段' : 'A2 音效片段'}
+          </Badge>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => runAction((s) => removeSelected(s, { kind, id: clip.clip_id }))}
+            icon={<Trash2 className="h-3.5 w-3.5 text-danger" />}
+            className="!h-6 !px-2 !text-[11px] text-danger"
+          >
+            移除
+          </Button>
+        </div>
+
+        {renderStatusBanner(clip.clip_id)}
+
+        <div>
+          <FieldLabel label="片段名称" />
+          <Input
+            value={clip.title}
+            onChange={(e) => patchClip({ title: e.target.value }, `atitle:${clip.clip_id}`)}
+            className="!h-7 !text-[12px]"
+          />
+        </div>
+
+        <div className={kind === 'sfx' ? 'grid grid-cols-2 gap-2' : ''}>
+          <div>
+            <FieldLabel label="时间轴起点" hint={`时长 ${formatSec(dur)}`} />
+            <NumericField
+              value={clip.start_sec}
+              min={0}
+              max={TIMELINE_LIMITS.MAX_TOTAL_SEC}
+              step={0.05}
+              unit="s"
+              ariaLabel="时间轴起点秒数"
+              onCommit={(v) => {
+                const start = round3(Math.max(0, v));
+                const targetLay = clip.anchor_clip_id ? layout.by_id[clip.anchor_clip_id] : null;
+                if (targetLay) {
+                  patchClip({
+                    start_sec: start,
+                    anchor_offset_sec: round3(start - targetLay.start_sec),
+                  });
+                } else {
+                  patchClip({ start_sec: start });
+                }
+              }}
+            />
+          </div>
+          {kind === 'sfx' && selectedSfx && (
+            <div>
+              <FieldLabel label="音效泳道" />
+              <select
+                value={selectedSfx.lane}
+                onChange={(e) => patchClip({ lane: Number(e.target.value) })}
+                aria-label="音效泳道"
+                className="h-7 w-full rounded-[8px] border border-line bg-control/65 px-2 text-[12px] text-fg outline-none focus:border-accent/65"
+              >
+                {[0, 1, 2, 3].map((ln) => (
+                  <option key={ln} value={ln}>
+                    泳道 L{ln + 1}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {renderAnchorSection(clip, (patch) => patchClip(patch))}
+
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <FieldLabel label="素材入点 in" />
+            <NumericField
+              value={clip.in_sec}
+              min={0}
+              max={Math.max(0, clip.out_sec - TIMELINE_LIMITS.MIN_SOURCE_SPAN)}
+              step={0.05}
+              unit="s"
+              ariaLabel="音频入点秒数"
+              onCommit={(v) => patchClip({ in_sec: v })}
+            />
+          </div>
+          <div>
+            <FieldLabel label="素材出点 out" hint={srcDur ? `/${formatSec(srcDur)}` : undefined} />
+            <NumericField
+              value={clip.out_sec}
+              min={clip.in_sec + TIMELINE_LIMITS.MIN_SOURCE_SPAN}
+              max={srcDur && srcDur > 0 ? srcDur : 600}
+              step={0.05}
+              unit="s"
+              ariaLabel="音频出点秒数"
+              onCommit={(v) => patchClip({ out_sec: v })}
+            />
+          </div>
+        </div>
+
+        <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-medium text-fg">音量与淡入淡出</span>
+            <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+              <span>静音</span>
+              <Switch
+                size="sm"
+                checked={clip.muted}
+                ariaLabel="静音片段"
+                onChange={(muted) => patchClip({ muted })}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-[1fr_76px] items-center gap-2">
+            <Slider
+              min={TIMELINE_LIMITS.VOLUME_DB[0]}
+              max={TIMELINE_LIMITS.VOLUME_DB[1]}
+              step={0.5}
+              value={clip.volume_db}
+              disabled={clip.muted}
+              ariaLabel="片段音量"
+              onChange={(v) => patchClip({ volume_db: v }, `avol:${clip.clip_id}`)}
+            />
+            <NumericField
+              value={clip.volume_db}
+              min={TIMELINE_LIMITS.VOLUME_DB[0]}
+              max={TIMELINE_LIMITS.VOLUME_DB[1]}
+              step={0.5}
+              decimals={1}
+              unit="dB"
+              disabled={clip.muted}
+              ariaLabel="片段音量 dB"
+              onCommit={(v) => patchClip({ volume_db: v })}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2 pt-0.5">
+            <div>
+              <FieldLabel label="淡入" />
+              <NumericField
+                value={clip.fade_in_sec}
+                min={0}
+                max={TIMELINE_LIMITS.FADE[1]}
+                step={0.05}
+                unit="s"
+                ariaLabel="淡入秒数"
+                onCommit={(v) => patchClip({ fade_in_sec: v })}
+              />
+            </div>
+            <div>
+              <FieldLabel label="淡出" />
+              <NumericField
+                value={clip.fade_out_sec}
+                min={0}
+                max={TIMELINE_LIMITS.FADE[1]}
+                step={0.05}
+                unit="s"
+                ariaLabel="淡出秒数"
+                onCommit={(v) => patchClip({ fade_out_sec: v })}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderBgmInspector = () => {
+    if (!selectedBgm) return null;
+    const bgm = selectedBgm;
+    const patchBgm = (patch: Partial<typeof bgm>, coalesceKey?: string) => {
+      runAction(
+        (s) => (s.bgm ? { spec: { ...s, bgm: { ...s.bgm, ...patch } } } : { spec: s }),
+        coalesceKey ? { coalesceKey } : undefined,
+      );
+    };
+
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <Badge tone="info">
+            <Music className="h-3 w-3" />
+            A3 背景配乐
+          </Badge>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => runAction((s) => removeSelected(s, { kind: 'bgm' }))}
+            icon={<Trash2 className="h-3.5 w-3.5 text-danger" />}
+            className="!h-6 !px-2 !text-[11px] text-danger"
+          >
+            清除配乐
+          </Button>
+        </div>
+
+        {renderStatusBanner('bgm')}
+
+        <div>
+          <FieldLabel label="配乐名称" />
+          <Input
+            value={bgm.title}
+            onChange={(e) => patchBgm({ title: e.target.value }, 'bgm:title')}
+            className="!h-7 !text-[12px]"
+          />
+        </div>
+
+        <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-medium text-fg">配乐音量</span>
+            <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+              <span>静音</span>
+              <Switch
+                size="sm"
+                checked={bgm.muted}
+                ariaLabel="静音配乐"
+                onChange={(muted) => patchBgm({ muted })}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-[1fr_76px] items-center gap-2">
+            <Slider
+              min={TIMELINE_LIMITS.VOLUME_DB[0]}
+              max={TIMELINE_LIMITS.VOLUME_DB[1]}
+              step={0.5}
+              value={bgm.volume_db}
+              disabled={bgm.muted}
+              ariaLabel="配乐音量"
+              onChange={(v) => patchBgm({ volume_db: v }, 'bgm:vol')}
+            />
+            <NumericField
+              value={bgm.volume_db}
+              min={TIMELINE_LIMITS.VOLUME_DB[0]}
+              max={TIMELINE_LIMITS.VOLUME_DB[1]}
+              step={0.5}
+              decimals={1}
+              unit="dB"
+              disabled={bgm.muted}
+              ariaLabel="配乐音量 dB"
+              onCommit={(v) => patchBgm({ volume_db: v })}
+            />
+          </div>
+          {spec.voice_clips.length > 0 && bgm.volume_db > -10 && (
+            <div className="text-[11px] text-warn">
+              提示：含配音时建议将配乐压在 -14 ~ -18dB，避免盖过人声
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-3 gap-2">
+          <div>
+            <FieldLabel label="音乐入点" />
+            <NumericField
+              value={bgm.in_sec}
+              min={0}
+              max={600}
+              step={0.1}
+              unit="s"
+              ariaLabel="配乐入点秒数"
+              onCommit={(v) => patchBgm({ in_sec: v })}
+            />
+          </div>
+          <div>
+            <FieldLabel label="片头淡入" />
+            <NumericField
+              value={bgm.fade_in_sec}
+              min={0}
+              max={TIMELINE_LIMITS.FADE[1]}
+              step={0.1}
+              unit="s"
+              ariaLabel="配乐淡入秒数"
+              onCommit={(v) => patchBgm({ fade_in_sec: v })}
+            />
+          </div>
+          <div>
+            <FieldLabel label="片尾淡出" />
+            <NumericField
+              value={bgm.fade_out_sec}
+              min={0}
+              max={TIMELINE_LIMITS.FADE[1]}
+              step={0.1}
+              unit="s"
+              ariaLabel="配乐淡出秒数"
+              onCommit={(v) => patchBgm({ fade_out_sec: v })}
+            />
+          </div>
+        </div>
+
+        <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-[12px] font-medium text-fg">对白智能闪避 (Ducking)</div>
+              <div className="text-[11px] text-fg-faint">有人声时自动侧链压缩压低配乐</div>
+            </div>
+            <Switch
+              size="sm"
+              checked={bgm.ducking}
+              ariaLabel="对白智能闪避"
+              onChange={(ducking) => patchBgm({ ducking })}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+            <div>
+              <div className="text-[12px] font-medium text-fg">循环铺满全片</div>
+              <div className="text-[11px] text-fg-faint">配乐短于成片时自动无缝循环</div>
+            </div>
+            <Switch
+              size="sm"
+              checked={bgm.loop}
+              ariaLabel="循环铺满全片"
+              onChange={(loop) => patchBgm({ loop })}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderCueInspector = () => {
+    if (!selectedCue) return null;
+    const cue = selectedCue;
+    const preset = spec.subtitle?.style_preset ?? 'cinema_clean';
+
+    const patchCueItem = (
+      patch: Partial<{
+        start_sec: number;
+        end_sec: number;
+        text: string;
+        anchor_clip_id: string | null;
+        anchor_offset_sec: number;
+      }>,
+      coalesceKey?: string,
+    ) => {
+      runAction(
+        (s) => ({ spec: updateCue(s, cue.id, patch) }),
+        coalesceKey ? { coalesceKey } : undefined,
+      );
+    };
+
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <Badge tone="accent">
+            <Captions className="h-3 w-3" />
+            T1 字幕条
+          </Badge>
+          <div className="flex items-center gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => runAction((s) => addCueAt(s, layout, cue.end_sec + 0.1, '新字幕'))}
+              icon={<Plus className="h-3.5 w-3.5" />}
+              className="!h-6 !px-2 !text-[11px]"
+            >
+              下一条
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => runAction((s) => removeSelected(s, { kind: 'cue', id: cue.id }))}
+              icon={<Trash2 className="h-3.5 w-3.5 text-danger" />}
+              className="!h-6 !px-2 !text-[11px] text-danger"
+            >
+              删除
+            </Button>
+          </div>
+        </div>
+
+        <div>
+          <FieldLabel label="字幕内容" hint={`${cue.text.length}/500`} />
+          <Textarea
+            rows={2}
+            maxLength={500}
+            value={cue.text}
+            onChange={(e) => patchCueItem({ text: e.target.value }, `cuetext:${cue.id}`)}
+            placeholder="输入台词内容"
+            className="!px-2.5 !py-1.5 !text-[12px]"
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <FieldLabel label="开始时间" />
+            <NumericField
+              value={cue.start_sec}
+              min={0}
+              max={TIMELINE_LIMITS.MAX_TOTAL_SEC}
+              step={0.05}
+              unit="s"
+              ariaLabel="字幕开始秒数"
+              onCommit={(v) => {
+                const dur = Math.max(0.2, cue.end_sec - cue.start_sec);
+                const nextStart = round3(Math.max(0, v));
+                const nextEnd = cue.end_sec > nextStart + 0.1 ? cue.end_sec : round3(nextStart + dur);
+                const targetLay = cue.anchor_clip_id ? layout.by_id[cue.anchor_clip_id] : null;
+                patchCueItem({
+                  start_sec: nextStart,
+                  end_sec: nextEnd,
+                  ...(targetLay
+                    ? { anchor_offset_sec: round3(nextStart - targetLay.start_sec) }
+                    : {}),
+                });
+              }}
+            />
+          </div>
+          <div>
+            <FieldLabel label="结束时间" />
+            <NumericField
+              value={cue.end_sec}
+              min={cue.start_sec + 0.1}
+              max={TIMELINE_LIMITS.MAX_TOTAL_SEC}
+              step={0.05}
+              unit="s"
+              ariaLabel="字幕结束秒数"
+              onCommit={(v) => patchCueItem({ end_sec: Math.max(cue.start_sec + 0.1, v) })}
+            />
+          </div>
+        </div>
+
+        {renderAnchorSection(cue, (patch) => {
+          const dur = Math.max(0.1, cue.end_sec - cue.start_sec);
+          const nextStart = patch.start_sec ?? cue.start_sec;
+          patchCueItem({
+            ...patch,
+            ...(patch.start_sec !== undefined ? { end_sec: round3(nextStart + dur) } : {}),
+          });
+        })}
+
+        {/* Global Subtitle Style Preset */}
+        <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-medium text-fg">全片字幕样式</span>
+            <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+              <span>烧录字幕</span>
+              <Switch
+                size="sm"
+                checked={spec.subtitle?.enabled ?? true}
+                ariaLabel="启用字幕烧录"
+                onChange={(enabled) =>
+                  runAction((s) => ({
+                    spec: {
+                      ...s,
+                      subtitle: s.subtitle
+                        ? { ...s.subtitle, enabled }
+                        : { enabled, source_node_id: null, style_preset: 'cinema_clean', cues: [] },
+                    },
+                  }))
+                }
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-1 pt-0.5">
+            {SUBTITLE_PRESET_OPTIONS.map((opt) => {
+              const sel = preset === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  title={opt.hint}
+                  onClick={() =>
+                    runAction((s) => ({
+                      spec: {
+                        ...s,
+                        subtitle: {
+                          enabled: s.subtitle?.enabled ?? true,
+                          source_node_id: s.subtitle?.source_node_id ?? null,
+                          style_preset: opt.value as TimelineSubtitlePreset,
+                          cues: s.subtitle?.cues ?? [],
+                        },
+                      },
+                    }))
+                  }
+                  className={`rounded-[7px] border px-2 py-1 text-left text-[11px] font-medium transition-colors cursor-pointer ${
+                    sel
+                      ? 'border-accent/50 bg-accent-soft text-accent'
+                      : 'border-line bg-panel text-fg-muted hover:text-fg'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  /* -------------------------- Export Tab Renderer -------------------------- */
+
+  const renderBusy =
+    renderStarting || Boolean(renderJob && !isTerminalTimelineJobStatus(renderJob.status));
+
+  const renderExportPanel = () => {
+    const saveModeOptions: { value: TimelineSaveMode; label: string; disabled?: boolean; title?: string }[] = [
+      {
+        value: 'update_node',
+        label: '更新原节点',
+        disabled: !canEdit || !state.nodeId,
+        title: !canEdit
+          ? '只读画布不可写回节点'
+          : !state.nodeId
+            ? '尚未绑定成片节点，请先保存草稿或选择「新建节点」'
+            : '在当前成片工程节点追加新版本 (vN+1)',
+      },
+      {
+        value: 'new_node',
+        label: '新建节点',
+        disabled: !canEdit,
+        title: !canEdit ? '只读画布不可新建节点' : '在画布上新建一个成片视频节点',
+      },
+      {
+        value: 'export_only',
+        label: '仅下载',
+        title: '只渲染生成 MP4 下载链接，不改动画布节点',
+      },
+    ];
+
+    const audioModeOptions: { value: TimelineClipAudioMode; label: string; title: string }[] = [
+      { value: 'duck', label: '智能闪避', title: '对白出现时自动压低视频原声' },
+      { value: 'keep', label: '保留原声', title: '原样保留各镜头原声音量' },
+      { value: 'mute', label: '全静音', title: '静音所有镜头原声，仅保留配音/音效/配乐' },
+    ];
+
+    return (
+      <div className="space-y-3">
+        <div>
+          <FieldLabel label="成片标题" />
+          <Input
+            value={timelineTitle}
+            onChange={(e) => setTimelineTitle(e.target.value)}
+            placeholder={`${canvasTitle || '分镜'} · 成片工程`}
+            className="!h-7 !text-[12px]"
+          />
+        </div>
+
+        {/* Canvas Ratio & Resolution & FPS */}
+        <div className="space-y-2.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+          <div>
+            <FieldLabel label="输出画幅" hint={spec.canvas_ratio === 'auto' ? '跟随首镜画幅' : undefined} />
+            <div className="flex flex-wrap gap-1">
+              {CANVAS_RATIO_OPTIONS.map((r) => {
+                const active = spec.canvas_ratio === r;
+                return (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => runAction((s) => ({ spec: { ...s, canvas_ratio: r } }))}
+                    className={`rounded-[6px] border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                      active
+                        ? 'border-accent/45 bg-accent-soft text-accent'
+                        : 'border-line bg-panel text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    {r === 'auto' ? '自适应' : r}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-[1fr_92px] gap-2">
+            <div>
+              <FieldLabel label="清晰度" />
+              <SegmentedControl<TimelineResolution>
+                size="sm"
+                fullWidth
+                value={spec.resolution}
+                onChange={(resolution) => runAction((s) => ({ spec: { ...s, resolution } }))}
+                options={[
+                  { value: '720p', label: '720P' },
+                  { value: '1080p', label: '1080P' },
+                ]}
+              />
+            </div>
+            <div>
+              <FieldLabel label="帧率 FPS" />
+              <select
+                value={spec.fps}
+                onChange={(e) => runAction((s) => ({ spec: { ...s, fps: Number(e.target.value) } }))}
+                aria-label="输出帧率"
+                className="h-6 w-full rounded-full border border-line bg-control/85 px-2.5 text-[12px] font-medium text-fg outline-none"
+              >
+                {TIMELINE_LIMITS.FPS_ALLOWED.map((fps) => (
+                  <option key={fps} value={fps}>
+                    {fps} fps
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <FieldLabel label="镜头原声混合" />
+            <SegmentedControl<TimelineClipAudioMode>
+              size="sm"
+              fullWidth
+              value={spec.clip_audio_mode}
+              onChange={(clip_audio_mode) => runAction((s) => ({ spec: { ...s, clip_audio_mode } }))}
+              options={audioModeOptions}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+            <div>
+              <div className="text-[12px] font-medium text-fg">响度标准化 (-14 LUFS)</div>
+              <div className="text-[10px] text-fg-faint">广播级 EBU R128 双通道响度均衡</div>
+            </div>
+            <Switch
+              size="sm"
+              checked={spec.loudness_normalize}
+              ariaLabel="响度标准化"
+              onChange={(loudness_normalize) =>
+                runAction((s) => ({ spec: { ...s, loudness_normalize } }))
+              }
+            />
+          </div>
+        </div>
+
+        {/* Save Mode */}
+        <div>
+          <FieldLabel label="成片保存方式" />
+          <SegmentedControl<TimelineSaveMode>
+            size="sm"
+            fullWidth
+            value={saveMode}
+            onChange={onSaveModeChange}
+            options={saveModeOptions}
+          />
+        </div>
+
+        {/* Offline / Updated Integrity Warnings */}
+        {offlineList.length > 0 && (
+          <div className="space-y-1.5 rounded-[10px] border border-danger/35 bg-danger/10 p-2.5 text-[11px] text-danger">
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>存在 {offlineList.length} 处离线素材（渲染前需移除）</span>
+            </div>
+            <div className="truncate text-[11px] opacity-85">
+              {offlineList.map((it) => it.label).join('、')}
+            </div>
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() =>
+                runAction((s) => ({
+                  spec: removeOfflineItems(s, new Set(offlineList.map((i) => i.key))),
+                  select: null,
+                  message: '已移除离线素材',
+                }))
+              }
+              className="!h-6 !text-[11px]"
+            >
+              一键移除离线片段
+            </Button>
+          </div>
+        )}
+
+        {updatedList.length > 0 && (
+          <div className="flex items-center justify-between gap-2 rounded-[10px] border border-warn/35 bg-warn/10 px-2.5 py-2 text-[11px] text-warn">
+            <span>{updatedList.length} 处源节点已更新版本</span>
+            <button
+              type="button"
+              onClick={() =>
+                runAction((s) => ({
+                  spec: realignUpdatedRefs(s, resolveMedia),
+                  message: '已对齐全部更新素材',
+                }))
+              }
+              className="shrink-0 font-semibold underline cursor-pointer"
+            >
+              全部对齐
+            </button>
+          </div>
+        )}
+
+        {/* Primary Render Action & Live Job Progress */}
+        {renderBusy ? (
+          <div className="space-y-2 rounded-[10px] border border-accent/35 bg-accent-soft/45 p-2.5">
+            <div className="flex items-center justify-between text-[12px]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                {renderJob?.stage || '正在提交渲染任务…'}
+              </span>
+              <span className="font-mono text-[11px] font-semibold text-accent tabular-nums">
+                {Math.round(renderJob?.progress ?? 0)}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-control">
+              <div
+                style={{ width: `${clamp(renderJob?.progress ?? 6, 4, 100)}%` }}
+                className="h-full rounded-full bg-accent transition-[width] duration-300"
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-fg-faint">
+              <span>后台零模型费用渲染 · 关闭窗口不中断</span>
+              <button
+                type="button"
+                onClick={onCancelRender}
+                disabled={renderStarting}
+                className="font-medium text-danger hover:underline cursor-pointer"
+              >
+                取消渲染
+              </button>
+            </div>
+          </div>
+        ) : (
+          <Button
+            variant="primary"
+            size="md"
+            className="w-full"
+            disabled={!isAuthenticated || !canvasId || spec.video_clips.length === 0 || offlineList.length > 0}
+            onClick={onStartRender}
+            icon={<Download className="h-4 w-4" />}
+          >
+            渲染导出成片 MP4（{spec.resolution.toUpperCase()}）
+          </Button>
+        )}
+
+        {/* Render Result & Deterministic QC Report */}
+        {renderJob?.status === 'done' && renderJob.result?.url && (
+          <div className="space-y-2 rounded-[10px] border border-ok/35 bg-ok/10 p-2.5 text-[12px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-ok">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                成片渲染完成
+              </span>
+              {renderJob.result.duration_sec ? (
+                <span className="font-mono text-[11px] text-fg-muted tabular-nums">
+                  {round2(renderJob.result.duration_sec)}s · {renderJob.result.width}×{renderJob.result.height}
+                </span>
+              ) : null}
+            </div>
+
+            {renderJob.result.spec_overwritten === false && renderJob.result.base_revision != null && (
+              <div className="rounded-[6px] bg-panel/80 px-2 py-1 text-[11px] text-fg-muted">
+                成片基于 r{renderJob.result.base_revision} 生成，已追加为历史版本，当前更新的草稿未被覆盖。
+              </div>
+            )}
+
+            {renderJob.result.qc && (
+              <div className="space-y-0.5 text-[11px] text-fg-muted">
+                {typeof renderJob.result.qc.clip_count_clipped === 'number' &&
+                  renderJob.result.qc.clip_count_clipped > 0 && (
+                    <div className="text-warn">
+                      音频限幅器已自动保护 {renderJob.result.qc.clip_count_clipped} 处峰值过载
+                    </div>
+                  )}
+                {Array.isArray(renderJob.result.qc.unexpected_silences) &&
+                  renderJob.result.qc.unexpected_silences.length > 0 && (
+                    <div className="text-warn">
+                      自检提示：检测到 {renderJob.result.qc.unexpected_silences.length} 段超过 2s 的静音区间
+                    </div>
+                  )}
+                {Array.isArray(renderJob.result.qc.warnings) &&
+                  renderJob.result.qc.warnings.slice(0, 2).map((w, i) => (
+                    <div key={i} className="text-fg-faint">
+                      · {w}
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <a
+                href={renderJob.result.url}
+                download={`${sanitizeFileBase(timelineTitle || canvasTitle, '成片')}.mp4`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg hover:bg-cta-hover"
+              >
+                <Download className="h-3.5 w-3.5" />
+                下载 MP4
+              </a>
+              {renderJob.result.node_id && onLocateNodeOnCanvas && (
+                <Button
+                  size="sm"
+                  onClick={() => onLocateNodeOnCanvas(renderJob.result!.node_id!)}
+                  icon={<Crosshair className="h-3.5 w-3.5" />}
+                >
+                  画布定位
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {renderJob?.status === 'failed' && renderJob.error && (
+          <div className="rounded-[10px] border border-danger/35 bg-danger/10 px-2.5 py-2 text-[11px] text-danger">
+            渲染失败：{renderJob.error}
+          </div>
+        )}
+
+        {/* Secondary Exports: SRT, FCPXML Bundle ZIP, Storyboard PDF & Markdown */}
+        <div className="space-y-2 border-t border-line pt-2.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-fg-muted">
+            <span>专业协同与分镜单导出</span>
+            <button
+              type="button"
+              onClick={() => setSrtImportOpen((v) => !v)}
+              className="text-accent hover:underline cursor-pointer"
+            >
+              {srtImportOpen ? '收起导入' : '粘贴导入 SRT'}
+            </button>
+          </div>
+
+          {srtImportOpen && (
+            <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2">
+              <Textarea
+                rows={3}
+                value={srtDraft}
+                onChange={(e) => setSrtDraft(e.target.value)}
+                placeholder={'粘贴标准 SRT 字幕文本，例如：\n1\n00:00:00,200 --> 00:00:03,200\n第一句台词'}
+                className="!px-2 !py-1.5 !text-[11px]"
+              />
+              <div className="flex justify-end gap-1.5">
+                <Button size="sm" variant="ghost" onClick={() => setSrtImportOpen(false)}>
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={!srtDraft.trim() || spec.video_clips.length === 0}
+                  onClick={() => {
+                    const ok = runAction((s) => {
+                      const cues = parseSrtToCues(
+                        srtDraft,
+                        layout.total_duration_sec,
+                        layout,
+                        collectAllIds(s),
+                      );
+                      if (cues.length === 0) return { error: '未能解析出有效的时间码字幕' };
+                      return {
+                        spec: {
+                          ...s,
+                          subtitle: {
+                            enabled: true,
+                            source_node_id: null,
+                            style_preset: s.subtitle?.style_preset ?? 'cinema_clean',
+                            cues,
+                          },
+                        },
+                        select: { kind: 'cue', id: cues[0].id },
+                        message: `已导入 ${cues.length} 条 SRT 字幕`,
+                      };
+                    });
+                    if (ok) {
+                      setSrtDraft('');
+                      setSrtImportOpen(false);
+                    }
+                  }}
+                >
+                  解析上轨
+                </Button>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <Button
+              size="sm"
+              loading={exportingSrt}
+              disabled={(spec.subtitle?.cues.length ?? 0) === 0}
+              onClick={() => void handleExportSrt()}
+              icon={<Captions className="h-3.5 w-3.5" />}
+            >
+              导出 SRT 字幕
+            </Button>
+            <Button
+              size="sm"
+              loading={bundleStarting}
+              disabled={!isAuthenticated || !canvasId || spec.video_clips.length === 0 || bundleBusy}
+              onClick={() => void handleExportBundle()}
+              icon={<Archive className="h-3.5 w-3.5" />}
+              title="导出 FCPXML 1.10 + 本地化媒体 + SRT 工程包（原生兼容 DaVinci Resolve / Final Cut Pro）"
+            >
+              {bundleBusy ? `打包中 ${Math.round(bundleJob?.progress ?? 0)}%` : '工程包 ZIP'}
+            </Button>
+            <Button
+              size="sm"
+              loading={preparingPdf}
+              disabled={spec.video_clips.length === 0}
+              onClick={() => void handleExportPdf()}
+              icon={<Printer className="h-3.5 w-3.5" />}
+              title="生成高清图文分镜脚本打印页（可另存为 PDF）"
+            >
+              分镜脚本 PDF
+            </Button>
+            <Button
+              size="sm"
+              disabled={spec.video_clips.length === 0}
+              onClick={handleExportMarkdown}
+              icon={<FileText className="h-3.5 w-3.5" />}
+            >
+              分镜单 MD
+            </Button>
+          </div>
+
+          {bundleBusy && bundleJob && (
+            <div className="flex items-center justify-between rounded-[8px] border border-line bg-control/45 px-2.5 py-1.5 text-[11px] text-fg-muted">
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                {bundleJob.stage || '正在打包 FCPXML 与源媒体…'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCancelBundle()}
+                className="text-danger hover:underline cursor-pointer"
+              >
+                <X className="inline h-3 w-3" /> 取消
+              </button>
+            </div>
+          )}
+
+          {bundleJob?.status === 'done' && bundleJob.result?.url && (
+            <div className="flex items-center justify-between rounded-[8px] border border-ok/35 bg-ok/10 px-2.5 py-1.5 text-[11px]">
+              <span className="text-ok">FCPXML 工程包已就绪（Resolve / FCP）</span>
+              <a
+                href={bundleJob.result.url}
+                download={`${sanitizeFileBase(timelineTitle || canvasTitle, 'project')}_fcpxml.zip`}
+                target="_blank"
+                rel="noreferrer"
+                className="font-semibold text-accent hover:underline"
+              >
+                下载 ZIP
+              </a>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const hasSelectedClip = Boolean(
+    selectedVideo || selectedVoice || selectedSfx || selectedCue || selectedBgm,
+  );
+
+  return (
+    <aside className="flex min-h-0 w-full flex-col overflow-hidden rounded-[12px] border border-line bg-panel">
+      <div className="shrink-0 border-b border-line p-1.5">
+        <SegmentedControl<InspectorTab>
+          size="sm"
+          fullWidth
+          value={tab}
+          onChange={onTabChange}
+          options={[
+            {
+              value: 'clip',
+              label: '片段属性',
+              icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+            },
+            {
+              value: 'export',
+              label: renderBusy ? `成片导出 (${Math.round(renderJob?.progress ?? 0)}%)` : '成片导出',
+              icon: renderBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              ),
+            },
+          ]}
+        />
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        {tab === 'export' ? (
+          renderExportPanel()
+        ) : hasSelectedClip ? (
+          selectedVideo ? (
+            renderVideoInspector()
+          ) : selectedVoice ? (
+            renderAudioInspector('voice')
+          ) : selectedSfx ? (
+            renderAudioInspector('sfx')
+          ) : selectedBgm ? (
+            renderBgmInspector()
+          ) : (
+            renderCueInspector()
+          )
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-2 py-8 text-center">
+            <SlidersHorizontal className="h-6 w-6 text-fg-faint" />
+            <div className="text-[12px] font-medium text-fg-muted">未选中轨道片段</div>
+            <p className="max-w-[210px] text-[11px] leading-relaxed text-fg-faint">
+              点击下方时间轴上的镜头、配音、音效、配乐或字幕可微调参数；也可切到「成片导出」渲染出片。
+            </p>
+            <Button size="sm" onClick={() => onTabChange('export')}>
+              前往成片导出
+            </Button>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

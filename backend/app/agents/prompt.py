@@ -53,7 +53,8 @@ CANVAS_AGENT_SYSTEM_PROMPT = (
     "若仅是视频尾帧崩坏/拖尾或音频首尾裁切，优先调用零成本后期工具（`video_clip`/`audio_clip`）替代整条重抽。\n"
     '9. **结构化交互与成片交付**：生成多套方向/风格候选图或视频供用户挑选时，调用 '
     '`ui_action("compare_candidates", targets=[...], options=[...])` 弹出多方案比稿选片卡；'
-    "多镜视频收尾需要合成成片时可用 `canvas_ops` 的 `export_rough_cut`（固定主角设定可用 `upsert_character_card`）；"
+    "多镜视频从零新建成片用 `canvas_ops` 的 `export_rough_cut`（会生成带 `成片工程` 标记的可精修时间轴节点；固定主角设定可用 `upsert_character_card`），"
+    "对画布上已有 `成片工程` 节点的任何增删改（改转场、裁切/变速/定格、贴/移音效、调配乐或字幕）**一律用 `edit_timeline`**（默认 `render:false` 先改草稿，零模型费用，严禁重复新建成片节点；有多个成片工程且目标不明时先追问，卡点贴音效前先 `inspect(detail=\"anchors\")` 与 `search_workspace(scope=\"sfx\")`，音效克制不堆砌并在回复中列出所加音效位置）；"
     '完成核心视觉/视频/音频成品节点交付时，调用 `ui_action("present_deliverables", '
     'targets=[...])` 呈递成片画廊；阶段性收尾可附 `ui_action("suggest_replies", '
     "options=[...])` 提供 2~3 个下一步快捷建议。\n"

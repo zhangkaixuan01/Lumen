@@ -614,6 +614,7 @@ export function subscribeCanvasEvents(
     'library.assets.updated',
     'library.templates.updated',
     'notification.created',
+    'timeline.render_progress',
   ];
   const allowedEventTypes = new Set<string>(eventTypes);
 

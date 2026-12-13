@@ -82,6 +82,7 @@ from app.schemas.canvas import (
 )
 from app.services.rough_cut import RoughCutExportRequest, export_storyboard_rough_cut
 from app.services.runtime_snapshot import build_canvas_runtime_snapshot
+from app.services.timeline_spec import strip_timeline_snapshots
 from app.storage import get_storage_provider
 
 __all__ = [
@@ -130,6 +131,14 @@ def _strip_bulky_list_settings(raw_settings: dict[str, Any] | None) -> dict[str,
         for k, v in raw_settings.items()
         if k not in _BULKY_LIST_SETTINGS_KEYS
     }
+
+
+def _strip_canvas_timeline_snapshots(out: CanvasRead) -> CanvasRead:
+    """Strip server-only `versions[*].timeline_spec` snapshots from all `NodeRead` items on `out`."""
+    for nd in out.nodes:
+        if isinstance(nd.output, dict):
+            nd.output = strip_timeline_snapshots(nd.output)
+    return out
 
 
 def _trim_node_output_versions_for_bootstrap(out: CanvasRead) -> None:
@@ -584,7 +593,7 @@ async def list_canvases(
     for c in canvases:
         slim_settings = _strip_bulky_list_settings(c.settings)
         if include_graph:
-            item = CanvasRead.model_validate(c)
+            item = _strip_canvas_timeline_snapshots(CanvasRead.model_validate(c))
             item.settings = slim_settings
             item.threads = threads_by_canvas.get(c.id, [])
         else:
@@ -909,7 +918,7 @@ async def get_canvas(
             select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc())
         )
     ).all()
-    out = CanvasRead.model_validate(canvas)
+    out = _strip_canvas_timeline_snapshots(CanvasRead.model_validate(canvas))
     out.threads = [ThreadRead.model_validate(t) for t in threads]
     await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
     return out
@@ -1514,7 +1523,7 @@ async def export_canvas_rough_cut(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    if payload.save_to_canvas:
+    if payload.effective_save_mode != "export_only":
         canvas = await get_editable_canvas(db, canvas_id, current_user.id)
     else:
         canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
@@ -1549,7 +1558,7 @@ async def get_canvas_bootstrap(
             )
         ).all()
     )
-    out = CanvasRead.model_validate(canvas)
+    out = _strip_canvas_timeline_snapshots(CanvasRead.model_validate(canvas))
     out.threads = [ThreadRead.model_validate(t) for t in threads]
     await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
 
@@ -1823,7 +1832,7 @@ async def update_canvas(
             select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc())
         )
     ).all()
-    out = CanvasRead.model_validate(canvas)
+    out = _strip_canvas_timeline_snapshots(CanvasRead.model_validate(canvas))
     out.threads = [ThreadRead.model_validate(t) for t in threads]
     await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
     return out

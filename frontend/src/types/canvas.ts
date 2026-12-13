@@ -56,6 +56,11 @@ export interface MediaNodeData extends Record<string, unknown> {
   agentName?: string;
   agentColor?: string;
   created_at?: string;
+  /**
+   * Raw `config.timeline_spec` (TimelineSpec v1) of a Timeline Studio video node.
+   * Only present on 成片工程 / timeline draft nodes; versions' snapshots stay server-side.
+   */
+  timelineSpec?: Record<string, unknown> | null;
   output?: {
     asset_id?: string;
     text?: string;
@@ -661,7 +666,8 @@ export type EventType =
   | 'canvas.settings.updated'
   | 'library.assets.updated'
   | 'library.templates.updated'
-  | 'notification.created';
+  | 'notification.created'
+  | 'timeline.render_progress';
 
 export type CanvasEventType = EventType;
 

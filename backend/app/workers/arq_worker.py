@@ -60,6 +60,11 @@ from app.orchestration.lease import (
     pop_run_messages_checkpoint_meta,
 )
 from app.providers.registry import close_cached_registries, get_model_registry
+from app.services.timeline_jobs import (
+    cleanup_expired_timeline_previews,
+    export_timeline_bundle_job,
+    render_timeline_job,
+)
 from app.services.usage_audit import audit_scope, drain_pending_audit_tasks
 from app.storage import get_storage_provider
 from app.storage.base import aclose_shared_mirror_http_client
@@ -96,6 +101,16 @@ async def cron_recover_orphaned_work(ctx: dict[str, Any]) -> None:
             await recover_orphaned_work()
     except Exception:
         pass
+
+
+async def cron_cleanup_timeline_previews(ctx: dict[str, Any]) -> dict[str, int]:
+    """Hourly sweep deleting >24h 480p timeline preview MP4s & bundle ZIPs tracked in `timeline:previews`."""
+    _ = ctx
+    try:
+        return await cleanup_expired_timeline_previews()
+    except Exception as exc:
+        logger.warning("cron_cleanup_timeline_previews failed: %s", exc)
+        return {"deleted": 0, "failed": 0}
 
 
 async def _close_storage_provider() -> None:
@@ -658,9 +673,12 @@ class WorkerSettings:
         arq.func(job_execute_generation_task, max_tries=240),
         arq.func(job_execute_node_direct, max_tries=1),
         arq.func(job_run_eval, max_tries=1, timeout=7200),
+        arq.func(render_timeline_job, max_tries=1),
+        arq.func(export_timeline_bundle_job, max_tries=1),
     ]
     cron_jobs = [
         cron(cron_recover_orphaned_work, second={10, 55}),
+        cron(cron_cleanup_timeline_previews, minute=15, second=30),
     ]
     on_startup = on_worker_startup
     on_shutdown = on_worker_shutdown

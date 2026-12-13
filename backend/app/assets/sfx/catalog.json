@@ -1,0 +1,630 @@
+{
+  "version": 1,
+  "generator": "backend/scripts/generate_builtin_sfx.py",
+  "license": "generated-internal",
+  "items": [
+    {
+      "sfx_id": "whoosh_fast_01",
+      "title": "快速呼啸",
+      "category": "transition",
+      "duration_sec": 0.8,
+      "tags": [
+        "呼啸",
+        "转场",
+        "快速",
+        "嗖",
+        "whoosh",
+        "swoosh",
+        "fast",
+        "transition"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "whoosh_fast_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -14.7,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -3.3
+      }
+    },
+    {
+      "sfx_id": "whoosh_slow_01",
+      "title": "慢速呼啸",
+      "category": "transition",
+      "duration_sec": 1.8,
+      "tags": [
+        "呼啸",
+        "转场",
+        "慢速",
+        "whoosh",
+        "slow",
+        "pass by",
+        "transition"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "whoosh_slow_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -16.0,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -4.8
+      }
+    },
+    {
+      "sfx_id": "air_sweep_01",
+      "title": "空气扫频",
+      "category": "transition",
+      "duration_sec": 1.3,
+      "tags": [
+        "空气",
+        "扫频",
+        "转场",
+        "air",
+        "sweep",
+        "swish",
+        "transition"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "air_sweep_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -15.1,
+        "momentary_max_lufs": -12.2,
+        "true_peak_db": -4.6
+      }
+    },
+    {
+      "sfx_id": "reverse_suck_01",
+      "title": "反转吸气",
+      "category": "transition",
+      "duration_sec": 1.1,
+      "tags": [
+        "反转",
+        "吸气",
+        "倒放",
+        "蓄力",
+        "reverse",
+        "suck",
+        "swell",
+        "transition"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "reverse_suck_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -15.8,
+        "momentary_max_lufs": -13.0,
+        "true_peak_db": -1.1
+      }
+    },
+    {
+      "sfx_id": "flash_cut_01",
+      "title": "闪切",
+      "category": "transition",
+      "duration_sec": 0.4,
+      "tags": [
+        "闪切",
+        "快切",
+        "嗖",
+        "flash",
+        "cut",
+        "swipe",
+        "zip",
+        "transition"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "flash_cut_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -16.3,
+        "momentary_max_lufs": -13.8,
+        "true_peak_db": -0.6
+      }
+    },
+    {
+      "sfx_id": "low_sweep_01",
+      "title": "低频扫过",
+      "category": "transition",
+      "duration_sec": 1.6,
+      "tags": [
+        "低频",
+        "扫过",
+        "低音",
+        "转场",
+        "low",
+        "bass",
+        "sweep",
+        "sub",
+        "transition"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "low_sweep_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -15.5,
+        "momentary_max_lufs": -12.5,
+        "true_peak_db": -7.2
+      }
+    },
+    {
+      "sfx_id": "boom_low_01",
+      "title": "低频 Boom",
+      "category": "impact",
+      "duration_sec": 2.6,
+      "tags": [
+        "低频",
+        "轰",
+        "爆",
+        "冲击",
+        "boom",
+        "sub",
+        "impact",
+        "cinematic"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "boom_low_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -19.1,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -5.1
+      }
+    },
+    {
+      "sfx_id": "hit_heavy_01",
+      "title": "重击 Hit",
+      "category": "impact",
+      "duration_sec": 1.6,
+      "tags": [
+        "重击",
+        "打击",
+        "冲击",
+        "砰",
+        "hit",
+        "punch",
+        "impact",
+        "heavy"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "hit_heavy_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -17.0,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -3.5
+      }
+    },
+    {
+      "sfx_id": "drop_dive_01",
+      "title": "下潜 Drop",
+      "category": "impact",
+      "duration_sec": 2.2,
+      "tags": [
+        "下潜",
+        "下坠",
+        "降调",
+        "drop",
+        "dive",
+        "down",
+        "impact"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "drop_dive_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -14.0,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -5.0
+      }
+    },
+    {
+      "sfx_id": "knock_short_01",
+      "title": "短促敲击",
+      "category": "impact",
+      "duration_sec": 0.45,
+      "tags": [
+        "敲击",
+        "敲门",
+        "木头",
+        "咚",
+        "knock",
+        "tap",
+        "wood",
+        "impact"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "knock_short_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -19.6,
+        "momentary_max_lufs": -16.8,
+        "true_peak_db": -1.5
+      }
+    },
+    {
+      "sfx_id": "metal_ting_01",
+      "title": "金属叮",
+      "category": "impact",
+      "duration_sec": 2.2,
+      "tags": [
+        "金属",
+        "叮",
+        "铃",
+        "ting",
+        "metal",
+        "ding",
+        "bell",
+        "impact"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "metal_ting_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -18.2,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -6.4
+      }
+    },
+    {
+      "sfx_id": "riser_2s_01",
+      "title": "2 秒拉升",
+      "category": "riser",
+      "duration_sec": 2.1,
+      "tags": [
+        "拉升",
+        "上升",
+        "蓄力",
+        "紧张",
+        "riser",
+        "rise",
+        "build up",
+        "2s"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "riser_2s_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -16.7,
+        "momentary_max_lufs": -12.9,
+        "true_peak_db": -6.2
+      }
+    },
+    {
+      "sfx_id": "riser_4s_01",
+      "title": "4 秒拉升",
+      "category": "riser",
+      "duration_sec": 4.2,
+      "tags": [
+        "拉升",
+        "上升",
+        "蓄力",
+        "铺垫",
+        "riser",
+        "rise",
+        "build up",
+        "4s"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "riser_4s_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -17.1,
+        "momentary_max_lufs": -12.8,
+        "true_peak_db": -5.5
+      }
+    },
+    {
+      "sfx_id": "heartbeat_accel_01",
+      "title": "心跳加速",
+      "category": "riser",
+      "duration_sec": 4.5,
+      "tags": [
+        "心跳",
+        "加速",
+        "紧张",
+        "悬疑",
+        "heartbeat",
+        "pulse",
+        "tension",
+        "accelerate"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "heartbeat_accel_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -14.7,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -1.8
+      }
+    },
+    {
+      "sfx_id": "tension_high_01",
+      "title": "高频张力",
+      "category": "riser",
+      "duration_sec": 3.2,
+      "tags": [
+        "高频",
+        "张力",
+        "紧张",
+        "耳鸣",
+        "tension",
+        "high",
+        "suspense",
+        "drone"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "tension_high_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -16.5,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -5.8
+      }
+    },
+    {
+      "sfx_id": "ui_pop_01",
+      "title": "Pop 弹出",
+      "category": "ui",
+      "duration_sec": 0.18,
+      "tags": [
+        "弹出",
+        "泡泡",
+        "啵",
+        "pop",
+        "bubble",
+        "ui"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "ui_pop_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -16.0,
+        "momentary_max_lufs": -16.0,
+        "true_peak_db": -3.4
+      }
+    },
+    {
+      "sfx_id": "ui_click_01",
+      "title": "轻点击",
+      "category": "ui",
+      "duration_sec": 0.1,
+      "tags": [
+        "点击",
+        "按键",
+        "咔哒",
+        "click",
+        "tap",
+        "button",
+        "ui"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "ui_click_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -24.1,
+        "momentary_max_lufs": -24.1,
+        "true_peak_db": -3.3
+      }
+    },
+    {
+      "sfx_id": "ui_subtitle_pop_01",
+      "title": "字幕弹出",
+      "category": "ui",
+      "duration_sec": 0.32,
+      "tags": [
+        "字幕",
+        "弹出",
+        "文字",
+        "标题",
+        "subtitle",
+        "caption",
+        "text",
+        "pop",
+        "ui"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "ui_subtitle_pop_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -17.3,
+        "momentary_max_lufs": -15.4,
+        "true_peak_db": -5.7
+      }
+    },
+    {
+      "sfx_id": "ui_notify_01",
+      "title": "提示音",
+      "category": "ui",
+      "duration_sec": 0.9,
+      "tags": [
+        "提示",
+        "通知",
+        "叮咚",
+        "notify",
+        "notification",
+        "chime",
+        "alert",
+        "ui"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "ui_notify_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -18.9,
+        "momentary_max_lufs": -15.5,
+        "true_peak_db": -9.7
+      }
+    },
+    {
+      "sfx_id": "ui_confirm_01",
+      "title": "确认音",
+      "category": "ui",
+      "duration_sec": 0.55,
+      "tags": [
+        "确认",
+        "成功",
+        "完成",
+        "confirm",
+        "success",
+        "ok",
+        "ui"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "ui_confirm_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -18.3,
+        "momentary_max_lufs": -15.4,
+        "true_peak_db": -6.9
+      }
+    },
+    {
+      "sfx_id": "shimmer_01",
+      "title": "Shimmer 闪光",
+      "category": "accent",
+      "duration_sec": 2.8,
+      "tags": [
+        "闪光",
+        "闪耀",
+        "魔法",
+        "亮晶晶",
+        "shimmer",
+        "sparkle",
+        "magic",
+        "glitter"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "shimmer_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -15.2,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -5.0
+      }
+    },
+    {
+      "sfx_id": "stinger_suspense_01",
+      "title": "悬疑 Stinger",
+      "category": "accent",
+      "duration_sec": 3.0,
+      "tags": [
+        "悬疑",
+        "惊悚",
+        "反转",
+        "紧张",
+        "stinger",
+        "suspense",
+        "horror",
+        "reveal"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "stinger_suspense_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -18.8,
+        "momentary_max_lufs": -12.4,
+        "true_peak_db": -3.2
+      }
+    },
+    {
+      "sfx_id": "glide_01",
+      "title": "滑音",
+      "category": "accent",
+      "duration_sec": 1.1,
+      "tags": [
+        "滑音",
+        "上滑",
+        "滑哨",
+        "俏皮",
+        "glide",
+        "slide",
+        "whistle",
+        "cartoon"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "glide_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -14.0,
+        "momentary_max_lufs": -12.5,
+        "true_peak_db": -7.6
+      }
+    },
+    {
+      "sfx_id": "amb_wind_01",
+      "title": "风声底床",
+      "category": "ambience",
+      "duration_sec": 10.0,
+      "tags": [
+        "风声",
+        "风",
+        "户外",
+        "底床",
+        "环境",
+        "wind",
+        "outdoor",
+        "ambience",
+        "loop"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "amb_wind_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -18.4,
+        "momentary_max_lufs": -14.5,
+        "true_peak_db": -5.2
+      }
+    },
+    {
+      "sfx_id": "amb_room_tone_01",
+      "title": "室内底噪",
+      "category": "ambience",
+      "duration_sec": 10.0,
+      "tags": [
+        "室内",
+        "底噪",
+        "房间",
+        "安静",
+        "环境",
+        "room tone",
+        "indoor",
+        "ambience",
+        "loop"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "amb_room_tone_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -18.4,
+        "momentary_max_lufs": -17.6,
+        "true_peak_db": -7.6
+      }
+    },
+    {
+      "sfx_id": "amb_scifi_hum_01",
+      "title": "科幻嗡鸣",
+      "category": "ambience",
+      "duration_sec": 10.0,
+      "tags": [
+        "科幻",
+        "嗡鸣",
+        "飞船",
+        "机械",
+        "环境",
+        "sci-fi",
+        "hum",
+        "drone",
+        "ambience",
+        "loop"
+      ],
+      "quality_tier": "synth_good",
+      "filename": "amb_scifi_hum_01.mp3",
+      "license": "generated-internal",
+      "loudness": {
+        "integrated_lufs": -18.4,
+        "momentary_max_lufs": -15.0,
+        "true_peak_db": -8.6
+      }
+    }
+  ]
+}

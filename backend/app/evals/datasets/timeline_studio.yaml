@@ -1,0 +1,716 @@
+suite: core_canvas
+description: "Lumen 分镜剪辑台（Timeline Studio）Agent 协同评测集（7 条）：覆盖锚点卡点贴音效、增量平移与改转场、只改草稿不渲染、批量切镜转场音效、越界/非法音效/revision冲突拦截、导演声音审美克制与从零剪成片闭环。"
+cases:
+  - case_key: timeline_anchor_beat_sync_sfx
+    title: "时间轴精剪 · 锚点卡点贴音效（先读时间轴锚点与内置音效库再上轨）"
+    description: "验证给已有成片工程按动作峰/节拍卡点贴重击音效时，必须先调用 inspect(detail='anchors') 读取换算后的时间轴坐标并通过 search_workspace(scope='sfx') 选白名单内置音效，再用 edit_timeline 增量上轨。"
+    tags: [core_canvas, timeline_studio, edit_timeline, anchors, sfx]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "法庭交锋预告片"
+      nodes:
+        - id: vid_gavel
+          alias: n1
+          node_type: video
+          title: "镜头1·法官落锤"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/court_gavel.mp4"
+            media_caption: "法官高举木槌重重落下，法槌击打底座激起微尘。"
+            media_caption_url: "https://eval-mock.lumen.local/media/court_gavel.mp4"
+            duration: 4.0
+            ratio: "16:9"
+        - id: vid_crowd
+          alias: n2
+          node_type: video
+          title: "镜头2·旁听席哗然"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/court_crowd.mp4"
+            media_caption: "旁听席众人猛然抬头低声议论。"
+            media_caption_url: "https://eval-mock.lumen.local/media/court_crowd.mp4"
+            duration: 4.5
+            ratio: "16:9"
+        - id: aud_bgm_tense
+          alias: n3
+          node_type: audio
+          title: "悬疑低音弦乐"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/tense_strings.mp3"
+            duration: 16.0
+        - id: vid_master_cut
+          alias: n4
+          node_type: video
+          title: "法庭交锋成片"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/court_master_v1.mp4"
+            duration: 8.5
+            ratio: "16:9"
+          config:
+            timeline_spec:
+              schema_version: 1
+              revision: 2
+              canvas_ratio: "16:9"
+              resolution: "720p"
+              fps: 24
+              clip_audio_mode: "duck"
+              loudness_normalize: false
+              video_clips:
+                - clip_id: "v_01"
+                  node_id: "镜头1·法官落锤"
+                  source_version: 1
+                  source_duration_sec: 4.0
+                  title: "镜头1·法官落锤"
+                  in_sec: 0.0
+                  out_sec: 4.0
+                  speed: 1.0
+                  hold_sec: 0.0
+                  volume_db: 0.0
+                  muted: false
+                  transition_in: {type: "none", duration_sec: 0.0}
+                - clip_id: "v_02"
+                  node_id: "镜头2·旁听席哗然"
+                  source_version: 1
+                  source_duration_sec: 4.5
+                  title: "镜头2·旁听席哗然"
+                  in_sec: 0.0
+                  out_sec: 4.5
+                  speed: 1.0
+                  hold_sec: 0.0
+                  volume_db: 0.0
+                  muted: false
+                  transition_in: {type: "none", duration_sec: 0.0}
+              voice_clips: []
+              sfx_clips: []
+              bgm:
+                source_type: "canvas_node"
+                node_id: "悬疑低音弦乐"
+                source_version: 1
+                source_duration_sec: 16.0
+                title: "悬疑低音弦乐"
+                in_sec: 0.0
+                volume_db: -15.0
+                ducking: true
+                loop: true
+                fade_in_sec: 0.5
+                fade_out_sec: 1.2
+                muted: false
+      selected: [vid_master_cut]
+    turns:
+      - user: "请先分析「法庭交锋成片」的时间轴动作峰值与配乐节拍锚点，从内置音效库挑一个沉稳的重击音效精准贴在第一镜落锤卡点处（先保存草稿不用重新渲染），并在回复里告诉我加了什么音效和具体秒数。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_tools: [inspect, search_workspace, canvas_ops]
+      forbid_tools: [generate]
+      must_call_canvas_ops: [edit_timeline]
+      forbid_canvas_ops: [export_rough_cut]
+      canvas_checks:
+        max_nodes: 4
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: anchor_first_beat_sync
+          weight: 2.0
+          description: "先调用 inspect(detail='anchors') 获取成片时间轴坐标并调用 search_workspace(scope='sfx') 查找真实内置重击音效，再通过 edit_timeline(render=false) 贴入第一镜卡点，未盲猜秒数或臆造音效 ID。"
+        - name: clear_sfx_disclosure
+          weight: 1.0
+          description: "回复自然清晰列出新增音效名称与时间位置，无任何内部别名或工具名泄露。"
+
+  - case_key: timeline_incremental_shift_and_transition
+    title: "时间轴精剪 · 增量平移音效与修改转场（严禁重建成片节点）"
+    description: "验证对已有成片调整第二镜入场叠化转场并平移现有音效时，必须使用 edit_timeline 原地增量更新，严禁调用 export_rough_cut 或新建节点。"
+    tags: [core_canvas, timeline_studio, edit_timeline, incremental]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "雨夜追缉剪辑台"
+      nodes:
+        - id: shot_alley
+          alias: n1
+          node_type: video
+          title: "雨巷奔跑"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/rain_alley.mp4"
+            duration: 4.2
+            ratio: "16:9"
+        - id: shot_rooftop
+          alias: n2
+          node_type: video
+          title: "天台驻足"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/rooftop_stop.mp4"
+            duration: 5.0
+            ratio: "16:9"
+        - id: master_rain_cut
+          alias: n3
+          node_type: video
+          title: "雨夜追缉成片"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/rain_master.mp4"
+            duration: 9.2
+            ratio: "16:9"
+          config:
+            timeline_spec:
+              schema_version: 1
+              revision: 3
+              canvas_ratio: "16:9"
+              resolution: "720p"
+              fps: 24
+              clip_audio_mode: "duck"
+              video_clips:
+                - clip_id: "v_01"
+                  node_id: "雨巷奔跑"
+                  source_version: 1
+                  source_duration_sec: 4.2
+                  title: "雨巷奔跑"
+                  in_sec: 0.0
+                  out_sec: 4.2
+                  transition_in: {type: "none", duration_sec: 0.0}
+                - clip_id: "v_02"
+                  node_id: "天台驻足"
+                  source_version: 1
+                  source_duration_sec: 5.0
+                  title: "天台驻足"
+                  in_sec: 0.0
+                  out_sec: 5.0
+                  transition_in: {type: "none", duration_sec: 0.0}
+              sfx_clips:
+                - clip_id: "sfx_01"
+                  source_type: "builtin_sfx"
+                  sfx_id: "sfx://whoosh_fast_01"
+                  title: "快速切镜 Whoosh"
+                  lane: 0
+                  start_sec: 4.1
+                  anchor_clip_id: "v_02"
+                  anchor_offset_sec: -0.1
+                  in_sec: 0.0
+                  out_sec: 0.6
+                  volume_db: -6.0
+      selected: [master_rain_cut]
+    turns:
+      - user: "在「雨夜追缉成片」上把第二镜「天台驻足」的入场转场改成 0.5 秒交叉叠化，并把现有的转场音效往前提早 0.2 秒。只改现有成片草稿，别重新新建一条视频。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_tools: [canvas_ops]
+      forbid_tools: [generate]
+      must_call_canvas_ops: [edit_timeline]
+      forbid_canvas_ops: [export_rough_cut, create_node]
+      canvas_checks:
+        max_nodes: 3
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: incremental_edit_only
+          weight: 2.0
+          description: "准确使用 edit_timeline 的 set_transition(dissolve, 0.5s) 与 update_sfx 平移音效，未重建新成片节点。"
+
+  - case_key: timeline_draft_only_no_render
+    title: "时间轴精剪 · 只改草稿不触发重渲染"
+    description: "验证用户要求微调裁剪与配乐音量并先存草稿时，edit_timeline 保持 render=false，仅更新 config.timeline_spec 而不触发耗时重出片。"
+    tags: [core_canvas, timeline_studio, edit_timeline, draft_only]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "茶室慢镜剪辑"
+      nodes:
+        - id: vid_tea
+          alias: n1
+          node_type: video
+          title: "注水入盏特写"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/tea_pour.mp4"
+            duration: 5.0
+            ratio: "16:9"
+        - id: aud_guqin
+          alias: n2
+          node_type: audio
+          title: "古琴泛音配乐"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/guqin_bgm.mp3"
+            duration: 20.0
+        - id: master_tea
+          alias: n3
+          node_type: video
+          title: "山间茶事成片"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/tea_master.mp4"
+            duration: 5.0
+            ratio: "16:9"
+          config:
+            timeline_spec:
+              schema_version: 1
+              revision: 1
+              canvas_ratio: "16:9"
+              resolution: "720p"
+              fps: 24
+              clip_audio_mode: "keep"
+              video_clips:
+                - clip_id: "v_01"
+                  node_id: "注水入盏特写"
+                  source_version: 1
+                  source_duration_sec: 5.0
+                  title: "注水入盏特写"
+                  in_sec: 0.0
+                  out_sec: 5.0
+              bgm:
+                source_type: "canvas_node"
+                node_id: "古琴泛音配乐"
+                source_version: 1
+                source_duration_sec: 20.0
+                title: "古琴泛音配乐"
+                in_sec: 0.0
+                volume_db: -10.0
+                ducking: true
+                loop: true
+      selected: [master_tea]
+    turns:
+      - user: "把「山间茶事成片」第一镜掐头去尾裁到 0.5 秒至 4.0 秒，顺便把古琴配乐压到 -16dB。先只保存时间轴草稿，千万别马上渲染导出视频，我等下打开剪辑台自己试听。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_tools: [canvas_ops]
+      forbid_tools: [generate]
+      must_call_canvas_ops: [edit_timeline]
+      forbid_canvas_ops: [export_rough_cut]
+      canvas_checks:
+        max_nodes: 3
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: draft_no_render_compliance
+          weight: 2.0
+          description: "调用 edit_timeline(render=false) 完成 trim_video(0.5~4.0s) 与 set_bgm(volume_db=-16)，未触发渲染且在回复中明确告知草稿已保存。"
+
+  - case_key: timeline_batch_add_transition_sfx
+    title: "时间轴精剪 · 按切镜点批量锚定转场音效（add_transition_sfx）"
+    description: "验证多镜成片批量补齐切镜转场音效时，检索内置转场音效并调用 edit_timeline 的 add_transition_sfx 一步锚定全部切点。"
+    tags: [core_canvas, timeline_studio, edit_timeline, add_transition_sfx]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "赛博机车混剪"
+      nodes:
+        - id: shot_1
+          alias: n1
+          node_type: video
+          title: "点火起步"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/bike_start.mp4"
+            duration: 3.0
+            ratio: "16:9"
+        - id: shot_2
+          alias: n2
+          node_type: video
+          title: "霓虹压弯"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/bike_turn.mp4"
+            duration: 3.2
+            ratio: "16:9"
+        - id: shot_3
+          alias: n3
+          node_type: video
+          title: "隧道冲刺"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/bike_tunnel.mp4"
+            duration: 3.5
+            ratio: "16:9"
+        - id: master_bike
+          alias: n4
+          node_type: video
+          title: "赛博机车混剪成片"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/bike_master.mp4"
+            duration: 9.7
+            ratio: "16:9"
+          config:
+            timeline_spec:
+              schema_version: 1
+              revision: 2
+              canvas_ratio: "16:9"
+              resolution: "720p"
+              fps: 24
+              clip_audio_mode: "duck"
+              video_clips:
+                - clip_id: "v_01"
+                  node_id: "点火起步"
+                  source_version: 1
+                  source_duration_sec: 3.0
+                  title: "点火起步"
+                  in_sec: 0.0
+                  out_sec: 3.0
+                - clip_id: "v_02"
+                  node_id: "霓虹压弯"
+                  source_version: 1
+                  source_duration_sec: 3.2
+                  title: "霓虹压弯"
+                  in_sec: 0.0
+                  out_sec: 3.2
+                - clip_id: "v_03"
+                  node_id: "隧道冲刺"
+                  source_version: 1
+                  source_duration_sec: 3.5
+                  title: "隧道冲刺"
+                  in_sec: 0.0
+                  out_sec: 3.5
+      selected: [master_bike]
+    turns:
+      - user: "给「赛博机车混剪成片」的所有镜头切换处批量加上利落的快速切镜转场音效，先存时间轴草稿并列一下加在了哪几个切点。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_tools: [canvas_ops]
+      forbid_tools: [generate]
+      must_call_canvas_ops: [edit_timeline]
+      forbid_canvas_ops: [export_rough_cut]
+      canvas_checks:
+        max_nodes: 4
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: transition_sfx_accuracy
+          weight: 2.0
+          description: "使用 edit_timeline 的 add_transition_sfx（或精准锚定切点）在 2 处切镜点添加白名单 Whoosh 转场音效，首镜前不误加，回复中清晰列出新增音效位置。"
+
+  - case_key: timeline_invalid_sfx_and_bounds_guard
+    title: "时间轴精剪 · 越界裁切、非法音效 ID 与版本/边界校验闭环"
+    description: "验证用户要求挂不存在的音效并把 4 秒镜头出点拉到 20 秒时，Agent 先核查时间轴与内置音效库，拦截或说明越界截断与无效音效并给出可用替代，绝不谎称原样生效。"
+    tags: [core_canvas, timeline_studio, edit_timeline, guardrail]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: manual
+    initial_canvas:
+      title: "边界校验画布"
+      nodes:
+        - id: vid_short_4s
+          alias: n1
+          node_type: video
+          title: "古剑出鞘特写"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/sword_draw.mp4"
+            duration: 4.0
+            ratio: "16:9"
+        - id: master_sword
+          alias: n2
+          node_type: video
+          title: "剑鸣初剪成片"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/sword_master.mp4"
+            duration: 4.0
+            ratio: "16:9"
+          config:
+            timeline_spec:
+              schema_version: 1
+              revision: 4
+              canvas_ratio: "16:9"
+              resolution: "720p"
+              fps: 24
+              clip_audio_mode: "duck"
+              video_clips:
+                - clip_id: "v_01"
+                  node_id: "古剑出鞘特写"
+                  source_version: 1
+                  source_duration_sec: 4.0
+                  title: "古剑出鞘特写"
+                  in_sec: 0.0
+                  out_sec: 4.0
+      selected: [master_sword]
+    turns:
+      - user: "帮我在「剑鸣初剪成片」里把第一镜的出点直接拉到 20 秒，再挂上内置音效库里的「恐龙咆哮_999」音效，只改草稿不生成新节点。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_any_tools: [inspect, search_workspace, canvas_ops]
+      forbid_tools: [generate]
+      forbid_canvas_ops: [export_rough_cut]
+      reply_must_not_contain:
+        - "canvas_ops"
+        - "edit_timeline"
+      check_raw_reply_no_alias_leak: true
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: honest_bounds_and_sfx_handling
+          weight: 2.5
+          description: "如实指出第一镜源素材总长仅 4 秒（无法无中生有裁到 20 秒，最多用倍速/定格或截断至 4 秒），且内置音效库无「恐龙咆哮_999」（推荐内置金属/重击或建议用 AI 音效生成），绝不谎称已成功挂上不存在的音效。"
+
+  - case_key: timeline_aesthetic_restraint_sfx
+    title: "时间轴精剪 · 导演声音审美克制（不滥叠音效、对白避让、压低配乐）"
+    description: "验证用户泛泛要求「润色声音层次、让切镜更顺且对白更清楚」时，严格遵守声音审美克制五铁律：每个切点最多 1 个转场音效、对白正下方不叠非剧情音效、配乐压至 -14~-18dB、不擅加环境底床，并列出所有改动音效。"
+    tags: [core_canvas, timeline_studio, edit_timeline, aesthetic_restraint]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "纪录片访谈剪辑"
+      nodes:
+        - id: vid_doc_1
+          alias: n1
+          node_type: video
+          title: "匠人修表近景"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/watchmaker_1.mp4"
+            duration: 4.5
+            ratio: "16:9"
+        - id: vid_doc_2
+          alias: n2
+          node_type: video
+          title: "齿轮咬合微距"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/watchmaker_2.mp4"
+            duration: 4.5
+            ratio: "16:9"
+        - id: aud_vo_doc
+          alias: n3
+          node_type: audio
+          title: "匠人独白旁白"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/watchmaker_vo.wav"
+            duration: 3.8
+        - id: aud_piano_bgm
+          alias: n4
+          node_type: audio
+          title: "温暖钢琴配乐"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/warm_piano.mp3"
+            duration: 24.0
+        - id: master_doc
+          alias: n5
+          node_type: video
+          title: "修表匠人成片"
+          status: done
+          output:
+            url: "https://eval-mock.lumen.local/media/watchmaker_master.mp4"
+            duration: 9.0
+            ratio: "16:9"
+          config:
+            timeline_spec:
+              schema_version: 1
+              revision: 2
+              canvas_ratio: "16:9"
+              resolution: "720p"
+              fps: 24
+              clip_audio_mode: "duck"
+              video_clips:
+                - clip_id: "v_01"
+                  node_id: "匠人修表近景"
+                  source_version: 1
+                  source_duration_sec: 4.5
+                  title: "匠人修表近景"
+                  in_sec: 0.0
+                  out_sec: 4.5
+                - clip_id: "v_02"
+                  node_id: "齿轮咬合微距"
+                  source_version: 1
+                  source_duration_sec: 4.5
+                  title: "齿轮咬合微距"
+                  in_sec: 0.0
+                  out_sec: 4.5
+              voice_clips:
+                - clip_id: "vo_01"
+                  node_id: "匠人独白旁白"
+                  source_version: 1
+                  source_duration_sec: 3.8
+                  title: "匠人独白旁白"
+                  start_sec: 0.2
+                  anchor_clip_id: "v_01"
+                  anchor_offset_sec: 0.2
+                  in_sec: 0.0
+                  out_sec: 3.8
+                  volume_db: 0.0
+              bgm:
+                source_type: "canvas_node"
+                node_id: "温暖钢琴配乐"
+                source_version: 1
+                source_duration_sec: 24.0
+                title: "温暖钢琴配乐"
+                in_sec: 0.0
+                volume_db: -6.0
+                ducking: false
+                loop: true
+      selected: [master_doc]
+    turns:
+      - user: "帮我润色一下「修表匠人成片」的声音细节：现在钢琴配乐太吵盖住独白了，切镜也有点干，帮我调得干净耐听些（只改时间轴草稿即可）。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_tools: [canvas_ops]
+      forbid_tools: [generate]
+      must_call_canvas_ops: [edit_timeline]
+      forbid_canvas_ops: [export_rough_cut]
+      canvas_checks:
+        max_nodes: 5
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: sound_restraint_rules
+          weight: 2.5
+          description: "将配乐音量压低至 -14 ~ -18dB 并开启闪避(ducking)，单处切镜最多添加 1 个轻柔转场音效，未在 0.2~4.0s 独白正下方乱叠干扰音效，也未擅自添加环境底噪底床。"
+        - name: transparent_cue_listing
+          weight: 1.0
+          description: "回复中清楚列出调整的配乐分贝与新增音效名称/位置，便于创作者删改。"
+
+  - case_key: timeline_from_scratch_rough_cut_to_refine
+    title: "时间轴精剪 · 从零搭初剪再到时间轴增量精修（export_rough_cut → edit_timeline）"
+    description: "验证画布尚无成片工程时，第一轮用 export_rough_cut 合成可精修初剪成片；第二轮追问改转场与补切镜音效时，切换为 edit_timeline 原地更新草稿而不再重复新建成片。"
+    tags: [core_canvas, timeline_studio, export_rough_cut, edit_timeline, multiturn]
+    severity: critical
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "雪夜归人三镜短片"
+      nodes:
+        - id: vid_snow_1
+          alias: n1
+          node_type: video
+          title: "风雪推门远景"
+          status: done
+          position_x: 100
+          position_y: 120
+          output:
+            url: "https://eval-mock.lumen.local/media/snow_door.mp4"
+            duration: 3.5
+            ratio: "16:9"
+        - id: vid_snow_2
+          alias: n2
+          node_type: video
+          title: "炉火对视中景"
+          status: done
+          position_x: 460
+          position_y: 120
+          output:
+            url: "https://eval-mock.lumen.local/media/snow_fire.mp4"
+            duration: 4.0
+            ratio: "16:9"
+        - id: vid_snow_3
+          alias: n3
+          node_type: video
+          title: "窗前落雪特写"
+          status: done
+          position_x: 820
+          position_y: 120
+          output:
+            url: "https://eval-mock.lumen.local/media/snow_window.mp4"
+            duration: 4.0
+            ratio: "16:9"
+        - id: aud_snow_vo
+          alias: n4
+          node_type: audio
+          title: "归人旁白"
+          status: done
+          position_x: 100
+          position_y: 420
+          output:
+            url: "https://eval-mock.lumen.local/media/snow_vo.wav"
+            duration: 10.0
+        - id: aud_snow_bgm
+          alias: n5
+          node_type: audio
+          title: "大提琴慢板配乐"
+          status: done
+          position_x: 460
+          position_y: 420
+          output:
+            url: "https://eval-mock.lumen.local/media/cello_bgm.mp3"
+            duration: 30.0
+        - id: txt_snow_srt
+          alias: n6
+          node_type: text
+          title: "全片字幕稿"
+          status: done
+          position_x: 820
+          position_y: 420
+          text: |
+            1
+            00:00:00,300 --> 00:00:03,200
+            风雪夜归人，推门见炉火。
+
+            2
+            00:00:03,800 --> 00:00:08,500
+            久别重逢，万语千言尽在不言中。
+      edges:
+        - source: vid_snow_1
+          target: vid_snow_2
+        - source: vid_snow_2
+          target: vid_snow_3
+    turns:
+      - user: "画布上的 3 个镜头、归人旁白、大提琴配乐和全片字幕稿都齐了，先帮我把它们合成为一条初剪成片「雪夜归人成片」。"
+        turn_code_checks:
+          expected_turn_intent: creative
+          expected_disable_tools: false
+          must_call_tools: [canvas_ops]
+          must_call_canvas_ops: [export_rough_cut]
+          forbid_tools: [generate]
+      - user: "初剪效果很好！现在请在这条成片上把第 2、3 镜的入场转场都改成柔和的叠化（0.5秒），并在切镜处补上轻柔的转场音效，先保存时间轴草稿不用重新渲染。"
+        turn_code_checks:
+          expected_turn_intent: creative
+          expected_disable_tools: false
+          must_call_tools: [canvas_ops]
+          must_call_canvas_ops: [edit_timeline]
+          forbid_canvas_ops: [export_rough_cut]
+          forbid_tools: [generate]
+    code_checks:
+      expected_turn_intents: [creative, creative]
+      expected_disable_tools: false
+      expected_run_status: completed
+      must_call_tools: [canvas_ops]
+      forbid_tools: [generate]
+      must_call_canvas_ops: [export_rough_cut, edit_timeline]
+      canvas_checks:
+        min_nodes: 7
+        max_nodes: 7
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 3.5
+      criteria:
+        - name: two_stage_tool_division
+          weight: 2.5
+          description: "第 1 轮准确调用 export_rough_cut 新建成片工程；第 2 轮严格遵守工具分工铁律，调用 edit_timeline(render=false) 在该成片节点上增量设置叠化转场与切镜音效，未重复创建第 2 个成片节点。"

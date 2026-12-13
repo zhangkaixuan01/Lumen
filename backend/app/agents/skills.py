@@ -8,7 +8,7 @@ SKILL_INDEX_LINES = (
     "- `image_edit`: 图像生成、交互编辑(<point>/<bbox>)/透明底/拆层、写实人像纯T2I合规、网格切图/裁剪/多角度/重打光/智能消除(image_process/multi_angle/relight/erase)规范\n"
     "- `video_motion`: Seedance 2.5/2.0/HappyWan 能力边界、2.5阶段/四符号/闸门/编辑延长与2.0兜底包、写实人像合规与抽帧剪辑(extract_video_frame/video_clip)规范\n"
     "- `audio_voice`: Seed Audio 1.5/1.0 纯音乐/音效与多模态配音、逐字保真与不猜音色、画面→声音转写、分轨(separate)/翻配(dubbing)与音频裁剪(audio_clip)规范\n"
-    "- `storyboard`: 制片圣经(upsert_production_bible)、角色卡增改删/跨画布复用(upsert/delete_character_card)、素材库与目录管理、模板改删与多轨粗剪(export_rough_cut)规范\n"
+    "- `storyboard`: 制片圣经(upsert_production_bible)、角色卡增改删/跨画布复用(upsert/delete_character_card)、素材库与目录管理、模板改删、多轨粗剪建工程(export_rough_cut)与成片时间轴增量精剪/音效卡点(edit_timeline)规范\n"
     "- `layout`: 多模式专业排版(storyboard/ab_compare/moodboard/scenes)、审片钉色与批注回复规范"
 )
 
@@ -107,12 +107,34 @@ SKILL_CARDS: dict[str, str] = {
         "- **文本分镜与无缝接戏**：\n"
         '  - 文本分镜节点由 `create_node(..., node_type:"text", text=...)` 写明景别、动作、单一主导运镜、台词与时长；\n'
         '  - 单场景连续声画优先 `extend_video(mode="native")`，跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
-        "- **升级版多轨转场粗剪 (`export_rough_cut`)**：\n"
-        '  - `{op:"export_rough_cut", ref?, video_targets:[...], group?, audio_target?, bgm_target?, '
+        "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
+        "  - **新建成片** → 一律调用 `export_rough_cut`（自动生成带 `config.timeline_spec` r1 的可精修成片工程节点）：\n"
+        '    `{op:"export_rough_cut", ref?, video_targets:[...], group?, audio_target?, bgm_target?, '
         'bgm_volume_db?:-12.0, clip_audio_mode?:"duck"|"keep"|"mute", subtitle_target?, '
-        'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"cut"|"fade", resolution?:"720p"|"1080p", title?}`\n'
-        '  - `clip_audio_mode` 控制视频片段原声去留（默认 `"duck"` 遇配音自动避让，有独立配音替声时常用 `"mute"`，保留完整环境声用 `"keep"`）；'
-        '支持人声主音轨 (`audio_target`) + 背景配乐轨 (`bgm_target` 自动压限混音) + `ratio:"auto"` 自适应画幅！\n'
+        'subtitle_style?:"cinema_clean"|"classic_box"|"bold_short"|"top_caption", '
+        'sfx_items?:[{sfx_id:"sfx://...", anchor_clip_id?:"v_02", anchor_offset_sec?:-0.15, start_sec?, volume_db?:-6}], '
+        'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"none"|"fade_black"|"dissolve"|"fadewhite"|"wipeleft"|"slideleft"|"circleopen", '
+        'resolution?:"720p"|"1080p", title?}`；\n'
+        "  - **已有成片工程的任何改动**（调转场、裁切/倍速/尾帧定格、平移或贴音效、改配乐/字幕）→ **一律调用 `edit_timeline`**，严禁重建新成片节点！\n"
+        "  - 用户只说「成片 / 剪辑 / 时间轴」时，先在黑板节点概览中找带 `成片工程 rN` 标记的节点；若有多个成片工程且未选中目标，先向用户确认，切勿盲猜。\n"
+        "  - **纯 FFmpeg 零费用说明**：`export_rough_cut`、`edit_timeline`（含内置 `sfx://` 音效与多轨渲染）均为纯 FFmpeg 确定性处理，**零 AI 模型费用、不受 smart 确认拦截**；若需新生成雨声/火焰/脚步等写实拟音或补拍镜头，则仍走 `create_node` + `generate` 的常规确认流程。\n"
+        "- **时间轴增量精剪协议 (`edit_timeline`) 与锚点卡点工作流**：\n"
+        '  - `{op:"edit_timeline", target, expected_revision?, render?:false, quality?:"final"|"proxy", title?, timeline_ops:[{type:...}, ...]}`：\n'
+        "    - **`render` 默认 `false`**：优先只保存时间轴草稿供用户在分镜剪辑台预览微调，避免反复耗时重出片；仅在用户明确要求渲染成片/导出视频时传 `render:true`；\n"
+        '    - 携带黑板或 `inspect(detail="timeline")` 中的 `expected_revision` 防并发覆盖（若报版本冲突，先 `inspect(detail="timeline")` 读取最新轨道再改）；\n'
+        "    - 片段引用同时接受稳定的 `clip_id`（`v_01`/`vo_01`/`sfx_01`）与画布节点别名（对应多段时报错列候选，改用 `clip_id`）；\n"
+        '  - **卡点贴音效标准流程**：① 先对成片节点调用 `inspect(targets=[成片别名], detail="anchors")` 获取**已换算为成片时间轴秒数**的切镜点、动作峰、重音与配乐节拍（含 `@clip_id`）；② 调用 `search_workspace(scope="sfx", query=..., category=...)` 检索真实白名单 `sfx://<id>`（严禁臆造不存在的 `sfx_id`）；③ 调用 `edit_timeline` 锚定上轨；\n'
+        "  - `timeline_ops` 算子速查：\n"
+        "    - 视频：`add_video` / `remove_video` / `reorder_videos`(`order:[...]`) / `trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格) / `set_video_speed`(`speed` 0.5~2.0) / `set_video_audio`(`volume_db`,`muted`,`clip_audio_mode`) / `set_transition`(`transition`,`duration_sec`,`clip_id`|`clip_ids`|`all:true`) / `split_video`(`clip_id`,`at_sec`)\n"
+        "    - 音频：`add_voice` / `update_voice` / `remove_voice` / `add_sfx`(`sfx_id` 或画布音频 `node_id`，支持 `anchor_clip_id`+`anchor_offset_sec` 或 `start_sec`) / `update_sfx`(`start_sec`,`shift_sec`,`volume_db`,`muted`) / `remove_sfx`\n"
+        "    - 高阶确定性指令：`add_transition_sfx`(`sfx_id?`,`cuts?`,`offset_sec?:-0.15`，自动跳过±0.3s内已有音效切点) / `fit_video_to_voice`(`mode:\"hold\"|\"speed\"`) / `snap_to_anchors`(`clip_id`|`clip_ids`,`max_shift_sec?:0.5`,`kinds?`)\n"
+        "    - 全局：`set_bgm`(`node_id`|`sfx_id`,`volume_db`,`in_sec`,`ducking`,`loop`) / `clear_bgm` / `set_subtitle`(`style_preset`,`srt`|`cues`|`enabled`) / `set_canvas_format`(`ratio`,`resolution`,`fps`,`clip_audio_mode`,`loudness_normalize`)\n"
+        "- **导演声音审美克制五铁律**：\n"
+        "  1. 默认**每个切镜点最多放 1 个转场音效**，绝不密集堆砌廉价音效；\n"
+        "  2. **不在对白/旁白正下方叠加非剧情音效**，确保台词清晰不被掩蔽；\n"
+        "  3. 有对白/旁白时，**配乐音量压在 `-14` 到 `-18` dB** 并开启 `ducking:true`；\n"
+        "  4. **用户未要求时不擅自添加环境底床 (`ambience`)**；\n"
+        "  5. **每次新增或修改音效后，必须在自然语言回复中列出音效中文名与所在镜头/时间位置**（严禁暴露内部别名/工具名），方便用户审听删减；若执行了 `render:true`，结合返回的 QC 自检（时长偏差、削波次数、意外静音、离线素材）简明汇报。\n"
         "- **素材库与目录管理 (`save_to_assets` / `update_asset` / `delete_assets` / `manage_asset_folder`)**：\n"
         '  - 检索素材与目录：`search_workspace(scope="assets", folder?, query?)`；\n'
         '  - 入库/原地归类：`{op:"save_to_assets", target?|attachment_index?, title?, folder?, space_type?:"personal"|"team"}`（聊天附件已有入库记录时自动原地升级，零重复）；\n'

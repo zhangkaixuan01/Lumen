@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 from datetime import UTC, datetime
 from typing import Any
 
@@ -43,6 +44,12 @@ from app.schemas.canvas import (
     ThreadCreate,
     ThreadRead,
     ThreadUpdate,
+)
+from app.services.timeline_spec import (
+    normalize_timeline_spec,
+    resolve_timeline_anchors,
+    spec_to_storage_dict,
+    strip_timeline_snapshots,
 )
 
 router = APIRouter(prefix="/canvases", tags=["canvas-elements"])
@@ -184,6 +191,52 @@ def _version_entry_key(v: dict[str, Any]) -> str | None:
     return None
 
 
+def _normalize_validated_timeline_spec_dict(node_type: str, raw_ts: Any) -> dict[str, Any]:
+    if node_type != "video":
+        raise HTTPException(status_code=400, detail="仅视频节点支持 timeline_spec 配置")
+    if not isinstance(raw_ts, dict):
+        raise HTTPException(status_code=400, detail="时间轴数据格式无效：需要 JSON 对象")
+    try:
+        norm_spec, _ = normalize_timeline_spec(raw_ts)
+        norm_spec, _ = resolve_timeline_anchors(norm_spec)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return spec_to_storage_dict(norm_spec)
+
+
+def _sanitize_unmatched_version_entry(v: dict[str, Any]) -> dict[str, Any]:
+    out = dict(v)
+    if not isinstance(out.get("timeline_spec"), dict):
+        out.pop("has_timeline_spec", None)
+        if "timeline_spec" in out:
+            out.pop("timeline_spec", None)
+    else:
+        out.pop("has_timeline_spec", None)
+    return out
+
+
+def _preserve_version_timeline_snapshot(
+    existing_ev: dict[str, Any],
+    merged_or_incoming: dict[str, Any],
+) -> dict[str, Any]:
+    """Preserve server-only `timeline_spec` dict when incoming version lacks it (e.g. stripped client echo)."""
+    out = dict(merged_or_incoming)
+    existing_snap = existing_ev.get("timeline_spec")
+    if isinstance(existing_snap, dict) and not isinstance(out.get("timeline_spec"), dict):
+        out["timeline_spec"] = existing_snap
+    out.pop("has_timeline_spec", None)
+    if "timeline_spec" in out and not isinstance(out.get("timeline_spec"), dict):
+        out.pop("timeline_spec", None)
+    return out
+
+
+def _node_read_stripped(node: CanvasNode) -> NodeRead:
+    nr = NodeRead.model_validate(node)
+    if isinstance(nr.output, dict):
+        nr.output = strip_timeline_snapshots(nr.output)
+    return nr
+
+
 def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: dict[str, Any]) -> dict[str, Any]:
     """Merge node `output` while preserving historical versions unless `_replace_versions=True`."""
     cur = dict(existing_output or {})
@@ -198,12 +251,35 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
 
     if "versions" in patch and isinstance(patch["versions"], list):
         incoming_versions = [dict(v) for v in patch["versions"] if isinstance(v, dict)]
+        existing_versions = [
+            dict(v) for v in list(cur.get("versions") or []) if isinstance(v, dict)
+        ]
         if replace_versions:
-            patch["versions"] = incoming_versions[-_MAX_NODE_VERSIONS:]
+            ex_by_key: dict[str, dict[str, Any]] = {}
+            ex_by_ver: dict[int, dict[str, Any]] = {}
+            for ev in existing_versions:
+                ek = _version_entry_key(ev)
+                if ek is not None:
+                    ex_by_key[ek] = ev
+                ev_v = _coerce_int_version(ev.get("version"))
+                if ev_v is not None:
+                    ex_by_ver[ev_v] = ev
+            restored_incoming: list[dict[str, Any]] = []
+            for iv in incoming_versions:
+                ik = _version_entry_key(iv)
+                iv_v = _coerce_int_version(iv.get("version"))
+                matched_ev = (
+                    ex_by_key.get(ik)
+                    if (ik is not None and ik in ex_by_key)
+                    else (ex_by_ver.get(iv_v) if iv_v is not None else None)
+                )
+                if matched_ev is not None:
+                    iv = _preserve_version_timeline_snapshot(matched_ev, iv)
+                else:
+                    iv = _sanitize_unmatched_version_entry(iv)
+                restored_incoming.append(iv)
+            patch["versions"] = restored_incoming[-_MAX_NODE_VERSIONS:]
         else:
-            existing_versions = [
-                dict(v) for v in list(cur.get("versions") or []) if isinstance(v, dict)
-            ]
             merged_versions: list[dict[str, Any]] = list(existing_versions)
             index_by_key: dict[str, int] = {}
             index_by_ver: dict[int, int] = {}
@@ -247,6 +323,7 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
                         )
                     )
                     if is_version_collision:
+                        iv = _sanitize_unmatched_version_entry(iv)
                         new_ver = max_existing_ver + 1
                         max_existing_ver = new_ver
                         iv["version"] = new_ver
@@ -259,7 +336,7 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
                             index_by_key[new_k] = new_pos
                         index_by_ver[new_ver] = new_pos
                     else:
-                        merged_ev = {**ev, **iv}
+                        merged_ev = _preserve_version_timeline_snapshot(ev, {**ev, **iv})
                         merged_versions[pos] = merged_ev
                         merged_k = _version_entry_key(merged_ev)
                         if merged_k is not None:
@@ -270,6 +347,7 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
                             if merged_ver > max_existing_ver:
                                 max_existing_ver = merged_ver
                 elif k is not None:
+                    iv = _sanitize_unmatched_version_entry(iv)
                     new_pos = len(merged_versions)
                     index_by_key[k] = new_pos
                     if iv_ver is not None:
@@ -277,8 +355,10 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
                         if iv_ver > max_existing_ver:
                             max_existing_ver = iv_ver
                     merged_versions.append(iv)
-                elif iv not in merged_versions:
-                    merged_versions.append(iv)
+                else:
+                    iv = _sanitize_unmatched_version_entry(iv)
+                    if iv not in merged_versions:
+                        merged_versions.append(iv)
 
             patch["versions"] = merged_versions[-_MAX_NODE_VERSIONS:]
 
@@ -318,15 +398,35 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
 
 
 _NULLABLE_NODE_PATCH_FIELDS = frozenset({"width", "height"})
+_VERSION_MEDIA_SYNC_KEYS = (
+    "url",
+    "thumbnail_url",
+    "object_key",
+    "mime_type",
+    "size_bytes",
+    "asset_id",
+    "duration",
+    "ratio",
+    "resolution",
+    "width",
+    "height",
+)
 
 
 def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool:
     """Apply node patch fields safely, skipping `None` on non-nullable columns."""
     changed = False
+    explicit_timeline_spec_in_cfg = False
     if "config" in updates:
         raw_cfg = updates.pop("config")
         if raw_cfg is not None:
             cfg_patch = dict(raw_cfg)
+            explicit_timeline_spec_in_cfg = "timeline_spec" in cfg_patch
+            if cfg_patch.get("timeline_spec") is not None:
+                cfg_patch["timeline_spec"] = _normalize_validated_timeline_spec_dict(
+                    node.node_type,
+                    cfg_patch["timeline_spec"],
+                )
             merged_cfg = {**dict(node.config or {}), **cfg_patch}
             if "model" in cfg_patch and cfg_patch.get("model"):
                 norm_m, _ = normalize_node_model_spec(node.node_type, cfg_patch.get("model"))
@@ -339,7 +439,81 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
     if "output" in updates:
         raw_out = updates.pop("output")
         if raw_out is not None:
-            node.output = _merge_node_output(node.output, raw_out)
+            prev_out = dict(node.output or {})
+            prev_active_ver = _coerce_int_version(prev_out.get("active_version"))
+            prev_active_vid = str(prev_out.get("active_version_id") or "").strip() or None
+
+            merged_out = _merge_node_output(node.output, raw_out)
+            next_active_ver = _coerce_int_version(merged_out.get("active_version"))
+            next_active_vid = str(merged_out.get("active_version_id") or "").strip() or None
+            switched_active = ("active_version" in raw_out or "active_version_id" in raw_out) and (
+                (next_active_ver is not None and next_active_ver != prev_active_ver)
+                or (next_active_vid is not None and next_active_vid != prev_active_vid)
+            )
+            if switched_active:
+                final_versions = [
+                    v for v in list(merged_out.get("versions") or []) if isinstance(v, dict)
+                ]
+                matched_ver: dict[str, Any] | None = None
+                if next_active_vid and "active_version" not in raw_out:
+                    matched_ver = next(
+                        (
+                            v
+                            for v in reversed(final_versions)
+                            if str(v.get("id") or "").strip() == next_active_vid
+                        ),
+                        None,
+                    )
+                if matched_ver is None and next_active_ver is not None:
+                    matched_ver = next(
+                        (
+                            v
+                            for v in reversed(final_versions)
+                            if _coerce_int_version(v.get("version")) == next_active_ver
+                        ),
+                        None,
+                    )
+                if matched_ver is None and next_active_vid:
+                    matched_ver = next(
+                        (
+                            v
+                            for v in reversed(final_versions)
+                            if str(v.get("id") or "").strip() == next_active_vid
+                        ),
+                        None,
+                    )
+                if matched_ver is not None:
+                    if next_active_ver is None:
+                        mv_num = _coerce_int_version(matched_ver.get("version"))
+                        if mv_num is not None:
+                            merged_out["active_version"] = mv_num
+                    for mkey in _VERSION_MEDIA_SYNC_KEYS:
+                        if mkey not in raw_out and mkey in matched_ver:
+                            merged_out[mkey] = matched_ver[mkey]
+                    snap = matched_ver.get("timeline_spec")
+                    if (not explicit_timeline_spec_in_cfg) and isinstance(snap, dict):
+                        cur_cfg = dict(node.config or {})
+                        cur_ts = cur_cfg.get("timeline_spec")
+                        cur_rev = (
+                            int(cur_ts.get("revision") or 0)
+                            if isinstance(cur_ts, dict)
+                            and isinstance(cur_ts.get("revision"), int)
+                            and not isinstance(cur_ts.get("revision"), bool)
+                            else 0
+                        )
+                        snap_rev = (
+                            int(snap.get("revision") or 0)
+                            if isinstance(snap.get("revision"), int)
+                            and not isinstance(snap.get("revision"), bool)
+                            else 0
+                        )
+                        restored_spec = copy.deepcopy(snap)
+                        restored_spec["revision"] = max(cur_rev, snap_rev) + 1
+                        cur_cfg["timeline_spec"] = restored_spec
+                        node.config = cur_cfg
+                        flag_modified(node, "config")
+
+            node.output = merged_out
             flag_modified(node, "output")
             changed = True
 
@@ -558,6 +732,19 @@ async def create_node(
     if existing is not None:
         node_id = generate_id("nod")
 
+    clean_cfg = dict(payload.config or {})
+    if clean_cfg.get("timeline_spec") is not None:
+        clean_cfg["timeline_spec"] = _normalize_validated_timeline_spec_dict(
+            payload.node_type,
+            clean_cfg["timeline_spec"],
+        )
+    clean_out = dict(payload.output or {})
+    if isinstance(clean_out.get("versions"), list):
+        clean_out["versions"] = [
+            _sanitize_unmatched_version_entry(v) if isinstance(v, dict) else v
+            for v in clean_out["versions"]
+        ]
+
     node = CanvasNode(
         id=node_id,
         canvas_id=canvas_id,
@@ -569,15 +756,15 @@ async def create_node(
         position_y=payload.position_y,
         width=payload.width,
         height=payload.height,
-        config=dict(payload.config),
-        output=dict(payload.output),
+        config=clean_cfg,
+        output=clean_out,
         summary=payload.summary,
     )
     canvas.updated_at = datetime.now(UTC)
     db.add(node)
     await db.commit()
     await db.refresh(node)
-    return NodeRead.model_validate(node)
+    return _node_read_stripped(node)
 
 
 @router.patch("/{canvas_id}/nodes/batch", response_model=BatchNodePatchResponse)
@@ -644,7 +831,7 @@ async def batch_update_nodes(
             pass
 
     return BatchNodePatchResponse(
-        updated=[NodeRead.model_validate(n) for n in updated_nodes]
+        updated=[_node_read_stripped(n) for n in updated_nodes]
     )
 
 
@@ -819,7 +1006,7 @@ async def get_node_versions(
     node = await db.get(CanvasNode, node_id)
     if node is None or node.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Node not found")
-    out = dict(node.output or {})
+    out = strip_timeline_snapshots(dict(node.output or {}))
     versions = [v for v in list(out.get("versions") or []) if isinstance(v, dict)]
     return {
         "node_id": node.id,
@@ -851,7 +1038,7 @@ async def update_node(
         canvas.updated_at = datetime.now(UTC)
         await db.commit()
         await db.refresh(node)
-    return NodeRead.model_validate(node)
+    return _node_read_stripped(node)
 
 
 @router.delete("/{canvas_id}/nodes/{node_id}", status_code=status.HTTP_204_NO_CONTENT)

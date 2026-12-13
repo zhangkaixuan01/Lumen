@@ -89,6 +89,20 @@ _GENERIC_TEMPLATE_QUERIES: frozenset[str] = frozenset(
         "all",
     }
 )
+_GENERIC_SFX_QUERIES: frozenset[str] = frozenset(
+    {
+        "音效",
+        "音效库",
+        "内置音效",
+        "所有音效",
+        "全部音效",
+        "全部",
+        "所有",
+        "*",
+        "sfx",
+        "all",
+    }
+)
 _UNCATEGORIZED_FOLDER_ALIASES: frozenset[str] = frozenset(
     {"未分类", "uncategorized", "无目录"}
 )
@@ -262,7 +276,7 @@ async def _is_project_asset_visible(
 
 async def search_workspace(
     ctx: RunContext[AgentDeps],
-    scope: Literal["nodes", "assets", "templates", "characters", "history", "project"],
+    scope: Literal["nodes", "assets", "templates", "characters", "history", "project", "sfx"],
     query: str = "",
     node_type: str | None = None,
     status: str | None = None,
@@ -270,6 +284,7 @@ async def search_workspace(
     pin_color: str | None = None,
     folder: str | None = None,
     offset: int = 0,
+    category: str | None = None,
 ) -> str:
     """统一站内检索工具（列举全部时 query 留空）：
     - nodes: 在超大画布中按关键词、类型、状态、钉色(pin_color)或当前视野检索节点/分组，支持 offset 翻页
@@ -278,12 +293,14 @@ async def search_workspace(
     - characters: 检索当前及跨画布/跨项目角色资产卡，返回 card_id、作用域、别名、外貌与参考图摘要
     - history: 在当前会话的全部原始消息中检索被压缩前的早期细节
     - project: 跨画布检索所属项目（或同空间）其他画布的设定与素材（返回可复用的 asset_id）
+    - sfx: 检索内置音效库（支持 query 关键词及 category="transition"|"impact"|"riser"|"ui"|"accent"|"ambience" 分类），返回可直接用于 edit_timeline / export_rough_cut 的 sfx://<id>
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     safe_off = max(0, int(offset or 0))
     norm_pin = normalize_pin_color(pin_color)
     norm_folder = (folder or "").strip() or None
+    norm_category = (category or "").strip().lower() or None
     reminder = _check_loop_breaker(
         deps,
         "search_workspace",
@@ -296,6 +313,7 @@ async def search_workspace(
             "pin_color": norm_pin or None,
             "folder": norm_folder,
             "offset": safe_off,
+            **({"category": norm_category} if norm_category else {}),
         },
         is_mutating=False,
     )
@@ -308,6 +326,53 @@ async def search_workspace(
     async with deps.op_lock:
         db = deps.db
         q = (query or "").strip().lower()
+
+        if scope == "sfx":
+            from app.services.sfx_catalog import SFX_CATEGORIES, SFX_CATEGORY_LABELS, search_sfx
+
+            eff_sfx_cat = norm_category
+            if not eff_sfx_cat and norm_folder and norm_folder.lower() in SFX_CATEGORIES:
+                eff_sfx_cat = norm_folder.lower()
+            elif not eff_sfx_cat and node_type and node_type.strip().lower() in SFX_CATEGORIES:
+                eff_sfx_cat = node_type.strip().lower()
+
+            q_sfx = "" if q in _GENERIC_SFX_QUERIES else q
+            if not eff_sfx_cat and q_sfx in SFX_CATEGORIES:
+                eff_sfx_cat = q_sfx
+                q_sfx = ""
+
+            sfx_hits = search_sfx(query=q_sfx, category=eff_sfx_cat, limit=100)
+            await emit_step(
+                deps,
+                tool="search_workspace",
+                summary=f"检索内置音效库「{query or eff_sfx_cat or '全部'}」命中 {len(sfx_hits)} 项",
+                tool_call_id=tc_id,
+            )
+            if not sfx_hits:
+                cat_hint = "/".join(SFX_CATEGORIES)
+                return _with_reminder(
+                    f"内置音效库未找到与「{query or eff_sfx_cat}」匹配的音效（可用分类：{cat_hint}；"
+                    "雨声、脚步、火焰、快门等写实拟音可通过 Seed Audio 1.5 新建音频节点生成）。"
+                )
+            page_sfx = sfx_hits[safe_off : safe_off + 30]
+            if not page_sfx:
+                return _with_reminder(
+                    f"内置音效库共命中 {len(sfx_hits)} 项（offset={safe_off} 已超出末尾）。"
+                )
+            sfx_lines = []
+            for entry in page_sfx:
+                cat_lbl = SFX_CATEGORY_LABELS.get(entry.category, entry.category)
+                tags_s = ",".join(entry.tags[:6])
+                tags_bit = f" | tags=[{tags_s}]" if tags_s else ""
+                sfx_lines.append(
+                    f"- {entry.uri} 「{entry.title}」({entry.category}/{cat_lbl}, {entry.duration_sec:.2f}s{tags_bit})"
+                )
+            end_sfx = safe_off + len(page_sfx)
+            return _with_reminder(
+                f"内置音效库共命中 {len(sfx_hits)} 项（当前展示 {safe_off}..{end_sfx}，"
+                "在 edit_timeline 的 add_sfx / add_transition_sfx 或 export_rough_cut 的 sfx_items 中传 sfx_id 即可零费用使用）：\n"
+                + "\n".join(sfx_lines)
+            )
 
         if scope == "project":
             canvas = await db.scalar(
@@ -738,10 +803,12 @@ async def search_workspace(
                 with_cap_score = 1
                 if q:
                     out = dict(nd.output or {})
+                    tl_blob = "成片工程 时间轴 剪辑" if isinstance(cfg.get("timeline_spec"), dict) else ""
                     base_blob = " ".join(
                         [
                             nd.title or "",
                             nd.summary or "",
+                            tl_blob,
                             str(out.get("text") or "")[:300],
                             str(cfg.get("prompt") or "")[:300],
                         ]
@@ -829,6 +896,10 @@ async def search_workspace(
                     color_bits.append(f"pin_colors=[{','.join(h_pins)}]")
                 if h_card_c and h_card_c.lower() not in ("default", "none"):
                     color_bits.append(f"card_color={h_card_c}")
+                if isinstance(h_cfg.get("timeline_spec"), dict):
+                    from app.services.timeline_spec import timeline_brief_marker
+
+                    color_bits.append(timeline_brief_marker(h_cfg["timeline_spec"]))
                 color_suffix = f", {', '.join(color_bits)}" if color_bits else ""
                 lines.append(
                     f"- {deps.aliases.alias_of(h.id)} "

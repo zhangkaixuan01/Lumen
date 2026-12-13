@@ -46,6 +46,7 @@ EventType = Literal[
     "collab.spotlight",
     "canvas.permission.updated",
     "canvas.access.revoked",
+    "timeline.render_progress",
     "notification.created",
     "heartbeat",
 ]

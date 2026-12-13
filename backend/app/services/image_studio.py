@@ -717,6 +717,7 @@ def load_studio_media_to_path_sync(
         event_loop=event_loop,
     )
     ext = mimetypes.guess_extension(mime) or default_ext
+    dest_dir.mkdir(parents=True, exist_ok=True)
     out_path = dest_dir / f"{filename_prefix}{ext}"
     out_path.write_bytes(data)
     return out_path
@@ -828,7 +829,12 @@ async def load_studio_media_to_path(
     )
     ext = mimetypes.guess_extension(mime) or default_ext
     out_path = dest_dir / f"{filename_prefix}{ext}"
-    await asyncio.to_thread(out_path.write_bytes, data)
+
+    def _write_out() -> None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(data)
+
+    await asyncio.to_thread(_write_out)
     return out_path
 
 

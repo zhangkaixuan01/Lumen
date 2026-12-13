@@ -13,6 +13,7 @@ from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.library import WorkflowTemplate
+from app.services.timeline_spec import strip_timeline_snapshots
 
 MODALITY_BADGES: dict[str, dict[str, str]] = {
     "text": {"name": "Agent", "role_label": "文案分镜", "color": "#3B82F6"},
@@ -1585,7 +1586,7 @@ def serialize_node_for_sse(n: CanvasNode) -> dict[str, Any]:
         "width": _safe_opt_float(n.width),
         "height": _safe_opt_float(n.height),
         "config": dict(n.config or {}),
-        "output": dict(n.output or {}),
+        "output": strip_timeline_snapshots(dict(n.output or {})),
         "summary": n.summary or "",
         "version": _safe_int(n.version, 1),
     }

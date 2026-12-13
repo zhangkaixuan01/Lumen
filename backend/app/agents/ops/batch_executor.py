@@ -135,6 +135,55 @@ _VIDEO_EXT_TO_MIME: dict[str, str] = {
     ".3gp": "video/3gpp",
     ".m4v": "video/mp4",
 }
+_EXT_BOUNDARY_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:external_content|memory-guidance)\b[^>]*>?",
+    re.IGNORECASE,
+)
+
+
+def _escape_external_content(text: str) -> str:
+    return _EXT_BOUNDARY_TAG_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text or "",
+    )
+
+
+def _collect_unresolved_virt_ids(
+    spec_obj: Any, raw_dict: dict[str, Any] | None = None
+) -> list[str]:
+    from app.services.timeline_spec import collect_timeline_media_refs
+
+    found: list[str] = []
+    if spec_obj is not None:
+        for mref in collect_timeline_media_refs(spec_obj):
+            if (
+                mref.node_id
+                and str(mref.node_id).startswith("virt_")
+                and str(mref.node_id) not in found
+            ):
+                found.append(str(mref.node_id))
+        sub_obj = getattr(spec_obj, "subtitle", None)
+        sub_nid = getattr(sub_obj, "source_node_id", None) if sub_obj is not None else None
+        if sub_nid and str(sub_nid).startswith("virt_") and str(sub_nid) not in found:
+            found.append(str(sub_nid))
+    if isinstance(raw_dict, dict):
+        for list_k in ("video_clips", "voice_clips", "sfx_clips"):
+            for item_d in list(raw_dict.get(list_k) or []):
+                if isinstance(item_d, dict):
+                    nid_s = str(item_d.get("node_id") or "")
+                    if nid_s.startswith("virt_") and nid_s not in found:
+                        found.append(nid_s)
+        bgm_d = raw_dict.get("bgm")
+        if isinstance(bgm_d, dict):
+            bnid = str(bgm_d.get("node_id") or "")
+            if bnid.startswith("virt_") and bnid not in found:
+                found.append(bnid)
+        sub_d = raw_dict.get("subtitle")
+        if isinstance(sub_d, dict):
+            snid = str(sub_d.get("source_node_id") or "")
+            if snid.startswith("virt_") and snid not in found:
+                found.append(snid)
+    return found
 
 
 async def _delete_or_expunge(db: AsyncSession, obj: Any) -> None:
@@ -172,6 +221,367 @@ def _infer_video_mime_type(
             if guessed.startswith("video/"):
                 return guessed
     return "video/mp4"
+
+
+def _coerce_timeline_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off", ""):
+        return False
+    return default
+
+
+def _coerce_optional_revision(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        raise ValueError("expected_revision 必须是整数")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not val.is_integer():
+            raise ValueError("expected_revision 必须是整数")
+        return int(val)
+    s = str(val).strip()
+    if s.lower().startswith("r") and s[1:].isdigit():
+        return int(s[1:])
+    try:
+        return int(s)
+    except ValueError:
+        raise ValueError("expected_revision 必须是整数") from None
+
+
+def _is_svg_url_or_output(url: str, out_d: dict[str, Any]) -> bool:
+    u_low = (url or "").strip().lower()
+    m_low = str(out_d.get("mime_type") or "").strip().lower()
+    return u_low.startswith("data:image/svg+xml") or u_low.endswith(".svg") or m_low == "image/svg+xml"
+
+
+def _extract_positive_duration_sec(out_d: dict[str, Any], cfg_d: dict[str, Any]) -> float | None:
+    raw_dur = out_d.get("duration")
+    if raw_dur is None and isinstance(cfg_d.get("params"), dict):
+        raw_dur = cfg_d["params"].get("duration")
+    if raw_dur is None or isinstance(raw_dur, bool):
+        return None
+    val = _safe_float(raw_dur, 0.0)
+    if val <= 0:
+        return None
+    return val / 1000.0 if val > 3600.0 else val
+
+
+def _vspec_to_media_ref_info(sp: dict[str, Any]) -> Any:
+    from app.services.timeline_spec import MediaRefInfo
+
+    out_d = dict(sp.get("output") or {})
+    cfg_d = dict(sp.get("config") or {})
+    orm_nd = sp.get("orm_node")
+    ntype = str(sp.get("node_type") or "")
+    url_s = str(sp.get("url") or "").strip()
+    has_media = bool(
+        not sp.get("is_group")
+        and (url_s or sp.get("from_stage_b_ref"))
+        and not (ntype == "video" and url_s and _is_svg_url_or_output(url_s, out_d))
+    )
+    act_ver: int | None = None
+    if has_media:
+        default_v = int(orm_nd.version) if (orm_nd is not None and orm_nd.version is not None) else 1
+        act_ver = _safe_int(out_d.get("active_version"), default_v)
+    return MediaRefInfo(
+        node_id=str(sp["id"]),
+        node_type=ntype,
+        active_version=act_ver,
+        duration_sec=_extract_positive_duration_sec(out_d, cfg_d),
+        has_media=has_media,
+        title=str(sp.get("title") or ""),
+    )
+
+
+def _orm_node_to_media_ref_info(nd: CanvasNode) -> Any:
+    from app.services.timeline_spec import MediaRefInfo
+
+    out_d = dict(nd.output or {})
+    cfg_d = dict(nd.config or {})
+    url_s = str(out_d.get("url") or "").strip()
+    has_media = bool(
+        not is_group_node(nd)
+        and url_s
+        and not (nd.node_type == "video" and _is_svg_url_or_output(url_s, out_d))
+    )
+    act_ver = _safe_int(out_d.get("active_version"), int(nd.version or 1)) if has_media else None
+    return MediaRefInfo(
+        node_id=nd.id,
+        node_type=nd.node_type,
+        active_version=act_ver,
+        duration_sec=_extract_positive_duration_sec(out_d, cfg_d),
+        has_media=has_media,
+        title=str(nd.title or ""),
+    )
+
+
+def _make_sfx_resolver() -> Any:
+    from app.services.sfx_catalog import resolve_sfx, to_sfx_ref_info
+
+    def _resolve(ref: str) -> Any:
+        entry = resolve_sfx(ref)
+        return to_sfx_ref_info(entry) if entry is not None else None
+
+    return _resolve
+
+
+def _enrich_timeline_ops_for_sim(
+    raw_ops: list[dict[str, Any]],
+    resolve_fn: Any,
+) -> list[dict[str, Any]]:
+    enriched_ops: list[dict[str, Any]] = []
+    for item in raw_ops:
+        op_d = dict(item)
+        if str(op_d.get("type") or op_d.get("op") or "").strip() == "set_subtitle":
+            raw_sub_ref = op_d.get("source_node_id") or op_d.get("target")
+            if isinstance(raw_sub_ref, str) and raw_sub_ref.strip():
+                tok = raw_sub_ref.strip()
+                sp = resolve_fn(tok) or resolve_fn(tok.lstrip("@").strip())
+                if sp is not None and not sp.get("is_group"):
+                    op_d["source_node_id"] = str(sp["id"])
+                    if (
+                        "srt" not in op_d
+                        and "text" not in op_d
+                        and "cues" not in op_d
+                        and not _coerce_timeline_bool(op_d.get("clear"), False)
+                    ):
+                        sub_txt = str(
+                            sp.get("text") or sp.get("transcript") or sp.get("prompt") or ""
+                        ).strip()
+                        if sub_txt:
+                            op_d["srt"] = sub_txt
+        enriched_ops.append(op_d)
+    return enriched_ops
+
+
+def _restore_version_timeline_snapshot(
+    cur_cfg: dict[str, Any],
+    chosen_ver: dict[str, Any],
+) -> dict[str, Any] | None:
+    snap_raw = chosen_ver.get("timeline_spec")
+    if not isinstance(snap_raw, dict):
+        return None
+    from app.services.timeline_spec import normalize_timeline_spec, spec_to_storage_dict
+
+    cur_tl = cur_cfg.get("timeline_spec")
+    cur_rev = (
+        int(cur_tl["revision"])
+        if (
+            isinstance(cur_tl, dict)
+            and isinstance(cur_tl.get("revision"), (int, float))
+            and not isinstance(cur_tl.get("revision"), bool)
+        )
+        else 0
+    )
+    snap_copy = copy.deepcopy(snap_raw)
+    snap_rev = (
+        int(snap_copy["revision"])
+        if (
+            isinstance(snap_copy.get("revision"), (int, float))
+            and not isinstance(snap_copy.get("revision"), bool)
+        )
+        else 0
+    )
+    next_rev = max(cur_rev, snap_rev) + 1
+    try:
+        norm_spec, _ = normalize_timeline_spec(snap_copy)
+        restored_dict = spec_to_storage_dict(
+            norm_spec.model_copy(update={"revision": next_rev}, deep=True)
+        )
+    except Exception:
+        snap_copy["revision"] = next_rev
+        restored_dict = snap_copy
+    next_cfg = copy.deepcopy(dict(cur_cfg))
+    next_cfg["timeline_spec"] = restored_dict
+    return next_cfg
+
+
+def _build_timeline_node_config_compat(
+    spec: Any,
+    *,
+    ratio: str,
+    resolution: str,
+    duration_sec: float,
+    prompt_desc: str,
+) -> dict[str, Any]:
+    badge_vid = MODALITY_BADGES["video"]
+    try:
+        from app.services.rough_cut import build_timeline_node_config
+
+        cfg = dict(
+            build_timeline_node_config(
+                spec,
+                ratio=ratio,
+                resolution=resolution,
+                duration_sec=duration_sec,
+                prompt_desc=prompt_desc,
+            )
+        )
+    except ImportError:
+        from app.services.timeline_spec import spec_to_storage_dict
+
+        cfg = {
+            "prompt": prompt_desc,
+            "params": {
+                "ratio": ratio,
+                "resolution": resolution,
+                "duration": max(4, round(float(duration_sec))),
+            },
+            "locked": False,
+            "timeline_spec": spec_to_storage_dict(spec),
+        }
+    cfg.setdefault("locked", False)
+    cfg.setdefault("agent_name", badge_vid["name"])
+    cfg.setdefault("agent_color", badge_vid["color"])
+    cfg.setdefault("agent_role", badge_vid["role_label"])
+    return cfg
+
+
+def _apply_timeline_render_version_compat(
+    node: CanvasNode,
+    *,
+    entry: dict[str, Any],
+    spec: Any,
+    base_revision: int | None,
+    prompt_desc: str,
+    max_versions: int = 20,
+) -> bool:
+    try:
+        from app.services.rough_cut import apply_timeline_render_version
+
+        return bool(
+            apply_timeline_render_version(
+                node,
+                entry=entry,
+                spec=spec,
+                base_revision=base_revision,
+                prompt_desc=prompt_desc,
+                max_versions=max_versions,
+            )
+        )
+    except ImportError:
+        from app.services.timeline_spec import spec_to_storage_dict
+
+        cfg = copy.deepcopy(dict(node.config or {}))
+        cur_tl = cfg.get("timeline_spec")
+        cur_rev = (
+            int(cur_tl["revision"])
+            if (
+                isinstance(cur_tl, dict)
+                and isinstance(cur_tl.get("revision"), (int, float))
+                and not isinstance(cur_tl.get("revision"), bool)
+            )
+            else None
+        )
+        overwritten = (
+            base_revision is None or cur_rev is None or int(cur_rev) == int(base_revision)
+        )
+        if overwritten:
+            next_rev = (int(cur_rev) if cur_rev is not None else int(spec.revision)) + 1
+            persisted_spec = spec.model_copy(update={"revision": next_rev}, deep=True)
+            snap_dict = spec_to_storage_dict(persisted_spec)
+            cfg["timeline_spec"] = copy.deepcopy(snap_dict)
+            cfg["prompt"] = prompt_desc
+            params = dict(cfg.get("params") or {})
+            if entry.get("ratio"):
+                params["ratio"] = entry["ratio"]
+            if entry.get("resolution"):
+                params["resolution"] = entry["resolution"]
+            if entry.get("duration") is not None:
+                params["duration"] = max(4, round(_safe_float(entry["duration"], 4.0)))
+            cfg["params"] = params
+            node.config = cfg
+            flag_modified(node, "config")
+        else:
+            snap_dict = spec_to_storage_dict(spec)
+
+        out = copy.deepcopy(dict(node.output or {}))
+        versions = list(out.get("versions") or [])
+        next_ver = (
+            max(
+                int(node.version or 0),
+                *(_safe_int(v.get("version"), 0) for v in versions if isinstance(v, dict)),
+                0,
+            )
+            + 1
+        )
+        ver_item = {
+            "version": next_ver,
+            "prompt": prompt_desc,
+            "created_at": datetime.now(UTC).isoformat(),
+            **entry,
+            "timeline_spec": copy.deepcopy(snap_dict),
+        }
+        versions.append(ver_item)
+        if max_versions > 0 and len(versions) > max_versions:
+            versions = versions[-max_versions:]
+        out.update(
+            {
+                **entry,
+                "active_version": next_ver,
+                "versions": versions,
+                "error": None,
+            }
+        )
+        out.pop("media_caption", None)
+        out.pop("media_caption_url", None)
+        out.pop("media_caption_source", None)
+        node.output = out
+        node.version = next_ver
+        node.status = "done"
+        flag_modified(node, "output")
+        return overwritten
+
+
+def _format_timeline_qc_for_agent(qc: dict[str, Any] | None, report: Any = None) -> str:
+    if not isinstance(qc, dict) or not qc:
+        return ""
+    bits: list[str] = []
+    p_dur = qc.get("planned_duration_sec")
+    a_dur = qc.get("actual_duration_sec")
+    drift = qc.get("duration_drift_sec")
+    if isinstance(p_dur, (int, float)) and isinstance(a_dur, (int, float)):
+        drift_val = float(drift) if isinstance(drift, (int, float)) else (float(a_dur) - float(p_dur))
+        bits.append(f"计划 {float(p_dur):.2f}s / 实际 {float(a_dur):.2f}s（偏差 {drift_val:+.2f}s）")
+    elif isinstance(a_dur, (int, float)):
+        bits.append(f"实际时长 {float(a_dur):.2f}s")
+    peak_db = qc.get("peak_db_pre_limiter")
+    if isinstance(peak_db, (int, float)):
+        bits.append(f"限幅前峰值 {float(peak_db):.1f}dB")
+    clipped = qc.get("clip_count_clipped")
+    if isinstance(clipped, (int, float)):
+        bits.append(f"削波 {int(clipped)} 次")
+    offline_list = list(getattr(report, "offline", None) or [])
+    bits.append(
+        f"离线素材 {len(offline_list)} 处" + (f"({','.join(offline_list[:6])})" if offline_list else "")
+    )
+    silences = [
+        s
+        for s in list(qc.get("unexpected_silences") or [])
+        if isinstance(s, (list, tuple)) and len(s) == 2
+    ]
+    if silences:
+        sil_txt = "、".join(f"{float(s[0]):.2f}-{float(s[1]):.2f}s" for s in silences[:5])
+        bits.append(f"⚠️意外静音段(>2s): {sil_txt}")
+    else:
+        bits.append("意外静音(>2s) 无")
+    clamped = [str(x).strip() for x in list(qc.get("clamped") or []) if str(x or "").strip()]
+    if clamped:
+        bits.append(f"钳制: {'；'.join(clamped[:4])}")
+    qc_warns = [str(x).strip() for x in list(qc.get("warnings") or []) if str(x or "").strip()]
+    if qc_warns:
+        bits.append(f"提示: {'；'.join(qc_warns[:4])}")
+    return "渲染自检（QC）：" + " · ".join(bits)
 
 EPHEMERAL_TEMPLATE_PARAM_KEYS = (
     "first_frame_url",
@@ -749,6 +1159,7 @@ async def _stage_a_and_b_prepare_media(
             "id": nd.id,
             "ref": None,
             "from_stage_b_ref": None,
+            "from_stage_b_tl_ref": None,
             "source_op_idx": None,
             "source_sub_idx": 0,
             "node_type": nd.node_type,
@@ -1019,6 +1430,7 @@ async def _stage_a_and_b_prepare_media(
                 "id": f"virt_{idx}",
                 "ref": ref,
                 "from_stage_b_ref": None,
+                "from_stage_b_tl_ref": None,
                 "source_op_idx": idx,
                 "source_sub_idx": 0,
                 "node_type": mod,
@@ -1072,15 +1484,31 @@ async def _stage_a_and_b_prepare_media(
                 )
                 if isinstance(chosen_sv, dict):
                     ref = str(raw_op.get("ref") or "").strip() or None
+                    sv_top_chosen = {
+                        k: v for k, v in copy.deepcopy(chosen_sv).items() if k != "timeline_spec"
+                    }
                     sv_out = {
-                        **copy.deepcopy(chosen_sv),
+                        **sv_top_chosen,
                         "active_version": 1,
                         "versions": [{**copy.deepcopy(chosen_sv), "version": 1}],
                     }
+                    sv_cfg = {
+                        **copy.deepcopy(dict(src_sp.get("config") or {})),
+                        "prompt": str(chosen_sv.get("prompt") or ""),
+                        "locked": False,
+                    }
+                    if isinstance(chosen_sv.get("timeline_spec"), dict):
+                        sv_cfg["timeline_spec"] = {
+                            **copy.deepcopy(chosen_sv["timeline_spec"]),
+                            "revision": 1,
+                        }
+                    else:
+                        sv_cfg.pop("timeline_spec", None)
                     sv_sp = {
                         "id": f"virt_{idx}",
                         "ref": ref,
                         "from_stage_b_ref": None,
+                        "from_stage_b_tl_ref": None,
                         "source_op_idx": idx,
                         "source_sub_idx": 0,
                         "node_type": src_sp["node_type"],
@@ -1096,11 +1524,7 @@ async def _stage_a_and_b_prepare_media(
                         "transcript": str(chosen_sv.get("transcript") or "").strip(),
                         "prompt": str(chosen_sv.get("prompt") or "").strip(),
                         "output": sv_out,
-                        "config": {
-                            **copy.deepcopy(dict(src_sp.get("config") or {})),
-                            "prompt": str(chosen_sv.get("prompt") or ""),
-                            "locked": False,
-                        },
+                        "config": sv_cfg,
                         "orm_node": None,
                         "auth_orm_node": src_sp.get("auth_orm_node") or src_sp.get("orm_node"),
                     }
@@ -1130,6 +1554,7 @@ async def _stage_a_and_b_prepare_media(
                             out_av.pop(k, None)
                     out_av["active_version"] = ver_num
                     upd_av["from_stage_b_ref"] = None
+                    upd_av["from_stage_b_tl_ref"] = None
                     upd_av["url"] = str(out_av.get("url") or "").strip()
                     upd_av["object_key"] = str(out_av.get("object_key") or "").strip() or None
                     upd_av["mime_type"] = str(out_av.get("mime_type") or "").strip()
@@ -1139,6 +1564,11 @@ async def _stage_a_and_b_prepare_media(
                     if str(chosen_av.get("prompt") or "").strip():
                         upd_av["config"]["prompt"] = str(chosen_av["prompt"])
                         upd_av["prompt"] = str(chosen_av["prompt"]).strip()
+                    restored_tl_cfg = _restore_version_timeline_snapshot(
+                        upd_av["config"], chosen_av
+                    )
+                    if restored_tl_cfg is not None:
+                        upd_av["config"] = restored_tl_cfg
                     virtual_nodes[upd_av["id"]] = upd_av
                     if upd_av.get("ref"):
                         virtual_nodes[str(upd_av["ref"])] = upd_av
@@ -2301,14 +2731,178 @@ async def _stage_a_and_b_prepare_media(
 
             res_str = str(raw_op.get("resolution") or "720p").strip().lower()
             cut_res: Literal["720p", "1080p"] = "1080p" if res_str == "1080p" else "720p"
-            trans_str = str(raw_op.get("transition") or "cut").strip().lower()
-            cut_trans: Literal["cut", "fade"] = "fade" if trans_str == "fade" else "cut"
             cam_raw = str(raw_op.get("clip_audio_mode") or "duck").strip().lower()
             clip_aud_mode: Literal["keep", "duck", "mute"] = (
                 "keep" if cam_raw == "keep" else ("mute" if cam_raw == "mute" else "duck")
             )
+            cut_ratio_req = str(raw_op.get("ratio") or "auto").strip() or "auto"
+            bgm_vol_req = _safe_float(raw_op.get("bgm_volume_db"), -12.0)
             ref = str(raw_op.get("ref") or "").strip() or None
 
+            from app.services.sfx_catalog import resolve_sfx_path
+            from app.services.timeline_spec import (
+                ALL_TRANSITIONS,
+                SUBTITLE_PRESETS,
+                XFADE_TRANSITIONS,
+                apply_timeline_ops,
+                build_initial_timeline_spec,
+                collect_timeline_media_refs,
+                normalize_transition_type,
+                spec_to_storage_dict,
+            )
+
+            raw_trans_val = raw_op.get("transition") if raw_op.get("transition") is not None else "cut"
+            trans_dur_req: Any = None
+            if isinstance(raw_trans_val, dict):
+                norm_trans = normalize_transition_type(raw_trans_val.get("type"))
+                trans_dur_req = raw_trans_val.get("duration_sec")
+            else:
+                norm_trans = normalize_transition_type(raw_trans_val)
+                trans_dur_req = (
+                    raw_op.get("transition_duration_sec")
+                    if raw_op.get("transition_duration_sec") is not None
+                    else raw_op.get("transition_sec")
+                )
+            if norm_trans not in ALL_TRANSITIONS:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": f"不支持的转场类型「{raw_trans_val}」（可选：{'/'.join(sorted(ALL_TRANSITIONS))}）",
+                }
+                continue
+
+            raw_sub_style = str(
+                raw_op.get("subtitle_style") or raw_op.get("style_preset") or ""
+            ).strip()
+            if raw_sub_style and raw_sub_style not in SUBTITLE_PRESETS:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": f"不支持的字幕样式「{raw_sub_style}」（可选：{'/'.join(sorted(SUBTITLE_PRESETS))}）",
+                }
+                continue
+
+            raw_sfx_items = raw_op.get("sfx_items")
+            sfx_ops_rc: list[dict[str, Any]] = []
+            if raw_sfx_items is not None:
+                if not isinstance(raw_sfx_items, list) or any(
+                    not isinstance(it, dict) for it in raw_sfx_items
+                ):
+                    staged_media[idx] = {
+                        "ok": False,
+                        "error": "sfx_items 必须是音效对象列表（如 [{\"sfx_id\": \"sfx://whoosh_fast_01\", \"anchor_clip_id\": \"v_02\"}]）",
+                    }
+                    continue
+                for sfx_it in raw_sfx_items:
+                    it_type = str(sfx_it.get("type") or sfx_it.get("op") or "").strip()
+                    if it_type in ("add_sfx", "add_transition_sfx"):
+                        sfx_ops_rc.append(dict(sfx_it))
+                    else:
+                        sfx_ops_rc.append({"type": "add_sfx", **sfx_it})
+
+            post_init_ops_rc: list[dict[str, Any]] = []
+            if trans_dur_req is not None and len(clip_specs[:24]) > 1 and norm_trans != "none":
+                post_init_ops_rc.append(
+                    {
+                        "type": "set_transition",
+                        "all": True,
+                        "transition": norm_trans,
+                        "duration_sec": trans_dur_req,
+                    }
+                )
+            if raw_sub_style:
+                post_init_ops_rc.append({"type": "set_subtitle", "style_preset": raw_sub_style})
+            post_init_ops_rc.extend(sfx_ops_rc)
+
+            def _rc_sim_node_resolver(ref_tok: str) -> Any:
+                tok_s = str(ref_tok or "").strip()
+                if not tok_s:
+                    return None
+                sp_r = _sim_resolve_spec(tok_s)
+                if sp_r is None and tok_s.startswith("@"):
+                    sp_r = _sim_resolve_spec(tok_s.lstrip("@").strip())
+                if sp_r is None or sp_r.get("is_group"):
+                    return None
+                return _vspec_to_media_ref_info(sp_r)
+
+            try:
+                prelim_spec = build_initial_timeline_spec(
+                    video=[_vspec_to_media_ref_info(cs) for cs in clip_specs[:24]],
+                    per_clip_voice=[
+                        (_vspec_to_media_ref_info(vs) if vs else None)
+                        for vs in per_clip_vo_specs[:24]
+                    ],
+                    global_voice=_vspec_to_media_ref_info(aud_spec) if aud_spec else None,
+                    bgm=_vspec_to_media_ref_info(bgm_spec) if bgm_spec else None,
+                    bgm_volume_db=bgm_vol_req,
+                    subtitle_text=sub_text,
+                    subtitle_node_id=str(sub_spec["id"]) if sub_spec else None,
+                    transition=norm_trans,
+                    resolution=cut_res,
+                    ratio=cut_ratio_req,
+                    clip_audio_mode=clip_aud_mode,
+                )
+                if post_init_ops_rc:
+                    prelim_ops_res = apply_timeline_ops(
+                        prelim_spec,
+                        post_init_ops_rc,
+                        node_resolver=_rc_sim_node_resolver,
+                        sfx_resolver=_make_sfx_resolver(),
+                    )
+                    prelim_spec = prelim_ops_res.spec
+            except ValueError as exc:
+                staged_media[idx] = {"ok": False, "error": str(exc)}
+                continue
+
+            sfx_node_specs_rc: dict[str, dict[str, Any]] = {}
+            sfx_auth_err_rc: str | None = None
+            missing_builtin_sfx_rc: str | None = None
+            known_rc_nids = {
+                *(str(cs["id"]) for cs in clip_specs[:24]),
+                *(str(vs["id"]) for vs in per_clip_vo_specs[:24] if vs),
+                *([str(aud_spec["id"])] if aud_spec else []),
+                *([str(bgm_spec["id"])] if bgm_spec else []),
+            }
+            for mref in collect_timeline_media_refs(prelim_spec):
+                if mref.sfx_id:
+                    if resolve_sfx_path(mref.sfx_id) is None:
+                        missing_builtin_sfx_rc = mref.sfx_id
+                        break
+                elif mref.node_id and mref.node_id not in known_rc_nids:
+                    sfx_sp = _sim_resolve_spec(mref.node_id)
+                    if sfx_sp is None or sfx_sp.get("is_group"):
+                        sfx_auth_err_rc = f"未找到音效节点 ({mref.node_id})"
+                        break
+                    sfx_auth_err_rc = await _verify_stage_a_spec_authorized(sfx_sp)
+                    if sfx_auth_err_rc:
+                        break
+                    sfx_node_specs_rc[mref.node_id] = _clone_vspec(sfx_sp)
+            if missing_builtin_sfx_rc:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": f"内置音效文件不存在：{missing_builtin_sfx_rc}",
+                }
+                continue
+            if sfx_auth_err_rc:
+                staged_media[idx] = {"ok": False, "error": sfx_auth_err_rc, "refused": True}
+                continue
+
+            sim_aliases._rebuild_title_index()
+            rc_resolver_snapshot = {
+                nid_k: _vspec_to_media_ref_info(vsp_k)
+                for nid_k, vsp_k in virtual_nodes.items()
+                if not vsp_k.get("is_group")
+            }
+            for al_k, nid_target in sim_aliases.alias_to_id.items():
+                if nid_target in rc_resolver_snapshot:
+                    rc_resolver_snapshot[al_k] = rc_resolver_snapshot[nid_target]
+            for ref_k, nid_target in sim_aliases.ref_to_id.items():
+                if nid_target in rc_resolver_snapshot:
+                    rc_resolver_snapshot[ref_k] = rc_resolver_snapshot[nid_target]
+            for title_k, nids_t in sim_aliases.title_to_ids.items():
+                if len(nids_t) == 1 and nids_t[0] in rc_resolver_snapshot:
+                    rc_resolver_snapshot[title_k] = rc_resolver_snapshot[nids_t[0]]
+
+            prelim_spec_v1 = prelim_spec.model_copy(update={"revision": 1}, deep=True)
+            eff_rc_b_ref = ref or f"__rc_{idx}"
             stage_a_jobs[idx] = {
                 "op": "export_rough_cut",
                 "clip_specs": clip_specs[:24],
@@ -2316,20 +2910,26 @@ async def _stage_a_and_b_prepare_media(
                 "aud_spec": aud_spec,
                 "bgm_spec": bgm_spec,
                 "bgm_url": bgm_url,
-                "bgm_volume_db": _safe_float(raw_op.get("bgm_volume_db"), -12.0),
+                "bgm_volume_db": bgm_vol_req,
                 "sub_spec": sub_spec,
                 "sub_text": sub_text,
                 "resolution": cut_res,
-                "ratio": str(raw_op.get("ratio") or "auto").strip() or "auto",
-                "transition": cut_trans,
+                "ratio": cut_ratio_req,
+                "transition": "fade" if norm_trans == "fade_black" else "cut",
+                "norm_transition": norm_trans,
+                "post_init_ops": post_init_ops_rc,
+                "sfx_node_specs": sfx_node_specs_rc,
+                "resolver_snapshot": rc_resolver_snapshot,
                 "clip_audio_mode": clip_aud_mode,
                 "ref": ref,
+                "stage_b_ref": eff_rc_b_ref,
             }
             if ref:
                 v_rc = {
                     "id": f"virt_{idx}_{ref}",
                     "ref": ref,
-                    "from_stage_b_ref": ref,
+                    "from_stage_b_ref": eff_rc_b_ref,
+                    "from_stage_b_tl_ref": eff_rc_b_ref,
                     "source_op_idx": idx,
                     "source_sub_idx": 0,
                     "node_type": "video",
@@ -2346,11 +2946,290 @@ async def _stage_a_and_b_prepare_media(
                     "transcript": "",
                     "prompt": "",
                     "output": {},
-                    "config": {},
+                    "config": {"timeline_spec": spec_to_storage_dict(prelim_spec_v1)},
                     "orm_node": None,
                     "auth_orm_node": None,
                 }
                 _register_virtual_spec(v_rc, ref=ref)
+
+        elif op_name == "edit_timeline":
+            from app.services.sfx_catalog import resolve_sfx_path
+            from app.services.timeline_spec import (
+                TimelineOpsResult,
+                apply_timeline_ops,
+                bump_revision,
+                collect_timeline_media_refs,
+                normalize_timeline_spec,
+                spec_to_storage_dict,
+                validate_media_refs,
+            )
+
+            raw_tl_target = str(raw_op.get("target") or "").strip()
+            tspec_tl = _sim_resolve_spec(raw_tl_target)
+            if tspec_tl is None and raw_tl_target.startswith("@"):
+                tspec_tl = _sim_resolve_spec(raw_tl_target.lstrip("@").strip())
+            if tspec_tl is None or tspec_tl["is_group"]:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": f"未找到目标成片节点 ({raw_tl_target or '未提供 target'})",
+                }
+                continue
+            if tspec_tl["node_type"] != "video" or not isinstance(
+                (tspec_tl.get("config") or {}).get("timeline_spec"), dict
+            ):
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": "目标节点不是成片时间轴工程（缺少 timeline_spec）；新建成片请使用 export_rough_cut",
+                }
+                continue
+            if tspec_tl.get("orm_node") is not None:
+                err_tl_w = await _check_node_writable(tspec_tl["orm_node"], deps)
+                if err_tl_w:
+                    staged_media[idx] = {"ok": False, "error": err_tl_w, "refused": True}
+                    continue
+
+            try:
+                expected_rev = _coerce_optional_revision(raw_op.get("expected_revision"))
+            except ValueError as exc:
+                staged_media[idx] = {"ok": False, "error": str(exc)}
+                continue
+
+            try:
+                base_tl_spec, norm_tl_warns = normalize_timeline_spec(
+                    (tspec_tl["config"])["timeline_spec"]
+                )
+            except ValueError as exc:
+                staged_media[idx] = {"ok": False, "error": f"原时间轴数据异常：{exc}"}
+                continue
+
+            if expected_rev is not None and int(base_tl_spec.revision) != int(expected_rev):
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": (
+                        f"时间轴版本冲突：expected_revision={expected_rev}，当前为 r{base_tl_spec.revision}；"
+                        "请先调用 inspect(detail=\"timeline\") 读取最新时间轴后再增量编辑"
+                    ),
+                }
+                continue
+
+            render_tl = _coerce_timeline_bool(raw_op.get("render"), default=False)
+            quality_raw = str(raw_op.get("quality") or "final").strip().lower()
+            quality_tl: Literal["final", "proxy"] = "proxy" if quality_raw == "proxy" else "final"
+
+            raw_tl_ops = (
+                raw_op.get("timeline_ops") if "timeline_ops" in raw_op else raw_op.get("ops")
+            )
+            if raw_tl_ops is None:
+                tl_ops_raw_list: list[dict[str, Any]] = []
+            elif not isinstance(raw_tl_ops, list) or any(
+                not isinstance(it, dict) for it in raw_tl_ops
+            ):
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": "timeline_ops 必须是操作对象列表（如 [{\"type\": \"add_sfx\", ...}]）",
+                }
+                continue
+            else:
+                tl_ops_raw_list = [dict(it) for it in raw_tl_ops]
+
+            if not tl_ops_raw_list and not render_tl:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": "timeline_ops 不能为空（如需直接渲染当前草稿请设置 render=true）",
+                }
+                continue
+
+            tl_ops_list = _enrich_timeline_ops_for_sim(tl_ops_raw_list, _sim_resolve_spec)
+
+            def _tl_sim_node_resolver(ref_tok: str) -> Any:
+                tok_s = str(ref_tok or "").strip()
+                if not tok_s:
+                    return None
+                sp_r = _sim_resolve_spec(tok_s)
+                if sp_r is None and tok_s.startswith("@"):
+                    sp_r = _sim_resolve_spec(tok_s.lstrip("@").strip())
+                if sp_r is None or sp_r.get("is_group"):
+                    return None
+                return _vspec_to_media_ref_info(sp_r)
+
+            needs_anchors_tl = any(
+                str(op_i.get("type") or op_i.get("op") or "").strip() == "snap_to_anchors"
+                for op_i in tl_ops_list
+            )
+            try:
+                if tl_ops_list:
+                    stage_a_tl_res = apply_timeline_ops(
+                        base_tl_spec,
+                        tl_ops_list,
+                        node_resolver=_tl_sim_node_resolver,
+                        sfx_resolver=_make_sfx_resolver(),
+                        anchor_provider=(lambda _s: []) if needs_anchors_tl else None,
+                    )
+                else:
+                    stage_a_tl_res = TimelineOpsResult(
+                        spec=base_tl_spec.model_copy(deep=True),
+                        change_summary=["保持当前时间轴草稿并执行渲染"],
+                        warnings=[],
+                    )
+            except ValueError as exc:
+                staged_media[idx] = {"ok": False, "error": str(exc)}
+                continue
+
+            # Collect referenced canvas nodes & builtin SFX for validation and pre-authorization
+            candidate_nids: set[str] = set()
+            for mref in collect_timeline_media_refs(base_tl_spec):
+                if mref.node_id:
+                    candidate_nids.add(mref.node_id)
+            for mref in collect_timeline_media_refs(stage_a_tl_res.spec):
+                if mref.node_id:
+                    candidate_nids.add(mref.node_id)
+            if stage_a_tl_res.spec.subtitle and stage_a_tl_res.spec.subtitle.source_node_id:
+                candidate_nids.add(stage_a_tl_res.spec.subtitle.source_node_id)
+
+            media_vspecs_tl: dict[str, dict[str, Any]] = {}
+            refs_info_tl: dict[str, Any] = {}
+            virt_ref_map_tl: dict[str, tuple[str, tuple[int, int] | None]] = {}
+            resolved_nid_remap_tl: dict[str, str] = {}
+            tl_auth_err: str | None = None
+            for cand_nid in candidate_nids:
+                sp_m = _sim_resolve_spec(cand_nid)
+                if sp_m is None or sp_m.get("is_group"):
+                    continue
+                real_sim_id = str(sp_m["id"])
+                if real_sim_id != cand_nid:
+                    resolved_nid_remap_tl[cand_nid] = real_sim_id
+                cloned_m = _clone_vspec(sp_m)
+                media_vspecs_tl[real_sim_id] = cloned_m
+                info_m = _vspec_to_media_ref_info(cloned_m)
+                refs_info_tl[real_sim_id] = info_m
+                refs_info_tl[cand_nid] = info_m
+                if real_sim_id.startswith("virt_"):
+                    tok_v = str(cloned_m.get("ref") or cloned_m.get("from_stage_b_ref") or "")
+                    if tok_v.startswith("__"):
+                        tok_v = str(cloned_m.get("ref") or "")
+                    op_i_v = cloned_m.get("source_op_idx")
+                    sub_i_v = int(cloned_m.get("source_sub_idx") or 0)
+                    virt_ref_map_tl[real_sim_id] = (
+                        tok_v,
+                        (int(op_i_v), sub_i_v) if op_i_v is not None else None,
+                    )
+                if cloned_m.get("node_type") in ("video", "audio") and (
+                    cloned_m.get("url") or cloned_m.get("from_stage_b_ref")
+                ):
+                    tl_auth_err = await _verify_stage_a_spec_authorized(cloned_m)
+                    if tl_auth_err:
+                        break
+            if tl_auth_err:
+                staged_media[idx] = {"ok": False, "error": tl_auth_err, "refused": True}
+                continue
+
+            tl_ref_report = validate_media_refs(stage_a_tl_res.spec, refs_info_tl)
+            if render_tl and tl_ref_report.offline:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": (
+                        f"以下片段素材离线：{'、'.join(tl_ref_report.offline)}"
+                        + (f"（{'；'.join(tl_ref_report.warnings[:3])}）" if tl_ref_report.warnings else "")
+                    ),
+                }
+                continue
+
+            missing_sfx_tl: str | None = None
+            for mref in collect_timeline_media_refs(stage_a_tl_res.spec):
+                if mref.sfx_id and resolve_sfx_path(mref.sfx_id) is None:
+                    missing_sfx_tl = mref.sfx_id
+                    break
+            if render_tl and missing_sfx_tl:
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": f"内置音效文件不存在：{missing_sfx_tl}",
+                }
+                continue
+
+            # Update virtual target node in Stage A so subsequent ops in same batch chain cleanly
+            upd_tl_v = _clone_vspec(tspec_tl)
+            sim_bumped_tl = bump_revision(
+                stage_a_tl_res.spec.model_copy(
+                    update={"revision": int(base_tl_spec.revision)}, deep=True
+                )
+            )
+            upd_tl_v["config"]["timeline_spec"] = spec_to_storage_dict(sim_bumped_tl)
+            if raw_op.get("title") is not None and str(raw_op["title"]).strip():
+                upd_tl_v["title"] = str(raw_op["title"]).strip()[:200]
+                sim_aliases.id_to_title[upd_tl_v["id"]] = upd_tl_v["title"]
+            target_tl_ref_in = str(tspec_tl.get("from_stage_b_tl_ref") or "").strip() or None
+            runs_in_stage_b_tl = bool(render_tl or needs_anchors_tl or target_tl_ref_in)
+            is_final_render_tl = bool(render_tl and quality_tl == "final")
+            eff_tl_spec_ref = f"__tl_spec_{idx}" if runs_in_stage_b_tl else None
+            eff_tl_media_b_ref = (
+                (str(upd_tl_v.get("ref") or "").strip() or f"__tl_{idx}")
+                if is_final_render_tl
+                else None
+            )
+            upd_tl_v["from_stage_b_tl_ref"] = eff_tl_spec_ref
+            if is_final_render_tl:
+                upd_tl_v["from_stage_b_ref"] = eff_tl_media_b_ref
+            virtual_nodes[upd_tl_v["id"]] = upd_tl_v
+            if upd_tl_v.get("ref"):
+                virtual_nodes[str(upd_tl_v["ref"])] = upd_tl_v
+
+            target_op_idx_tl = tspec_tl.get("source_op_idx")
+            target_op_ref_tl = (
+                (int(target_op_idx_tl), int(tspec_tl.get("source_sub_idx") or 0))
+                if target_op_idx_tl is not None
+                else None
+            )
+            sim_aliases._rebuild_title_index()
+            sim_resolver_snapshot = {
+                nid_k: _vspec_to_media_ref_info(vsp_k)
+                for nid_k, vsp_k in virtual_nodes.items()
+                if not vsp_k.get("is_group")
+            }
+            for al_k, nid_Target in sim_aliases.alias_to_id.items():
+                if nid_Target in sim_resolver_snapshot:
+                    sim_resolver_snapshot[al_k] = sim_resolver_snapshot[nid_Target]
+            for ref_k, nid_Target in sim_aliases.ref_to_id.items():
+                if nid_Target in sim_resolver_snapshot:
+                    sim_resolver_snapshot[ref_k] = sim_resolver_snapshot[nid_Target]
+            for title_k, nids_t in sim_aliases.title_to_ids.items():
+                if len(nids_t) == 1 and nids_t[0] in sim_resolver_snapshot:
+                    sim_resolver_snapshot[title_k] = sim_resolver_snapshot[nids_t[0]]
+
+            if runs_in_stage_b_tl:
+                stage_a_jobs[idx] = {
+                    "op": "edit_timeline",
+                    "target_spec": _clone_vspec(tspec_tl),
+                    "target_from_stage_b_tl_ref": target_tl_ref_in,
+                    "out_stage_b_tl_ref": eff_tl_spec_ref,
+                    "out_stage_b_ref": eff_tl_media_b_ref,
+                    "target_op_ref": target_op_ref_tl,
+                    "base_spec": base_tl_spec,
+                    "base_revision": int(base_tl_spec.revision),
+                    "expected_revision": expected_rev,
+                    "norm_warnings": norm_tl_warns,
+                    "tl_ops_list": tl_ops_list,
+                    "needs_anchors": needs_anchors_tl,
+                    "render": render_tl,
+                    "quality": quality_tl,
+                    "media_vspecs": media_vspecs_tl,
+                    "resolver_snapshot": sim_resolver_snapshot,
+                    "virt_ref_map": virt_ref_map_tl,
+                    "resolved_nid_remap": resolved_nid_remap_tl,
+                }
+            else:
+                staged_media[idx] = {
+                    "ok": True,
+                    "rendered": False,
+                    "spec": stage_a_tl_res.spec,
+                    "base_revision": int(base_tl_spec.revision),
+                    "expected_revision": expected_rev,
+                    "target_op_ref": target_op_ref_tl,
+                    "change_summary": list(stage_a_tl_res.change_summary),
+                    "warnings": [*norm_tl_warns, *stage_a_tl_res.warnings],
+                    "virt_ref_map": virt_ref_map_tl,
+                    "resolved_nid_remap": resolved_nid_remap_tl,
+                    "uploaded_keys": [],
+                }
 
         elif op_name == "video_breakdown":
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
@@ -2385,6 +3264,7 @@ async def _stage_a_and_b_prepare_media(
                     "id": f"virt_grp_vb_{idx}",
                     "ref": ref,
                     "from_stage_b_ref": None,
+                    "from_stage_b_tl_ref": None,
                     "node_type": "text",
                     "title": str(raw_op.get("group_title") or f"分镜拉片 · {tspec['title']}"),
                     "is_group": True,
@@ -2412,6 +3292,7 @@ async def _stage_a_and_b_prepare_media(
 
     # ---------------- STAGE B: Lock-Free Worker Thread Media Stage ----------------
     staged_ref_outputs: dict[str, dict[str, Any]] = {}
+    staged_tl_specs: dict[str, dict[str, Any]] = {}
 
     def _hydrate_from_staged_ref(spec: dict[str, Any]) -> dict[str, Any]:
         b_ref = spec.get("from_stage_b_ref")
@@ -2940,6 +3821,15 @@ async def _stage_a_and_b_prepare_media(
                                     }
 
                     elif op_type == "export_rough_cut":
+                        from app.services.sfx_catalog import resolve_sfx_path
+                        from app.services.timeline_spec import (
+                            XFADE_TRANSITIONS,
+                            apply_timeline_ops,
+                            build_initial_timeline_spec,
+                            collect_timeline_media_refs,
+                            spec_to_storage_dict,
+                        )
+
                         hydrated_clips = [_hydrate_from_staged_ref(cs) for cs in job["clip_specs"]]
                         hydrated_aud = (
                             _hydrate_from_staged_ref(job["aud_spec"]) if job["aud_spec"] else None
@@ -2951,6 +3841,10 @@ async def _stage_a_and_b_prepare_media(
                             (_hydrate_from_staged_ref(vs) if vs else None)
                             for vs in job["per_clip_vo_specs"]
                         ]
+                        hydrated_sfx_nodes: dict[str, dict[str, Any]] = {
+                            sn_k: _hydrate_from_staged_ref(sn_sp)
+                            for sn_k, sn_sp in dict(job.get("sfx_node_specs") or {}).items()
+                        }
                         sub_txt_rc = job["sub_text"]
                         if not sub_txt_rc and job["sub_spec"]:
                             hs = _hydrate_from_staged_ref(job["sub_spec"])
@@ -2958,6 +3852,7 @@ async def _stage_a_and_b_prepare_media(
 
                         rc_ratio_hints: list[str] = []
                         rc_dim_hints: list[tuple[int, int]] = []
+                        rc_dim_hints_by_nid: dict[str, tuple[int, int]] = {}
                         for h_cs in hydrated_clips:
                             h_out = dict(h_cs.get("output") or {})
                             h_params = dict(((h_cs.get("config") or {}).get("params")) or {})
@@ -2967,20 +3862,27 @@ async def _stage_a_and_b_prepare_media(
                             ow_h = _safe_float(h_out.get("width"), 0.0)
                             oh_h = _safe_float(h_out.get("height"), 0.0)
                             if ow_h > 0 and oh_h > 0:
-                                rc_dim_hints.append((int(round(ow_h)), int(round(oh_h))))
+                                dims_hw = (int(round(ow_h)), int(round(oh_h)))
+                                rc_dim_hints.append(dims_hw)
+                                rc_dim_hints_by_nid[str(h_cs["id"])] = dims_hw
 
                         def _do_rough_cut(
                             hydrated_clips: list[dict[str, Any]] = hydrated_clips,
                             hydrated_per_vo: list[dict[str, Any] | None] = hydrated_per_vo,
                             hydrated_aud: dict[str, Any] | None = hydrated_aud,
                             hydrated_bgm: dict[str, Any] | None = hydrated_bgm,
+                            hydrated_sfx_nodes: dict[str, dict[str, Any]] = hydrated_sfx_nodes,
                             sub_txt_rc: str = sub_txt_rc,
                             tmp_dir: Path = tmp_dir,
                             job: dict[str, Any] = job,
                             rc_ratio_hints: list[str] = rc_ratio_hints,
                             rc_dim_hints: list[tuple[int, int]] = rc_dim_hints,
-                        ) -> tuple[bytes, float, int, int, str]:
+                            rc_dim_hints_by_nid: dict[str, tuple[int, int]] = rc_dim_hints_by_nid,
+                            cancel_token: Any = cancel_token,
+                        ) -> tuple[bytes, float, int, int, str, dict[str, Any] | None, dict[str, Any]]:
+                            ffmpeg_exe_rc = imageio_ffmpeg.get_ffmpeg_exe()
                             c_paths: list[Path] = []
+                            clip_infos_b: list[Any] = []
                             for c_i, cs in enumerate(hydrated_clips):
                                 cp = load_studio_media_to_path_sync(
                                     cs["url"],
@@ -2995,8 +3897,15 @@ async def _stage_a_and_b_prepare_media(
                                     event_loop=stage_b_loop,
                                 )
                                 c_paths.append(cp)
+                                c_info = _vspec_to_media_ref_info(cs)
+                                if c_info.duration_sec is None:
+                                    _, p_dur = probe_video_stream_sync(ffmpeg_exe_rc, cp)
+                                    if p_dur > 0:
+                                        c_info.duration_sec = round(p_dur, 3)
+                                clip_infos_b.append(c_info)
 
                             vo_paths: list[Path | None] = []
+                            per_vo_infos_b: list[Any] = []
                             for c_i, vs in enumerate(hydrated_per_vo):
                                 if vs and vs.get("url"):
                                     vp = load_studio_media_to_path_sync(
@@ -3012,10 +3921,18 @@ async def _stage_a_and_b_prepare_media(
                                         event_loop=stage_b_loop,
                                     )
                                     vo_paths.append(vp)
+                                    v_info = _vspec_to_media_ref_info(vs)
+                                    if v_info.duration_sec is None:
+                                        vd = probe_audio_duration_sync(ffmpeg_exe_rc, vp)
+                                        if vd > 0:
+                                            v_info.duration_sec = round(vd, 3)
+                                    per_vo_infos_b.append(v_info)
                                 else:
                                     vo_paths.append(None)
+                                    per_vo_infos_b.append(None)
 
                             a_path: Path | None = None
+                            aud_info_b: Any = None
                             if hydrated_aud and hydrated_aud.get("url"):
                                 a_path = load_studio_media_to_path_sync(
                                     hydrated_aud["url"],
@@ -3029,8 +3946,14 @@ async def _stage_a_and_b_prepare_media(
                                     ),
                                     event_loop=stage_b_loop,
                                 )
+                                aud_info_b = _vspec_to_media_ref_info(hydrated_aud)
+                                if aud_info_b.duration_sec is None:
+                                    ad = probe_audio_duration_sync(ffmpeg_exe_rc, a_path)
+                                    if ad > 0:
+                                        aud_info_b.duration_sec = round(ad, 3)
 
                             b_path: Path | None = None
+                            bgm_info_b: Any = None
                             if hydrated_bgm and hydrated_bgm.get("url"):
                                 b_path = load_studio_media_to_path_sync(
                                     hydrated_bgm["url"],
@@ -3044,6 +3967,11 @@ async def _stage_a_and_b_prepare_media(
                                     ),
                                     event_loop=stage_b_loop,
                                 )
+                                bgm_info_b = _vspec_to_media_ref_info(hydrated_bgm)
+                                if bgm_info_b.duration_sec is None:
+                                    bd = probe_audio_duration_sync(ffmpeg_exe_rc, b_path)
+                                    if bd > 0:
+                                        bgm_info_b.duration_sec = round(bd, 3)
                             elif job["bgm_url"]:
                                 b_path = load_studio_media_to_path_sync(
                                     job["bgm_url"],
@@ -3057,7 +3985,130 @@ async def _stage_a_and_b_prepare_media(
                                     event_loop=stage_b_loop,
                                 )
 
-                            return render_rough_cut_media_sync(
+                            sfx_node_paths: dict[str, Path] = {}
+                            sfx_node_infos: dict[str, Any] = {}
+                            for s_i, (sn_id, sn_sp) in enumerate(hydrated_sfx_nodes.items()):
+                                if sn_sp.get("url"):
+                                    sp_path = load_studio_media_to_path_sync(
+                                        sn_sp["url"],
+                                        tmp_dir,
+                                        filename_prefix=f"rc_sfx_{s_i:02d}",
+                                        default_ext=".mp3",
+                                        storage=deps.storage,
+                                        object_key=sn_sp.get("object_key"),
+                                        authorized_internal=_is_stage_b_internal_authorized(
+                                            sn_sp["url"], sn_sp.get("object_key")
+                                        ),
+                                        event_loop=stage_b_loop,
+                                    )
+                                    sfx_node_paths[sn_id] = sp_path
+                                    sn_info = _vspec_to_media_ref_info(sn_sp)
+                                    if sn_info.duration_sec is None:
+                                        sd = probe_audio_duration_sync(ffmpeg_exe_rc, sp_path)
+                                        if sd > 0:
+                                            sn_info.duration_sec = round(sd, 3)
+                                    sfx_node_infos[sn_id] = sn_info
+
+                            info_by_key: dict[str, Any] = {
+                                **{ci.node_id: ci for ci in clip_infos_b},
+                                **{vi.node_id: vi for vi in per_vo_infos_b if vi is not None},
+                                **(
+                                    {aud_info_b.node_id: aud_info_b}
+                                    if aud_info_b is not None
+                                    else {}
+                                ),
+                                **(
+                                    {bgm_info_b.node_id: bgm_info_b}
+                                    if bgm_info_b is not None
+                                    else {}
+                                ),
+                                **sfx_node_infos,
+                            }
+                            for tok_snap, snap_info in dict(
+                                job.get("resolver_snapshot") or {}
+                            ).items():
+                                snap_nid = getattr(snap_info, "node_id", None)
+                                if snap_nid and snap_nid in info_by_key:
+                                    info_by_key.setdefault(tok_snap, info_by_key[snap_nid])
+                                else:
+                                    info_by_key.setdefault(tok_snap, snap_info)
+                            for sn_id, sn_sp in hydrated_sfx_nodes.items():
+                                if sn_sp.get("ref") and sn_id in info_by_key:
+                                    info_by_key[str(sn_sp["ref"])] = info_by_key[sn_id]
+
+                            built_spec = build_initial_timeline_spec(
+                                video=clip_infos_b,
+                                per_clip_voice=per_vo_infos_b,
+                                global_voice=aud_info_b,
+                                bgm=bgm_info_b,
+                                bgm_volume_db=job["bgm_volume_db"],
+                                subtitle_text=sub_txt_rc,
+                                subtitle_node_id=(
+                                    str(job["sub_spec"]["id"]) if job["sub_spec"] else None
+                                ),
+                                transition=job["norm_transition"],
+                                resolution=job["resolution"],
+                                ratio=job["ratio"],
+                                clip_audio_mode=job.get("clip_audio_mode", "duck"),
+                            )
+                            if job.get("post_init_ops"):
+                                post_res = apply_timeline_ops(
+                                    built_spec,
+                                    job["post_init_ops"],
+                                    node_resolver=lambda tok: (
+                                        info_by_key.get(str(tok).strip())
+                                        or info_by_key.get(str(tok).strip().lstrip("@").strip())
+                                    ),
+                                    sfx_resolver=_make_sfx_resolver(),
+                                )
+                                built_spec = post_res.spec
+                            built_spec = built_spec.model_copy(update={"revision": 1}, deep=True)
+                            built_spec_dict = spec_to_storage_dict(built_spec)
+
+                            needs_tl_renderer = bool(
+                                job.get("post_init_ops")
+                                or job["norm_transition"] in XFADE_TRANSITIONS
+                            )
+                            if needs_tl_renderer:
+                                from app.services.timeline_renderer import render_timeline_media_sync
+
+                                media_paths_rc: dict[str, Path] = {}
+                                for cs, cp in zip(hydrated_clips, c_paths, strict=True):
+                                    media_paths_rc[str(cs["id"])] = cp
+                                for vs, vp in zip(hydrated_per_vo, vo_paths, strict=True):
+                                    if vs and vp is not None:
+                                        media_paths_rc[str(vs["id"])] = vp
+                                if hydrated_aud and a_path is not None:
+                                    media_paths_rc[str(hydrated_aud["id"])] = a_path
+                                if hydrated_bgm and b_path is not None:
+                                    media_paths_rc[str(hydrated_bgm["id"])] = b_path
+                                media_paths_rc.update(sfx_node_paths)
+                                for mref in collect_timeline_media_refs(built_spec):
+                                    if mref.sfx_id and mref.key not in media_paths_rc:
+                                        sfx_p = resolve_sfx_path(mref.sfx_id)
+                                        if sfx_p is None:
+                                            raise RuntimeError(f"内置音效文件不存在：{mref.sfx_id}")
+                                        media_paths_rc[mref.key] = sfx_p
+
+                                tl_res = render_timeline_media_sync(
+                                    spec=built_spec,
+                                    media_paths=media_paths_rc,
+                                    work_dir=tmp_dir,
+                                    quality="final",
+                                    cancel_token=cancel_token,
+                                    node_dim_hints=rc_dim_hints_by_nid or None,
+                                )
+                                return (
+                                    tl_res.path.read_bytes(),
+                                    float(tl_res.duration_sec),
+                                    int(tl_res.width),
+                                    int(tl_res.height),
+                                    str(tl_res.ratio),
+                                    dict(tl_res.qc or {}),
+                                    built_spec_dict,
+                                )
+
+                            out_b, out_dur, out_w, out_h, out_ratio = render_rough_cut_media_sync(
                                 clip_paths=c_paths,
                                 audio_path=a_path,
                                 bgm_path=b_path,
@@ -3072,8 +4123,17 @@ async def _stage_a_and_b_prepare_media(
                                 node_ratio_hints=rc_ratio_hints,
                                 node_dim_hints=rc_dim_hints,
                             )
+                            return out_b, out_dur, out_w, out_h, out_ratio, None, built_spec_dict
 
-                        rc_bytes, rc_dur, rc_w, rc_h, rc_ratio = await asyncio.wait_for(
+                        (
+                            rc_bytes,
+                            rc_dur,
+                            rc_w,
+                            rc_h,
+                            rc_ratio,
+                            rc_qc,
+                            rc_spec_dict,
+                        ) = await asyncio.wait_for(
                             asyncio.to_thread(_do_rough_cut),
                             timeout=STAGE_B_OP_TIMEOUT_SEC,
                         )
@@ -3104,13 +4164,32 @@ async def _stage_a_and_b_prepare_media(
 
                         clip_tokens_rc: list[str] = []
                         clip_op_refs_rc: list[tuple[int, int] | None] = []
+                        virt_ref_map_rc: dict[str, tuple[str, tuple[int, int] | None]] = {}
                         for cs in hydrated_clips:
                             ct_val, cop_val = _spec_stage_c_ref(cs)
                             clip_tokens_rc.append(ct_val)
                             clip_op_refs_rc.append(cop_val)
+                            if str(cs.get("id") or "").startswith("virt_"):
+                                virt_ref_map_rc[str(cs["id"])] = (ct_val, cop_val)
+                        for vs in hydrated_per_vo:
+                            if vs and str(vs.get("id") or "").startswith("virt_"):
+                                virt_ref_map_rc[str(vs["id"])] = _spec_stage_c_ref(vs)
                         aud_tok_rc, aud_op_ref_rc = _spec_stage_c_ref(hydrated_aud)
+                        if hydrated_aud and str(hydrated_aud.get("id") or "").startswith("virt_"):
+                            virt_ref_map_rc[str(hydrated_aud["id"])] = (aud_tok_rc, aud_op_ref_rc)
                         bgm_tok_rc, bgm_op_ref_rc = _spec_stage_c_ref(hydrated_bgm)
+                        if hydrated_bgm and str(hydrated_bgm.get("id") or "").startswith("virt_"):
+                            virt_ref_map_rc[str(hydrated_bgm["id"])] = (bgm_tok_rc, bgm_op_ref_rc)
                         sub_tok_rc, sub_op_ref_rc = _spec_stage_c_ref(job["sub_spec"])
+                        if job["sub_spec"] and str(job["sub_spec"].get("id") or "").startswith("virt_"):
+                            virt_ref_map_rc[str(job["sub_spec"]["id"])] = (sub_tok_rc, sub_op_ref_rc)
+                        sfx_stage_c_refs: list[tuple[str, tuple[int, int] | None]] = []
+                        for sn_id, sn_sp in hydrated_sfx_nodes.items():
+                            sn_ref_pair = _spec_stage_c_ref(sn_sp)
+                            sfx_stage_c_refs.append(sn_ref_pair)
+                            if sn_id.startswith("virt_"):
+                                virt_ref_map_rc[sn_id] = sn_ref_pair
+
                         staged_media[idx] = {
                             "ok": True,
                             "stored": stored_rc,
@@ -3119,6 +4198,10 @@ async def _stage_a_and_b_prepare_media(
                             "height": rc_h,
                             "ratio": rc_ratio,
                             "resolution": job["resolution"],
+                            "qc": rc_qc,
+                            "timeline_spec_dict": rc_spec_dict,
+                            "virt_ref_map": virt_ref_map_rc,
+                            "sfx_stage_c_refs": sfx_stage_c_refs,
                             "clip_ids": [
                                 cs["id"]
                                 for cs in hydrated_clips
@@ -3139,11 +4222,21 @@ async def _stage_a_and_b_prepare_media(
                             "sub_op_ref": sub_op_ref_rc,
                             "uploaded_keys": op_uploaded_keys,
                         }
-                        if job["ref"]:
+                        b_ref_key = job.get("stage_b_ref") or job["ref"]
+                        if b_ref_key:
+                            staged_ref_outputs[str(b_ref_key)] = {
+                                "url": stored_rc.public_url,
+                                "object_key": stored_rc.object_key,
+                                "timeline_spec": copy.deepcopy(rc_spec_dict),
+                            }
+                            staged_tl_specs[str(b_ref_key)] = copy.deepcopy(rc_spec_dict)
+                        if job["ref"] and job["ref"] != b_ref_key:
                             staged_ref_outputs[job["ref"]] = {
                                 "url": stored_rc.public_url,
                                 "object_key": stored_rc.object_key,
+                                "timeline_spec": copy.deepcopy(rc_spec_dict),
                             }
+                            staged_tl_specs[job["ref"]] = copy.deepcopy(rc_spec_dict)
 
                     elif op_type == "video_breakdown":
                         from app.services.video_breakdown import (
@@ -3213,6 +4306,292 @@ async def _stage_a_and_b_prepare_media(
                             **vb_res,
                             "uploaded_keys": op_uploaded_keys,
                         }
+
+                    elif op_type == "edit_timeline":
+                        from app.services.media_anchors import get_media_anchors_for_path
+                        from app.services.sfx_catalog import resolve_sfx_path
+                        from app.services.timeline_spec import (
+                            TimelineOpsResult,
+                            apply_timeline_ops,
+                            bump_revision,
+                            clamp_to_media,
+                            collect_timeline_media_refs,
+                            map_source_anchors_to_timeline,
+                            normalize_timeline_spec,
+                            spec_to_storage_dict,
+                        )
+
+                        hydrated_media_tl: dict[str, dict[str, Any]] = {
+                            m_nid: _hydrate_from_staged_ref(m_sp)
+                            for m_nid, m_sp in dict(job["media_vspecs"]).items()
+                        }
+                        resolver_map_b = dict(job["resolver_snapshot"])
+                        for m_nid, m_sp in hydrated_media_tl.items():
+                            resolver_map_b[m_nid] = _vspec_to_media_ref_info(m_sp)
+                            if m_sp.get("ref"):
+                                resolver_map_b[str(m_sp["ref"])] = resolver_map_b[m_nid]
+
+                        base_spec_b = job["base_spec"]
+                        in_tl_ref = job.get("target_from_stage_b_tl_ref")
+                        if in_tl_ref:
+                            upstream_tl_dict = staged_tl_specs.get(in_tl_ref)
+                            if upstream_tl_dict is None and in_tl_ref in staged_ref_outputs:
+                                upstream_tl_dict = staged_ref_outputs[in_tl_ref].get("timeline_spec")
+                            if not isinstance(upstream_tl_dict, dict):
+                                raise RuntimeError("前置时间轴操作未成功完成，无法继续后续时间轴编辑")
+                            base_spec_b, _ = normalize_timeline_spec(upstream_tl_dict)
+
+                        def _b_node_resolver(
+                            ref_tok: str,
+                            _rmap: dict[str, Any] = resolver_map_b,
+                        ) -> Any:
+                            tok_s = str(ref_tok or "").strip()
+                            return _rmap.get(tok_s) or _rmap.get(
+                                tok_s.lstrip("@").strip()
+                            )
+
+                        media_paths_tl: dict[str, Path] = {}
+                        dim_hints_tl: dict[str, tuple[int, int]] = {}
+                        for m_nid, m_sp in hydrated_media_tl.items():
+                            m_out = dict(m_sp.get("output") or {})
+                            mw = _safe_float(m_out.get("width"), 0.0)
+                            mh = _safe_float(m_out.get("height"), 0.0)
+                            if mw > 0 and mh > 0:
+                                dim_hints_tl[m_nid] = (int(round(mw)), int(round(mh)))
+
+                        if job["needs_anchors"] or job["render"]:
+                            def _load_tl_media_sync(
+                                hydrated_media_tl: dict[str, dict[str, Any]] = hydrated_media_tl,
+                                tmp_dir: Path = tmp_dir,
+                            ) -> dict[str, Path]:
+                                loaded: dict[str, Path] = {}
+                                for m_i, (m_nid, m_sp) in enumerate(hydrated_media_tl.items()):
+                                    if m_sp.get("node_type") not in ("video", "audio") or not m_sp.get("url"):
+                                        continue
+                                    ext = ".mp4" if m_sp.get("node_type") == "video" else ".mp3"
+                                    p_local = load_studio_media_to_path_sync(
+                                        m_sp["url"],
+                                        tmp_dir,
+                                        filename_prefix=f"tl_media_{m_i:02d}",
+                                        default_ext=ext,
+                                        storage=deps.storage,
+                                        object_key=m_sp.get("object_key"),
+                                        authorized_internal=_is_stage_b_internal_authorized(
+                                            m_sp["url"], m_sp.get("object_key")
+                                        ),
+                                        event_loop=stage_b_loop,
+                                    )
+                                    loaded[m_nid] = p_local
+                                return loaded
+
+                            node_paths_loaded = await asyncio.wait_for(
+                                asyncio.to_thread(_load_tl_media_sync),
+                                timeout=STAGE_B_OP_TIMEOUT_SEC,
+                            )
+                            media_paths_tl.update(node_paths_loaded)
+                            for orig_k, sim_k in dict(job.get("resolved_nid_remap") or {}).items():
+                                if sim_k in media_paths_tl:
+                                    media_paths_tl[orig_k] = media_paths_tl[sim_k]
+
+                        anchors_by_key_tl: dict[str, dict[str, Any]] = {}
+                        if job["needs_anchors"]:
+                            for m_nid, p_loc in list(media_paths_tl.items()):
+                                m_sp = hydrated_media_tl.get(m_nid)
+                                if m_sp is None:
+                                    continue
+                                kind_a: Literal["video", "audio"] = (
+                                    "video" if m_sp.get("node_type") == "video" else "audio"
+                                )
+                                cache_src = str(m_sp.get("object_key") or m_sp.get("url") or m_nid)
+                                try:
+                                    anc = await get_media_anchors_for_path(
+                                        p_loc, kind=kind_a, cache_key_src=cache_src
+                                    )
+                                    anchors_by_key_tl[m_nid] = anc
+                                except Exception:
+                                    pass
+                            for orig_k, sim_k in dict(job.get("resolved_nid_remap") or {}).items():
+                                if sim_k in anchors_by_key_tl:
+                                    anchors_by_key_tl[orig_k] = anchors_by_key_tl[sim_k]
+                            from app.services.sfx_catalog import resolve_sfx
+                            from app.services.timeline_spec import normalize_sfx_uri
+
+                            builtin_sfx_for_anc: set[str] = set()
+                            for mref_a in collect_timeline_media_refs(base_spec_b):
+                                if mref_a.sfx_id:
+                                    builtin_sfx_for_anc.add(mref_a.sfx_id)
+                            for op_a in job["tl_ops_list"]:
+                                raw_sfx_a = str(op_a.get("sfx_id") or "").strip()
+                                if raw_sfx_a:
+                                    sfx_ent = resolve_sfx(raw_sfx_a)
+                                    norm_u = (
+                                        sfx_ent.uri
+                                        if sfx_ent is not None
+                                        else normalize_sfx_uri(raw_sfx_a)
+                                    )
+                                    if norm_u:
+                                        builtin_sfx_for_anc.add(norm_u)
+                            for sfx_uri_a in sorted(builtin_sfx_for_anc):
+                                if sfx_uri_a in anchors_by_key_tl:
+                                    continue
+                                sfx_p_a = resolve_sfx_path(sfx_uri_a)
+                                if sfx_p_a is not None:
+                                    try:
+                                        anchors_by_key_tl[sfx_uri_a] = await get_media_anchors_for_path(
+                                            sfx_p_a, kind="audio", cache_key_src=sfx_uri_a
+                                        )
+                                    except Exception:
+                                        pass
+
+                        if job["tl_ops_list"]:
+                            ops_res_b = apply_timeline_ops(
+                                base_spec_b,
+                                job["tl_ops_list"],
+                                node_resolver=_b_node_resolver,
+                                sfx_resolver=_make_sfx_resolver(),
+                                anchor_provider=(
+                                    (
+                                        lambda cur_s, _anc=anchors_by_key_tl: map_source_anchors_to_timeline(
+                                            cur_s, _anc
+                                        )
+                                    )
+                                    if job["needs_anchors"]
+                                    else None
+                                ),
+                            )
+                        else:
+                            ops_res_b = TimelineOpsResult(
+                                spec=base_spec_b.model_copy(deep=True),
+                                change_summary=["保持当前时间轴草稿并执行渲染"],
+                                warnings=[],
+                            )
+
+                        eff_spec_b = ops_res_b.spec
+                        all_tl_warns = [*job["norm_warnings"], *ops_res_b.warnings]
+
+                        if job["render"]:
+                            from app.services.timeline_renderer import render_timeline_media_sync
+
+                            for mref in collect_timeline_media_refs(eff_spec_b):
+                                if mref.sfx_id and mref.key not in media_paths_tl:
+                                    sfx_p = resolve_sfx_path(mref.sfx_id)
+                                    if sfx_p is None:
+                                        raise RuntimeError(f"内置音效文件不存在：{mref.sfx_id}")
+                                    media_paths_tl[mref.key] = sfx_p
+
+                            eff_spec_b, clamp_warns = clamp_to_media(eff_spec_b, resolver_map_b)
+                            all_tl_warns.extend(clamp_warns)
+
+                            def _do_render_timeline(
+                                eff_spec_b: Any = eff_spec_b,
+                                media_paths_tl: dict[str, Path] = media_paths_tl,
+                                tmp_dir: Path = tmp_dir,
+                                quality_val: Literal["final", "proxy"] = job["quality"],
+                                cancel_token: Any = cancel_token,
+                                dim_hints_tl: dict[str, tuple[int, int]] = dim_hints_tl,
+                            ) -> tuple[bytes, Any]:
+                                r_res = render_timeline_media_sync(
+                                    spec=eff_spec_b,
+                                    media_paths=media_paths_tl,
+                                    work_dir=tmp_dir,
+                                    quality=quality_val,
+                                    cancel_token=cancel_token,
+                                    node_dim_hints=dim_hints_tl or None,
+                                )
+                                return r_res.path.read_bytes(), r_res
+
+                            tl_mp4_bytes, tl_render_res = await asyncio.wait_for(
+                                asyncio.to_thread(_do_render_timeline),
+                                timeout=STAGE_B_OP_TIMEOUT_SEC,
+                            )
+                            tl_cat = (
+                                f"previews/canvas/{deps.canvas_id}/timeline"
+                                if job["quality"] == "proxy"
+                                else f"canvas/{deps.canvas_id}/rough_cuts"
+                            )
+                            tl_obj_key = deps.storage.build_object_key(
+                                category=tl_cat,
+                                filename="timeline_render.mp4",
+                                content_type="video/mp4",
+                            )
+                            stored_tl = await deps.storage.put_bytes(
+                                tl_mp4_bytes, object_key=tl_obj_key, content_type="video/mp4"
+                            )
+                            op_uploaded_keys.append(stored_tl.object_key)
+                            all_uploaded_keys.append(stored_tl.object_key)
+                            first_v_nid = eff_spec_b.video_clips[0].node_id
+                            first_v_sp = hydrated_media_tl.get(first_v_nid) or {}
+                            first_thumb_tl = str(
+                                (first_v_sp.get("output") or {}).get("thumbnail_url")
+                                or stored_tl.public_url
+                            )
+                            staged_media[idx] = {
+                                "ok": True,
+                                "rendered": True,
+                                "quality": job["quality"],
+                                "stored": stored_tl,
+                                "duration": round(float(tl_render_res.duration_sec), 2),
+                                "width": int(tl_render_res.width),
+                                "height": int(tl_render_res.height),
+                                "ratio": str(tl_render_res.ratio),
+                                "qc": dict(tl_render_res.qc or {}),
+                                "first_thumb": first_thumb_tl,
+                                "spec": eff_spec_b,
+                                "base_revision": int(base_spec_b.revision),
+                                "expected_revision": job["expected_revision"],
+                                "target_op_ref": job["target_op_ref"],
+                                "change_summary": list(ops_res_b.change_summary),
+                                "warnings": list(dict.fromkeys(all_tl_warns)),
+                                "virt_ref_map": job["virt_ref_map"],
+                                "resolved_nid_remap": job.get("resolved_nid_remap") or {},
+                                "uploaded_keys": op_uploaded_keys,
+                            }
+                            out_tl_ref = job.get("out_stage_b_tl_ref")
+                            bumped_for_ref_dict: dict[str, Any] | None = None
+                            if out_tl_ref or job.get("out_stage_b_ref"):
+                                bumped_for_ref = bump_revision(
+                                    eff_spec_b.model_copy(
+                                        update={"revision": int(base_spec_b.revision)}, deep=True
+                                    )
+                                )
+                                bumped_for_ref_dict = spec_to_storage_dict(bumped_for_ref)
+                            if out_tl_ref and bumped_for_ref_dict is not None:
+                                staged_tl_specs[str(out_tl_ref)] = bumped_for_ref_dict
+                            out_b_ref = job.get("out_stage_b_ref")
+                            if (
+                                out_b_ref
+                                and job["quality"] == "final"
+                                and bumped_for_ref_dict is not None
+                            ):
+                                staged_ref_outputs[str(out_b_ref)] = {
+                                    "url": stored_tl.public_url,
+                                    "object_key": stored_tl.object_key,
+                                    "timeline_spec": copy.deepcopy(bumped_for_ref_dict),
+                                }
+                        else:
+                            staged_media[idx] = {
+                                "ok": True,
+                                "rendered": False,
+                                "spec": eff_spec_b,
+                                "base_revision": int(base_spec_b.revision),
+                                "expected_revision": job["expected_revision"],
+                                "target_op_ref": job["target_op_ref"],
+                                "change_summary": list(ops_res_b.change_summary),
+                                "warnings": list(dict.fromkeys(all_tl_warns)),
+                                "virt_ref_map": job["virt_ref_map"],
+                                "resolved_nid_remap": job.get("resolved_nid_remap") or {},
+                                "uploaded_keys": [],
+                            }
+                            out_tl_ref = job.get("out_stage_b_tl_ref")
+                            if out_tl_ref:
+                                bumped_for_ref = bump_revision(
+                                    eff_spec_b.model_copy(
+                                        update={"revision": int(base_spec_b.revision)}, deep=True
+                                    )
+                                )
+                                staged_tl_specs[str(out_tl_ref)] = spec_to_storage_dict(
+                                    bumped_for_ref
+                                )
                 finally:
                     # Kill & reap any timed-out child `ffmpeg` processes BEFORE `TemporaryDirectory` cleanup!
                     if cancel_token.has_active_procs():
@@ -3395,6 +4774,7 @@ async def execute_canvas_ops_batch(
         summary_tags: list[str] = []
         renamed_canvas_title: str | None = None
         deferred_sse_events: list[tuple[str, CanvasEvent]] = []
+        deferred_preview_zadd_keys: list[str] = []
         unused_stage_b_keys: list[str] = []
         stage_c_created_ids_by_op: dict[int, list[str]] = defaultdict(list)
         touched_character_cards = False
@@ -5347,7 +6727,7 @@ async def execute_canvas_ops_batch(
                         f"#{idx + 1} set_active_version 失败: 节点无 v{ver_num} 版本"
                     )
                     continue
-                before = _node_snapshot(target)
+                before = copy.deepcopy(_node_snapshot(target))
                 old_url = out.get("url")
                 for k in VERSIONED_MEDIA_OUTPUT_KEYS:
                     if k in chosen:
@@ -5360,9 +6740,16 @@ async def execute_canvas_ops_batch(
                     out.pop("media_caption", None)
                     out.pop("media_caption_url", None)
                     out.pop("media_caption_source", None)
+                cfg_sv = copy.deepcopy(dict(target.config or {}))
+                cfg_dirty_sv = False
                 if str(chosen.get("prompt") or "").strip():
-                    cfg_sv = dict(target.config or {})
                     cfg_sv["prompt"] = str(chosen["prompt"])
+                    cfg_dirty_sv = True
+                restored_tl_sv = _restore_version_timeline_snapshot(cfg_sv, chosen)
+                if restored_tl_sv is not None:
+                    cfg_sv = restored_tl_sv
+                    cfg_dirty_sv = True
+                if cfg_dirty_sv:
                     target.config = cfg_sv
                     flag_modified(target, "config")
                 target.output = out
@@ -5419,6 +6806,21 @@ async def execute_canvas_ops_batch(
                     node_w=sv_w,
                     node_h=sv_h,
                 )
+                sv_new_cfg = {
+                    **copy.deepcopy(dict(target.config or {})),
+                    "prompt": str(chosen.get("prompt") or ""),
+                    "locked": False,
+                }
+                if isinstance(chosen.get("timeline_spec"), dict):
+                    sv_new_cfg["timeline_spec"] = {
+                        **copy.deepcopy(chosen["timeline_spec"]),
+                        "revision": 1,
+                    }
+                else:
+                    sv_new_cfg.pop("timeline_spec", None)
+                sv_top_out = {
+                    k: v for k, v in copy.deepcopy(chosen).items() if k != "timeline_spec"
+                }
                 new_nd = CanvasNode(
                     id=generate_id("nod"),
                     canvas_id=deps.canvas_id,
@@ -5430,12 +6832,12 @@ async def execute_canvas_ops_batch(
                     position_y=py,
                     width=sv_w,
                     height=sv_h,
-                    config={
-                        **dict(target.config or {}),
-                        "prompt": str(chosen.get("prompt") or ""),
-                        "locked": False,
+                    config=sv_new_cfg,
+                    output={
+                        **sv_top_out,
+                        "active_version": 1,
+                        "versions": [{**copy.deepcopy(chosen), "version": 1}],
                     },
-                    output={**chosen, "active_version": 1, "versions": [{**chosen, "version": 1}]},
                     summary=f"拆分自 {target.title} v{ver_num}",
                     version=1,
                 )
@@ -6619,6 +8021,21 @@ async def execute_canvas_ops_batch(
                             "title": nd.title,
                         }
                     )
+
+                if tpl_id_map:
+                    from app.services.timeline_spec import remap_timeline_node_ids
+
+                    tpl_str_id_map = {
+                        old_k: mapped_nd.id for old_k, mapped_nd in tpl_id_map.items()
+                    }
+                    for c_nd in created_nodes:
+                        c_cfg = dict(c_nd.config or {})
+                        if isinstance(c_cfg.get("timeline_spec"), dict):
+                            c_cfg["timeline_spec"] = remap_timeline_node_ids(
+                                c_cfg["timeline_spec"], tpl_str_id_map
+                            )
+                            c_nd.config = c_cfg
+                            flag_modified(c_nd, "config")
 
                 for grp_nd in tpl_groups:
                     gcfg = dict(grp_nd.config or {})
@@ -9031,6 +10448,38 @@ async def execute_canvas_ops_batch(
                         node_h=card_h,
                     )
 
+                from app.services.timeline_spec import (
+                    normalize_timeline_spec,
+                    remap_timeline_node_ids,
+                    spec_to_storage_dict,
+                )
+
+                raw_rc_tl_dict = copy.deepcopy(dict(s_res.get("timeline_spec_dict") or {}))
+                virt_map_rc_c: dict[str, str] = {}
+                for v_id_k, (v_tok_k, v_op_ref_k) in dict(s_res.get("virt_ref_map") or {}).items():
+                    resolved_v_nd = _resolve_stage_c_media_ref(v_tok_k, v_op_ref_k)
+                    if resolved_v_nd is not None and resolved_v_nd.id not in removed_node_ids:
+                        virt_map_rc_c[str(v_id_k)] = resolved_v_nd.id
+                if virt_map_rc_c and raw_rc_tl_dict:
+                    raw_rc_tl_dict = remap_timeline_node_ids(raw_rc_tl_dict, virt_map_rc_c)
+
+                rc_tl_spec_obj = None
+                if raw_rc_tl_dict:
+                    try:
+                        norm_rc_spec, _ = normalize_timeline_spec(raw_rc_tl_dict)
+                        rc_tl_spec_obj = norm_rc_spec.model_copy(update={"revision": 1}, deep=True)
+                        raw_rc_tl_dict = spec_to_storage_dict(rc_tl_spec_obj)
+                    except Exception:
+                        raw_rc_tl_dict["revision"] = 1
+
+                unresolved_rc_virts = _collect_unresolved_virt_ids(rc_tl_spec_obj, raw_rc_tl_dict)
+                if unresolved_rc_virts:
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(
+                        f"#{idx + 1} export_rough_cut 失败: 前置临时节点未成功创建，无法写入时间轴"
+                    )
+                    continue
+
                 cut_nid = generate_id("nod")
                 prompt_desc = f"分镜粗剪合成（共 {rc_clip_cnt} 镜 · {rc_ratio}）"
                 thumb_url = str(s_res.get("first_thumb") or stored_rc.public_url)
@@ -9069,7 +10518,40 @@ async def execute_canvas_ops_batch(
                     "width": rc_w,
                     "height": rc_h,
                 }
-                badge_vid = MODALITY_BADGES["video"]
+
+                if rc_tl_spec_obj is not None:
+                    cut_cfg = _build_timeline_node_config_compat(
+                        rc_tl_spec_obj,
+                        ratio=rc_ratio,
+                        resolution=rc_res,
+                        duration_sec=rc_dur,
+                        prompt_desc=prompt_desc,
+                    )
+                else:
+                    badge_vid = MODALITY_BADGES["video"]
+                    cut_cfg = {
+                        "prompt": prompt_desc,
+                        "params": {
+                            "ratio": rc_ratio,
+                            "resolution": rc_res,
+                            "duration": max(4, round(rc_dur)),
+                        },
+                        "locked": False,
+                        "agent_name": badge_vid["name"],
+                        "agent_color": badge_vid["color"],
+                        "agent_role": badge_vid["role_label"],
+                        **({"timeline_spec": raw_rc_tl_dict} if raw_rc_tl_dict else {}),
+                    }
+
+                ver_1_entry: dict[str, Any] = {
+                    "version": 1,
+                    "prompt": prompt_desc,
+                    "created_at": now_iso,
+                    **base_entry,
+                }
+                if raw_rc_tl_dict:
+                    ver_1_entry["timeline_spec"] = copy.deepcopy(raw_rc_tl_dict)
+
                 cut_node = CanvasNode(
                     id=cut_nid,
                     canvas_id=deps.canvas_id,
@@ -9081,29 +10563,11 @@ async def execute_canvas_ops_batch(
                     position_y=pos_y,
                     width=card_w,
                     height=card_h,
-                    config={
-                        "prompt": prompt_desc,
-                        "params": {
-                            "ratio": rc_ratio,
-                            "resolution": rc_res,
-                            "duration": max(4, round(rc_dur)),
-                        },
-                        "locked": False,
-                        "agent_name": badge_vid["name"],
-                        "agent_color": badge_vid["color"],
-                        "agent_role": badge_vid["role_label"],
-                    },
+                    config=cut_cfg,
                     output={
                         **base_entry,
                         "active_version": 1,
-                        "versions": [
-                            {
-                                "version": 1,
-                                "prompt": prompt_desc,
-                                "created_at": now_iso,
-                                **base_entry,
-                            }
-                        ],
+                        "versions": [ver_1_entry],
                         "error": None,
                     },
                     summary=f"粗剪成片 ({rc_clip_cnt} 镜 · {rc_ratio} · {dur_rounded}s)",
@@ -9146,13 +10610,24 @@ async def execute_canvas_ops_batch(
                         and ex_nd.id not in src_edge_ids
                     ):
                         src_edge_ids.append(ex_nd.id)
+                for sfx_tok_c, sfx_op_ref_c in list(s_res.get("sfx_stage_c_refs") or []):
+                    sfx_nd_c = _resolve_stage_c_media_ref(sfx_tok_c, sfx_op_ref_c)
+                    if (
+                        sfx_nd_c is not None
+                        and sfx_nd_c.id not in removed_node_ids
+                        and sfx_nd_c.id not in src_edge_ids
+                    ):
+                        src_edge_ids.append(sfx_nd_c.id)
                 for src_id in src_edge_ids:
                     _create_edge_internal(src_id, cut_node.id)
 
-                results_lines.append(
+                rc_msg_lines = [
                     f"#{idx + 1} 已合成粗剪成片 {al}「{cut_title}」"
-                    f"（{rc_clip_cnt} 镜 · {rc_ratio} · {rc_dur}s）"
-                )
+                    f"（{rc_clip_cnt} 镜 · {rc_ratio} · {rc_dur}s · 成片时间轴 r1）"
+                ]
+                if isinstance(s_res.get("qc"), dict) and s_res["qc"]:
+                    rc_msg_lines.append("  " + _format_timeline_qc_for_agent(s_res["qc"]))
+                results_lines.append("\n".join(rc_msg_lines))
                 summary_tags.append("合成粗剪成片")
 
             elif op_name == "video_breakdown":
@@ -9315,6 +10790,410 @@ async def execute_canvas_ops_batch(
                 )
                 summary_tags.append("视频分镜拉片")
 
+            elif op_name == "edit_timeline":
+                from app.services.timeline_spec import (
+                    bump_revision,
+                    collect_timeline_media_refs,
+                    compute_timeline_layout,
+                    normalize_timeline_spec,
+                    remap_timeline_node_ids,
+                    spec_to_storage_dict,
+                    summarize_timeline_for_agent,
+                    validate_media_refs,
+                )
+
+                s_res = staged_media.get(idx)
+                if not s_res or not s_res.get("ok"):
+                    err_msg = (s_res or {}).get("error") or "时间轴编辑预处理失败"
+                    tag = "拒绝" if (s_res or {}).get("refused") else "失败"
+                    results_lines.append(f"#{idx + 1} edit_timeline {tag}: {err_msg}")
+                    continue
+
+                raw_tgt_tok = str(raw_op.get("target") or "").strip()
+                target = _resolve_node(raw_tgt_tok)
+                if target is None and raw_tgt_tok.startswith("@"):
+                    target = _resolve_node(raw_tgt_tok.lstrip("@").strip())
+                if target is None and s_res.get("target_op_ref") is not None:
+                    src_op_i, src_sub_i = s_res["target_op_ref"]
+                    created_ids_i = stage_c_created_ids_by_op.get(src_op_i) or []
+                    if 0 <= src_sub_i < len(created_ids_i):
+                        cand_nid = created_ids_i[src_sub_i]
+                        if cand_nid not in removed_node_ids:
+                            target = by_id.get(cand_nid)
+
+                if target is None or is_group_node(target) or target.node_type != "video":
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    hint = _format_missing_node_hint(
+                        raw_tgt_tok,
+                        all_nodes,
+                        removed_node_ids,
+                        deps.aliases,
+                        want_group=False,
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} edit_timeline 失败: 未找到目标成片视频节点{hint}"
+                    )
+                    continue
+
+                err_w_c = await _check_node_writable(target, deps)
+                if err_w_c:
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(f"#{idx + 1} edit_timeline 拒绝: {err_w_c}")
+                    continue
+
+                live_tl_raw = (target.config or {}).get("timeline_spec")
+                if not isinstance(live_tl_raw, dict):
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(
+                        f"#{idx + 1} edit_timeline 失败: 目标节点缺少 timeline_spec；新建成片请使用 export_rough_cut"
+                    )
+                    continue
+
+                try:
+                    live_tl_spec, _ = normalize_timeline_spec(live_tl_raw)
+                except ValueError as exc:
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(f"#{idx + 1} edit_timeline 失败: 原时间轴数据异常（{exc}）")
+                    continue
+
+                exp_rev_c = s_res.get("expected_revision")
+                if exp_rev_c is not None and int(live_tl_spec.revision) != int(exp_rev_c):
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(
+                        f"#{idx + 1} edit_timeline 失败: 时间轴版本冲突"
+                        f"（expected_revision={exp_rev_c}，当前为 r{live_tl_spec.revision}），"
+                        "请先调用 inspect(detail=\"timeline\") 读取最新时间轴"
+                    )
+                    continue
+
+                def _resolve_tl_virt_ref(
+                    tok_v: str | None, op_ref_v: tuple[int, int] | None
+                ) -> CanvasNode | None:
+                    tok_clean = str(tok_v or "").strip()
+                    nd_v: CanvasNode | None = None
+                    if tok_clean:
+                        nd_v = (
+                            by_id.get(tok_clean)
+                            if (tok_clean in by_id and tok_clean not in removed_node_ids)
+                            else _resolve_node(tok_clean)
+                        )
+                    if nd_v is None and op_ref_v is not None:
+                        s_op_i, s_sub_i = op_ref_v
+                        c_ids = stage_c_created_ids_by_op.get(s_op_i) or []
+                        if 0 <= s_sub_i < len(c_ids):
+                            c_nid = c_ids[s_sub_i]
+                            if c_nid not in removed_node_ids:
+                                nd_v = by_id.get(c_nid)
+                    return nd_v
+
+                eff_tl_spec = s_res["spec"]
+                id_remap_c: dict[str, str] = {}
+                for orig_k, sim_k in dict(s_res.get("resolved_nid_remap") or {}).items():
+                    if sim_k in by_id and sim_k not in removed_node_ids:
+                        id_remap_c[str(orig_k)] = str(sim_k)
+                for v_id_k, (v_tok_k, v_op_ref_k) in dict(s_res.get("virt_ref_map") or {}).items():
+                    resolved_v_nd = _resolve_tl_virt_ref(v_tok_k, v_op_ref_k)
+                    if resolved_v_nd is not None and resolved_v_nd.id not in removed_node_ids:
+                        id_remap_c[str(v_id_k)] = resolved_v_nd.id
+                if id_remap_c:
+                    remapped_d = remap_timeline_node_ids(
+                        spec_to_storage_dict(eff_tl_spec), id_remap_c
+                    )
+                    eff_tl_spec, _ = normalize_timeline_spec(remapped_d)
+
+                unresolved_tl_virts = _collect_unresolved_virt_ids(eff_tl_spec)
+                if unresolved_tl_virts:
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(
+                        f"#{idx + 1} edit_timeline 失败: 前置临时节点未成功创建，无法写入时间轴"
+                    )
+                    continue
+
+                change_summary_tl = list(s_res.get("change_summary") or [])
+                warnings_tl = list(s_res.get("warnings") or [])
+                is_rendered_tl = bool(s_res.get("rendered"))
+                quality_tl_c = str(s_res.get("quality") or "final")
+                raw_base_rev_c = s_res.get("base_revision")
+                base_rev_c = (
+                    int(raw_base_rev_c)
+                    if isinstance(raw_base_rev_c, (int, float))
+                    and not isinstance(raw_base_rev_c, bool)
+                    else None
+                )
+                base_rev_mismatch = (
+                    base_rev_c is not None and int(live_tl_spec.revision) != base_rev_c
+                )
+
+                if not is_rendered_tl and base_rev_mismatch:
+                    unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                    results_lines.append(
+                        f"#{idx + 1} edit_timeline 失败: 时间轴版本冲突"
+                        f"（基于 r{base_rev_c}，当前为 r{live_tl_spec.revision}），"
+                        "请先调用 inspect(detail=\"timeline\") 读取最新时间轴"
+                    )
+                    continue
+
+                before_snap_tl = copy.deepcopy(_node_snapshot(target))
+                before_out_tl = copy.deepcopy(dict(target.output or {}))
+                before_ver_tl = int(target.version or 1)
+                target_mutated_tl = False
+
+                if is_rendered_tl and quality_tl_c == "proxy":
+                    stored_proxy = s_res["stored"]
+                    if stored_proxy.object_key:
+                        deferred_preview_zadd_keys.append(str(stored_proxy.object_key))
+                    if base_rev_mismatch:
+                        warnings_tl.append(
+                            f"480P 代理预览基于 r{base_rev_c} 生成，当前草稿（r{live_tl_spec.revision}）已被更新，未覆盖当前草稿"
+                        )
+                        persisted_spec_for_summary = live_tl_spec
+                    else:
+                        if raw_op.get("title") is not None and str(raw_op["title"]).strip():
+                            target.title = str(raw_op["title"]).strip()[:200]
+                        bumped_tl_spec = bump_revision(
+                            eff_tl_spec.model_copy(
+                                update={"revision": int(live_tl_spec.revision)}, deep=True
+                            )
+                        )
+                        cfg_tl = copy.deepcopy(dict(target.config or {}))
+                        cfg_tl["timeline_spec"] = spec_to_storage_dict(bumped_tl_spec)
+                        target.config = cfg_tl
+                        flag_modified(target, "config")
+                        persisted_spec_for_summary = bumped_tl_spec
+                        target_mutated_tl = True
+                        new_changeset_entries.append(
+                            {
+                                "kind": "update_node",
+                                "node_id": target.id,
+                                "title": target.title,
+                                "before": before_snap_tl,
+                                "after": copy.deepcopy(_node_snapshot(target)),
+                                "bumped_media_version": False,
+                            }
+                        )
+                elif is_rendered_tl:
+                    if raw_op.get("title") is not None and str(raw_op["title"]).strip():
+                        target.title = str(raw_op["title"]).strip()[:200]
+                    target_mutated_tl = True
+                    stored_tl_c = s_res["stored"]
+                    tl_dur_c = float(s_res["duration"])
+                    tl_w_c = int(s_res["width"])
+                    tl_h_c = int(s_res["height"])
+                    tl_ratio_c = str(s_res["ratio"])
+                    tl_res_c = str(eff_tl_spec.resolution)
+                    tl_clip_cnt_c = len(eff_tl_spec.video_clips)
+                    prompt_desc_tl = f"时间轴精剪成片（共 {tl_clip_cnt_c} 镜 · {tl_ratio_c}）"
+                    thumb_tl_c = str(s_res.get("first_thumb") or stored_tl_c.public_url)
+                    ast_tl = Asset(
+                        id=generate_id("ast"),
+                        canvas_id=deps.canvas_id,
+                        media_type="video",
+                        storage_provider=stored_tl_c.provider,
+                        object_key=stored_tl_c.object_key,
+                        public_url=stored_tl_c.public_url,
+                        thumbnail_url=thumb_tl_c,
+                        mime_type="video/mp4",
+                        file_size=stored_tl_c.size,
+                        meta={
+                            "user_id": deps.requester_user_id or canvas.user_id,
+                            "source_node_id": target.id,
+                            "title": target.title,
+                            "prompt": prompt_desc_tl,
+                            "saved": False,
+                        },
+                    )
+                    db.add(ast_tl)
+
+                    dur_rounded_tl = round(tl_dur_c, 1)
+                    tl_entry = {
+                        "url": stored_tl_c.public_url,
+                        "thumbnail_url": thumb_tl_c,
+                        "object_key": stored_tl_c.object_key,
+                        "mime_type": "video/mp4",
+                        "size_bytes": stored_tl_c.size,
+                        "asset_id": ast_tl.id,
+                        "duration": dur_rounded_tl,
+                        "ratio": tl_ratio_c,
+                        "resolution": tl_res_c,
+                        "width": tl_w_c,
+                        "height": tl_h_c,
+                    }
+                    base_rev_c = int(s_res.get("base_revision", live_tl_spec.revision))
+                    overwritten_tl = _apply_timeline_render_version_compat(
+                        target,
+                        entry=tl_entry,
+                        spec=eff_tl_spec.model_copy(
+                            update={"revision": base_rev_c}, deep=True
+                        ),
+                        base_revision=base_rev_c,
+                        prompt_desc=prompt_desc_tl,
+                    )
+                    target.summary = f"成片工程 ({tl_clip_cnt_c} 镜 · {tl_ratio_c} · {dur_rounded_tl}s)"
+                    card_w_tl, card_h_tl = _estimate_node_dimensions("video", {"ratio": tl_ratio_c})
+                    target.width = card_w_tl
+                    target.height = card_h_tl
+                    if not overwritten_tl:
+                        warnings_tl.append(
+                            f"成片基于 r{base_rev_c} 生成并已追加新版本，当前草稿（r{live_tl_spec.revision}）未被覆盖"
+                        )
+                    after_tl_raw = (target.config or {}).get("timeline_spec")
+                    persisted_spec_for_summary = (
+                        normalize_timeline_spec(after_tl_raw)[0]
+                        if isinstance(after_tl_raw, dict)
+                        else eff_tl_spec
+                    )
+                    new_changeset_entries.append(
+                        {
+                            "kind": "create_asset",
+                            "asset_id": ast_tl.id,
+                            "linked_node_id": target.id,
+                            "created_storage_object": True,
+                        }
+                    )
+                    new_changeset_entries.append(
+                        {
+                            "kind": "update_node",
+                            "node_id": target.id,
+                            "title": target.title,
+                            "before": before_snap_tl,
+                            "after": copy.deepcopy(_node_snapshot(target)),
+                            "before_output": before_out_tl,
+                            "before_version": before_ver_tl,
+                            "bumped_media_version": True,
+                        }
+                    )
+                else:
+                    if raw_op.get("title") is not None and str(raw_op["title"]).strip():
+                        target.title = str(raw_op["title"]).strip()[:200]
+                    target_mutated_tl = True
+                    bumped_tl_spec = bump_revision(
+                        eff_tl_spec.model_copy(
+                            update={"revision": int(live_tl_spec.revision)}, deep=True
+                        )
+                    )
+                    cfg_tl = copy.deepcopy(dict(target.config or {}))
+                    cfg_tl["timeline_spec"] = spec_to_storage_dict(bumped_tl_spec)
+                    target.config = cfg_tl
+                    flag_modified(target, "config")
+                    if target.status == "idle" and not str((target.output or {}).get("url") or "").strip():
+                        tl_lay = compute_timeline_layout(bumped_tl_spec)
+                        target.summary = (
+                            f"时间轴草稿 r{bumped_tl_spec.revision} "
+                            f"({len(bumped_tl_spec.video_clips)} 镜 · {tl_lay.total_duration_sec:.1f}s)"
+                        )
+                    persisted_spec_for_summary = bumped_tl_spec
+                    new_changeset_entries.append(
+                        {
+                            "kind": "update_node",
+                            "node_id": target.id,
+                            "title": target.title,
+                            "before": before_snap_tl,
+                            "after": copy.deepcopy(_node_snapshot(target)),
+                            "bumped_media_version": False,
+                        }
+                    )
+
+                # Ensure incoming edges from any NEWLY referenced canvas nodes added on the timeline
+                before_ref_nids: set[str] = {
+                    mref_b.node_id
+                    for mref_b in collect_timeline_media_refs(live_tl_spec)
+                    if mref_b.node_id
+                }
+                if live_tl_spec.subtitle and live_tl_spec.subtitle.source_node_id:
+                    before_ref_nids.add(live_tl_spec.subtitle.source_node_id)
+                if id_remap_c:
+                    before_ref_nids |= {id_remap_c.get(nid, nid) for nid in before_ref_nids}
+
+                edge_ref_nids: list[str] = []
+                for mref_c in collect_timeline_media_refs(persisted_spec_for_summary):
+                    if (
+                        mref_c.node_id
+                        and mref_c.node_id not in before_ref_nids
+                        and mref_c.node_id in by_id
+                        and mref_c.node_id not in removed_node_ids
+                        and mref_c.node_id != target.id
+                        and mref_c.node_id not in edge_ref_nids
+                    ):
+                        edge_ref_nids.append(mref_c.node_id)
+                if (
+                    persisted_spec_for_summary.subtitle
+                    and persisted_spec_for_summary.subtitle.source_node_id
+                ):
+                    sub_src_c = persisted_spec_for_summary.subtitle.source_node_id
+                    if (
+                        sub_src_c not in before_ref_nids
+                        and sub_src_c in by_id
+                        and sub_src_c not in removed_node_ids
+                        and sub_src_c != target.id
+                        and sub_src_c not in edge_ref_nids
+                    ):
+                        edge_ref_nids.append(sub_src_c)
+                for ref_src_nid in edge_ref_nids:
+                    _create_edge_internal(ref_src_nid, target.id)
+
+                if target_mutated_tl:
+                    upserted_nodes[target.id] = target
+                _record_op_node(idx, target.id)
+                _touch(target.id)
+                al_tl = deps.aliases.alias_of(target.id)
+
+                live_refs_map_c: dict[str, Any] = {}
+                for mref_c in collect_timeline_media_refs(persisted_spec_for_summary):
+                    if mref_c.node_id:
+                        ref_nd_c = by_id.get(mref_c.node_id)
+                        if ref_nd_c is None:
+                            ref_nd_c = _resolve_node(mref_c.node_id)
+                        if ref_nd_c is not None and ref_nd_c.id not in removed_node_ids:
+                            live_refs_map_c[mref_c.node_id] = _orm_node_to_media_ref_info(ref_nd_c)
+                live_report_c = validate_media_refs(persisted_spec_for_summary, live_refs_map_c)
+                combined_warns_c = list(dict.fromkeys([*warnings_tl, *live_report_c.warnings]))
+
+                if is_rendered_tl and quality_tl_c == "proxy":
+                    if base_rev_mismatch:
+                        head_line = (
+                            f"#{idx + 1} 已生成 480p 代理预览 {al_tl}「{target.title}」"
+                            f"（当前草稿 r{persisted_spec_for_summary.revision} · 预览链接: {s_res['stored'].public_url}）"
+                        )
+                    else:
+                        head_line = (
+                            f"#{idx + 1} 已更新并生成 480p 代理预览 {al_tl}「{target.title}」"
+                            f"（r{persisted_spec_for_summary.revision} · 预览链接: {s_res['stored'].public_url}）"
+                        )
+                elif is_rendered_tl:
+                    head_line = (
+                        f"#{idx + 1} 已更新并渲染成片时间轴 {al_tl}「{target.title}」"
+                        f"（v{target.version} · r{persisted_spec_for_summary.revision} · {s_res['duration']}s）"
+                    )
+                else:
+                    head_line = (
+                        f"#{idx + 1} 已更新时间轴草稿 {al_tl}「{target.title}」"
+                        f"（r{persisted_spec_for_summary.revision}，未触发重渲染）"
+                    )
+
+                tl_out_lines = [head_line]
+                if change_summary_tl:
+                    tl_out_lines.append(
+                        "  变更摘要：" + _escape_external_content("；".join(change_summary_tl))
+                    )
+                if combined_warns_c:
+                    tl_out_lines.append(
+                        "  ⚠️ 告警：" + _escape_external_content("；".join(combined_warns_c))
+                    )
+                if is_rendered_tl and isinstance(s_res.get("qc"), dict):
+                    qc_line = _format_timeline_qc_for_agent(s_res["qc"], live_report_c)
+                    if qc_line:
+                        tl_out_lines.append("  " + _escape_external_content(qc_line))
+                tl_table = _escape_external_content(
+                    summarize_timeline_for_agent(
+                        persisted_spec_for_summary, report=live_report_c
+                    )
+                )
+                tl_out_lines.append(
+                    "\n".join("  " + ln for ln in tl_table.splitlines())
+                )
+                results_lines.append("\n".join(tl_out_lines))
+                summary_tags.append("时间轴渲染" if is_rendered_tl else "编辑时间轴")
+
             else:
                 results_lines.append(f"#{idx + 1} 未知操作类型: {op_name}")
 
@@ -9394,6 +11273,22 @@ async def execute_canvas_ops_batch(
     if unused_stage_b_keys:
         await _cleanup_uploaded_keys(deps, unused_stage_b_keys)
 
+    if deferred_preview_zadd_keys:
+        try:
+            import time as _time_mod
+
+            from app.core.redis import get_redis
+
+            now_ts_prev = _time_mod.time()
+            zadd_map = {k: now_ts_prev for k in dict.fromkeys(deferred_preview_zadd_keys) if k}
+            if zadd_map:
+                await asyncio.wait_for(
+                    get_redis().zadd("timeline:previews", zadd_map),
+                    timeout=1.5,
+                )
+        except Exception:
+            pass
+
     if touched_character_cards and refreshed_cards is not None:
         deps.character_cards = refreshed_cards
 
@@ -9414,6 +11309,13 @@ async def execute_canvas_ops_batch(
             nd = by_id[nid]
             entry["after_updated_at"] = nd.updated_at.isoformat() if nd.updated_at else ""
             entry["after_version"] = int(nd.version or 1)
+            tl_after = (nd.config or {}).get("timeline_spec") if isinstance(nd.config, dict) else None
+            if (
+                isinstance(tl_after, dict)
+                and isinstance(tl_after.get("revision"), (int, float))
+                and not isinstance(tl_after.get("revision"), bool)
+            ):
+                entry["after_timeline_revision"] = int(tl_after["revision"])
         elif entry.get("kind") == "layout":
             for pos in list(entry.get("before_positions") or []):
                 lnid = str(pos.get("node_id") or "")

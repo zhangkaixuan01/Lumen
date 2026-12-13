@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -48,6 +49,8 @@ from app.services.library_ops import (
 )
 from app.storage import get_storage_provider
 from app.storage.auth import extract_storage_object_key
+
+logger = logging.getLogger(__name__)
 
 
 def new_changeset_entry_id() -> str:
@@ -1251,6 +1254,7 @@ async def revert_run_changeset(
 
     # Pre-compute conflicted nodes ONCE upfront BEFORE any revert mutation triggers ORM `onupdate`!
     latest_expected: dict[str, tuple[int | None, float]] = {}
+    latest_expected_tl_rev: dict[str, int] = {}
     for orig_idx, entry in enumerate(changeset):
         if _entry_key(orig_idx, entry) in already_reverted_ids:
             continue
@@ -1260,7 +1264,16 @@ async def revert_run_changeset(
                 entry.get("after_version"),
                 _parse_iso_utc_ts(entry.get("after_updated_at")),
             )
-        elif entry.get("kind") == "layout":
+        if (
+            nid
+            and entry.get("after_timeline_revision") is not None
+            and not isinstance(entry.get("after_timeline_revision"), bool)
+        ):
+            try:
+                latest_expected_tl_rev[nid] = int(entry["after_timeline_revision"])
+            except (TypeError, ValueError):
+                pass
+        if entry.get("kind") == "layout":
             for pos in list(entry.get("before_positions") or []):
                 lnid = str(pos.get("node_id") or "")
                 if lnid and (pos.get("after_updated_at") or pos.get("after_version") is not None):
@@ -1270,8 +1283,9 @@ async def revert_run_changeset(
                     )
 
     conflicted_node_ids: set[str] = set()
+    conflicted_timeline_revs: dict[str, tuple[int, int | None]] = {}
     skipped_recorded: set[str] = set()
-    for nid, (expected_ver, expected_ts) in latest_expected.items():
+    for nid in sorted(set(latest_expected.keys()) | set(latest_expected_tl_rev.keys())):
         if nid in lingering_node_ids:
             # Node timestamp/status changed because this run's own lingering task entered `generating`
             continue
@@ -1280,10 +1294,26 @@ async def revert_run_changeset(
         )
         if nd is None:
             continue
+        live_tl = (nd.config or {}).get("timeline_spec") if isinstance(nd.config, dict) else None
+        live_tl_rev = (
+            int(live_tl["revision"])
+            if (
+                isinstance(live_tl, dict)
+                and isinstance(live_tl.get("revision"), (int, float))
+                and not isinstance(live_tl.get("revision"), bool)
+            )
+            else None
+        )
+        exp_tl_rev = latest_expected_tl_rev.get(nid)
+        has_tl_rev_mismatch = exp_tl_rev is not None and live_tl_rev != exp_tl_rev
+        if has_tl_rev_mismatch and exp_tl_rev is not None:
+            conflicted_timeline_revs[nid] = (exp_tl_rev, live_tl_rev)
+
+        expected_ver, expected_ts = latest_expected.get(nid, (None, 0.0))
         is_conflict = False
         if expected_ver is not None and int(nd.version or 1) != int(expected_ver):
             is_conflict = True
-        elif expected_ts > 0.0:
+        elif expected_ts > 0.0 and not has_tl_rev_mismatch:
             cur_ts = _parse_iso_utc_ts(nd.updated_at)
             # 0.5s tolerance handles sub-second commit clock rounding while catching manual edits
             if cur_ts > (expected_ts + 0.5):
@@ -1294,9 +1324,23 @@ async def revert_run_changeset(
     def _record_skip(nd: CanvasNode) -> None:
         if nd.id not in skipped_recorded:
             skipped_recorded.add(nd.id)
-            skipped.append(
-                {"node_id": nd.id, "title": nd.title or nd.id, "reason": "之后被手动修改过，已跳过"}
-            )
+            if nd.id in conflicted_timeline_revs:
+                exp_r, live_r = conflicted_timeline_revs[nd.id]
+                live_lbl = f"r{live_r}" if live_r is not None else "无"
+                reason = f"时间轴与版本已被后续修改（当前 {live_lbl} ≠ 记录 r{exp_r}），已跳过"
+            else:
+                reason = "之后被手动修改过，已跳过"
+            skipped.append({"node_id": nd.id, "title": nd.title or nd.id, "reason": reason})
+
+    def _record_timeline_skip(nd: CanvasNode) -> None:
+        tl_key = f"timeline:{nd.id}"
+        if tl_key not in skipped_recorded and nd.id not in skipped_recorded:
+            skipped_recorded.add(tl_key)
+            exp_r, live_r = conflicted_timeline_revs.get(nd.id, (0, None))
+            live_lbl = f"r{live_r}" if live_r is not None else "无"
+            msg = f"时间轴已被后续修改（当前 {live_lbl} ≠ 记录 r{exp_r}），已跳过 timeline_spec 恢复"
+            logger.warning("revert_run_changeset: node %s (%s) %s", nd.id, nd.title, msg)
+            skipped.append({"node_id": nd.id, "title": nd.title or nd.id, "reason": msg})
 
     conflicted_asset_ids: set[str] = set()
     latest_asset_expected: dict[str, float] = {}
@@ -1367,6 +1411,69 @@ async def revert_run_changeset(
     reverted_template_spaces: set[str] = set()
     pending_storage_deletes: list[str] = []
     has_actor_skipped = False
+    preserved_media_version_nids: set[str] = set()
+    skipped_created_node_ids: set[str] = set()
+    for orig_idx, entry in enumerate(changeset):
+        if _entry_key(orig_idx, entry) in already_reverted_ids:
+            continue
+        if str(entry.get("kind") or "") in ("create_node", "create_group"):
+            cnid = str(entry.get("node_id") or "").strip()
+            if cnid and (cnid in conflicted_node_ids or cnid in conflicted_timeline_revs):
+                skipped_created_node_ids.add(cnid)
+
+    def _is_asset_referenced_by_node_output(
+        ast_obj: Asset,
+        nd_obj: CanvasNode | None,
+        *,
+        check_object_key: bool = True,
+    ) -> bool:
+        if nd_obj is None or nd_obj.id in removed_node_ids or nd_obj in db.deleted:
+            return False
+        out_d = dict(nd_obj.output or {})
+        aid_s = str(ast_obj.id or "").strip()
+        okey_s = str(ast_obj.object_key or "").strip() if check_object_key else ""
+        if aid_s and str(out_d.get("asset_id") or "").strip() == aid_s:
+            return True
+        if okey_s and str(out_d.get("object_key") or "").strip() == okey_s:
+            return True
+        for ver_item in list(out_d.get("versions") or []):
+            if not isinstance(ver_item, dict):
+                continue
+            if aid_s and str(ver_item.get("asset_id") or "").strip() == aid_s:
+                return True
+            if okey_s and str(ver_item.get("object_key") or "").strip() == okey_s:
+                return True
+        return False
+
+    def _is_node_referenced_in_raw_timeline_spec(
+        raw_tl: dict[str, Any], target_nid: str
+    ) -> bool:
+        if not target_nid:
+            return False
+        try:
+            from app.services.timeline_spec import (
+                collect_timeline_media_refs,
+                normalize_timeline_spec,
+            )
+
+            parsed_tl, _ = normalize_timeline_spec(raw_tl)
+            if any(mref.node_id == target_nid for mref in collect_timeline_media_refs(parsed_tl)):
+                return True
+            if parsed_tl.subtitle and parsed_tl.subtitle.source_node_id == target_nid:
+                return True
+        except Exception:
+            pass
+        for track_key in ("video_clips", "voice_clips", "sfx_clips"):
+            for clip_d in list(raw_tl.get(track_key) or []):
+                if isinstance(clip_d, dict) and str(clip_d.get("node_id") or "") == target_nid:
+                    return True
+        bgm_d = raw_tl.get("bgm")
+        if isinstance(bgm_d, dict) and str(bgm_d.get("node_id") or "") == target_nid:
+            return True
+        sub_d = raw_tl.get("subtitle")
+        if isinstance(sub_d, dict) and str(sub_d.get("source_node_id") or "") == target_nid:
+            return True
+        return False
 
     for orig_idx, entry in reversed(list(enumerate(changeset))):
         ekey = _entry_key(orig_idx, entry)
@@ -1381,7 +1488,12 @@ async def revert_run_changeset(
             if nd is None:
                 continue
             if nd.id in conflicted_node_ids:
+                skipped_created_node_ids.add(nd.id)
                 _record_skip(nd)
+                continue
+            if nd.id in conflicted_timeline_revs:
+                skipped_created_node_ids.add(nd.id)
+                _record_timeline_skip(nd)
                 continue
             attached = list(
                 (
@@ -1430,7 +1542,149 @@ async def revert_run_changeset(
             if nd.id in conflicted_node_ids:
                 _record_skip(nd)
                 continue
-            if before:
+            tl_conflict_here = nd.id in conflicted_timeline_revs
+            if tl_conflict_here:
+                _record_timeline_skip(nd)
+                live_cfg_before_revert = copy.deepcopy(dict(nd.config or {}))
+                live_has_tl = "timeline_spec" in live_cfg_before_revert
+                live_tl_val = copy.deepcopy(live_cfg_before_revert.get("timeline_spec"))
+                prev_scalar_state = (
+                    nd.title,
+                    nd.status,
+                    float(nd.position_x),
+                    float(nd.position_y),
+                    nd.width,
+                    nd.height,
+                    {k: v for k, v in live_cfg_before_revert.items() if k != "timeline_spec"},
+                    copy.deepcopy(dict(nd.output or {})),
+                    str(nd.summary or ""),
+                    int(nd.version or 1),
+                )
+                after_snap = entry.get("after") if isinstance(entry.get("after"), dict) else None
+                before_ver_chk = (
+                    entry.get("before_version")
+                    if entry.get("before_version") is not None
+                    else before.get("version")
+                )
+                after_ver_chk = (
+                    entry.get("after_version")
+                    if entry.get("after_version") is not None
+                    else (after_snap.get("version") if after_snap is not None else None)
+                )
+                did_bump_media_ver = bool(entry.get("bumped_media_version")) or (
+                    before_ver_chk is not None
+                    and after_ver_chk is not None
+                    and int(before_ver_chk) != int(after_ver_chk)
+                )
+                if did_bump_media_ver:
+                    preserved_media_version_nids.add(nd.id)
+                preserve_live_media = (
+                    did_bump_media_ver
+                    or (nd.id in preserved_media_version_nids)
+                    or kind in ("move_node", "node_flag")
+                )
+                if before:
+                    if "title" in before and before["title"] is not None:
+                        if (
+                            after_snap is None
+                            or "title" not in after_snap
+                            or nd.title == after_snap.get("title")
+                        ):
+                            nd.title = str(before["title"])
+                    if before.get("position_x") is not None:
+                        after_px = after_snap.get("position_x") if after_snap is not None else None
+                        if after_px is None or abs(float(nd.position_x) - float(after_px)) < 1e-4:
+                            nd.position_x = float(before["position_x"])
+                    if before.get("position_y") is not None:
+                        after_py = after_snap.get("position_y") if after_snap is not None else None
+                        if after_py is None or abs(float(nd.position_y) - float(after_py)) < 1e-4:
+                            nd.position_y = float(before["position_y"])
+                    before_cfg_u = copy.deepcopy(dict(before.get("config") or {}))
+                    if after_snap is not None and isinstance(after_snap.get("config"), dict):
+                        after_cfg_u = dict(after_snap["config"])
+                        restored_cfg_u = copy.deepcopy(live_cfg_before_revert)
+                        render_coupled_keys = (
+                            {"prompt", "params", "agent_name", "agent_color", "agent_role"}
+                            if did_bump_media_ver
+                            else set()
+                        )
+                        _missing_sentinel = object()
+                        for cfg_k in (set(before_cfg_u.keys()) | set(after_cfg_u.keys())) - {
+                            "timeline_spec"
+                        }:
+                            if cfg_k in render_coupled_keys:
+                                continue
+                            live_kv = live_cfg_before_revert.get(cfg_k, _missing_sentinel)
+                            after_kv = after_cfg_u.get(cfg_k, _missing_sentinel)
+                            if live_kv == after_kv:
+                                if cfg_k in before_cfg_u:
+                                    restored_cfg_u[cfg_k] = copy.deepcopy(before_cfg_u[cfg_k])
+                                else:
+                                    restored_cfg_u.pop(cfg_k, None)
+                    else:
+                        restored_cfg_u = before_cfg_u
+                        if preserve_live_media:
+                            for rck in ("prompt", "params", "agent_name", "agent_color", "agent_role"):
+                                if rck in live_cfg_before_revert:
+                                    restored_cfg_u[rck] = copy.deepcopy(live_cfg_before_revert[rck])
+                    if live_has_tl:
+                        restored_cfg_u["timeline_spec"] = live_tl_val
+                    else:
+                        restored_cfg_u.pop("timeline_spec", None)
+                    nd.config = restored_cfg_u
+                    flag_modified(nd, "config")
+                    if not preserve_live_media:
+                        if after_snap is not None:
+                            if nd.status == after_snap.get("status"):
+                                nd.status = str(before.get("status") or nd.status)
+                            if nd.width == after_snap.get("width"):
+                                nd.width = before.get("width")
+                            if nd.height == after_snap.get("height"):
+                                nd.height = before.get("height")
+                            if dict(nd.output or {}) == dict(after_snap.get("output") or {}):
+                                nd.output = copy.deepcopy(dict(before.get("output") or {}))
+                                flag_modified(nd, "output")
+                            after_sum_s = str(after_snap.get("summary") or "")
+                            if (
+                                not after_sum_s.startswith("时间轴草稿 r")
+                                and str(nd.summary or "") == after_sum_s
+                            ):
+                                nd.summary = str(before.get("summary") or "")
+                            if int(nd.version or 1) == int(after_snap.get("version") or 1):
+                                nd.version = int(before.get("version") or 1)
+                        else:
+                            nd.status = str(before.get("status") or nd.status)
+                            nd.width = before.get("width")
+                            nd.height = before.get("height")
+                            nd.output = copy.deepcopy(dict(before.get("output") or {}))
+                            nd.summary = str(before.get("summary") or "")
+                            nd.version = int(before.get("version") or 1)
+                            flag_modified(nd, "output")
+                elif not preserve_live_media:
+                    nd.output = copy.deepcopy(dict(entry["before_output"]))
+                    if entry.get("before_version") is not None:
+                        nd.version = int(entry["before_version"])
+                    flag_modified(nd, "output")
+
+                new_scalar_state = (
+                    nd.title,
+                    nd.status,
+                    float(nd.position_x),
+                    float(nd.position_y),
+                    nd.width,
+                    nd.height,
+                    {k: v for k, v in dict(nd.config or {}).items() if k != "timeline_spec"},
+                    dict(nd.output or {}),
+                    str(nd.summary or ""),
+                    int(nd.version or 1),
+                )
+                if new_scalar_state == prev_scalar_state:
+                    if ekey not in already_reverted_ids:
+                        already_reverted_ids.add(ekey)
+                        reverted_entry_ids_list.append(ekey)
+                        reverted_ids_changed = True
+                    continue
+            elif before:
                 if "title" in before and before["title"] is not None:
                     nd.title = str(before["title"])
                 nd.status = str(before.get("status") or nd.status)
@@ -1440,14 +1694,14 @@ async def revert_run_changeset(
                     nd.position_y = float(before["position_y"])
                 nd.width = before.get("width")
                 nd.height = before.get("height")
-                nd.config = dict(before.get("config") or {})
-                nd.output = dict(before.get("output") or {})
+                nd.config = copy.deepcopy(dict(before.get("config") or {}))
+                nd.output = copy.deepcopy(dict(before.get("output") or {}))
                 nd.summary = str(before.get("summary") or "")
                 nd.version = int(before.get("version") or 1)
                 flag_modified(nd, "config")
                 flag_modified(nd, "output")
             else:
-                nd.output = dict(entry["before_output"])
+                nd.output = copy.deepcopy(dict(entry["before_output"]))
                 if entry.get("before_version") is not None:
                     nd.version = int(entry["before_version"])
                 flag_modified(nd, "output")
@@ -1635,6 +1889,26 @@ async def revert_run_changeset(
             eid = str(entry.get("edge_id") or "")
             ed = await db.get(CanvasEdge, eid) if eid else None
             if ed is not None:
+                if (
+                    ed.source_node_id in skipped_created_node_ids
+                    or ed.target_node_id in skipped_created_node_ids
+                ):
+                    continue
+                if (
+                    ed.target_node_id in conflicted_timeline_revs
+                    and ed.target_node_id not in removed_node_ids
+                ):
+                    tgt_nd_e = await db.get(CanvasNode, ed.target_node_id)
+                    if (
+                        tgt_nd_e is not None
+                        and tgt_nd_e not in db.deleted
+                        and isinstance(tgt_nd_e.config, dict)
+                    ):
+                        live_tl_e = tgt_nd_e.config.get("timeline_spec")
+                        if isinstance(live_tl_e, dict) and _is_node_referenced_in_raw_timeline_spec(
+                            live_tl_e, ed.source_node_id
+                        ):
+                            continue
                 if ed.id not in removed_edge_ids:
                     removed_edge_ids.append(ed.id)
                 upserted_edges.pop(ed.id, None)
@@ -1967,11 +2241,33 @@ async def revert_run_changeset(
 
         elif kind == "create_asset":
             linked_nid = str(entry.get("linked_node_id") or "").strip()
-            if linked_nid and linked_nid in conflicted_node_ids:
+            if linked_nid and (
+                linked_nid in conflicted_node_ids
+                or linked_nid in conflicted_timeline_revs
+                or linked_nid in skipped_created_node_ids
+            ):
                 continue
             ast_id = str(entry.get("asset_id") or "").strip()
             ast = await db.get(Asset, ast_id) if ast_id else None
             if ast is not None:
+                if linked_nid and linked_nid not in removed_node_ids:
+                    live_linked_nd = await db.get(CanvasNode, linked_nid)
+                    if _is_asset_referenced_by_node_output(
+                        ast, live_linked_nd, check_object_key=True
+                    ):
+                        continue
+                elif not linked_nid and skipped_created_node_ids:
+                    still_ref_skipped = False
+                    for snid in skipped_created_node_ids:
+                        if snid not in removed_node_ids:
+                            s_nd = await db.get(CanvasNode, snid)
+                            if _is_asset_referenced_by_node_output(
+                                ast, s_nd, check_object_key=False
+                            ):
+                                still_ref_skipped = True
+                                break
+                    if still_ref_skipped:
+                        continue
                 ast_meta_c = dict(ast.meta or {})
                 ast_uid = str(ast_meta_c.get("user_id") or "").strip()
                 ast_foreign = is_foreign_actor or bool(

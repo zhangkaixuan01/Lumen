@@ -20,11 +20,17 @@ def _get_eval_search_stub() -> Any:
     sb_mod = sys.modules.get("app.evals.sandbox_context")
     return sb_mod.eval_search_stub.get() if sb_mod is not None else None
 
-_CLOSING_EXT_TAG_RE = re.compile(r"</\s*external_content\s*>", re.IGNORECASE)
+_CLOSING_EXT_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:external_content|memory-guidance)\b[^>]*>?",
+    re.IGNORECASE,
+)
 
 
 def _escape_external_content(text: str) -> str:
-    return _CLOSING_EXT_TAG_RE.sub("&lt;/external_content&gt;", text or "")
+    return _CLOSING_EXT_TAG_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text or "",
+    )
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:

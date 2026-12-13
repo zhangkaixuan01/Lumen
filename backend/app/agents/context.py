@@ -3191,6 +3191,8 @@ async def build_canvas_blackboard_and_diff(
     for n in media_nodes:
         al = aliases.alias_of(n.id)
         t_clean = (n.title or "").strip().lower()
+        if isinstance((n.config or {}).get("timeline_spec"), dict):
+            seed_ids.add(n.id)
         if al in lower_focus or n.id.lower() in lower_focus:
             seed_ids.add(n.id)
         elif t_clean and len(t_clean) >= 2 and t_clean not in DEFAULT_GENERIC_TITLES and t_clean in lower_focus:
@@ -3527,6 +3529,58 @@ async def build_canvas_blackboard_and_diff(
             f"坐标:({px_i},{py_i}) {w}x{h}) 「{clean_title}」{disambig}: "
             f"{err_prefix}{desc}{input_map_note}{cmt_note}"
         )
+        if isinstance(cfg.get("timeline_spec"), dict):
+            from app.services.timeline_spec import (
+                MediaRefInfo,
+                collect_timeline_media_refs,
+                normalize_timeline_spec,
+                timeline_brief_marker,
+                validate_media_refs,
+            )
+
+            try:
+                tl_s, _ = normalize_timeline_spec(cfg["timeline_spec"])
+                tl_refs_map: dict[str, MediaRefInfo] = {}
+                for mref in collect_timeline_media_refs(tl_s):
+                    if not mref.node_id:
+                        continue
+                    ref_nd = by_id.get(mref.node_id)
+                    if ref_nd is None:
+                        resolved_ref_id = aliases.resolve(mref.node_id)
+                        if resolved_ref_id:
+                            ref_nd = by_id.get(resolved_ref_id)
+                    if ref_nd is not None and not is_group_node(ref_nd):
+                        r_out = dict(ref_nd.output or {})
+                        r_url = str(r_out.get("url") or "").strip()
+                        r_svg = (
+                            ref_nd.node_type == "video"
+                            and (
+                                r_url.lower().startswith("data:image/svg+xml")
+                                or str(r_out.get("mime_type") or "").lower() == "image/svg+xml"
+                            )
+                        )
+                        r_has_media = bool(r_url and not r_svg)
+                        r_dur_raw = r_out.get("duration")
+                        r_dur: float | None = None
+                        if isinstance(r_dur_raw, (int, float)) and not isinstance(r_dur_raw, bool) and float(r_dur_raw) > 0:
+                            r_dur = float(r_dur_raw) / 1000.0 if float(r_dur_raw) > 3600.0 else float(r_dur_raw)
+                        tl_refs_map[mref.node_id] = MediaRefInfo(
+                            node_id=ref_nd.id,
+                            node_type=ref_nd.node_type,
+                            active_version=(
+                                int(r_out.get("active_version") or ref_nd.version or 1)
+                                if r_has_media
+                                else None
+                            ),
+                            duration_sec=r_dur,
+                            has_media=r_has_media,
+                            title=ref_nd.title or "",
+                        )
+                tl_rep = validate_media_refs(tl_s, tl_refs_map)
+                tl_marker = timeline_brief_marker(tl_s, tl_rep)
+            except Exception:
+                tl_marker = timeline_brief_marker(cfg["timeline_spec"])
+            l1_lines.append(f"  ↳ {tl_marker}")
 
     sections.append("【画布 L1 焦点节点详情（画布实时状态一律以本区为准）】\n" + "\n".join(l1_lines))
 

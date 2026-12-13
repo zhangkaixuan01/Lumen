@@ -6,7 +6,7 @@
 #   4. Unused fallback entry with `match_latest_if_unmatched: true`
 entries:
   - tag: "v0001-baseline"
-    match_latest_if_unmatched: true
+    match_latest_if_unmatched: false
     title: "初始基准版：Lumen 统一导演 Agent（12 工具 + 5 按需 Skill + 保密边界加固）"
     changelog_md: |
       ### 本版核心能力与变更记录
@@ -14,3 +14,12 @@ entries:
       - **按需规范卡（5 张 Skill）**：`image_edit`（Seedream 5.5/5.0）、`video_motion`（Seedance 2.5/2.0/HappyWan）、`audio_voice`（Seed Audio 1.5/1.0）、`storyboard`（制片圣经/角色卡/素材库/模板/粗剪）、`layout`。
       - **工具面（12 个工具 + 44 项 `canvas_ops`）**：完整覆盖画布编排、多模态生成、定向审片、角色卡/素材库/模板 CRUD 与删前确认护栏。
       - **路由与边界（`turn_intent.py`）**：中英文内部探测与创意包装绕过双层拦截 + 运行时 `tool_choice="none"` 与 `UsageLimits(tool_calls_limit=0)` 硬兜底 + 创作/模型询问零误杀。
+
+  - tag: "v0002-timeline-studio"
+    match_latest_if_unmatched: true
+    title: "Timeline Studio 多轨剪辑台协同版（45 项 canvas_ops + 锚点卡点 + 内置音效库与审美克制）"
+    changelog_md: |
+      ### 本版核心能力与变更记录
+      - **时间轴协同算子（45 项 `canvas_ops`）**：新增 `edit_timeline` 增量多轨编辑算子（默认 `render=false` 先改草稿，支持 21 类子指令、`expected_revision` 乐观并发、渲染后 QC 自检与 `changeset` 时间轴 revision 冲突保护）；升级 `export_rough_cut` 支持扩展转场、字幕预设、`sfx_items` 并自动落盘 `TimelineSpec` 与版本快照；`set_active_version` 与 `apply_template` 同步恢复/重映射时间轴快照。
+      - **锚点与音效检索（`inspect` + `search_workspace`）**：`inspect(detail="timeline")` 输出完整成片轨道表与离线/更新状态；新增 `inspect(detail="anchors")` 对成片节点直接返回换算后的时间轴坐标与 `clip_id`，对普通音视频返回稀疏锚点摘要；新增 `search_workspace(scope="sfx")` 检索 26 条白名单内置合成音效。
+      - **黑板感知与导演声音克制规范（`context.py` + `prompt.py` + `storyboard` Skill）**：黑板 L1 为成片节点自动附加 `成片工程 rN · M 镜 · 时长 · SFX` 标记；明确 `export_rough_cut`（新建）与 `edit_timeline`（修改）分工铁律、纯 FFmpeg 零模型费用说明，以及声音审美克制五铁律（单切点最多 1 音效、对白下不叠非剧情音效、配乐压至 -14~-18dB、不擅加环境底床、回复列出新增/修改音效）。

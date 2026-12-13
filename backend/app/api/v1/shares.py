@@ -26,6 +26,7 @@ from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.thread import Thread
 from app.models.user import User
 from app.schemas.canvas import CanvasRead, EdgeRead, NodeRead, ThreadRead
+from app.services.timeline_spec import remap_timeline_node_ids, strip_timeline_snapshots
 from app.storage import StoredObject, get_storage_provider
 from app.storage.auth import (
     extract_storage_object_key,
@@ -72,6 +73,9 @@ async def get_shared_canvas_readonly(
         raise HTTPException(status_code=404, detail="分享画布不存在或未开启公开分享")
 
     out = CanvasRead.model_validate(canvas)
+    for nd in out.nodes:
+        if isinstance(nd.output, dict):
+            nd.output = strip_timeline_snapshots(nd.output)
     out.owner_id = canvas.user_id
     if canvas.user_id:
         owner = await db.get(User, canvas.user_id)
@@ -464,6 +468,9 @@ async def clone_canvas_to_personal(
                             params_copy[pkey] = cl_p[0].public_url
                 cfg["params"] = params_copy
 
+            if isinstance(cfg.get("timeline_spec"), dict):
+                cfg["timeline_spec"] = remap_timeline_node_ids(cfg["timeline_spec"], id_map)
+
             out_copy = dict(sn.output or {})
             raw_out_url = str(out_copy.get("url") or "").strip()
             raw_out_key = str(out_copy.get("object_key") or "").strip() or None
@@ -518,6 +525,10 @@ async def clone_canvas_to_personal(
                         cl_vt = _lookup_cloned(v_thumb)
                         if cl_vt is not None:
                             v_copy["thumbnail_url"] = cl_vt[0].public_url
+                    if isinstance(v_copy.get("timeline_spec"), dict):
+                        v_copy["timeline_spec"] = remap_timeline_node_ids(
+                            v_copy["timeline_spec"], id_map
+                        )
                     new_versions.append(v_copy)
                 out_copy["versions"] = new_versions
 
@@ -609,6 +620,11 @@ async def clone_canvas_to_personal(
 
     await db.refresh(new_canvas, attribute_names=["created_at", "updated_at"])
 
+    cloned_node_reads = [NodeRead.model_validate(n) for n in new_nodes]
+    for nr in cloned_node_reads:
+        if isinstance(nr.output, dict):
+            nr.output = strip_timeline_snapshots(nr.output)
+
     return CanvasRead(
         id=new_canvas.id,
         title=new_canvas.title,
@@ -623,7 +639,7 @@ async def clone_canvas_to_personal(
         can_edit=True,
         access_role="owner",
         pending_request_id=None,
-        nodes=[NodeRead.model_validate(n) for n in new_nodes],
+        nodes=cloned_node_reads,
         edges=[EdgeRead.model_validate(e) for e in new_edges],
         threads=[ThreadRead.model_validate(reception)],
         created_at=new_canvas.created_at,

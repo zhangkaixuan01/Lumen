@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +19,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.canvas_ops import serialize_edge_for_sse, serialize_node_for_sse
 from app.agents.ops.spatial import _estimate_node_dimensions
@@ -38,6 +40,14 @@ from app.services.image_studio import (
     load_studio_media_to_path,
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
+)
+from app.services.timeline_spec import (
+    MediaRefInfo,
+    TimelineSpec,
+    build_timeline_spec_from_legacy_request,
+    bump_revision,
+    collect_timeline_media_refs,
+    spec_to_storage_dict,
 )
 from app.services.video_clip import (
     SUBTITLE_FORCE_STYLE,
@@ -109,7 +119,15 @@ class RoughCutExportRequest(BaseModel):
     transition: Literal["cut", "fade"] = "cut"
     clip_audio_mode: Literal["keep", "duck", "mute"] = "duck"
     save_to_canvas: bool = True
+    save_mode: Literal["update_node", "new_node", "export_only"] | None = None
+    target_node_id: str | None = Field(default=None, max_length=128)
     title: str = Field(default="分镜粗剪成片", max_length=200)
+
+    @property
+    def effective_save_mode(self) -> Literal["update_node", "new_node", "export_only"]:
+        if self.save_mode is not None:
+            return self.save_mode
+        return "new_node" if self.save_to_canvas else "export_only"
 
 
 def _safe_finite_float(val: Any, default: float) -> float:
@@ -892,6 +910,470 @@ def render_rough_cut_media_sync(
     return final_bytes, total_dur, target_w, target_h, resolved_ratio
 
 
+def _extract_node_active_version(output: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(output, Mapping):
+        return None
+    av = output.get("active_version")
+    if isinstance(av, int) and not isinstance(av, bool):
+        return av
+    if isinstance(av, str) and av.strip().isdigit():
+        return int(av.strip())
+    return None
+
+
+def _extract_node_timeline_revision(config: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(config, Mapping):
+        return None
+    ts = config.get("timeline_spec")
+    if not isinstance(ts, Mapping):
+        return None
+    rev = ts.get("revision")
+    if isinstance(rev, int) and not isinstance(rev, bool):
+        return max(0, rev)
+    return 0
+
+
+def build_timeline_node_config(
+    spec: TimelineSpec,
+    *,
+    ratio: str,
+    resolution: str,
+    duration_sec: float,
+    prompt_desc: str,
+) -> dict[str, Any]:
+    """Build `CanvasNode.config` dict for a rendered timeline video node."""
+    return {
+        "prompt": prompt_desc,
+        "params": {
+            "ratio": ratio,
+            "resolution": resolution,
+            "duration": max(4, round(float(duration_sec))),
+        },
+        "timeline_spec": spec_to_storage_dict(spec),
+    }
+
+
+def apply_timeline_render_version(
+    node: CanvasNode,
+    *,
+    entry: dict[str, Any],
+    spec: TimelineSpec,
+    base_revision: int | None,
+    prompt_desc: str,
+    max_versions: int = 20,
+) -> bool:
+    """Append a rendered version (with server-only `timeline_spec` snapshot) onto `node`.
+
+    Overwrites `node.config["timeline_spec"]` (with bumped revision) ONLY when `base_revision`
+    is `None` or matches the node's current `config.timeline_spec.revision`. Returns True when
+    `config.timeline_spec` was overwritten, False when preserved due to concurrent draft edits.
+    """
+    cur_cfg = dict(node.config or {})
+    cur_rev = _extract_node_timeline_revision(cur_cfg)
+    if base_revision is None:
+        should_overwrite = True
+    elif cur_rev is None:
+        should_overwrite = int(base_revision) == 0
+    else:
+        should_overwrite = cur_rev == int(base_revision)
+
+    if should_overwrite:
+        next_rev = max(int(spec.revision), cur_rev if cur_rev is not None else 0) + 1
+        eff_spec = spec.model_copy(update={"revision": next_rev}, deep=True)
+    else:
+        eff_spec = spec
+
+    snapshot_dict = spec_to_storage_dict(eff_spec)
+
+    cur_out = dict(node.output or {})
+    existing_versions = [
+        dict(v) for v in list(cur_out.get("versions") or []) if isinstance(v, dict)
+    ]
+    max_ver = max(
+        (
+            int(v["version"])
+            for v in existing_versions
+            if isinstance(v.get("version"), int) and not isinstance(v.get("version"), bool)
+        ),
+        default=len(existing_versions),
+    )
+    next_ver = max_ver + 1
+    now_iso = datetime.now(UTC).isoformat()
+    clean_entry = {k: v for k, v in entry.items() if k != "timeline_spec"}
+
+    version_item: dict[str, Any] = {
+        "version": next_ver,
+        "prompt": prompt_desc,
+        "created_at": now_iso,
+        **clean_entry,
+        "timeline_spec": snapshot_dict,
+    }
+    trimmed_versions = [*existing_versions, version_item][-max(1, int(max_versions)) :]
+
+    next_out: dict[str, Any] = {
+        **cur_out,
+        **clean_entry,
+        "active_version": next_ver,
+        "versions": trimmed_versions,
+        "error": None,
+    }
+    for stale_key in (
+        "versions_trimmed",
+        "versions_count",
+        "versions_max_version",
+        "media_caption",
+        "media_caption_url",
+        "media_caption_source",
+    ):
+        next_out.pop(stale_key, None)
+    ver_id = str(clean_entry.get("id") or "").strip()
+    if ver_id:
+        next_out["active_version_id"] = ver_id
+    else:
+        next_out.pop("active_version_id", None)
+
+    node.output = next_out
+    node.status = "done"
+    node.version = int(node.version or 1) + 1
+    node.updated_at = datetime.now(UTC)
+    flag_modified(node, "output")
+
+    if should_overwrite:
+        ratio = str(clean_entry.get("ratio") or eff_spec.canvas_ratio or "16:9")
+        resolution = str(clean_entry.get("resolution") or eff_spec.resolution or "720p")
+        dur_val = _safe_finite_float(clean_entry.get("duration"), 4.0)
+        new_cfg = {
+            **cur_cfg,
+            **build_timeline_node_config(
+                eff_spec,
+                ratio=ratio,
+                resolution=resolution,
+                duration_sec=dur_val,
+                prompt_desc=prompt_desc,
+            ),
+        }
+        node.config = new_cfg
+        flag_modified(node, "config")
+
+    return should_overwrite
+
+
+async def persist_timeline_render_result(
+    *,
+    db: AsyncSession,
+    canvas_id: str,
+    requester_user_id: str,
+    mp4_bytes: bytes,
+    duration_sec: float,
+    width: int,
+    height: int,
+    ratio: str,
+    spec: TimelineSpec,
+    save_mode: Literal["update_node", "new_node", "export_only"] = "new_node",
+    target_node_id: str | None = None,
+    base_revision: int | None = None,
+    title: str = "分镜粗剪成片",
+    prompt_desc: str | None = None,
+    thumbnail_url_hint: str = "",
+    fallback_pos: tuple[float, float] | None = None,
+    object_category_suffix: str = "rough_cuts",
+    filename: str = "rough_cut.mp4",
+    summary_prefix: str = "粗剪成片",
+    update_existing_title: bool = False,
+    storage: StorageProvider | None = None,
+    commit: bool = True,
+    publish_sse: bool = True,
+) -> dict[str, Any]:
+    """Upload rendered MP4, persist `Asset` + `CanvasNode` (`update_node` / `new_node` / `export_only`),
+    handle deleted target node fallback and `base_revision` optimistic concurrency, and emit `canvas.patch`.
+    """
+    store = storage or get_storage_provider()
+    is_export_only = save_mode == "export_only"
+    is_personal_export = is_export_only and bool(requester_user_id)
+    export_category = (
+        f"users/{requester_user_id}/exports/{object_category_suffix}"
+        if is_personal_export
+        else f"canvas/{canvas_id}/{object_category_suffix}"
+    )
+    obj_key = store.build_object_key(
+        category=export_category,
+        filename=filename,
+        content_type="video/mp4",
+    )
+
+    clean_title = (title or "").strip()[:200] or "分镜粗剪成片"
+    eff_prompt_desc = (
+        prompt_desc
+        or f"分镜成片合成（共 {len(spec.video_clips)} 镜 · {ratio}）"
+    )
+
+    uploaded_keys: list[str] = []
+    db_persisted = False
+    persisted_node: CanvasNode | None = None
+    created_edges: list[CanvasEdge] = []
+    spec_overwritten = False
+    target_deleted_fallback = False
+
+    try:
+        stored = await store.put_bytes(mp4_bytes, object_key=obj_key, content_type="video/mp4")
+        uploaded_keys.append(stored.object_key)
+
+        actual_mode = save_mode
+        target_node: CanvasNode | None = None
+        if save_mode == "update_node":
+            clean_tid = (target_node_id or "").strip()
+            if clean_tid:
+                target_node = await db.scalar(
+                    select(CanvasNode)
+                    .where(
+                        CanvasNode.id == clean_tid,
+                        CanvasNode.canvas_id == canvas_id,
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            if target_node is None or target_node.node_type != "video":
+                actual_mode = "new_node"
+                target_deleted_fallback = True
+
+        candidate_src_ids: list[str] = []
+        video_src_ids: list[str] = []
+        for vc in spec.video_clips:
+            if vc.node_id and vc.node_id not in video_src_ids:
+                video_src_ids.append(vc.node_id)
+            if vc.node_id and vc.node_id not in candidate_src_ids:
+                candidate_src_ids.append(vc.node_id)
+        for mref in collect_timeline_media_refs(spec):
+            if mref.node_id and mref.node_id not in candidate_src_ids:
+                candidate_src_ids.append(mref.node_id)
+        if (
+            spec.subtitle is not None
+            and spec.subtitle.source_node_id
+            and spec.subtitle.source_node_id not in candidate_src_ids
+        ):
+            candidate_src_ids.append(spec.subtitle.source_node_id)
+
+        live_by_id: dict[str, CanvasNode] = {}
+        if not is_export_only and candidate_src_ids:
+            live_src_rows = list(
+                (
+                    await db.scalars(
+                        select(CanvasNode).where(
+                            CanvasNode.canvas_id == canvas_id,
+                            CanvasNode.id.in_(candidate_src_ids),
+                        )
+                    )
+                ).all()
+            )
+            live_by_id = {n.id: n for n in live_src_rows}
+
+        eff_thumb = thumbnail_url_hint
+        if not eff_thumb:
+            for vid in video_src_ids:
+                vn = live_by_id.get(vid)
+                if vn is not None:
+                    cand_thumb = str((vn.output or {}).get("thumbnail_url") or "").strip()
+                    if cand_thumb:
+                        eff_thumb = cand_thumb
+                        break
+        thumb_url = eff_thumb or stored.public_url
+
+        new_node_id: str | None = None
+        if actual_mode == "new_node":
+            new_node_id = generate_id("nod")
+            source_nid_for_asset: str | None = new_node_id
+        elif actual_mode == "update_node" and target_node is not None:
+            source_nid_for_asset = target_node.id
+        else:
+            source_nid_for_asset = None
+
+        asset = Asset(
+            canvas_id=None if is_personal_export else canvas_id,
+            media_type="video",
+            storage_provider=stored.provider,
+            object_key=stored.object_key,
+            public_url=stored.public_url,
+            thumbnail_url=thumb_url,
+            mime_type="video/mp4",
+            file_size=stored.size,
+            meta={
+                "user_id": requester_user_id,
+                "source_node_id": source_nid_for_asset,
+                "title": clean_title,
+                "prompt": eff_prompt_desc,
+                "saved": False,
+                **({"export_only": True} if is_personal_export else {}),
+            },
+        )
+        db.add(asset)
+        await db.flush()
+
+        dur_rounded = round(float(duration_sec), 1)
+        base_entry: dict[str, Any] = {
+            "url": stored.public_url,
+            "thumbnail_url": thumb_url,
+            "object_key": stored.object_key,
+            "mime_type": "video/mp4",
+            "size_bytes": stored.size,
+            "asset_id": asset.id,
+            "duration": dur_rounded,
+            "ratio": ratio,
+            "resolution": spec.resolution,
+            "width": width,
+            "height": height,
+        }
+
+        if actual_mode == "update_node" and target_node is not None:
+            spec_overwritten = apply_timeline_render_version(
+                target_node,
+                entry=base_entry,
+                spec=spec,
+                base_revision=base_revision,
+                prompt_desc=eff_prompt_desc,
+            )
+            if update_existing_title and (title or "").strip():
+                target_node.title = clean_title
+            target_node.summary = f"{summary_prefix} ({len(spec.video_clips)} 镜 · {ratio} · {dur_rounded}s)"
+            persisted_node = target_node
+
+            existing_src_ids = set(
+                (
+                    await db.scalars(
+                        select(CanvasEdge.source_node_id).where(
+                            CanvasEdge.canvas_id == canvas_id,
+                            CanvasEdge.target_node_id == target_node.id,
+                        )
+                    )
+                ).all()
+            )
+            for src_id in candidate_src_ids:
+                if src_id == target_node.id or src_id not in live_by_id or src_id in existing_src_ids:
+                    continue
+                edge = CanvasEdge(
+                    id=generate_id("edg"),
+                    canvas_id=canvas_id,
+                    source_node_id=src_id,
+                    target_node_id=target_node.id,
+                )
+                db.add(edge)
+                created_edges.append(edge)
+
+        elif actual_mode == "new_node" and new_node_id is not None:
+            live_videos = [live_by_id[vid] for vid in video_src_ids if vid in live_by_id]
+            if live_videos:
+                pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in live_videos) + 120.0
+                pos_y = sum(float(v.position_y) for v in live_videos) / len(live_videos)
+            elif fallback_pos is not None:
+                pos_x, pos_y = float(fallback_pos[0]), float(fallback_pos[1])
+            else:
+                pos_x, pos_y = 420.0, 220.0
+
+            now_iso = datetime.now(UTC).isoformat()
+            card_w, card_h = _estimate_node_dimensions("video", {"ratio": ratio})
+            bumped_spec = bump_revision(spec) if int(spec.revision) == 0 else bump_revision(spec)
+            snap_dict = spec_to_storage_dict(bumped_spec)
+            version_item = {
+                "version": 1,
+                "prompt": eff_prompt_desc,
+                "created_at": now_iso,
+                **base_entry,
+                "timeline_spec": snap_dict,
+            }
+            new_node = CanvasNode(
+                id=new_node_id,
+                canvas_id=canvas_id,
+                node_type="video",
+                title=clean_title,
+                status="done",
+                execution_mode="manual",
+                position_x=pos_x,
+                position_y=pos_y,
+                width=card_w,
+                height=card_h,
+                config=build_timeline_node_config(
+                    bumped_spec,
+                    ratio=ratio,
+                    resolution=spec.resolution,
+                    duration_sec=duration_sec,
+                    prompt_desc=eff_prompt_desc,
+                ),
+                output={
+                    **base_entry,
+                    "active_version": 1,
+                    "versions": [version_item],
+                    "error": None,
+                },
+                summary=f"{summary_prefix} ({len(spec.video_clips)} 镜 · {ratio} · {dur_rounded}s)",
+                version=1,
+            )
+            db.add(new_node)
+            persisted_node = new_node
+            spec_overwritten = True
+
+            for src_id in candidate_src_ids:
+                if src_id not in live_by_id or src_id == new_node_id:
+                    continue
+                edge = CanvasEdge(
+                    id=generate_id("edg"),
+                    canvas_id=canvas_id,
+                    source_node_id=src_id,
+                    target_node_id=new_node_id,
+                )
+                db.add(edge)
+                created_edges.append(edge)
+
+        if persisted_node is not None:
+            canvas_row = await db.get(Canvas, canvas_id)
+            if canvas_row is not None:
+                canvas_row.updated_at = datetime.now(UTC)
+
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
+        db_persisted = True
+    except BaseException:
+        if not db_persisted:
+            await cleanup_orphan_storage_keys(store, uploaded_keys)
+        raise
+
+    if commit and publish_sse and persisted_node is not None:
+        try:
+            import app.api.v1.canvases as _canvases_api
+
+            await _canvases_api.publish_canvas_event(
+                canvas_id,
+                CanvasEvent(
+                    type="canvas.patch",
+                    canvas_id=canvas_id,
+                    data={
+                        "actor": "user",
+                        "nodes": [serialize_node_for_sse(persisted_node)],
+                        "edges": [serialize_edge_for_sse(e) for e in created_edges],
+                    },
+                ),
+            )
+        except Exception:
+            pass
+
+    live_rev = (
+        _extract_node_timeline_revision(persisted_node.config)
+        if persisted_node is not None
+        else None
+    )
+    return {
+        "url": stored.public_url,
+        "object_key": stored.object_key,
+        "size_bytes": stored.size,
+        "node": persisted_node,
+        "node_id": persisted_node.id if persisted_node is not None else None,
+        "edges": created_edges,
+        "spec_overwritten": spec_overwritten,
+        "target_deleted_fallback": target_deleted_fallback,
+        "revision": live_rev,
+    }
+
+
 async def export_storyboard_rough_cut(
     *,
     db: AsyncSession,
@@ -901,9 +1383,19 @@ async def export_storyboard_rough_cut(
     storage: StorageProvider | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
-    """Validate selected storyboard video/audio/BGM/subtitle nodes, stitch via FFmpeg, store MP4, and create node."""
+    """Validate selected storyboard video/audio/BGM/subtitle nodes, stitch via FFmpeg, store MP4, and create/update node."""
     canvas_id = canvas.id
     store = storage or get_storage_provider()
+    eff_save_mode = payload.effective_save_mode
+    target_nid = (payload.target_node_id or "").strip() or None
+    if eff_save_mode == "update_node":
+        if not target_nid:
+            raise HTTPException(status_code=400, detail="update_node 模式需要指定 target_node_id")
+        target_existing = await db.get(CanvasNode, target_nid)
+        if target_existing is None or target_existing.canvas_id != canvas_id:
+            raise HTTPException(status_code=404, detail="目标成片节点不存在")
+        if target_existing.node_type != "video":
+            raise HTTPException(status_code=400, detail="目标节点不是视频节点")
 
     clean_vids = [str(vid).strip() for vid in payload.video_node_ids if str(vid).strip()]
     if not clean_vids:
@@ -971,8 +1463,35 @@ async def export_storyboard_rough_cut(
 
     # Snapshot plain node attributes before loading media & releasing idle read transaction
     video_node_ids_ordered = [vn.id for vn in video_nodes]
-    audio_node_id_ref = audio_node.id if audio_node is not None else None
-    bgm_node_id_ref = bgm_node.id if bgm_node is not None else None
+    video_meta_snapshots: list[tuple[str, str, int | None, float | None]] = [
+        (
+            vn.id,
+            vn.title or "",
+            _extract_node_active_version(vn.output),
+            _safe_finite_float((vn.output or {}).get("duration"), 0.0) or None,
+        )
+        for vn in video_nodes
+    ]
+    audio_meta_snapshot: tuple[str, str, int | None, float | None] | None = (
+        (
+            audio_node.id,
+            audio_node.title or "",
+            _extract_node_active_version(audio_node.output),
+            _safe_finite_float((audio_node.output or {}).get("duration"), 0.0) or None,
+        )
+        if audio_node is not None
+        else None
+    )
+    bgm_meta_snapshot: tuple[str, str, int | None, float | None] | None = (
+        (
+            bgm_node.id,
+            bgm_node.title or "",
+            _extract_node_active_version(bgm_node.output),
+            _safe_finite_float((bgm_node.output or {}).get("duration"), 0.0) or None,
+        )
+        if bgm_node is not None
+        else None
+    )
     subtitle_node_id_ref = subtitle_node.id if subtitle_node is not None else None
     first_thumb_url = str((video_nodes[0].output or {}).get("thumbnail_url") or "")
     fallback_pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in video_nodes) + 120.0
@@ -1133,9 +1652,49 @@ async def export_storyboard_rough_cut(
                     except Exception as exc:
                         raise HTTPException(status_code=400, detail=f"无法加载 BGM 链接：{exc}") from exc
 
-                try:
-                    final_bytes, total_dur, target_w, target_h, resolved_ratio = await asyncio.to_thread(
-                        render_rough_cut_media_sync,
+                def _render_and_build_legacy_spec() -> tuple[bytes, float, int, int, str, TimelineSpec]:
+                    ff_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                    v_infos: list[MediaRefInfo] = []
+                    for (vid, vtitle, vver, vdur_hint), cp in zip(
+                        video_meta_snapshots, clip_paths, strict=True
+                    ):
+                        _, probed_d = _probe_clip_info_sync(ff_exe, cp)
+                        eff_d = probed_d if probed_d > 0 else vdur_hint
+                        v_infos.append(
+                            MediaRefInfo(
+                                node_id=vid,
+                                node_type="video",
+                                active_version=vver,
+                                duration_sec=eff_d,
+                                has_media=True,
+                                title=vtitle,
+                            )
+                        )
+                    a_info: MediaRefInfo | None = None
+                    if audio_meta_snapshot is not None and audio_path is not None:
+                        aid, atitle, aver, adur_hint = audio_meta_snapshot
+                        probed_ad = probe_audio_duration_sync(ff_exe, audio_path)
+                        a_info = MediaRefInfo(
+                            node_id=aid,
+                            node_type="audio",
+                            active_version=aver,
+                            duration_sec=probed_ad if probed_ad > 0 else adur_hint,
+                            has_media=True,
+                            title=atitle,
+                        )
+                    b_info: MediaRefInfo | None = None
+                    if bgm_meta_snapshot is not None and bgm_path is not None:
+                        bid, btitle, bver, bdur_hint = bgm_meta_snapshot
+                        probed_bd = probe_audio_duration_sync(ff_exe, bgm_path)
+                        b_info = MediaRefInfo(
+                            node_id=bid,
+                            node_type="audio",
+                            active_version=bver,
+                            duration_sec=probed_bd if probed_bd > 0 else bdur_hint,
+                            has_media=True,
+                            title=btitle,
+                        )
+                    mp4_b, tot_d, tw, th, res_ratio = render_rough_cut_media_sync(
                         clip_paths=clip_paths,
                         audio_path=audio_path,
                         bgm_path=bgm_path,
@@ -1149,11 +1708,30 @@ async def export_storyboard_rough_cut(
                         node_ratio_hints=node_ratio_hints,
                         node_dim_hints=node_dim_hints,
                     )
+                    built_spec = build_timeline_spec_from_legacy_request(
+                        payload,
+                        video_infos=v_infos,
+                        audio_info=a_info,
+                        bgm_info=b_info,
+                        subtitle_text=raw_sub_text,
+                        subtitle_node_id=subtitle_node_id_ref,
+                    )
+                    return mp4_b, tot_d, tw, th, res_ratio, built_spec
+
+                try:
+                    (
+                        final_bytes,
+                        total_dur,
+                        target_w,
+                        target_h,
+                        resolved_ratio,
+                        legacy_spec,
+                    ) = await asyncio.to_thread(_render_and_build_legacy_spec)
                 except subprocess.TimeoutExpired as exc:
                     raise HTTPException(
                         status_code=504, detail="分镜粗剪合成超时，请减少片段数后重试"
                     ) from exc
-                except RuntimeError as exc:
+                except (RuntimeError, ValueError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
             finally:
                 if cancel_token.has_active_procs():
@@ -1163,176 +1741,40 @@ async def export_storyboard_rough_cut(
     finally:
         reset_subprocess_cancel_token(ctx_tok)
 
-    is_personal_export = (not payload.save_to_canvas) and bool(requester_user_id)
-    export_category = (
-        f"users/{requester_user_id}/exports/rough_cuts"
-        if is_personal_export
-        else f"canvas/{canvas_id}/rough_cuts"
-    )
-    obj_key = store.build_object_key(
-        category=export_category,
+    clean_title = (payload.title or "").strip()[:200] or "分镜粗剪成片"
+    prompt_desc = f"分镜粗剪合成（共 {len(video_node_ids_ordered)} 镜 · {resolved_ratio}）"
+    persisted = await persist_timeline_render_result(
+        db=db,
+        canvas_id=canvas_id,
+        requester_user_id=requester_user_id,
+        mp4_bytes=final_bytes,
+        duration_sec=total_dur,
+        width=target_w,
+        height=target_h,
+        ratio=resolved_ratio,
+        spec=legacy_spec,
+        save_mode=eff_save_mode,
+        target_node_id=target_nid,
+        base_revision=None,
+        title=clean_title,
+        prompt_desc=prompt_desc,
+        thumbnail_url_hint=first_thumb_url,
+        fallback_pos=(fallback_pos_x, fallback_pos_y),
+        object_category_suffix="rough_cuts",
         filename="rough_cut.mp4",
-        content_type="video/mp4",
+        summary_prefix="粗剪成片",
+        storage=store,
+        commit=commit,
+        publish_sse=commit,
     )
-
-    uploaded_keys: list[str] = []
-    db_persisted = False
-    new_node: CanvasNode | None = None
-    created_edges: list[CanvasEdge] = []
-    try:
-        stored = await store.put_bytes(final_bytes, object_key=obj_key, content_type="video/mp4")
-        uploaded_keys.append(stored.object_key)
-
-        clean_title = (payload.title or "").strip()[:200] or "分镜粗剪成片"
-        prompt_desc = f"分镜粗剪合成（共 {len(video_node_ids_ordered)} 镜 · {resolved_ratio}）"
-        thumb_url = first_thumb_url or stored.public_url
-        new_node_id = generate_id("nod") if payload.save_to_canvas else None
-
-        asset = Asset(
-            canvas_id=None if is_personal_export else canvas_id,
-            media_type="video",
-            storage_provider=stored.provider,
-            object_key=stored.object_key,
-            public_url=stored.public_url,
-            thumbnail_url=thumb_url,
-            mime_type="video/mp4",
-            file_size=stored.size,
-            meta={
-                "user_id": requester_user_id,
-                "source_node_id": None if is_personal_export else new_node_id,
-                "title": clean_title,
-                "prompt": prompt_desc,
-                "saved": False,
-                **({"export_only": True} if is_personal_export else {}),
-            },
-        )
-        db.add(asset)
-        await db.flush()
-
-        if payload.save_to_canvas and new_node_id is not None:
-            candidate_src_ids = list(dict.fromkeys(video_node_ids_ordered))
-            for extra_id in (audio_node_id_ref, bgm_node_id_ref, subtitle_node_id_ref):
-                if extra_id and extra_id not in candidate_src_ids:
-                    candidate_src_ids.append(extra_id)
-            live_src_rows = list(
-                (
-                    await db.scalars(
-                        select(CanvasNode).where(
-                            CanvasNode.canvas_id == canvas_id,
-                            CanvasNode.id.in_(candidate_src_ids),
-                        )
-                    )
-                ).all()
-            )
-            live_by_id = {n.id: n for n in live_src_rows}
-            live_videos = [live_by_id[vid] for vid in video_node_ids_ordered if vid in live_by_id]
-            if live_videos:
-                pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in live_videos) + 120.0
-                pos_y = sum(float(v.position_y) for v in live_videos) / len(live_videos)
-            else:
-                pos_x = fallback_pos_x
-                pos_y = fallback_pos_y
-            now_iso = datetime.now(UTC).isoformat()
-            dur_rounded = round(total_dur, 1)
-            card_w, card_h = _estimate_node_dimensions("video", {"ratio": resolved_ratio})
-
-            base_entry: dict[str, Any] = {
-                "url": stored.public_url,
-                "thumbnail_url": thumb_url,
-                "object_key": stored.object_key,
-                "mime_type": "video/mp4",
-                "size_bytes": stored.size,
-                "asset_id": asset.id,
-                "duration": dur_rounded,
-                "ratio": resolved_ratio,
-                "resolution": payload.resolution,
-                "width": target_w,
-                "height": target_h,
-            }
-            version_item = {
-                "version": 1,
-                "prompt": prompt_desc,
-                "created_at": now_iso,
-                **base_entry,
-            }
-            new_node = CanvasNode(
-                id=new_node_id,
-                canvas_id=canvas_id,
-                node_type="video",
-                title=clean_title,
-                status="done",
-                execution_mode="manual",
-                position_x=pos_x,
-                position_y=pos_y,
-                width=card_w,
-                height=card_h,
-                config={
-                    "prompt": prompt_desc,
-                    "params": {
-                        "ratio": resolved_ratio,
-                        "resolution": payload.resolution,
-                        "duration": max(4, round(total_dur)),
-                    },
-                },
-                output={
-                    **base_entry,
-                    "active_version": 1,
-                    "versions": [version_item],
-                    "error": None,
-                },
-                summary=f"粗剪成片 ({len(video_node_ids_ordered)} 镜 · {resolved_ratio} · {dur_rounded}s)",
-                version=1,
-            )
-            db.add(new_node)
-
-            for src_id in candidate_src_ids:
-                if src_id not in live_by_id:
-                    continue
-                edge = CanvasEdge(
-                    id=generate_id("edg"),
-                    canvas_id=canvas_id,
-                    source_node_id=src_id,
-                    target_node_id=new_node_id,
-                )
-                db.add(edge)
-                created_edges.append(edge)
-
-        if commit:
-            await db.commit()
-        else:
-            await db.flush()
-        db_persisted = True
-    except BaseException:
-        if not db_persisted:
-            await cleanup_orphan_storage_keys(store, uploaded_keys)
-        raise
-
-    if commit and new_node is not None:
-        try:
-            import app.api.v1.canvases as _canvases_api
-
-            await _canvases_api.publish_canvas_event(
-                canvas_id,
-                CanvasEvent(
-                    type="canvas.patch",
-                    canvas_id=canvas_id,
-                    data={
-                        "actor": "user",
-                        "nodes": [serialize_node_for_sse(new_node)],
-                        "edges": [serialize_edge_for_sse(e) for e in created_edges],
-                    },
-                ),
-            )
-        except Exception:
-            pass
 
     return {
-        "url": stored.public_url,
-        "node_id": new_node.id if new_node is not None else None,
+        "url": persisted["url"],
+        "node_id": persisted["node_id"],
         "clip_count": len(video_node_ids_ordered),
         "duration_seconds": round(total_dur, 2),
         "ratio": resolved_ratio,
         "width": target_w,
         "height": target_h,
-        "size_bytes": stored.size,
+        "size_bytes": persisted["size_bytes"],
     }

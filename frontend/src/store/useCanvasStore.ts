@@ -181,6 +181,48 @@ function stripEdgeMetaForApi(
   return next;
 }
 
+function remapTimelineSpecNodeIds(
+  rawSpec: Record<string, unknown> | null | undefined,
+  idMap?: ReadonlyMap<string, string>,
+): Record<string, unknown> | undefined {
+  if (!rawSpec || typeof rawSpec !== 'object' || Array.isArray(rawSpec)) return undefined;
+  const cloned = JSON.parse(JSON.stringify(rawSpec)) as Record<string, unknown>;
+  cloned.revision = 1;
+  if (!idMap || idMap.size === 0) return cloned;
+  const mapId = (val: unknown): unknown =>
+    typeof val === 'string' && idMap.has(val) ? idMap.get(val)! : val;
+  if (Array.isArray(cloned.video_clips)) {
+    cloned.video_clips = cloned.video_clips.map((c) =>
+      c && typeof c === 'object'
+        ? { ...(c as Record<string, unknown>), node_id: mapId((c as Record<string, unknown>).node_id) }
+        : c,
+    );
+  }
+  if (Array.isArray(cloned.voice_clips)) {
+    cloned.voice_clips = cloned.voice_clips.map((c) =>
+      c && typeof c === 'object'
+        ? { ...(c as Record<string, unknown>), node_id: mapId((c as Record<string, unknown>).node_id) }
+        : c,
+    );
+  }
+  if (Array.isArray(cloned.sfx_clips)) {
+    cloned.sfx_clips = cloned.sfx_clips.map((c) =>
+      c && typeof c === 'object'
+        ? { ...(c as Record<string, unknown>), node_id: mapId((c as Record<string, unknown>).node_id) }
+        : c,
+    );
+  }
+  if (cloned.bgm && typeof cloned.bgm === 'object') {
+    const bgm = cloned.bgm as Record<string, unknown>;
+    cloned.bgm = { ...bgm, node_id: mapId(bgm.node_id) };
+  }
+  if (cloned.subtitle && typeof cloned.subtitle === 'object') {
+    const sub = cloned.subtitle as Record<string, unknown>;
+    cloned.subtitle = { ...sub, source_node_id: mapId(sub.source_node_id) };
+  }
+  return cloned;
+}
+
 function buildNewMediaNode(
   existingNodes: LumenNode[],
   modality: NodeModality,
@@ -214,6 +256,8 @@ function buildNewMediaNode(
       }
     }
   }
+  const clonedTimelineSpec =
+    modality === 'video' ? remapTimelineSpecNodeIds(initialPatch?.timelineSpec) : undefined;
   const nodeData: MediaNodeData = {
     modality,
     title,
@@ -228,6 +272,7 @@ function buildNewMediaNode(
     cardHeight: initialPatch?.cardHeight,
     locked: initialPatch?.locked ?? false,
     created_at: initialPatch?.created_at ?? new Date().toISOString(),
+    ...(clonedTimelineSpec ? { timelineSpec: clonedTimelineSpec } : {}),
     output: initialPatch?.output,
   };
   const node: LumenMediaNode = {
@@ -256,6 +301,7 @@ function buildNewMediaNode(
       pin_colors: nodeData.pinColors,
       card_color: nodeData.cardColor,
       locked: nodeData.locked,
+      ...(nodeData.timelineSpec ? { timeline_spec: nodeData.timelineSpec } : {}),
     },
     output: (nodeData.output as Record<string, unknown> | undefined) ?? {},
   };
@@ -318,6 +364,9 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
       agentColor: cfg.agent_color as string | undefined,
       agentRole: cfg.agent_role as string | undefined,
       ...(typeof r.created_at === 'string' && r.created_at ? { created_at: r.created_at } : {}),
+      ...(cfg.timeline_spec && typeof cfg.timeline_spec === 'object'
+        ? { timelineSpec: cfg.timeline_spec as Record<string, unknown> }
+        : {}),
       output: r.output as MediaNodeData['output'],
     },
   };
@@ -586,6 +635,7 @@ interface CanvasStoreState {
 
 const canvasModuleBag = getOrCreateDevSingleton('useCanvasStore:moduleBag', () => ({
   nodePatchQueue: new Map<string, Promise<void>>(),
+  nodeVersionSwitchSeq: new Map<string, number>(),
   folderMemSeq: {} as Record<string, number>,
   folderMemInFlight: {} as Record<string, number>,
   folderMemBaseline: {} as Record<string, CanvasMemoryItem[]>,
@@ -616,6 +666,8 @@ const canvasModuleBag = getOrCreateDevSingleton('useCanvasStore:moduleBag', () =
   lastMutationErrorToastAt: 0,
   lastMutationReconcileAt: 0,
 }));
+
+const nodeVersionSwitchSeq = (canvasModuleBag.nodeVersionSwitchSeq ??= new Map<string, number>());
 
 const {
   nodePatchQueue,
@@ -1629,6 +1681,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         if (prevActiveCanvasId && prevActiveCanvasId !== detail.id) {
           abortAllWavesForCanvas(prevActiveCanvasId);
           useAudioPlaybackStore.getState().stop();
+          nodeVersionSwitchSeq.clear();
         }
 
         const wasInCanvas = useNavigationStore.getState().currentView === 'canvas';
@@ -1832,6 +1885,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         if (prevActiveCanvasId && prevActiveCanvasId !== created.id) {
           abortAllWavesForCanvas(prevActiveCanvasId);
           useAudioPlaybackStore.getState().stop();
+          nodeVersionSwitchSeq.clear();
         }
         const normalizedCreatedSettings = normalizeCanvasSettings(created.settings);
         bumpCanvasSettingsSeq(created.id, normalizedCreatedSettings);
@@ -4057,6 +4111,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           { x: target.position.x + 48, y: target.position.y + 48 },
           {
             ...target.data,
+            timelineSpec: target.data.timelineSpec,
             title: `${target.data.title} (副本)`,
             locked: false,
           },
@@ -4179,8 +4234,11 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           target.data.output = nextOutput as MediaNodeData['output'];
           didUpdate = true;
         });
-        const committed = didUpdate ? get().nodes.find((n) => n.id === nodeId) : undefined;
-        if (didUpdate && committed?.type === 'mediaNode') {
+        if (!didUpdate) return;
+        const switchSeq = (nodeVersionSwitchSeq.get(nodeId) ?? 0) + 1;
+        nodeVersionSwitchSeq.set(nodeId, switchSeq);
+        const committed = get().nodes.find((n) => n.id === nodeId);
+        if (committed?.type === 'mediaNode') {
           stopStaleAudioForNode(nodeId, committed.data.output?.url);
         }
         if (
@@ -4208,9 +4266,22 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             },
             output: d.output as Record<string, unknown>,
           };
-          void enqueueNodeMutation(nodeId, () =>
-            updateCanvasNodeApi(canvasId, nodeId, payload),
-          );
+          void enqueueNodeMutation(nodeId, async () => {
+            if (nodeVersionSwitchSeq.get(nodeId) !== switchSeq) return;
+            const updated = await updateCanvasNodeApi(canvasId, nodeId, payload);
+            if (!updated || nodeVersionSwitchSeq.get(nodeId) !== switchSeq) return;
+            runWithoutTemporalHistory(() => {
+              if (
+                get().activeCanvasId === canvasId &&
+                nodeVersionSwitchSeq.get(nodeId) === switchSeq
+              ) {
+                get().upsertServerNodesAndEdges(
+                  [updated as unknown as Record<string, unknown>],
+                  [],
+                );
+              }
+            });
+          });
         }
       },
 
@@ -4254,6 +4325,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         const canvasId = get().activeCanvasId;
         const committed = didUpdate ? get().nodes.find((n) => n.id === nodeId) : undefined;
         if (didUpdate && 'output' in patch && committed?.type === 'mediaNode') {
+          nodeVersionSwitchSeq.set(nodeId, (nodeVersionSwitchSeq.get(nodeId) ?? 0) + 1);
           stopStaleAudioForNode(nodeId, committed.data.output?.url);
         }
         if (persist && canvasId && committed && committed.type === 'mediaNode') {
@@ -4551,6 +4623,16 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                   const outputChanged =
                     incomingOutput !== undefined &&
                     !isJsonValueEqual(prev.data.output, incomingOutput);
+                  // Timeline Studio: mirror server-owned `config.timeline_spec` (only when present in patch)
+                  const nextTimelineSpec =
+                    'timeline_spec' in cfg
+                      ? cfg.timeline_spec && typeof cfg.timeline_spec === 'object'
+                        ? (cfg.timeline_spec as Record<string, unknown>)
+                        : null
+                      : prev.data.timelineSpec;
+                  const timelineSpecChanged =
+                    'timeline_spec' in cfg &&
+                    !isJsonValueEqual(prev.data.timelineSpec ?? null, nextTimelineSpec ?? null);
 
                   const dataChanged =
                     effModality !== prev.data.modality ||
@@ -4568,7 +4650,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                     nextAgentColor !== prev.data.agentColor ||
                     nextAgentRole !== prev.data.agentRole ||
                     nextCreatedAt !== prev.data.created_at ||
-                    outputChanged;
+                    outputChanged ||
+                    timelineSpecChanged;
 
                   if (dataChanged) {
                     prev.data = {
@@ -4591,6 +4674,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                       agentRole: nextAgentRole,
                       ...(nextCreatedAt !== undefined ? { created_at: nextCreatedAt } : {}),
                       ...(outputChanged ? { output: incomingOutput } : {}),
+                      ...(timelineSpecChanged ? { timelineSpec: nextTimelineSpec } : {}),
                     };
                   }
                   const nextDraggable = Boolean(nextLocked) ? false : undefined;
@@ -4629,6 +4713,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                       ...(typeof rn.created_at === 'string' && rn.created_at
                         ? { created_at: rn.created_at }
                         : {}),
+                      ...(cfg.timeline_spec && typeof cfg.timeline_spec === 'object'
+                        ? { timelineSpec: cfg.timeline_spec as Record<string, unknown> }
+                        : {}),
                       output: hasOutput ? (rn.output as MediaNodeData['output']) : undefined,
                     },
                   };
@@ -4664,6 +4751,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                     agentRole: cfg.agent_role as string | undefined,
                     ...(typeof rn.created_at === 'string' && rn.created_at
                       ? { created_at: rn.created_at }
+                      : {}),
+                    ...(cfg.timeline_spec && typeof cfg.timeline_spec === 'object'
+                      ? { timelineSpec: cfg.timeline_spec as Record<string, unknown> }
                       : {}),
                     output: hasOutput ? (rn.output as MediaNodeData['output']) : undefined,
                   },
@@ -6120,6 +6210,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             pos,
             {
               ...clonedData,
+              timelineSpec: n.data.timelineSpec,
               locked: false,
             },
             true,
@@ -6132,6 +6223,16 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           });
           idMap.set(n.id, newId);
           newIds.push(newId);
+        }
+
+        for (const item of pendingNodes) {
+          if (item.node.data.timelineSpec) {
+            const remapped = remapTimelineSpecNodeIds(item.node.data.timelineSpec, idMap);
+            item.node.data.timelineSpec = remapped;
+            if (remapped && item.apiPayload.config) {
+              item.apiPayload.config.timeline_spec = remapped;
+            }
+          }
         }
 
         const pendingEdges: {
@@ -6333,6 +6434,7 @@ function resetCanvasStateOnly(): void {
   abortAllWavesForCanvas('');
   useAudioPlaybackStore.getState().stop();
   nodePatchQueue.clear();
+  nodeVersionSwitchSeq.clear();
   inFlightNodeVersionLoads.clear();
   deletingThreadIds.clear();
   folderMemQueue.clear();

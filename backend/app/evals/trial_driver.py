@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import shutil
 import tempfile
 import time
@@ -378,7 +379,16 @@ async def _seed_trial_database(
         cfg = dict(nspec.get("config") or {})
         if is_grp:
             cfg["is_group"] = True
-        for k in ("prompt", "model", "params", "locked", "pin_color", "color", "collapsed"):
+        for k in (
+            "prompt",
+            "model",
+            "params",
+            "locked",
+            "pin_color",
+            "color",
+            "collapsed",
+            "timeline_spec",
+        ):
             if k in nspec and nspec[k] is not None and k not in cfg:
                 cfg[k] = nspec[k]
 
@@ -440,7 +450,23 @@ async def _seed_trial_database(
                     "created_at": datetime.now(UTC).isoformat(),
                     **{k: v for k, v in out_dict.items() if k not in ("versions", "active_version")},
                 }
+                if isinstance(cfg.get("timeline_spec"), dict):
+                    ver_entry["timeline_spec"] = copy.deepcopy(cfg["timeline_spec"])
                 out_dict["versions"] = [ver_entry]
+            if isinstance(raw_out.get("versions"), list):
+                raw_tl_by_v = {
+                    int(rv["version"]): rv["timeline_spec"]
+                    for rv in raw_out["versions"]
+                    if isinstance(rv, dict)
+                    and isinstance(rv.get("version"), int)
+                    and isinstance(rv.get("timeline_spec"), dict)
+                }
+                if raw_tl_by_v and isinstance(out_dict.get("versions"), list):
+                    for ov in out_dict["versions"]:
+                        if isinstance(ov, dict) and int(ov.get("version") or -1) in raw_tl_by_v:
+                            ov["timeline_spec"] = copy.deepcopy(
+                                raw_tl_by_v[int(ov["version"])]
+                            )
             eff_status = raw_status or "done"
         elif eff_type == "text" and not is_grp:
             out_dict = dict(raw_out)
@@ -492,6 +518,36 @@ async def _seed_trial_database(
         gcfg.pop("member_ids", None)
         grp_nd.config = gcfg
         flag_modified(grp_nd, "config")
+
+    if alias_to_node_id:
+        from app.services.timeline_spec import remap_timeline_node_ids
+
+        for tl_nd in node_rows_by_id.values():
+            tl_cfg = dict(tl_nd.config or {})
+            raw_tl_spec = tl_cfg.get("timeline_spec")
+            if isinstance(raw_tl_spec, dict):
+                tl_cfg["timeline_spec"] = remap_timeline_node_ids(raw_tl_spec, alias_to_node_id)
+                tl_nd.config = tl_cfg
+                flag_modified(tl_nd, "config")
+            tl_out = dict(tl_nd.output or {})
+            raw_vers = tl_out.get("versions")
+            if isinstance(raw_vers, list):
+                vers_changed = False
+                new_vers: list[Any] = []
+                for vi in raw_vers:
+                    if isinstance(vi, dict) and isinstance(vi.get("timeline_spec"), dict):
+                        vi_copy = dict(vi)
+                        vi_copy["timeline_spec"] = remap_timeline_node_ids(
+                            vi["timeline_spec"], alias_to_node_id
+                        )
+                        new_vers.append(vi_copy)
+                        vers_changed = True
+                    else:
+                        new_vers.append(vi)
+                if vers_changed:
+                    tl_out["versions"] = new_vers
+                    tl_nd.output = tl_out
+                    flag_modified(tl_nd, "output")
 
     # Seed Character Cards (resolving node aliases -> node IDs & materializing *.lumen.local URLs)
     if isinstance(ic.get("character_cards"), list) and ic["character_cards"]:

@@ -194,6 +194,7 @@ export function NodeContextMenuPortal({
   onSaveAsset,
   onAddToChat,
   maxBottomReserve = 340,
+  alwaysTopActions,
   customContentActions,
 }: {
   nodeId: string;
@@ -206,6 +207,7 @@ export function NodeContextMenuPortal({
   onSaveAsset: () => void;
   onAddToChat?: () => void;
   maxBottomReserve?: number;
+  alwaysTopActions?: ReactNode;
   customContentActions?: ReactNode;
 }) {
   const addComposerRefNodes = useRuntimeStore((s) => s.addComposerRefNodes);
@@ -257,6 +259,12 @@ export function NodeContextMenuPortal({
       }}
       className="lumen-anim-popover-tl fixed w-[220px] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[13px] text-fg shadow-lm-lg select-none"
     >
+      {alwaysTopActions && (
+        <>
+          {alwaysTopActions}
+          <div className="mx-1.5 my-1 h-px bg-line" />
+        </>
+      )}
       {(canEditActiveCanvas || (hasContent && canSaveAsset)) && (
         <>
           {hasContent && canEditActiveCanvas && customContentActions && (

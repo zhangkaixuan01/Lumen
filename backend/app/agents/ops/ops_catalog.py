@@ -25,6 +25,7 @@ CANVAS_OPS_CATALOG: tuple[str, ...] = (
     "delete_templates",
     "disconnect",
     "duplicate_node",
+    "edit_timeline",
     "erase",
     "export_rough_cut",
     "extend_video",
@@ -69,6 +70,7 @@ MEDIA_STUDIO_OPS: frozenset[str] = frozenset(
         "audio_clip",
         "image_process",
         "export_rough_cut",
+        "edit_timeline",
     }
 )
 

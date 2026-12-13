@@ -1,0 +1,710 @@
+/**
+ * Timeline Studio editing state: immutable 50-step undo/redo, selection, track M/S, revision tracking,
+ * 3s idle autosave (PUT / POST timeline-draft), 409 conflict + remote (Agent) update detection.
+ */
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  createTimelineDraftApi,
+  fetchTimelineSnapshotApi,
+  isTimelineConflictError,
+  saveTimelineDraftApi,
+} from '@/api/timeline';
+import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
+import {
+  coerceTimelineSpec,
+  computeTimelineLayout,
+  createEmptySpec,
+  normalizeSpecClient,
+  resolveTimelineAnchors,
+} from './timelineMath';
+import {
+  DEFAULT_TRACK_MIX,
+  type TimelineLayout,
+  type TimelineSelection,
+  type TimelineSpec,
+  type TrackMixMap,
+} from './types';
+
+const HISTORY_LIMIT = 50;
+const AUTOSAVE_IDLE_MS = 3000;
+const COALESCE_MS = 1200;
+
+interface HistoryState {
+  present: TimelineSpec;
+  past: TimelineSpec[];
+  future: TimelineSpec[];
+  /** increments on every content change (commit / undo / redo / reset) */
+  seq: number;
+  /** seq value that is known to be persisted on the server */
+  savedSeq: number;
+  coalesceKey: string | null;
+  coalesceAt: number;
+}
+
+type HistoryAction =
+  | { type: 'commit'; updater: (s: TimelineSpec) => TimelineSpec; key: string | null; now: number }
+  | { type: 'backfill'; updater: (s: TimelineSpec) => TimelineSpec }
+  | { type: 'undo' }
+  | { type: 'redo' }
+  | { type: 'reset'; spec: TimelineSpec; keepHistory: boolean; clean: boolean }
+  | { type: 'markSaved'; seq: number };
+
+function finalizeSpec(next: TimelineSpec): TimelineSpec {
+  return resolveTimelineAnchors(normalizeSpecClient(next)).spec;
+}
+
+function specContentKey(s: TimelineSpec): string {
+  const canonical = finalizeSpec(coerceTimelineSpec(s) ?? s);
+  return JSON.stringify({ ...canonical, revision: 0 });
+}
+
+function historyReducer(state: HistoryState, action: HistoryAction): HistoryState {
+  switch (action.type) {
+    case 'commit': {
+      const raw = action.updater(state.present);
+      if (raw === state.present) return state;
+      const next = finalizeSpec(raw);
+      const coalesce =
+        action.key !== null &&
+        state.coalesceKey === action.key &&
+        action.now - state.coalesceAt < COALESCE_MS &&
+        state.past.length > 0;
+      const past = coalesce
+        ? state.past
+        : [...state.past, state.present].slice(-HISTORY_LIMIT);
+      return {
+        ...state,
+        present: next,
+        past,
+        future: [],
+        seq: state.seq + 1,
+        coalesceKey: action.key,
+        coalesceAt: action.now,
+      };
+    }
+    case 'backfill': {
+      const raw = action.updater(state.present);
+      if (raw === state.present) return state;
+      const next = finalizeSpec(raw);
+      const wasClean = state.seq === state.savedSeq;
+      const nextSeq = wasClean ? state.seq : state.seq + 1;
+      return {
+        ...state,
+        present: next,
+        seq: nextSeq,
+        savedSeq: wasClean ? nextSeq : state.savedSeq,
+      };
+    }
+    case 'undo': {
+      if (state.past.length === 0) return state;
+      const prev = state.past[state.past.length - 1];
+      return {
+        ...state,
+        present: prev,
+        past: state.past.slice(0, -1),
+        future: [state.present, ...state.future].slice(0, HISTORY_LIMIT),
+        seq: state.seq + 1,
+        coalesceKey: null,
+      };
+    }
+    case 'redo': {
+      if (state.future.length === 0) return state;
+      const [next, ...rest] = state.future;
+      return {
+        ...state,
+        present: next,
+        past: [...state.past, state.present].slice(-HISTORY_LIMIT),
+        future: rest,
+        seq: state.seq + 1,
+        coalesceKey: null,
+      };
+    }
+    case 'reset': {
+      const seq = state.seq + 1;
+      return {
+        present: action.spec,
+        past: action.keepHistory ? [...state.past, state.present].slice(-HISTORY_LIMIT) : [],
+        future: [],
+        seq,
+        savedSeq: action.clean ? seq : state.savedSeq,
+        coalesceKey: null,
+        coalesceAt: 0,
+      };
+    }
+    case 'markSaved':
+      return { ...state, savedSeq: action.seq };
+    default:
+      return state;
+  }
+}
+
+export type TimelineSaveState = 'idle' | 'saving' | 'saved' | 'error' | 'conflict';
+
+export interface RemoteUpdateInfo {
+  revision: number;
+  spec: TimelineSpec;
+}
+
+export interface UseTimelineStateArgs {
+  canvasId: string | null;
+  canEdit: boolean;
+  /** Title used when saving/creating a timeline draft node */
+  draftTitle: string;
+  /** Suppresses idle POST /timeline-draft auto-creation (e.g. when saveMode === 'export_only' or new_node render is active) */
+  suppressAutoCreateDraft?: boolean;
+  /** Raw `config.timeline_spec` of the bound node from the canvas store (for remote update detection) */
+  serverSpecRaw: Record<string, unknown> | null | undefined;
+  /** Expected revision (`submittedRevision + 1`) from an in-flight `update_node` render on this node */
+  expectedRenderRevision?: number | null;
+  /** Submitted spec corresponding to `expectedRenderRevision` */
+  expectedRenderSpec?: TimelineSpec | null;
+  onNodeCreated?: (nodeId: string) => void;
+}
+
+export function useTimelineState({
+  canvasId,
+  canEdit,
+  draftTitle,
+  suppressAutoCreateDraft = false,
+  serverSpecRaw,
+  expectedRenderRevision = null,
+  expectedRenderSpec = null,
+  onNodeCreated,
+}: UseTimelineStateArgs) {
+  const [hist, dispatch] = useReducer(historyReducer, undefined, () => ({
+    present: createEmptySpec(),
+    past: [],
+    future: [],
+    seq: 0,
+    savedSeq: 0,
+    coalesceKey: null,
+    coalesceAt: 0,
+  }));
+  const [loaded, setLoaded] = useState(false);
+  const [nodeId, setNodeIdState] = useState<string | null>(null);
+  const [baseRevision, setBaseRevisionState] = useState(0);
+  const [savedTitle, setSavedTitleState] = useState('');
+  const [saveState, setSaveState] = useState<TimelineSaveState>('idle');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflictRevision, setConflictRevision] = useState<number | null>(null);
+  const [remoteUpdate, setRemoteUpdate] = useState<RemoteUpdateInfo | null>(null);
+  const [selection, setSelection] = useState<TimelineSelection>(null);
+  const [trackMix, setTrackMix] = useState<TrackMixMap>(DEFAULT_TRACK_MIX);
+
+  const spec = hist.present;
+  const normalizedDraftTitle = draftTitle.trim();
+  const titleDirty =
+    Boolean(nodeId) && normalizedDraftTitle.length > 0 && normalizedDraftTitle !== savedTitle;
+  const dirty = hist.seq !== hist.savedSeq || titleDirty;
+  const layout: TimelineLayout = useMemo(() => computeTimelineLayout(spec), [spec]);
+
+  // Refs for async callbacks & session isolation
+  const specRef = useRef(spec);
+  specRef.current = spec;
+  const seqRef = useRef(hist.seq);
+  seqRef.current = hist.seq;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const loadedRef = useRef(false);
+  const sessionEpochRef = useRef(0);
+  const loadedCanvasIdRef = useRef<string | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const inflightSavePromiseRef = useRef<Promise<boolean> | null>(null);
+  const inflightSaveTokenRef = useRef(0);
+  const inflightSaveKeyRef = useRef('');
+  const nodeIdRef = useRef<string | null>(null);
+  const baseRevisionRef = useRef(0);
+  const savedTitleRef = useRef('');
+  const savingRef = useRef(false);
+  const pendingSaveRef = useRef(false);
+  const canvasIdRef = useRef(canvasId);
+  canvasIdRef.current = canvasId;
+  const draftTitleRef = useRef(draftTitle);
+  draftTitleRef.current = draftTitle;
+  const onNodeCreatedRef = useRef(onNodeCreated);
+  onNodeCreatedRef.current = onNodeCreated;
+  const saveStateRef = useRef(saveState);
+  saveStateRef.current = saveState;
+  const expectedRenderRevRef = useRef<number | null>(expectedRenderRevision);
+  expectedRenderRevRef.current = expectedRenderRevision;
+  const expectedRenderSpecRef = useRef<TimelineSpec | null>(expectedRenderSpec);
+  expectedRenderSpecRef.current = expectedRenderSpec;
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearRetryTimer();
+    };
+  }, [clearRetryTimer]);
+
+  const setNodeId = useCallback((id: string | null) => {
+    nodeIdRef.current = id;
+    setNodeIdState(id);
+  }, []);
+  const setBaseRevision = useCallback((rev: number) => {
+    baseRevisionRef.current = rev;
+    setBaseRevisionState(rev);
+  }, []);
+  const setSavedTitle = useCallback((t: string) => {
+    savedTitleRef.current = t;
+    setSavedTitleState(t);
+  }, []);
+
+  /** Load a spec as the clean baseline (initial open). */
+  const load = useCallback(
+    (next: TimelineSpec, opts: { nodeId: string | null; markClean?: boolean; title?: string }) => {
+      clearRetryTimer();
+      sessionEpochRef.current += 1;
+      loadedRef.current = true;
+      loadedCanvasIdRef.current = canvasIdRef.current;
+      savingRef.current = false;
+      pendingSaveRef.current = false;
+      inflightSavePromiseRef.current = null;
+      inflightSaveKeyRef.current = '';
+
+      const finalized = finalizeSpec(next);
+      setNodeId(opts.nodeId);
+      setBaseRevision(opts.nodeId ? Math.max(0, next.revision || 0) : 0);
+      setSavedTitle((opts.title ?? draftTitleRef.current).trim());
+      dispatch({ type: 'reset', spec: finalized, keepHistory: false, clean: opts.markClean !== false });
+      saveStateRef.current = 'idle';
+      setSaveState('idle');
+      setSaveError(null);
+      setConflictRevision(null);
+      setRemoteUpdate(null);
+      setSelection(null);
+      setTrackMix(DEFAULT_TRACK_MIX);
+      setLoaded(true);
+    },
+    [clearRetryTimer, setBaseRevision, setNodeId, setSavedTitle],
+  );
+
+  const unload = useCallback(() => {
+    clearRetryTimer();
+    sessionEpochRef.current += 1;
+    loadedRef.current = false;
+    loadedCanvasIdRef.current = null;
+    savingRef.current = false;
+    pendingSaveRef.current = false;
+    inflightSavePromiseRef.current = null;
+    inflightSaveKeyRef.current = '';
+
+    setLoaded(false);
+    setNodeId(null);
+    setBaseRevision(0);
+    setSavedTitle('');
+    saveStateRef.current = 'idle';
+    setSaveState('idle');
+    setSaveError(null);
+    setConflictRevision(null);
+    setRemoteUpdate(null);
+    setSelection(null);
+  }, [clearRetryTimer, setBaseRevision, setNodeId, setSavedTitle]);
+
+  /** Bind a newly rendered node (new_node or target_deleted_fallback) into this editing session. */
+  const adoptRenderedNode = useCallback(
+    (adoptedId: string, revision: number, opts?: { markClean?: boolean; title?: string }) => {
+      if (!adoptedId || !loadedRef.current) return;
+      setNodeId(adoptedId);
+      setBaseRevision(Math.max(0, revision));
+      setConflictRevision(null);
+      setRemoteUpdate(null);
+      if (opts?.markClean) {
+        setSavedTitle((opts.title ?? draftTitleRef.current).trim());
+        dispatch({ type: 'markSaved', seq: seqRef.current });
+        saveStateRef.current = 'saved';
+        setSaveState('saved');
+        setSaveError(null);
+      }
+    },
+    [setBaseRevision, setNodeId, setSavedTitle],
+  );
+
+  /** Advance baseRevision when our own update_node render job bumped the node's spec revision cleanly. */
+  const advanceRevisionFromRender = useCallback(
+    (targetNodeId: string, expectedBaseRev: number, nextRev: number) => {
+      if (!loadedRef.current) return;
+      if (nodeIdRef.current !== targetNodeId) return;
+      if (baseRevisionRef.current !== expectedBaseRev) return;
+      if (nextRev <= expectedBaseRev) return;
+      setBaseRevision(nextRev);
+      setRemoteUpdate((prev) => (prev && prev.revision <= nextRev ? null : prev));
+    },
+    [setBaseRevision],
+  );
+
+  const commit = useCallback(
+    (updater: (s: TimelineSpec) => TimelineSpec, opts?: { coalesceKey?: string }) => {
+      dispatch({ type: 'commit', updater, key: opts?.coalesceKey ?? null, now: Date.now() });
+    },
+    [],
+  );
+
+  const backfillDurations = useCallback((updater: (s: TimelineSpec) => TimelineSpec) => {
+    dispatch({ type: 'backfill', updater });
+  }, []);
+
+  const undo = useCallback(() => dispatch({ type: 'undo' }), []);
+  const redo = useCallback(() => dispatch({ type: 'redo' }), []);
+
+  const saveNow = useCallback(async (): Promise<boolean> => {
+    const readSaveState = (): TimelineSaveState => saveStateRef.current;
+    const cid = canvasIdRef.current;
+    const epoch = sessionEpochRef.current;
+    if (!loadedRef.current || !cid || loadedCanvasIdRef.current !== cid || !canEdit) {
+      return false;
+    }
+    if (readSaveState() === 'conflict') return false;
+
+    if (savingRef.current && inflightSavePromiseRef.current) {
+      const currentKey = `${seqRef.current}:${draftTitleRef.current.trim()}`;
+      if (inflightSaveKeyRef.current === currentKey) {
+        return inflightSavePromiseRef.current;
+      }
+      pendingSaveRef.current = true;
+      const firstOk = await inflightSavePromiseRef.current;
+      if (
+        !firstOk ||
+        !loadedRef.current ||
+        epoch !== sessionEpochRef.current ||
+        loadedCanvasIdRef.current !== cid ||
+        canvasIdRef.current !== cid ||
+        readSaveState() === 'conflict'
+      ) {
+        return false;
+      }
+      if (!dirtyRef.current) return true;
+      clearRetryTimer();
+    } else if (savingRef.current) {
+      pendingSaveRef.current = true;
+      return false;
+    }
+
+    const current = specRef.current;
+    if (current.video_clips.length === 0) return false;
+    clearRetryTimer();
+    const seqAtStart = seqRef.current;
+    const trimmedTitle = draftTitleRef.current.trim();
+    const base = baseRevisionRef.current;
+    const payload: TimelineSpec = { ...normalizeSpecClient(current), revision: base };
+    const saveToken = ++inflightSaveTokenRef.current;
+    savingRef.current = true;
+    inflightSaveKeyRef.current = `${seqAtStart}:${trimmedTitle}`;
+    let conflicted = false;
+    saveStateRef.current = 'saving';
+    setSaveState('saving');
+    setSaveError(null);
+
+    const runPromise = (async (): Promise<boolean> => {
+      try {
+        const targetId = nodeIdRef.current;
+        const res = targetId
+          ? await saveTimelineDraftApi(cid, targetId, {
+              timeline_spec: payload,
+              expected_revision: base,
+              ...(trimmedTitle ? { title: trimmedTitle } : {}),
+            })
+          : await createTimelineDraftApi(cid, {
+              timeline_spec: payload,
+              title: trimmedTitle || '成片工程',
+            });
+        if (
+          !loadedRef.current ||
+          epoch !== sessionEpochRef.current ||
+          canvasIdRef.current !== cid ||
+          loadedCanvasIdRef.current !== cid
+        ) {
+          return false;
+        }
+        const rev = typeof res.revision === 'number' ? res.revision : base + 1;
+        setBaseRevision(rev);
+        const createdId = res.node && typeof res.node.id === 'string' ? res.node.id : null;
+        const effectiveId = targetId ?? createdId;
+        if (!targetId && createdId) {
+          setNodeId(createdId);
+          onNodeCreatedRef.current?.(createdId);
+        }
+        if (res.node && typeof res.node === 'object' && useCanvasStore.getState().activeCanvasId === cid) {
+          useCanvasStore.getState().upsertServerNodesAndEdges([res.node], []);
+        }
+        if (effectiveId && trimmedTitle && useCanvasStore.getState().activeCanvasId === cid) {
+          runWithoutTemporalHistory(() => {
+            void useCanvasStore.getState().updateNodeData(effectiveId, { title: trimmedTitle }, false);
+          });
+        }
+        const serverNodeTitle =
+          res.node && typeof res.node.title === 'string' ? res.node.title.trim() : '';
+        setSavedTitle(trimmedTitle || serverNodeTitle || savedTitleRef.current);
+        dispatch({ type: 'markSaved', seq: seqAtStart });
+        saveStateRef.current = 'saved';
+        setSaveState('saved');
+        return true;
+      } catch (err) {
+        if (
+          !loadedRef.current ||
+          epoch !== sessionEpochRef.current ||
+          canvasIdRef.current !== cid ||
+          loadedCanvasIdRef.current !== cid
+        ) {
+          return false;
+        }
+        if (isTimelineConflictError(err)) {
+          conflicted = true;
+          saveStateRef.current = 'conflict';
+          setConflictRevision(err.currentRevision);
+          setSaveState('conflict');
+          setSaveError(err.message);
+        } else {
+          saveStateRef.current = 'error';
+          setSaveState('error');
+          setSaveError(err instanceof Error ? err.message : '保存失败');
+        }
+        return false;
+      } finally {
+        if (inflightSaveTokenRef.current === saveToken) {
+          inflightSavePromiseRef.current = null;
+        }
+        savingRef.current = false;
+        if (pendingSaveRef.current) {
+          pendingSaveRef.current = false;
+          if (
+            loadedRef.current &&
+            epoch === sessionEpochRef.current &&
+            loadedCanvasIdRef.current === cid &&
+            dirtyRef.current &&
+            !conflicted
+          ) {
+            clearRetryTimer();
+            retryTimerRef.current = window.setTimeout(() => {
+              retryTimerRef.current = null;
+              if (
+                loadedRef.current &&
+                epoch === sessionEpochRef.current &&
+                loadedCanvasIdRef.current === cid
+              ) {
+                void saveNowRef.current();
+              }
+            }, 400);
+          }
+        }
+      }
+    })();
+
+    inflightSavePromiseRef.current = runPromise;
+    return runPromise;
+  }, [canEdit, clearRetryTimer, setBaseRevision, setNodeId, setSavedTitle]);
+  const saveNowRef = useRef(saveNow);
+  saveNowRef.current = saveNow;
+
+  // 3s idle autosave
+  useEffect(() => {
+    if (!loaded || !dirty || !canEdit || !canvasId) return;
+    if (!nodeId && suppressAutoCreateDraft) return;
+    if (saveState === 'conflict' || saveState === 'saving') return;
+    if (spec.video_clips.length === 0) return;
+    const timer = window.setTimeout(() => void saveNowRef.current(), AUTOSAVE_IDLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [
+    loaded,
+    dirty,
+    canEdit,
+    canvasId,
+    nodeId,
+    suppressAutoCreateDraft,
+    saveState,
+    hist.seq,
+    normalizedDraftTitle,
+    spec.video_clips.length,
+  ]);
+
+  // Remote (Agent / collaborator) update detection via canvas store `config.timeline_spec`
+  useEffect(() => {
+    if (!loaded || !nodeId || !serverSpecRaw) return;
+    if (saveState === 'saving') return;
+    const remote = coerceTimelineSpec(serverSpecRaw);
+    if (!remote) return;
+    const rev = remote.revision || 0;
+    if (rev <= baseRevisionRef.current) {
+      if (remoteUpdate && remoteUpdate.revision <= baseRevisionRef.current) setRemoteUpdate(null);
+      return;
+    }
+    const finalizedRemote = finalizeSpec(remote);
+    const remoteContentKey = specContentKey(finalizedRemote);
+    if (!dirtyRef.current && saveState !== 'conflict') {
+      if (remoteContentKey === specContentKey(specRef.current)) {
+        setBaseRevision(rev);
+        setRemoteUpdate(null);
+        return;
+      }
+      setBaseRevision(rev);
+      dispatch({ type: 'reset', spec: finalizedRemote, keepHistory: true, clean: true });
+      setRemoteUpdate(null);
+      return;
+    }
+    if (
+      saveState !== 'conflict' &&
+      expectedRenderRevRef.current != null &&
+      rev === expectedRenderRevRef.current &&
+      (expectedRenderSpecRef.current
+        ? remoteContentKey === specContentKey(expectedRenderSpecRef.current)
+        : remoteContentKey === specContentKey(specRef.current))
+    ) {
+      setBaseRevision(rev);
+      setRemoteUpdate(null);
+      return;
+    }
+    setRemoteUpdate({ revision: rev, spec: remote });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverSpecRaw, loaded, nodeId, saveState]);
+
+  /** Accept the remote version (local unsaved changes stay undoable). */
+  const syncRemote = useCallback(() => {
+    const ru = remoteUpdate;
+    if (!ru) return;
+    setBaseRevision(ru.revision);
+    dispatch({ type: 'reset', spec: finalizeSpec(ru.spec), keepHistory: true, clean: true });
+    setRemoteUpdate(null);
+    setConflictRevision(null);
+    saveStateRef.current = 'idle';
+    setSaveState('idle');
+    setSaveError(null);
+  }, [remoteUpdate, setBaseRevision]);
+
+  /** Resolve a 409: reload authoritative server version, or overwrite it with the local spec. */
+  const resolveConflict = useCallback(
+    async (mode: 'reload' | 'overwrite') => {
+      const cid = canvasIdRef.current;
+      const targetId = nodeIdRef.current;
+      const epoch = sessionEpochRef.current;
+      if (mode === 'reload') {
+        if (cid && targetId) {
+          try {
+            const snap = await fetchTimelineSnapshotApi(cid, targetId);
+            if (
+              !loadedRef.current ||
+              epoch !== sessionEpochRef.current ||
+              canvasIdRef.current !== cid ||
+              nodeIdRef.current !== targetId
+            ) {
+              return;
+            }
+            const authoritative = coerceTimelineSpec(snap.timeline_spec);
+            if (authoritative) {
+              runWithoutTemporalHistory(() => {
+                if (useCanvasStore.getState().activeCanvasId === cid) {
+                  void useCanvasStore.getState().updateNodeData(
+                    targetId,
+                    { timelineSpec: snap.timeline_spec as unknown as Record<string, unknown> },
+                    false,
+                  );
+                }
+              });
+              const snapRev =
+                typeof snap.timeline_spec?.revision === 'number'
+                  ? snap.timeline_spec.revision
+                  : Math.max(authoritative.revision || 0, conflictRevision ?? 0);
+              setBaseRevision(snapRev);
+              dispatch({
+                type: 'reset',
+                spec: finalizeSpec(authoritative),
+                keepHistory: true,
+                clean: true,
+              });
+              setRemoteUpdate(null);
+              setConflictRevision(null);
+              saveStateRef.current = 'idle';
+              setSaveState('idle');
+              setSaveError(null);
+              return;
+            }
+          } catch {
+            if (!loadedRef.current || epoch !== sessionEpochRef.current) return;
+          }
+        }
+        const raw = useCanvasStore
+          .getState()
+          .nodes.find((n) => n.id === targetId);
+        const remote =
+          raw && raw.type === 'mediaNode' ? coerceTimelineSpec(raw.data.timelineSpec) : null;
+        if (remote) {
+          setBaseRevision(Math.max(remote.revision || 0, conflictRevision ?? 0));
+          dispatch({ type: 'reset', spec: finalizeSpec(remote), keepHistory: true, clean: true });
+        } else if (conflictRevision != null) {
+          setBaseRevision(Math.max(conflictRevision, baseRevisionRef.current));
+        }
+        setRemoteUpdate(null);
+        setConflictRevision(null);
+        saveStateRef.current = 'idle';
+        setSaveState('idle');
+        setSaveError(null);
+        return;
+      }
+      if (conflictRevision != null) setBaseRevision(conflictRevision);
+      else if (remoteUpdate) setBaseRevision(remoteUpdate.revision);
+      setConflictRevision(null);
+      setRemoteUpdate(null);
+      saveStateRef.current = 'idle';
+      setSaveState('idle');
+      setSaveError(null);
+      await saveNowRef.current();
+    },
+    [conflictRevision, remoteUpdate, setBaseRevision],
+  );
+
+  const toggleTrackMute = useCallback((id: keyof TrackMixMap) => {
+    setTrackMix((m) => ({ ...m, [id]: { ...m[id], muted: !m[id].muted } }));
+  }, []);
+  const toggleTrackSolo = useCallback((id: keyof TrackMixMap) => {
+    setTrackMix((m) => ({ ...m, [id]: { ...m[id], solo: !m[id].solo } }));
+  }, []);
+
+  const getLatestSpec = useCallback(() => specRef.current, []);
+  const getBaseRevision = useCallback(() => baseRevisionRef.current, []);
+  const getNodeId = useCallback(() => nodeIdRef.current, []);
+  const getSeq = useCallback(() => seqRef.current, []);
+  const getSessionEpoch = useCallback(() => sessionEpochRef.current, []);
+
+  return {
+    loaded,
+    spec,
+    layout,
+    commit,
+    backfillDurations,
+    undo,
+    redo,
+    canUndo: hist.past.length > 0,
+    canRedo: hist.future.length > 0,
+    dirty,
+    load,
+    unload,
+    adoptRenderedNode,
+    advanceRevisionFromRender,
+    nodeId,
+    baseRevision,
+    saveState,
+    saveError,
+    saveNow,
+    conflictRevision,
+    resolveConflict,
+    remoteUpdate,
+    syncRemote,
+    selection,
+    setSelection,
+    trackMix,
+    toggleTrackMute,
+    toggleTrackSolo,
+    getLatestSpec,
+    getBaseRevision,
+    getNodeId,
+    getSeq,
+    getSessionEpoch,
+  };
+}
+
+export type TimelineStateApi = ReturnType<typeof useTimelineState>;
